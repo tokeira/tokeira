@@ -22,6 +22,7 @@
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
+use tokeira_proto::enums::TaskQueueType;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
@@ -30,12 +31,63 @@ use uuid::Uuid;
 
 use crate::errors::{EdgeError, EdgeResult};
 
-/// Longest a task poll waits for work, before its jitter: `matching.longPollExpirationInterval`'s
-/// one-minute default (`common/dynamicconfig/constants.go:1278-1282 @ v1.32.0`), which
-/// `pollTask` cuts by the jitter and then bounds the poll context with
-/// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`). Tokeira maps no
-/// override for that key, so the default is the contract.
+/// Production uses the one-minute default for `matching.longPollExpirationInterval`
+/// (`common/dynamicconfig/constants.go:1278-1282 @ v1.32.0`). Conformance builds
+/// can replace this cap for the polled queue before each jitter draw
+/// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
 pub(crate) const TASK_POLL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Keep the queue identity across discarded tasks so a fresh wait sees a live
+/// override even after the request has moved into the runtime. In production
+/// the closure captures only the original cap.
+pub(crate) fn task_poll_cap(
+    default: Duration,
+    namespace: &str,
+    queue: &str,
+    sticky: bool,
+    normal_queue: Option<&str>,
+    kind: TaskQueueType,
+) -> impl Fn() -> Duration + use<> {
+    #[cfg(not(feature = "conformance"))]
+    {
+        let _ = (namespace, queue, sticky, normal_queue, kind);
+        move || default
+    }
+    #[cfg(feature = "conformance")]
+    {
+        // Matching config belongs to the queue family. A sticky partition's
+        // family uses its normal name, even when an older SDK omits that name
+        // (common/tqid/task_queue_id.go:179-185, service/matching/matching_engine.go:495,
+        // service/matching/config.go:400-402,463-465 @ v1.32.0).
+        let namespace = namespace.to_owned();
+        let queue = if sticky {
+            normal_queue.unwrap_or_default()
+        } else {
+            queue
+        }
+        .to_owned();
+        move || {
+            crate::conformance::overrides::reads()
+                .task_poll_interval(&namespace, &queue, kind)
+                .unwrap_or(default)
+        }
+    }
+}
+
+/// Standalone and workflow-backed activities share the same task queue and
+/// must use the same cap whether the gRPC handler or the edge builds the deadline.
+pub(crate) fn activity_poll_cap(
+    req: &crate::translate::PollActivityTaskQueueRequest,
+) -> impl Fn() -> Duration + use<> {
+    task_poll_cap(
+        req.timeout,
+        &req.namespace,
+        &req.task_queue,
+        req.is_sticky,
+        req.normal_task_queue.as_deref(),
+        TaskQueueType::Activity,
+    )
+}
 
 /// The part of a task poll's wait cap that the jitter may cut, as a divisor: one sixth,
 /// v1.32.0's `forwardedPollJitterRatio`, which is ten seconds of the one-minute cap
@@ -544,6 +596,55 @@ mod tests {
             let timeout = Duration::from_secs(seconds);
             assert_eq!(jittered_task_poll_timeout(timeout, 0.9), timeout);
         }
+    }
+
+    #[test]
+    #[cfg(feature = "conformance")]
+    fn task_poll_cap_resolves_queue_constraints_on_each_wait() {
+        crate::conformance::overrides::install_registry_reads();
+        let registry = tokeira_conformance::overrides();
+        let key = "matching.longPollExpirationInterval";
+        let gate = LongPollGate::new(None).with_pinned_poll_jitter(0.5);
+        let sticky = task_poll_cap(
+            TASK_POLL_TIMEOUT,
+            "ns",
+            "sticky",
+            true,
+            Some("q"),
+            TaskQueueType::Workflow,
+        );
+        let wait = || gate.task_poll_wait(None, sticky());
+        assert_eq!(wait(), Duration::from_secs(55));
+        let scoped = r#"[
+            {"Constraints":{"Namespace":"ns"},"Value":9000000000},
+            {"Constraints":{"TaskQueueName":"q"},"Value":8000000000},
+            {"Constraints":{"Namespace":"ns","TaskQueueName":"q"},"Value":7000000000},
+            {"Constraints":{"Namespace":"ns","TaskQueueName":"q","TaskQueueType":1},"Value":6000000000},
+            {"Constraints":{"Namespace":"ns","TaskQueueName":"q","TaskQueueType":1},"Value":5000000000},
+            {"Constraints":{"ShardID":4},"Value":4000000000}
+        ]"#;
+        registry
+            .set(key, tokeira_conformance::OverrideValue::Json(scoped.into()))
+            .unwrap();
+        assert_eq!(wait(), Duration::from_secs(6));
+        for (namespace, queue, seconds) in [
+            ("ns", "q", 7),
+            ("other", "q", 8),
+            ("ns", "other", 9),
+            ("other", "other", 60),
+        ] {
+            let cap = task_poll_cap(
+                TASK_POLL_TIMEOUT,
+                namespace,
+                queue,
+                false,
+                None,
+                TaskQueueType::Activity,
+            );
+            assert_eq!(cap(), Duration::from_secs(seconds));
+        }
+        registry.reset();
+        assert_eq!(wait(), Duration::from_secs(55));
     }
 
     #[test]

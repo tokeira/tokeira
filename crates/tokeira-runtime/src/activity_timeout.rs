@@ -210,6 +210,17 @@ fn tracked_activity_due_at(tracked: &TrackedActivity) -> Option<OffsetDateTime> 
     activity_timeout_due_at(&tracked.entry)
 }
 
+// Timers run outside a frontend call. Use the same name cache as the
+// publisher and never replace a failed lookup with a UUID label.
+#[derive(Clone, Default)]
+struct MetricNamespaces(Option<Arc<dyn crate::nexus::NexusNamespaceResolver>>);
+
+impl std::fmt::Debug for MetricNamespaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricNamespaces").finish_non_exhaustive()
+    }
+}
+
 /// Shared in-memory tracking state for open activities.
 ///
 /// Cloning shares the underlying map; lanes, the scanner, and shard recovery all
@@ -217,6 +228,7 @@ fn tracked_activity_due_at(tracked: &TrackedActivity) -> Option<OffsetDateTime> 
 /// activities open at once.
 #[derive(Clone, Debug)]
 pub struct ActivityTrackingState {
+    metric_namespaces: MetricNamespaces,
     pub(crate) wake: crate::deadline_wake::DeadlineWake,
     pub(crate) eligibility: crate::activity_eligibility::ActivityEligibility,
     pub(crate) inner:
@@ -227,6 +239,7 @@ impl Default for ActivityTrackingState {
     fn default() -> Self {
         let wake = crate::deadline_wake::DeadlineWake::default();
         Self {
+            metric_namespaces: MetricNamespaces::default(),
             eligibility: crate::activity_eligibility::ActivityEligibility::with_wake(wake.clone()),
             inner: crate::acquisition_tracking::AcquisitionEntries::with_deadlines(
                 wake.clone(),
@@ -238,6 +251,31 @@ impl Default for ActivityTrackingState {
 }
 
 impl ActivityTrackingState {
+    pub(crate) fn with_metric_namespaces(
+        mut self,
+        resolver: Option<Arc<dyn crate::nexus::NexusNamespaceResolver>>,
+    ) -> Self {
+        self.metric_namespaces = MetricNamespaces(resolver);
+        self
+    }
+
+    async fn record_timeout(
+        &self,
+        state: &tokeira_kernel::WorkflowState,
+        activity: &ActivityState,
+        violation: TimeoutViolation,
+        closed_at: Option<OffsetDateTime>,
+    ) {
+        if let Some(resolver) = &self.metric_namespaces.0
+            && let Ok(Some(name)) = resolver.name_for_id(state.namespace_id).await
+        {
+            let elapsed =
+                closed_at.map(|now| (now - activity.scheduled_at).try_into().unwrap_or_default());
+            runtime_metrics::ActivityMetrics::workflow(&name, state, activity)
+                .timed_out(timeout_type_name(violation), elapsed);
+        }
+    }
+
     pub(crate) fn set_owner(&self, owner: Arc<RwLock<ShardOwner>>) {
         self.eligibility.set_owner(owner.clone());
         self.inner.set_owner(owner);
@@ -1052,6 +1090,9 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
                             );
                         } else {
                             runtime_metrics::record_activity_task_retry(OutcomeLabel::Success);
+                            tracking
+                                .record_timeout(&state, &activity, violation, None)
+                                .await;
                         }
                         runtime_metrics::record_scanner_dispatched(
                             "activity_timeout",
@@ -1113,6 +1154,9 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
                 tracking
                     .inner
                     .remove_submitted(&(entry.run_key, entry.activity_id.clone()), &tracked);
+                tracking
+                    .record_timeout(&state, &activity, violation, Some(now))
+                    .await;
             }
             Err(error) => {
                 // A stale observation is still live work. Request a reload,
@@ -1342,6 +1386,7 @@ mod tests {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,

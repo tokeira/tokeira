@@ -157,6 +157,8 @@ impl StoreExecutionResolver {
                         .values()
                         .map(
                             |activity| tokeira_edge::translate::PendingActivityDescription {
+                                current_attempt_scheduled_at: activity.current_attempt_scheduled_at,
+                                last_attempt_complete_time: activity.last_attempt_complete_time,
                                 activity_id: activity.activity_id.clone(),
                                 activity_type: activity.activity_type.clone(),
                                 is_started: activity.started_at.is_some(),

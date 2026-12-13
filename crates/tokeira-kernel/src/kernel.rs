@@ -1500,6 +1500,16 @@ impl BasicKernel {
                 req.retry_policy
                     .apply_to(&mut activity.retry_policy)
                     .map_err(|reason| Reject::InvalidActivityOptions(reason.to_string()))?;
+                // Only the transition sees the policy in lane order. The runtime's
+                // backoff calculation can precede another update. Rejecting here
+                // also discards every earlier target and its dispatch effects
+                // (service/history/api/updateactivityoptions/api.go:157-168,204-212,
+                // service/history/api/update_workflow_util.go:70-74,112-114 @ v1.32.0).
+                if req.retry_policy.has_subpath()
+                    && let Some(policy) = &activity.retry_policy
+                {
+                    validate_merged_activity_retry_policy(policy, &req.retry_policy)?;
+                }
                 req.priority.apply_to(&mut activity.priority);
             }
             // The merged options are validated as a schedule command's are, with
@@ -1548,39 +1558,31 @@ impl BasicKernel {
         if activity_ids.is_empty() {
             return Err(Reject::UnknownActivity(req.target.label()));
         }
-        // v1.31.0 pause is idempotent by state, with NO request-id dedupe on
-        // either path: `PauseActivityRequest` has no request_id field, and
-        // `PauseActivity` (activity.go:272) is a no-op `if ai.Paused`. A rule
-        // pause is a direct mutable-state mutation — `ActivityMatchWorkflowRules`
-        // (mutable_state_impl.go:9237) calls `PauseActivity(ms, id, {RuleId})`
-        // with no request id. Tokeira layers its own per-external-RPC dedupe on
-        // top; that is harmless for a manual operator pause (each RPC gets a
-        // unique request id) but the rule path synthesizes a DETERMINISTIC
-        // request id, so running it through the permanent per-run dedupe table
-        // fenced a legitimate re-pause after unpause (same rule/activity/attempt
-        // → dedupe no-op while the poll seam dropped the offer → strand). The
-        // rule path is internal, so it skips dedupe to match v1.31.0.
-        if req.rule_id.is_none() {
-            builder.request_dedupe_ops.push(RequestDedupeOp {
-                request_id: req.request.request_id.clone(),
-            });
-        }
+        // Only a live pause can identify its own retry. A run-wide dedupe
+        // entry would suppress a fresh pause after unpause. Rules have no id
+        // (service/history/workflow/mutable_state_impl.go:9949-9958 @ v1.32.0).
+        let pause_id = if req.rule_id.is_some() {
+            ""
+        } else {
+            &req.pause_request_id
+        };
         for activity_id in activity_ids {
             let activity = builder
                 .state
                 .activities
                 .get_mut(&activity_id)
                 .expect("activity must exist");
-            // Temporal treats a repeated pause as a literal no-op: retaining
-            // the first operator's metadata and, critically, its delivery
-            // fence (`PauseActivity`, activity.go:263-284 @ v1.31.0).
+            // Rejecting discards the entire builder, including any earlier
+            // matches. A retry keeps the original metadata and delivery fence
+            // (service/history/workflow/activity.go:260-275 @ v1.32.0).
             if activity.pause_info.is_some() {
+                if activity.pause_request_id != pause_id {
+                    return Err(Reject::ActivityAlreadyPaused);
+                }
                 continue;
             }
-            // A running worker is allowed to finish. Only an unstarted
-            // dispatch is fenced; bumping a running activity's stamp would
-            // make its legitimate completion stale (activity.go:275-279 @
-            // v1.31.0).
+            pause_id.clone_into(&mut activity.pause_request_id);
+            // A running worker must still be able to complete.
             if activity.started_event_id.is_none() {
                 activity.stamp += 1;
             }
@@ -1626,9 +1628,9 @@ impl BasicKernel {
                     continue;
                 }
                 activity.pause_info = None;
-                // Every actual unpause invalidates the previous delivery,
-                // including a currently running attempt
-                // (`unpauseActivityInfo`, activity.go:381-386 @ v1.31.0).
+                activity.pause_request_id.clear();
+                // Fence the old delivery even for running attempts
+                // (service/history/workflow/activity.go:380-389 @ v1.32.0).
                 activity.stamp += 1;
                 if req.reset_attempts {
                     activity.attempt = 1;
@@ -1712,12 +1714,18 @@ impl BasicKernel {
                     activity.stamp += 1;
                 }
 
-                if was_started || (was_paused && req.keep_paused) {
-                    activity.clone()
-                } else {
+                // Clear the pause even when an attempt owns the activity.
+                // An unpause already fences the previous delivery, so a
+                // scheduled reset needs exactly one stamp increment
+                // (service/history/workflow/activity.go:344-359 @ v1.32.0).
+                if was_paused && !req.keep_paused {
+                    activity.pause_info = None;
+                    activity.pause_request_id.clear();
                     activity.stamp += 1;
-                    if was_paused {
-                        activity.pause_info = None;
+                }
+                if !was_started && activity.pause_info.is_none() {
+                    if !was_paused {
+                        activity.stamp += 1;
                     }
                     if req.reset_heartbeat {
                         // No worker owns a scheduled activity, so there is no
@@ -1728,14 +1736,13 @@ impl BasicKernel {
                         activity.last_heartbeat_at = None;
                     }
                     activity.current_attempt_scheduled_at = Some(req.dispatch_at);
-                    activity.clone()
                 }
+                activity.clone()
             };
 
-            let retained_pause = snapshot.pause_info.is_some() && req.keep_paused;
             if builder.state.status != ExecutionStatus::Paused
                 && snapshot.started_event_id.is_none()
-                && !retained_pause
+                && snapshot.pause_info.is_none()
             {
                 enqueue_activity_dispatch(&mut builder, &snapshot);
             }
@@ -4780,6 +4787,7 @@ impl BasicKernel {
                     ActivityState {
                         last_attempt_complete_time: None,
                         cancel_requested: false,
+                        pause_request_id: String::new(),
                         activity_reset: false,
                         reset_heartbeats: false,
                         started_identity: None,
@@ -5374,6 +5382,74 @@ fn matching_activity_ids(state: &WorkflowState, target: &ActivityControlTarget) 
         .collect()
 }
 
+// Preserve the first failure and the single-attempt exemption in
+// common/retrypolicy/retry_policy.go:103-128 @ v1.32.0. History builds the
+// policy from just these four fields (service/history/api/updateactivityoptions/api.go:195-200
+// @ v1.32.0). A zero maximum leaves the interval uncapped.
+fn validate_merged_activity_retry_policy(
+    policy: &tokeira_types::RetryPolicy,
+    patch: &crate::ActivityRetryPolicyPatch,
+) -> Result<(), Reject> {
+    if policy.maximum_attempts == 1 {
+        return Ok(());
+    }
+    let checks = patch.interval_checks.unwrap_or_default();
+    let reason = if checks.initial_mixed_signs {
+        "invalid InitialInterval set on retry policy: duration has seconds and nanos with different signs"
+    } else if policy.initial_interval.is_negative() {
+        "invalid InitialInterval set on retry policy: negative duration"
+    } else if policy.backoff_coefficient < 1.0 {
+        "BackoffCoefficient cannot be less than 1 on retry policy."
+    } else if checks.maximum_mixed_signs {
+        "invalid MaximumInterval set on retry policy: duration has seconds and nanos with different signs"
+    } else if policy.maximum_interval.is_some_and(Duration::is_negative) {
+        "invalid MaximumInterval set on retry policy: negative duration"
+    } else if policy
+        .maximum_interval
+        .is_some_and(|maximum| maximum.is_positive() && maximum < policy.initial_interval)
+    {
+        "MaximumInterval cannot be less than InitialInterval on retry policy."
+    } else if policy.maximum_attempts > i32::MAX as u32 {
+        // Options carry the original int32 bits until the merged check.
+        "MaximumAttempts cannot be negative on retry policy."
+    } else {
+        // Only a whole replacement contributes error types to this check.
+        // The base used for a field patch omits them (service/history/api/updateactivityoptions/api.go:186-212,
+        // common/activityoptions/merge.go:77-122 @ v1.32.0).
+        if matches!(patch.replacement, FieldChange::Set(Some(_))) {
+            validate_retry_timeout_types(&policy.non_retryable_error_types)
+                .map_err(Reject::InvalidActivityRetryPolicy)?;
+        }
+        return Ok(());
+    };
+    Err(Reject::InvalidActivityRetryPolicy(reason.into()))
+}
+
+/// Validate the timeout names in an enabled retry policy. Both the execution
+/// validator and the workflow merge accept the canonical and shorthand names
+/// except Unspecified (common/retrypolicy/retry_policy.go:130-138 @ v1.32.0,
+/// enums/v1/workflow.go-helpers.pb.go:198-217 @ go.temporal.io/api v1.63.5).
+pub fn validate_retry_timeout_types(excluded: &[String]) -> Result<(), String> {
+    for error_type in excluded {
+        if let Some(name) = error_type.strip_prefix("TemporalTimeout:")
+            && !matches!(
+                name,
+                "StartToClose"
+                    | "ScheduleToStart"
+                    | "ScheduleToClose"
+                    | "Heartbeat"
+                    | "TIMEOUT_TYPE_START_TO_CLOSE"
+                    | "TIMEOUT_TYPE_SCHEDULE_TO_START"
+                    | "TIMEOUT_TYPE_SCHEDULE_TO_CLOSE"
+                    | "TIMEOUT_TYPE_HEARTBEAT"
+            )
+        {
+            return Err(format!("Invalid timeout type value: {name}."));
+        }
+    }
+    Ok(())
+}
+
 fn apply_optional_duration_change(
     target: &mut Option<Duration>,
     change: &FieldChange<Option<Duration>>,
@@ -5847,6 +5923,7 @@ fn apply_workflow_command(
             let activity = ActivityState {
                 last_attempt_complete_time: None,
                 cancel_requested: false,
+                pause_request_id: String::new(),
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
@@ -9701,11 +9778,18 @@ pub enum Reject {
     /// in the open set.
     #[error("unknown activity: {0}")]
     UnknownActivity(String),
+    /// A different request owns the current pause.
+    #[error("activity is already paused")]
+    ActivityAlreadyPaused,
     /// A worker's completion, failure or cancellation was applied to an
     /// attempt that no worker started. The runtime checks the start against
     /// the same state first, so this is an internal fault.
     #[error("activity response applied before the attempt started: {0}")]
     ActivityResponseBeforeStart(String),
+    /// A selected retry field makes a target's merged policy invalid.
+    /// The reason is the public validation message for the entire update.
+    #[error("{0}")]
+    InvalidActivityRetryPolicy(String),
     /// A prevalidated activity-options request is internally inconsistent.
     ///
     /// Public field validation belongs at the edge; this protects the pure

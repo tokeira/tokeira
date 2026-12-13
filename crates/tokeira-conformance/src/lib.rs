@@ -91,6 +91,10 @@ pub enum ValueType {
     Text,
     /// Duration-valued setting.
     Duration,
+    /// A duration or a JSON list of task-queue constraints and durations.
+    /// Shared test clusters wrap the scalar with the test namespace
+    /// (`tests/testcore/test_env.go:529-553,614-623 @ v1.32.0`).
+    TaskQueueDuration,
     /// Structured setting transported as JSON text.
     Json,
 }
@@ -204,6 +208,18 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
+    // The fork supplies one constrained scalar per test. Keep these reads
+    // live so cleanup restores the production defaults for the next call.
+    KeySpec {
+        key: "chasm.maxLinksPerComponent",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "metrics.breakdownByTaskQueue",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
     // Standalone Describe/Poll read both values at long-poll admission. The
     // corpus overrides them per sub-test to keep deadline assertions fast.
     KeySpec {
@@ -273,6 +289,13 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Double,
         disposition: Disposition::Wired,
     },
+    // The scheduler reads this global integer before searching, including
+    // specs compiled before an override (service/worker/scheduler/spec.go:304-311 @ v1.32.0).
+    KeySpec {
+        key: "scheduler.specMaxIterations",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
     // Shutdown poll cancellation is a matching/runtime liveness policy. The
     // v1.31.0 default is false; the task-queue corpus enables it per test.
     KeySpec {
@@ -301,6 +324,11 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     KeySpec {
         key: "matching.autoEnableV2",
         value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "matching.longPollExpirationInterval",
+        value_type: ValueType::TaskQueueDuration,
         disposition: Disposition::Wired,
     },
     // Worker Deployment admission and drainage are runtime-registry policy. The
@@ -613,7 +641,11 @@ impl ConformanceOverrides {
             Disposition::Wired => {}
         }
         let got = value.value_type();
-        if got != spec.value_type {
+        let matches_type = match spec.value_type {
+            ValueType::TaskQueueDuration => matches!(got, ValueType::Duration | ValueType::Json),
+            expected => got == expected,
+        };
+        if !matches_type {
             return Err(OverrideError::TypeMismatch {
                 key: key.to_string(),
                 expected: spec.value_type,
@@ -836,6 +868,25 @@ mod tests {
     }
 
     #[test]
+    fn standalone_limits_and_metrics_use_the_fork_scalar_types() {
+        let overrides = ConformanceOverrides::default();
+        overrides
+            .set("chasm.maxlinkspercomponent", OverrideValue::Int(2))
+            .unwrap();
+        overrides
+            .set("metrics.breakdownbytaskqueue", OverrideValue::Bool(false))
+            .unwrap();
+        assert_eq!(overrides.get_i64("chasm.maxLinksPerComponent"), Some(2));
+        assert_eq!(
+            overrides.get_bool("metrics.breakdownByTaskQueue"),
+            Some(false)
+        );
+        overrides.reset();
+        assert_eq!(overrides.get_i64("chasm.maxLinksPerComponent"), None);
+        assert_eq!(overrides.get_bool("metrics.breakdownByTaskQueue"), None);
+    }
+
+    #[test]
     fn authorization_bool_keys_follow_registry_lifecycle() {
         // Feature: authorization-foundation, Property 7: all four live auth
         // gates share the same typed set/clear/reset semantics (Requirement 9).
@@ -858,6 +909,33 @@ mod tests {
         for key in AUTH_BOOL_KEYS {
             assert_eq!(overrides.get_bool(key), None);
         }
+    }
+
+    #[test]
+    fn task_poll_duration_accepts_scalar_and_constrained_values() {
+        let registry = ConformanceOverrides::default();
+        let key = "matching.longPollExpirationInterval";
+        let timeout = Duration::from_secs(10);
+        registry
+            .set(
+                "matching.longpollexpirationinterval",
+                OverrideValue::Duration(timeout),
+            )
+            .unwrap();
+        assert_eq!(registry.get_duration(key), Some(timeout));
+        assert!(matches!(
+            registry.set(key, OverrideValue::Int(10)),
+            Err(OverrideError::TypeMismatch { .. })
+        ));
+        assert_eq!(registry.get_duration(key), Some(timeout));
+        let scoped = r#"[{"Constraints":{"Namespace":"ns"},"Value":10000000000}]"#;
+        registry
+            .set(key, OverrideValue::Json(scoped.into()))
+            .unwrap();
+        assert_eq!(registry.get_duration(key), None);
+        assert_eq!(registry.get_json(key).as_deref(), Some(scoped));
+        registry.clear(key);
+        assert_eq!(registry.get_json(key), None);
     }
 
     #[test]
@@ -999,6 +1077,9 @@ mod tests {
             ValueType::Bool => overrides.get_bool(spec.key).is_some(),
             ValueType::Text => overrides.get_str(spec.key).is_some(),
             ValueType::Duration => overrides.get_duration(spec.key).is_some(),
+            ValueType::TaskQueueDuration => {
+                overrides.get_duration(spec.key).is_some() || overrides.get_json(spec.key).is_some()
+            }
             ValueType::Json => overrides.get_json(spec.key).is_some(),
         })
     }
@@ -1114,7 +1195,13 @@ mod tests {
                         prop_assert!(matches!(result, Err(OverrideError::NotEnforced(_))));
                     }
                     Disposition::Wired => {
-                        if value.value_type() == spec.value_type {
+                        let accepted = match spec.value_type {
+                            ValueType::TaskQueueDuration => {
+                                matches!(value, OverrideValue::Duration(_) | OverrideValue::Json(_))
+                            }
+                            _ => value.value_type() == spec.value_type,
+                        };
+                        if accepted {
                             prop_assert!(result.is_ok());
                         } else {
                             prop_assert!(

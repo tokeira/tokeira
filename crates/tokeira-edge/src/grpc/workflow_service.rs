@@ -28,7 +28,7 @@ use tokeira_proto::{
 };
 use tokeira_runtime::{
     ScheduleError, TaskQueueConfigFieldPatch, TaskQueueConfigKey, TaskQueueConfigKind,
-    TaskQueueConfigMetadata, TaskQueueConfigPatch, compute_matching_times, compute_next_times,
+    TaskQueueConfigMetadata, TaskQueueConfigPatch, list_schedule_matching_times,
 };
 use tokeira_types::{NamespaceId, TaskQueueName, WorkerIdentity, WorkerTaskClass};
 
@@ -49,7 +49,7 @@ use crate::{
         translate,
     },
     translate::{batch, nexus, schedule, worker_heartbeat},
-    workflow_service::{WorkflowService, decode_json_task_token, query_task_namespace_id},
+    workflow_service::{ActivityReplyToken, WorkerReply, WorkflowService},
 };
 
 const DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED: &str =
@@ -134,8 +134,7 @@ pub struct WorkflowServiceGrpc {
     inner: WorkflowService,
     /// Optional standalone-activity bridge. Present only once `tokeirad` has
     /// constructed a CHASM engine and attached it via [`Self::with_chasm_activity`].
-    /// When absent, the `*ActivityExecution` RPCs answer `UNIMPLEMENTED` (deferred),
-    /// distinct from the per-namespace enable gate the bridge itself enforces.
+    /// Workflow-scoped operator requests are independent of this bridge.
     chasm_activity: Option<Arc<crate::chasm_activity::ActivityBridge>>,
     peer_channels: Arc<super::peer_transport::PeerChannels>,
 }
@@ -193,14 +192,9 @@ impl WorkflowServiceGrpc {
     async fn workflow_reply_client(
         &self,
         headers: &http::HeaderMap,
-        namespace: &str,
-        task_token: &[u8],
-        action: Action,
+        reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
     ) -> Result<Option<WorkflowServiceClient<PeerChannel>>, Status> {
-        let RouteTarget::Remote { target } = self
-            .inner
-            .workflow_task_reply_route(headers, namespace, task_token, action)
-            .await?
+        let RouteTarget::Remote { target } = self.inner.workflow_task_reply_route(reply).await?
         else {
             return Ok(None);
         };
@@ -280,6 +274,52 @@ impl WorkflowServiceGrpc {
         self.chasm_activity
             .as_ref()
             .is_some_and(|bridge| bridge.is_enabled())
+    }
+
+    // Namespace admission precedes the two standalone gates. Only a workflow
+    // target can reach validation, even when the bridge is absent
+    // (chasm/lib/activity/frontend.go:41-43,454-461,489-496,519-526,549-556 @ v1.32.0).
+    async fn admit_activity_operator(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        workflow_id: &str,
+        action: Action,
+    ) -> Result<crate::interceptors::EdgeContext, Status> {
+        let ctx = self
+            .inner
+            .admit_request(headers, Some(namespace), action, false)
+            .await?;
+        if workflow_id.is_empty() {
+            return Err(Status::unimplemented(
+                if self.standalone_activities_enabled() {
+                    "Standalone activity operator commands are disabled"
+                } else {
+                    "Standalone activity is disabled"
+                },
+            ));
+        }
+        Ok(ctx)
+    }
+
+    // Empty ids are generated here only. The legacy pause must preserve an
+    // empty wire id, independent of the request context used for tracing
+    // (chasm/lib/activity/validator.go:508-531,723-742,760-780,788-821 @ v1.32.0).
+    fn validate_activity_execution_request(
+        &self,
+        request_id: &mut String,
+        activity_id: &str,
+        identity: &str,
+        run_id: &str,
+    ) -> Result<(), Status> {
+        if request_id.is_empty() {
+            *request_id = self.inner.identities().next_uuid().to_string();
+        }
+        let limit = translate::MAX_ID_LENGTH_LIMIT;
+        validate_sa_request_metadata(true, limit, request_id, "")?;
+        validate_sa_activity_id(activity_id, limit)?;
+        validate_sa_request_metadata(true, limit, "", identity)?;
+        validate_sa_run_id(run_id)
     }
 
     /// v1.31.0's request checks of an activity response by ID, in its order: an
@@ -365,63 +405,18 @@ impl WorkflowServiceGrpc {
             .map_err(namespace_resolution_status)
     }
 
-    // Reject unreadable bytes before a payload limit can redirect the reply
-    // to RespondActivityTaskFailed. Both routes still authorize the original
-    // bytes, including when standalone activities are disabled
-    // (common/rpc/interceptor/namespace_validator.go:233-238,324-353 and
-    // service/frontend/workflow_handler.go:1445-1458 @ v1.32.0).
-    fn activity_task_bridge(
-        &self,
-        task_token: &[u8],
-    ) -> Result<Option<&crate::chasm_activity::ActivityBridge>, Status> {
-        if let Some(bridge) = self.chasm_activity.as_deref()
-            && bridge.owns_task_token(task_token)
-        {
-            return Ok(Some(bridge));
-        }
-        decode_json_task_token::<tokeira_types::ActivityTaskToken>(task_token)?;
-        Ok(None)
-    }
-
-    /// RespondActivityTaskFailed's routing: a standalone activity's token goes
-    /// to the CHASM bridge, a workflow activity's through translation to
-    /// `WorkflowService`. The payload limits reuse it to fail an activity whose
-    /// completion, cancellation or heartbeat is over the blob size limit, so
-    /// that call is admitted as RespondActivityTaskFailed
-    /// (`payload-admission-limits` criterion 2.5).
-    ///
-    /// `non_application_failure` is the caller's verdict on the worker's own
-    /// failure ([`translate::is_non_application_failure`]), raised once the
-    /// token is admitted, followed by the identity's length
-    /// (`service/frontend/workflow_handler.go:1791-1797 @ v1.31.0`). A caller
-    /// failing the activity with a server failure passes `false`.
+    // A size violation changes the outcome recorded by history, never the API
+    // authorized on entry (service/frontend/workflow_handler.go:1463-1485,
+    // 1663-1686,2079-2102 @ v1.32.0). The synthetic failure needs no wire token.
     async fn fail_activity_task(
         &self,
-        bridge: Option<&crate::chasm_activity::ActivityBridge>,
+        reply: WorkerReply<ActivityReplyToken<'_>>,
         headers: &http::HeaderMap,
         req: workflowservice::RespondActivityTaskFailedRequest,
         non_application_failure: bool,
     ) -> Result<(), Status> {
-        if let Some(bridge) = bridge {
-            let context = self
-                .inner
-                .admit_worker_request(
-                    headers,
-                    Some(&req.namespace),
-                    Action::RespondActivityTaskFailed,
-                    false,
-                )
-                .await?;
-            let provenance = self
-                .inner
-                .authorize_standalone_task_token(
-                    &context,
-                    Action::RespondActivityTaskFailed,
-                    &req.task_token,
-                )
-                .await?;
-            let namespace_id = context.namespace_id()?.0.to_string();
-            bridge.admit_failure_token(&req.task_token, &namespace_id)?;
+        if let Some((bridge, token, namespace_id)) = reply.standalone()? {
+            bridge.admit_failure_token(token, &namespace_id)?;
             if non_application_failure {
                 return Err(Status::invalid_argument(
                     translate::FAILURE_MUST_HAVE_APPLICATION_FAILURE_INFO,
@@ -440,13 +435,10 @@ impl WorkflowServiceGrpc {
                 .as_ref()
                 .map(|f| f.encode_to_vec())
                 .unwrap_or_default();
-            let heartbeat_details = req
-                .last_heartbeat_details
-                .map(|p| p.encode_to_vec())
-                .unwrap_or_default();
+            let heartbeat_details = req.last_heartbeat_details.map(|p| p.encode_to_vec());
             bridge
-                .respond_activity_task_failed(
-                    &req.task_token,
+                .respond_activity_task_failed_decoded(
+                    token,
                     &namespace_id,
                     failure,
                     failure_payload,
@@ -454,9 +446,7 @@ impl WorkflowServiceGrpc {
                     req.identity,
                 )
                 .await?;
-            self.inner
-                .delete_consumed_task_provenance(provenance, Action::RespondActivityTaskFailed)
-                .await;
+            self.inner.finish_standalone_reply(reply).await;
             return Ok(());
         }
         let mut edge_req =
@@ -464,7 +454,7 @@ impl WorkflowServiceGrpc {
         edge_req.non_application_failure = non_application_failure;
         let _edge_resp = self
             .inner
-            .respond_activity_task_failed(headers, edge_req)
+            .respond_activity_task_failed_admitted(headers, reply, edge_req)
             .await?;
         Ok(())
     }
@@ -500,10 +490,7 @@ impl WorkflowServiceGrpc {
                 .as_ref()
                 .map(|f| f.encode_to_vec())
                 .unwrap_or_default();
-            let heartbeat_details = req
-                .last_heartbeat_details
-                .map(|p| p.encode_to_vec())
-                .unwrap_or_default();
+            let heartbeat_details = req.last_heartbeat_details.map(|p| p.encode_to_vec());
             bridge
                 .fail_by_id(
                     &namespace_id.0.to_string(),
@@ -526,14 +513,9 @@ impl WorkflowServiceGrpc {
         Ok(())
     }
 
-    /// Build a CHASM [`tokeira_chasm::ExecutionKey`] for a standalone-activity
-    /// cancel/terminate/delete operation.
-    ///
-    /// MVP deviation: the public proto allows an empty `run_id` to mean "the
-    /// latest run", but the CHASM bridge addresses an execution by its exact key
-    /// and no latest-run index exists yet. An empty `run_id` is therefore
-    /// rejected with `INVALID_ARGUMENT` rather than silently targeting the wrong
-    /// run; clients pass the `run_id` returned by `StartActivityExecution`.
+    /// An explicit run ID always targets that execution. With no run ID, use the
+    /// authoritative pointer, which can still name a closed run until reuse or
+    /// deletion (`service/history/api/consistency_checker.go:187-198,236-269 @ v1.32.0`).
     async fn activity_execution_key(
         &self,
         bridge: &crate::chasm_activity::ActivityBridge,
@@ -546,10 +528,8 @@ impl WorkflowServiceGrpc {
         bridge.ensure_enabled()?;
         let namespace_id = self.resolve_namespace_id(namespace).await?;
         let resolved_run_id = if run_id.is_empty() {
-            // Bare-id request: resolve the current run via the authoritative
-            // current-run pointer (`activity-executions-first-class` Req 1). No current
-            // run names the activity id in a NotFound, mirroring v1.31.0's
-            // `frontend.go` (the message already lands via `map_activity_not_found`).
+            // No component lookup follows a missing pointer, so preserve the same
+            // ID-specific error here (service/history/chasm_engine.go:1342-1355 @ v1.32.0).
             match bridge
                 .current_run(&namespace_id.0.to_string(), &activity_id)
                 .await?
@@ -621,6 +601,27 @@ fn proto_timestamp_to_time(value: &prost_types::Timestamp) -> Option<OffsetDateT
         .map(|time| deadline_after(time, time::Duration::nanoseconds(i64::from(value.nanos))))
 }
 
+// The proposed run id is discarded on reuse (chasm/lib/activity/handler.go:166-179 @ v1.32.0).
+fn activity_start_response(
+    namespace: String,
+    outcome: crate::chasm_activity::StartActivityOutcome,
+) -> workflowservice::StartActivityExecutionResponse {
+    let key = outcome.reference.execution_key;
+    workflowservice::StartActivityExecutionResponse {
+        link: Some(tokeira_proto::common::Link {
+            variant: Some(tokeira_proto::common::link::Variant::Activity(
+                tokeira_proto::common::link::Activity {
+                    namespace,
+                    activity_id: key.business_id,
+                    run_id: key.run_id.clone(),
+                },
+            )),
+        }),
+        run_id: key.run_id,
+        started: outcome.started,
+    }
+}
+
 /// Build a `PollActivityTaskQueueResponse` for a standalone-activity task served
 /// from the CHASM bridge. Only the fields meaningful for a standalone activity are
 /// populated; `activity_run_id` carries the run id (field 20, "only set for
@@ -640,6 +641,9 @@ fn chasm_activity_poll_response(
         input: tokeira_proto::common::Payloads::decode(task.input.as_slice()).ok(),
         attempt: task.attempt,
         activity_run_id: task.run_id,
+        // Poll echoes the effective policy, including defaults fixed at start
+        // (chasm/lib/activity/activity.go:331-339 and service/frontend/workflow_handler.go:1428 @ v1.32.0).
+        retry_policy: decode_echo(&task.retry_policy),
         // Timeouts / priority / header / times the worker needs to honor the task,
         // echoed verbatim from the started activity (`standalone_activity_test.go:322-329`).
         schedule_to_close_timeout: nanos_to_proto_duration(task.schedule_to_close_nanos),
@@ -881,6 +885,15 @@ fn chasm_activity_info(
         // echoed on a CANCEL_REQUESTED describe (`standalone_activity_test.go:1313`).
         canceled_reason: description.cancel_reason.clone(),
         state_transition_count: description.execution_vt.transition_count,
+        // None of these fields depends on the payload opt-ins
+        // (chasm/lib/activity/activity.go:1853-1854,1872-1873 @ v1.32.0).
+        state_size_bytes: description.state_size_bytes,
+        total_heartbeat_count: description.total_heartbeat_count,
+        links: description
+            .links
+            .iter()
+            .filter_map(|bytes| decode_echo(bytes))
+            .collect(),
         last_worker_identity: description.worker_identity.clone(),
         current_retry_interval: waiting
             .then(|| nanos_to_proto_duration(description.current_retry_interval_nanos))
@@ -978,6 +991,23 @@ fn validate_sa_reason(enabled: bool, reason: &str, operation: &str) -> Result<()
         return Err(Status::invalid_argument("reason exceeds length limit"));
     }
     Ok(())
+}
+
+// Jitter is capped before history chooses a dispatch time
+// (chasm/lib/activity/validator.go:823-828 @ v1.32.0).
+fn operator_jitter(
+    jitter: Option<prost_types::Duration>,
+) -> Result<Option<prost_types::Duration>, Status> {
+    jitter
+        .map(|value| {
+            translate::validate_and_cap_proto_duration(Some(&value))
+                .map(|d| prost_types::Duration {
+                    seconds: d.whole_seconds(),
+                    nanos: d.subsec_nanoseconds(),
+                })
+                .map_err(|error| Status::invalid_argument(format!("invalid jitter: {error}")))
+        })
+        .transpose()
 }
 
 /// Run the shared activity-id + run-id validators for a standalone-activity request,
@@ -1312,24 +1342,23 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
 
     async fn respond_workflow_task_completed(
         &self,
-        request: Request<workflowservice::RespondWorkflowTaskCompletedRequest>,
+        mut request: Request<workflowservice::RespondWorkflowTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondWorkflowTaskCompletedResponse>, Status> {
-        decode_json_task_token::<tokeira_types::WorkflowTaskToken>(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
-        translate::validate_identity_length(&request.get_ref().identity)
-            .map_err(proto_conversion_status)?;
-        // Temporal forwards the original completion/failure to its history
-        // owner (service/frontend/workflow_handler.go @ v1.31.0). Keep this
-        // transport decision before owner-local queries and update hydration.
-        if let Some(mut client) = self
-            .workflow_reply_client(
+        let req = request.get_mut();
+        let reply = self
+            .inner
+            .admit_workflow_reply(
                 &headers,
-                &request.get_ref().namespace,
-                &request.get_ref().task_token,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
                 Action::RespondWorkflowTaskCompleted,
             )
-            .await?
-        {
+            .await?;
+        translate::validate_identity_length(&req.identity).map_err(proto_conversion_status)?;
+        // Owner-local queries and updates must see the original wire request.
+        if let Some(mut client) = self.workflow_reply_client(&headers, &reply).await? {
+            request.get_mut().task_token = reply.into_task_token();
             return client
                 .respond_workflow_task_completed(Self::forwarded_workflow_reply(request))
                 .await
@@ -1351,7 +1380,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         );
         let edge_resp = self
             .inner
-            .respond_workflow_task_completed(&headers, edge_req)
+            .respond_workflow_task_completed_admitted(&headers, reply, edge_req)
             .await?;
         debug!("respond_workflow_task_completed success");
         Ok(Response::new(translate::completed_response_to_proto(
@@ -1374,7 +1403,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         match edge_resp {
             Ok(resp) => {
                 debug!("describe_workflow_execution success");
-                Ok(Response::new(translate::describe_response_to_proto(resp)))
+                Ok(Response::new(translate::describe_response_to_proto_at(
+                    resp,
+                    self.inner.clock().now(),
+                )))
             }
             Err(e) => {
                 debug!(error = %e, "describe_workflow_execution failed");
@@ -1431,18 +1463,19 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .admit_activity_task_queue_poll(&headers, &edge_req)
             .await?;
         // Answer empty at once when the caller's deadline leaves no more than the tail
-        // room, after admission (service/frontend/workflow_handler.go:1313-1315
-        // @ v1.31.0). With standalone activities on, standalone availability and
+        // room, after admission (service/frontend/workflow_handler.go:1367-1369
+        // @ v1.32.0). With standalone activities on, standalone availability and
         // workflow offers share this deadline, so the poll's first jitter is drawn
         // here (`pollTask`, `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
         // With them off, this deadline decides only the answer below, and the
         // workflow-activity poll draws again for its own wait. Either way, a task the
         // poll is handed and then discards draws again for the wait that follows.
         let entered = tokio::time::Instant::now();
+        let poll_cap = crate::long_poll::activity_poll_cap(&edge_req);
         let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
             edge_req.caller_deadline,
             entered,
-            self.inner.long_polls().task_poll_timeout(edge_req.timeout),
+            self.inner.long_polls().task_poll_timeout(poll_cap()),
         ) else {
             return Ok(Response::new(
                 workflowservice::PollActivityTaskQueueResponse::default(),
@@ -1505,6 +1538,21 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             }
         };
 
+        // Matching can replay an already committed start. Only an original
+        // start contributes a sample (service/history/api/recordactivitytaskstarted/api.go:261-282 @ v1.32.0).
+        if let Some(task) = &edge_resp
+            && !task.replayed
+            && let (Some(started), Some(dispatch)) = (
+                task.started_time,
+                task.current_attempt_scheduled_time.or(task.scheduled_time),
+            )
+        {
+            tokeira_runtime::record_activity_pickup(
+                &req.namespace,
+                &task_queue,
+                (started - dispatch).try_into().unwrap_or_default(),
+            );
+        }
         let has_task = edge_resp.is_some();
         debug!(has_task, "poll_activity_task_queue response");
         Ok(Response::new(match edge_resp {
@@ -1517,20 +1565,28 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCompletedResponse>, Status> {
-        let bridge = self.activity_task_bridge(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        let reply = self
+            .inner
+            .admit_activity_reply(
+                &headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RespondActivityTaskCompleted,
+                self.chasm_activity.as_deref(),
+            )
+            .await?;
         // `payload-admission-limits` criterion 2.5.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.result.as_ref()),
             "RespondActivityTaskCompleted",
         ) {
             self.fail_activity_task(
-                bridge,
+                reply,
                 &headers,
                 workflowservice::RespondActivityTaskFailedRequest {
                     namespace: req.namespace,
-                    task_token: req.task_token,
                     failure: Some(payload_limits::server_failure(
                         payload_limits::COMPLETE_RESULT_EXCEEDS_LIMIT,
                     )),
@@ -1544,40 +1600,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 translate::respond_activity_completed_to_proto(),
             ));
         }
-        if let Some(bridge) = bridge {
-            let context = self
-                .inner
-                .admit_worker_request(
-                    &headers,
-                    Some(&req.namespace),
-                    Action::RespondActivityTaskCompleted,
-                    false,
-                )
-                .await?;
-            let provenance = self
-                .inner
-                .authorize_standalone_task_token(
-                    &context,
-                    Action::RespondActivityTaskCompleted,
-                    &req.task_token,
-                )
-                .await?;
-            // service/frontend/workflow_handler.go:1599-1601 @ v1.31.0.
+        if let Some((bridge, token, namespace_id)) = reply.standalone()? {
+            // service/frontend/workflow_handler.go:1656-1658 @ v1.32.0.
             translate::validate_identity_length(&req.identity).map_err(proto_conversion_status)?;
-            let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
             let result = req.result.map(|p| p.encode_to_vec()).unwrap_or_default();
             bridge
-                .respond_activity_task_completed(
-                    &req.task_token,
-                    &namespace_id.0.to_string(),
-                    result,
-                    req.identity,
-                )
+                .respond_activity_task_completed_decoded(token, &namespace_id, result, req.identity)
                 .await?;
             debug!("respond_activity_task_completed (standalone) success");
-            self.inner
-                .delete_consumed_task_provenance(provenance, Action::RespondActivityTaskCompleted)
-                .await;
+            self.inner.finish_standalone_reply(reply).await;
             return Ok(Response::new(
                 translate::respond_activity_completed_to_proto(),
             ));
@@ -1587,7 +1618,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         debug!("respond_activity_task_completed");
         let _edge_resp = self
             .inner
-            .respond_activity_task_completed(&headers, edge_req)
+            .respond_activity_task_completed_admitted(&headers, reply, edge_req)
             .await?;
         debug!("respond_activity_task_completed success");
         Ok(Response::new(
@@ -1599,12 +1630,21 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskFailedRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskFailedResponse>, Status> {
-        let bridge = self.activity_task_bridge(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
         let mut req = request.into_inner();
+        let reply = self
+            .inner
+            .admit_activity_reply(
+                &headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RespondActivityTaskFailed,
+                self.chasm_activity.as_deref(),
+            )
+            .await?;
         // Judged on the failure the worker sent, before an oversized one is
         // replaced below by a server failure
-        // (`service/frontend/workflow_handler.go:1791-1838 @ v1.31.0`).
+        // (`service/frontend/workflow_handler.go:1851-1867 @ v1.32.0`).
         let non_application_failure = translate::is_non_application_failure(req.failure.as_ref());
         // `payload-admission-limits` criteria 2.6 and 2.8.
         let failures = payload_limits::limit_activity_failure(
@@ -1612,8 +1652,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &mut req.failure,
             "RespondActivityTaskFailed",
         );
-        self.fail_activity_task(bridge, &headers, req, non_application_failure)
+        let checkpoint = req
+            .last_heartbeat_details
+            .as_ref()
+            .map(|details| (req.namespace.clone(), details.encoded_len()));
+        self.fail_activity_task(reply, &headers, req, non_application_failure)
             .await?;
+        if let Some((namespace, size)) = checkpoint {
+            tokeira_runtime::record_activity_heartbeat(&namespace, size);
+        }
         Ok(Response::new(
             workflowservice::RespondActivityTaskFailedResponse { failures },
         ))
@@ -1623,20 +1670,28 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RecordActivityTaskHeartbeatRequest>,
     ) -> Result<Response<workflowservice::RecordActivityTaskHeartbeatResponse>, Status> {
-        let bridge = self.activity_task_bridge(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        let reply = self
+            .inner
+            .admit_activity_reply(
+                &headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RecordActivityTaskHeartbeat,
+                self.chasm_activity.as_deref(),
+            )
+            .await?;
         // `payload-admission-limits` criterion 2.7.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.details.as_ref()),
             "RecordActivityTaskHeartbeat",
         ) {
             self.fail_activity_task(
-                bridge,
+                reply,
                 &headers,
                 workflowservice::RespondActivityTaskFailedRequest {
                     namespace: req.namespace,
-                    task_token: req.task_token,
                     failure: Some(payload_limits::server_failure(
                         payload_limits::HEARTBEAT_DETAILS_EXCEED_LIMIT,
                     )),
@@ -1653,28 +1708,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 },
             ));
         }
-        if let Some(bridge) = bridge {
-            let context = self
-                .inner
-                .admit_worker_request(
-                    &headers,
-                    Some(&req.namespace),
-                    Action::RecordActivityTaskHeartbeat,
-                    false,
-                )
-                .await?;
-            self.inner
-                .authorize_standalone_task_token(
-                    &context,
-                    Action::RecordActivityTaskHeartbeat,
-                    &req.task_token,
-                )
-                .await?;
-            let namespace_id = context.namespace_id()?.0.to_string();
+        let size = payload_limits::encoded_size(req.details.as_ref());
+        if let Some((bridge, token, namespace_id)) = reply.standalone()? {
             let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
             let cancel_requested = bridge
-                .record_heartbeat(&req.task_token, &namespace_id, details)
+                .record_heartbeat_decoded(token, &namespace_id, details)
                 .await?;
+            tokeira_runtime::record_activity_heartbeat(&req.namespace, size);
             return Ok(Response::new(
                 workflowservice::RecordActivityTaskHeartbeatResponse {
                     cancel_requested,
@@ -1682,11 +1722,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 },
             ));
         }
+        let namespace = req.namespace.clone();
         let edge_req = translate::record_heartbeat_to_edge(req).map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
-            .record_activity_task_heartbeat(&headers, edge_req)
+            .record_activity_task_heartbeat_admitted(&headers, reply, edge_req)
             .await?;
+        tokeira_runtime::record_activity_heartbeat(&namespace, size);
         Ok(Response::new(translate::record_heartbeat_to_proto(
             edge_resp,
         )))
@@ -1983,22 +2025,22 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     }
     async fn respond_workflow_task_failed(
         &self,
-        request: Request<workflowservice::RespondWorkflowTaskFailedRequest>,
+        mut request: Request<workflowservice::RespondWorkflowTaskFailedRequest>,
     ) -> Result<Response<workflowservice::RespondWorkflowTaskFailedResponse>, Status> {
-        decode_json_task_token::<tokeira_types::WorkflowTaskToken>(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
-        // Temporal forwards the original completion/failure to its history
-        // owner (service/frontend/workflow_handler.go @ v1.31.0). Keep this
-        // transport decision before owner-local queries and update hydration.
-        if let Some(mut client) = self
-            .workflow_reply_client(
+        let req = request.get_mut();
+        let reply = self
+            .inner
+            .admit_workflow_reply(
                 &headers,
-                &request.get_ref().namespace,
-                &request.get_ref().task_token,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
                 Action::RespondWorkflowTaskFailed,
             )
-            .await?
-        {
+            .await?;
+        // Owner-local queries and updates must see the original wire request.
+        if let Some(mut client) = self.workflow_reply_client(&headers, &reply).await? {
+            request.get_mut().task_token = reply.into_task_token();
             return client
                 .respond_workflow_task_failed(Self::forwarded_workflow_reply(request))
                 .await
@@ -2019,10 +2061,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .map(tokeira_proto::conversions::common::failure_to_payload);
         debug!(cause = req.cause, "respond_workflow_task_failed");
         self.inner
-            .respond_workflow_task_failed(
+            .respond_workflow_task_failed_admitted(
                 &headers,
-                req.namespace,
-                req.task_token,
+                reply,
                 failure_cause,
                 failure_details,
                 req.identity,
@@ -2070,6 +2111,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         // Empty workflow id discriminates a standalone activity, as on the other
         // by-id RPCs (`workflow_handler.go:1671 @ v1.31.0`).
+        let size = payload_limits::encoded_size(req.details.as_ref());
         if let Some(bridge) = &self.chasm_activity
             && req.workflow_id.is_empty()
         {
@@ -2091,6 +2133,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     details,
                 )
                 .await?;
+            tokeira_runtime::record_activity_heartbeat(&req.namespace, size);
             return Ok(Response::new(
                 workflowservice::RecordActivityTaskHeartbeatByIdResponse {
                     cancel_requested,
@@ -2098,12 +2141,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 },
             ));
         }
+        let namespace = req.namespace.clone();
         let edge_req = translate::record_activity_heartbeat_by_id_to_edge(req)
             .map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
             .record_activity_task_heartbeat_by_id(&headers, edge_req)
             .await?;
+        tokeira_runtime::record_activity_heartbeat(&namespace, size);
         Ok(Response::new(
             translate::record_activity_heartbeat_by_id_to_proto(edge_resp),
         ))
@@ -2195,7 +2240,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &mut req.failure,
             "RespondActivityTaskFailedById",
         );
+        let checkpoint = req
+            .last_heartbeat_details
+            .as_ref()
+            .map(|details| (req.namespace.clone(), details.encoded_len()));
         self.fail_activity_task_by_id(&headers, req).await?;
+        if let Some((namespace, size)) = checkpoint {
+            tokeira_runtime::record_activity_heartbeat(&namespace, size);
+        }
         Ok(Response::new(
             workflowservice::RespondActivityTaskFailedByIdResponse { failures },
         ))
@@ -2204,20 +2256,28 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskCanceledRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCanceledResponse>, Status> {
-        let bridge = self.activity_task_bridge(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        let reply = self
+            .inner
+            .admit_activity_reply(
+                &headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RespondActivityTaskCanceled,
+                self.chasm_activity.as_deref(),
+            )
+            .await?;
         // `payload-admission-limits` criterion 2.5.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.details.as_ref()),
             "RespondActivityTaskCanceled",
         ) {
             self.fail_activity_task(
-                bridge,
+                reply,
                 &headers,
                 workflowservice::RespondActivityTaskFailedRequest {
                     namespace: req.namespace,
-                    task_token: req.task_token,
                     failure: Some(payload_limits::server_failure(
                         payload_limits::CANCEL_DETAILS_EXCEED_LIMIT,
                     )),
@@ -2231,38 +2291,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 translate::respond_activity_canceled_to_proto(),
             ));
         }
-        if let Some(bridge) = bridge {
-            let context = self
-                .inner
-                .admit_worker_request(
-                    &headers,
-                    Some(&req.namespace),
-                    Action::RespondActivityTaskCanceled,
-                    false,
-                )
-                .await?;
-            let provenance = self
-                .inner
-                .authorize_standalone_task_token(
-                    &context,
-                    Action::RespondActivityTaskCanceled,
-                    &req.task_token,
-                )
-                .await?;
-            // service/frontend/workflow_handler.go:2008-2010 @ v1.31.0.
+        if let Some((bridge, token, namespace_id)) = reply.standalone()? {
+            // service/frontend/workflow_handler.go:2072-2074 @ v1.32.0.
             translate::validate_identity_length(&req.identity).map_err(proto_conversion_status)?;
-            let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
             let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
             bridge
-                .respond_activity_task_canceled(
-                    &req.task_token,
-                    &namespace_id.0.to_string(),
-                    details,
-                )
+                .respond_activity_task_canceled_decoded(token, &namespace_id, details)
                 .await?;
-            self.inner
-                .delete_consumed_task_provenance(provenance, Action::RespondActivityTaskCanceled)
-                .await;
+            self.inner.finish_standalone_reply(reply).await;
             return Ok(Response::new(
                 translate::respond_activity_canceled_to_proto(),
             ));
@@ -2271,7 +2307,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             translate::respond_activity_canceled_to_edge(req).map_err(proto_conversion_status)?;
         let _edge_resp = self
             .inner
-            .respond_activity_task_canceled(&headers, edge_req)
+            .respond_activity_task_canceled_admitted(&headers, reply, edge_req)
             .await?;
         Ok(Response::new(
             translate::respond_activity_canceled_to_proto(),
@@ -2466,9 +2502,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondQueryTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondQueryTaskCompletedResponse>, Status> {
-        query_task_namespace_id(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        let reply = self
+            .inner
+            .admit_query_reply(&headers, &req.namespace, req.task_token)
+            .await?;
         // A result over the blob size limit is delivered as a failed result
         // and the call succeeds (`workflow_handler.go:2914-2934 @ v1.31.0`;
         // `workflow-task-command-limits` criterion 2.11).
@@ -2504,7 +2543,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             }
         };
         self.inner
-            .respond_query_task_completed(&headers, req.namespace, req.task_token, result)
+            .respond_query_task_completed_admitted(&headers, reply, result)
             .await?;
         Ok(Response::new(
             workflowservice::RespondQueryTaskCompletedResponse {},
@@ -2790,8 +2829,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let mut entry = store
             .describe(namespace_id, &schedule_id)
             .map_err(schedule_error_status)?;
-        entry.info.future_action_times =
-            compute_next_times(&entry.spec, self.inner.clock().now(), 10, &schedule_id);
+        entry.info.future_action_times = entry.future_action_times(self.inner.clock().now(), 10);
         entry.info.running_workflows = self
             .inner
             .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
@@ -2879,15 +2917,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .as_ref()
             .and_then(proto_timestamp_to_time)
             .unwrap_or(start);
-        // v1.31.0 repeatedly asks for the next time strictly after StartTime,
-        // while accepting a match equal to EndTime
-        // (`service/worker/scheduler/workflow.go:1119-1137 @ v1.31.0`).
-        let times = compute_matching_times(
-            &entry.spec,
-            start + time::Duration::nanoseconds(1),
-            end,
-            &schedule_id,
-        );
+        let times =
+            list_schedule_matching_times(&entry, start, end).map_err(schedule_error_status)?;
         Ok(Response::new(schedule::matching_times_response_to_proto(
             times,
         )))
@@ -2941,8 +2972,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             )
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         for entry in &mut entries {
-            entry.info.future_action_times =
-                compute_next_times(&entry.spec, now, 10, &entry.schedule_id);
+            entry.info.future_action_times = entry.future_action_times(now, 10);
         }
         // The list entry keeps the first five of these
         // (`schedule::SCHEDULE_LIST_ACTION_COUNT`).
@@ -3863,32 +3893,183 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             },
         ))
     }
-    // === Standalone activity operators — deferred to v132-standalone-activities spec ===
-    deferred_unary!(
-        pause_activity_execution,
-        PauseActivityExecutionRequest,
-        PauseActivityExecutionResponse,
-        "v132-standalone-activities"
-    );
-    deferred_unary!(
-        unpause_activity_execution,
-        UnpauseActivityExecutionRequest,
-        UnpauseActivityExecutionResponse,
-        "v132-standalone-activities"
-    );
-    deferred_unary!(
-        reset_activity_execution,
-        ResetActivityExecutionRequest,
-        ResetActivityExecutionResponse,
-        "v132-standalone-activities"
-    );
-    deferred_unary!(
-        update_activity_execution_options,
-        UpdateActivityExecutionOptionsRequest,
-        UpdateActivityExecutionOptionsResponse,
-        "v132-standalone-activities"
-    );
-    // === End Standalone activity operators block ===
+    // Only pause forwards a request id. Unpause forwards neither reset flag
+    // (chasm/lib/activity/handler.go:377-398,413-433,449-472,492-520 @ v1.32.0).
+    async fn pause_activity_execution(
+        &self,
+        request: Request<workflowservice::PauseActivityExecutionRequest>,
+    ) -> Result<Response<workflowservice::PauseActivityExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let mut req = request.into_inner();
+        let ctx = self
+            .admit_activity_operator(
+                &headers,
+                &req.namespace,
+                &req.workflow_id,
+                Action::PauseActivityExecution,
+            )
+            .await?;
+        self.validate_activity_execution_request(
+            &mut req.request_id,
+            &req.activity_id,
+            &req.identity,
+            &req.run_id,
+        )?;
+        validate_sa_reason(true, &req.reason, "PauseActivityExecution")?;
+        let legacy = workflowservice::PauseActivityRequest {
+            namespace: req.namespace,
+            identity: req.identity,
+            execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: req.workflow_id,
+                run_id: req.run_id,
+            }),
+            activity: Some(workflowservice::pause_activity_request::Activity::Id(
+                req.activity_id,
+            )),
+            reason: req.reason,
+            request_id: req.request_id,
+        };
+        let edge = translate::pause_activity_to_edge(legacy).map_err(proto_conversion_status)?;
+        self.inner.pause_activity_admitted(ctx, edge).await?;
+        Ok(Response::new(
+            workflowservice::PauseActivityExecutionResponse {},
+        ))
+    }
+
+    async fn unpause_activity_execution(
+        &self,
+        request: Request<workflowservice::UnpauseActivityExecutionRequest>,
+    ) -> Result<Response<workflowservice::UnpauseActivityExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let mut req = request.into_inner();
+        let ctx = self
+            .admit_activity_operator(
+                &headers,
+                &req.namespace,
+                &req.workflow_id,
+                Action::UnpauseActivityExecution,
+            )
+            .await?;
+        self.validate_activity_execution_request(
+            &mut req.request_id,
+            &req.activity_id,
+            &req.identity,
+            &req.run_id,
+        )?;
+
+        let legacy = workflowservice::UnpauseActivityRequest {
+            namespace: req.namespace,
+            identity: req.identity,
+            execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: req.workflow_id,
+                run_id: req.run_id,
+            }),
+            activity: Some(workflowservice::unpause_activity_request::Activity::Id(
+                req.activity_id,
+            )),
+            jitter: operator_jitter(req.jitter)?,
+            reset_attempts: false,
+            reset_heartbeat: false,
+        };
+        let edge = translate::unpause_activity_to_edge(legacy).map_err(proto_conversion_status)?;
+        self.inner.unpause_activity_admitted(ctx, edge).await?;
+        Ok(Response::new(
+            workflowservice::UnpauseActivityExecutionResponse {},
+        ))
+    }
+
+    async fn reset_activity_execution(
+        &self,
+        request: Request<workflowservice::ResetActivityExecutionRequest>,
+    ) -> Result<Response<workflowservice::ResetActivityExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let mut req = request.into_inner();
+        let ctx = self
+            .admit_activity_operator(
+                &headers,
+                &req.namespace,
+                &req.workflow_id,
+                Action::ResetActivityExecution,
+            )
+            .await?;
+        self.validate_activity_execution_request(
+            &mut req.request_id,
+            &req.activity_id,
+            &req.identity,
+            &req.run_id,
+        )?;
+
+        let legacy = workflowservice::ResetActivityRequest {
+            namespace: req.namespace,
+            identity: req.identity,
+            execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: req.workflow_id,
+                run_id: req.run_id,
+            }),
+            activity: Some(workflowservice::reset_activity_request::Activity::Id(
+                req.activity_id,
+            )),
+            jitter: operator_jitter(req.jitter)?,
+            reset_heartbeat: req.reset_heartbeat,
+            keep_paused: req.keep_paused,
+            restore_original_options: req.restore_original_options,
+        };
+        let edge = translate::reset_activity_to_edge(legacy).map_err(proto_conversion_status)?;
+        self.inner.reset_activity_admitted(ctx, edge).await?;
+        Ok(Response::new(
+            workflowservice::ResetActivityExecutionResponse {},
+        ))
+    }
+
+    async fn update_activity_execution_options(
+        &self,
+        request: Request<workflowservice::UpdateActivityExecutionOptionsRequest>,
+    ) -> Result<Response<workflowservice::UpdateActivityExecutionOptionsResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let mut req = request.into_inner();
+        let ctx = self
+            .admit_activity_operator(
+                &headers,
+                &req.namespace,
+                &req.workflow_id,
+                Action::UpdateActivityExecutionOptions,
+            )
+            .await?;
+        self.validate_activity_execution_request(
+            &mut req.request_id,
+            &req.activity_id,
+            &req.identity,
+            &req.run_id,
+        )?;
+        translate::validate_activity_execution_options(&mut req)
+            .map_err(proto_conversion_status)?;
+        let legacy = workflowservice::UpdateActivityOptionsRequest {
+            namespace: req.namespace,
+            identity: req.identity,
+            execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: req.workflow_id,
+                run_id: req.run_id,
+            }),
+            activity: Some(
+                workflowservice::update_activity_options_request::Activity::Id(req.activity_id),
+            ),
+            activity_options: req.activity_options,
+            update_mask: req.update_mask,
+            restore_original: req.restore_original,
+        };
+        let edge =
+            translate::update_activity_options_to_edge(legacy).map_err(proto_conversion_status)?;
+        let result = self
+            .inner
+            .update_activity_options_admitted(ctx, edge)
+            .await?;
+        Ok(Response::new(
+            workflowservice::UpdateActivityExecutionOptionsResponse {
+                activity_options: translate::update_activity_options_to_proto(result)
+                    .activity_options,
+            },
+        ))
+    }
 
     async fn poll_workflow_execution_time_skipping(
         &self,
@@ -4039,12 +4220,29 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             ));
         }
         let callbacks = activity_callback_specs(&req.completion_callbacks)?;
+        // Link shape is validated even when a conflict will drop these links
+        // (chasm/lib/activity/frontend.go:417-432 and chasm/lib/activity/validator.go:252-267 @ v1.32.0).
+        translate::validate_links(&req.links).map_err(proto_conversion_status)?;
+        let conflict = req.on_conflict_options.unwrap_or_default();
+        if conflict.attach_completion_callbacks && !conflict.attach_request_id {
+            return Err(Status::invalid_argument(
+                "on_conflict_options: attach_completion_callbacks requires attach_request_id to be set",
+            ));
+        }
+        if conflict.attach_request_id && callbacks.is_empty() && req.links.is_empty() {
+            return Err(Status::invalid_argument(
+                "on_conflict_options: attach_request_id requires at least one completion callback or link",
+            ));
+        }
         let policy = policy.map_err(proto_conversion_status)?;
         let run_id = self.inner.identities().next_uuid().to_string();
         let retry_policy = defaulted_retry_policy(req.retry_policy.as_ref());
         let (retry_initial, retry_coefficient, retry_maximum, retry_max_attempts) =
             retry_policy_fields(&retry_policy);
         let start = crate::chasm_activity::StartActivity {
+            links: req.links.iter().map(|link| link.encode_to_vec()).collect(),
+            attach_links: conflict.attach_links,
+            attach_callbacks: conflict.attach_completion_callbacks,
             start_delay_nanos,
             callbacks,
             version_target: None,
@@ -4087,13 +4285,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .unwrap_or_default(),
         };
         let outcome = bridge.start(start).await?;
-        Ok(Response::new(
-            workflowservice::StartActivityExecutionResponse {
-                run_id: outcome.reference.execution_key.run_id,
-                started: outcome.started,
-                link: None,
-            },
-        ))
+        Ok(Response::new(activity_start_response(
+            req.namespace,
+            outcome,
+        )))
     }
     async fn describe_activity_execution(
         &self,
@@ -4537,6 +4732,7 @@ mod tests {
     // RespondNexusTaskFailed error); exercising them is required for v1.31.0.
     #![allow(deprecated)]
 
+    mod schedule_search;
     mod standalone;
     mod worker_inventory;
 
@@ -7642,7 +7838,7 @@ mod tests {
                 },
             ))
             .await
-            .expect_err("malformed token must fail before scoped worker admission");
+            .expect_err("malformed token must fail before scoped provenance lookup");
         assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
         assert_eq!(malformed.message(), "Error deserializing task token.");
     }
@@ -9282,17 +9478,52 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn idle_task_polls_end_at_the_jittered_cap() {
         IDLE_POLLS_WAIT
-            .scope((), idle_task_polls_end_at_the_jittered_cap_body())
+            .scope(
+                (),
+                assert_idle_task_polls(&[
+                    (0.0, "70S", 60),
+                    (0.5, "70S", 55),
+                    (0.9, "70S", 51),
+                    (0.5, "30S", 29),
+                ]),
+            )
             .await;
     }
 
-    async fn idle_task_polls_end_at_the_jittered_cap_body() {
-        for (draw, timeout, waited) in [
-            (0.0, "70S", 60),
-            (0.5, "70S", 55),
-            (0.9, "70S", 51),
-            (0.5, "30S", 29),
-        ] {
+    #[cfg(feature = "conformance")]
+    #[tokio::test(start_paused = true)]
+    async fn matching_long_poll_override_applies_before_jitter() {
+        crate::conformance::overrides::install_registry_reads();
+        let registry = tokeira_conformance::overrides();
+        let key = "matching.longpollexpirationinterval";
+        IDLE_POLLS_WAIT
+            .scope((), async {
+                for (seconds, waited) in [(10, 10), (3, 3), (24, 22)] {
+                    registry
+                        .set(
+                            key,
+                            tokeira_conformance::OverrideValue::Duration(
+                                std::time::Duration::from_secs(seconds),
+                            ),
+                        )
+                        .unwrap();
+                    assert_idle_task_polls(&[(0.5, "90S", waited)]).await;
+                }
+                assert_idle_task_polls(&[(0.5, "15S", 14)]).await;
+                let scoped = r#"[{"Constraints":{"Namespace":"other"},"Value":1000000000},
+                              {"Constraints":{"Namespace":"default"},"Value":10000000000}]"#;
+                registry
+                    .set(key, tokeira_conformance::OverrideValue::Json(scoped.into()))
+                    .unwrap();
+                assert_idle_task_polls(&[(0.9, "90S", 10)]).await;
+                registry.clear(key);
+                assert_idle_task_polls(&[(0.5, "90S", 55)]).await;
+            })
+            .await;
+    }
+
+    async fn assert_idle_task_polls(cases: &[(f64, &str, u64)]) {
+        for &(draw, timeout, waited) in cases {
             let (grpc, _broker) = nexus_test_service_with_gate(
                 Arc::new(PollNoneRuntime),
                 crate::nexus_http::NexusHttpWaiterRegistry::default(),
@@ -9865,38 +10096,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn respond_nexus_task_completed_validates_operation_token_before_task_token() {
+    async fn nexus_operation_token_follows_decoding_and_precedes_task_field_checks() {
         let (grpc, _broker) = nexus_test_service(Arc::new(NexusRecordingRuntime::new(true)));
-        let operation_token = "long".repeat(2_000);
-        let error = grpc
-            .respond_nexus_task_completed(Request::new(
-                workflowservice::RespondNexusTaskCompletedRequest {
-                    namespace: "default".to_string(),
-                    task_token: b"not-protobuf".to_vec(),
-                    response: Some(nexus_v1::Response {
-                        variant: Some(nexus_v1::response::Variant::StartOperation(
-                            nexus_v1::StartOperationResponse {
-                                variant: Some(
-                                    nexus_v1::start_operation_response::Variant::AsyncSuccess(
-                                        nexus_v1::start_operation_response::Async {
-                                            operation_token,
-                                            ..Default::default()
-                                        },
+        let readable = NexusTaskToken {
+            task_queue: String::new(),
+            task_id: "task".into(),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
+        }
+        .encode()
+        .unwrap();
+        for (task_token, expected) in [
+            (b"not-protobuf".to_vec(), "Error deserializing task token."),
+            (
+                readable,
+                "operation token length exceeds allowed limit (8000/4096)",
+            ),
+        ] {
+            let operation_token = "long".repeat(2_000);
+            let error = grpc
+                .respond_nexus_task_completed(Request::new(
+                    workflowservice::RespondNexusTaskCompletedRequest {
+                        namespace: "default".to_string(),
+                        task_token,
+                        response: Some(nexus_v1::Response {
+                            variant: Some(nexus_v1::response::Variant::StartOperation(
+                                nexus_v1::StartOperationResponse {
+                                    variant: Some(
+                                        nexus_v1::start_operation_response::Variant::AsyncSuccess(
+                                            nexus_v1::start_operation_response::Async {
+                                                operation_token,
+                                                ..Default::default()
+                                            },
+                                        ),
                                     ),
-                                ),
-                            },
-                        )),
-                    }),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect_err("oversized operation token must be checked first");
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert_eq!(
-            error.message(),
-            "operation token length exceeds allowed limit (8000/4096)"
-        );
+                                },
+                            )),
+                        }),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect_err("combined invalid task and operation tokens");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(error.message(), expected);
+        }
     }
 
     #[tokio::test]

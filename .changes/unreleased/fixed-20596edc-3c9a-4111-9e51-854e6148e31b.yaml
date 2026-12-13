@@ -1,0 +1,5 @@
+kind: fixed
+body: StartBatchOperation checks visibility query syntax after selector and operation validation, including when the query contains only whitespace.
+time: 2026-12-13T13:54:21+00:00
+custom:
+    Slice: 20596edc-3c9a-4111-9e51-854e6148e31b

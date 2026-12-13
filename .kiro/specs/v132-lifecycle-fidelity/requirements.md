@@ -1299,19 +1299,17 @@ and `RespondNexusTaskFailed`
 
 #### Acceptance Criteria
 
-1. WHEN a reply names its namespace, THE edge SHALL authenticate and authorize
-   the caller, check the name length, read the task token and resolve the named
-   namespace in that order. Temporal checks the length before authorization and
-   reads the token before resolving the request namespace during state validation
-   (`service/frontend/fx.go:294-305` and
-   `common/rpc/interceptor/namespace_validator.go:111-137,202-217,233-257 @ v1.32.0`).
-   Tokeira checks length after authorization so a denied caller learns nothing
-   about the name. For example, a denied `RespondActivityTaskCompleted` naming
-   `payments` gets `PERMISSION_DENIED` even with unreadable bytes. An allowed
-   caller gets `INVALID_ARGUMENT` with "Error deserializing task token." for those
-   bytes or "Task token not set on request." for an empty token, even if
-   `payments` does not exist
-   (`common/rpc/interceptor/namespace_validator.go:38-40,324-353 @ v1.32.0`).
+1. WHEN a reply names its namespace, THE edge SHALL check the name length,
+   authenticate and authorize the caller, read the task token and resolve the
+   named namespace in that order (`service/frontend/fx.go:294-305` and
+   `common/rpc/interceptor/namespace_validator.go:37-40,111-137,202-217,233-257 @ v1.32.0`).
+   For example, a `RespondActivityTaskCompleted` with a 1,001-byte name gets
+   `INVALID_ARGUMENT` with "Namespace length exceeds limit." without calling
+   the authorizer. With the name `payments`, a denied caller gets
+   `PERMISSION_DENIED` even with unreadable bytes. An allowed caller gets
+   `INVALID_ARGUMENT` with "Error deserializing task token." for those bytes
+   or "Task token not set on request." for an empty token, even if `payments`
+   does not exist (`common/rpc/interceptor/namespace_validator.go:324-353 @ v1.32.0`).
 2. WHEN the namespace is empty, THE edge SHALL read the token first and authorize
    against the namespace it identifies. An empty or unreadable token fails before
    authorization (`common/rpc/interceptor/namespace_validator.go:111-155,324-353 @ v1.32.0`).
@@ -1332,6 +1330,107 @@ and `RespondNexusTaskFailed`
    of commands targeting other namespaces is separate
    (`common/authorization/interceptor.go:179-182,362-413 @ v1.32.0`).
 
+### Requirement 26: The cause of an oversized failure gets the full limit
+
+**User Story:** As a worker author, I want to see the same failure text that
+Temporal keeps, so I can diagnose a failed attempt from its recorded cause.
+
+#### Acceptance Criteria
+
+1. WHEN a workflow or standalone activity retries, THE runtime SHALL keep the
+   failure unchanged if its protobuf encoding is at most 4 KiB. Above 4 KiB it
+   SHALL store a server failure with message `Failure exceeds size limit.` and
+   `non_retryable` false. Its cause gets all 4 KiB. For example, a failure
+   containing only a 4,097-byte ASCII message keeps the first 4,096 bytes of
+   that message in the cause. The server failure adds its own bytes
+   (`service/history/workflow/mutable_state_impl.go:7111-7131`,
+   `chasm/lib/activity/activity.go:1374-1378,1396-1410`,
+   `common/dynamicconfig/constants.go:457-466` and `common/util.go:101 @ v1.32.0`).
+2. WHEN a worker reports a workflow task or activity task failure, by token or
+   by activity ID where supported, THE edge SHALL leave a failure of at most
+   2 MiB unchanged. Above 2 MiB it SHALL use the same server message with
+   `non_retryable` true and give the cause the full 512 KiB warning limit.
+   For example, an application failure of type `Boom` with only a 3 MiB ASCII
+   message keeps 524,272 message bytes in its cause
+   (`service/frontend/workflow_handler.go:1285-1302,1859-1860,1884-1900,1985-1986,2010-2026`,
+   `common/util.go:604-633` and `common/dynamicconfig/constants.go:387-396 @ v1.32.0`).
+3. WHEN forming the cause, THE server SHALL keep application or server
+   information with its `non_retryable` flag. It takes the application type
+   first, then charges eight bytes for application information or four for
+   server information. It takes the source, message and stack trace in order.
+   Each string keeps the longest UTF-8 prefix that fits the remaining bytes.
+   A nonempty prefix costs its byte length plus four. An empty prefix costs
+   nothing. Zero or fewer bytes yield empty text. All other fields except the
+   nested cause are dropped. For example, with two bytes left, a source of
+   `😀` leaves both bytes for a message of `héllo`, which keeps `h`
+   (`common/failure/failure.go:57-85` and `common/util/strings.go:9-19 @ v1.32.0`).
+4. WHEN more than four bytes remain and a nested cause exists, THE server
+   SHALL give it the remainder minus four and apply the same rule, down to
+   twenty causes below the original failure. Four bytes leave no cause.
+   Five bytes keep the cause with one byte for its text, even if it keeps
+   no fields (`common/failure/failure.go:48-55,86-90 @ v1.32.0`).
+
+### Requirement 27: Bound the search for a schedule's next time
+
+**User Story:** As a schedule owner, I want a clear error when exclusions
+prevent the scheduler from finding a next time, so I can fix the spec.
+
+For example, a calendar that includes and excludes every second can be
+created or supplied in an update. Asking for matching times in the next
+hour returns an error. `TestMirroredIncludeExcludeSpec` and
+`TestMirroredIncludeExcludeSpecOnUpdate` exercise both paths with a limit of
+1,000 (`tests/schedule_test.go:5236-5312 @ v1.32.0`).
+
+#### Acceptance Criteria
+
+1. WHEN searching for one next time, THE scheduler SHALL count each distinct
+   nominal time rejected by an exclusion once, before jitter, starting again
+   after every accepted time. A second that no inclusion matches and a time
+   beyond the spec's inclusive end do not count
+   (`service/worker/scheduler/spec.go:295-340,344-385 @ v1.32.0`).
+2. WHEN the count reaches 86,400, THE search SHALL flag a warning and continue.
+   WHEN it reaches 1,209,600, THE search SHALL stop before another candidate.
+   WHERE the conformance build has a `scheduler.specMaxIterations` override,
+   THE search SHALL use that integer as the hard limit, with a nonpositive
+   value disabling it. Production uses the two constants
+   (`common/dynamicconfig/constants.go:3517-3530` and
+   `service/worker/scheduler/spec.go:304-324 @ v1.32.0`).
+3. IF any next-time search hits the hard limit, THEN `ListScheduleMatchingTimes`
+   SHALL answer `INVALID_ARGUMENT` with “the schedule calendar specification has
+   too many exclusions. Please modify the specification.” and no partial list.
+   THE query SHALL search strictly after the start, test its inclusive end
+   after each search, and stop after 1,000 results
+   (`chasm/lib/scheduler/scheduler.go:107,811-825`,
+   `service/worker/scheduler/workflow.go:94,1173-1189` and
+   `service/worker/scheduler/spec.go:60-61 @ v1.32.0`).
+4. WHEN a running schedule hits the hard limit, THE scheduler SHALL keep
+   actions already found and stop automatic searches until the schedule is
+   updated. Ordinary idle retention applies. THE schedule SHALL remain
+   editable, with its pause flag and notes unchanged. WHEN `UpdateSchedule`
+   succeeds, THE scheduler SHALL search again on the next tick even if the
+   spec is unchanged. A pause or unpause through `PatchSchedule` preserves
+   the stop (`service/worker/scheduler/workflow.go:426-430,508-517,593-596,611-628,995-1011,1679-1691 @ v1.32.0`).
+5. WHEN describe searches for future actions, THE response SHALL include only
+   times found before the limit, empty if the first search fails, with no
+   invalid-schedule error (`chasm/lib/scheduler/generator.go:98-114` and
+   `chasm/lib/scheduler/scheduler.go:723-739 @ v1.32.0`).
+6. WHEN a search for the next scheduled or backfill action reaches a
+   threshold, THE scheduler SHALL report one outcome for that search.
+   A hard stop increments `schedule_compute_limit_exceeded` only. A search
+   that reaches the warning threshold and finishes without a hard stop
+   increments `schedule_compute_limit_warning`, even at the end of the spec.
+   Each increment carries `namespace` and `scheduler_backend=legacy` and
+   produces one warning log with the namespace and schedule ID. Repeated
+   ticks and overlapping backfills count a resolved time at most once until
+   the schedule is updated. A full update lets that time warn again.
+   Patches preserve the record of warnings
+   (`service/worker/scheduler/workflow.go:426-430,465-518,995-1011 @ v1.32.0`).
+   Listing matching times and previewing future actions emit neither
+   logs nor counters. For example, two searches that warn before a
+   third hits the limit produce two warnings and one exceeded count
+   (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
+   and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
+
 ## Iteration and Feedback Notes
 
 - Replays on 2026-09-15 against the campaign head reproduced the baseline exactly for
@@ -1340,7 +1439,11 @@ and `RespondNexusTaskFailed`
   matching RPC; the replay shows the fork's matching adapter already bridges it and the
   leaves fail on the deprecated describe fields and the missing batch post-reset
   options. Requirement 16.4–16.5 follow the replay.
-- The pause suite existed at `1.31.0` but was classed experimental and never run
-  (`docs/readiness/functional-test-order.md:150`); it enters the surface here because
-  Tokeira implements pause and `1.32.0` gates it identically. Only the 7 tests it
-  shares with `1.31.0` are in the claim (Requirement 11).
+- All seven pause tests shared with `1.31.0` run with the gate on. Only
+  `TestPauseWorkflowExecutionRequestValidation` and
+  `TestUnpauseWorkflowExecutionRequestValidation` check the validation order in
+  Requirement 10. Requirement 11.4 leaves fixes to the paused path outside
+  this campaign. The five tests that exercise it are
+  `TestPauseUnpauseWorkflowExecution`, `TestPauseWorkflowAndActivity`,
+  `TestUnpauseWorkflowKeepsActivityPaused`, `TestQueryWorkflowWhenPaused` and
+  `TestPauseWorkflowExecutionAlreadyPaused`.

@@ -285,6 +285,7 @@ async fn seed_activity_repair(repo: &Repo, count: usize) -> WorkflowState {
                 cancel_requested: false,
                 pause_info: None,
                 stamp: 1,
+                pause_request_id: String::new(),
                 activity_reset: false,
                 reset_heartbeats: false,
                 priority: None,

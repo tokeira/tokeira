@@ -742,6 +742,7 @@ fn make_paused_state_with_activity(id: &str) -> WorkflowState {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -782,6 +783,7 @@ fn make_open_state_with_activity(id: &str) -> WorkflowState {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -910,6 +912,7 @@ fn make_update_activity_options_request(activity_id: &str) -> UpdateActivityOpti
 
 fn make_pause_activity_request(activity_id: &str) -> PauseActivityRequest {
     PauseActivityRequest {
+        pause_request_id: String::new(),
         target: ActivityControlTarget::Id(activity_id.into()),
         identity: "operator".into(),
         reason: "pause activity".into(),
@@ -1836,6 +1839,7 @@ fn terminate_with_activities_and_timers() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -2165,6 +2169,7 @@ fn reset_deletes_timers_and_keeps_activities() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -2336,6 +2341,7 @@ fn pause_workflow_happy_path() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -2463,6 +2469,7 @@ fn unpause_workflow_happy_path() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -2890,6 +2897,25 @@ fn update_activity_options_refuses_a_reserved_queue() {
 }
 
 #[test]
+fn update_activity_options_validates_an_empty_policy_without_schedule_defaults() {
+    let state = make_open_state_with_activity("a");
+    let mut request = make_update_activity_options_request("a");
+    request.retry_policy.maximum_attempts = FieldChange::Set(3);
+    let error = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::UpdateActivityOptions(request),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        Reject::InvalidActivityRetryPolicy(
+            "BackoffCoefficient cannot be less than 1 on retry policy.".into()
+        )
+    );
+}
+
+#[test]
 fn update_activity_options_unknown_activity() {
     let reject = kernel()
         .apply(
@@ -2955,16 +2981,185 @@ fn rule_driven_pause_activity_skips_request_dedupe() {
 }
 
 #[test]
-fn manual_pause_activity_records_request_dedupe() {
-    // A manual operator pause (rule_id None) keeps request dedupe so idempotent
-    // retries with the same request id are no-ops.
-    let transition = kernel()
+fn conflicting_pause_rejects_the_entire_type() {
+    let mut state = make_open_state_with_activity("a");
+    let mut other = state.activities["a"].clone();
+    other.activity_id = "b".into();
+    state.activities.insert("b".into(), other);
+    let mut req = make_pause_activity_request("b");
+    req.pause_request_id = "first".into();
+    let paused = kernel()
         .apply(
-            LoadedRun::Existing(make_open_state_with_activity("activity-1")),
-            Command::PauseActivity(make_pause_activity_request("activity-1")),
+            LoadedRun::Existing(state),
+            Command::PauseActivity(req.clone()),
         )
         .unwrap();
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    req.target =
+        ActivityControlTarget::Type(paused.next_state.activities["a"].activity_type.clone());
+    req.pause_request_id = "second".into();
+    assert_eq!(
+        kernel()
+            .apply(
+                LoadedRun::Existing(paused.next_state),
+                Command::PauseActivity(req)
+            )
+            .unwrap_err(),
+        Reject::ActivityAlreadyPaused
+    );
+}
+
+mod activity_controls {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // Feature: v132-standalone-activities, Property 12: retry policy updates
+        // A subfield must fit every enabled policy. A bare replacement skips this check.
+        #[test]
+        fn retry_policy_update_is_atomic(
+            initial in 1i64..20,
+            maximum in 0i64..20,
+            attempts in 0u32..4,
+            replace in any::<bool>(),
+            nested in any::<bool>(),
+        ) {
+            let mut state = make_open_state_with_activity("a");
+            let mut policy = retry_policy();
+            policy.maximum_interval = None;
+            let first = state.activities.get_mut("a").unwrap();
+            first.retry_policy = Some(policy.clone());
+            let mut other = first.clone();
+            other.activity_id = "b".into();
+            policy.initial_interval = Duration::seconds(initial);
+            policy.maximum_attempts = attempts;
+            other.retry_policy = Some(policy.clone());
+            state.activities.insert("b".into(), other);
+            let mut request = make_update_activity_options_request("");
+            request.target = ActivityControlTarget::All;
+            let cap = Some(Duration::seconds(maximum));
+            if replace {
+                policy.maximum_interval = cap;
+                request.retry_policy.replacement = FieldChange::Set(Some(policy));
+            }
+            if nested || !replace {
+                request.retry_policy.maximum_interval = FieldChange::Set(cap);
+            }
+            let result = kernel().apply(LoadedRun::Existing(state), Command::UpdateActivityOptions(request));
+            if (nested || !replace) && attempts != 1 && maximum > 0 && maximum < initial {
+                prop_assert_eq!(result.unwrap_err(), Reject::InvalidActivityRetryPolicy(
+                    "MaximumInterval cannot be less than InitialInterval on retry policy.".into()
+                ));
+            } else {
+                let transition = result.unwrap();
+                prop_assert_eq!(transition.activity_ops.len(), 2);
+                for activity in transition.next_state.activities.values() {
+                    prop_assert_eq!(activity.retry_policy.as_ref().unwrap().maximum_interval, cap);
+                }
+            }
+        }
+
+        // Feature: v132-standalone-activities, Property 6: pause request-id idempotency
+        // Only the active pause owns an id, including the empty legacy id.
+        #[test]
+        fn pause_request_id_idempotency(steps in prop::collection::vec(0u8..6, 1..40)) {
+            let mut state = make_open_state_with_activity("a");
+            let mut owner = None;
+            for step in steps {
+                let command = match step {
+                    0..=2 => {
+                        let id = ["", "r1", "r2"][step as usize];
+                        let mut req = make_pause_activity_request("a");
+                        req.pause_request_id = id.into();
+                        if let Some(current) = owner {
+                            let result = kernel().apply(LoadedRun::Existing(state.clone()),Command::PauseActivity(req));
+                            if current != id {
+                                prop_assert_eq!(result.unwrap_err(),Reject::ActivityAlreadyPaused);
+                            } else {
+                                let retry = result.unwrap();
+                                prop_assert!(retry.activity_ops.is_empty() && retry.request_dedupe_ops.is_empty());
+                                prop_assert_eq!(&retry.next_state.activities,&state.activities);
+                            }
+                            continue;
+                        }
+                        owner = Some(id);
+                        Command::PauseActivity(req)
+                    }
+                    3 => { owner = None; Command::UnpauseActivity(make_unpause_activity_request("a")) }
+                    _ => {
+                        let mut req = make_reset_activity_request("a");
+                        req.keep_paused = step == 4;
+                        if !req.keep_paused { owner = None; }
+                        Command::ResetActivity(req)
+                    }
+                };
+                let applied = kernel().apply(LoadedRun::Existing(state),command).unwrap();
+                if step <= 2 { prop_assert!(applied.request_dedupe_ops.is_empty()); }
+                state = applied.next_state;
+                let activity = &state.activities["a"];
+                prop_assert_eq!(activity.pause_info.is_some(),owner.is_some());
+                prop_assert_eq!(activity.pause_request_id.as_str(),owner.unwrap_or_default());
+            }
+        }
+
+        // Feature: v132-standalone-activities, Property 7: all selectors select every pending activity
+        // An all-target operation sees exactly the pending set in the committed run.
+        #[test]
+        fn all_pending_activities(count in 0..12usize, op in 0..3u8) {
+            let mut state = make_open_state_with_activity("a");
+            let base = state.activities.remove("a").unwrap();
+            for i in 0..count {
+                let mut activity = base.clone();
+                activity.activity_id = i.to_string();
+                activity.activity_type = format!("type-{}", i%2);
+                state.activities.insert(activity.activity_id.clone(),activity);
+            }
+            if count > 0 && op == 0 {
+                let mut pause = make_pause_activity_request("");
+                pause.target = ActivityControlTarget::All;
+                state = kernel().apply(LoadedRun::Existing(state),Command::PauseActivity(pause)).unwrap().next_state;
+            }
+            let command = match op {
+                0 => Command::UnpauseActivity(UnpauseActivityRequest { target: ActivityControlTarget::All, ..make_unpause_activity_request("") }),
+                1 => Command::ResetActivity(ResetActivityRequest { target: ActivityControlTarget::All, ..make_reset_activity_request("") }),
+                _ => Command::UpdateActivityOptions(UpdateActivityOptionsRequest { target: ActivityControlTarget::All, ..make_update_activity_options_request("") }),
+            };
+            let result = kernel().apply(LoadedRun::Existing(state),command);
+            if count == 0 {
+                prop_assert!(matches!(result, Err(Reject::UnknownActivity(_))));
+            } else {
+                let transition = result.unwrap();
+                prop_assert_eq!(transition.activity_ops.len(), count);
+                prop_assert!(transition.next_state.activities.values().all(|a| a.pause_info.is_none() && a.stamp > 0));
+            }
+        }
+
+        // Feature: v132-standalone-activities, Property 8: reset unpause matrix
+        // A reset dispatches only if no attempt owns the activity and no pause remains.
+        #[test]
+        fn reset_unpause_matrix(started in any::<bool>(), paused in any::<bool>(), keep_paused in any::<bool>(), clear in any::<bool>()) {
+            let mut state = make_open_state_with_activity("a");
+            let a = state.activities.get_mut("a").unwrap();
+            a.heartbeat_details = Some(Payloads::default());
+            if started {
+                a.started_event_id = Some(6);
+                a.started_at = Some(now());
+            }
+            if paused {
+                let mut pause = make_pause_activity_request("a");
+                pause.pause_request_id = "id".into();
+                state = kernel().apply(LoadedRun::Existing(state),Command::PauseActivity(pause)).unwrap().next_state;
+            }
+            let control = ResetActivityRequest {keep_paused, reset_heartbeat: clear, ..make_reset_activity_request("a")};
+            let result = kernel().apply(LoadedRun::Existing(state),Command::ResetActivity(control)).unwrap();
+            let a = &result.next_state.activities["a"];
+            let held = paused && keep_paused;
+            prop_assert_eq!(a.pause_info.is_some(),held);
+            prop_assert_eq!(a.pause_request_id.as_str(), if held { "id" } else { "" });
+            prop_assert_eq!(result.dispatch_ops.len(),usize::from(!started && !held));
+            prop_assert_eq!(a.heartbeat_details.is_none(),clear && !started && !held);
+            prop_assert_eq!(a.reset_heartbeats,clear);
+        }
+    }
 }
 
 #[test]
@@ -3835,6 +4030,7 @@ fn workflow_execution_timed_out_with_entities() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -4889,6 +5085,7 @@ fn reject_duplicate_activity_id() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -6395,6 +6592,7 @@ fn with_pending_activity_started_wft() -> WorkflowState {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,

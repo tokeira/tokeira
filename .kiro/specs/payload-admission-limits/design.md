@@ -44,15 +44,15 @@ _For any_ size and limit, a size SHALL exceed the limit exactly when it is great
 
 **Validates: Requirements 2.3, 2.10**
 
-Property 2: A truncated failure fits its limit
+Property 2: The replacement's cause gets the full warning limit
 
-_For any_ failure and size limit, the truncated failure SHALL encode in at most the limit, and an application or server failure SHALL keep its kind and non-retryable flag. It SHALL keep an application failure's type, the source, the message and the stack trace in that order, each whole or, for the first that doesn't fit, the longest prefix that fits, cut at a UTF-8 boundary, and nothing after it. Only when every field is whole SHALL it keep the cause, cut down the same way, following causes to a depth of 20. A failure that fits, with nothing to drop, SHALL be kept whole.
+_For any_ failure and budget, `truncate_failure` SHALL match `failure.Truncate` on the original with that entire budget. For an oversized worker failure, the replacement's cause gets the full 512 KiB warning limit as its budget. The server failure can encode to more than 512 KiB. See `v132-lifecycle-fidelity` [Requirement 26](../v132-lifecycle-fidelity/requirements.md#requirement-26-the-cause-of-an-oversized-failure-gets-the-full-limit) and [Property 28](../v132-lifecycle-fidelity/design.md#property-28-oversized-failures-keep-the-longest-prefixes-in-field-order).
 
 **Validates: Requirement 2.6**
 
 Property 3: Oversized worker responses become failures
 
-_For any_ activity response with a result, cancellation details or heartbeat details over the blob size limit, the activity SHALL be failed with the server failure for that field and the call SHALL succeed, with `cancel_requested` true for a heartbeat. _For any_ failure over the limit, the recorded failure SHALL be the server failure whose cause is the original truncated to the warn limit.
+_For any_ activity response with a result, cancellation details or heartbeat details over the blob size limit, the activity SHALL be failed with the server failure for that field and the call SHALL succeed, with `cancel_requested` true for a heartbeat. _For any_ failure over the limit, the recorded failure SHALL be the server failure with the cause defined in Property 2.
 
 **Validates: Requirements 2.5, 2.6, 2.7, 2.8**
 
@@ -65,7 +65,7 @@ _For any_ activity response with a result, cancellation details or heartbeat det
 - `standalone_blob_exceeds_limit(size, operation)`: the same warning, but it compares the error limit on its own, as the standalone activity validator's `validateBlobSize` does (`chasm/lib/activity/validator.go:222-247 @ v1.31.0`). With v1.31.0's values the two agree.
 - `check_blob(size, operation)` and `check_start_payloads(...)` turn these into a client call's `InvalidArgument` errors; the second checks a start's search attributes, input and memo in order.
 - `check_search_attribute_count(&SearchAttributes)` and `check_search_attribute_sizes(&SearchAttributes)`: the key count, then each value's data length and the map's encoded size, with v1.31.0's messages. They are separate so that a standalone activity's registered-key check can sit between them.
-- `server_failure(message)` builds the server failure and `oversized_failure` the replacement for an oversized failure, from `tokeira_proto::failure_limits`, whose `truncate_failure(&Failure, limit)` cuts a failure down by its encoded size, so a replacement always fits its limit. `oversized_replacement` returns it only over the limit, and `limit_activity_failure` applies RespondActivityTaskFailed's two limits and returns the server failures for its response.
+- `server_failure` builds a non-retryable server failure. `oversized_replacement` calls `oversized_failure` only above the blob size limit. In `tokeira_proto::failure_limits`, `truncate_failure` gets the original failure and the full warning limit. The server failure adds its own bytes to the truncated cause. `limit_activity_failure` returns the server failures for the activity response.
 
 ### Client calls (`crates/tokeira-edge/src/grpc/translate.rs` and `grpc/workflow_service.rs`)
 
@@ -86,7 +86,7 @@ The standalone activity calls are checked in their gRPC handlers:
 - **Failing the activity.** RespondActivityTaskFailed's body, by task token and by id, becomes a helper that the conversions call with a request built from the original's token or ids, its identity, and the server failure. It keeps both paths: workflow activities through translation and `WorkflowService`, standalone activities through the CHASM bridge. The converted call is admitted as RespondActivityTaskFailed. Worker scopes and authorization treat the four activity responses alike (`crates/tokeira-auth/src/worker_scope.rs`), so the outcome doesn't change.
 - **RespondActivityTaskCompleted and RespondActivityTaskCanceled**, by task token and by id: over the limit, fail the activity with "Complete result exceeds size limit." or "Cancel details exceed size limit.", and return the call's usual empty response.
 - **RecordActivityTaskHeartbeat**, by task token and by id: over the limit, fail the activity with "Heartbeat details exceed size limit." and return `cancel_requested: true`.
-- **RespondActivityTaskFailed**, by task token and by id: over the limit, drop the last heartbeat details and add their server failure to the response. Over the limit, replace the failure with "Failure exceeds size limit.", its cause cut down so the replacement fits the warn limit, and add that failure to the response too. Heartbeat details are checked first, as in v1.31.0.
+- **RespondActivityTaskFailed** by token or ID checks heartbeat details first. It drops oversized details and adds their server failure to the response. If the failure exceeds the blob size limit, it records the replacement from Property 2 and adds it to the response.
 - **RespondWorkflowTaskFailed:** over the limit, replace the failure as above. The response is unchanged.
 - **Retry classification.** A top-level server failure retries unless it is marked non-retryable, as in v1.31.0's `isRetryable` (`service/history/workflow/retry.go:115-150 @ v1.31.0`). `activity_retry_classification` in `grpc/translate.rs` looked only for an application failure in the chain, so it would have retried the conversions' failures; it now reads a top-level server failure's flag. Below the top level it still looks for an application failure, where v1.31.0 reads only the top level; that difference is outside this spec.
 
@@ -109,12 +109,12 @@ The standalone activity calls are checked in their gRPC handlers:
 
 ### Exploratory Bug Condition Checking
 
-- Negative controls: with a check removed or put in the wrong order, or the retry classification change undone, the test that covers it fails. They cover by-id completion and heartbeat, the by-id failure's response, by-id cancellation, RespondWorkflowTaskFailed, the standalone start's order, signal-with-start's order, a wrong truncation overhead and an unconverted completion. When the truncation was rewritten to measure the encoded size (`run-growth-limits`), seven more were run: text kept whole over the limit, fields kept after a cut, a cause's budget without its field, no characters taken back, the replacement left out of the count, the kind dropped, and causes followed past twenty.
+- Negative controls: with a check removed or put in the wrong order, or the retry classification change undone, the test that covers it fails. They cover by-id completion and heartbeat, the by-id failure's response, by-id cancellation, RespondWorkflowTaskFailed, the standalone start's order, signal-with-start's order, a wrong truncation overhead and an unconverted completion.
 
 ### Property-Based Tests
 
 - Property 1 over generated sizes, payloads and search attribute maps, comparing with `prost` encoded lengths.
-- Property 2 over generated failures and limits, with causes and multi-byte text: the result fits; at each depth each field is a prefix of the original's, filled in order, and one more character of the cut field would overflow the limit; and a failure that fits is kept whole.
+- For Property 2, `a_truncated_failure_spends_its_budget_in_field_order` checks the longest UTF-8 prefix each field can keep across generated failures, nested causes and budgets. `an_oversized_failure_becomes_a_server_failure_with_a_truncated_cause` checks the 2 MiB threshold and the exact text retained with the full 512 KiB budget.
 - Property 3 through the engine's in-process gRPC endpoint on the in-memory store (`crates/tokeira-engine/tests/payload_admission_limits.rs`), for workflow activities: every response, by task token and by id, just under and just over the limit, at a generated distance from it.
 
 ### Unit Tests

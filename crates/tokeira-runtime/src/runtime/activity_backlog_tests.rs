@@ -57,6 +57,7 @@ pub(super) fn fixture(queue: &QueueKey, priorities: &[i32], future: bool) -> Tra
             cancel_requested: false,
             pause_info: None,
             stamp: 0,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             priority: Some(Priority {

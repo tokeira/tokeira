@@ -598,6 +598,7 @@ async fn grpc_activity_first_retry_control_and_renewal() {
         .pause_activities(
             c.request.run_key,
             PauseActivityRequest {
+                pause_request_id: String::new(),
                 target: ActivityControlTarget::All,
                 identity: "control".into(),
                 reason: "test pause".into(),
@@ -1081,6 +1082,7 @@ async fn queue_movement_oracle<R: RunRepository + LeaseRepository + 'static>(
         .pause_activities(
             c.request.run_key,
             PauseActivityRequest {
+                pause_request_id: String::new(),
                 target: ActivityControlTarget::All,
                 identity: "control".into(),
                 reason: "move".into(),

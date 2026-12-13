@@ -588,7 +588,7 @@ async fn shared_poll_delayed_retry_waits_until_release() {
                 ..Default::default()
             }
             .encode_to_vec(),
-            Vec::new(),
+            None,
             "worker".into(),
         )
         .await
@@ -794,6 +794,24 @@ async fn shared_poll_scoped_wait_serves_only_the_admitted_target() {
 
 #[tokio::test(start_paused = true)]
 async fn shared_poll_empty_queue_ends_at_deadline() {
+    assert_empty_poll_wait(crate::long_poll::TASK_POLL_TIMEOUT).await;
+}
+
+#[cfg(feature = "conformance")]
+#[tokio::test(start_paused = true)]
+async fn shared_poll_uses_the_matching_long_poll_override() {
+    crate::conformance::overrides::install_registry_reads();
+    let registry = tokeira_conformance::overrides();
+    let key = "matching.longPollExpirationInterval";
+    let timeout = std::time::Duration::from_secs(10);
+    registry
+        .set(key, tokeira_conformance::OverrideValue::Duration(timeout))
+        .unwrap();
+    assert_empty_poll_wait(timeout).await;
+    registry.clear(key);
+}
+
+async fn assert_empty_poll_wait(expected: std::time::Duration) {
     let runtime = Arc::new(SharedPollRuntime::default());
     let h = fixture(runtime.clone());
     let entered = tokio::time::Instant::now();
@@ -806,6 +824,6 @@ async fn shared_poll_empty_queue_ends_at_deadline() {
             .task_token
             .is_empty()
     );
-    assert_eq!(entered.elapsed(), crate::long_poll::TASK_POLL_TIMEOUT);
+    assert_eq!(entered.elapsed(), expected);
     assert_eq!(runtime.polls.load(Ordering::SeqCst), 1);
 }

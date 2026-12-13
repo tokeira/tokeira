@@ -84,9 +84,10 @@ Under Empty_Configuration, every call in this spec answers what `1.32.0` answers
 its default dynamic configuration:
 
 - `ExecuteMultiOperation`, `PollWorkflowExecutionTimeSkipping` and `StartBatchOperation`
-  authorize the full method and request namespace, then check namespace state
-  before the handler checks the request. For a malformed request in an unknown
-  namespace, a denied caller gets `PERMISSION_DENIED` and an allowed caller gets
+  check the namespace name's byte length before authentication, authorize the
+  full method and request namespace, then check namespace state before the
+  handler checks the request. For a malformed request in the unknown namespace
+  `missing`, a denied caller gets `PERMISSION_DENIED` and an allowed caller gets
   `NOT_FOUND`.
 - An authorized start, signal-with-start, update-with-start, options update, reset or batch that
   carries a Present_Config is refused with Time_Skipping_Refusal at the point where
@@ -171,8 +172,16 @@ its default dynamic configuration:
 
 ## Requirements
 
-For the poll, batch start and Update-with-Start, policy receives the full method
-name and the request namespace. Denial ends the call without a namespace read.
+For the poll, batch start and Update-with-Start, the edge checks the namespace
+name's byte length before authentication. For example, a 1,001-byte name yields
+`INVALID_ARGUMENT` with `Namespace length exceeds limit.` even if policy would
+deny the call (`service/frontend/fx.go:294-305,679-684`,
+`common/dynamicconfig/constants.go:494-496`,
+`common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0`).
+
+When the name fits the 1,000-byte limit and authentication succeeds, policy
+receives the full method name and the request namespace. Denial ends the call
+without a namespace read.
 For an allowed caller, the edge resolves the name and checks namespace state
 before the handler runs, whether or not the request asks for time skipping
 (`service/frontend/fx.go:294-305`, `common/authorization/interceptor.go:160-184,322-329`,
@@ -193,9 +202,10 @@ Tokeira and on Temporal.
    with `time_skipping_config: {}` and a valid request answers `UNIMPLEMENTED`
    `The Time-Skipping feature is not enabled for namespace.`; the same start with
    an empty workflow ID answers the workflow-ID refusal instead.
-2. WHEN `ExecuteMultiOperation` is called, THE edge SHALL authorize one namespace
-   write under `ExecuteMultiOperation` on the outer namespace before checking either
-   operation or reading that namespace (`common/api/metadata.go:126 @ v1.32.0`).
+2. WHEN the outer namespace name in `ExecuteMultiOperation` fits the byte limit
+   and authentication succeeds, THE edge SHALL authorize one write under
+   `ExecuteMultiOperation` on the outer namespace before checking either operation
+   or reading that namespace (`common/api/metadata.go:126 @ v1.32.0`).
    IF denied, THEN THE edge SHALL return `PERMISSION_DENIED` without a namespace read.
    WHEN allowed, THE edge SHALL resolve the outer namespace and check its state
    before checking for exactly `[Start, Update]` and validating each operation
@@ -222,13 +232,15 @@ Tokeira and on Temporal.
 ### Requirement 2: `PollWorkflowExecutionTimeSkipping`
 
 **User Story:** As an SDK user, I want the poll to check my access before it
-reports any request or namespace fault, so that a denial reveals no namespace state.
+looks up the namespace or checks the execution, so that a denial reveals no
+namespace state.
 
 #### Acceptance Criteria
 
-1. WHEN `PollWorkflowExecutionTimeSkipping` is called, THE edge SHALL authorize
-   one namespace read under that method before checking the execution or reading
-   the namespace (`common/api/metadata.go:148 @ v1.32.0`). IF denied, THEN THE edge
+1. WHEN the namespace name in `PollWorkflowExecutionTimeSkipping` fits the byte
+   limit and authentication succeeds, THE edge SHALL authorize one namespace read
+   under that method before checking the execution or reading the namespace
+   (`common/api/metadata.go:148 @ v1.32.0`). IF denied, THEN THE edge
    SHALL return `PERMISSION_DENIED` without a namespace read.
    WHEN allowed, THE edge SHALL resolve the namespace and check its state before
    checking the execution. For example, a poll without an execution in `missing`
@@ -265,8 +277,9 @@ refused the same way, so that no path accepts a config the stock server refuses.
    Time_Skipping_Refusal after the request-ID, execution and reapply-type checks and
    before any post-reset operation's override, mask or merge check
    (`workflow_handler.go:2392-2433 @ v1.32.0`).
-3. WHEN `StartBatchOperation` is called, THE edge SHALL authorize one namespace
-   write under that method before validating the batch or reading the namespace
+3. WHEN the namespace name in `StartBatchOperation` fits the byte limit and
+   authentication succeeds, THE edge SHALL authorize one namespace write under
+   that method before validating the batch or reading the namespace
    (`common/api/metadata.go:149 @ v1.32.0`). IF denied, THEN THE edge SHALL return
    `PERMISSION_DENIED` without a namespace read.
    WHEN allowed, THE edge SHALL resolve the namespace and check its state before

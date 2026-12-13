@@ -16,14 +16,27 @@ use prost::Message as _;
 use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint, TokeiraConfig};
 use tokeira_proto::{
     common::WorkflowType,
-    enums::{ResourceExhaustedCause, ResourceExhaustedScope},
-    public::temporal::api::errordetails::v1::ResourceExhaustedFailure,
-    taskqueue::TaskQueue,
+    enums::{
+        DescribeTaskQueueMode, ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
+        TaskQueueType, WorkerVersioningMode,
+    },
+    public::temporal::api::{
+        deployment::v1::{WorkerDeploymentOptions, WorkerDeploymentVersion},
+        errordetails::v1::ResourceExhaustedFailure,
+    },
+    taskqueue::{TaskQueue, TaskQueueVersionSelection},
+    workflow::{
+        VersioningOverride,
+        versioning_override::{Override, PinnedOverride, PinnedOverrideBehavior},
+    },
     workflowservice::{
-        DescribeTaskQueueRequest, DescribeTaskQueueResponse, PollActivityTaskQueueRequest,
-        PollActivityTaskQueueResponse, PollNexusTaskQueueRequest, PollNexusTaskQueueResponse,
-        PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse, StartWorkflowExecutionRequest,
-        StartWorkflowExecutionResponse,
+        DescribeTaskQueueRequest, DescribeTaskQueueResponse,
+        DescribeWorkerDeploymentVersionRequest, DescribeWorkerDeploymentVersionResponse,
+        PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
+        PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
+        SetWorkerDeploymentCurrentVersionRequest, SetWorkerDeploymentCurrentVersionResponse,
+        SetWorkerDeploymentRampingVersionRequest, SetWorkerDeploymentRampingVersionResponse,
+        StartWorkflowExecutionRequest, StartWorkflowExecutionResponse,
     },
 };
 use tokio::task::JoinHandle;
@@ -254,6 +267,362 @@ async fn without_a_cap_no_poll_is_refused_for_the_number_open() -> Result<()> {
 
     for poll in polls {
         poll.abort();
+    }
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_poll_reports_recent_rates_only_when_requested() -> Result<()> {
+    let engine = start_engine(None).await?;
+    let endpoint = engine.endpoint();
+    let queue = "rates";
+    let _: StartWorkflowExecutionResponse = try_call(
+        &endpoint,
+        "StartWorkflowExecution",
+        StartWorkflowExecutionRequest {
+            namespace: NAMESPACE.to_owned(),
+            workflow_id: "measure-dispatch".to_owned(),
+            workflow_type: Some(WorkflowType {
+                name: "measure".to_owned(),
+            }),
+            task_queue: task_queue(queue),
+            request_id: "start".to_owned(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut poll = workflow_poll(queue, "worker");
+    poll.poller_group_id = "ignored".into();
+    let task: PollWorkflowTaskQueueResponse =
+        tokio::time::timeout(STEP, try_call(&endpoint, "PollWorkflowTaskQueue", poll)).await??;
+    assert!(!task.task_token.is_empty());
+    assert!(task.poller_groups_info.is_none());
+    assert!(task.poller_group_id.is_empty());
+    let mut request = DescribeTaskQueueRequest {
+        namespace: NAMESPACE.to_owned(),
+        task_queue: task_queue(queue),
+        ..Default::default()
+    };
+    let quiet: DescribeTaskQueueResponse =
+        try_call(&endpoint, "DescribeTaskQueue", request.clone()).await?;
+    assert!(quiet.stats.is_none());
+    assert!(quiet.stats_by_priority_key.is_empty());
+    // The deprecated status still requires an explicit request.
+    #[allow(deprecated)]
+    let status = quiet.task_queue_status;
+    assert!(status.is_none());
+    request.report_stats = true;
+    let response: DescribeTaskQueueResponse =
+        try_call(&endpoint, "DescribeTaskQueue", request).await?;
+    let stats = response.stats.context("expected workflow stats")?;
+    assert_eq!(stats.approximate_backlog_count, 0);
+    assert!(stats.tasks_add_rate > 0.0 && stats.tasks_dispatch_rate > 0.0);
+    assert!(!stats.rate_limiting_active);
+    assert_eq!(response.stats_by_priority_key[&3], stats);
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_commands_and_partition_errors_reach_the_caller_verbatim() -> Result<()> {
+    let engine = start_engine(None).await?;
+    let endpoint = engine.endpoint();
+    let commands = |name: &str| {
+        Some(TaskQueue {
+            kind: TaskQueueKind::WorkerCommands as i32,
+            name: name.to_owned(),
+            ..Default::default()
+        })
+    };
+    let err = try_call::<_, PollActivityTaskQueueResponse>(
+        &endpoint,
+        "PollActivityTaskQueue",
+        PollActivityTaskQueueRequest {
+            namespace: NAMESPACE.to_owned(),
+            task_queue: commands("wc"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "worker-commands partitions must have nexus task type, got: Activity. base name: wc"
+    );
+    let err = try_call::<_, PollNexusTaskQueueResponse>(
+        &endpoint,
+        "PollNexusTaskQueue",
+        PollNexusTaskQueueRequest {
+            namespace: NAMESPACE.to_owned(),
+            task_queue: commands("/_sys/wc/2"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "worker-commands partitions cannot have non-zero partition ID. base name: wc"
+    );
+    let mut request = DescribeTaskQueueRequest {
+        namespace: NAMESPACE.to_owned(),
+        task_queue: task_queue("/_sys/foo/1"),
+        ..Default::default()
+    };
+    let _: DescribeTaskQueueResponse =
+        try_call(&endpoint, "DescribeTaskQueue", request.clone()).await?;
+    request.report_stats = true;
+    let err = try_call::<_, DescribeTaskQueueResponse>(&endpoint, "DescribeTaskQueue", request)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "DescribeTaskQueue stats are only supported for the root partition"
+    );
+    engine.shutdown().await?;
+    Ok(())
+}
+
+fn deployment_version(build: &str) -> WorkerDeploymentVersion {
+    WorkerDeploymentVersion {
+        deployment_name: "orders".into(),
+        build_id: build.into(),
+    }
+}
+
+async fn version_queues(
+    endpoint: &TemporalEndpoint,
+    build: &str,
+    report: bool,
+) -> Result<DescribeWorkerDeploymentVersionResponse, Status> {
+    try_call(
+        endpoint,
+        "DescribeWorkerDeploymentVersion",
+        DescribeWorkerDeploymentVersionRequest {
+            namespace: NAMESPACE.into(),
+            deployment_version: Some(deployment_version(build)),
+            report_task_queue_stats: report,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn register_version(endpoint: &TemporalEndpoint, queue: &str, build: &str) -> Result<()> {
+    let mut poll = workflow_poll(queue, build);
+    poll.deployment_options = Some(WorkerDeploymentOptions {
+        deployment_name: "orders".into(),
+        build_id: build.into(),
+        worker_versioning_mode: WorkerVersioningMode::Versioned as i32,
+    });
+    let registered = async {
+        loop {
+            match version_queues(endpoint, build, false).await {
+                Ok(info) if !info.version_task_queues.is_empty() => {
+                    assert!(info.version_task_queues[0].stats.is_none());
+                    return Ok(());
+                }
+                Err(error) if error.code() != Code::NotFound => return Err(error.into()),
+                _ => tokio::task::yield_now().await,
+            }
+        }
+    };
+    tokio::select! {
+        result = try_call::<_, PollWorkflowTaskQueueResponse>(endpoint, "PollWorkflowTaskQueue", poll) => bail!("poll finished before registration: {result:?}"),
+        result = tokio::time::timeout(STEP, registered) => result?,
+    }
+}
+
+// Exercise the deprecated enhanced selection and verify legacy fields stay absent.
+#[allow(deprecated)]
+#[tokio::test]
+async fn enhanced_describe_selects_versions_and_types_even_without_tasks() -> Result<()> {
+    let engine = start_engine(None).await?;
+    let endpoint = engine.endpoint();
+    let mut req = DescribeTaskQueueRequest {
+        namespace: NAMESPACE.into(),
+        task_queue: task_queue("empty"),
+        api_mode: DescribeTaskQueueMode::Enhanced as i32,
+        report_stats: true,
+        include_task_queue_status: true,
+        ..Default::default()
+    };
+    let defaults: DescribeTaskQueueResponse =
+        try_call(&endpoint, "DescribeTaskQueue", req.clone()).await?;
+    assert_eq!(defaults.versions_info.len(), 1);
+    assert_eq!(defaults.versions_info[""].types_info.len(), 2);
+    req.versions = Some(TaskQueueVersionSelection::default());
+    let empty: DescribeTaskQueueResponse =
+        try_call(&endpoint, "DescribeTaskQueue", req.clone()).await?;
+    assert!(empty.versions_info.is_empty());
+    req.versions = Some(TaskQueueVersionSelection {
+        build_ids: vec!["orders:blue".into(), "orders:blue".into(), String::new()],
+        unversioned: true,
+        ..Default::default()
+    });
+    let activity = TaskQueueType::Activity as i32;
+    req.task_queue_types = vec![activity];
+    for report in [false, true] {
+        req.report_stats = report;
+        let response: DescribeTaskQueueResponse =
+            try_call(&endpoint, "DescribeTaskQueue", req.clone()).await?;
+        assert!(response.stats.is_none() && response.stats_by_priority_key.is_empty());
+        assert!(response.task_queue_status.is_none() && response.config.is_none());
+        assert_eq!(response.versions_info.len(), 2);
+        for id in ["", "orders:blue"] {
+            let version = &response.versions_info[id];
+            assert_eq!(version.task_reachability, 0);
+            assert_eq!(version.types_info.len(), 1);
+            let stats = version.types_info[&activity].stats.as_ref();
+            assert_eq!(
+                stats.map(|s| s.approximate_backlog_count),
+                report.then_some(0)
+            );
+        }
+    }
+    engine.shutdown().await?;
+    Ok(())
+}
+
+// The deprecated enhanced fields expose the unversioned remainder directly.
+#[allow(deprecated)]
+#[tokio::test]
+async fn describes_share_unpinned_work_once_per_version() -> Result<()> {
+    let engine = start_engine(None).await?;
+    let endpoint = engine.endpoint();
+    let queue = "version-stats";
+    for build in ["blue", "green"] {
+        register_version(&endpoint, queue, build).await?;
+    }
+    for i in 0..21 {
+        let _: StartWorkflowExecutionResponse = try_call(
+            &endpoint,
+            "StartWorkflowExecution",
+            StartWorkflowExecutionRequest {
+                namespace: NAMESPACE.into(),
+                workflow_id: format!("order-{i}"),
+                workflow_type: Some(WorkflowType {
+                    name: "order".into(),
+                }),
+                task_queue: task_queue(queue),
+                request_id: format!("start-{i}"),
+                versioning_override: (i == 0).then(|| VersioningOverride {
+                    r#override: Some(Override::Pinned(PinnedOverride {
+                        behavior: PinnedOverrideBehavior::Pinned as i32,
+                        version: Some(deployment_version("blue")),
+                    })),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    let workflow = TaskQueueType::Workflow as i32;
+    for (current, ramp, pct, expected) in [
+        ("", "", 0.0, [20, 1, 0]),
+        ("", "green", 30.0, [14, 1, 6]),
+        ("blue", "green", 30.0, [0, 15, 6]),
+        ("blue", "", 20.0, [4, 17, 0]),
+    ] {
+        if pct == 30.0 && current == "blue" {
+            let _: SetWorkerDeploymentCurrentVersionResponse = try_call(
+                &endpoint,
+                "SetWorkerDeploymentCurrentVersion",
+                SetWorkerDeploymentCurrentVersionRequest {
+                    namespace: NAMESPACE.into(),
+                    deployment_name: "orders".into(),
+                    build_id: current.into(),
+                    identity: "operator".into(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        } else if pct > 0.0 {
+            let _: SetWorkerDeploymentRampingVersionResponse = try_call(
+                &endpoint,
+                "SetWorkerDeploymentRampingVersion",
+                SetWorkerDeploymentRampingVersionRequest {
+                    namespace: NAMESPACE.into(),
+                    deployment_name: "orders".into(),
+                    build_id: ramp.into(),
+                    percentage: pct,
+                    identity: "operator".into(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        let basic = DescribeTaskQueueRequest {
+            namespace: NAMESPACE.into(),
+            task_queue: task_queue(queue),
+            report_stats: true,
+            ..Default::default()
+        };
+        let family: DescribeTaskQueueResponse =
+            try_call(&endpoint, "DescribeTaskQueue", basic.clone()).await?;
+        assert_eq!(family.stats.unwrap().approximate_backlog_count, 21);
+        assert_eq!(
+            family.stats_by_priority_key[&3].approximate_backlog_count,
+            21
+        );
+        let enhanced: DescribeTaskQueueResponse = try_call(
+            &endpoint,
+            "DescribeTaskQueue",
+            DescribeTaskQueueRequest {
+                api_mode: DescribeTaskQueueMode::Enhanced as i32,
+                versions: Some(TaskQueueVersionSelection {
+                    build_ids: vec![
+                        "orders:blue".into(),
+                        "orders.blue".into(),
+                        "orders:green".into(),
+                    ],
+                    unversioned: true,
+                    ..Default::default()
+                }),
+                report_pollers: true,
+                task_queue_types: vec![workflow],
+                ..basic
+            },
+        )
+        .await?;
+        assert_eq!(enhanced.versions_info.len(), 3);
+        for (id, count) in ["", "orders:blue", "orders:green"]
+            .into_iter()
+            .zip(expected)
+        {
+            let info = &enhanced.versions_info[id].types_info[&workflow];
+            let stats = info.stats.as_ref().unwrap();
+            assert_eq!(stats.approximate_backlog_count, count, "{id} at {pct}%");
+            assert_eq!(
+                stats.approximate_backlog_age.unwrap() == Default::default(),
+                count == 0
+            );
+            if let Some((_, build)) = id.split_once(':') {
+                assert_eq!(info.pollers.len(), 1);
+                assert_eq!(info.pollers[0].identity, build);
+                let version = version_queues(&endpoint, build, true).await?;
+                let entry = &version.version_task_queues[0];
+                assert_eq!(entry.r#type, workflow);
+                assert_eq!(
+                    entry.stats.as_ref().unwrap().approximate_backlog_count,
+                    count
+                );
+                assert_eq!(
+                    entry
+                        .stats_by_priority_key
+                        .get(&3)
+                        .map_or(0, |s| s.approximate_backlog_count),
+                    count
+                );
+            } else {
+                assert!(info.pollers.is_empty());
+            }
+        }
     }
     engine.shutdown().await?;
     Ok(())

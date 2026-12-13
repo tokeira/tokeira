@@ -5,10 +5,12 @@
 //! of the runtime store.
 
 use proto_batch::{
+    batch_operation_reset_activities::Activity as BatchResetActivity,
     batch_operation_unpause_activities::Activity as BatchUnpauseActivity,
     batch_operation_update_activity_options::Activity as BatchUpdateActivity,
 };
 use thiserror::Error;
+use tokeira_projection::validate_batch_query_syntax;
 use tokeira_proto::{
     common as proto_common, common::reset_options::Target as ProtoResetTarget,
     conversions::ProtoConversionError, enums, public::temporal::api::batch::v1 as proto_batch,
@@ -142,24 +144,12 @@ fn refuse(text: impl Into<String>) -> BatchTranslateError {
     BatchTranslateError::InvalidArgument(text.into())
 }
 
-/// Apply v1.32.0's start checks in its order and return the first refusal.
-///
-/// The order is the frontend's: the standalone-activity operation gate, then
-/// `ValidateBatchOperation` (`service/frontend/workflow_handler.go:5745-5763`;
-/// `service/worker/batcher/workflow.go:178-332 @ v1.32.0`). v1.32.0's batch-API
-/// switch comes first and is on by default; Tokeira has no such switch. The
-/// concurrent-batch limit is not enforced by Tokeira.
-///
-/// The batcher's own repeats of earlier checks (`workflow.go:201-206, 229-234`)
-/// can never fire once the first check has passed, and its "operation is not
-/// set" texts cannot arise because a decoded oneof always carries its message;
-/// none of them is reproduced.
-///
-/// A visibility query counts as a selector whenever it is non-empty, as in
-/// v1.32.0, so a blank query beside `executions` is refused as mutually
-/// exclusive. A blank query that passes every other check is refused last,
-/// where v1.32.0 refuses it as invalid SQL (`workflow_handler.go:5764-5771`);
-/// only that refusal's text differs.
+/// A nonempty selector counts even if it contains only whitespace. SQL parsing
+/// follows operation validation so a second selector wins over the syntax error
+/// (service/worker/batcher/workflow.go:178-332 and
+/// service/frontend/workflow_handler.go:5745-5791 @ v1.32.0).
+/// The batch API is enabled by default. Tokeira uses load admission in place
+/// of a configured limit on open batches per namespace.
 #[allow(deprecated)]
 pub(crate) fn validate_start_batch_request(
     req: &workflowservice::StartBatchOperationRequest,
@@ -287,12 +277,9 @@ pub(crate) fn validate_start_batch_request(
         _ => Ok(()),
     }?;
 
-    // v1.32.0's last check here is the query's syntax, which a blank query
-    // fails (`workflow_handler.go:5764-5771 @ v1.32.0`). Tokeira has no
-    // syntax-only check yet, and its filter reads a blank query as "every
-    // workflow", so a blank query is refused at the same point, as missing.
-    if !req.visibility_query.is_empty() && req.visibility_query.trim().is_empty() {
-        return Err(refuse(MISSING_PARAMETERS));
+    if !req.visibility_query.is_empty() {
+        validate_batch_query_syntax(&req.visibility_query)
+            .map_err(|error| refuse(format!("invalid visibility query: {error}")))?;
     }
     Ok(())
 }
@@ -303,8 +290,7 @@ pub fn start_batch_request_to_edge(
 ) -> Result<StartBatchOperationRequest, BatchTranslateError> {
     validate_start_batch_request(&req)?;
 
-    let visibility_query =
-        (!req.visibility_query.trim().is_empty()).then(|| req.visibility_query.clone());
+    let visibility_query = (!req.visibility_query.is_empty()).then_some(req.visibility_query);
     // The deprecated `executions` and `target_executions` both name workflow
     // runs once validation has passed, so both land in the same refs, in
     // request order (service/worker/batcher/activities.go:257-283 @ v1.32.0).
@@ -526,10 +512,35 @@ pub fn start_batch_request_to_edge(
                 },
             )
         }
-        workflowservice::start_batch_operation_request::Operation::ResetActivitiesOperation(_) => {
-            return Err(BatchTranslateError::Unsupported(
-                "BatchOperationResetActivities",
-            ));
+        workflowservice::start_batch_operation_request::Operation::ResetActivitiesOperation(op) => {
+            // The batcher forwards a ResetActivity. That operation always resets
+            // attempts, irrespective of the batch's reset_attempts field
+            // (service/worker/batcher/activities.go:792-815 @ v1.32.0).
+            let target = match op.activity {
+                Some(BatchResetActivity::Type(kind)) if !kind.is_empty() => {
+                    tokeira_kernel::ActivityControlTarget::Type(kind)
+                }
+                Some(BatchResetActivity::MatchAll(true)) => {
+                    tokeira_kernel::ActivityControlTarget::All
+                }
+                None => return Err(refuse("must provide ActivityType or MatchAll")),
+                _ => {
+                    return Err(refuse(
+                        "Either activity type must be set, or match all should be set to true",
+                    ));
+                }
+            };
+            (
+                BatchOperationType::ResetActivity,
+                BatchOperationParams::ResetActivity {
+                    identity: op.identity,
+                    target,
+                    reset_heartbeat: op.reset_heartbeat,
+                    keep_paused: op.keep_paused,
+                    jitter: crate::grpc::translate::proto_duration_value(op.jitter.as_ref()),
+                    restore_original_options: op.restore_original_options,
+                },
+            )
         }
         workflowservice::start_batch_operation_request::Operation::UpdateActivityOptionsOperation(
             op,
@@ -567,6 +578,7 @@ pub fn start_batch_request_to_edge(
             let patch = crate::workflow_service::build_activity_options_patch(
                 target,
                 options.as_ref(),
+                crate::grpc::translate::retry_interval_checks(op.activity_options.as_ref(), &update_mask),
                 &update_mask,
                 op.restore_original,
                 // StartBatchOperation rejects restore_original combined with a
@@ -717,6 +729,7 @@ pub fn batch_operation_type_to_proto(value: BatchOperationType) -> enums::BatchO
             enums::BatchOperationType::UpdateWorkflowExecutionOptions
         }
         BatchOperationType::UnpauseActivity => enums::BatchOperationType::UnpauseActivity,
+        BatchOperationType::ResetActivity => enums::BatchOperationType::ResetActivity,
         BatchOperationType::UpdateActivityOptions => {
             enums::BatchOperationType::UpdateActivityOptions
         }
@@ -814,6 +827,64 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn batch_activity_selectors_reach_every_pending_activity() {
+        let params = |operation| {
+            start_batch_request_to_edge(workflowservice::StartBatchOperationRequest {
+                namespace: "default".into(),
+                job_id: "job".into(),
+                reason: "maintenance".into(),
+                visibility_query: "WorkflowId = 'wf'".into(),
+                operation: Some(operation),
+                ..Default::default()
+            })
+            .expect("valid batch")
+            .operation_params
+        };
+        assert!(matches!(
+            params(StartOperation::ResetActivitiesOperation(
+                proto_batch::BatchOperationResetActivities {
+                    activity: Some(BatchResetActivity::MatchAll(true)),
+                    reset_heartbeat: true,
+                    keep_paused: true,
+                    restore_original_options: true,
+                    ..Default::default()
+                }
+            )),
+            BatchOperationParams::ResetActivity {
+                target: tokeira_kernel::ActivityControlTarget::All,
+                reset_heartbeat: true,
+                keep_paused: true,
+                restore_original_options: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            params(StartOperation::UnpauseActivitiesOperation(
+                proto_batch::BatchOperationUnpauseActivities {
+                    activity: Some(BatchUnpauseActivity::MatchAll(true)),
+                    ..Default::default()
+                }
+            )),
+            BatchOperationParams::UnpauseActivity {
+                target: tokeira_kernel::ActivityControlTarget::All,
+                ..
+            }
+        ));
+        let update = params(StartOperation::UpdateActivityOptionsOperation(
+            proto_batch::BatchOperationUpdateActivityOptions {
+                activity: Some(BatchUpdateActivity::MatchAll(true)),
+                restore_original: true,
+                ..Default::default()
+            },
+        ));
+        assert!(matches!(
+            update,
+            BatchOperationParams::UpdateActivityOptions { patch, .. }
+                if matches!(patch.target, tokeira_kernel::ActivityControlTarget::All)
+        ));
+    }
+
     fn sample_snapshot(
         operation_type: BatchOperationType,
         state: BatchOperationState,
@@ -844,6 +915,7 @@ mod tests {
             Just(BatchOperationType::Reset),
             Just(BatchOperationType::UpdateWorkflowExecutionOptions),
             Just(BatchOperationType::UnpauseActivity),
+            Just(BatchOperationType::ResetActivity),
             Just(BatchOperationType::UpdateActivityOptions),
         ]
     }
@@ -911,6 +983,7 @@ mod tests {
                     enums::BatchOperationType::UpdateWorkflowExecutionOptions
                 }
                 BatchOperationType::UnpauseActivity => enums::BatchOperationType::UnpauseActivity,
+                BatchOperationType::ResetActivity => enums::BatchOperationType::ResetActivity,
                 BatchOperationType::UpdateActivityOptions => {
                     enums::BatchOperationType::UpdateActivityOptions
                 }
@@ -1039,6 +1112,8 @@ mod tests {
             prop_oneof![
                 Just(String::new()),
                 Just("   ".to_owned()),
+                Just("()".to_owned()),
+                Just("UnknownAttribute = 'w'".to_owned()),
                 Just("WorkflowType = 'w'".to_owned())
             ],
             0usize..3,
@@ -1073,10 +1148,6 @@ mod tests {
             )
     }
 
-    /// The v1.32.0 start checks, written from `workflow_handler.go:5745-5763`
-    /// and `service/worker/batcher/workflow.go:178-332 @ v1.32.0` in their
-    /// order. A whitespace-only query counts as no selector, the one documented
-    /// departure in `validate_start_batch_request`.
     fn reference_refusal(req: &workflowservice::StartBatchOperationRequest) -> Option<String> {
         let go_type = |name: &str| format!("*workflowservice.StartBatchOperationRequest_{name}");
         let name = req.operation.as_ref().map(|operation| match operation {
@@ -1137,8 +1208,6 @@ mod tests {
             ));
         }
         let either = "Either activity type must be set, or match all should be set to true";
-        let blank_query =
-            !req.visibility_query.is_empty() && req.visibility_query.trim().is_empty();
         let operation_refusal = match req.operation.as_ref().expect("checked above") {
             StartOperation::SignalOperation(op) if op.signal.is_empty() => {
                 Some("must provide signal name".to_owned())
@@ -1198,7 +1267,16 @@ mod tests {
             }
             _ => None,
         };
-        operation_refusal.or_else(|| blank_query.then(|| MISSING_PARAMETERS.to_owned()))
+        operation_refusal.or_else(|| {
+            let position = match req.visibility_query.as_str() {
+                "()" => 29,
+                blank if !blank.is_empty() && blank.trim().is_empty() => 27 + blank.len(),
+                _ => return None,
+            };
+            Some(format!(
+                "invalid visibility query: malformed SQL query: syntax error at position {position}"
+            ))
+        })
     }
 
     // Feature: v132-batch-operations-and-workers, Property 2: start validation agrees with the reference order
@@ -1207,6 +1285,7 @@ mod tests {
         #[test]
         fn property_start_validation_agrees_with_the_reference_order(
             request in arb_start_request(),
+            blank in "[ \t\n]{1,16}",
         ) {
             let expected = reference_refusal(&request);
             let validated = validate_start_batch_request(&request).err().map(|error| error.to_string());
@@ -1215,7 +1294,50 @@ mod tests {
                 let translated = start_batch_request_to_edge(request).err().map(|error| error.to_string());
                 prop_assert_eq!(translated, Some(expected));
             }
+            // Reach both blank-query branches on every run, independent of earlier faults.
+            let mut request = workflowservice::StartBatchOperationRequest {
+                operation: Some(StartOperation::TerminationOperation(Default::default())),
+                namespace: "ns".into(),
+                reason: "cleanup".into(),
+                job_id: "job".into(),
+                visibility_query: blank,
+                ..Default::default()
+            };
+            for with_executions in [false, true] {
+                if with_executions {
+                    request.executions.push(Default::default());
+                }
+                let error = start_batch_request_to_edge(request.clone()).unwrap_err();
+                prop_assert_eq!(Some(error.to_string()), reference_refusal(&request));
+            }
         }
+    }
+
+    #[test]
+    fn batch_query_requires_a_condition_but_does_not_resolve_names() {
+        let mut request = batch_reset_request(None);
+        for query in [
+            "()",
+            "WorkflowId =",
+            "ORDER BY WorkflowId",
+            "GROUP BY WorkflowType",
+        ] {
+            request.visibility_query = query.into();
+            assert!(
+                start_batch_request_to_edge(request.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with("invalid visibility query: ")
+            );
+        }
+        request.visibility_query = "NotRegistered = 'x'".into();
+        assert_eq!(
+            start_batch_request_to_edge(request)
+                .unwrap()
+                .visibility_query
+                .as_deref(),
+            Some("NotRegistered = 'x'")
+        );
     }
 
     #[test]
@@ -1249,7 +1371,7 @@ mod tests {
             1..5,
         );
         prop_oneof![
-            "[A-Za-z]{1,10} = '[a-z]{1,6}'".prop_map(|query| (Some(query), Vec::new(), false)),
+            "Attr[A-Za-z]{1,10} = '[a-z]{1,6}'".prop_map(|query| (Some(query), Vec::new(), false)),
             (refs, any::<bool>()).prop_map(|(refs, deprecated)| (None, refs, deprecated)),
         ]
     }

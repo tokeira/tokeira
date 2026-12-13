@@ -715,6 +715,7 @@ where
         };
         let rule_id = rule.id.clone();
         Ok(Some(Command::PauseActivity(PauseActivityRequest {
+            pause_request_id: String::new(),
             target: ActivityControlTarget::Id(activity.activity_id.clone()),
             identity: rule.created_by_identity.clone(),
             reason: rule.description.clone(),
@@ -3477,6 +3478,7 @@ mod tests {
         let activity = tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -3597,6 +3599,7 @@ mod tests {
         let activity = tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -4189,7 +4192,7 @@ mod tests {
                 replace_activity_fixture(&repo, state).await;
                 let now = OffsetDateTime::now_utc();
                 let request = |id: &str| RequestContext { request_id: RequestId(id.into()), ..RequestContext::unattributed(now) };
-                runtime.submit(task.run_key, Command::PauseActivity(tokeira_kernel::PauseActivityRequest {
+                runtime.submit(task.run_key, Command::PauseActivity(tokeira_kernel::PauseActivityRequest { pause_request_id: String::new(),
                     target: tokeira_kernel::ActivityControlTarget::Id(task.activity_id.clone()),
                     identity: "operator".into(), reason: "control fixture".into(), rule_id: None,
                     request: request("pause"), now,
@@ -4768,6 +4771,7 @@ mod tests {
             .pause_activities(
                 token.run_key,
                 tokeira_kernel::PauseActivityRequest {
+                    pause_request_id: String::new(),
                     target: ActivityControlTarget::Id(token.activity_id.clone()),
                     identity: "operator".to_string(),
                     reason: "investigate".to_string(),
@@ -5337,6 +5341,7 @@ mod tests {
         tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -5865,6 +5870,7 @@ mod tests {
                         .pause_activities(
                             state.run_key,
                             tokeira_kernel::PauseActivityRequest {
+                                pause_request_id: String::new(),
                                 target: ActivityControlTarget::Id(task.activity_id.clone()),
                                 identity: "operator".to_string(),
                                 reason: "refused".to_string(),

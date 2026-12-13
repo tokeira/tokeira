@@ -54,10 +54,16 @@ which it records as reported. Tokeira serves both.
 
 ### Group A — time skipping
 
-**Admission.** The edge authorizes the full method and request namespace, then
-resolves the name and checks namespace state before the handler checks the
-request. A denial returns `PERMISSION_DENIED` without a namespace read. For
-example, a poll without an execution in an unknown namespace returns
+**Admission.** The edge checks the namespace name's byte length before
+authentication. For example, a poll with a 1,001-byte name returns
+`INVALID_ARGUMENT` without calling policy
+(`service/frontend/fx.go:294-305,679-684`, `common/dynamicconfig/constants.go:494-496`,
+`common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0`).
+For names within the limit, the edge authenticates the caller and authorizes
+the full method and request namespace. A denial returns `PERMISSION_DENIED`
+without a namespace read. For an allowed caller, the edge resolves the name
+and checks namespace state before the handler checks the request. For example,
+a poll without an execution in the unknown namespace `missing` returns
 `PERMISSION_DENIED` for a denied caller and `NOT_FOUND` for an allowed caller
 (`service/frontend/fx.go:294-305`, `common/authorization/interceptor.go:160-184,322-329`,
 `common/rpc/interceptor/namespace_validator.go:202-217,315-320 @ v1.32.0`).
@@ -300,8 +306,9 @@ Time_Skipping_Refusal at its check. An absent config passes that check.
 
 ### Property 2: Admission precedes execution and the gate
 
-*For any* `PollWorkflowExecutionTimeSkippingRequest`, policy receives the full
-poll method and request namespace once. Denial yields `PERMISSION_DENIED` with
+*For any* `PollWorkflowExecutionTimeSkippingRequest` with a namespace name within
+the byte limit and an authenticated caller, policy receives the full poll method
+and request namespace once. Denial yields `PERMISSION_DENIED` with
 no namespace read. For an allowed caller the first namespace fault wins, then
 an execution fault, then Time_Skipping_Refusal, whatever `fast_forward_id` holds.
 

@@ -654,7 +654,7 @@ fn collect_admission_links(
     combined
 }
 
-fn validate_links(links: &[proto_common::Link]) -> Result<(), ProtoConversionError> {
+pub(super) fn validate_links(links: &[proto_common::Link]) -> Result<(), ProtoConversionError> {
     // Mirror `links.Validate` (`common/links/validator.go:14-65 @ v1.32.0`), which
     // Start, signal-with-start, Signal, RequestCancel and Terminate all call
     // (`service/frontend/workflow_handler.go:695, 2250, 2295, 2359, 2454 @ v1.32.0`):
@@ -1020,23 +1020,18 @@ fn activity_retry_classification(failure: &failure_proto::Failure) -> ActivityFa
     }
 }
 
-fn retry_policy_to_domain(value: &tokeira_proto::common::RetryPolicy) -> RetryPolicy {
+// Legacy replacements bypass validation, and nested fields are
+// validated against the target. Clamping a coefficient or a signed
+// attempt count here would hide errors from that merge. Keep the
+// int32 bits for the round trip through the unsigned domain field
+// (service/history/api/updateactivityoptions/api.go:186-212,288-291,
+// common/retrypolicy/retry_policy.go:109-128 @ v1.32.0).
+fn retry_policy_to_domain(value: &proto_common::RetryPolicy) -> RetryPolicy {
     RetryPolicy {
-        initial_interval: retry_duration_to_time(
-            value.initial_interval.as_ref(),
-            value.maximum_attempts,
-        )
-        .unwrap_or(time::Duration::ZERO),
-        backoff_coefficient: if value.backoff_coefficient > 0.0 {
-            value.backoff_coefficient
-        } else {
-            1.0
-        },
-        maximum_interval: retry_duration_to_time(
-            value.maximum_interval.as_ref(),
-            value.maximum_attempts,
-        ),
-        maximum_attempts: value.maximum_attempts.max(0) as u32,
+        initial_interval: proto_duration_value(value.initial_interval.as_ref()).unwrap_or_default(),
+        maximum_interval: proto_duration_value(value.maximum_interval.as_ref()),
+        backoff_coefficient: value.backoff_coefficient,
+        maximum_attempts: value.maximum_attempts as u32,
         non_retryable_error_types: value.non_retryable_error_types.clone(),
     }
 }
@@ -1083,7 +1078,7 @@ fn activity_retry_policy_with_defaults(
 
 /// Validate a defaulted command policy and return the values history must record.
 /// The order determines the first error and whether caps apply at all
-/// (common/retrypolicy/retry_policy.go:65-97 @ v1.31.0).
+/// (common/retrypolicy/retry_policy.go:103-140 @ v1.32.0).
 fn validate_activity_retry_policy(
     policy: proto_common::RetryPolicy,
 ) -> Result<RetryPolicy, ProtoConversionError> {
@@ -1119,28 +1114,8 @@ fn validate_activity_retry_policy(
                 "MaximumAttempts cannot be negative on retry policy.".into(),
             ));
         }
-        for excluded in &policy.non_retryable_error_types {
-            if let Some(name) = excluded.strip_prefix("TemporalTimeout:") {
-                // TimeoutTypeFromString accepts canonical and shorthand names,
-                // but Validate excludes Unspecified. The server pins this parser
-                // in enums/v1/workflow.go-helpers.pb.go:199-217 @ go.temporal.io/api v1.62.8.
-                if !matches!(
-                    name,
-                    "StartToClose"
-                        | "ScheduleToStart"
-                        | "ScheduleToClose"
-                        | "Heartbeat"
-                        | "TIMEOUT_TYPE_START_TO_CLOSE"
-                        | "TIMEOUT_TYPE_SCHEDULE_TO_START"
-                        | "TIMEOUT_TYPE_SCHEDULE_TO_CLOSE"
-                        | "TIMEOUT_TYPE_HEARTBEAT"
-                ) {
-                    return Err(ProtoConversionError::InvalidArgument(format!(
-                        "Invalid timeout type value: {name}."
-                    )));
-                }
-            }
-        }
+        tokeira_kernel::validate_retry_timeout_types(&policy.non_retryable_error_types)
+            .map_err(ProtoConversionError::InvalidArgument)?;
         (initial, policy.maximum_interval.map(|_| maximum))
     };
     Ok(RetryPolicy {
@@ -2120,6 +2095,50 @@ pub fn signal_request_to_edge(
     })
 }
 
+/// Matching parses a partition before checking the task type, and both
+/// checks precede the stats restriction (common/tqid/task_queue_id.go:186-194,481-503
+/// and service/matching/matching_engine.go:1593-1610 @ v1.32.0). Only recognize
+/// non-root names here. Other queue names keep their existing admission rules.
+pub(crate) fn validate_queue_partition(
+    queue: &taskqueue_proto::TaskQueue,
+    task_type: i32,
+    report_stats: bool,
+) -> Result<(), String> {
+    let partition = queue
+        .name
+        .strip_prefix("/_sys/")
+        .and_then(|name| name.rsplit_once('/'))
+        .filter(|(base, id)| {
+            !base.is_empty()
+                && !base.starts_with("/_sys/")
+                && id.parse::<i64>().is_ok_and(|n| n > 0)
+        });
+    if queue.kind == enums::TaskQueueKind::WorkerCommands as i32 {
+        if let Some((base, _)) = partition {
+            return Err(format!(
+                "worker-commands partitions cannot have non-zero partition ID. base name: {base}"
+            ));
+        }
+        if task_type != enums::TaskQueueType::Nexus as i32 {
+            // Go prints the short name or the unknown enum number
+            // (enums/v1/task_queue.pb.go:146-156 in go.temporal.io/api v1.63.5).
+            let name = match enums::TaskQueueType::try_from(task_type) {
+                Ok(enums::TaskQueueType::Workflow) => "Workflow".to_owned(),
+                Ok(enums::TaskQueueType::Activity) => "Activity".to_owned(),
+                _ => task_type.to_string(),
+            };
+            return Err(format!(
+                "worker-commands partitions must have nexus task type, got: {name}. base name: {}",
+                queue.name
+            ));
+        }
+    }
+    if report_stats && partition.is_some() {
+        return Err("DescribeTaskQueue stats are only supported for the root partition".to_owned());
+    }
+    Ok(())
+}
+
 // v1.62-sync: reads deprecated `PollWorkflowTaskQueueRequest.worker_version_capabilities`
 // for wire-compat with v0.4-era SDK workers. v1.62 replaces it with
 // `deployment_options`; migration is tracked under `runtime-worker-versioning`.
@@ -2129,6 +2148,8 @@ pub fn poll_request_to_edge(
 ) -> Result<PollWorkflowTaskQueueRequest, ProtoConversionError> {
     let task_queue_present = req.task_queue.is_some();
     let task_queue = req.task_queue.clone().unwrap_or_default();
+    validate_queue_partition(&task_queue, enums::TaskQueueType::Workflow as i32, false)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     let versioning_metadata_present = req.deployment_options.is_some()
         || req
             .worker_version_capabilities
@@ -3464,15 +3485,7 @@ fn version_task_queue_from_edge(
 fn broker_backlog_stats_to_proto(
     stats: tokeira_runtime::BrokerBacklogStats,
 ) -> taskqueue_proto::TaskQueueStats {
-    taskqueue_proto::TaskQueueStats {
-        rate_limiting_active: false,
-        approximate_backlog_count: stats.count as i64,
-        approximate_backlog_age: time::Duration::try_from(stats.oldest_age)
-            .ok()
-            .map(to_proto_duration),
-        tasks_add_rate: 0.0,
-        tasks_dispatch_rate: 0.0,
-    }
+    task_queue_stats_to_proto(stats.into())
 }
 
 fn version_task_queue_info_from_edge(
@@ -4451,7 +4464,8 @@ pub fn signal_response_to_proto(
 }
 
 /// Build the proto poll response from the edge DTO.
-// v132-batch-operations-and-workers owns migration of poller_group_infos.
+// Both poller group fields stay at their wire defaults, including the deprecated list
+// (service/frontend/workflow_handler.go:1175-1192 @ v1.32.0).
 #[allow(deprecated)]
 pub fn poll_response_to_proto(
     resp: PollWorkflowTaskQueueResponse,
@@ -4586,14 +4600,23 @@ pub fn completed_response_to_proto(
     }
 }
 
+/// Render a description at the current time for callers without an injected clock.
 pub fn describe_response_to_proto(
     resp: WorkflowExecutionDescription,
+) -> workflowservice::DescribeWorkflowExecutionResponse {
+    describe_response_to_proto_at(resp, OffsetDateTime::now_utc())
+}
+
+/// All activities in one response must see the same instant at the retry boundary.
+pub(crate) fn describe_response_to_proto_at(
+    resp: WorkflowExecutionDescription,
+    now: OffsetDateTime,
 ) -> workflowservice::DescribeWorkflowExecutionResponse {
     let execution_config = Some(execution_config_to_proto(&resp.execution_config));
     let pending_activities = resp
         .pending_activities
         .iter()
-        .map(pending_activity_to_proto)
+        .map(|act| pending_activity_to_proto(act, now))
         .collect();
     let pending_children = resp
         .pending_children
@@ -4782,8 +4805,28 @@ fn execution_config_to_proto(
 
 fn pending_activity_to_proto(
     act: &crate::translate::PendingActivityDescription,
+    now: OffsetDateTime,
 ) -> workflow::PendingActivityInfo {
+    // A parked activity has no dispatch to count down to. For a future
+    // attempt the interval spans the whole backoff, with a missing completion
+    // read as the Unix epoch (service/history/workflow/activity.go:114-134 @ v1.32.0).
+    let next = act.current_attempt_scheduled_at.filter(|at| {
+        *at > now
+            && !act.is_started
+            && !act.cancel_requested
+            && !act.paused
+            && act.activity_options.retry_policy.is_some()
+    });
     workflow::PendingActivityInfo {
+        last_attempt_complete_time: act.last_attempt_complete_time.map(to_proto_timestamp),
+        next_attempt_schedule_time: next.map(to_proto_timestamp),
+        current_retry_interval: next.map(|at| {
+            to_proto_duration(
+                at - act
+                    .last_attempt_complete_time
+                    .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+            )
+        }),
         activity_id: act.activity_id.clone(),
         activity_type: Some(proto_common::ActivityType {
             name: act.activity_type.clone(),
@@ -5183,7 +5226,8 @@ pub fn system_info_to_proto(resp: SystemInfo) -> workflowservice::GetSystemInfoR
     }
 }
 
-// v132-batch-operations-and-workers owns migration of poller_group_infos.
+// Both poller group fields stay at their wire defaults, including the deprecated list
+// (service/frontend/namespace_handler.go:339-345,368-374 @ v1.32.0).
 #[allow(deprecated)]
 pub fn namespace_to_proto(
     namespace: NamespaceDescription,
@@ -5222,11 +5266,14 @@ pub fn namespace_to_proto(
                 // Ground-truth: `service/frontend/namespace_handler.go:868 @ v1.31.0`.
                 standalone_activities,
                 worker_poll_complete_on_shutdown: false,
-                poller_autoscaling: false,
+                // Workers may opt in even when the namespace does not
+                // enroll them automatically (service/frontend/namespace_handler.go:914-915
+                // and common/dynamicconfig/constants.go:3628-3632 @ v1.32.0).
+                poller_autoscaling: true,
+                poller_autoscaling_auto_enroll: false,
                 worker_commands: false,
                 standalone_nexus_operation: false,
                 workflow_update_callbacks: false,
-                poller_autoscaling_auto_enroll: false,
                 workflow_task_completion_pagination: false,
                 // Start delay ships enabled (chasm/lib/activity/config.go:31-35
                 // and service/frontend/namespace_handler.go:906-907 @ v1.32.0).
@@ -5458,10 +5505,50 @@ pub fn describe_task_queue_request_to_edge(
             "DescribeTaskQueueRequest.task_queue",
         ))?;
 
-    let task_kind = match req.task_queue_type {
+    // Enhanced mode uses workflow for the matching request regardless
+    // of the types selected for reporting (service/frontend/workflow_handler.go:3373-3379 @ v1.32.0).
+    let task_type = if req.task_queue_type == enums::TaskQueueType::Unspecified as i32
+        || req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32
+    {
+        enums::TaskQueueType::Workflow as i32
+    } else {
+        req.task_queue_type
+    };
+    validate_queue_partition(task_queue, task_type, req.report_stats)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+
+    let task_kind = match task_type {
         x if x == enums::TaskQueueType::Activity as i32 => TaskKind::Activity,
         _ => TaskKind::Workflow,
     };
+    // An omitted selector requests the default build (unversioned without
+    // assignment rules). An explicit empty selector selects nothing
+    // (service/matching/matching_engine.go:1451-1454,1795-1805 @ v1.32.0).
+    let enhanced = (req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32).then(|| {
+        let mut selection =
+            req.versions
+                .unwrap_or_else(|| taskqueue_proto::TaskQueueVersionSelection {
+                    unversioned: true,
+                    ..Default::default()
+                });
+        if selection.unversioned {
+            selection.build_ids.push(String::new());
+        }
+        crate::translate::EnhancedTaskQueueSelection {
+            build_ids: selection.build_ids.into_iter().collect(),
+            all_active: selection.all_active,
+            task_queue_types: if req.task_queue_types.is_empty() {
+                [
+                    enums::TaskQueueType::Workflow as i32,
+                    enums::TaskQueueType::Activity as i32,
+                ]
+                .into()
+            } else {
+                req.task_queue_types.into_iter().collect()
+            },
+            report_pollers: req.report_pollers,
+        }
+    });
 
     Ok(EdgeDescribeTaskQueueRequest {
         namespace: req.namespace,
@@ -5471,7 +5558,7 @@ pub fn describe_task_queue_request_to_edge(
             == Some(enums::TaskQueueKind::Sticky),
         include_status: req.include_task_queue_status,
         report_stats: req.report_stats,
-        enhanced: req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32,
+        enhanced,
     })
 }
 
@@ -5543,6 +5630,38 @@ fn task_queue_partition_to_proto(
 pub fn describe_task_queue_response_to_proto(
     resp: EdgeDescribeTaskQueueResponse,
 ) -> workflowservice::DescribeTaskQueueResponse {
+    // Enhanced replies have no legacy status, configuration or top-level
+    // statistics (service/matching/matching_engine.go:1551-1590 @ v1.32.0).
+    if let Some(versions) = resp.versions_info {
+        let versions_info = versions
+            .into_iter()
+            .map(|(id, types)| {
+                let types_info = types
+                    .into_iter()
+                    .map(|(kind, info)| {
+                        (
+                            kind,
+                            taskqueue_proto::TaskQueueTypeInfo {
+                                pollers: info.pollers.into_iter().map(poller_to_proto).collect(),
+                                stats: info.stats.map(task_queue_stats_to_proto),
+                            },
+                        )
+                    })
+                    .collect();
+                (
+                    id,
+                    taskqueue_proto::TaskQueueVersionInfo {
+                        types_info,
+                        task_reachability: enums::BuildIdTaskReachability::Unspecified as i32,
+                    },
+                )
+            })
+            .collect();
+        return workflowservice::DescribeTaskQueueResponse {
+            versions_info,
+            ..Default::default()
+        };
+    }
     // Worker-version capabilities are still absent, but queue-level Worker
     // Deployment versioning is published when the queue is owned by a deployment.
     let versioning_info = resp
@@ -5554,55 +5673,8 @@ pub fn describe_task_queue_response_to_proto(
         .map(|(priority_key, stats)| (priority_key, task_queue_stats_to_proto(stats)))
         .collect();
     let stats = resp.stats.map(task_queue_stats_to_proto);
-    let mut versions_info = std::collections::BTreeMap::new();
-    if resp.workflow_stats.is_some() || resp.activity_stats.is_some() {
-        let mut types_info = std::collections::BTreeMap::new();
-        if let Some(workflow_stats) = resp.workflow_stats {
-            types_info.insert(
-                enums::TaskQueueType::Workflow as i32,
-                taskqueue_proto::TaskQueueTypeInfo {
-                    pollers: Vec::new(),
-                    stats: Some(task_queue_stats_to_proto(workflow_stats)),
-                },
-            );
-        }
-        if let Some(activity_stats) = resp.activity_stats {
-            types_info.insert(
-                enums::TaskQueueType::Activity as i32,
-                taskqueue_proto::TaskQueueTypeInfo {
-                    pollers: Vec::new(),
-                    stats: Some(task_queue_stats_to_proto(activity_stats)),
-                },
-            );
-        }
-        versions_info.insert(
-            String::new(),
-            taskqueue_proto::TaskQueueVersionInfo {
-                types_info,
-                task_reachability: enums::BuildIdTaskReachability::Unspecified as i32,
-            },
-        );
-    }
     workflowservice::DescribeTaskQueueResponse {
-        pollers: resp
-            .pollers
-            .into_iter()
-            .map(
-                |poller| tokeira_proto::public::temporal::api::taskqueue::v1::PollerInfo {
-                    last_access_time: poller.last_access_time.map(to_proto_timestamp),
-                    identity: poller.identity,
-                    rate_per_second: poller.rate_per_second,
-                    worker_version_capabilities: None,
-                    deployment_options: poller.deployment.zip(poller.build_id).map(
-                        |(deployment_name, build_id)| deployment_proto::WorkerDeploymentOptions {
-                            deployment_name,
-                            build_id,
-                            worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-                        },
-                    ),
-                },
-            )
-            .collect(),
+        pollers: resp.pollers.into_iter().map(poller_to_proto).collect(),
         stats,
         stats_by_priority_key,
         versioning_info,
@@ -5614,7 +5686,23 @@ pub fn describe_task_queue_response_to_proto(
                 ..Default::default()
             }
         }),
-        versions_info,
+        versions_info: BTreeMap::new(),
+    }
+}
+
+fn poller_to_proto(poller: crate::translate::PollerInfo) -> taskqueue_proto::PollerInfo {
+    taskqueue_proto::PollerInfo {
+        last_access_time: poller.last_access_time.map(to_proto_timestamp),
+        identity: poller.identity,
+        rate_per_second: poller.rate_per_second,
+        worker_version_capabilities: None,
+        deployment_options: poller.deployment.zip(poller.build_id).map(
+            |(deployment_name, build_id)| deployment_proto::WorkerDeploymentOptions {
+                deployment_name,
+                build_id,
+                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+            },
+        ),
     }
 }
 
@@ -5622,13 +5710,13 @@ fn task_queue_stats_to_proto(
     stats: crate::translate::TaskQueueStatsDto,
 ) -> taskqueue_proto::TaskQueueStats {
     taskqueue_proto::TaskQueueStats {
-        rate_limiting_active: false,
+        rate_limiting_active: stats.rate_limiting_active,
         approximate_backlog_count: stats.approximate_backlog_count,
         approximate_backlog_age: time::Duration::try_from(stats.approximate_backlog_age)
             .ok()
             .map(to_proto_duration),
-        tasks_add_rate: 0.0,
-        tasks_dispatch_rate: 0.0,
+        tasks_add_rate: stats.tasks_add_rate,
+        tasks_dispatch_rate: stats.tasks_dispatch_rate,
     }
 }
 
@@ -7542,6 +7630,8 @@ pub fn poll_activity_request_to_edge(
 ) -> Result<crate::translate::PollActivityTaskQueueRequest, ProtoConversionError> {
     let task_queue_present = req.task_queue.is_some();
     let task_queue = req.task_queue.clone().unwrap_or_default();
+    validate_queue_partition(&task_queue, enums::TaskQueueType::Activity as i32, false)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     let versioning_metadata_present = req.deployment_options.is_some()
         || req
             .worker_version_capabilities
@@ -7604,7 +7694,8 @@ pub fn poll_activity_request_to_edge(
     })
 }
 
-// v132-batch-operations-and-workers owns migration of poller_group_infos.
+// Both poller group fields stay at their wire defaults, including the deprecated list
+// (service/frontend/workflow_handler.go:1408-1429 @ v1.32.0).
 #[allow(deprecated)]
 pub fn poll_activity_response_to_proto(
     resp: crate::translate::PollActivityTaskQueueResponse,
@@ -7869,7 +7960,6 @@ pub(crate) fn activity_options_to_edge(
         value.start_to_close_timeout.as_ref(),
         value.heartbeat_timeout.as_ref(),
     )?;
-    validate_retry_durations(value.retry_policy.as_ref())?;
     Ok(crate::translate::ActivityOptions {
         task_queue: value.task_queue.as_ref().map(|queue| queue.name.clone()),
         schedule_to_close_timeout: proto_duration_to_time(value.schedule_to_close_timeout.as_ref()),
@@ -7878,6 +7968,59 @@ pub(crate) fn activity_options_to_edge(
         heartbeat_timeout: proto_duration_to_time(value.heartbeat_timeout.as_ref()),
         retry_policy: value.retry_policy.as_ref().map(retry_policy_to_domain),
         priority: priority_to_edge(value.priority.as_ref())?,
+    })
+}
+
+// Unselected priority fields cannot invalidate a partial update
+// (chasm/lib/activity/validator.go:590-610 @ v1.32.0).
+fn mask_activity_priority(
+    value: &mut activity_proto::ActivityOptions,
+    mask: &[String],
+    restore: bool,
+) {
+    if restore {
+        value.priority = None;
+    } else if !crate::workflow_service::option_field_exact_selected(mask, "priority")
+        && let Some(priority) = value.priority.as_mut()
+    {
+        if !crate::workflow_service::option_field_selected(mask, "priority.priority_key") {
+            priority.priority_key = 0;
+        }
+        if !crate::workflow_service::option_field_selected(mask, "priority.fairness_key") {
+            priority.fairness_key.clear();
+        }
+        if !crate::workflow_service::option_field_selected(mask, "priority.fairness_weight") {
+            priority.fairness_weight = 0.0;
+        }
+    }
+}
+
+// The legacy API accepts paths beyond the execution allowlist. Even a
+// child that writes no field selects the merged check. Keep mixed signs
+// across duration normalization until the target's maximum attempts are
+// known (common/util/proto.go:50-65, common/activityoptions/merge.go:77-122,
+// common/primitives/timestamp/duration.go:67-80 @ v1.32.0).
+pub(crate) fn retry_interval_checks(
+    options: Option<&activity_proto::ActivityOptions>,
+    mask: &[String],
+) -> Option<tokeira_kernel::ActivityRetryIntervalChecks> {
+    if !mask
+        .iter()
+        .any(|p| p.starts_with("retryPolicy.") || p.starts_with("retry_policy."))
+    {
+        return None;
+    }
+    let policy = options.and_then(|o| o.retry_policy.as_ref());
+    let selected = |field| crate::workflow_service::option_field_exact_selected(mask, field);
+    let mixed = |value: Option<prost_types::Duration>| {
+        value.is_some_and(|d| (d.seconds > 0 && d.nanos < 0) || (d.seconds < 0 && d.nanos > 0))
+    };
+    let whole = selected("retry_policy");
+    Some(tokeira_kernel::ActivityRetryIntervalChecks {
+        initial_mixed_signs: (whole || selected("retry_policy.initial_interval"))
+            && mixed(policy.and_then(|p| p.initial_interval)),
+        maximum_mixed_signs: (whole || selected("retry_policy.maximum_interval"))
+            && mixed(policy.and_then(|p| p.maximum_interval)),
     })
 }
 
@@ -7893,6 +8036,7 @@ pub(crate) fn activity_options_patch_to_edge(
         !restore_original && crate::workflow_service::option_field_selected(update_mask, field)
     };
     let mut value = value.clone();
+    mask_activity_priority(&mut value, update_mask, restore_original);
     for (field, duration) in [
         (
             "schedule_to_close_timeout",
@@ -7969,6 +8113,155 @@ fn validate_activity_target<A>(
     Ok((execution, activity))
 }
 
+// Normalize each path component independently so mixed spellings select
+// the same fields in both validation and merge (common/util/proto.go:11-47 @ v1.32.0).
+fn activity_mask_path(path: &str) -> String {
+    path.split('.')
+        .map(|segment| {
+            let mut words = segment.split('_');
+            let mut name = words.next().unwrap_or_default().to_owned();
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_lowercase();
+            }
+            for word in words {
+                let mut part = word.to_ascii_lowercase();
+                if let Some(first) = part.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                name.push_str(&part);
+            }
+            name
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Check the execution API's mask before examining any selected value. An
+/// entire retry policy receives defaults, whereas a partial update inherits
+/// unselected fields from each activity (chasm/lib/activity/validator.go:484-501,533-643 @ v1.32.0).
+pub(crate) fn validate_activity_execution_options(
+    req: &mut workflowservice::UpdateActivityExecutionOptionsRequest,
+) -> Result<(), ProtoConversionError> {
+    if req.restore_original {
+        if req
+            .update_mask
+            .as_ref()
+            .is_some_and(|m| !m.paths.is_empty())
+        {
+            return Err(invalid_argument(
+                "Both UpdateMask and RestoreOriginal are provided",
+            ));
+        }
+        return Ok(());
+    }
+    let opts = req
+        .activity_options
+        .as_mut()
+        .ok_or_else(|| invalid_argument("ActivityOptions are not provided"))?;
+    let mask = req
+        .update_mask
+        .as_mut()
+        .ok_or_else(|| invalid_argument("UpdateMask is not provided"))?;
+    if mask.paths.is_empty() {
+        return Err(invalid_argument(
+            "UpdateMask must specify at least one path",
+        ));
+    }
+    for path in &mut mask.paths {
+        let normalized = activity_mask_path(path);
+        if !matches!(
+            normalized.as_str(),
+            "taskQueue.name"
+                | "scheduleToCloseTimeout"
+                | "scheduleToStartTimeout"
+                | "startToCloseTimeout"
+                | "heartbeatTimeout"
+                | "priority"
+                | "priority.priorityKey"
+                | "priority.fairnessKey"
+                | "priority.fairnessWeight"
+                | "retryPolicy"
+                | "retryPolicy.initialInterval"
+                | "retryPolicy.backoffCoefficient"
+                | "retryPolicy.maximumInterval"
+                | "retryPolicy.maximumAttempts"
+                | "startDelay"
+        ) {
+            return Err(ProtoConversionError::InvalidArgument(format!(
+                "unsupported update_mask path: {}",
+                go_quote(path)
+            )));
+        }
+        *path = normalized;
+    }
+    let has = |field: &str| mask.paths.iter().any(|p| p == field);
+    if has("taskQueue.name") {
+        validate_user_task_queue(opts.task_queue.as_ref())?;
+    }
+    let selected = |name: &str, value: Option<prost_types::Duration>| value.filter(|_| has(name));
+    validate_activity_durations(
+        selected("scheduleToCloseTimeout", opts.schedule_to_close_timeout).as_ref(),
+        selected("scheduleToStartTimeout", opts.schedule_to_start_timeout).as_ref(),
+        selected("startToCloseTimeout", opts.start_to_close_timeout).as_ref(),
+        selected("heartbeatTimeout", opts.heartbeat_timeout).as_ref(),
+    )?;
+    mask_activity_priority(opts, &mask.paths, false);
+    priority_to_edge(opts.priority.as_ref())?;
+    if has("retryPolicy") {
+        let policy = activity_retry_policy_with_defaults(opts.retry_policy.as_ref());
+        // With one attempt Validate skips durations. Retain their original
+        // signs for any independently selected subfields below
+        // (chasm/lib/activity/validator.go:612-641 @ v1.32.0).
+        opts.retry_policy = Some(if policy.maximum_attempts == 1 {
+            policy
+        } else {
+            retry_policy_from_domain(&validate_activity_retry_policy(policy)?)
+        });
+    }
+    let interval = |name, value: &mut Option<prost_types::Duration>| {
+        let capped = validate_and_cap_proto_duration(value.as_ref()).map_err(|error| {
+            ProtoConversionError::InvalidArgument(format!(
+                "invalid {name} set on retry policy: {error}"
+            ))
+        })?;
+        if value.is_some() {
+            *value = Some(to_proto_duration(capped));
+        }
+        Ok::<_, ProtoConversionError>(())
+    };
+    if has("retryPolicy.initialInterval")
+        && let Some(p) = &mut opts.retry_policy
+    {
+        interval("InitialInterval", &mut p.initial_interval)?;
+    }
+    if has("retryPolicy.backoffCoefficient")
+        && opts
+            .retry_policy
+            .as_ref()
+            .is_none_or(|p| p.backoff_coefficient < 1.0)
+    {
+        return Err(invalid_argument(
+            "BackoffCoefficient cannot be less than 1 on retry policy.",
+        ));
+    }
+    if has("retryPolicy.maximumInterval")
+        && let Some(p) = &mut opts.retry_policy
+    {
+        interval("MaximumInterval", &mut p.maximum_interval)?;
+    }
+    if has("retryPolicy.maximumAttempts")
+        && opts
+            .retry_policy
+            .as_ref()
+            .is_some_and(|p| p.maximum_attempts < 0)
+    {
+        return Err(invalid_argument(
+            "MaximumAttempts cannot be negative on retry policy.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn update_activity_options_to_edge(
     req: workflowservice::UpdateActivityOptionsRequest,
 ) -> Result<crate::translate::UpdateActivityOptionsRequest, ProtoConversionError> {
@@ -7979,7 +8272,14 @@ pub fn update_activity_options_to_edge(
         Activity::Type(activity_type) => crate::translate::ActivityTarget::Type(activity_type),
         Activity::MatchAll(_) => crate::translate::ActivityTarget::MatchAll,
     };
-    let update_mask = req.update_mask.map(|mask| mask.paths).unwrap_or_default();
+    let mut update_mask = req.update_mask.map(|mask| mask.paths).unwrap_or_default();
+    for path in &mut update_mask {
+        let normalized = activity_mask_path(path);
+        if normalized == "retryPolicy" || normalized.starts_with("retryPolicy.") {
+            *path = normalized;
+        }
+    }
+    let retry_interval_checks = retry_interval_checks(req.activity_options.as_ref(), &update_mask);
     let activity_options = req
         .activity_options
         .as_ref()
@@ -7991,6 +8291,7 @@ pub fn update_activity_options_to_edge(
         run_id: non_empty(execution.run_id),
         identity: req.identity,
         activity_options,
+        retry_interval_checks,
         update_mask,
         target,
         restore_original: req.restore_original,
@@ -8019,6 +8320,7 @@ pub fn pause_activity_to_edge(
         Activity::Type(activity_type) => crate::translate::ActivityTarget::Type(activity_type),
     };
     Ok(crate::translate::PauseActivityRequest {
+        pause_request_id: req.request_id,
         namespace: req.namespace,
         workflow_id: execution.workflow_id,
         run_id: non_empty(execution.run_id),
@@ -9226,6 +9528,158 @@ mod tests {
         }
     }
 
+    fn generated_bands() -> impl Strategy<Value = tokeira_runtime::PriorityBacklogStats> {
+        prop::collection::btree_map(1i32..=5, (0u16..100, 0u16..100, any::<bool>()), 0..=5)
+            .prop_map(|bands| {
+                bands
+                    .into_iter()
+                    .map(|(key, (adds, dispatches, limited))| {
+                        (
+                            key,
+                            tokeira_runtime::BrokerBacklogStats {
+                                add_rate: f32::from(adds) / 4.0,
+                                dispatch_rate: f32::from(dispatches) / 4.0,
+                                rate_limiting_active: limited,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect()
+            })
+    }
+
+    proptest! {
+        // Feature: v132-batch-operations-and-workers, Property 10: merging adds rates and ORs the flag
+        // The same events contribute once through either describe response.
+        #[test]
+        fn property_merging_adds_rates_and_ors_the_flag(
+            version in generated_bands(), source in generated_bands(),
+        ) {
+            let expected = |key: Option<i32>| {
+                let mut result = (0.0, 0.0, false);
+                for (&k, band) in version.iter().chain(&source) {
+                    if key.is_none_or(|key| key == k) {
+                        result.0 += band.add_rate;
+                        result.1 += band.dispatch_rate;
+                        result.2 |= band.rate_limiting_active;
+                    }
+                }
+                result
+            };
+            let mut merged = version.clone();
+            tokeira_runtime::merge_priority_stats(&mut merged, tokeira_runtime::unversioned_share(source.clone(), 0.0, false));
+            let total = tokeira_runtime::aggregate_priority_stats(&merged);
+            for key in version.keys().chain(source.keys()) {
+                let stats = broker_backlog_stats_to_proto(merged[key]);
+                prop_assert_eq!((stats.tasks_add_rate, stats.tasks_dispatch_rate, stats.rate_limiting_active), expected(Some(*key)));
+            }
+            let stats = task_queue_stats_to_proto(total.into());
+            prop_assert_eq!((stats.tasks_add_rate, stats.tasks_dispatch_rate, stats.rate_limiting_active), expected(None));
+            prop_assert_eq!(stats, broker_backlog_stats_to_proto(total));
+        }
+
+        // Feature: v132-batch-operations-and-workers, Property 11: refusals on partition names and worker-commands queues
+        // A worker-commands partition fails before its task type or stats are checked.
+        #[test]
+        fn property_partition_and_worker_commands_refusals(
+            base in "[a-zA-Z0-9_-]{1,12}(/[a-z0-9]+){0,2}",
+            partition in prop::option::of(1i32..=i32::MAX),
+            kind in 0i32..=4,
+            task_type in 0i32..=3,
+            enhanced in any::<bool>(),
+            report_stats in any::<bool>(),
+        ) {
+            let name = partition.map_or_else(|| base.clone(), |n| format!("/_sys/{base}/{n}"));
+            let queue = taskqueue::TaskQueue { name, kind, ..Default::default() };
+            let expected = |ty: i32, stats: bool| {
+                if kind == 3 {
+                    if partition.is_some() {
+                        return Some(format!("worker-commands partitions cannot have non-zero partition ID. base name: {base}"));
+                    }
+                    if ty != 3 {
+                        let short = if ty == 2 { "Activity" } else { "Workflow" };
+                        return Some(format!("worker-commands partitions must have nexus task type, got: {short}. base name: {base}"));
+                    }
+                }
+                (stats && partition.is_some()).then(|| "DescribeTaskQueue stats are only supported for the root partition".to_owned())
+            };
+            let workflow = poll_request_to_edge(workflowservice::PollWorkflowTaskQueueRequest {
+                task_queue: Some(queue.clone()), ..Default::default()
+            });
+            let activity = poll_activity_request_to_edge(workflowservice::PollActivityTaskQueueRequest {
+                task_queue: Some(queue.clone()), ..Default::default()
+            });
+            let nexus = crate::translate::nexus::poll_request_to_edge(workflowservice::PollNexusTaskQueueRequest {
+                task_queue: Some(queue.clone()), namespace: "ns".into(), ..Default::default()
+            });
+            let describe = describe_task_queue_request_to_edge(workflowservice::DescribeTaskQueueRequest {
+                task_queue: Some(queue), task_queue_type: task_type, report_stats,
+                api_mode: if enhanced { enums::DescribeTaskQueueMode::Enhanced as i32 } else { 0 },
+                ..Default::default()
+            });
+            prop_assert_eq!(workflow.err().map(|e| e.to_string()), expected(1, false));
+            prop_assert_eq!(activity.err().map(|e| e.to_string()), expected(2, false));
+            prop_assert_eq!(nexus.err().map(|e| e.to_string()), expected(3, false));
+            prop_assert_eq!(describe.err().map(|e| e.to_string()), expected(if enhanced { 1 } else { task_type }, report_stats));
+        }
+    }
+
+    #[test]
+    fn ramping_versions_share_rates_and_keep_the_limit_flag() {
+        let source = BTreeMap::from([(
+            2,
+            tokeira_runtime::BrokerBacklogStats {
+                count: 5,
+                add_rate: 10.0,
+                dispatch_rate: 5.0,
+                rate_limiting_active: true,
+                ..Default::default()
+            },
+        )]);
+        for (ramping, expected) in [(false, (4, 7.0, 3.5)), (true, (2, 3.0, 1.5))] {
+            let bands = tokeira_runtime::unversioned_share(source.clone(), 30.0, ramping);
+            let band = bands[&2];
+            assert_eq!((band.count, band.add_rate, band.dispatch_rate), expected);
+            assert!(band.rate_limiting_active);
+        }
+    }
+
+    #[test]
+    fn poller_group_id_does_not_change_poll_routing() {
+        let queue = Some(taskqueue::TaskQueue {
+            name: "queue".to_owned(),
+            ..Default::default()
+        });
+        let mut workflow = workflowservice::PollWorkflowTaskQueueRequest {
+            task_queue: queue.clone(),
+            ..Default::default()
+        };
+        let mut activity = workflowservice::PollActivityTaskQueueRequest {
+            task_queue: queue.clone(),
+            ..Default::default()
+        };
+        let mut nexus = workflowservice::PollNexusTaskQueueRequest {
+            namespace: "ns".into(),
+            task_queue: queue,
+            ..Default::default()
+        };
+        let workflow_default = poll_request_to_edge(workflow.clone()).unwrap();
+        let activity_default = poll_activity_request_to_edge(activity.clone()).unwrap();
+        let nexus_default = crate::translate::nexus::poll_request_to_edge(nexus.clone()).unwrap();
+        workflow.poller_group_id = "unknown".into();
+        activity.poller_group_id = "unknown".into();
+        nexus.poller_group_id = "unknown".into();
+        assert_eq!(poll_request_to_edge(workflow).unwrap(), workflow_default);
+        assert_eq!(
+            poll_activity_request_to_edge(activity).unwrap(),
+            activity_default
+        );
+        assert_eq!(
+            crate::translate::nexus::poll_request_to_edge(nexus).unwrap(),
+            nexus_default
+        );
+    }
+
     #[test]
     fn describe_task_queue_projects_single_default_priority_band() {
         let response = describe_task_queue_response_to_proto(EdgeDescribeTaskQueueResponse {
@@ -9236,16 +9690,17 @@ mod tests {
             stats: Some(crate::translate::TaskQueueStatsDto {
                 approximate_backlog_count: 7,
                 approximate_backlog_age: std::time::Duration::from_secs(2),
+                ..Default::default()
             }),
             stats_by_priority_key: BTreeMap::from([(
                 3,
                 crate::translate::TaskQueueStatsDto {
                     approximate_backlog_count: 7,
                     approximate_backlog_age: std::time::Duration::from_secs(2),
+                    ..Default::default()
                 },
             )]),
-            workflow_stats: None,
-            activity_stats: None,
+            versions_info: None,
         });
 
         assert_eq!(
@@ -12415,6 +12870,8 @@ mod tests {
         }]);
         let description = |heartbeat_details: Option<Payloads>, last_heartbeat_at| {
             crate::translate::PendingActivityDescription {
+                current_attempt_scheduled_at: None,
+                last_attempt_complete_time: None,
                 activity_id: "activity-1".to_string(),
                 activity_type: "activity-type".to_string(),
                 is_started: true,
@@ -12435,21 +12892,26 @@ mod tests {
 
         // `GetPendingActivityInfo` reports the time and the details together
         // (activity.go:147-150 @ v1.31.0).
-        let heartbeated =
-            pending_activity_to_proto(&description(Some(details.clone()), Some(heartbeat_at)));
+        let heartbeated = pending_activity_to_proto(
+            &description(Some(details.clone()), Some(heartbeat_at)),
+            OffsetDateTime::UNIX_EPOCH,
+        );
         assert_eq!(
             heartbeated.last_heartbeat_time,
             Some(to_proto_timestamp(heartbeat_at))
         );
         assert!(heartbeated.heartbeat_details.is_some());
 
-        let never = pending_activity_to_proto(&description(None, None));
+        let never = pending_activity_to_proto(&description(None, None), OffsetDateTime::UNIX_EPOCH);
         assert_eq!(never.last_heartbeat_time, None);
         assert_eq!(never.heartbeat_details, None);
 
         // State written before the time was stored holds details only; they are
         // still reported (activity-heartbeat-time, Requirement 6.3).
-        let legacy = pending_activity_to_proto(&description(Some(details), None));
+        let legacy = pending_activity_to_proto(
+            &description(Some(details), None),
+            OffsetDateTime::UNIX_EPOCH,
+        );
         assert_eq!(legacy.last_heartbeat_time, None);
         assert!(legacy.heartbeat_details.is_some());
     }
@@ -13131,35 +13593,67 @@ mod tests {
         assert_visibility_page_size(i32::MAX, FRONTEND_VISIBILITY_MAX_PAGE_SIZE);
     }
 
+    fn pending_description(
+        cancel_requested: bool,
+        paused: bool,
+        is_started: bool,
+    ) -> crate::translate::PendingActivityDescription {
+        crate::translate::PendingActivityDescription {
+            current_attempt_scheduled_at: None,
+            last_attempt_complete_time: None,
+            activity_id: "activity-1".to_string(),
+            activity_type: "activity-type".to_string(),
+            is_started,
+            cancel_requested,
+            attempt: 1,
+            maximum_attempts: 0,
+            scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            started_at: is_started.then_some(OffsetDateTime::UNIX_EPOCH),
+            last_failure: None,
+            heartbeat_details: None,
+            last_worker_identity: String::new(),
+            paused,
+            pause_info: None,
+            activity_options: crate::translate::ActivityOptions::default(),
+            last_heartbeat_at: None,
+        }
+    }
+
+    proptest! {
+        // Feature: v132-standalone-activities, Property 12: pending retry fields
+        // Both fields describe the full interval only while waiting for dispatch.
+        #[test]
+        fn pending_retry_fields(paused in any::<bool>(), started in any::<bool>(), cancel in any::<bool>(),
+            has_policy in any::<bool>(), delay in -10i64..10, elapsed in 11i64..50) {
+            let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(200);
+            let mut act = pending_description(cancel,paused,started);
+            act.last_attempt_complete_time = Some(now - time::Duration::seconds(elapsed));
+            act.current_attempt_scheduled_at = Some(now + time::Duration::seconds(delay));
+            act.activity_options.retry_policy = has_policy.then(|| retry_policy_to_domain(&proto_common::RetryPolicy::default()));
+            let wire = pending_activity_to_proto(&act,now);
+            let shown = delay > 0 && has_policy && !started && !cancel && !paused;
+            prop_assert_eq!(wire.next_attempt_schedule_time.map(|t| t.seconds),shown.then_some(200+delay));
+            prop_assert_eq!(wire.current_retry_interval.map(|t| t.seconds),shown.then_some(elapsed+delay));
+            prop_assert_eq!(wire.last_attempt_complete_time.unwrap().seconds,200-elapsed);
+        }
+    }
+
     #[test]
     fn pending_activity_state_distinguishes_parked_and_running_pauses() {
-        let description =
-            |cancel_requested, paused, is_started| crate::translate::PendingActivityDescription {
-                activity_id: "activity-1".to_string(),
-                activity_type: "activity-type".to_string(),
-                is_started,
-                cancel_requested,
-                attempt: 1,
-                maximum_attempts: 0,
-                scheduled_at: OffsetDateTime::UNIX_EPOCH,
-                started_at: is_started.then_some(OffsetDateTime::UNIX_EPOCH),
-                last_failure: None,
-                heartbeat_details: None,
-                last_worker_identity: String::new(),
-                paused,
-                pause_info: None,
-                activity_options: crate::translate::ActivityOptions::default(),
-                last_heartbeat_at: None,
-            };
-
-        let parked = pending_activity_to_proto(&description(false, true, false));
+        let parked = pending_activity_to_proto(
+            &pending_description(false, true, false),
+            OffsetDateTime::UNIX_EPOCH,
+        );
         assert_eq!(
             parked.state,
             enums::PendingActivityState::Paused as i32,
             "a paused scheduled retry must be projected as parked"
         );
 
-        let running = pending_activity_to_proto(&description(false, true, true));
+        let running = pending_activity_to_proto(
+            &pending_description(false, true, true),
+            OffsetDateTime::UNIX_EPOCH,
+        );
         assert_eq!(
             running.state,
             enums::PendingActivityState::PauseRequested as i32,
@@ -13170,7 +13664,10 @@ mod tests {
         // Temporal computes CANCEL_REQUESTED first and its pause adjustment does
         // not rewrite it (activity.go:53-61,168-178 @ v1.31.0).
         for is_started in [false, true] {
-            let cancelling = pending_activity_to_proto(&description(true, true, is_started));
+            let cancelling = pending_activity_to_proto(
+                &pending_description(true, true, is_started),
+                OffsetDateTime::UNIX_EPOCH,
+            );
             assert_eq!(
                 cancelling.state,
                 enums::PendingActivityState::CancelRequested as i32,

@@ -379,15 +379,15 @@ async fn retry_failure_cap_applies_only_above_limit_and_before_close() {
     let response = describe(&h).await;
     assert!(response.outcome.is_none());
     let retained = response.info.unwrap().last_failure.unwrap();
-    assert!(retained.encoded_len() <= 4096);
     assert_eq!(retained.message, "Failure exceeds size limit.");
     assert!(
         matches!(retained.failure_info.as_ref(), Some(FailureInfo::ServerFailureInfo(info)) if !info.non_retryable)
     );
     let cause = retained.cause.as_deref().unwrap();
     assert_eq!(cause.failure_info, failure.failure_info);
-    assert!(!cause.message.is_empty() && cause.message.len() < failure.message.len());
-    assert!(failure.message.starts_with(&cause.message));
+    // An empty type costs nothing beyond the eight bytes for application
+    // information (common/failure/failure.go:57-75 @ v1.32.0).
+    assert_eq!(cause.message, "x".repeat(4088));
 
     h.advance(6 * SEC);
     let sweeper = ChasmTimerSweeper::new(h.engine.clone()).with_evaluator(

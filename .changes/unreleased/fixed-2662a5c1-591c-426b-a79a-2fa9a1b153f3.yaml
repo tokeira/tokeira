@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule search metrics count each warning or hard stop with the namespace and scheduler_backend=legacy, as in Temporal v1.32.0.
+time: 2026-12-13T21:09:32+00:00
+custom:
+    Slice: 2662a5c1-591c-426b-a79a-2fa9a1b153f3

@@ -11,7 +11,7 @@
 //! - [`history_serializer`] — kernel `HistoryEvent` → proto history event
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::Duration,
 };
 
@@ -566,6 +566,10 @@ pub struct PauseInfoDescription {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingActivityDescription {
+    /// Eligibility of this attempt, distinct from the original schedule time.
+    pub current_attempt_scheduled_at: Option<OffsetDateTime>,
+    /// Last worker completion, absent when an attempt only timed out.
+    pub last_attempt_complete_time: Option<OffsetDateTime>,
     pub activity_id: String,
     pub activity_type: String,
     pub is_started: bool,
@@ -1430,17 +1434,48 @@ pub struct DescribeTaskQueueRequest {
     pub include_status: bool,
     /// Whether live matching backlog statistics were requested.
     pub report_stats: bool,
-    /// Whether enhanced mode should include statistics for both task kinds.
-    pub enhanced: bool,
+    /// Present even for an explicitly empty enhanced selection.
+    pub enhanced: Option<EnhancedTaskQueueSelection>,
+}
+
+/// An enhanced request selects versions independently of task types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnhancedTaskQueueSelection {
+    /// The empty ID requests the unversioned source.
+    pub build_ids: BTreeSet<String>,
+    /// Include the loaded queues alongside explicit selections.
+    pub all_active: bool,
+    /// Wire task types after applying the workflow and activity defaults.
+    pub task_queue_types: BTreeSet<i32>,
+    /// Pollers can be requested without scanning the backlog.
+    pub report_pollers: bool,
 }
 
 /// Live matching backlog values projected by `DescribeTaskQueue`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TaskQueueStatsDto {
     /// Current runnable broker depth; approximate because the broker is live.
     pub approximate_backlog_count: i64,
     /// Age of the oldest runnable task, or zero when the queue is empty.
     pub approximate_backlog_age: Duration,
+    /// Recent admissions per second, including already dispatched tasks.
+    pub tasks_add_rate: f32,
+    /// Recent handouts per second over the same observation interval.
+    pub tasks_dispatch_rate: f32,
+    /// Whether a rate limit recently delayed a ready match on the queue.
+    pub rate_limiting_active: bool,
+}
+
+impl From<tokeira_runtime::BrokerBacklogStats> for TaskQueueStatsDto {
+    fn from(stats: tokeira_runtime::BrokerBacklogStats) -> Self {
+        Self {
+            approximate_backlog_count: stats.count as i64,
+            approximate_backlog_age: stats.oldest_age,
+            tasks_add_rate: stats.add_rate,
+            tasks_dispatch_rate: stats.dispatch_rate,
+            rate_limiting_active: stats.rate_limiting_active,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1490,10 +1525,17 @@ pub struct DescribeTaskQueueResponse {
     pub stats: Option<TaskQueueStatsDto>,
     /// Real populated priority bands for the requested task kind.
     pub stats_by_priority_key: BTreeMap<i32, TaskQueueStatsDto>,
-    /// Workflow statistics included by enhanced mode.
-    pub workflow_stats: Option<TaskQueueStatsDto>,
-    /// Activity statistics included by enhanced mode.
-    pub activity_stats: Option<TaskQueueStatsDto>,
+    /// Enhanced mode returns only this map, even when the selection is empty.
+    pub versions_info: Option<BTreeMap<String, BTreeMap<i32, TaskQueueTypeInfo>>>,
+}
+
+/// One physical version and task type in an enhanced describe.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskQueueTypeInfo {
+    /// Only identities seen on this version when pollers were requested.
+    pub pollers: Vec<PollerInfo>,
+    /// Empty queues have zero-valued statistics when requested.
+    pub stats: Option<TaskQueueStatsDto>,
 }
 
 /// A `(deployment_name, build_id)` reference to one Worker Deployment Version,
@@ -1605,6 +1647,9 @@ pub struct UpdateActivityOptionsRequest {
     /// Activity options to apply. Partial updates are controlled by
     /// `update_mask`; absent fields are left unchanged.
     pub activity_options: Option<ActivityOptions>,
+    /// A subfield check needs the target's attempt limit even when the wire
+    /// interval has inconsistent signs that a normalized duration loses.
+    pub retry_interval_checks: Option<tokeira_kernel::ActivityRetryIntervalChecks>,
     /// Field mask selecting which `activity_options` fields to apply.
     /// Represented as a `Vec<String>` of dotted field paths rather than the
     /// raw `google.protobuf.FieldMask`; translator normalises on ingress.
@@ -1650,6 +1695,8 @@ pub struct UpdateActivityOptionsResponse {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PauseActivityRequest {
+    /// The wire id belongs to the current pause only. Legacy calls can omit it.
+    pub pause_request_id: String,
     pub namespace: String,
     pub workflow_id: String,
     pub run_id: Option<String>,

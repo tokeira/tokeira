@@ -178,6 +178,8 @@ so an override is Unsupported until enforcement lands under another spec.
 | `history.MaxBufferedQueryCount` | `buffered_queries.rs` (runtime) | **Overridable — first consumer** | already anticipated by a test hook |
 | `frontend.historyMaxPageSize` / matching page size | `MAX_PAGE_SIZE` (projection) → edge | **Overridable** | unblocks the 2.10 multi-page skip |
 | `history.longPollExpirationInterval` (20s) | edge inline | **Overridable** | live-read at poll admission |
+| `matching.longPollExpirationInterval` (1m) | `long_poll.rs` (edge) | **Overridable** | Task polls read the queue's wait before jitter under [`v132-batch-operations-and-workers`](../v132-batch-operations-and-workers/requirements.md) (`common/dynamicconfig/constants.go:1278-1282 @ v1.32.0`). |
+| `scheduler.specMaxIterations` (1,209,600) | `schedule/search.rs` (runtime) | **Overridable** | Schedule searches read the hard limit on consecutive exclusions under [`v132-lifecycle-fidelity`](../v132-lifecycle-fidelity/requirements.md) (`common/dynamicconfig/constants.go:3517-3523 @ v1.32.0`). |
 | default WFT / query / update timeouts | edge inline | **Overridable** | live-read at translate |
 | `system.numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute` (5) | reported-problems (runtime, `reported_problems_threshold()` live-read) | **Overridable — wired (Tier 3.22 proving consumer)** | leaf 4 un-skipped; threshold read live at the derive-on-read consult site (0→2 mid-run). Accessor landed; live two-run verification tracked separately |
 | `frontend.callbackURLMaxLength` (1000) | callback admission (edge) | **Overridable — Tier 5.32** | live-read before validating each Nexus callback URL |

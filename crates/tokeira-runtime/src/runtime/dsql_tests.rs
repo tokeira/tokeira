@@ -766,6 +766,7 @@ fn acquisition_activity(
         cancel_requested: false,
         pause_info: None,
         stamp: 1,
+        pause_request_id: String::new(),
         activity_reset: false,
         reset_heartbeats: false,
         priority: None,

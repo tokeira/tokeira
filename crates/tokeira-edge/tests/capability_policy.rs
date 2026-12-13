@@ -45,6 +45,7 @@ fn capability_literals_match_policy_table() {
         assert!(!caps.worker_commands);
         assert!(!caps.standalone_nexus_operation);
         assert!(!caps.workflow_update_callbacks);
+        assert!(caps.poller_autoscaling);
         assert!(!caps.poller_autoscaling_auto_enroll);
         assert!(!caps.workflow_task_completion_pagination);
         assert_eq!(caps.standalone_activity_start_delay, standalone);

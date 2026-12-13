@@ -642,7 +642,20 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
     use tokio_util::sync::CancellationToken;
 
-    pub(super) struct WorkerAuth(pub(super) AtomicUsize);
+    #[derive(Default)]
+    pub(super) struct WorkerAuth {
+        authenticated: AtomicUsize,
+        replies: Mutex<Vec<Action>>,
+    }
+
+    impl WorkerAuth {
+        fn assert_reply(&self, expected: Action) {
+            assert_eq!(
+                std::mem::take(&mut *self.replies.lock().unwrap()),
+                [expected]
+            );
+        }
+    }
     #[async_trait]
     impl Authenticator for WorkerAuth {
         async fn authenticate(&self, headers: &HeaderMap) -> EdgeResult<Option<Claims>> {
@@ -653,7 +666,7 @@ mod tests {
             {
                 return Err(EdgeError::Unauthorized("worker credential required".into()));
             }
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.authenticated.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         }
         async fn authorize(
@@ -669,6 +682,9 @@ mod tests {
                     | Action::RespondWorkflowTaskFailed
             ));
             assert_eq!(namespace, Some("default"));
+            if action != Action::PollWorkflowTaskQueue {
+                self.replies.lock().unwrap().push(action);
+            }
             Ok(None)
         }
     }
@@ -859,7 +875,7 @@ mod tests {
             .insert(ResolvedNamespace::default())
             .await
             .unwrap();
-        let auth = Arc::new(WorkerAuth(AtomicUsize::new(0)));
+        let auth = Arc::new(WorkerAuth::default());
         let interceptors = Arc::new(
             EdgeInterceptors::configured(namespaces.clone(), auth.clone(), false)
                 .with_clock(clock.clone()),
@@ -1062,7 +1078,7 @@ mod tests {
             .unwrap_err();
         assert!(stale.is::<WorkflowOfferRejected>());
         assert_eq!(store.snapshot().await.unwrap(), committed);
-        assert_eq!(auth.0.load(Ordering::SeqCst), 5);
+        assert_eq!(auth.authenticated.load(Ordering::SeqCst), 5);
         let queue_runtime = Arc::new(TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
             store.clone(),
             1,
@@ -1081,6 +1097,7 @@ mod tests {
             None,
             clock.clone(),
         ));
+        let ingress = Arc::new(WorkerAuth::default());
         let queue_service = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
             Arc::new(crate::grpc::runtime_adapter::RuntimeAdapter::new(
                 queue_runtime.clone(),
@@ -1089,8 +1106,11 @@ mod tests {
             Arc::new(crate::EmptyVisibilityApi),
             store.clone(),
             Arc::new(crate::InMemoryOperatorApi::new("test", "test")),
-            namespaces,
-            interceptors,
+            namespaces.clone(),
+            Arc::new(
+                EdgeInterceptors::configured(namespaces, ingress.clone(), false)
+                    .with_clock(clock.clone()),
+            ),
             crate::PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             queue_runtime.buffered_queries(),
@@ -1117,20 +1137,27 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), Code::Unavailable);
         assert_eq!(store.snapshot().await.unwrap(), committed);
+        ingress.assert_reply(Action::RespondWorkflowTaskCompleted);
+        assert!(auth.replies.lock().unwrap().is_empty());
         let response = queue_service
             .respond_workflow_task_completed(authorized_reply(completion.clone()))
             .await
             .unwrap();
+        ingress.assert_reply(Action::RespondWorkflowTaskCompleted);
+        auth.assert_reply(Action::RespondWorkflowTaskCompleted);
         assert!(!response.metadata().contains_key("grpc-encoding"));
         assert!(!response.metadata().contains_key("content-length"));
         let local_stale = owner_reply_service
             .respond_workflow_task_completed(authorized_reply(completion.clone()))
             .await
             .unwrap_err();
+        auth.assert_reply(Action::RespondWorkflowTaskCompleted);
         let stale = queue_service
             .respond_workflow_task_completed(authorized_reply(completion))
             .await
             .unwrap_err();
+        ingress.assert_reply(Action::RespondWorkflowTaskCompleted);
+        auth.assert_reply(Action::RespondWorkflowTaskCompleted);
         assert_eq!(stale.code(), Code::NotFound);
         assert_eq!(stale.code(), local_stale.code());
         assert_eq!(stale.message(), local_stale.message());
@@ -1202,6 +1229,8 @@ mod tests {
             }))
             .await
             .unwrap();
+        ingress.assert_reply(Action::RespondWorkflowTaskFailed);
+        auth.assert_reply(Action::RespondWorkflowTaskFailed);
         let history = store.read_history_to_end(future_key, 0).await.unwrap();
         assert!(history.iter().any(|event| matches!(
             event.kind,

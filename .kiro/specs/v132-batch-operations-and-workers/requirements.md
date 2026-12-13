@@ -41,12 +41,12 @@ structures.
   `CountWorkers` and the query evaluation rule.
 - The task-queue work recorded at Ledger Tier 4.29 implements live backlog statistics,
   queue and fairness-key rate limits and poller scaling; this spec adds rates, the
-  rate-limiting flag and the root-partition rule.
+  rate-limiting flag, per-version statistics and the root-partition rule.
 - `v132-standalone-activities` owns the activity batch operations
   (`TerminateActivitiesOperation`, `DeleteActivitiesOperation`,
   `CancelActivitiesOperation`), which are a Stock_Rejection at `1.32.0`.
-- `v132-worker-deployments` owns versioning semantics; this spec only reads the
-  version-absorbed backlog it already reports.
+- `v132-worker-deployments` owns versioning, routing and dispatch. This spec owns
+  the statistics that each describe reports for a version.
 - `v132-gated-surfaces` owns worker commands (`NamespaceInfo.Capabilities.worker_commands`)
   and what a Nexus poll on a worker-commands queue may receive; this spec owns the
   partition and task-type checks on all three polls (workflow, activity and Nexus) on
@@ -152,6 +152,8 @@ defined there. This spec adds:
 | `ListWorkersRequest.include_system_workers` (5), `CountWorkersRequest.include_system_workers` (3) | Include System_Workers when true (`service/matching/workers/registry_impl.go:145-167 @ v1.32.0`) | Implement |
 | `WorkerHeartbeat.environment` (25) | Stored and returned unread (`registry_impl.go:92-140 @ v1.32.0`) | Already preserved; pin with a test |
 | `poller_groups_info` (four messages), `poller_group_id` on poll requests | Never populated by the server; the request field only feeds a routing-key extractor (`common/rpc/interceptor/routing_key_extractor_gen.go:64-110 @ v1.32.0`) | Protobuf default; accept and ignore the request field |
+| Enhanced `versions`, `task_queue_types`, `report_stats`, `report_pollers` | Each selected version and type has its own entry, including empty queues. The two flags independently request statistics and pollers. | Read only |
+| `DescribeWorkerDeploymentVersion.report_task_queue_stats` | Each member queue has the selected version's total and priority bands when requested. | Read only |
 | `TaskQueueStats.rate_limiting_active` (5) | True when a Rate_Limited_Match occurred within the Stats_Window (`service/matching/physical_task_queue_manager.go:677-703 @ v1.32.0`) | Implement over Tokeira's enforced limits |
 | `NamespaceInfo.Capabilities.poller_autoscaling_auto_enroll` (13) | `frontend.pollerAutoscalingAutoEnroll`, default `false` (`common/dynamicconfig/constants.go:3628-3632`; `service/frontend/namespace_handler.go:915 @ v1.32.0`) | Advertise `false` |
 
@@ -254,10 +256,16 @@ request shape works against Tokeira and the targeted release.
     work only on its own load signals (`.kiro/specs/load-driven-admission/requirements.md`,
     introduction). Example: two terminate batches started one after the other in one
     namespace both start on Tokeira; while the first runs, `1.32.0` refuses the second.
-11. WHEN `StartBatchOperation` is called, THE edge SHALL authorize the method
-    and request namespace, then resolve the namespace and check its state before
-    any batch request check (`service/frontend/fx.go:294-305`,
-    `common/authorization/interceptor.go:160-184`,
+11. WHEN `StartBatchOperation` is called, THE edge SHALL check the namespace
+    name's byte length before authentication. For example, a 1,001-byte name
+    yields `INVALID_ARGUMENT` with `Namespace length exceeds limit.` before
+    policy runs (`service/frontend/fx.go:294-305,679-684`,
+    `common/dynamicconfig/constants.go:494-496`,
+    `common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0`).
+    WHEN the name fits the limit and authentication succeeds, THE edge SHALL
+    authorize the method and request namespace, then resolve the namespace and
+    check its state before validating the batch
+    (`common/authorization/interceptor.go:160-184`,
     `common/rpc/interceptor/namespace_validator.go:202-217,315-320 @ v1.32.0`).
     For example, a batch without a job ID in an unknown namespace yields
     `PERMISSION_DENIED` for a denied caller and `NOT_FOUND` for an allowed caller.
@@ -478,14 +486,14 @@ carry the same poller-group information the targeted release sends.
 2. WHEN a poll carries `poller_group_id`, THE edge SHALL accept the poll and route it as
    if the field were empty.
 
-### Requirement 11: Task-queue rates and the rate-limiting flag
+### Requirement 11: Task-queue statistics by version and priority
 
 **User Story:** As an operator, I want `DescribeTaskQueue` to show how fast tasks arrive
 and leave and whether a rate limit is holding them back.
 
 #### Acceptance Criteria
 
-1. WHEN `DescribeTaskQueue` has `report_stats`, THE `stats.tasks_add_rate` and
+1. WHEN a default `DescribeTaskQueue` has `report_stats`, THE `stats.tasks_add_rate` and
    `stats.tasks_dispatch_rate` SHALL be the number of tasks added to, and handed out
    from, the queue in the Stats_Window divided by the measured seconds
    (`physical_task_queue_manager.go:677-703`; `task_tracker.go:91-110 @ v1.32.0`).
@@ -520,6 +528,43 @@ and leave and whether a rate limit is holding them back.
 8. WHEN `report_stats` is false, THE response SHALL carry no `stats` and, unless
    `include_task_queue_status` is set, no `task_queue_status`
    (`tests/task_queue_stats_test.go:1390-1396`).
+
+9. WHEN an enhanced `DescribeTaskQueue` selects versions, THE response SHALL give each
+   distinct selection its own `versions_info` entry with the requested `types_info`.
+   An omitted selection uses the default build, empty for a queue without assignment
+   rules. Omitted types select workflow and activity. For example, requesting
+   `unversioned` and `orders:blue` twice for activity returns keys `""` and
+   `orders:blue`, each with just activity, even on an empty queue
+   (`service/frontend/workflow_handler.go:3373-3379`,
+   `service/matching/matching_engine.go:1451-1454,1466-1477,1551-1589,1795-1805`,
+   `service/matching/reachability.go:281-288 @ v1.32.0`).
+10. WHEN enhanced mode requests statistics, THE response SHALL put each version's
+    statistics on its type entry only. For example, with four pinned workflow tasks
+    and two unversioned tasks and no current or ramping version, the two entries
+    report four and two. A pollers-only request has the same entries without stats
+    (`service/matching/matching_engine.go:1498-1510,1551-1589 @ v1.32.0`).
+11. WHEN a describe reports a version's backlog, THE count SHALL include its own
+    pinned tasks and its share of the unversioned backlog for that queue type.
+    Unpinned tasks, including auto-upgrade activities, contribute to the unversioned
+    source regardless of their dispatch target. For example, with a single current
+    version, two pinned tasks and five unpinned tasks, current reports seven and
+    unversioned reports zero. An inactive version keeps only its own tasks
+    (`service/matching/task_queue_partition_manager.go:1371-1409,1447-1477,2186-2206,2227-2239 @ v1.32.0`).
+12. WHEN a ramp is active, THE statistics SHALL round each versioned share up
+    independently per priority and subtract only those shares from unversioned,
+    with a floor of zero. Each nonempty share keeps the oldest age. A zero count
+    has zero age. Rates split in proportion without rounding to task counts.
+    For example, five tasks at 30% give four to current and two to ramping.
+    With an unversioned current, three remain unversioned. With an unversioned
+    ramp, one remains unversioned
+    (`service/matching/task_queue_partition_manager.go:1453-1477,1750-1822,1850-1863 @ v1.32.0`).
+13. WHEN statistics are requested, THE default queue describe SHALL combine each
+    version and the remaining unversioned statistics once, and the deployment
+    version describe SHALL return just that version's bands and their total.
+    For example, with 20 unpinned tasks of one priority and a 30% ramp, the
+    default describe reports 20 and the two deployment versions report 14 and 6
+    (`service/matching/matching_engine.go:1615-1618,1631-1696,1744-1768`,
+    `service/worker/workerdeployment/client.go:1746-1768,1780-1803 @ v1.32.0`).
 
 ### Requirement 12: Statistics on non-root partitions
 
@@ -608,6 +653,16 @@ every skip recorded where the campaign records them.
    SHALL be appended to `docs/readiness/functional-test-order.md` as tiers naming this
    spec. The activity-operation leaves of the batch suites, if any enable stock-disabled
    activity batches, SHALL be registry skips naming `v132-standalone-activities`.
+6. THE registry SHALL skip
+   `TestTaskQueueStats_Pri_Suite/TestVersioningSuite/NoTaskForwardNoPollForwardAllowSyncSuite/TestMultipleTasks_ValidateStats`
+   (`tests/testcore/tokeira_conformance_skip.go:326` on fork `af21f04b`).
+   The helper takes the first entry satisfying `info.Name == tqName || info.Type == tqType`
+   (`tests/task_queue_stats_test.go:1512 @ v1.32.0`). For example, when workflow
+   and activity queues share a name, the activity check can read the workflow
+   backlog. The response follows Go map iteration order, so a retry can pass
+   solely because the activity entry comes first
+   (`service/worker/workerdeployment/client.go:1746-1754,1798-1810` and
+   `tests/task_queue_stats_test.go:1505-1523 @ v1.32.0`).
 
 ### Requirement 16: What each item receives
 

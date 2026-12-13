@@ -79,13 +79,13 @@ Codex slice.
   `internal/protojson/json/encode.go:91-98` in go.temporal.io/api v1.63.5).
   The [HTTP gateway](../edge-http-api-gateway/design.md) keeps that payload
   canonical so the response is valid JSON and retains every metadata byte.
-- **Worker reply authorization.** Temporal checks namespace length before
-  authorization and can use the token namespace after a failed name lookup
-  (`service/frontend/fx.go:294-305` and
-  `common/rpc/interceptor/namespace_validator.go:111-137,233-257,355-364 @ v1.32.0`).
-  Tokeira authorizes a supplied name first and refuses an unknown name. This
-  hides validation details from denied callers and confines the action to the
-  authorized namespace.
+- **Worker reply authorization.** Tokeira refuses an unknown supplied name so
+  the reply can act only in the namespace the caller was authorized to use.
+  Temporal authorizes the supplied name and uses the token namespace if the
+  name lookup fails (`common/authorization/interceptor.go:160-174` and
+  `common/rpc/interceptor/namespace_validator.go:233-257,355-364 @ v1.32.0`).
+  For example, an allowed completion naming an unknown `billing` with a valid
+  `payments` token gets `NOT_FOUND` for `billing` in Tokeira.
 
 ## Architecture
 
@@ -537,8 +537,9 @@ whatever the mode, as Requirement 14 asks.
   makes, guarded by the conflict token the schedule was judged at, so a request that
   changes the schedule meanwhile keeps it. The expiration is derived from the stored
   create time, update time and recent actions, and is never stored itself. The next-time
-  search covers the 366 days describe's future action times cover; finding none proves
-  the spec exhausted only when its end time or its calendars' year bounds rule out
+  search without exclusions covers the 366 days that describe previews.
+  Finding none proves the spec exhausted only when its end time or its
+  calendars' year bounds rule out
   every later time, so a spec without a year bound, such as 29 February, is kept.
   The answer is remembered per conflict token until the time found arrives, so an idle
   calendar schedule is searched once rather than every tick.
@@ -549,6 +550,82 @@ whatever the mode, as Requirement 14 asks.
   across later actions, as v1.32.0 does (`service/worker/scheduler/workflow.go:276-278,
   1027 @ v1.32.0`). The idle retention's last event reads the actions' own times, so
   it does not depend on the update time moving with them.
+
+#### Decision on excluded schedule times
+
+Count the candidates the schedule rejects while looking for one next time.
+For example, an interval and a calendar that both include midnight contribute
+one candidate. If two calendars exclude it, the count advances by one. An
+accepted time resets the count. The next search starts with the next nominal
+time, even if it falls in another day or tick.
+
+`crates/tokeira-runtime/src/schedule/search.rs` merges interval and calendar
+matches in time order at whole-second precision, removing ties before
+testing exclusions. Jitter stays short of the next nominal time, so no
+later candidate can fire first (`service/worker/scheduler/spec.go:333-375,403-406
+@ v1.32.0`). The search can stop without building a whole day of matches.
+Only a spec with exclusions needs to look
+beyond a requested range for a hard stop. For such a spec the next-time
+search continues across the 366-day preview horizon up to the spec end or
+the last calendar year, 2100. A time outside the request ends the list only
+after it survives exclusion. The spec end is checked before exclusion. Thus
+a one-hour query can fail even with a limit of two weeks of one-second
+candidates (`service/worker/scheduler/calendar.go:35`,
+`service/worker/scheduler/spec.go:295-340` and
+`chasm/lib/scheduler/scheduler.go:811-825 @ v1.32.0`).
+
+| Setting | Production | Conformance | Effect |
+|---|---|---|---|
+| `scheduler.specWarnIterations` | 86,400 | Same | Continue and flag the search |
+| `scheduler.specMaxIterations` | 1,209,600 | Live integer override, nonpositive disables | Return no next time at the bound |
+
+These are the defaults passed to the compiled spec
+(`common/dynamicconfig/constants.go:3517-3530`, `chasm/lib/scheduler/fx.go:22-23`
+and `service/worker/scheduler/spec.go:304-324 @ v1.32.0`). A list query
+turns a hard stop into the public invalid argument and discards its prefix.
+Describe keeps the prefix. The engine keeps due actions and remembers the
+next wakeup or the stop in the in-memory schedule store. This prevents each
+tick from repeating the search or eventually firing a time beyond the bound.
+The stop participates in idle retention without changing the pause flag,
+notes or conflict token. Manual requests and independent list queries still run.
+
+Count each search for a next time as the default workflow scheduler does.
+For example, if two searches warn and the third hits the hard limit, the
+scheduler records two warnings and one hard stop. Temporal creates schedules
+on the workflow scheduler by default
+(`common/dynamicconfig/constants.go:3159-3164` and
+`service/frontend/workflow_handler.go:3843-3845,3868-3886 @ v1.32.0`).
+Its counters carry the namespace name and `scheduler_backend=legacy`.
+Each search that reaches the warning threshold increments
+`schedule_compute_limit_warning`, even if the calendar ends without a match.
+A search that hits the hard limit increments only
+`schedule_compute_limit_exceeded`. Each increment produces one warning log
+with the namespace and schedule ID
+(`service/worker/scheduler/workflow.go:246-250,599-636` and
+`common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
+
+The scheduler counts the search that finds the next wakeup, including a
+time past the range end. A tick publishes its results only if the schedule
+and its previous wakeup still match. Later ticks use the saved wakeup.
+Overlapping backfills can revisit a time even after it fires, so the
+schedule remembers which resolved times produced warnings until the schedule
+is updated. This set affects only reporting. Each new entry needs at least
+86,400 distinct excluded seconds. Matching-time queries and describe previews
+bypass reporting (`service/worker/scheduler/workflow.go:578-596,695-711,857-869,1107-1125,1152-1155,1173-1189 @ v1.32.0`).
+
+A hard stop prevents further automatic searches until the schedule is updated.
+Every successful `UpdateSchedule` recompiles the spec and clears the cache,
+even when only the action, policies or state change. For example, after an
+update to the notes alone, the next tick can count a second hard stop or
+warn again for the same time. A patch, including a pause or unpause, leaves
+the cache in place (`service/worker/scheduler/workflow.go:426-430,465-518,593-596,611-628,995-1011 @ v1.32.0`).
+
+Only a full update sets `info.update_time`. When that time or the spec
+changes, the store discards both the saved wakeup and the record of warnings.
+The next automatic search skips actions before the update time, including
+any earlier pending wakeup
+(`service/worker/scheduler/workflow.go:711-719,1027 @ v1.32.0`).
+
 ### Phase D — reset
 
 **D1. Linkage and chain (Req 16).** The base run's state already records
@@ -605,14 +682,25 @@ basics after the fork's synchronized read; Ledger rows.
 
 ### Worker reply admission
 
-One request-local value carries admission through a reply. A worker variant of
-`begin_worker_preflight` in `interceptors.rs` runs a synchronous decoder after
-the name-length check in `begin_with_worker_target` and before namespace lookup.
-With no name, decode first and use `begin_worker_with_task_token_backfill`.
-Keep the poll and ordinary request paths unchanged. Use the workflow and standalone
-activity token decoders, the query waiter key and the Nexus decoder for their
-respective replies. Requirement 25 specifies how Tokeira applies the interceptor
-sequence in `service/frontend/fx.go:294-305 @ v1.32.0`.
+Every request that names a namespace checks the name's byte length before
+authentication and authorization. For example, a heartbeat with a 1,001-byte
+name gets `INVALID_ARGUMENT` with "Namespace length exceeds limit." even if
+the caller lacks permission to send heartbeats. The gRPC and HTTP APIs share
+this check in `begin_with_worker_target`. The admin call `DescribeMutableState`
+checks the request field separately because its authorization is cluster-wide.
+Nexus HTTP checks the decoded name against the same limit before authenticating
+the caller
+(`service/frontend/fx.go:294-305,676-684,1064-1071`,
+`common/dynamicconfig/constants.go:494-496`,
+`common/rpc/interceptor/namespace_validator.go:37,111-137` and
+`service/frontend/nexus_operation_http_handler.go:131-143 @ v1.32.0`).
+
+For a named reply, `begin_worker_reply` runs the token decoder after authorization
+and before namespace lookup. For an omitted name it decodes first and uses
+`begin_worker_with_task_token_backfill` to find the name to check and authorize
+(`common/rpc/interceptor/namespace_validator.go:111-200,233-257,324-353 @ v1.32.0`).
+Activity replies use the workflow or standalone activity decoder. Query replies
+use the query waiter key and Nexus replies use the Nexus decoder.
 
 Bind the admitted context, effective namespace, decoded token and checked scoped
 provenance to the original action and token bytes. The seven activity, workflow
@@ -628,6 +716,30 @@ heartbeat reaches the failure handler with the heartbeat authorization. Reusing
 that decision on the receiving node preserves the API seen by the authorizer.
 A remote owner checks the forwarded reply independently. Preserve token routing,
 retry rules and feature switches.
+
+### Oversized failures (Requirement 26)
+
+The edge and runtime check the original protobuf size once. The edge replaces
+a worker's failure above 2 MiB and passes 512 KiB to
+`tokeira_proto::failure_limits::oversized_failure`. Workflow and standalone
+activity retries use `stored_activity_failure` and pass 4 KiB above the 4 KiB
+threshold. The server failure wraps the result of `truncate_failure` even
+when the cause has no fields. It adds its own bytes, so a 4,097-byte ASCII
+message alone leaves 4,096 message bytes in the cause. Reading a stored
+failure never applies the rule again
+(`service/frontend/workflow_handler.go:1285-1302,1884-1900,2010-2026`,
+`service/history/workflow/mutable_state_impl.go:7111-7131` and
+`chasm/lib/activity/activity.go:1396-1410 @ v1.32.0`).
+
+The order of the charges determines which characters survive. The application
+type gets first use of the budget, before the charge for failure information.
+Source, message and stack trace follow. Each nonempty prefix costs four bytes
+beyond its UTF-8 length. A character that cannot fit at the start of a field
+leaves the budget available to the next field. Subtraction can stop at zero
+because a negative balance also yields empty text. Each nested cause needs
+more than four bytes left and gets the balance less four. The depth count
+starts at the original failure, so its twentieth cause can still keep text
+(`common/failure/failure.go:48-90` and `common/util/strings.go:9-19 @ v1.32.0`).
 
 ## Data Models
 
@@ -938,12 +1050,36 @@ Signal-with-start recognises only the run it is itself creating.
 
 *For any* of the nine replies, a named, omitted, unknown or overlong namespace,
 an empty, unreadable or valid token and an allowing or denying authorizer, the
-first error follows Requirement 25, including the length check after authorization
-and the refusal of an unknown name. Each node authorizes the original API at
-most once, including after routing, local fallback and conversion to failure.
-An omitted namespace and an empty or unreadable token yield no authorization call.
+first error follows Requirement 25. The length check precedes authentication
+and authorization. An overlong name skips both, as does an omitted name
+with an empty or unreadable token. An unknown supplied name is refused.
+Each node authorizes the original API at most once, including after routing,
+local fallback and conversion to failure.
 
 **Validates: Requirements 25.1–25.5**
+
+### Property 28: Oversized failures keep the longest prefixes in field order
+
+*For any* activity failure, retry storage SHALL preserve its bytes through
+4 KiB and keep a retryable server failure with a cause above that threshold.
+*For any* failure and truncation budget, each retained string SHALL be the
+longest UTF-8 prefix allowed by the bytes left after earlier fields. Each
+level SHALL keep only application or server information with its original
+retry flag and follow a nested cause exactly when its budget and depth allow.
+
+**Validates: Requirements 26.1, 26.3, 26.4**
+
+### Property 29: Only consecutive excluded candidates count
+
+*For any* finite sequence of interval and calendar matches, exclusion set
+and positive limits, the runtime SHALL agree with a walk of the sorted
+distinct nominal times. Each run of exclusions that reaches the warning
+threshold without hitting the hard limit produces one warning. The first
+run reaching the hard limit ends the walk with one hard stop, preserving
+all earlier accepted times and warnings.
+Duplicate inclusions, duplicate exclusions and gaps leave the outcome unchanged.
+
+**Validates: Requirements 27.1, 27.2, 27.3, 27.5, 27.6**
 
 ## Error Handling
 
@@ -966,6 +1102,7 @@ An omitted namespace and an empty or unreadable token yield no authorization cal
 | Schedule patch missing, or notes too long | same | `INVALID_ARGUMENT` `"Patch is not set on request."` / `"Schedule notes exceeds limit."` |
 | Schedule payload over blob limit | same | `INVALID_ARGUMENT` per `CheckEventBlobSizeLimit` |
 | Invalid schedule duration | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is not a valid duration: …"` / `"… phase …"` |
+| Matching-times query reaches the exclusion bound | `ScheduleError::InvalidArgument` | `INVALID_ARGUMENT` `"the schedule calendar specification has too many exclusions. Please modify the specification."` |
 | Unsupported schedule query | existing | `INVALID_ARGUMENT` `"unsupported schedule query"` |
 | Status message over 4000 bytes | — | same code, truncated message |
 

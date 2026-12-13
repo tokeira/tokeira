@@ -1,0 +1,5 @@
+kind: fixed
+body: ListScheduleMatchingTimes returns an invalid argument error when a schedule excludes too many consecutive times, and the scheduler stops looking for the next action.
+time: 2026-12-13T19:00:50+00:00
+custom:
+    Slice: ce78442c-b16b-4745-82fb-49aa1be3c7bd

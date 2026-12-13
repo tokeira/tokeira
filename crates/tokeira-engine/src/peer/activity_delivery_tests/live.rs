@@ -221,6 +221,7 @@ async fn recovery<R: RunRepository + LeaseRepository + 'static>(
                     .pause_activities(
                         c.request.run_key,
                         PauseActivityRequest {
+                            pause_request_id: String::new(),
                             target: ActivityControlTarget::All,
                             identity: "control".into(),
                             reason: "fixture".into(),

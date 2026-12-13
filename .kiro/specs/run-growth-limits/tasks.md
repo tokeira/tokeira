@@ -44,12 +44,12 @@ Check each commit's growth in the stores against limits the runtime hands them, 
     - **Validates: Requirement 2.7**
 
 - [x] 5. Stored activity failures
-  - [x] 5.1 Move the truncation and the server failure builder to `tokeira_proto::failure_limits`, with the non-retryable flag, and cut a failure down by its encoded size
+  - [x] 5.1 Share the server failure builder and its retry flag in `tokeira_proto::failure_limits`. Give the cause the full limit under the `failure.Truncate` rule, even when the replacement encodes to more than that limit.
     - _Requirements: 2.8_
   - [x] 5.2 Truncate a failure over the stored activity failure limit in `commit_activity_retry`
     - _Requirements: 2.8_
   - [x] 5.3 Write property tests for Property 4
-    - **Property 4: A stored activity failure fits the limit**
+    - **Property 4: An activity retry gives the cause the full storage limit**
     - **Validates: Requirement 2.8**
 
 - [x] 6. Wire `limit.historySize.error`, `limit.historyCount.error`, `limit.mutableStateSize.error`, their warn keys, `system.transactionSizeLimit` and `limit.mutableStateActivityFailureSize.error` for the Temporal functional harness, and classify `history.maximumBufferedEventsSizeInBytes` as kernel-excluded, as `conformance-config-override`'s key table records: the harness's overrides in the runtime's limits, its key registry, and the compatibility ledger

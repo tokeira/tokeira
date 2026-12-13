@@ -71,9 +71,10 @@ may proceed in any order once Stage 1 lands. Stage 5 depends on all.
 - [x] 1.4 Edge `activity_execution_key` resolves an empty `run_id` via the pointer (`None` →
   `NotFound "activity not found for ID: <id>"`); blanket "run_id required" rejection removed.
 - [x] 1.5 `delete_execution` clears the pointer iff it still points at the deleted run (read-your-write).
-- [ ] 1.6* Property test: pointer + node never tear under concurrent Starts; bare-id resolution
-  matches the most-recent run across reuse/conflict outcomes (`// Feature: activity-executions-first-class, Property 2`).
-- [ ] 1.7 Verify: `TestDelete/DeleteNonExistent`, `DeleteActivityNoRunID`, bare-id `Describe`.
+- [x] 1.6 DONE. The property for concurrent starts and current-run lookup is tracked in
+  [v132-standalone-activities](../v132-standalone-activities/tasks.md) task 3.3.1.
+- [x] 1.7 DONE. Verification of missing activities and delete and describe without a run ID is tracked in
+  [v132-standalone-activities](../v132-standalone-activities/tasks.md) task 3.3.2.
 
 ## Stage 2 — Describe info fidelity: worker identity + run state (Requirement 3)
 
@@ -107,10 +108,9 @@ may proceed in any order once Stage 1 lands. Stage 5 depends on all.
   `workflow_handler.go:1402 @ v1.31.0`). Covered by `worker_respond_canceled_*`,
   `worker_respond_token_from_other_namespace_is_rejected`, `worker_token_component_ref_tamper_is_rejected`,
   and existing `worker_respond_after_terminal_is_rejected`.
-- [ ] 3.2 Verify: `TestComplete/StaleToken`, `StaleAttemptToken`, `MismatchedTokenComponentRef`,
-  `MismatchedTokenNamespace` (and the matching `TestFail`/`TestCancel` token sub-tests). Expect
-  StaleToken/MismatchedTokenNamespace/MismatchedTokenComponentRef green; `StaleAttemptToken` remains a
-  cross-spec retry-redispatch blocker (`runtime-activity-pump`).
+- [x] 3.2 DONE. Verification of stale and mismatched worker tokens for completion,
+  failure, cancellation and heartbeat is tracked in
+  [v132-standalone-activities](../v132-standalone-activities/tasks.md) task 3.3.3.
 
 ## Stage 4 — Describe proto fidelity + long-poll + count (Requirements 5, 6, 7)
 
@@ -143,9 +143,9 @@ may proceed in any order once Stage 1 lands. Stage 5 depends on all.
 
 ## Stage 5 — Checkpoint
 
-- [ ] 5.1 Full `TestStandaloneActivityTestSuite` re-run; record the new pass-rate in the
-  conformance FINDINGS (C1). Triage any residual failures into new tasks (or cross-reference
-  `runtime-activity-pump` / `runtime-activity-timeouts` for heartbeat/retry/timeout-owned cases).
+- [x] 5.1 DONE. [v132-standalone-activities](../v132-standalone-activities/tasks.md)
+  task 3.3.4 records the transfer. Task 3.5 owns the open
+  `TestStandaloneActivityTestSuite` checkpoint and its results.
 
 ---
 

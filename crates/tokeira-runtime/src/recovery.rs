@@ -1126,6 +1126,7 @@ mod tests {
                     let act = ActivityState {
                         last_attempt_complete_time: None,
                         cancel_requested: false,
+                        pause_request_id: String::new(),
                         activity_reset: false,
                         reset_heartbeats: false,
                         started_identity: None,
@@ -1291,6 +1292,7 @@ mod tests {
                         OffsetDateTime::UNIX_EPOCH - Duration::seconds(1),
                     ),
                     cancel_requested: false,
+                    pause_request_id: String::new(),
                     activity_reset: false,
                     reset_heartbeats: false,
                     started_identity: None,
@@ -1622,6 +1624,7 @@ mod tests {
                 let act = ActivityState {
                     last_attempt_complete_time: None,
                     cancel_requested: false,
+                    pause_request_id: String::new(),
                     activity_reset: false,
                     reset_heartbeats: false,
                     started_identity: None,
@@ -1770,6 +1773,7 @@ mod tests {
             let act = ActivityState {
                 last_attempt_complete_time: None,
                 cancel_requested: false,
+                pause_request_id: String::new(),
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
@@ -1866,6 +1870,7 @@ mod tests {
         let act = ActivityState {
             last_attempt_complete_time: Some(retry_dispatch - Duration::seconds(5)),
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -2283,6 +2288,7 @@ mod tests {
         let activity = ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,

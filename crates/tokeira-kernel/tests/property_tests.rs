@@ -400,6 +400,7 @@ fn with_activity(mut state: WorkflowState, activity_id: &str) -> WorkflowState {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
@@ -702,6 +703,7 @@ fn arb_pause_activity_request(
 ) -> impl Strategy<Value = PauseActivityRequest> {
     (arb_small_string(), arb_small_string(), arb_small_string()).prop_map(
         move |(identity, reason, request_id)| PauseActivityRequest {
+            pause_request_id: String::new(),
             target: ActivityControlTarget::Id(activity_id.clone()),
             identity,
             reason,
@@ -3248,10 +3250,6 @@ proptest! {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
             }
-            Command::PauseActivity(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
             Command::UnpauseActivity(req) => {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
@@ -3804,6 +3802,7 @@ proptest! {
             ActivityState {
                 last_attempt_complete_time: None,
                 cancel_requested: false,
+                pause_request_id: String::new(),
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
@@ -4047,6 +4046,7 @@ proptest! {
             ActivityState {
                 last_attempt_complete_time: None,
                 cancel_requested: false,
+                pause_request_id: String::new(),
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
@@ -4468,10 +4468,12 @@ proptest! {
             Command::ResetActivity(reset_req),
         ).unwrap();
 
+        prop_assert_eq!(update_transition.request_dedupe_ops.len(), 1);
+        prop_assert_eq!(reset_transition.request_dedupe_ops.len(), 1);
+        prop_assert!(pause_transition.request_dedupe_ops.is_empty());
         for transition in [update_transition, pause_transition, reset_transition] {
             prop_assert!(transition.history_events.is_empty());
             prop_assert_eq!(transition.dispatch_ops.iter().all(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })), true);
-            prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
             prop_assert_eq!(transition.activity_ops.len(), 1);
         }
     }

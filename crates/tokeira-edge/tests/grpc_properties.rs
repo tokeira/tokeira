@@ -1148,6 +1148,8 @@ fn arb_pending_activity() -> impl Strategy<Value = PendingActivityDescription> {
                 scheduled_at,
                 started_at,
             )| PendingActivityDescription {
+                current_attempt_scheduled_at: None,
+                last_attempt_complete_time: None,
                 activity_id,
                 activity_type,
                 is_started,

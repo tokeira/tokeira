@@ -49,7 +49,7 @@
 use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         Arc, RwLock as StdRwLock,
         atomic::{AtomicUsize, Ordering},
@@ -78,6 +78,7 @@ use crate::{
     activity_offers::{ActivityOfferReservation, ActivityOfferToken, ActivityOffers, incarnation},
     discovery::{QueueHome, QueueHomeProvider},
     effective_priority, metrics as runtime_metrics,
+    task_event_window::TaskEventWindow,
     workflow_offers::{
         OfferAdmission, OfferAdmissionInput, OfferKey, OfferReservation, OfferRevision,
         OfferSource, WorkflowOffers,
@@ -177,12 +178,30 @@ impl std::fmt::Debug for InMemoryActivityBroker {
 }
 
 /// Live backlog shape used by matching diagnostics and poller scaling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BrokerBacklogStats {
     /// Number of runnable tasks currently held by the disposable broker.
     pub count: usize,
     /// Age of the oldest runnable task, or zero for an empty queue.
     pub oldest_age: Duration,
+    /// Admissions per second, including work already handed out.
+    pub add_rate: f32,
+    /// Handouts per second over the same interval as admissions.
+    pub dispatch_rate: f32,
+    /// True across all bands when a ready match was recently delayed.
+    pub rate_limiting_active: bool,
+}
+
+impl BrokerBacklogStats {
+    /// Combine independent sources without diluting a busy queue's rates
+    /// or hiding a limit on one source (common/taskqueue/stats.go:9-18 @ v1.32.0).
+    pub fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.oldest_age = self.oldest_age.max(other.oldest_age);
+        self.add_rate += other.add_rate;
+        self.dispatch_rate += other.dispatch_rate;
+        self.rate_limiting_active |= other.rate_limiting_active;
+    }
 }
 
 /// Live broker backlog grouped by effective priority band.
@@ -198,31 +217,111 @@ fn add_priority_stat(stats: &mut PriorityBacklogStats, priority_key: i32, age: D
         .or_insert(BrokerBacklogStats {
             count: 1,
             oldest_age: age,
+            ..Default::default()
         });
 }
 
-fn aggregate_priority_stats(stats: &PriorityBacklogStats) -> BrokerBacklogStats {
-    stats
-        .values()
-        .fold(BrokerBacklogStats::default(), |mut aggregate, band| {
-            aggregate.count += band.count;
-            aggregate.oldest_age = aggregate.oldest_age.max(band.oldest_age);
-            aggregate
-        })
+/// Total the priority bands from a single snapshot, including drained bands
+/// whose rate windows still contain events.
+pub fn aggregate_priority_stats(stats: &PriorityBacklogStats) -> BrokerBacklogStats {
+    let mut total = BrokerBacklogStats::default();
+    for band in stats.values() {
+        total.merge(*band);
+    }
+    total
 }
 
-pub(crate) fn merge_priority_stats(
-    target: &mut PriorityBacklogStats,
-    source: PriorityBacklogStats,
-) {
+/// Absorb another physical source into the corresponding priority bands.
+pub fn merge_priority_stats(target: &mut PriorityBacklogStats, source: PriorityBacklogStats) {
     for (priority_key, band) in source {
-        target
-            .entry(priority_key)
-            .and_modify(|current| {
-                current.count += band.count;
-                current.oldest_age = current.oldest_age.max(band.oldest_age);
+        target.entry(priority_key).or_default().merge(band);
+    }
+}
+
+#[derive(Debug)]
+struct PriorityEvents {
+    added: TaskEventWindow,
+    dispatched: TaskEventWindow,
+}
+
+impl PriorityEvents {
+    fn new(now: Duration) -> Self {
+        // Both rates need the same denominator even if the first handout
+        // comes much later (service/matching/physical_task_queue_manager.go:978-988 @ v1.32.0).
+        Self {
+            added: TaskEventWindow::new(now),
+            dispatched: TaskEventWindow::new(now),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct QueueEvents {
+    origin: Instant,
+    bands: BTreeMap<i32, PriorityEvents>,
+    rate_limited: TaskEventWindow,
+}
+
+impl Default for QueueEvents {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            bands: BTreeMap::new(),
+            rate_limited: TaskEventWindow::new(Duration::ZERO),
+        }
+    }
+}
+
+impl QueueEvents {
+    fn band(&mut self, key: i32, now: Duration) -> &mut PriorityEvents {
+        self.bands
+            .entry(key)
+            .or_insert_with(|| PriorityEvents::new(now))
+    }
+
+    fn dispatched(&mut self, order: DeliveryOrder) {
+        let now = self.origin.elapsed();
+        self.band(i32::from(order.priority_key), now)
+            .dispatched
+            .inc(now, 1);
+    }
+
+    fn limited(&mut self, key: i32) {
+        let now = self.origin.elapsed();
+        // A promoted task can be delayed before its first dispatch on this
+        // queue. Its add belongs to the source, but its delay belongs here.
+        self.band(key, now);
+        self.rate_limited.inc(now, 1);
+    }
+
+    fn has_recent_events(&self) -> bool {
+        let now = self.origin.elapsed();
+        self.rate_limited.has_events(now)
+            || self
+                .bands
+                .values()
+                .any(|band| band.added.has_events(now) || band.dispatched.has_events(now))
+    }
+
+    fn snapshot(&self) -> PriorityBacklogStats {
+        let now = self.origin.elapsed();
+        // A rate limit delays matching on the physical queue, irrespective
+        // of priority (service/matching/physical_task_queue_manager.go:687-701 @ v1.32.0).
+        let rate_limiting_active = self.rate_limited.rate(now) > 0.0;
+        self.bands
+            .iter()
+            .map(|(&key, band)| {
+                (
+                    key,
+                    BrokerBacklogStats {
+                        add_rate: band.added.rate(now),
+                        dispatch_rate: band.dispatched.rate(now),
+                        rate_limiting_active,
+                        ..Default::default()
+                    },
+                )
             })
-            .or_insert(band);
+            .collect()
     }
 }
 
@@ -316,6 +415,21 @@ struct BrokerState {
     /// distinct queues seen, like the ready/waiter maps; the broker is
     /// process-local and disposable, so this is bounded by live queues.
     wakes: HashMap<QueueKey, Arc<Notify>>,
+}
+
+impl BrokerState {
+    fn record_workflow_dispatch(&mut self, task: &DispatchableWorkflowTask) {
+        let queues = if task.sticky_preferred.is_some() {
+            &mut self.sticky_ready
+        } else {
+            &mut self.general_ready
+        };
+        if let Some(ready) = queues.get_mut(&task.queue)
+            && let Some(order) = task.order
+        {
+            ready.events.dispatched(order);
+        }
+    }
 }
 
 struct BrokerPolicy {
@@ -495,7 +609,7 @@ impl Default for InMemoryActivityBroker {
 #[derive(Debug)]
 struct OrderedReady<T> {
     entries: BTreeMap<DeliveryOrder, VecDeque<T>>,
-    seen_priority_keys: BTreeSet<i32>,
+    events: QueueEvents,
     len: usize,
 }
 
@@ -507,7 +621,7 @@ impl<T> Default for OrderedReady<T> {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
-            seen_priority_keys: BTreeSet::new(),
+            events: QueueEvents::default(),
             len: 0,
         }
     }
@@ -522,19 +636,30 @@ impl<T> OrderedReady<T> {
         self.len == 0
     }
 
+    // Only publication adds a task. Promotion and rerouting move entries
+    // between queues without duplicating the source's historical adds.
+    fn publish(&mut self, order: DeliveryOrder, value: T) {
+        let now = self.events.origin.elapsed();
+        self.events
+            .band(i32::from(order.priority_key), now)
+            .added
+            .inc(now, 1);
+        self.insert(order, value);
+    }
+
     fn insert(&mut self, order: DeliveryOrder, value: T) {
-        self.seen_priority_keys
-            .insert(i32::from(order.priority_key));
         self.entries.entry(order).or_default().push_back(value);
         self.len += 1;
     }
 
-    fn seen_priority_keys(&self) -> impl Iterator<Item = i32> + '_ {
-        self.seen_priority_keys.iter().copied()
+    fn has_seen_priority_keys(&self) -> bool {
+        !self.events.bands.is_empty()
     }
 
-    fn has_seen_priority_keys(&self) -> bool {
-        !self.seen_priority_keys.is_empty()
+    fn retain_after_cleanup(&self) -> bool {
+        // Run cleanup also visits unrelated queues. Preserve drained rates
+        // until their last bucket expires, then let idle queues be collected.
+        !self.is_empty() || self.events.has_recent_events()
     }
 
     fn front(&self) -> Option<&T> {
@@ -604,8 +729,6 @@ impl<T> OrderedReady<T> {
     }
 
     fn append(&mut self, other: &mut Self) {
-        self.seen_priority_keys
-            .extend(other.seen_priority_keys.iter().copied());
         for (order, mut bucket) in std::mem::take(&mut other.entries) {
             self.len += bucket.len();
             self.entries.entry(order).or_default().append(&mut bucket);
@@ -1145,16 +1268,7 @@ impl InMemoryBroker {
         let Some(ready) = inner.general_ready.get(queue) else {
             return PriorityBacklogStats::new();
         };
-        // v1.31.0 retains add/dispatch rate trackers for every priority key a
-        // physical queue has used, so DescribeTaskQueue keeps the zero-count
-        // band after its final task drains
-        // (`physical_task_queue_manager.go:646-664 @ v1.31.0`). The broker's
-        // seen-key set is the equivalent disposable observation; it does not
-        // carry workflow correctness.
-        let mut stats = ready
-            .seen_priority_keys()
-            .map(|priority_key| (priority_key, BrokerBacklogStats::default()))
-            .collect();
+        let mut stats = ready.events.snapshot();
         for task in ready.iter().filter(|entry| {
             !inner
                 .offers
@@ -1211,10 +1325,7 @@ impl InMemoryBroker {
         let Some(ready) = inner.sticky_ready.get(queue) else {
             return PriorityBacklogStats::new();
         };
-        let mut stats = ready
-            .seen_priority_keys()
-            .map(|priority_key| (priority_key, BrokerBacklogStats::default()))
-            .collect();
+        let mut stats = ready.events.snapshot();
         for task in ready.iter().filter(|entry| {
             !inner
                 .offers
@@ -1264,9 +1375,8 @@ impl InMemoryBroker {
             .entry(target.clone())
             .or_default()
             .append(&mut moved);
-        // Re-keying work does not erase the source physical queue's observed
-        // add-rate priority bands in v1.31.0. Keep the empty observation while
-        // copying the bands to the destination that will dispatch the tasks.
+        // Absorption reads both sources. Leave historical events on the
+        // queue where they happened so they contribute exactly once.
         inner.general_ready.insert(source.clone(), moved);
         Self::emit_queue_depths(&inner, &source);
         Self::emit_queue_depths(&inner, target);
@@ -1369,6 +1479,7 @@ impl InMemoryBroker {
             if removed.managed && cancellation.is_none() {
                 return None;
             }
+            inner.record_workflow_dispatch(&removed.task);
             let metric_key = removed
                 .task
                 .sticky_preferred
@@ -1860,13 +1971,13 @@ impl InMemoryBroker {
                 .sticky_ready
                 .entry(timestamped.task.queue.clone())
                 .or_default()
-                .insert(order, timestamped);
+                .publish(order, timestamped);
         } else {
             inner
                 .general_ready
                 .entry(timestamped.task.queue.clone())
                 .or_default()
-                .insert(order, timestamped);
+                .publish(order, timestamped);
         }
         Self::emit_queue_depths(&inner, &queue);
         let wake = inner.wakes.entry(queue.clone()).or_default().clone();
@@ -2443,6 +2554,7 @@ impl InMemoryBroker {
         };
 
         if let Some((task, cancel)) = selected {
+            inner.record_workflow_dispatch(&task.task);
             let metric_key = task
                 .task
                 .sticky_preferred
@@ -2691,8 +2803,12 @@ impl InMemoryBroker {
             .chain(inner.general_ready.keys())
             .cloned()
             .collect::<HashSet<_>>();
-        inner.sticky_ready.retain(|_, ready| !ready.is_empty());
-        inner.general_ready.retain(|_, ready| !ready.is_empty());
+        inner
+            .sticky_ready
+            .retain(|_, ready| ready.retain_after_cleanup());
+        inner
+            .general_ready
+            .retain(|_, ready| ready.retain_after_cleanup());
         inner.query_ready.retain(|_, ready| !ready.is_empty());
         for queue in workflow_queues {
             Self::emit_queue_depths(&inner, &queue);
@@ -2993,6 +3109,29 @@ impl InMemoryActivityBroker {
             .is_some_and(|ready| !ready.is_empty())
     }
 
+    /// Record one match delayed by the worker's advertised rate. The caller
+    /// cancels this observation when its wait ends. A poll delayed on an empty
+    /// queue only becomes a delayed match if work arrives during the wait.
+    pub async fn observe_worker_rate_limit(&self, queue: &QueueKey) {
+        let wake = self.queue_wake(queue).await;
+        loop {
+            // Subscribe before inspecting to cover publication between the
+            // empty check and parking. Never consume a task or a rate slot.
+            let notified = wake.notified();
+            {
+                let mut inner = self.inner.lock().await;
+                self.expire_locked(&mut inner, Instant::now());
+                if let Some(ready) = inner.ready.get_mut(queue)
+                    && let Some((order, _)) = ready.entries.first_key_value()
+                {
+                    ready.events.limited(i32::from(order.priority_key));
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
     /// Whether this disposable broker still holds the exact durable dispatch offer.
     ///
     /// Reconciliation uses this only to avoid revalidating work that is already
@@ -3034,10 +3173,7 @@ impl InMemoryActivityBroker {
         let Some(ready) = inner.ready.get(queue) else {
             return PriorityBacklogStats::new();
         };
-        let mut stats = ready
-            .seen_priority_keys()
-            .map(|priority_key| (priority_key, BrokerBacklogStats::default()))
-            .collect();
+        let mut stats = ready.events.snapshot();
         for entry in ready.iter().filter(|entry| {
             include_retained_offers || !inner.offers.contains(&incarnation(&entry.task))
         }) {
@@ -3106,7 +3242,7 @@ impl InMemoryActivityBroker {
                 kept.insert(order, entry);
             }
         }
-        kept.seen_priority_keys.extend(moved.seen_priority_keys);
+        kept.events = moved.events;
         inner.ready.insert(source.clone(), kept);
         Self::emit_queue_depth(&inner, &source);
         Self::emit_queue_depth(&inner, target);
@@ -3201,7 +3337,7 @@ impl InMemoryActivityBroker {
                 kept.insert(order, entry);
             }
         }
-        kept.seen_priority_keys.extend(ready.seen_priority_keys);
+        kept.events = ready.events;
         if !kept.is_empty() || kept.has_seen_priority_keys() {
             inner.ready.insert(source.clone(), kept);
         }
@@ -3283,6 +3419,11 @@ impl InMemoryActivityBroker {
             )?),
             None => None,
         };
+        if let Some(order) = removed.task.order
+            && let Some(ready) = inner.ready.get_mut(queue)
+        {
+            ready.events.dispatched(order);
+        }
         Self::emit_queue_depth(&inner, queue);
         drop(inner);
         if let Some(metric_key) = metric_key {
@@ -3501,7 +3642,7 @@ impl InMemoryActivityBroker {
                 ResourceKey::Run(task.run_key),
             ]
         });
-        inner.ready.entry(task.queue.clone()).or_default().insert(
+        inner.ready.entry(task.queue.clone()).or_default().publish(
             order,
             TimestampedActivityTask {
                 execution_home,
@@ -3740,18 +3881,32 @@ impl InMemoryActivityBroker {
             return Ok(ActivityTakeOutcome::Empty);
         };
         let effective = effective_priority(candidate.task.priority.as_ref(), config.as_ref());
+        let band = candidate
+            .task
+            .order
+            .map_or(3, |order| i32::from(order.priority_key));
         let now = inner.rate_origin.elapsed();
-        match inner
+        let eligibility = inner
             .rate_limits
-            .inspect(&config_key, &effective, config.as_ref(), now)
-        {
-            DispatchEligibility::Blocked => return Ok(ActivityTakeOutcome::Blocked),
+            .inspect(&config_key, &effective, config.as_ref(), now);
+        let ready = inner
+            .ready
+            .get_mut(queue)
+            .expect("candidate is still locked");
+        // A poll and a ready candidate must coincide. Merely setting a
+        // limit is not a delayed match (service/matching/matcher_data.go:530-548 @ v1.32.0).
+        match eligibility {
+            DispatchEligibility::Blocked => {
+                ready.events.limited(band);
+                return Ok(ActivityTakeOutcome::Blocked);
+            }
             DispatchEligibility::At(offset) => {
+                ready.events.limited(band);
                 return Ok(ActivityTakeOutcome::WaitUntil(inner.rate_origin + offset));
             }
             DispatchEligibility::Ready => {}
         }
-        let task = inner.ready.get_mut(queue).and_then(|q| q.pop_front());
+        let task = ready.pop_front();
         let metric_key = task.as_ref().and_then(|task| {
             demand_observation(&task.task.queue, WorkerComputeTaskType::Activity, false)
                 .map(|observation| observation.queue_key())
@@ -3780,6 +3935,13 @@ impl InMemoryActivityBroker {
                 },
                 None => None,
             };
+            // An expired offer can fail the lease check even after removal.
+            // Count only tasks the poller actually receives.
+            if let Some(order) = task.task.order
+                && let Some(ready) = inner.ready.get_mut(queue)
+            {
+                ready.events.dispatched(order);
+            }
             ActivityTakeOutcome::Ready(crate::runtime::ActivityTaskOffer {
                 request_id: self.identities.next_uuid(),
                 task: task.task,
@@ -3820,7 +3982,7 @@ impl InMemoryActivityBroker {
             .enqueued
             .retain(|candidate| candidate.run_key != run_key);
         let queues = inner.ready.keys().cloned().collect::<Vec<_>>();
-        inner.ready.retain(|_, ready| !ready.is_empty());
+        inner.ready.retain(|_, ready| ready.retain_after_cleanup());
         for queue in queues {
             Self::emit_queue_depth(&inner, &queue);
         }
@@ -4022,6 +4184,97 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn worker_rate_limit_requires_ready_work_during_the_wait() {
+        let broker = InMemoryActivityBroker::default();
+        let queue = activity_queue("worker-limit");
+        let observation = broker.observe_worker_rate_limit(&queue);
+        tokio::pin!(observation);
+        tokio::select! {
+            biased;
+            () = &mut observation => panic!("empty queue reported a delay"),
+            () = std::future::ready(()) => {}
+        }
+        broker
+            .publish_activity_task(activity_task(queue.clone()), None)
+            .await
+            .unwrap();
+        observation.await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(broker.backlog_stats(&queue).await.rate_limiting_active);
+        tokio::time::advance(Duration::from_secs(34)).await;
+        assert!(!broker.backlog_stats(&queue).await.rate_limiting_active);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_activity_match_marks_every_priority() {
+        let rate = crate::TaskQueueConfigFieldPatch::Set((
+            Some(1.0),
+            TaskQueueConfigMetadata {
+                reason: "pacing".into(),
+                update_identity: "operator".into(),
+                update_time: OffsetDateTime::UNIX_EPOCH,
+            },
+        ));
+        for patch in [
+            crate::TaskQueueConfigPatch {
+                queue_rate_limit: rate.clone(),
+                ..Default::default()
+            },
+            crate::TaskQueueConfigPatch {
+                fairness_key_rate_limit_default: rate,
+                ..Default::default()
+            },
+        ] {
+            let broker = InMemoryActivityBroker::default();
+            let queue = activity_queue("rate-limited");
+            let store = Arc::new(InMemoryTaskQueueConfigStore::default());
+            broker.set_task_queue_config_store(store.clone());
+            store
+                .apply(activity_config_key(&queue), patch, 1_000)
+                .await
+                .unwrap();
+            for i in 0..10 {
+                let task =
+                    named_activity_task(&queue, i.to_string(), priority(1 + i % 2, "tenant", 1.0));
+                broker
+                    .publish_activity_task(task.clone(), None)
+                    .await
+                    .unwrap();
+                broker.publish_activity_task(task, None).await.unwrap();
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!broker.backlog_stats(&queue).await.rate_limiting_active);
+            assert!(
+                broker
+                    .poll_activity_task(&queue, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                broker
+                    .poll_activity_task(&queue, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let bands = broker.backlog_stats_by_priority(&queue).await;
+            assert_eq!(bands.len(), 2);
+            assert!(
+                bands
+                    .values()
+                    .all(|band| band.rate_limiting_active && band.add_rate == 5.0)
+            );
+            let total = broker.backlog_stats(&queue).await;
+            assert_eq!(
+                (total.count, total.add_rate, total.dispatch_rate),
+                (9, 10.0, 1.0)
+            );
+            assert!(total.rate_limiting_active);
+        }
+    }
+
     #[tokio::test]
     async fn drained_activity_queue_retains_its_zero_count_priority_band() {
         let broker = InMemoryActivityBroker::default();
@@ -4045,7 +4298,10 @@ mod tests {
         );
 
         let drained = broker.backlog_stats_by_priority(&queue).await;
-        assert_eq!(drained.get(&3), Some(&BrokerBacklogStats::default()));
+        assert_eq!(drained[&3].count, 0);
+        assert_eq!(drained[&3].oldest_age, Duration::ZERO);
+        assert!(drained[&3].add_rate > 0.0);
+        assert_eq!(drained[&3].add_rate, drained[&3].dispatch_rate);
     }
 
     #[tokio::test]
@@ -4075,7 +4331,12 @@ mod tests {
         );
 
         let source_stats = broker.backlog_stats_by_priority(&source).await;
-        assert_eq!(source_stats.get(&3), Some(&BrokerBacklogStats::default()));
+        assert_eq!(source_stats[&3].count, 0);
+        assert!(source_stats[&3].add_rate > 0.0);
+        assert_eq!(source_stats[&3].dispatch_rate, 0.0);
+        let destination = broker.backlog_stats(&target).await;
+        assert_eq!(destination.add_rate, 0.0);
+        assert!(destination.dispatch_rate > 0.0);
     }
 
     #[tokio::test]
@@ -4113,7 +4374,10 @@ mod tests {
         );
 
         let drained = broker.backlog_stats_by_priority(&queue).await;
-        assert_eq!(drained.get(&2), Some(&BrokerBacklogStats::default()));
+        assert_eq!(drained[&2].count, 0);
+        assert_eq!(drained[&2].oldest_age, Duration::ZERO);
+        assert!(drained[&2].add_rate > 0.0);
+        assert_eq!(drained[&2].add_rate, drained[&2].dispatch_rate);
     }
 
     #[tokio::test]
@@ -5188,10 +5452,10 @@ mod tests {
                 .is_some()
         );
         assert!(!broker.has_runnable_backlog(&queue).await);
-        assert_eq!(
-            broker.backlog_stats(&queue).await,
-            BrokerBacklogStats::default()
-        );
+        let stats = broker.backlog_stats(&queue).await;
+        assert_eq!(stats.count, 0);
+        assert_eq!(stats.oldest_age, Duration::ZERO);
+        assert!(stats.dispatch_rate > 0.0);
     }
 
     // Tier 4.29 invariant: promotion rekeys disposable backlog without losing
@@ -5508,6 +5772,7 @@ mod tests {
         while !broker.queues_with_waiters().await.contains(&queue) {
             tokio::task::yield_now().await;
         }
+        assert!(broker.backlog_stats(&queue).await.rate_limiting_active);
         store
             .apply(
                 config_key,

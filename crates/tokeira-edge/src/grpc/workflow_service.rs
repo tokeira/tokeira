@@ -285,6 +285,43 @@ impl WorkflowServiceGrpc {
         Ok(())
     }
 
+    /// Admit a call whose handler acts on the namespace's stores directly, and
+    /// return the admitted namespace's ID.
+    ///
+    /// This is the edge's one admission, the same `begin` every other
+    /// namespace call takes: authenticate, authorize `action` against the
+    /// request's namespace name, then check the namespace exists and accepts
+    /// the call. A handler calls it before any validation or store access of
+    /// its own, because v1.31.0 runs the authorization interceptor ahead of the
+    /// namespace state check and of every handler (`service/frontend/fx.go:256-
+    /// 290`, `common/authorization/interceptor.go:126-182 @ v1.31.0`), so a
+    /// caller who may not use the namespace learns nothing about it or the
+    /// request.
+    ///
+    /// An empty namespace is authorized as the empty name v1.31.0 hands its
+    /// authorizer, then refused as its state check refuses it, `Namespace not
+    /// set on request.` (`common/rpc/interceptor/namespace_validator.go:306-311
+    /// @ v1.31.0`). `begin` reports it as an unknown name, since no namespace
+    /// can be registered without one.
+    async fn admit_namespace_call(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        action: Action,
+    ) -> Result<NamespaceId, Status> {
+        let context = self
+            .inner
+            .admit_request(headers, Some(namespace), action, false)
+            .await
+            .map_err(|error| match error {
+                crate::errors::EdgeError::NamespaceNotFound(name) if name.is_empty() => {
+                    Status::invalid_argument("Namespace not set on request.")
+                }
+                other => Status::from(other),
+            })?;
+        Ok(context.namespace_id()?)
+    }
+
     async fn resolve_namespace_id(&self, namespace: &str) -> Result<NamespaceId, Status> {
         // An empty namespace is rejected InvalidArgument "Namespace is empty." before
         // any lookup, matching v1.31.0's namespace registry
@@ -2634,9 +2671,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::CreateScheduleRequest>,
     ) -> Result<Response<workflowservice::CreateScheduleResponse>, Status> {
-        let store = self.inner.schedule_store();
+        let headers = metadata_to_header_map(request.metadata());
         let request = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &request.namespace, Action::CreateSchedule)
+            .await?;
+        let store = self.inner.schedule_store();
         let (namespace_id, schedule_id, entry, initial_patch) =
             schedule::create_schedule_request_to_edge(
                 request,
@@ -2672,8 +2712,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::DescribeScheduleRequest>,
     ) -> Result<Response<workflowservice::DescribeScheduleResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::DescribeSchedule)
+            .await?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         let store = self.inner.schedule_store();
         let mut entry = store
@@ -2690,7 +2733,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::UpdateScheduleRequest>,
     ) -> Result<Response<workflowservice::UpdateScheduleResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let request = request.into_inner();
+        let namespace_id = self
+            .admit_namespace_call(&headers, &request.namespace, Action::UpdateSchedule)
+            .await?;
         // Workflow-backed schedules reject every memo update, including an
         // explicitly empty memo (`service/frontend/workflow_handler.go:4559-4563
         // @ v1.31.0`). CHASM schedule memo replacement is a different surface.
@@ -2699,7 +2746,6 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 "memo updates are not supported on workflow-backed schedules",
             ));
         }
-        let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
         let replace_search_attributes = request.search_attributes.is_some();
         let (namespace_id, schedule_id, token, replacement) =
             schedule::update_schedule_request_to_edge(
@@ -2730,8 +2776,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::PatchScheduleRequest>,
     ) -> Result<Response<workflowservice::PatchScheduleResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let request = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &request.namespace, Action::PatchSchedule)
+            .await?;
         let (namespace_id, schedule_id, patch) =
             schedule::patch_schedule_request_to_edge(request, namespace_id)?;
         self.inner
@@ -2744,8 +2793,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::ListScheduleMatchingTimesRequest>,
     ) -> Result<Response<workflowservice::ListScheduleMatchingTimesResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::ListScheduleMatchingTimes)
+            .await?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         let store = self.inner.schedule_store();
         let entry = store
@@ -2779,8 +2831,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::DeleteScheduleRequest>,
     ) -> Result<Response<workflowservice::DeleteScheduleResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::DeleteSchedule)
+            .await?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         self.inner
             .schedule_store()
@@ -2793,8 +2848,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::ListSchedulesRequest>,
     ) -> Result<Response<workflowservice::ListSchedulesResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::ListSchedules)
+            .await?;
         let page_size = if req.maximum_page_size <= 0 {
             100
         } else {
@@ -3093,15 +3151,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::CountSchedulesRequest>,
     ) -> Result<Response<workflowservice::CountSchedulesResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        if req.namespace.trim().is_empty() {
-            return Err(Status::invalid_argument("namespace is required"));
-        }
         let namespace_id = self
-            .inner
-            .resolve_namespace_id(&req.namespace)
-            .await
-            .map_err(namespace_resolution_status)?;
+            .admit_namespace_call(&headers, &req.namespace, Action::CountSchedules)
+            .await?;
         let query = req.query.trim();
         let count = self
             .inner
@@ -3118,8 +3172,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::DescribeWorkerDeploymentVersionRequest>,
     ) -> Result<Response<workflowservice::DescribeWorkerDeploymentVersionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(
+                &headers,
+                &req.namespace,
+                Action::DescribeWorkerDeploymentVersion,
+            )
+            .await?;
         let edge_req = translate::describe_worker_deployment_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         let view = self
@@ -3136,8 +3197,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::SetWorkerDeploymentCurrentVersionRequest>,
     ) -> Result<Response<workflowservice::SetWorkerDeploymentCurrentVersionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(
+                &headers,
+                &req.namespace,
+                Action::SetWorkerDeploymentCurrentVersion,
+            )
+            .await?;
         let edge_req = translate::set_worker_deployment_current_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         let outcome = self
@@ -3154,8 +3222,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::DescribeWorkerDeploymentRequest>,
     ) -> Result<Response<workflowservice::DescribeWorkerDeploymentResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::DescribeWorkerDeployment)
+            .await?;
         let edge_req = translate::describe_worker_deployment_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         let view = self
@@ -3172,8 +3243,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::DeleteWorkerDeploymentRequest>,
     ) -> Result<Response<workflowservice::DeleteWorkerDeploymentResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::DeleteWorkerDeployment)
+            .await?;
         let edge_req = translate::delete_worker_deployment_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         self.inner
@@ -3189,8 +3263,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::DeleteWorkerDeploymentVersionRequest>,
     ) -> Result<Response<workflowservice::DeleteWorkerDeploymentVersionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(
+                &headers,
+                &req.namespace,
+                Action::DeleteWorkerDeploymentVersion,
+            )
+            .await?;
         let edge_req = translate::delete_worker_deployment_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         self.inner
@@ -3206,8 +3287,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::SetWorkerDeploymentRampingVersionRequest>,
     ) -> Result<Response<workflowservice::SetWorkerDeploymentRampingVersionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(
+                &headers,
+                &req.namespace,
+                Action::SetWorkerDeploymentRampingVersion,
+            )
+            .await?;
         let edge_req = translate::set_worker_deployment_ramping_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         let outcome = self
@@ -3224,8 +3312,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::ListWorkerDeploymentsRequest>,
     ) -> Result<Response<workflowservice::ListWorkerDeploymentsResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::ListWorkerDeployments)
+            .await?;
         let edge_req = translate::list_worker_deployments_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         let page = self
@@ -3242,8 +3333,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::CreateWorkerDeploymentRequest>,
     ) -> Result<Response<workflowservice::CreateWorkerDeploymentResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::CreateWorkerDeployment)
+            .await?;
         let edge_req = translate::create_worker_deployment_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         let outcome = self
@@ -3260,8 +3354,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::CreateWorkerDeploymentVersionRequest>,
     ) -> Result<Response<workflowservice::CreateWorkerDeploymentVersionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(
+                &headers,
+                &req.namespace,
+                Action::CreateWorkerDeploymentVersion,
+            )
+            .await?;
         let edge_req = translate::create_worker_deployment_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         self.inner
@@ -3278,8 +3379,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateWorkerDeploymentVersionComputeConfigRequest>,
     ) -> Result<Response<workflowservice::UpdateWorkerDeploymentVersionComputeConfigResponse>, Status>
     {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(
+                &headers,
+                &req.namespace,
+                Action::UpdateWorkerDeploymentVersionComputeConfig,
+            )
+            .await?;
         let edge_req =
             translate::update_worker_deployment_version_compute_config_to_edge(req, namespace_id)
                 .map_err(proto_conversion_status)?;
@@ -3299,8 +3407,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         Response<workflowservice::ValidateWorkerDeploymentVersionComputeConfigResponse>,
         Status,
     > {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(
+                &headers,
+                &req.namespace,
+                Action::ValidateWorkerDeploymentVersionComputeConfig,
+            )
+            .await?;
         let edge_req =
             translate::validate_worker_deployment_version_compute_config_to_edge(req, namespace_id)
                 .map_err(proto_conversion_status)?;
@@ -3318,8 +3433,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateWorkerDeploymentVersionMetadataRequest>,
     ) -> Result<Response<workflowservice::UpdateWorkerDeploymentVersionMetadataResponse>, Status>
     {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(
+                &headers,
+                &req.namespace,
+                Action::UpdateWorkerDeploymentVersionMetadata,
+            )
+            .await?;
         let edge_req =
             translate::update_worker_deployment_version_metadata_to_edge(req, namespace_id)
                 .map_err(proto_conversion_status)?;
@@ -3337,8 +3459,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::SetWorkerDeploymentManagerRequest>,
     ) -> Result<Response<workflowservice::SetWorkerDeploymentManagerResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::SetWorkerDeploymentManager)
+            .await?;
         let edge_req = translate::set_worker_deployment_manager_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
         let outcome = self
@@ -3563,18 +3688,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::UpdateTaskQueueConfigRequest>,
     ) -> Result<Response<workflowservice::UpdateTaskQueueConfigResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        if req.namespace.trim().is_empty() {
-            return Err(Status::invalid_argument("namespace is required"));
-        }
+        let namespace_id = self
+            .admit_namespace_call(&headers, &req.namespace, Action::UpdateTaskQueueConfig)
+            .await?;
         if req.task_queue.trim().is_empty() {
             return Err(Status::invalid_argument("task queue is required"));
         }
-        let namespace_id = self
-            .inner
-            .resolve_namespace_id(&req.namespace)
-            .await
-            .map_err(namespace_resolution_status)?;
         let kind = match TaskQueueType::try_from(req.task_queue_type)
             .unwrap_or(TaskQueueType::Unspecified)
         {

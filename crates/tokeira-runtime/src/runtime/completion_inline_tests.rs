@@ -457,6 +457,106 @@ async fn lost_inline_reply_reloads_started_and_times_out_before_poll_delivery() 
 }
 
 #[tokio::test]
+async fn page_checks_previous_worker_stamp_before_pagination() {
+    let (store, runtime, first, _) = fixture().await;
+    let mut initial = completion(&first, true);
+    initial.force_new_workflow_task = true;
+    initial.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(tokeira_kernel::WorkerVersionStamp {
+            build_id: "build".into(),
+            use_versioning: true,
+        }),
+    });
+    let started = runtime
+        .complete_workflow_task_with_result(initial)
+        .await
+        .unwrap()
+        .workflow_task
+        .unwrap();
+    let before = store.load_run(first.run_key).await.unwrap();
+    let request = completion(&started, false);
+    let error = runtime
+        .reject_paginated_workflow_task(request.clone(), "ns", CompletionDeployment::Legacy)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::WorkflowTaskPageError>(),
+        Some(&crate::WorkflowTaskPageError::VersioningRequired)
+    );
+    let error = runtime
+        .reject_paginated_workflow_task(request, "ns", CompletionDeployment::VersionedOptions)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::WorkflowTaskPageError>(),
+        Some(&crate::WorkflowTaskPageError::Disabled("ns".into()))
+    );
+    assert_eq!(store.load_run(first.run_key).await.unwrap(), before);
+    stop(&runtime).await;
+}
+
+#[tokio::test]
+async fn page_checks_task_and_pause_before_versioning() {
+    let (store, runtime, first, _) = fixture().await;
+    let mut request = completion(&first, false);
+    request.versioning_behavior = tokeira_kernel::VersioningBehavior::Pinned;
+    let error = runtime
+        .reject_paginated_workflow_task(request.clone(), "ns", CompletionDeployment::None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::WorkflowTaskPageError>(),
+        Some(&crate::WorkflowTaskPageError::MissingDeployment)
+    );
+    let error = runtime
+        .reject_paginated_workflow_task(request.clone(), "ns", CompletionDeployment::Legacy)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::WorkflowTaskPageError>(),
+        Some(&crate::WorkflowTaskPageError::Disabled("ns".into()))
+    );
+    runtime
+        .submit(
+            first.run_key,
+            Command::PauseWorkflow(PauseWorkflowRequest {
+                identity: "operator".into(),
+                reason: "pause".into(),
+                request: RequestContext::unattributed(first.started_time),
+                now: first.started_time,
+            }),
+        )
+        .await
+        .unwrap();
+    let before = store.load_run(first.run_key).await.unwrap();
+    request.force_new_workflow_task = true;
+    let error = runtime
+        .reject_paginated_workflow_task(request.clone(), "ns", CompletionDeployment::None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::ForcedWorkflowTaskWhilePaused
+        ))
+    ));
+    request.token.attempt += 1;
+    let error = runtime
+        .reject_paginated_workflow_task(request, "ns", CompletionDeployment::None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::WorkflowTaskTokenMismatch
+        ))
+    ));
+    assert_eq!(store.load_run(first.run_key).await.unwrap(), before);
+    stop(&runtime).await;
+}
+
+#[tokio::test]
 async fn failed_completion_never_returns_inline_work() {
     let (store, runtime, first, queue) = fixture().await;
     let mut request = completion(&first, true);
@@ -587,6 +687,34 @@ async fn completion_inline_scope_denial_leaves_task_for_authorized_poll() {
 
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+    // Feature: v132-gated-surfaces, Property 4: paginated completions leave the run unchanged
+    // Even a page that could fail the task or start a successor cannot publish effects.
+    #[test]
+    fn paginated_completion_never_commits(
+        return_new in proptest::bool::ANY,
+        force_new in proptest::bool::ANY,
+        invalid_command in proptest::bool::ANY,
+        namespace in "[a-z][a-z0-9-]{0,30}",
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (store, runtime, first, queue) = fixture().await;
+            let before = store.load_run(first.run_key).await.unwrap();
+            let history = store.read_history_to_end(first.run_key, 0).await.unwrap();
+            let mut request = completion(&first, return_new);
+            request.force_new_workflow_task = force_new;
+            if invalid_command {
+                request.commands.push(WorkflowCommand::RequestCancelActivity { scheduled_event_id: i64::MAX });
+            }
+            let error = runtime.reject_paginated_workflow_task(request, &namespace, CompletionDeployment::None).await.unwrap_err();
+            assert_eq!(error.downcast_ref::<crate::WorkflowTaskPageError>(),
+                Some(&crate::WorkflowTaskPageError::Disabled(namespace)));
+            assert_eq!(store.load_run(first.run_key).await.unwrap(), before);
+            assert_eq!(store.read_history_to_end(first.run_key, 0).await.unwrap(), history);
+            no_delivery(&store, &runtime, &queue, &first).await;
+            stop(&runtime).await;
+        });
+    }
+
     // Feature: api-conformance-wft-completion, Property 3
     // Polls and reloads cannot add a second start to a completion-owned incarnation.
     #[test]

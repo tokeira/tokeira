@@ -25,14 +25,12 @@ which it records as reported. Tokeira serves both.
   dynamic configuration and applies the stock refusal in every namespace.
   For example, an empty time-skipping config on a valid start yields
   `UNIMPLEMENTED`. The classification ledger records the gates as constants.
-- **Pagination refusal after the kernel's task match, before commit.** `1.32.0` checks
-  pagination in history after matching the task token and checking pause and
-  versioning (`service/history/api/respondworkflowtaskcompleted/api.go:200-283
-  @ v1.32.0`). In Tokeira those checks are the kernel's validation of the completion
-  (`crates/tokeira-edge/src/errors.rs:666-688`). The runtime applies the completion
-  through the kernel and refuses a Paginated_Completion before it commits the
-  transition. The kernel is unchanged for this; history stays the authority because
-  nothing is written (AGENTS.md §3).
+- **Pagination refusal before commit.** A completion page cannot change a run.
+  For example, a valid first page leaves the task started and the worker can retry
+  with one complete reply. Temporal checks the task, pause state and versioning
+  before pagination (`service/history/api/respondworkflowtaskcompleted/api.go:202-283,833-840 @ v1.32.0`).
+  Tokeira applies the kernel to a fresh read of the stored run and discards the
+  transition. A cached image could be stale because a refusal has no commit fence.
 - **Markers and command metadata on the event envelope.** `1.32.0` sets
   `EventGroupMarkers` and `UserMetadata` on the history event proto after the command
   handler returns it. Tokeira's kernel authors events, so both become envelope fields of
@@ -147,50 +145,60 @@ stock rejection.
 
 ### Group B — completion pagination, capabilities, worker config
 
-**Pagination.** `EdgeRespondWorkflowTaskCompletedRequest` gains `paginated: bool`, set
-when `intermediate_page || page_number > 0`. The runtime's workflow-task-completion
-path carries it to the point after the kernel has accepted the completion and before
-the transition commits. There it returns a typed refusal that the edge maps to
-`FAILED_PRECONDITION` `workflow task completion pagination is disabled for this
-namespace <namespace>`. The completion's transition is dropped, so the run, its
-history and its started task are unchanged.
+**Pagination.** The edge marks a completion as `paginated` when
+`intermediate_page || page_number > 0`. For example, page zero with
+`intermediate_page = true` and page one with `intermediate_page = false` both
+return `FAILED_PRECONDITION` with
+`workflow task completion pagination is disabled for this namespace payments`
+in the `payments` namespace. A negative page number alone is an ordinary reply
+(`service/history/api/respondworkflowtaskcompleted/api.go:833-840 @ v1.32.0`).
 
-The refusal is checked after the kernel because the kernel makes `1.32.0`'s
-earlier checks (token match, pause, versioning). A kernel `Reject` would also work,
-but it would add a kernel request field for a feature Tokeira does not implement. The
-choice is recorded for the integration seat.
+A page cannot supply executable commands or answer queries. The translator skips
+command and protocol message decoding for pages, so a partial command cannot
+trigger a target namespace lookup or fail the task. The edge admits the task
+token and calls the runtime before handing over query results or consuming task
+provenance (`service/history/api/respondworkflowtaskcompleted/api.go:278-291,768 @ v1.32.0`).
 
-The edge does two things before it calls the runtime that `1.32.0` does only after
-its pagination check: it hands `query_results` to waiting queries
-(`crates/tokeira-edge/src/workflow_service.rs:5604`) and it resolves each command's
-target namespace (`workflow_service.rs:5594-5599`). For a paginated completion the
-edge skips the hand-over, so no query is answered (Requirement 6.5;
-`respondworkflowtaskcompleted/api.go:278, 768 @ v1.32.0`). A paginated completion
-that names an unknown target namespace still answers the namespace refusal first,
-where `1.32.0` would answer the pagination refusal; like the kernel-reject case, this
-ordering gap needs a request that is both paginated and otherwise invalid.
+The runtime checks ownership and reads the stored run once. It uses the kernel's
+completion transition to match the started task and check the pause state. It
+returns any earlier versioning fault from that same run image before the typed
+pagination refusal. For example, a stale token returns `NOT_FOUND` with
+`Workflow task not found.` even when the worker supplied a versioning behavior
+without a deployment. A deprecated deployment satisfies the behavior check, but
+only versioned options can replace a required legacy worker stamp
+(`service/history/api/respondworkflowtaskcompleted/api.go:202-243,261-283 @ v1.32.0`).
+The transition is discarded before any update waiter is claimed or any successor,
+dispatch or history write is submitted.
 
-**Capabilities and limits.** `translate.rs:5181-5194` keeps `worker_commands` and
-`workflow_task_completion_pagination` at `false` and sets
-`workflow_task_completion_size_limit_error` from a named constant:
+**Capabilities and limits.** `DescribeNamespace` advertises the limits a worker
+needs to size a completion. For example, the blob and memo limits are both
+2,097,152 bytes, read from the kernel's `BLOB_SIZE_LIMIT_ERROR` and
+`MEMO_SIZE_LIMIT_ERROR`. The named `WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR`
+is 41,943,040 bytes. It describes the per-task pagination buffer even with
+pagination disabled. No buffer is allocated. Schedules and poller autoscaling
+are available. Worker commands and completion pagination are disabled
+(`service/frontend/namespace_handler.go:912-923` and
+`common/dynamicconfig/constants.go:387-401,983-987,1808-1813,1821-1826,3622-3626 @ v1.32.0`).
+`crates/tokeira-edge/tests/capability_policy.rs` pins these answers.
 
-```rust
-/// The stock per-task completion buffer limit that v1.32.0 advertises whether or
-/// not pagination is on (service/frontend/namespace_handler.go:921;
-/// common/dynamicconfig/constants.go:1821-1826 @ v1.32.0).
-const WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR: i64 = 40 * 1024 * 1024;
-```
+**Worker config.** Worker commands are disabled. For example, an empty
+`FetchWorkerConfig` returns `UNIMPLEMENTED` with
+`FetchWorkerConfig command is not enabled.` before validation. The update
+refusal names `UpdateWorkerConfig` instead. The compatibility matrix records
+these refusals under this spec
+(`service/frontend/workflow_handler.go:7491-7503 @ v1.32.0`).
 
-This copies `1.32.0`'s advertised number. It is not a limit Tokeira enforces: with
-pagination off, `1.32.0` enforces none either. The blob and memo limits read the kernel
-constants Tokeira already enforces (`BLOB_SIZE_LIMIT_ERROR`, `MEMO_SIZE_LIMIT_ERROR`,
-`crates/tokeira-kernel/src/limits.rs:15, 19`), `poller_autoscaling` and
-`supports_schedules` become `true` (`translate.rs:5180-5195`), and
-`capability_policy.rs` pins every value.
-
-**Worker config.** The two deferred stubs (`workflow_service.rs:3724-3736`) become
-handlers that return the stock texts. The matrix entry moves from
-`worker-config-management` to this spec.
+**Activity control queues.** Tokeira leaves the worker control queue out of
+activity state because the only consumer, worker command dispatch, is disabled.
+For example, an eager activity can be canceled without sending a worker command.
+Temporal records the queue on the activity
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:601-610`
+and `service/history/workflow/mutable_state_impl.go:4384 @ v1.32.0`) and skips
+dispatch with the default setting
+(`common/dynamicconfig/constants.go:208-212` and
+`service/history/workflow/task_generator.go:583-586 @ v1.32.0`).
+Keeping this unused routing value would require a stored-format change with
+no effect on the worker.
 
 ### Group C — event-group markers and the external-storage cause
 
@@ -353,14 +361,14 @@ encoded events, with empty markers and no metadata for the previous layout.
 
 ## Testing Strategy
 
-- Property tests in `tokeira-edge` (Properties 1–3) drive the translators directly,
-  and in `tokeira-runtime` (Property 4) through the in-memory store. Kernel tests cover
-  Property 5. `tokeira-storage` codec tests cover Property 6, with batches encoded
-  in both layouts and the frozen fixtures.
+- Properties 1–3 drive the edge translators directly. Property 4 exercises the
+  edge and runtime through the in-memory store. Kernel tests cover Property 5.
+  `tokeira-storage` codec tests cover Property 6, with batches encoded in both
+  layouts and the frozen fixtures.
 - Unit tests pin each exact text: Time_Skipping_Refusal, the partial-update text, the
   pagination text with the namespace name, the two worker-config texts, the multi-op
   failure shape and the limit constant.
-- `grpc_deferred_handlers.rs` drops the time-skipping and worker-config cases. A gRPC
+- In-process gRPC tests pin both disabled worker commands. A gRPC
   round-trip test in `apps/tokeirad/tests/grpc_roundtrip.rs` sends a start-timer
   command with markers and reads them back from history.
 - Corpus: the suites and leaves of Requirement 11.

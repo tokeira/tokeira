@@ -1113,6 +1113,8 @@ mod tests {
             commands: Vec::new(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
+            paginated: false,
+            completion_deployment: Default::default(),
             wire_completion_empty: false,
             force_create_new_workflow_task: false,
             query_results: std::collections::HashMap::new(),

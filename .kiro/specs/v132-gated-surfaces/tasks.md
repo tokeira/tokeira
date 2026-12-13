@@ -91,33 +91,49 @@ test task. Corpus checkpoints run the named suites on
       respectively (Ledger rows 11.52, 12.58 and 13.59).
 
 - [ ] 2. Group B — completion pagination, capabilities, worker config
-  - [ ] 2.1 Carry `paginated` from the edge to the runtime
+  - [x] 2.1 Carry `paginated` from the edge to the runtime
     - Set it from `intermediate_page || page_number > 0` on the edge request.
     - _Requirements: 6.1, 6.4_
-  - [ ] 2.2 Refuse after the kernel's validation, before commit
+    - DONE. The translator marks an intermediate page or a positive page
+      number for the runtime's read-only completion check.
+  - [x] 2.2 Refuse after the kernel's validation, before commit
     - In the runtime's completion path, after the kernel accepts the completion,
       refuse a paginated one with a typed error and drop the transition. Map the error
       to `FAILED_PRECONDITION` with the namespace name in `crates/tokeira-edge/src/errors.rs`.
       In the edge, skip the `query_results` hand-over for a paginated completion.
     - _Requirements: 6.1, 6.2, 6.3, 6.5_
-  - [ ] 2.3 Property test: Property 4 — paginated completions leave the run unchanged
+    - DONE. The kernel matches the stored started task and checks pause.
+      The runtime returns the earlier versioning error or the typed pagination
+      refusal without committing. Queries and update waiters stay pending.
+  - [x] 2.3 Property test: Property 4 — paginated completions leave the run unchanged
     - Tag: `// Feature: v132-gated-surfaces, Property 4: paginated completions leave the run unchanged`
     - _Requirements: 6.1–6.5_
-  - [ ] 2.4 Completion size limit
+    - DONE. `completion_pages_preserve_started_task_and_query` generates both
+      wire fields and checks refusal, stale tokens and a complete retry.
+      `paginated_completion_never_commits` checks stored state, history and dispatch.
+  - [x] 2.4 Completion size limit
     - Add `WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR` with its citation and emit it;
       emit the kernel's blob and memo limits, `poller_autoscaling = true` and
       `supports_schedules = true`; pin every value in `capability_policy.rs`.
     - _Requirements: 7.1–7.6_
-  - [ ] 2.5 Worker config stock texts
+    - DONE. `capability_literals_match_policy_table` checks both disabled
+      features, poller autoscaling, schedules and all three byte limits.
+  - [x] 2.5 Worker config stock texts
     - Replace the two deferred stubs with the stock refusals. Move their matrix
       entries to this spec.
     - _Requirements: 8.1, 8.2, 8.3_
-  - [ ] 2.6 Ledger and documentation
-    - Keep the seven keys of the Contract Policy table as pinned behavioural constants
+    - DONE. Both handlers return the disabled command's name before validation.
+      The compatibility matrix records these refusals under this spec.
+  - [x] 2.6 Ledger and documentation
+    - Keep every key of the Contract Policy table as a pinned behavioural constant
       owned by this spec; update `frontend.WorkerCommandsEnabled`'s treatment text
-      and owner. Remove the four rows from `UNSUPPORTED_FIELDS.md` and add the
-      external-storage sentence and restate the two `time_skipping_config` rows.
+      and owner. Omit the completion page fields and command markers from
+      `UNSUPPORTED_FIELDS.md`. Document the time-skipping poll, both
+      `time_skipping_config` refusals and external storage references.
     - _Requirements: 11.3, 11.4_
+    - DONE. The classification ledger pins every key without an override.
+      The field list covers the checks before the poll refusal, the start and
+      options refusals and external references. It omits the three handled fields.
   - [ ] 2.7 Checkpoint: bar green; `TestWorkflowCompletionPaginationTestSuite/TestPaginationDisabledRejected`
     passes; the pagination and worker-command Registry_Skips are recorded; three clean
     runs each of `TestWorkflowCompletionPaginationTestSuite`, `TestWorkerCommandsTaskSuite`

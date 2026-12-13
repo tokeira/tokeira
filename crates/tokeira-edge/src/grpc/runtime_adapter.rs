@@ -286,6 +286,17 @@ where
         self.runtime.broker().is_worker_denied(queue, worker).await
     }
 
+    async fn reject_paginated_workflow_task(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        namespace: &str,
+        deployment: tokeira_runtime::CompletionDeployment,
+    ) -> Result<std::convert::Infallible> {
+        self.runtime
+            .reject_paginated_workflow_task(req, namespace, deployment)
+            .await
+    }
+
     async fn complete_workflow_task(
         &self,
         req: WorkflowTaskCompletedRequest,

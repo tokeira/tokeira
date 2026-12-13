@@ -2192,6 +2192,20 @@ fn mutation_metadata(state: &WorkflowState) -> MutationMetadata {
     }
 }
 
+/// The two versioning checks before completion pagination distinguish the
+/// deprecated deployment's presence from versioned options even if both
+/// resolve to the same version (service/history/api/respondworkflowtaskcompleted/api.go:221-229,261-272 @ v1.32.0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompletionDeployment {
+    /// No deployment and no versioned options.
+    #[default]
+    None,
+    /// A deprecated deployment allows an explicit behavior only.
+    Legacy,
+    /// Versioned options also let a worker retire its legacy version stamp.
+    VersionedOptions,
+}
+
 /// A completion's durable result and its optional completion-owned successor.
 /// No task is returned for duplicates or rejected commits; callers must not
 /// reload and substitute a newer pending task for this committed incarnation.

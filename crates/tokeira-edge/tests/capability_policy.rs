@@ -42,6 +42,8 @@ fn capability_literals_match_policy_table() {
         .namespace_info
         .expect("namespace info");
         let caps = namespace.capabilities.expect("namespace capabilities");
+        // service/frontend/namespace_handler.go:912-916 and
+        // common/dynamicconfig/constants.go:1808-1813,3622-3626 @ v1.32.0.
         assert!(!caps.worker_commands);
         assert!(!caps.standalone_nexus_operation);
         assert!(!caps.workflow_update_callbacks);
@@ -52,13 +54,13 @@ fn capability_literals_match_policy_table() {
         assert!(!caps.standalone_activity_batch_operations);
         assert!(!caps.standalone_activity_operator_commands);
         assert_eq!(caps.standalone_activities, standalone);
-        assert_eq!(
-            namespace
-                .limits
-                .expect("namespace limits")
-                .workflow_task_completion_size_limit_error,
-            0
-        );
+        // service/frontend/namespace_handler.go:918-923 and
+        // common/dynamicconfig/constants.go:387-391,397-401,983-987,1821-1826 @ v1.32.0.
+        assert!(namespace.supports_schedules);
+        let limits = namespace.limits.expect("namespace limits");
+        assert_eq!(limits.blob_size_limit_error, 2_097_152);
+        assert_eq!(limits.memo_size_limit_error, 2_097_152);
+        assert_eq!(limits.workflow_task_completion_size_limit_error, 41_943_040);
     }
     let system = system_info_to_proto(SystemInfo {
         server_version: "1.31.0".to_string(),

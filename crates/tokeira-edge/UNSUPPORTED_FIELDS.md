@@ -19,7 +19,7 @@ does not support or cannot yet populate, along with rationale.
 | `on_conflict_options` | Supported | Applies request id, callbacks, and links to the running workflow under `USE_EXISTING` |
 | `priority` | Supported | Persisted and rendered through describe/history |
 | `eager_worker_deployment_options` | Supported | Worker-deployment routing option used only when eager execution is requested |
-| `time_skipping_config` | Rejected when behavioral | `enabled`, `disable_propagation`, present `fast_forward_config`, or nonzero `max_session_skip_count` return `INVALID_ARGUMENT`; an empty message remains accepted. `v132-gated-surfaces` owns the v1.32.0 stock rejection |
+| `time_skipping_config` | Disabled | Any present configuration, including `{}`, returns `UNIMPLEMENTED` with `The Time-Skipping feature is not enabled for namespace.` (`service/frontend/workflow_handler.go:699-715` and `service/frontend/errors.go:118 @ v1.32.0`). |
 
 ## Schedule Transport
 
@@ -86,7 +86,8 @@ does not support or cannot yet populate, along with rationale.
 |---|---|---|
 | `versioning_override` | Supported | Serialized from the kernel `VersioningOverride` (Set → value, Clear → `unset_versioning_override`) by `api-conformance-workflow-options`. |
 | `attached_completion_callbacks`, `attached_request_id` | Supported | Projected into the event attributes (empty string when the update attached no request id), mirroring `CreateWorkflowExecutionOptionsUpdatedEvent` (`event_factory.go:413-414 @ v1.31.0`); attached links land on event-level `HistoryEvent.links` (`event_factory.go:419`). |
-| `priority`, `time_skipping_config` | Not modeled | tokeira does not model these as mutable execution options; `UpdateWorkflowExecutionOptions` rejects a mask targeting them with `INVALID_ARGUMENT`. |
+| `priority` | Supported | A mask can replace the whole priority or select individual fields (`service/history/api/updateworkflowoptions/api.go:239-262 @ v1.32.0`). |
+| `time_skipping_config` | Disabled | A present configuration returns `UNIMPLEMENTED` regardless of the mask. With no configuration, masking the whole field changes nothing and a partial mask returns `INVALID_ARGUMENT` on a running workflow (`service/frontend/workflow_handler.go:709-715,7093-7098` and `service/history/api/updateworkflowoptions/api.go:148-160,274-290 @ v1.32.0`). |
 
 ## UpdateWorkflowExecutionResponse
 
@@ -107,21 +108,20 @@ pre-resync treatment.
 | `DescribeNamespaceRequest.weak_consistency` | Dropped; no alternate read path | `v132-lifecycle-fidelity` |
 | `DescribeActivityExecutionRequest.include_heartbeat_details` | Dropped; existing describe rendering retained | `v132-standalone-activities` |
 | `DescribeActivityExecutionRequest.include_last_failure` | Dropped; existing describe rendering retained | `v132-standalone-activities` |
-| `RespondWorkflowTaskCompletedRequest.page_number` | Dropped; no completion pagination | `v132-gated-surfaces` |
-| `RespondWorkflowTaskCompletedRequest.intermediate_page` | Dropped; no completion pagination | `v132-gated-surfaces` |
 | `StartBatchOperationRequest.cancel_activities_operation`, `.terminate_activities_operation`, `.delete_activities_operation` | Refused with v1.32.0's "is not supported for this namespace" answer before any other check; payloads are not translated | `v132-standalone-activities` |
 | `PauseActivityRequest.request_id` | Dropped on the served deprecated RPC | `v132-standalone-activities` |
 | `update.v1.Request.request_id` | Dropped; no attached request-id tracking | `v132-lifecycle-fidelity` |
 | `update.v1.Request.completion_callbacks` | Dropped; no update callback attachment | `v132-lifecycle-fidelity` |
 | `update.v1.Request.links` | Dropped; no update backlink attachment | `v132-lifecycle-fidelity` |
 | `StartChildWorkflowExecutionCommandAttributes.versioning_override` | Dropped; child-start translation unchanged | `v132-worker-deployments` |
-| `Command.event_group_markers` | Dropped; no event-group model | `v132-gated-surfaces` |
 | `activity.v1.ActivityOptions.start_delay` | Dropped; no standalone delayed start | `v132-standalone-activities` |
 | `VersioningOverride.one_time` | New oneof tag ignored; deprecated-field fallback retained | `v132-worker-deployments` |
 | `common.v1.Link.workflow` | Rejected with the existing missing-variant error; older link variants retain their translation | `v132-lifecycle-fidelity` |
 | `PauseActivityExecutionRequest`, `UnpauseActivityExecutionRequest`, `ResetActivityExecutionRequest`, `UpdateActivityExecutionOptionsRequest` with empty `workflow_id` | Standalone operator commands return the stock `UNIMPLEMENTED` before validation (`chasm/lib/activity/frontend.go:454-554 @ v1.32.0`) | `v132-standalone-activities` |
-| `PollWorkflowExecutionTimeSkippingRequest` (all fields) | Entire RPC is deferred and returns `UNIMPLEMENTED` | `v132-gated-surfaces` |
+| `PollWorkflowExecutionTimeSkippingRequest` | Polling is deferred. The edge validates the execution and resolves the namespace before returning `UNIMPLEMENTED` for disabled time skipping (`service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`). | `v132-gated-surfaces` |
 
 `WorkerHeartbeat.environment` is retained in the lossless heartbeat image and is not
-dropped. `sdk.v1.ExternalStorageReference` has no request carrier in this vendored
-surface; its future integration belongs to `v132-gated-surfaces`.
+dropped. An SDK's `sdk.v1.ExternalStorageReference` travels inside payload bytes.
+Tokeira preserves those bytes without interpreting the reference
+(`proto/upstream/temporal/api/sdk/v1/external_storage.proto:15-20` and
+`common/persistence/serialization/serializer.go:193-195 @ v1.32.0`).

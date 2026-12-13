@@ -445,6 +445,20 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::NotFound(timeout.to_string());
         }
+        if let Some(error) = value.downcast_ref::<tokeira_runtime::WorkflowTaskPageError>() {
+            return match error {
+                tokeira_runtime::WorkflowTaskPageError::Disabled(_) => {
+                    Self::FailedPrecondition(error.to_string())
+                }
+                tokeira_runtime::WorkflowTaskPageError::WrongBuild { .. } => {
+                    Self::NotFound(error.to_string())
+                }
+                tokeira_runtime::WorkflowTaskPageError::MissingDeployment
+                | tokeira_runtime::WorkflowTaskPageError::VersioningRequired => {
+                    Self::BadRequest(error.to_string())
+                }
+            };
+        }
         if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::ForcedWorkflowTaskWhilePaused,
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()

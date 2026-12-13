@@ -3646,10 +3646,19 @@ pub fn respond_completed_request_to_edge(
 /// Translate command allocations through the stack source without changing validation order.
 #[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
 pub(crate) fn respond_completed_request_to_edge_with_identities(
-    req: workflowservice::RespondWorkflowTaskCompletedRequest,
+    mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
     identities: &dyn tokeira_types::IdentitySource,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
     let wire_completion_empty = req.commands.is_empty() && req.messages.is_empty();
+    // A negative number alone is an ordinary completion. A disabled page
+    // has no effective commands. Decoding them could reject a partial
+    // protocol message or allocate child IDs before even matching the task
+    // (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
+    let paginated = req.intermediate_page || req.page_number > 0;
+    if paginated {
+        req.commands.clear();
+        req.messages.clear();
+    }
     // Index messages by ID so ProtocolMessage commands can
     // look up their corresponding message body. The original request order
     // is preserved separately: messages NOT referenced by any command are
@@ -3759,11 +3768,19 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
     }
     let (commands, command_sizes): (Vec<_>, Vec<_>) = commands.into_iter().unzip();
     let remaining_messages: Vec<ProtocolMessageDto> = Vec::new();
-    let deployment_version = worker_deployment_version_from_options(
+    let versioned_options = worker_deployment_version_from_options(
         req.deployment_options.as_ref(),
         "RespondWorkflowTaskCompletedRequest.deployment_options",
-    )?
-    .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
+    )?;
+    let completion_deployment = if versioned_options.is_some() {
+        tokeira_runtime::CompletionDeployment::VersionedOptions
+    } else if req.deployment.is_some() {
+        tokeira_runtime::CompletionDeployment::Legacy
+    } else {
+        tokeira_runtime::CompletionDeployment::None
+    };
+    let deployment_version = versioned_options
+        .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
     let worker_deployment_name = worker_deployment_name_from_options(
         req.deployment_options.as_ref(),
         "RespondWorkflowTaskCompletedRequest.deployment_options",
@@ -3805,6 +3822,8 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
             .is_some_and(|capabilities| capabilities.discard_speculative_workflow_task_with_events),
         commands,
         command_sizes,
+        paginated,
+        completion_deployment,
         wire_completion_empty,
         force_create_new_workflow_task: req.force_create_new_workflow_task,
         return_new_workflow_task: req.return_new_workflow_task,
@@ -5226,6 +5245,11 @@ pub fn system_info_to_proto(resp: SystemInfo) -> workflowservice::GetSystemInfoR
     }
 }
 
+// DescribeNamespace advertises the per-task buffer size even with pagination
+// disabled (service/frontend/namespace_handler.go:916-922 and
+// common/dynamicconfig/constants.go:1821-1826 @ v1.32.0).
+const WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR: i64 = 40 * 1024 * 1024;
+
 // Both poller group fields stay at their wire defaults, including the deprecated list
 // (service/frontend/namespace_handler.go:339-345,368-374 @ v1.32.0).
 #[allow(deprecated)]
@@ -5282,11 +5306,14 @@ pub fn namespace_to_proto(
                 standalone_activity_operator_commands: false,
             }),
             limits: Some(namespace_proto::namespace_info::Limits {
-                blob_size_limit_error: 0,
-                memo_size_limit_error: 0,
-                workflow_task_completion_size_limit_error: 0,
+                // Advertise the same bounds that the kernel enforces
+                // (service/frontend/namespace_handler.go:918-923 @ v1.32.0).
+                blob_size_limit_error: tokeira_kernel::limits::BLOB_SIZE_LIMIT_ERROR as i64,
+                memo_size_limit_error: tokeira_kernel::limits::MEMO_SIZE_LIMIT_ERROR as i64,
+                workflow_task_completion_size_limit_error:
+                    WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR,
             }),
-            supports_schedules: false,
+            supports_schedules: true,
         }),
         config: Some(namespace_proto::NamespaceConfig {
             // Echo the namespace's stored retention. Always present (a
@@ -11303,6 +11330,21 @@ mod tests {
         assert_eq!(edge.resource_id, "workflow-a");
         assert_eq!(edge.worker_instance_key, "worker-instance-a");
         assert_eq!(edge.worker_control_task_queue, "worker-control-a");
+    }
+
+    #[test]
+    fn completion_page_does_not_decode_partial_commands() {
+        let page = respond_completed_request_to_edge(
+            workflowservice::RespondWorkflowTaskCompletedRequest {
+                page_number: 1,
+                commands: vec![command::Command::default()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(page.paginated);
+        assert!(page.commands.is_empty());
+        assert!(!page.wire_completion_empty);
     }
 
     #[test]

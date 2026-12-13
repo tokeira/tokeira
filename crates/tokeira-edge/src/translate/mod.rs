@@ -419,6 +419,12 @@ pub struct RespondWorkflowTaskCompletedRequest {
     pub command_sizes: Vec<tokeira_kernel::CommandPayloadSizes>,
     pub return_new_workflow_task: bool,
     pub force_create_new_workflow_task: bool,
+    /// Both intermediate pages and final pages with predecessors need the
+    /// history-side refusal after the started task has been matched.
+    pub paginated: bool,
+    /// Preserve which wire field supplied the deployment for the checks
+    /// preceding pagination, before both forms become a single version.
+    pub completion_deployment: tokeira_runtime::CompletionDeployment,
     /// Original wire emptiness, retained even if translation drops a message.
     pub wire_completion_empty: bool,
     pub query_results: HashMap<String, QueryResultDto>,

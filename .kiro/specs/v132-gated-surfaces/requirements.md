@@ -117,23 +117,26 @@ its default dynamic configuration:
 - **Options mask.** Every `time_skipping_config` path passes the mask check and changes
   nothing (`crates/tokeira-edge/src/grpc/request_validation_tests.rs:1822-1870`). The
   test names the partial-path refusal as a known difference.
-- **Admission.** The three handlers in `crates/tokeira-edge/src/grpc/workflow_service.rs`
-  use `EdgeInterceptors::begin` in `crates/tokeira-edge/src/interceptors.rs`
-  before translating the request. Dispatch uses the admitted caller and namespace.
-- **Completion pagination.** `page_number` and `intermediate_page` are dropped
-  (`crates/tokeira-edge/UNSUPPORTED_FIELDS.md:111-112`). A Paginated_Completion
-  completes the task as if it were whole.
-- **Capabilities and limits.** `worker_commands` and
-  `workflow_task_completion_pagination` are `false`, matching `1.32.0`;
-  `workflow_task_completion_size_limit_error`, `blob_size_limit_error` and
-  `memo_size_limit_error` are `0`, `poller_autoscaling` is `false` and
-  `supports_schedules` is `false`, which all differ
-  (`translate.rs:5181-5194`; `crates/tokeira-edge/tests/capability_policy.rs:30-58`).
-- **Worker config.** `FetchWorkerConfig` and `UpdateWorkerConfig` are deferred stubs
-  that answer `UNIMPLEMENTED` with Tokeira's own text
-  (`workflow_service.rs:3724-3736`).
-- **Worker commands.** Tokeira dispatches no worker command, which matches the stock
-  Cancel_Command_Gate.
+- **Admission.** The time-skipping poll, batch start and multi-operation handlers
+  in `crates/tokeira-edge/src/grpc/workflow_service.rs` use `EdgeInterceptors::begin`
+  in `crates/tokeira-edge/src/interceptors.rs` before translating the request.
+  Batch and multi-operation dispatch use the admitted caller and namespace.
+- **Poll RPC.** After admission, `poll_workflow_execution_time_skipping`
+  (`crates/tokeira-edge/src/grpc/workflow_service.rs:4074-4093`) checks the
+  execution through `execution_to_edge` and `validate_execution`
+  (`crates/tokeira-edge/src/grpc/translate.rs:2974-2998`). If the execution
+  passes, the poll returns Time_Skipping_Refusal without checking `fast_forward_id`
+  or looking up the run. The test in
+  `crates/tokeira-edge/tests/grpc_new_endpoints/request_validation.rs:2471-2508`
+  pins this order.
+- **Completion pagination.** `respond_completed_request_to_edge_with_identities`
+  marks a page for `reject_paginated_workflow_task`. A refused page leaves the
+  started task and pending queries available for a complete reply.
+- **Capabilities and limits.** `namespace_to_proto` reports the stock values
+  pinned in `crates/tokeira-edge/tests/capability_policy.rs`.
+- **Worker config.** The handlers in `crates/tokeira-edge/src/grpc/workflow_service.rs`
+  return the disabled command's name before request validation. The runtime
+  dispatches no worker commands.
 - **Event-group markers.** `Command.event_group_markers` is dropped
   (`UNSUPPORTED_FIELDS.md:120`). The kernel `HistoryEvent` has no envelope field for
   them (`crates/tokeira-kernel/src/event.rs:21-34`). The history serializer writes an
@@ -165,8 +168,12 @@ its default dynamic configuration:
 | Field | `1.32.0` stock answer | Source |
 |---|---|---|
 | `NamespaceInfo.Capabilities.worker_commands` (10) | `false` | `service/frontend/namespace_handler.go:912 @ v1.32.0` |
-| `NamespaceInfo.Capabilities.workflow_task_completion_pagination` (14) | `false` | `namespace_handler.go:916` |
-| `NamespaceInfo.Limits.workflow_task_completion_size_limit_error` (3) | `41943040` | `namespace_handler.go:921`; `constants.go:1821-1826` |
+| `NamespaceInfo.Capabilities.poller_autoscaling` (9) | `true` | `service/frontend/namespace_handler.go:914 @ v1.32.0` |
+| `NamespaceInfo.Capabilities.workflow_task_completion_pagination` (14) | `false` | `service/frontend/namespace_handler.go:916 @ v1.32.0` |
+| `NamespaceInfo.Limits.blob_size_limit_error` (1) | `2097152` | `service/frontend/namespace_handler.go:919` and `common/dynamicconfig/constants.go:387-391 @ v1.32.0` |
+| `NamespaceInfo.Limits.memo_size_limit_error` (2) | `2097152` | `service/frontend/namespace_handler.go:920` and `common/dynamicconfig/constants.go:397-401 @ v1.32.0` |
+| `NamespaceInfo.Limits.workflow_task_completion_size_limit_error` (3) | `41943040` | `service/frontend/namespace_handler.go:921` and `common/dynamicconfig/constants.go:1821-1826 @ v1.32.0` |
+| `NamespaceInfo.supports_schedules` (100) | `true` | `service/frontend/namespace_handler.go:923` and `common/dynamicconfig/constants.go:983-987 @ v1.32.0` |
 | `WorkflowExecutionExtendedInfo.time_skipping_info` (9) | absent | `service/history/api/describeworkflow/api.go:382-386 @ v1.32.0` |
 | `HistoryEvent.event_group_markers` (304) | the recording command's markers | `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:385-387 @ v1.32.0` |
 
@@ -406,10 +413,12 @@ advertises, so that I size and page completions the same way.
    enabled.` without reading the request (`workflow_handler.go:7491-7497 @ v1.32.0`).
 2. `UpdateWorkerConfig` SHALL return `UNIMPLEMENTED` `UpdateWorkerConfig command is not
    enabled.` without reading the request (`workflow_handler.go:7499-7503 @ v1.32.0`).
-3. THE runtime SHALL dispatch no worker command, and no activity SHALL record a
-   worker control queue, as with the stock Cancel_Command_Gate
-   (`service/history/workflow/mutable_state_impl.go:4673-4677`;
-   `task_generator.go:584 @ v1.32.0`).
+3. THE runtime SHALL dispatch no worker command with the stock Cancel_Command_Gate
+   (`service/history/workflow/mutable_state_impl.go:4674-4677` and
+   `service/history/workflow/task_generator.go:583-586 @ v1.32.0`).
+   Tokeira SHALL omit the unused worker control queue from activity state.
+   Temporal stores it internally
+   (`service/history/workflow/mutable_state_impl.go:4384 @ v1.32.0`).
 
 ### Requirement 9: Event-group markers stored and served
 
@@ -504,13 +513,15 @@ where the campaign records them.
 2. `TestTimeSkipping_FeatureDisabled` and `TestPaginationDisabledRejected` SHALL pass
    (`tests/timeskipping_test.go:51-69`;
    `tests/workflow_completion_pagination_test.go:276-292 @ v1.32.0`).
-3. THE classification ledger SHALL keep the seven keys of the Contract Policy table
+3. THE classification ledger SHALL keep every key of the Contract Policy table
    as pinned behavioural constants owned by this spec, with no conformance override.
-4. `crates/tokeira-edge/UNSUPPORTED_FIELDS.md` SHALL drop the rows for
-   `page_number`, `intermediate_page`, `Command.event_group_markers` and
-   `PollWorkflowExecutionTimeSkippingRequest`, SHALL restate the start row for
-   `time_skipping_config` and the options row for `priority, time_skipping_config`
-   (`UNSUPPORTED_FIELDS.md:22, 89`) as the stock refusal, and SHALL say that an
-   `ExternalStorageReference` travels inside payload bytes.
+4. `crates/tokeira-edge/UNSUPPORTED_FIELDS.md` SHALL omit the rows for
+   `page_number`, `intermediate_page` and `Command.event_group_markers`.
+   The `PollWorkflowExecutionTimeSkippingRequest` row SHALL describe the execution
+   and namespace checks before the refusal
+   (`service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`).
+   The start and options rows SHALL describe the stock `time_skipping_config`
+   refusal. The field list SHALL distinguish supported priority updates and
+   explain that an `ExternalStorageReference` travels inside payload bytes.
 5. THE Ledger SHALL gain rows for the six suites with their pass, fail and
    classified-skip counts.

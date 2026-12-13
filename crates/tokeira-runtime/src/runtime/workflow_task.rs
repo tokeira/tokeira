@@ -243,6 +243,45 @@ fn command_limit(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+// Capture the fault from the same pre-completion image the kernel will
+// validate. A completion would replace the worker stamp and sticky queue
+// (service/history/api/respondworkflowtaskcompleted/api.go:221-243,261-272 @ v1.32.0).
+fn page_version_error(
+    state: &WorkflowState,
+    req: &WorkflowTaskCompletedRequest,
+    deployment: CompletionDeployment,
+) -> Option<crate::WorkflowTaskPageError> {
+    if req.versioning_behavior != VersioningBehavior::Unspecified
+        && deployment == CompletionDeployment::None
+    {
+        return Some(crate::WorkflowTaskPageError::MissingDeployment);
+    }
+    let stamp = req
+        .worker_version
+        .as_ref()
+        .and_then(|worker| worker.stamp.as_ref());
+    let build = stamp.map_or("", |stamp| stamp.build_id.as_str());
+    if let Some(assigned) = state.assigned_build_id()
+        && state.sticky.is_none()
+        && build != assigned.0
+    {
+        return Some(crate::WorkflowTaskPageError::WrongBuild {
+            expected: assigned.0.clone(),
+            actual: build.to_owned(),
+        });
+    }
+    let previously_versioned = state
+        .versioning_info
+        .as_ref()
+        .and_then(|info| info.most_recent_worker_version_stamp.as_ref())
+        .is_some_and(|stamp| stamp.use_versioning);
+    (previously_versioned
+        && !stamp.is_some_and(|stamp| stamp.use_versioning)
+        && deployment != CompletionDeployment::VersionedOptions
+        && state.effective_behavior() == VersioningBehavior::Unspecified)
+        .then_some(crate::WorkflowTaskPageError::VersioningRequired)
+}
+
 fn workflow_task_completion_limits() -> WorkflowTaskCompletionLimits {
     use tokeira_kernel::limits;
     WorkflowTaskCompletionLimits {
@@ -1239,6 +1278,46 @@ where
             *slot = successor_versioning_info;
         }
         Ok(())
+    }
+
+    /// Validate a completion page against the stored started task. A valid page
+    /// always returns [`crate::WorkflowTaskPageError::Disabled`], leaving the
+    /// token usable for a complete, unpaginated reply.
+    pub async fn reject_paginated_workflow_task(
+        &self,
+        mut req: WorkflowTaskCompletedRequest,
+        namespace: &str,
+        deployment: CompletionDeployment,
+    ) -> Result<std::convert::Infallible> {
+        runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
+        self.validate_workflow_task_token(&req.token).await?;
+        // This refusal has no commit fence. Read the authoritative image once
+        // so a cached task cannot mask a concurrent completion or timeout.
+        let loaded = self.repo.load_run(req.token.run_key).await?;
+        let version_error = match &loaded {
+            LoadedRun::Existing(state) => page_version_error(state, &req, deployment),
+            LoadedRun::Absent => None,
+        };
+        // Only the task match and pause check precede versioning. A page is
+        // incomplete, so none of its commands can be validated in isolation.
+        // Discard the pure transition before claiming update waiters, preparing
+        // successors or submitting anything for commit
+        // (service/history/api/respondworkflowtaskcompleted/api.go:202-283,833-840 @ v1.32.0).
+        req.commands.clear();
+        req.command_sizes.clear();
+        req.inline_workflow_task = None;
+        tokeira_kernel::Kernel::apply(&BasicKernel, loaded, Command::WorkflowTaskCompleted(req))
+            .map_err(|reject| {
+                crate::KernelRejected(match reject {
+                    tokeira_kernel::Reject::RunClosed(_) => {
+                        tokeira_kernel::Reject::NoPendingWorkflowTask
+                    }
+                    other => other,
+                })
+            })?;
+        Err(version_error
+            .unwrap_or_else(|| crate::WorkflowTaskPageError::Disabled(namespace.to_owned()))
+            .into())
     }
 
     /// Record the completion of a workflow task and

@@ -1284,6 +1284,18 @@ impl DeploymentRegistry {
         ))
     }
 
+    // Each queue type needs the membership of inactive versions as well as the
+    // two targets. Read the namespace once for all queues in a version describe.
+    pub(crate) async fn stats_deployments(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<StoredWorkerDeployment>, RegistryError> {
+        self.repository
+            .list_all_for_namespace(namespace_id)
+            .await
+            .map_err(RegistryError::from_storage_error)
+    }
+
     pub async fn delete_version(&self, cmd: DeleteVersion) -> Result<(), RegistryError> {
         let Some(version) =
             resolve_version_selector(&cmd.deployment_name, cmd.build_id.as_ref(), &cmd.version)?
@@ -2376,7 +2388,7 @@ pub struct VersionView {
 }
 
 /// Caller-visible task-queue view for a Worker Deployment Version.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VersionTaskQueueView {
     pub task_queue: VersionTaskQueue,
     pub poller_count: Option<usize>,

@@ -19,6 +19,7 @@ use tokeira_proto::adminservice::{
 use crate::{
     Action,
     grpc::{metadata::metadata_to_header_map, translate::execution_status_to_proto},
+    interceptors::check_namespace_name_length,
     workflow_service::WorkflowService,
 };
 
@@ -47,6 +48,10 @@ impl AdminServiceGrpcApi for AdminServiceGrpc {
         &self,
         request: Request<adminservice::DescribeMutableStateRequest>,
     ) -> Result<Response<DescribeMutableStateResponse>, Status> {
+        // This request carries a name even though its cluster-level policy
+        // receives no namespace (service/frontend/service.go:493-495 and
+        // common/rpc/interceptor/namespace_validator.go:111-128 @ v1.32.0).
+        check_namespace_name_length(&request.get_ref().namespace)?;
         let headers = metadata_to_header_map(request.metadata());
         self.inner
             .admit_request(&headers, None, Action::DescribeMutableState, false)

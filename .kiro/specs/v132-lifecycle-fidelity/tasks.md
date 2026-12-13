@@ -402,7 +402,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       owned by `v132-batch-operations-and-workers`. Ledger rows under "Reset checkpoint"
       in `docs/readiness/conformance.md`.
 
-- [ ] 5. Phase E — registry, ledger, kept-clean suites
+- [x] 5. Phase E — registry, ledger, kept-clean suites
+  - DONE. All 43 suites gave identical outcomes in three runs on `6ef121a6`
+    with fork `af21f04b`. The eight schedule suites matched those outcomes
+    again on `c4d6602c` with the same fork.
   - [x] 5.1 Registry skips, each with its cited reason: the in-process metric leaf,
     and the pause tests outside this campaign
     - _Requirements: 18.1, 11.3_
@@ -430,42 +433,78 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `crates/tokeira-edge/src/grpc/payload_limits.rs`, which the schedule size checks
       use. No ledger amendment.
     - _Requirements: 18.3_
-  - [ ] 5.4 Re-run `TestWorkflowTypeEncodingSuite`, `TestPrematureEosTestSuite`,
+  - [x] 5.4 Re-run `TestWorkflowTypeEncodingSuite`, `TestPrematureEosTestSuite`,
     `TestRelayTaskTestSuite`, and `TestHttpApiTestSuite` (with the fork's synchronized
     read); confirm the HTTP metric bridge emits a namespace-tagged sample; record the
     header leaf as `expected-until-flip`.
     - _Requirements: 17.1, 17.2, 17.3_
-  - [ ] 5.5 Checkpoint: bar green; all D6 Ledger rows clean or classified.
+    - DONE. In each of three runs on server `6ef121a6` and fork `af21f04b`,
+      the first three suites passed 16, 1 and 1 terminal tests. HTTP passed
+      nine, including all four basics cases with the synchronized history read.
+      Each asserts an `HTTPServiceRequests` sample of one for
+      `StartWorkflowExecution` tagged with its namespace
+      (`tests/http_api_test.go:90-114 @ v1.32.0`). Only `TestHTTPAPIHeaders`
+      failed, `expected-until-flip` while the server advertises `1.31.0`.
+  - [x] 5.5 Checkpoint: bar green; all D6 Ledger rows clean or classified.
     - _Requirements: 18.4_
+    - DONE. The full bar passed on `baea7576` (5,847 nextest passes) and
+      `c4d6602c` (5,852), with 11 skips each.
+      The [lifecycle and batch checkpoint](../../../docs/readiness/conformance.md#lifecycle-and-batch-checkpoint)
+      records all three runs and the registry exclusions. The header, five
+      paused-path failures and the Nexus system endpoint account for every
+      failure in the lifecycle rows. The endpoint failure interrupts 11 tests.
 
-- [ ] 6. Worker reply authorization and task tokens
-  - [ ] 6.1 Add a token step to worker preflight
-    - Decode after the name-length check and before lookup for a supplied name.
+- [x] 6. Worker reply authorization and task tokens
+  - DONE. Admission checks cover all nine reply types. The worker reply
+    suites gave the same results in all three runs.
+  - [x] 6.1 Add a token step to worker preflight
+    - Check namespace name length before authentication and authorization on every
+      request. For a named reply, decode after authorization and before lookup.
       Decode first for an omitted name and use token backfill. Return the decoded
       token with the admitted context. Cover both activity token kinds, workflow,
-      query and Nexus tokens. Preserve ordinary preflight for polls and other calls.
+      query and Nexus tokens.
     - _Requirements: 25.1, 25.2, 25.3_
-  - [ ] 6.2 Admit each reply once
+    - DONE. `namespace_length_precedes_authentication_and_authorization` and
+      `overlong_namespace_precedes_nexus_authorization` cover the byte limit.
+      `worker_reply_skips_decoder_on_denial_or_excessive_name_length` and
+      `worker_reply_admission_order` pin the decoder's position and token backfill.
+  - [x] 6.2 Admit each reply once
     - Pass one request-local admission through the seven activity, workflow and
       query gRPC paths. Bind context, effective namespace, decoded token and
       checked provenance to the original bytes and action. Keep public methods
       taking headers as wrappers for direct callers. Apply the same preflight
       order to both Nexus replies.
     - _Requirements: 25.1, 25.2, 25.3, 25.5_
-  - [ ] 6.3 Reuse admission for routing and oversized replies
+    - DONE. `direct_and_forwarded_replies_require_their_own_admission` and
+      `nexus_operation_token_follows_decoding_and_precedes_task_field_checks`
+      cover direct callers, forwarded requests and Nexus validation.
+  - [x] 6.3 Reuse admission for routing and oversized replies
     - Reuse the decision for owner selection and local fallback. Keep the remote
       owner's independent check. Convert an oversized heartbeat, completion or
       cancellation only after admitting the original API.
     - _Requirements: 25.4, 25.5_
-  - [ ] 6.4 Property test for Property 27 — worker reply admission order
+    - DONE. `workflow_reply_local_fallback_reuses_admission`,
+      `property_9_query_update_and_reply_routing` and
+      `oversized_activity_replies_keep_the_original_api` count decisions on
+      local, forwarded and converted replies.
+  - [x] 6.4 Property test for Property 27 — worker reply admission order
     - Generate all nine reply types with an authorizer that counts, records the
       API and allows or denies. Check the first error and calls per node across
       routing, fallback and oversized replies.
     - _Requirements: 25.1–25.5_
-  - [ ] 6.5 Checkpoint
+    - DONE. `worker_reply_admission_order` checks the first error, API and
+      authorization count for all nine replies with both policy outcomes.
+  - [x] 6.5 Checkpoint
     - Verify the bar passes and the standalone, parity, activity, Nexus
       validation and query suites keep their recorded counts.
     - _Requirements: 25.1–25.5_
+    - DONE. The full bar passed on `baea7576` and `c4d6602c`.
+      In three runs on `6ef121a6` with fork `af21f04b`, standalone
+      (173 pass, 4 skip), parity (206 pass, 1 skip), activity (9 pass) and
+      activity client (5 pass) match the standalone checkpoint test for test.
+      Nexus validation repeats 15 passes and the missing `service_name` failure.
+      All eight active query tests pass. The registry excludes the baseline's
+      skipped multi-page query before it starts.
 
 - [x] 7. Give the cause of an oversized failure the full limit
   - [x] 7.1 Share the truncation rule across retries and worker replies.
@@ -477,6 +516,33 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       prefix at each field. Examples cover nested causes, exhausted budgets,
       standalone retries and both kinds of task failure.
     - _Requirements: 26.1–26.4_
+
+- [x] 8. Bound the search for a schedule's next time
+  - [x] 8.1 Count excluded candidates, honour the conformance override,
+    translate the list error and handle the running schedule and its metrics.
+    - DONE. Automatic scheduling and backfills report each search with the
+      namespace and `scheduler_backend=legacy`. Each warning or hard stop
+      logs the namespace and schedule ID. Reads and saved wakeups stay silent.
+      Hard stops and the record of warnings last until the schedule is updated.
+      A full update clears both even for an unchanged spec. Patches preserve
+      both (`service/worker/scheduler/workflow.go:426-430,508-517,995-1011 @ v1.32.0`).
+    - _Requirements: 27.1–27.6_
+  - [x] 8.2 Test Property 29 against a walk of distinct candidates.
+    - DONE. `consecutive_exclusions_match_an_independent_walk` compares
+      accepted times, each warning and the first hard stop across gaps and
+      duplicate matches. Examples check the tags, log fields, saved wakeups,
+      warnings before a hard stop, repeated counts after a full update and
+      a hard stop across pause and unpause.
+    - _Requirements: 27.1–27.3, 27.5, 27.6_
+  - [x] 8.3 Checkpoint
+    - Verify both mirrored calendars, the thresholds, describe, idle
+      retention and recovery after an update.
+    - DONE. The gRPC test covers mirrored calendars on create and update.
+      Runtime tests cover the thresholds, counters, preview, idle expiration
+      and the first action after a spec change. `TestMirroredIncludeExcludeSpec`
+      and `TestMirroredIncludeExcludeSpecOnUpdate` each passed in all three
+      runs on server `6ef121a6` and fork `af21f04b` (Ledger row 12.54).
+    - _Requirements: 27.1–27.6_
 
 ## Task Dependency Graph
 
@@ -496,7 +562,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "4.1": ["1.19"], "4.2": ["4.1"], "4.3": ["4.1"], "4.4": ["4.2"], "4.5": ["4.3", "4.4"],
   "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4", "6.5"],
   "6.1": [], "6.2": ["6.1"], "6.3": ["6.2"], "6.4": ["6.3"], "6.5": ["6.4"],
-  "7.1": [], "7.2": ["7.1"]
+  "7.1": [], "7.2": ["7.1"],
+  "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"]
 }
 ```
 

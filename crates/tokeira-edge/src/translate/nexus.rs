@@ -24,6 +24,9 @@ use tokeira_types::{Payload, Payloads, TaskQueueName};
 pub enum NexusTranslateError {
     #[error("missing required field: {0}")]
     MissingField(&'static str),
+    /// Matching returns the partition error verbatim to the poller.
+    #[error("{0}")]
+    Partition(String),
     #[error("invalid nexus transport request: {0}")]
     InvalidArgument(String),
 }
@@ -106,6 +109,12 @@ pub fn poll_request_to_edge(
     }
     let task_queue_present = req.task_queue.is_some();
     let task_queue = req.task_queue.unwrap_or_default();
+    crate::grpc::translate::validate_queue_partition(
+        &task_queue,
+        enums::TaskQueueType::Nexus as i32,
+        false,
+    )
+    .map_err(NexusTranslateError::Partition)?;
     // Retain partial modern options until after authentication. Ordinary
     // callers still receive v1.31.0's InvalidArgument, while a scoped caller
     // must receive the generic authorization denial before any poll effect.
@@ -157,7 +166,8 @@ pub fn poll_request_to_edge(
 
 /// `now` is when the poll answers: an HTTP task's `request-timeout` header
 /// carries what is left of its dispatch deadline from then.
-// v132-batch-operations-and-workers owns migration of poller_group_infos.
+// Both poller group fields stay at their wire defaults, including the deprecated list
+// (service/matching/matching_engine.go:2794-2799 @ v1.32.0).
 #[allow(deprecated)]
 pub fn poll_response_to_proto(
     resp: PollNexusTaskQueueResponse,

@@ -339,6 +339,20 @@ pub(crate) fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
     let has_where =
         !query.is_empty() && !starts_with_clause("order by") && !starts_with_clause("group by");
     let offset = SELECT_PREFIX_LEN + if has_where { WHERE_PREFIX_LEN } else { 0 };
+    parse_statement(query, offset, has_where)
+}
+
+/// Check the SQL condition of a batch selector without resolving search attributes.
+/// The batch frontend always supplies WHERE, so empty conditions and standalone
+/// ORDER BY clauses are errors even though ordinary visibility reads allow them
+/// (service/frontend/workflow_handler.go:5765-5771 and common/sqlquery/query.go:14 @ v1.32.0).
+pub fn validate_batch_query_syntax(query: &str) -> Result<(), String> {
+    parse_statement(query, "select * from dummy where ".len(), true)
+        .map(|_| ())
+        .map_err(|error| error.0)
+}
+
+fn parse_statement(query: &str, offset: usize, has_where: bool) -> Result<ParsedQuery, ParseError> {
     let tokens = tokenize(query, offset)?;
     let mut parser = Parser {
         tokens,

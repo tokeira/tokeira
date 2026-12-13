@@ -1,0 +1,5 @@
+kind: fixed
+body: Namespace names over 1,000 bytes fail before authentication. Each node authorizes a named worker reply once under the original API before reading its task token.
+time: 2026-12-13T12:56:21+00:00
+custom:
+    Slice: 63478361-1e1f-41e5-97c2-d2a164df80ac

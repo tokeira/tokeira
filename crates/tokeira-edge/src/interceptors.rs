@@ -1,14 +1,10 @@
 //! The edge's authentication / authorization / observability seam.
 //!
-//! Every public RPC begins here: a domain-service method calls
-//! [`EdgeInterceptors::begin`] with the request headers, the target namespace (or
-//! `None` for cluster-global resources), the [`Action`] it intends, and whether it
-//! is a long poll. `begin` runs the configured interceptor chain (authn → authz),
-//! resolves the namespace, threads a request id, and returns an [`EdgeContext`] the
-//! handler holds for the duration of the call. A handler that does not call `begin`
-//! is unauthorized by construction — this is the single chokepoint, so the
-//! authorization decision is made once, consistently, for the *kind* of user intent
-//! rather than per low-level code path.
+//! Domain services use [`EdgeInterceptors::begin`] or its worker variants to
+//! admit a request. A namespace name must fit the byte limit before the edge
+//! authenticates the caller. Only authorized callers can observe whether a
+//! supplied name resolves. The returned [`EdgeContext`] carries the caller
+//! and request id through the handler so it can reuse that admission.
 //!
 //! [`Action`] names that intent at the API level (e.g. `StartWorkflowExecution`,
 //! `OperatorWrite`), deliberately decoupled from internal implementation detail so
@@ -893,6 +889,18 @@ impl Action {
     }
 }
 
+/// The limit applies to the request field even when the caller needs a
+/// cluster role and the authorization target has no namespace
+/// (common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0).
+pub(crate) fn check_namespace_name_length(name: &str) -> EdgeResult<()> {
+    if name.len() > crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH {
+        return Err(EdgeError::BadRequest(
+            "Namespace length exceeds limit.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a namespace whose state is not one of `allowed`, with the state and
 /// the allowed states (`common/rpc/interceptor/namespace_validator.go:359-379
 /// @ v1.31.0`).
@@ -1332,14 +1340,8 @@ impl EdgeInterceptors {
         &self.clock
     }
 
-    /// Perform the standard edge pipeline:
-    ///
-    /// 1. assign or recover request id,
-    /// 2. authenticate the caller,
-    /// 3. authorize against the request's namespace name,
-    /// 4. resolve existing namespace metadata when applicable.
-    ///
-    /// Doing this consistently up front keeps individual service handlers small.
+    /// Reject overlong namespace names before authenticating the caller.
+    /// Only an authorized caller can observe namespace lookup or state errors.
     pub async fn begin(
         &self,
         headers: &HeaderMap,
@@ -1354,8 +1356,10 @@ impl EdgeInterceptors {
             is_long_poll,
             None,
             action.allowed_namespace_states(),
+            || Ok(()),
         )
         .await
+        .map(|(context, ())| context)
     }
 
     /// [`Self::begin`] for a call that is authorized as `action` but whose own
@@ -1370,8 +1374,17 @@ impl EdgeInterceptors {
         action: Action,
         allowed: &'static [NamespaceState],
     ) -> EdgeResult<EdgeContext> {
-        self.begin_with_worker_target(headers, namespace_name, action, false, None, allowed)
-            .await
+        self.begin_with_worker_target(
+            headers,
+            namespace_name,
+            action,
+            false,
+            None,
+            allowed,
+            || Ok(()),
+        )
+        .await
+        .map(|(context, ())| context)
     }
 
     /// Authenticate and perform the namespace/API preflight for a Worker RPC.
@@ -1387,6 +1400,45 @@ impl EdgeInterceptors {
         action: Action,
         is_long_poll: bool,
     ) -> EdgeResult<EdgeContext> {
+        self.worker_preflight(headers, namespace_name, action, is_long_poll, || Ok(()))
+            .await
+            .map(|(context, ())| context)
+    }
+
+    /// A supplied name is the authorization target even when its token is
+    /// unreadable. Only an omitted name needs the token to find that target
+    /// (service/frontend/fx.go:294-305 and
+    /// common/rpc/interceptor/namespace_validator.go:111-155,233-257 @ v1.32.0).
+    pub(crate) async fn begin_worker_reply<T>(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        action: Action,
+        decode: impl FnOnce() -> EdgeResult<T>,
+        backfill_id: impl FnOnce(&T) -> EdgeResult<Option<NamespaceId>>,
+    ) -> EdgeResult<(EdgeContext, String, T)> {
+        if namespace.is_empty() {
+            let token = decode()?;
+            let (context, name) = self
+                .begin_worker_with_task_token_backfill(headers, backfill_id(&token)?, action)
+                .await?;
+            Ok((context, name, token))
+        } else {
+            let (context, token) = self
+                .worker_preflight(headers, Some(namespace), action, false, decode)
+                .await?;
+            Ok((context, namespace.to_owned(), token))
+        }
+    }
+
+    async fn worker_preflight<T>(
+        &self,
+        headers: &HeaderMap,
+        namespace_name: Option<&str>,
+        action: Action,
+        is_long_poll: bool,
+        decode: impl FnOnce() -> EdgeResult<T>,
+    ) -> EdgeResult<(EdgeContext, T)> {
         let operation = action.worker_operation().ok_or_else(|| {
             EdgeError::Internal("non-Worker API requested Worker preflight".to_owned())
         })?;
@@ -1400,11 +1452,12 @@ impl EdgeInterceptors {
                 target: WorkerTarget::Preflight,
             }),
             action.allowed_namespace_states(),
+            decode,
         )
         .await
     }
 
-    async fn begin_with_worker_target(
+    async fn begin_with_worker_target<T>(
         &self,
         headers: &HeaderMap,
         namespace_name: Option<&str>,
@@ -1412,8 +1465,16 @@ impl EdgeInterceptors {
         is_long_poll: bool,
         worker: Option<WorkerCallTarget<'_>>,
         allowed_states: &'static [NamespaceState],
-    ) -> EdgeResult<EdgeContext> {
+        decode: impl FnOnce() -> EdgeResult<T>,
+    ) -> EdgeResult<(EdgeContext, T)> {
         let request_id = extract_or_generate(headers, self.request_ids.as_ref());
+        // Even a caller with invalid credentials gets the length error.
+        // Keep it out of authorization latency as well
+        // (service/frontend/fx.go:294-297 @ v1.32.0).
+        if let Some(name) = namespace_name {
+            check_namespace_name_length(name)?;
+        }
+
         let started = Instant::now();
         let claims = match self.authenticator.authenticate(headers).await {
             Ok(claims) => claims,
@@ -1424,8 +1485,8 @@ impl EdgeInterceptors {
             }
         };
 
-        // Authorization deliberately precedes existence resolution so an
-        // unprivileged caller cannot probe namespace names (`interceptor.go @ v1.31.0`).
+        // Keep lookup behind authorization so denied callers cannot probe
+        // namespace existence (service/frontend/fx.go:297-305 @ v1.32.0).
         let authorization = match worker {
             Some(worker) => {
                 self.authenticator
@@ -1457,18 +1518,11 @@ impl EdgeInterceptors {
         .filter(|_| principal_propagation_enabled(self.principal_attribution));
         record_authorization_duration(action.api_name(), "allowed", started.elapsed());
 
-        // Every call that names a namespace refuses a name over the ID length
-        // limit before the name is looked up
-        // (`common/rpc/interceptor/namespace_validator.go:110-129`;
-        // `service/frontend/workflow_handler.go:451, 6676-6685 @ v1.31.0`).
-        // Tokeira authorizes first, so a denied caller learns nothing here.
-        if namespace_name
-            .is_some_and(|name| name.len() > crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH)
-        {
-            return Err(EdgeError::BadRequest(
-                "Namespace length exceeds limit.".to_owned(),
-            ));
-        }
+        // A bad token takes precedence over a missing named namespace.
+        // A readable token cannot substitute its own namespace for a name
+        // we failed to resolve, since only the supplied name was authorized.
+        let token = decode()?;
+
         // A registration must name the namespace it creates; there is no
         // record to look up, so this stands where the state check would
         // (`common/rpc/interceptor/namespace_validator.go:34, 273-279 @ v1.31.0`).
@@ -1499,14 +1553,17 @@ impl EdgeInterceptors {
             None => None,
         };
 
-        Ok(EdgeContext {
-            request_id,
-            claims,
-            auth_principal,
-            namespace,
-            received_at: self.clock.now(),
-            is_long_poll,
-        })
+        Ok((
+            EdgeContext {
+                request_id,
+                claims,
+                auth_principal,
+                namespace,
+                received_at: self.clock.now(),
+                is_long_poll,
+            },
+            token,
+        ))
     }
 
     /// Complete authorization against a normalized Worker resource.
@@ -2251,6 +2308,48 @@ mod tests {
             .await
             .expect_err("role-less caller must be denied");
         assert!(matches!(error, EdgeError::PermissionDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn worker_reply_skips_decoder_on_denial_or_excessive_name_length() {
+        let long = "x".repeat(crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH + 1);
+        for (namespace, allowed) in [("private", false), (long.as_str(), true)] {
+            let edge = EdgeInterceptors::configured(
+                Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new()),
+                Arc::new(PolicyAuthenticator::new(
+                    Arc::new(StaticMapper {
+                        claims: Claims {
+                            system: if allowed {
+                                Role::ADMIN
+                            } else {
+                                Role::default()
+                            },
+                            ..Default::default()
+                        },
+                    }),
+                    Arc::new(DefaultAuthorizer),
+                    false,
+                )),
+                false,
+            );
+            let error = edge
+                .begin_worker_reply::<()>(
+                    &HeaderMap::new(),
+                    namespace,
+                    Action::RespondActivityTaskCompleted,
+                    || panic!("the decoder must not see these bytes"),
+                    |_| unreachable!(),
+                )
+                .await
+                .unwrap_err();
+            if allowed {
+                assert!(
+                    matches!(error, EdgeError::BadRequest(message) if message == "Namespace length exceeds limit.")
+                );
+            } else {
+                assert!(matches!(error, EdgeError::PermissionDenied { .. }));
+            }
+        }
     }
 
     #[tokio::test]

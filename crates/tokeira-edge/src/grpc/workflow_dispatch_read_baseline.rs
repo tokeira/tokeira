@@ -7,7 +7,7 @@
 use super::*;
 use crate::{EdgeContext, InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace};
 use proptest::prelude::*;
-use std::{collections::BTreeMap, sync::atomic::AtomicUsize};
+use std::collections::BTreeMap;
 use tokeira_kernel::{BasicKernel, Command, Kernel, LoadedRun, SignalRequest, TerminateRequest};
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, LaneConfig, NexusCompletionDeps, NexusEndpointRegistry,
@@ -286,7 +286,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
     let service = owner_service(
         repo.clone(),
         owner.clone(),
-        Arc::new(super::tests::WorkerAuth(AtomicUsize::new(0))),
+        Arc::new(super::tests::WorkerAuth::default()),
     )
     .await;
     let cancel = CancellationToken::new();

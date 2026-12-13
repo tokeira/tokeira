@@ -12,6 +12,35 @@
 
 use std::{sync::OnceLock, time::Duration};
 
+use serde::Deserialize;
+use tokeira_proto::enums::TaskQueueType;
+
+// A shared cluster wraps the duration in []dynamicconfig.ConstrainedValue
+// (tests/testcore/test_env.go:535-549 @ v1.32.0). Keep every constraint so a
+// value limited to another dimension cannot become a global match when decoded
+// (common/dynamicconfig/client.go:56-59,87-96 @ v1.32.0).
+#[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+struct Constraints {
+    namespace: String,
+    #[serde(rename = "NamespaceID")]
+    namespace_id: String,
+    task_queue_name: String,
+    destination: String,
+    chasm_task_type: String,
+    task_queue_type: i32,
+    #[serde(rename = "ShardID")]
+    shard_id: i32,
+    task_type: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ConstrainedDuration {
+    constraints: Constraints,
+    value: i64,
+}
+
 /// Read functions over the harness's override registry, installed once by the
 /// serving application before boot.
 ///
@@ -47,6 +76,46 @@ impl OverrideReads {
 
     pub(crate) fn get_duration(&self, key: &str) -> Option<Duration> {
         (self.read_duration)(key)
+    }
+
+    /// Select the first exact match at the most specific applicable scope.
+    /// A queue-only rule outranks a namespace-only rule, regardless of list order
+    /// (common/dynamicconfig/setting_gen.go:1317-1333,
+    /// common/dynamicconfig/collection.go:210-233,295-309 @ v1.32.0).
+    pub(crate) fn task_poll_interval(
+        &self,
+        namespace: &str,
+        queue: &str,
+        kind: TaskQueueType,
+    ) -> Option<Duration> {
+        const KEY: &str = "matching.longPollExpirationInterval";
+        if let Some(duration) = self.get_duration(KEY) {
+            return Some(duration);
+        }
+        let json = self.get_json(KEY)?;
+        let values = serde_json::from_str::<Vec<ConstrainedDuration>>(&json)
+            .inspect_err(
+                |error| tracing::warn!(%error, "invalid task poll override, using default"),
+            )
+            .ok()?;
+        [
+            (namespace, queue, kind as i32),
+            (namespace, queue, 0),
+            ("", queue, 0),
+            (namespace, "", 0),
+            ("", "", 0),
+        ]
+        .into_iter()
+        .find_map(|(ns, name, task_queue_type)| {
+            let target = Constraints {
+                namespace: ns.to_owned(),
+                task_queue_name: name.to_owned(),
+                task_queue_type,
+                ..Default::default()
+            };
+            values.iter().find(|v| v.constraints == target)
+        })
+        .map(|v| Duration::from_nanos(v.value.max(0) as u64))
     }
 
     pub(crate) fn get_json(&self, key: &str) -> Option<String> {

@@ -85,6 +85,7 @@ pub mod shutdown;
 mod signal_backlinks;
 mod signal_limits;
 pub mod speculative_timer;
+mod task_event_window;
 pub mod task_ordering;
 pub mod task_queue_config;
 #[cfg(feature = "test-support")]

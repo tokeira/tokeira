@@ -18,7 +18,6 @@ use tokeira_runtime::{
 };
 use tokeira_storage::{
     CommitResult, ConflictToken, DeploymentKey, DeploymentTaskQueueType, RunRepository,
-    WorkerDeploymentVersionStatus,
 };
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, NamespaceId, Payload, Payloads,
@@ -409,6 +408,13 @@ where
             .then_some(1)
     }
 
+    async fn observe_worker_rate_limit(&self, queue: &QueueKey) {
+        self.runtime
+            .activity_broker()
+            .observe_worker_rate_limit(queue)
+            .await;
+    }
+
     async fn task_queue_backlog_stats(
         &self,
         queue: &tokeira_types::QueueKey,
@@ -428,6 +434,17 @@ where
         self.runtime
             .task_queue_backlog_stats_by_priority(queue)
             .await
+    }
+
+    async fn task_queue_stats_by_version(
+        &self,
+        queue: &QueueKey,
+        report_stats: bool,
+    ) -> EdgeResult<tokeira_runtime::TaskQueueVersionStats> {
+        self.runtime
+            .task_queue_stats_by_version(queue, report_stats)
+            .await
+            .map_err(registry_error_to_edge)
     }
 
     async fn sticky_task_queue_backlog_stats_by_priority(
@@ -959,59 +976,10 @@ where
             .await
             .map_err(registry_error_to_edge)?;
         if report_stats {
-            for membership in &mut view.task_queues {
-                let task_kind = match membership.task_queue.task_queue_type {
-                    DeploymentTaskQueueType::Workflow => TaskKind::Workflow,
-                    DeploymentTaskQueueType::Activity => TaskKind::Activity,
-                    DeploymentTaskQueueType::Nexus | DeploymentTaskQueueType::Unspecified => {
-                        continue;
-                    }
-                };
-                let queue = QueueKey {
-                    namespace_id,
-                    task_queue: TaskQueueName(membership.task_queue.name.clone()),
-                    task_kind,
-                    deployment: Some(DeploymentId(view.deployment_name.0.clone())),
-                    build_id: Some(BuildId(view.build_id.0.clone())),
-                };
-                let mut stats_by_priority_key = self
-                    .runtime
-                    .task_queue_backlog_stats_by_priority(&queue)
-                    .await;
-                if matches!(
-                    view.record.status,
-                    WorkerDeploymentVersionStatus::Current | WorkerDeploymentVersionStatus::Ramping
-                ) {
-                    let unversioned = QueueKey {
-                        deployment: None,
-                        build_id: None,
-                        ..queue.clone()
-                    };
-                    let absorbed = self
-                        .runtime
-                        .task_queue_backlog_stats_by_priority(&unversioned)
-                        .await;
-                    for (priority_key, band) in absorbed {
-                        stats_by_priority_key
-                            .entry(priority_key)
-                            .and_modify(|current| {
-                                current.count += band.count;
-                                current.oldest_age = current.oldest_age.max(band.oldest_age);
-                            })
-                            .or_insert(band);
-                    }
-                }
-                let stats = stats_by_priority_key.values().fold(
-                    tokeira_runtime::BrokerBacklogStats::default(),
-                    |mut aggregate, band| {
-                        aggregate.count += band.count;
-                        aggregate.oldest_age = aggregate.oldest_age.max(band.oldest_age);
-                        aggregate
-                    },
-                );
-                membership.stats = Some(stats);
-                membership.stats_by_priority_key = Some(stats_by_priority_key);
-            }
+            self.runtime
+                .populate_version_stats(namespace_id, &mut view)
+                .await
+                .map_err(registry_error_to_edge)?;
         }
         Ok(view)
     }

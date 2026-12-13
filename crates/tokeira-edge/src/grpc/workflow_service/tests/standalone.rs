@@ -6,6 +6,7 @@ mod shared_poll;
 mod staged;
 mod surface;
 mod timeouts;
+mod worker_reply;
 
 use super::*;
 use crate::{
@@ -2531,17 +2532,13 @@ async fn worker_task_token_errors_with_either_standalone_setting() {
             ),
         ] {
             let token_error = (tonic::Code::InvalidArgument, expected);
-            let missing_namespace = (tonic::Code::NotFound, "Namespace missing is not found.");
             macro_rules! check_reply {
                 ($method:ident, $request:ident) => {
-                    check_reply!($method, $request, token_error);
-                };
-                ($method:ident, $request:ident, $missing:expr) => {
                     for (service, namespace, (code, message)) in [
                         (&h.grpc, "default", token_error),
                         (&h.grpc, "", token_error),
                         (&scoped, "", token_error),
-                        (&h.grpc, "missing", $missing),
+                        (&h.grpc, "missing", token_error),
                     ] {
                         let error = service
                             .$method(Request::new(workflowservice::$request {
@@ -2591,14 +2588,9 @@ async fn worker_task_token_errors_with_either_standalone_setting() {
             );
             check_reply!(
                 respond_nexus_task_completed,
-                RespondNexusTaskCompletedRequest,
-                missing_namespace
+                RespondNexusTaskCompletedRequest
             );
-            check_reply!(
-                respond_nexus_task_failed,
-                RespondNexusTaskFailedRequest,
-                missing_namespace
-            );
+            check_reply!(respond_nexus_task_failed, RespondNexusTaskFailedRequest);
         }
     }
 }

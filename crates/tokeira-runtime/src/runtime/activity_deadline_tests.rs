@@ -727,6 +727,7 @@ async fn applied_commits_refresh_only_their_runs_changed_activity_caches() {
         .pause_activities(
             first.run_key,
             tokeira_kernel::PauseActivityRequest {
+                pause_request_id: String::new(),
                 target: ActivityControlTarget::Id("target".into()),
                 identity: "test".into(),
                 reason: "test".into(),

@@ -65,9 +65,17 @@ pub enum Action {
     RespondActivityTaskFailedById,
     RespondActivityTaskCanceledById,
     UpdateActivityOptions,
+    /// Both targets require namespace write access (common/api/metadata.go:157-160 @ v1.32.0).
+    UpdateActivityExecutionOptions,
     PauseActivity,
+    /// Both targets require namespace write access (common/api/metadata.go:157-160 @ v1.32.0).
+    PauseActivityExecution,
     UnpauseActivity,
+    /// Both targets require namespace write access (common/api/metadata.go:157-160 @ v1.32.0).
+    UnpauseActivityExecution,
     ResetActivity,
+    /// Both targets require namespace write access (common/api/metadata.go:157-160 @ v1.32.0).
+    ResetActivityExecution,
     WorkflowRulesRead,
     WorkflowRulesWrite,
     RecordWorkerHeartbeat,
@@ -157,6 +165,10 @@ impl Action {
         Self::PauseActivity,
         Self::UnpauseActivity,
         Self::ResetActivity,
+        Self::UpdateActivityExecutionOptions,
+        Self::ResetActivityExecution,
+        Self::UnpauseActivityExecution,
+        Self::PauseActivityExecution,
         Self::WorkflowRulesRead,
         Self::WorkflowRulesWrite,
         Self::RecordWorkerHeartbeat,
@@ -241,9 +253,13 @@ impl Action {
             Action::RespondActivityTaskFailedById => "respond_activity_task_failed_by_id",
             Action::RespondActivityTaskCanceledById => "respond_activity_task_canceled_by_id",
             Action::UpdateActivityOptions => "update_activity_options",
+            Action::UpdateActivityExecutionOptions => "update_activity_execution_options",
             Action::PauseActivity => "pause_activity",
+            Action::PauseActivityExecution => "pause_activity_execution",
             Action::UnpauseActivity => "unpause_activity",
+            Action::UnpauseActivityExecution => "unpause_activity_execution",
             Action::ResetActivity => "reset_activity",
+            Action::ResetActivityExecution => "reset_activity_execution",
             Action::WorkflowRulesRead => "workflow_rules_read",
             Action::WorkflowRulesWrite => "workflow_rules_write",
             Action::RecordWorkerHeartbeat => "record_worker_heartbeat",
@@ -345,9 +361,13 @@ impl Action {
             Action::RespondActivityTaskFailedById => "RespondActivityTaskFailedById",
             Action::RespondActivityTaskCanceledById => "RespondActivityTaskCanceledById",
             Action::UpdateActivityOptions => "UpdateActivityOptions",
+            Action::UpdateActivityExecutionOptions => "UpdateActivityExecutionOptions",
             Action::PauseActivity => "PauseActivity",
+            Action::PauseActivityExecution => "PauseActivityExecution",
             Action::UnpauseActivity => "UnpauseActivity",
+            Action::UnpauseActivityExecution => "UnpauseActivityExecution",
             Action::ResetActivity => "ResetActivity",
+            Action::ResetActivityExecution => "ResetActivityExecution",
             Action::WorkflowRulesRead => "DescribeWorkflowRule",
             Action::WorkflowRulesWrite => "CreateWorkflowRule",
             Action::RecordWorkerHeartbeat => "RecordWorkerHeartbeat",
@@ -517,6 +537,18 @@ impl Action {
                     "/temporal.api.workflowservice.v1.WorkflowService/UnpauseActivity"
                 }
                 "ResetActivity" => "/temporal.api.workflowservice.v1.WorkflowService/ResetActivity",
+                "PauseActivityExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/PauseActivityExecution"
+                }
+                "UnpauseActivityExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UnpauseActivityExecution"
+                }
+                "ResetActivityExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ResetActivityExecution"
+                }
+                "UpdateActivityExecutionOptions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityExecutionOptions"
+                }
                 "DescribeWorkflowRule" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkflowRule"
                 }
@@ -722,9 +754,13 @@ impl Action {
             | Action::RespondActivityTaskFailedById
             | Action::RespondActivityTaskCanceledById
             | Action::UpdateActivityOptions
+            | Action::UpdateActivityExecutionOptions
             | Action::PauseActivity
+            | Action::PauseActivityExecution
             | Action::UnpauseActivity
+            | Action::UnpauseActivityExecution
             | Action::ResetActivity
+            | Action::ResetActivityExecution
             | Action::WorkflowRulesWrite
             | Action::RecordWorkerHeartbeat
             | Action::ShutdownWorker
@@ -798,6 +834,10 @@ impl Action {
             | Self::PauseActivity
             | Self::UnpauseActivity
             | Self::ResetActivity
+            | Self::UpdateActivityExecutionOptions
+            | Self::ResetActivityExecution
+            | Self::UnpauseActivityExecution
+            | Self::PauseActivityExecution
             | Self::WorkflowRulesRead
             | Self::WorkflowRulesWrite
             | Self::DescribeWorker

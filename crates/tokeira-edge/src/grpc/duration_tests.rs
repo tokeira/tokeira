@@ -873,8 +873,22 @@ fn activity_patch_duration_validation_respects_the_mask_and_restore() {
             .to_string(),
         "invalid HeartbeatTimeout: duration has seconds and nanos with different signs"
     );
+    let paths = vec!["retry_policy.initial_interval".into()];
+    // The legacy merge needs the target's attempt limit. The execution API
+    // checks the selected value before forwarding it (chasm/lib/activity/validator.go:622-626,
+    // common/retrypolicy/retry_policy.go:109-116 @ v1.32.0).
+    let patch = activity_options_patch_to_edge(&options, &paths, false).unwrap();
     assert_eq!(
-        activity_options_patch_to_edge(&options, &["retry_policy.initial_interval".into()], false)
+        patch.retry_policy.unwrap().initial_interval,
+        time::Duration::seconds(-1)
+    );
+    let mut request = workflowservice::UpdateActivityExecutionOptionsRequest {
+        activity_options: Some(options),
+        update_mask: Some(prost_types::FieldMask { paths }),
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_activity_execution_options(&mut request)
             .unwrap_err()
             .to_string(),
         "invalid InitialInterval set on retry policy: negative duration"

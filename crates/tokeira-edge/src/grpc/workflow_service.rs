@@ -135,8 +135,7 @@ pub struct WorkflowServiceGrpc {
     inner: WorkflowService,
     /// Optional standalone-activity bridge. Present only once `tokeirad` has
     /// constructed a CHASM engine and attached it via [`Self::with_chasm_activity`].
-    /// When absent, the `*ActivityExecution` RPCs answer `UNIMPLEMENTED` (deferred),
-    /// distinct from the per-namespace enable gate the bridge itself enforces.
+    /// Workflow-scoped operator requests are independent of this bridge.
     chasm_activity: Option<Arc<crate::chasm_activity::ActivityBridge>>,
     peer_channels: Arc<super::peer_transport::PeerChannels>,
 }
@@ -281,6 +280,52 @@ impl WorkflowServiceGrpc {
         self.chasm_activity
             .as_ref()
             .is_some_and(|bridge| bridge.is_enabled())
+    }
+
+    // Namespace admission precedes the two standalone gates. Only a workflow
+    // target can reach validation, even when the bridge is absent
+    // (chasm/lib/activity/frontend.go:41-43,454-461,489-496,519-526,549-556 @ v1.32.0).
+    async fn admit_activity_operator(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        workflow_id: &str,
+        action: Action,
+    ) -> Result<crate::interceptors::EdgeContext, Status> {
+        let ctx = self
+            .inner
+            .admit_request(headers, Some(namespace), action, false)
+            .await?;
+        if workflow_id.is_empty() {
+            return Err(Status::unimplemented(
+                if self.standalone_activities_enabled() {
+                    "Standalone activity operator commands are disabled"
+                } else {
+                    "Standalone activity is disabled"
+                },
+            ));
+        }
+        Ok(ctx)
+    }
+
+    // Empty ids are generated here only. The legacy pause must preserve an
+    // empty wire id, independent of the request context used for tracing
+    // (chasm/lib/activity/validator.go:508-531,723-742,760-780,788-821 @ v1.32.0).
+    fn validate_activity_execution_request(
+        &self,
+        request_id: &mut String,
+        activity_id: &str,
+        identity: &str,
+        run_id: &str,
+    ) -> Result<(), Status> {
+        if request_id.is_empty() {
+            *request_id = self.inner.identities().next_uuid().to_string();
+        }
+        let limit = translate::MAX_ID_LENGTH_LIMIT;
+        validate_sa_request_metadata(true, limit, request_id, "")?;
+        validate_sa_activity_id(activity_id, limit)?;
+        validate_sa_request_metadata(true, limit, "", identity)?;
+        validate_sa_run_id(run_id)
     }
 
     /// v1.31.0's request checks of an activity response by ID, in its order: an
@@ -942,6 +987,23 @@ fn validate_sa_reason(enabled: bool, reason: &str, operation: &str) -> Result<()
     Ok(())
 }
 
+// Jitter is capped before history chooses a dispatch time
+// (chasm/lib/activity/validator.go:823-828 @ v1.32.0).
+fn operator_jitter(
+    jitter: Option<prost_types::Duration>,
+) -> Result<Option<prost_types::Duration>, Status> {
+    jitter
+        .map(|value| {
+            translate::validate_and_cap_proto_duration(Some(&value))
+                .map(|d| prost_types::Duration {
+                    seconds: d.whole_seconds(),
+                    nanos: d.subsec_nanoseconds(),
+                })
+                .map_err(|error| Status::invalid_argument(format!("invalid jitter: {error}")))
+        })
+        .transpose()
+}
+
 /// Run the shared activity-id + run-id validators for a standalone-activity request,
 /// but only when the feature is enabled. A present-but-disabled bridge must answer
 /// `UNIMPLEMENTED` (the v1.31.0 baseline) regardless of request shape, so admission
@@ -1336,7 +1398,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         match edge_resp {
             Ok(resp) => {
                 debug!("describe_workflow_execution success");
-                Ok(Response::new(translate::describe_response_to_proto(resp)))
+                Ok(Response::new(translate::describe_response_to_proto_at(
+                    resp,
+                    self.inner.clock().now(),
+                )))
             }
             Err(e) => {
                 debug!(error = %e, "describe_workflow_execution failed");
@@ -3739,32 +3804,183 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             },
         ))
     }
-    // === Standalone activity operators — deferred to v132-standalone-activities spec ===
-    deferred_unary!(
-        pause_activity_execution,
-        PauseActivityExecutionRequest,
-        PauseActivityExecutionResponse,
-        "v132-standalone-activities"
-    );
-    deferred_unary!(
-        unpause_activity_execution,
-        UnpauseActivityExecutionRequest,
-        UnpauseActivityExecutionResponse,
-        "v132-standalone-activities"
-    );
-    deferred_unary!(
-        reset_activity_execution,
-        ResetActivityExecutionRequest,
-        ResetActivityExecutionResponse,
-        "v132-standalone-activities"
-    );
-    deferred_unary!(
-        update_activity_execution_options,
-        UpdateActivityExecutionOptionsRequest,
-        UpdateActivityExecutionOptionsResponse,
-        "v132-standalone-activities"
-    );
-    // === End Standalone activity operators block ===
+    // Only pause forwards a request id. Unpause forwards neither reset flag
+    // (chasm/lib/activity/handler.go:377-398,413-433,449-472,492-520 @ v1.32.0).
+    async fn pause_activity_execution(
+        &self,
+        request: Request<workflowservice::PauseActivityExecutionRequest>,
+    ) -> Result<Response<workflowservice::PauseActivityExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let mut req = request.into_inner();
+        let ctx = self
+            .admit_activity_operator(
+                &headers,
+                &req.namespace,
+                &req.workflow_id,
+                Action::PauseActivityExecution,
+            )
+            .await?;
+        self.validate_activity_execution_request(
+            &mut req.request_id,
+            &req.activity_id,
+            &req.identity,
+            &req.run_id,
+        )?;
+        validate_sa_reason(true, &req.reason, "PauseActivityExecution")?;
+        let legacy = workflowservice::PauseActivityRequest {
+            namespace: req.namespace,
+            identity: req.identity,
+            execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: req.workflow_id,
+                run_id: req.run_id,
+            }),
+            activity: Some(workflowservice::pause_activity_request::Activity::Id(
+                req.activity_id,
+            )),
+            reason: req.reason,
+            request_id: req.request_id,
+        };
+        let edge = translate::pause_activity_to_edge(legacy).map_err(proto_conversion_status)?;
+        self.inner.pause_activity_admitted(ctx, edge).await?;
+        Ok(Response::new(
+            workflowservice::PauseActivityExecutionResponse {},
+        ))
+    }
+
+    async fn unpause_activity_execution(
+        &self,
+        request: Request<workflowservice::UnpauseActivityExecutionRequest>,
+    ) -> Result<Response<workflowservice::UnpauseActivityExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let mut req = request.into_inner();
+        let ctx = self
+            .admit_activity_operator(
+                &headers,
+                &req.namespace,
+                &req.workflow_id,
+                Action::UnpauseActivityExecution,
+            )
+            .await?;
+        self.validate_activity_execution_request(
+            &mut req.request_id,
+            &req.activity_id,
+            &req.identity,
+            &req.run_id,
+        )?;
+
+        let legacy = workflowservice::UnpauseActivityRequest {
+            namespace: req.namespace,
+            identity: req.identity,
+            execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: req.workflow_id,
+                run_id: req.run_id,
+            }),
+            activity: Some(workflowservice::unpause_activity_request::Activity::Id(
+                req.activity_id,
+            )),
+            jitter: operator_jitter(req.jitter)?,
+            reset_attempts: false,
+            reset_heartbeat: false,
+        };
+        let edge = translate::unpause_activity_to_edge(legacy).map_err(proto_conversion_status)?;
+        self.inner.unpause_activity_admitted(ctx, edge).await?;
+        Ok(Response::new(
+            workflowservice::UnpauseActivityExecutionResponse {},
+        ))
+    }
+
+    async fn reset_activity_execution(
+        &self,
+        request: Request<workflowservice::ResetActivityExecutionRequest>,
+    ) -> Result<Response<workflowservice::ResetActivityExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let mut req = request.into_inner();
+        let ctx = self
+            .admit_activity_operator(
+                &headers,
+                &req.namespace,
+                &req.workflow_id,
+                Action::ResetActivityExecution,
+            )
+            .await?;
+        self.validate_activity_execution_request(
+            &mut req.request_id,
+            &req.activity_id,
+            &req.identity,
+            &req.run_id,
+        )?;
+
+        let legacy = workflowservice::ResetActivityRequest {
+            namespace: req.namespace,
+            identity: req.identity,
+            execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: req.workflow_id,
+                run_id: req.run_id,
+            }),
+            activity: Some(workflowservice::reset_activity_request::Activity::Id(
+                req.activity_id,
+            )),
+            jitter: operator_jitter(req.jitter)?,
+            reset_heartbeat: req.reset_heartbeat,
+            keep_paused: req.keep_paused,
+            restore_original_options: req.restore_original_options,
+        };
+        let edge = translate::reset_activity_to_edge(legacy).map_err(proto_conversion_status)?;
+        self.inner.reset_activity_admitted(ctx, edge).await?;
+        Ok(Response::new(
+            workflowservice::ResetActivityExecutionResponse {},
+        ))
+    }
+
+    async fn update_activity_execution_options(
+        &self,
+        request: Request<workflowservice::UpdateActivityExecutionOptionsRequest>,
+    ) -> Result<Response<workflowservice::UpdateActivityExecutionOptionsResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let mut req = request.into_inner();
+        let ctx = self
+            .admit_activity_operator(
+                &headers,
+                &req.namespace,
+                &req.workflow_id,
+                Action::UpdateActivityExecutionOptions,
+            )
+            .await?;
+        self.validate_activity_execution_request(
+            &mut req.request_id,
+            &req.activity_id,
+            &req.identity,
+            &req.run_id,
+        )?;
+        translate::validate_activity_execution_options(&mut req)
+            .map_err(proto_conversion_status)?;
+        let legacy = workflowservice::UpdateActivityOptionsRequest {
+            namespace: req.namespace,
+            identity: req.identity,
+            execution: Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: req.workflow_id,
+                run_id: req.run_id,
+            }),
+            activity: Some(
+                workflowservice::update_activity_options_request::Activity::Id(req.activity_id),
+            ),
+            activity_options: req.activity_options,
+            update_mask: req.update_mask,
+            restore_original: req.restore_original,
+        };
+        let edge =
+            translate::update_activity_options_to_edge(legacy).map_err(proto_conversion_status)?;
+        let result = self
+            .inner
+            .update_activity_options_admitted(ctx, edge)
+            .await?;
+        Ok(Response::new(
+            workflowservice::UpdateActivityExecutionOptionsResponse {
+                activity_options: translate::update_activity_options_to_proto(result)
+                    .activity_options,
+            },
+        ))
+    }
 
     async fn poll_workflow_execution_time_skipping(
         &self,

@@ -95,7 +95,7 @@ proptest! {
                 0 => state.activities.get_mut("activity").unwrap().stamp += 1,
                 1 => state.activities.get_mut("activity").unwrap().task_queue = TaskQueueName("next-queue".into()),
                 2 => {
-                    state = BasicKernel.apply(LoadedRun::Existing(state), Command::PauseActivity(PauseActivityRequest {
+                    state = BasicKernel.apply(LoadedRun::Existing(state), Command::PauseActivity(PauseActivityRequest { pause_request_id: String::new(),
                         target: ActivityControlTarget::Id("activity".into()), identity: "operator".into(), reason: "pause".into(),
                         rule_id: None, request: request_context("pause", now), now,
                     })).unwrap().next_state;

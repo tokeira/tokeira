@@ -651,6 +651,30 @@ async fn apply_operation(
                 )
                 .await
         }
+        BatchOperationParams::ResetActivity {
+            target,
+            reset_heartbeat,
+            keep_paused,
+            jitter,
+            restore_original_options,
+            ..
+        } => {
+            service
+                .reset_activity_batch_internal(
+                    ctx,
+                    workflow_ref,
+                    tokeira_runtime::ResetActivitiesRequest {
+                        target: target.clone(),
+                        reset_heartbeat: *reset_heartbeat,
+                        keep_paused: *keep_paused,
+                        jitter: *jitter,
+                        restore_original_options: *restore_original_options,
+                        request: crate::workflow_service::batch_request_context(ctx),
+                        now: service.clock().now(),
+                    },
+                )
+                .await
+        }
         BatchOperationParams::UpdateActivityOptions { patch, .. } => {
             service
                 .update_activity_options_batch_internal(ctx, workflow_ref, patch.clone())

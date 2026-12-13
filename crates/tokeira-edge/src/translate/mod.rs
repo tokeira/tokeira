@@ -566,6 +566,10 @@ pub struct PauseInfoDescription {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingActivityDescription {
+    /// Eligibility of this attempt, distinct from the original schedule time.
+    pub current_attempt_scheduled_at: Option<OffsetDateTime>,
+    /// Last worker completion, absent when an attempt only timed out.
+    pub last_attempt_complete_time: Option<OffsetDateTime>,
     pub activity_id: String,
     pub activity_type: String,
     pub is_started: bool,
@@ -1605,6 +1609,9 @@ pub struct UpdateActivityOptionsRequest {
     /// Activity options to apply. Partial updates are controlled by
     /// `update_mask`; absent fields are left unchanged.
     pub activity_options: Option<ActivityOptions>,
+    /// A subfield check needs the target's attempt limit even when the wire
+    /// interval has inconsistent signs that a normalized duration loses.
+    pub retry_interval_checks: Option<tokeira_kernel::ActivityRetryIntervalChecks>,
     /// Field mask selecting which `activity_options` fields to apply.
     /// Represented as a `Vec<String>` of dotted field paths rather than the
     /// raw `google.protobuf.FieldMask`; translator normalises on ingress.
@@ -1650,6 +1657,8 @@ pub struct UpdateActivityOptionsResponse {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PauseActivityRequest {
+    /// The wire id belongs to the current pause only. Legacy calls can omit it.
+    pub pause_request_id: String,
     pub namespace: String,
     pub workflow_id: String,
     pub run_id: Option<String>,

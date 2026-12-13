@@ -101,6 +101,7 @@ impl Fixture {
             .pause_activities(
                 self.token.run_key,
                 PauseActivityRequest {
+                    pause_request_id: String::new(),
                     target: ActivityControlTarget::Id(self.token.activity_id.clone()),
                     identity: "worker".into(),
                     reason: "pause".into(),
@@ -766,6 +767,43 @@ async fn timeout_rule_sees_failed_attempt_fields() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn overdue_started_timeout_fires_on_unpause_or_reset() {
+    for reset in [false, true] {
+        let mut retry = policy();
+        retry.maximum_attempts = 1;
+        let f = Fixture::new(Some(retry), false).await;
+        f.pause().await;
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        f.scan().await;
+        assert!(f.terminal_events().await.is_empty());
+        if reset {
+            let now = f.runtime.clock.now();
+            f.runtime
+                .reset_activities(
+                    f.token.run_key,
+                    ResetActivitiesRequest {
+                        target: ActivityControlTarget::All,
+                        keep_paused: false,
+                        reset_heartbeat: false,
+                        restore_original_options: false,
+                        jitter: None,
+                        request: RequestContext::unattributed(now),
+                        now,
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            f.unpause().await;
+        }
+        f.scan().await;
+        assert!(matches!(f.terminal_events().await.as_slice(),
+            [HistoryEventKind::ActivityTaskTimedOut { timeout_type, .. }] if timeout_type == "start_to_close"));
+        discovery_tests::stop(&f.runtime).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn paused_activity_timeouts_fire_nothing() {
     let f = Fixture::new(Some(policy()), true).await;
     f.pause().await;
@@ -796,7 +834,7 @@ proptest! {
             if cancel { f.cancel().await; }
             if paused {
                 let now = f.runtime.clock.now();
-                f.runtime.pause_activities(f.token.run_key, PauseActivityRequest {
+                f.runtime.pause_activities(f.token.run_key, PauseActivityRequest { pause_request_id: String::new(),
                     target: ActivityControlTarget::Id(f.token.activity_id.clone()), identity: "worker".into(), reason: "pause".into(), rule_id: None, request: RequestContext::unattributed(now), now,
                 }).await.unwrap();
             }

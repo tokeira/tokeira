@@ -646,6 +646,7 @@ async fn deliver(
                 .pause_activities(
                     run_key,
                     PauseActivityRequest {
+                        pause_request_id: String::new(),
                         target: every_activity(),
                         identity: "operator".to_string(),
                         reason: "pause".to_string(),
@@ -914,6 +915,7 @@ async fn take_steps(activities: &[Scheduled], steps: &[Step]) -> Result<()> {
                     .pause_activities(
                         run_key,
                         PauseActivityRequest {
+                            pause_request_id: String::new(),
                             target: target(*index),
                             identity: "operator".to_string(),
                             reason: "pause".to_string(),

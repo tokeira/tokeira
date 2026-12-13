@@ -195,23 +195,29 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       client and API rules suites passed all 9, 5 and 4 leaves respectively.
 
 - [ ] 2. Group 2 — operator RPCs and workflow-activity operations
-  - [ ] 2.1 Standalone_Path refusal
+  - [x] 2.1 Standalone_Path refusal
     - The four handlers replace their Deferred_Stubs; empty `workflow_id` answers by
       the effective switch before any validation; Feature_Matrix rows and
       `grpc_deferred_handlers.rs` updated.
     - _Requirements: 5.1, 5.2, 5.3, 5.4, 6.6_
-  - [ ] 2.2 Embedded_Path validation and forwarding
+    - DONE. `standalone_operator_refusal` covers both switch settings and malformed requests.
+      `activity_execution_operators_have_handlers` guards the four RPCs.
+  - [x] 2.2 Embedded_Path validation and forwarding
     - Per-RPC validation in the Requirement 6.1 order; build the Legacy_RPC request
       with the Requirement 6.3 mapping; reuse `translate::*_to_edge` and the edge
       operations; return `activity_options` from the options update; serve without the
       standalone bridge.
     - _Requirements: 1.3, 6.1, 6.2, 6.3, 6.4, 6.5_
-  - [ ] 2.3 Property tests: Property 3, Property 4, Property 5
+    - DONE. `embedded_operator_order` checks admission errors. `embedded_matches_legacy` compares
+      the responses and workflow state without a standalone bridge.
+  - [x] 2.3 Property tests: Property 3, Property 4, Property 5
     - Tags: `… Property 3: the standalone path refuses without looking`,
       `… Property 4: embedded path validation order`,
       `… Property 5: embedded path equals the legacy RPC`
     - _Requirements: 5.1–5.4, 6.1–6.4_
-  - [ ] 2.4 Pause request id in the kernel
+    - DONE. `standalone_operator_refusal`, `embedded_operator_order` and `embedded_matches_legacy`
+      exercise generated requests on all four operations.
+  - [x] 2.4 Pause request id in the kernel
     - Carry the wire `request_id` through the edge and kernel `PauseActivityRequest`;
       kernel activity record `pause_request_id` (`#[serde(skip)]`), stored in a new
       state-extension section with a frozen payload layout, documented in the
@@ -220,15 +226,22 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       pause; clear on unpause and on a reset that unpauses; the edge passes an empty
       legacy request id through unchanged.
     - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 7.7_
-  - [ ] 2.5 Property tests: Property 6, Property 14
+    - DONE. `conflicting_pause_rejects_the_entire_type` covers atomic rejection.
+      `pauses_without_the_section_load_with_empty_ids` and `reader_without_pause_ids_skips_the_section`
+      cover both directions of stored state compatibility.
+  - [x] 2.5 Property tests: Property 6, Property 14
     - Tags: `… Property 6: pause request-id idempotency`,
       `… Property 14: the pause request id survives a store round trip`
     - _Requirements: 7.1, 7.2, 7.3, 7.6, 7.7_
-  - [ ] 2.6 All_Selectors
+    - DONE. `pause_request_id_idempotency` covers the live pause and reuse after unpause.
+      `pause_ids_round_trip` checks which IDs survive persistence.
+  - [x] 2.6 All_Selectors
     - `activity_control_target` maps `MatchAll` to `ActivityControlTarget::All`;
       single and batch forms of reset, unpause and options update.
     - _Requirements: 8.1, 8.2, 8.3, 8.4_
-  - [ ] 2.7 Reset, unpause and closed workflows
+    - DONE. `all_pending_activities` covers the pending set. `batch_activity_selectors_reach_every_pending_activity`
+      checks all three batch requests and the reset controls.
+  - [x] 2.7 Reset, unpause and closed workflows
     - Reset unpauses unless `keep_paused`, even when started; schedule only when
       neither running nor paused; verify and test that a timeout due during a pause
       fires at unpause; verify `NOT_FOUND` "workflow execution already completed" on
@@ -241,14 +254,27 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       - `Clear/WhileScheduled/WorkflowActivity`
       - `Clear/WhileStarted/WorkflowActivity`
     - _Requirements: 6.3, 9.1, 9.2, 9.3, 9.4_
-  - [ ] 2.8 Options update retry policy and pending-activity fields
-    - Validate the merged retry policy when the mask touches it; paused scheduled
+    - DONE. `overdue_started_timeout_fires_on_unpause_or_reset` covers a timeout during a pause.
+      `pause_ownership_and_closed_workflow_errors` checks all four closed-run errors.
+      `reset_heartbeat_reaches_workflow_activity` covers both heartbeat choices before and after a start.
+  - [x] 2.8 Options update retry policy and pending-activity fields
+    - Default and validate replacements and check selected fields on the execution
+      API. Accept a bare replacement on the legacy API. In the kernel's options
+      transition, validate each merged policy when the mask selects a retry
+      subfield. Map a rejection to `INVALID_ARGUMENT` and test that no selected
+      activity changes. Cover both masks in Property 12. Paused scheduled
       activities leave the two retry fields unset.
     - _Requirements: 10.1, 10.2, 10.3_
-  - [ ] 2.9 Property tests: Property 7, Property 8, Property 12
+    - DONE. `retry_policy_replacement_depends_on_api_and_mask` covers both APIs.
+      `retry_policy_update_is_atomic` and `retry_policy_subfield_rejection_preserves_every_target`
+      check the kernel rejection and unchanged run. `pending_retry_fields` covers Describe.
+  - [x] 2.9 Property tests: Property 7, Property 8, Property 12
     - Tags: `… Property 7: all selectors select every pending activity`,
-      `… Property 8: reset unpause matrix`, `… Property 12: pending retry fields`
-    - _Requirements: 8.1, 8.2, 9.1, 9.2, 10.2, 10.3_
+      `… Property 8: reset unpause matrix`, `… Property 12: retry policy updates`,
+      `… Property 12: pending retry fields`
+    - _Requirements: 8.1, 8.2, 9.1, 9.2, 10.1, 10.2, 10.3_
+    - DONE. `all_pending_activities`, `reset_unpause_matrix` and `pending_retry_fields` cover
+      generated activity sets, reset decisions and the retry timestamps returned by Describe.
   - [ ] 2.10 Checkpoint: `TestActivityApiPauseClientTestSuite`,
     `TestActivityApiResetClientTestSuite`, `TestActivityApiUpdateClientTestSuite`,
     `TestActivityUpdateExecutionOptionsApi`,
@@ -415,7 +441,7 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
 
 - Tasks 3.4 and 4.9 are separate changes on Conformance_Branch. The registry
   change applies at checkpoint 1.16 and the metrics mapping at checkpoint 4.10.
-- The kernel changes only in tasks 1.6 (message text) and 2.4 and 2.7 (the pause
-  request id and the reset unpause).
+- The four pure kernel changes are in tasks 1.6 (message text), 2.4 (pause
+  request id), 2.7 (reset unpause) and 2.8 (merged retry policy validation).
 - Storage uses optional fields on `ActivityState` and a state-extension section
   for the pause request id. There is no migration or new envelope version.

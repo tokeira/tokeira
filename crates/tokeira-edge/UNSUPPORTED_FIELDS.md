@@ -119,7 +119,7 @@ pre-resync treatment.
 | `activity.v1.ActivityOptions.start_delay` | Dropped; no standalone delayed start | `v132-standalone-activities` |
 | `VersioningOverride.one_time` | New oneof tag ignored; deprecated-field fallback retained | `v132-worker-deployments` |
 | `common.v1.Link.workflow` | Rejected with the existing missing-variant error; older link variants retain their translation | `v132-lifecycle-fidelity` |
-| `PauseActivityExecutionRequest`, `UnpauseActivityExecutionRequest`, `ResetActivityExecutionRequest`, `UpdateActivityExecutionOptionsRequest` (all fields) | Entire RPCs are deferred and return `UNIMPLEMENTED` | `v132-standalone-activities` |
+| `PauseActivityExecutionRequest`, `UnpauseActivityExecutionRequest`, `ResetActivityExecutionRequest`, `UpdateActivityExecutionOptionsRequest` with empty `workflow_id` | Standalone operator commands return the stock `UNIMPLEMENTED` before validation (`chasm/lib/activity/frontend.go:454-554 @ v1.32.0`) | `v132-standalone-activities` |
 | `PollWorkflowExecutionTimeSkippingRequest` (all fields) | Entire RPC is deferred and returns `UNIMPLEMENTED` | `v132-gated-surfaces` |
 
 `WorkerHeartbeat.environment` is retained in the lossless heartbeat image and is not

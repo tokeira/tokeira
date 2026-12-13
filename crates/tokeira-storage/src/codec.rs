@@ -64,6 +64,11 @@
 //! how every release before the set behaves; this release's stores recover the ids
 //! from history when they load an open run whose state lacks them (`update-refusals`).
 //!
+//! Section [`ACTIVITY_PAUSE_IDS_SECTION`] is a frozen postcard
+//! `Vec<(String, String)>` of (activity id, pause request id) in activity-id
+//! order. Only active pauses with nonempty ids contribute. A missing section
+//! leaves every id empty. An older writer drops these ids on rewrite.
+//!
 //! [`history_batch_encoded_len`] is the one definition of a batch's persisted size.
 //! The DSQL repository and the in-memory store both account the per-run History Size
 //! with it, so the number a workflow task is told, the number `DescribeWorkflowExecution`
@@ -147,6 +152,9 @@ pub const ACTIVITY_START_RECEIPTS_SECTION: u32 = 7;
 /// `(logical sequence: u64, original schedule time: OffsetDateTime)`.
 /// Older readers drop it; absence retains the pre-limit behavior.
 pub const WORKFLOW_TASK_ORIGINAL_SCHEDULE_SECTION: u32 = 8;
+
+/// Optional pause ownership, separate from the positional activity layout.
+pub const ACTIVITY_PAUSE_IDS_SECTION: u32 = 9;
 
 /// Whether `state` lacks the ids of updates it has completed: an open run with
 /// completions but an empty set. Each completion this release applies adds its id,
@@ -527,6 +535,20 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&(pending.logical_seq.0, original))?,
         });
     }
+    let pauses: Vec<_> = state
+        .activities
+        .iter()
+        .filter(|(_, activity)| {
+            activity.pause_info.is_some() && !activity.pause_request_id.is_empty()
+        })
+        .map(|(id, activity)| (id, &activity.pause_request_id))
+        .collect();
+    if !pauses.is_empty() {
+        sections.push(ExtensionSection {
+            tag: ACTIVITY_PAUSE_IDS_SECTION,
+            payload: postcard::to_allocvec(&pauses)?,
+        });
+    }
     encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
 }
 
@@ -587,6 +609,21 @@ pub(crate) fn apply_state_extension(
                     );
                 }
                 pending.original_scheduled_at = Some(original);
+            }
+            ACTIVITY_PAUSE_IDS_SECTION => {
+                let pauses = decode_exact::<Vec<(String, String)>>(&section.payload)
+                    .ok_or("undecodable activity pause ids")?;
+                if !pauses.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    return Err("activity pause ids out of order or listed twice");
+                }
+                for (id, request_id) in pauses {
+                    let activity = state
+                        .activities
+                        .get_mut(&id)
+                        .filter(|a| a.pause_info.is_some() && !request_id.is_empty())
+                        .ok_or("activity pause id without a matching pause")?;
+                    activity.pause_request_id = request_id;
+                }
             }
             // A later release's section: its data is safe to drop by rule.
             _ => {}
@@ -1019,6 +1056,7 @@ mod tests {
                 rule_id: Some("rule".to_owned()),
             }),
             stamp: 9,
+            pause_request_id: String::new(),
             activity_reset: true,
             reset_heartbeats: true,
             priority: Some(Priority {
@@ -1737,6 +1775,73 @@ mod tests {
     }
 
     #[test]
+    fn pauses_without_the_section_load_with_empty_ids() {
+        let state = layout_state();
+        let loaded = decode_workflow_state(run_key(), &positional_encoding(&state)).unwrap();
+        assert!(!loaded.activities.is_empty());
+        assert!(
+            loaded
+                .activities
+                .values()
+                .all(|a| a.pause_info.is_some() && a.pause_request_id.is_empty())
+        );
+    }
+
+    #[test]
+    fn reader_without_pause_ids_skips_the_section() {
+        let mut state = layout_state();
+        state.signal_count = 42;
+        let previous = state.clone();
+        state
+            .activities
+            .get_mut("activity-a")
+            .unwrap()
+            .pause_request_id = "id".into();
+        let bytes = encode_workflow_state(&state).unwrap();
+        let (_, extension) = postcard::take_from_bytes::<(u32, WorkflowState)>(&bytes).unwrap();
+        let mut sections = decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, extension).unwrap();
+        let pauses = sections.last_mut().unwrap();
+        assert_eq!(pauses.tag, 9);
+        assert_eq!(pauses.payload, b"\x01\x0aactivity-a\x02id");
+        // Relabel just this tag so the full decoder takes the same unknown-tag
+        // path as a reader that knows only sections 1 through 8.
+        pauses.tag = u32::MAX;
+        let unknown = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections).unwrap();
+        let old = decode_workflow_state(run_key(), &with_extension(&state, &unknown)).unwrap();
+        assert_eq!(old, previous);
+        let rewritten = encode_workflow_state(&old).unwrap();
+        assert_eq!(
+            decode_workflow_state(run_key(), &rewritten).unwrap(),
+            previous
+        );
+    }
+
+    proptest! {
+        // Feature: v132-standalone-activities, Property 14: the pause request id survives a store round trip
+        // The positional state carries no ownership, even when the extension does.
+        #[test]
+        fn pause_ids_round_trip(entries in prop::collection::vec((any::<bool>(), "[a-z0-9]{0,12}"),0..12)) {
+            let mut state = layout_state();
+            state.activities.clear();
+            for (index, (paused, id)) in entries.into_iter().enumerate() {
+                let key = index.to_string();
+                let mut a = activity(&key);
+                if paused {
+                    a.pause_request_id = id;
+                } else {
+                    a.pause_info = None;
+                }
+                state.activities.insert(key,a);
+            }
+            let encoded = encode_workflow_state(&state).unwrap();
+            prop_assert_eq!(decode_workflow_state(run_key(),&encoded).unwrap(),state.clone());
+            let plain = positional_encoding(&state);
+            for a in state.activities.values_mut() { a.pause_request_id.clear(); }
+            prop_assert_eq!(decode_workflow_state(run_key(),&plain).unwrap(),state);
+        }
+    }
+
+    #[test]
     fn heartbeat_time_travels_in_the_extension_only() {
         let mut state = layout_state();
         let plain = encode_workflow_state(&state).expect("encodes");
@@ -2152,9 +2257,9 @@ mod tests {
         #[test]
         fn property_unknown_sections_and_activities_are_ignored(
             state in arb_state(),
-            // Tags 1 to 8 are known; anything above is a later optional section.
+            // Unknown optional sections must survive framing checks.
             unknown in proptest::collection::btree_map(
-                9u32..64,
+                (ACTIVITY_PAUSE_IDS_SECTION + 1)..64,
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

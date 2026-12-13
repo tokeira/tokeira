@@ -594,14 +594,37 @@ paused.
 **User Story:** As an operator, I want an options update and a workflow's pending
 activity list to report what Temporal `1.32.0` reports.
 
-Example: an options update setting `retry_policy.maximum_interval` below the policy's
-`initial_interval` is refused with the retry-policy validation error.
+An operator can replace a retry policy or edit individual fields. For example,
+setting only the maximum interval to 1s fails if the activity retries after 10s
+and allows three attempts.
 
 #### Acceptance Criteria
 
-1. WHEN an options update's mask names `retry_policy` or a path under it, THE merged
-   retry policy SHALL be validated and a failure SHALL answer its `INVALID_ARGUMENT`
-   (`service/history/api/updateactivityoptions/api.go:205-212 @ v1.32.0`).
+1. WHEN the mask selects retry settings, THE workflow activity update SHALL apply
+   the following checks.
+   1. WHEN `UpdateActivityExecutionOptions` selects `retry_policy`, THE edge SHALL
+      fill in defaults and validate the replacement before changing the activity.
+      For example, an initial interval of 10s, maximum of 1s, coefficient of 2 and
+      three attempts give `INVALID_ARGUMENT` "MaximumInterval cannot be less than
+      InitialInterval on retry policy." (`chasm/lib/activity/validator.go:612-621`,
+      `common/retrypolicy/retry_policy.go:76-140 @ v1.32.0`).
+   2. WHEN `UpdateActivityExecutionOptions` selects individual retry fields, THE
+      edge SHALL check each selected value before forwarding the request. For
+      example, selecting a coefficient of 0 gives `INVALID_ARGUMENT` even if the
+      activity allows only one attempt (`chasm/lib/activity/validator.go:622-641 @ v1.32.0`).
+   3. WHEN `UpdateActivityOptions` selects `retry_policy` without a path beneath it,
+      THE legacy API SHALL accept a supplied replacement without defaulting or
+      validating it. For example, the same 10s initial interval, 1s maximum,
+      coefficient of 2 and three attempts succeed (`service/frontend/workflow_handler.go:7118-7154`,
+      `common/activityoptions/merge.go:77-82`, `service/history/api/updateactivityoptions/api.go:204-212`,
+      `common/util/proto.go:50-65 @ v1.32.0`).
+   4. WHEN either API selects a path beneath `retry_policy`, THE kernel SHALL
+      validate each merged policy in the same transition and reject the whole
+      update with the validator's `INVALID_ARGUMENT` if any fails. For example,
+      setting only `retry_policy.maximum_interval` to 1s on two activities with
+      initial intervals of 1s and 10s and three attempts changes neither activity
+      (`service/history/api/updateactivityoptions/api.go:157-168,204-212`,
+      `common/util/proto.go:50-65`, `service/history/api/update_workflow_util.go:70-74,112-114 @ v1.32.0`).
 2. WHEN a workflow's pending activity is scheduled, has a retry policy, and is paused,
    THE `PendingActivityInfo` SHALL leave `next_attempt_schedule_time` and
    `current_retry_interval` unset (`service/history/workflow/activity.go:117-134 @

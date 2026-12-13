@@ -1203,10 +1203,16 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         evidence: TASK_QUEUE_MANAGEMENT_EVIDENCE,
     },
     FeatureEntry {
-        catalog: NEWER_WIRE_UNAVAILABLE,
+        catalog: FeatureCatalogMetadata {
+            tokeira_default: DefaultPosture::Enabled,
+            enablement: TEMPORAL_GA_ENABLED.enablement,
+            mutability: PolicyMutability::Immutable,
+            guidance: "Supply a workflow ID to operate on a workflow activity. Standalone operator commands are disabled.",
+            ..NEWER_WIRE_UNAVAILABLE
+        },
         id: "v132-activity-execution-operators",
         name: "Activity execution operators",
-        state: FeatureState::Stubbed,
+        state: FeatureState::Implemented,
         surfaces: &[
             CompatibilitySurface {
                 kind: CompatibilitySurfaceKind::Rpc,
@@ -1233,7 +1239,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
             "WorkflowService.ResetActivityExecution",
             "WorkflowService.UpdateActivityExecutionOptions",
         ],
-        notes: "Deferred to v132-standalone-activities; outside the unchanged v1.31.0 claim.",
+        notes: "Workflow activities support pause, unpause, reset and options updates. Standalone requests receive the v1.32.0 default refusal.",
         evidence: &[
             CompatibilityEvidence {
                 kind: crate::CompatibilityEvidenceKind::ManualReview,
@@ -1584,12 +1590,8 @@ mod tests {
                 .filter(|entry| entry.rpcs.contains(&qualified.as_str()))
                 .collect::<Vec<_>>();
             assert_eq!(owners.len(), 1, "{rpc}");
-            if rpc == "CountWorkers" {
-                assert_eq!(owners[0].state, FeatureState::Implemented);
-                assert_eq!(owners[0].catalog.tokeira_default, DefaultPosture::Enabled);
-            } else {
-                assert_eq!(owners[0].state, FeatureState::Stubbed, "{rpc}");
-            }
+            assert_eq!(owners[0].state, FeatureState::Implemented, "{rpc}");
+            assert_eq!(owners[0].catalog.tokeira_default, DefaultPosture::Enabled);
             assert!(
                 owners[0]
                     .evidence

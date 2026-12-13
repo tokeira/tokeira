@@ -52,11 +52,14 @@ differs, the observable answer is the same:
 
 ### Where this touches the three guarded areas
 
-- **Kernel (`AGENTS.md` §2).** Three changes, all pure: the activity record gains
-  `pause_request_id`; `apply_pause_activity` compares it and stops pushing a
-  `RequestDedupeOp`; the reset transition clears a pause on a started activity when
-  `keep_paused` is false. The schedule-activity timeout message changes text. No
-  command kind, no transition kind, no I/O.
+- **Kernel (`AGENTS.md` §2).** Four pure changes use existing commands and
+  transitions and need no I/O.
+  1. The schedule-activity timeout message matches the validator's text.
+  2. The activity record holds `pause_request_id`, which `apply_pause_activity`
+     compares in place of recording a `RequestDedupeOp`.
+  3. Reset clears a pause on a started activity when `keep_paused` is false.
+  4. An options update that selects a retry subfield validates the merged policy
+     for every selected activity before the transition can commit.
 - **History is authority (`AGENTS.md` §3).** Every state change still commits through
   the run's or the execution's transition; dispatch and visibility stay derived.
 - **Storage (`crates/tokeira-storage/AGENTS.md`).** No migration. `ActivityState` is
@@ -231,8 +234,37 @@ when the standalone bridge is absent.
 - **Closed workflow.** The four operations answer `NOT_FOUND` "workflow execution
   already completed" for a closed run; the implementation verifies the existing
   mapping covers every one.
-- **Options update.** After the merge, a mask touching `retry_policy` validates the
-  merged policy with the existing retry-policy validator.
+- **Options update.** The execution API defaults and validates a replacement
+  selected by `retry_policy`, then checks each selected retry field on its own
+  before forwarding the options to workflow history
+  (`chasm/lib/activity/validator.go:612-641`, `chasm/lib/activity/handler.go:492-518 @ v1.32.0`).
+  The legacy API forwards a replacement without these checks
+  (`service/frontend/workflow_handler.go:7118-7154 @ v1.32.0`). For example, a
+  policy with initial interval 10s, maximum 1s, coefficient 2 and three attempts
+  fails on the execution API and succeeds on the legacy API with this mask.
+
+  On either API a path beginning with `retryPolicy.` after mask normalization
+  selects validation after the merge, even if the mask also names the whole policy
+  (`common/util/proto.go:38-65`, `common/activityoptions/merge.go:77-122`,
+  `service/history/api/updateactivityoptions/api.go:186-212 @ v1.32.0`).
+  The command preserves whether the selected intervals have mixed signs.
+  For example, converting 1s and −1ns to a single duration would lose the sign
+  error, which the merged policy ignores only for a single attempt
+  (`common/primitives/timestamp/duration.go:67-80`,
+  `common/retrypolicy/retry_policy.go:109-122 @ v1.32.0`).
+  The kernel checks the policy on the same activity record it updates. An earlier
+  edge read could miss a concurrent change to the initial interval. The edge
+  maps `Reject::InvalidActivityRetryPolicy` to `INVALID_ARGUMENT` with the exact
+  validator message (`common/retrypolicy/retry_policy.go:103-140 @ v1.32.0`).
+
+  A type or all-activities selector updates one workflow atomically. Temporal
+  returns the first error from the loop and leaves the workflow action before
+  persistence (`service/history/api/updateactivityoptions/api.go:56-88,157-168,254-271`,
+  `service/history/api/update_workflow_util.go:70-74,112-114 @ v1.32.0`).
+  The kernel discards the entire transition on error, including any earlier
+  activity changes, dispatches and request record. For example, a 1s maximum
+  that fits the first activity and falls below the second activity's 10s initial
+  interval changes neither when both allow retries.
 - **Pending activity info.** `DescribeWorkflowExecution` leaves
   `next_attempt_schedule_time` and `current_retry_interval` unset for a paused
   scheduled activity, and computes the interval from the two times otherwise.
@@ -425,14 +457,24 @@ lookup without a run id returns the most recent run.
 
 **Validates: Requirement 13.1**
 
-### Property 12: Pending retry fields
+### Property 12: Retry policy updates and pending retry fields
+
+*For any* workflow activity update, the execution API checks a defaulted
+replacement and the individually selected fields before forwarding. A bare
+`retry_policy` on the legacy API skips validation. On either API, selecting a
+retry subfield commits the update only if every merged policy passes validation.
+For example, a positive maximum below one selected activity's initial interval
+rejects the entire update unless that activity allows only one attempt
+(`chasm/lib/activity/validator.go:612-641`, `service/frontend/workflow_handler.go:7118-7154`,
+`service/history/api/updateactivityoptions/api.go:157-168,204-212`,
+`common/util/proto.go:50-65`, `common/retrypolicy/retry_policy.go:103-140 @ v1.32.0`).
 
 *For any* scheduled workflow activity with a retry policy, `next_attempt_schedule_time`
 and `current_retry_interval` are unset when it is paused or its retry time has
 passed, and otherwise equal the retry time and the retry time minus the last attempt's
 completion time.
 
-**Validates: Requirements 10.2, 10.3**
+**Validates: Requirements 10.1, 10.2, 10.3**
 
 ### Property 13: Describe returns what was asked for
 

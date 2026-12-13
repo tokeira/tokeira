@@ -193,9 +193,9 @@ fn start_faults() -> Vec<Fault<Start>> {
             name: "callbacks",
             apply: |request| {
                 request.completion_callbacks =
-                    vec![proto_common::Callback::default(); MAX_CALLBACKS_PER_WORKFLOW + 1];
+                    vec![proto_common::Callback::default(); MAX_CALLBACKS_PER_EXECUTION + 1];
             },
-            text: "cannot attach more than 32 callbacks to a workflow",
+            text: "cannot attach more than 2000 callbacks to an execution",
         },
         Fault {
             name: "links",

@@ -766,11 +766,10 @@ fn generated_callbacks(
 ) -> Vec<tokeira_proto::common::Callback> {
     let mut callbacks: Vec<_> = specs
         .iter()
-        .enumerate()
-        .map(|(index, (path, value))| tokeira_proto::common::Callback {
+        .map(|(path, value)| tokeira_proto::common::Callback {
             variant: Some(tokeira_proto::common::callback::Variant::Nexus(
                 tokeira_proto::common::callback::Nexus {
-                    url: format!("https://callback.example/{path}/{index}"),
+                    url: tokeira_runtime::SYSTEM_CALLBACK_URL.to_owned(),
                     header: [("MiXeD-Case".into(), value.clone())].into_iter().collect(),
                 },
             )),

@@ -5,39 +5,52 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
 `// Feature: v132-nexus, Property N: <title>`.
 
 - [ ] 1. Callback admission and routing by URL
-  - [ ] 1.1 Read the address policy under `callback.allowedAddresses`
+  - [x] 1.1 Read the address policy under `callback.allowedAddresses`
     - Rename the key in `crates/tokeira-edge/src/grpc/translate.rs` and
       `crates/tokeira-conformance/src/lib.rs`; return the stock empty list in a
       production build; remove the no-rules accept branch; check scheme on the parsed
       URI in the order parse, scheme, host, rules.
+    - DONE. The edge admits only the two reserved URLs by default. The conformance
+      override supplies ordered rules and malformed lists fail closed.
     - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8_
-  - [ ] 1.2 Cap a start's callbacks at `callback.maxPerExecution`
+  - [x] 1.2 Cap a start's callbacks at `callback.maxPerExecution`
     - `MAX_CALLBACKS_PER_EXECUTION = 2000`, overridable in the conformance build; the
       refusal says "to an execution"; pass the same cap on as
       `completion_callback_limit`; update the tests that pin 32 and "workflow".
+    - DONE. Starts and attachments share the execution limit. Tests pin the 2000
+      boundary, both refusal texts and the cap passed to the run.
     - _Requirements: 2.1, 2.2, 2.3, 2.4_
-  - [ ] 1.3 Hand worker handlers `temporal://system`
+  - [x] 1.3 Hand worker handlers `temporal://system`
     - Worker-target arm of `crates/tokeira-runtime/src/publisher/outbound/nexus.rs`
       sets `SYSTEM_CALLBACK_URL`; the token stays in the callback header; the external
       arm is unchanged; confirm the inbound route ignores a `source` header.
+    - DONE. Worker starts carry `temporal://system` and the token. The listener
+      reads the token and ignores `source`. A delivery test covers an external URL
+      carrying that header.
     - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5_
-  - [ ] 1.4 Classification ledger
+  - [x] 1.4 Classification ledger
     - Add `callback.allowedAddresses` and `callback.maxPerExecution` as
       conformance-only overrides, `Wired`, `v132-nexus` owner, `v1.32.0` evidence; record
       `component.callbacks.allowedAddresses` as retired and `system.maxCallbacksPerWorkflow`
       as no longer bounding a start; `check-temporal` clean.
+    - DONE. The registry and classification ledger agree on both wired keys,
+      the retired address key and the separate HSM limit.
     - _Requirements: 1.7, 2.4_
-  - [ ] 1.5 Property tests: Property 1, Property 2, Property 3, Property 4, Property 5
+  - [x] 1.5 Property tests: Property 1, Property 2, Property 3, Property 4, Property 5
     - Tags: `… Property 1: address policy decision`, `… Property 2: wildcard pattern
       equivalence`, `… Property 3: callback check order`, `… Property 4: execution
       cap`, `… Property 5: worker handlers receive the system callback URL`
+    - DONE. Generated cases cover ordered address matches, wildcard equivalence,
+      validation order, start and attachment limits, worker dispatch and token routing.
     - _Requirements: 1.2–1.6, 1.8, 2.1, 2.3, 3.1, 3.5_
-  - [ ] 1.5a Amend `nexus-async-completion` in the same PR as task 1.3
+  - [x] 1.5a Amend `nexus-async-completion` in the same PR as task 1.3
     - Rewrite `.kiro/specs/nexus-async-completion/design.md:17-27` and the record at
       `tasks.md:281-284` to state the current contract: a worker handler receives
       `temporal://system`, as `1.32.0` sends it; drop the statement that a Worker SDK
       rejects that URL. Replace the matching comment in
       `crates/tokeira-runtime/src/publisher/outbound/nexus.rs:235-249`.
+    - DONE. The async completion design and worker dispatch record specify the
+      system URL and resolution at delivery time.
     - _Requirements: 3.1_
   - [ ] 1.6 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`,
     `TestCallbacksSuiteCHASM` (minus the token-migration leaf) and

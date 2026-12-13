@@ -278,11 +278,11 @@ is hand-rolled on `hyper` (no new dependency); the lockfile is bumped to `hyper 
     handler workflow closes, tokeira fires the loopback `POST /nexus/callback`, and every caller
     observes the result (or the typed `WorkflowExecutionAlreadyStarted` failure). Surfaced + fixed three
     integration-seam bugs not covered by the wave's unit tests:
-    1. **Worker-dispatch callback URL** — the `StartOperation` callback sent to a Worker handler must be
-       a concrete `http(s)://…/nexus/callback` (the handler POSTs it back itself); tokeira was sending
-       the `temporal://system` sentinel, which a Worker SDK rejects ("unknown scheme"). Now resolved up
-       front via `system_callback_post_url` (the `UseSystemCallbackURL=false` shape @ v1.31.0).
-       (`crates/tokeira-runtime/src/publisher.rs`)
+    1. **Worker-dispatch callback URL** — a worker handler receives `temporal://system`
+       and the `Temporal-Callback-Token` callback header
+       (`components/nexusoperations/executors.go:124-141, 258-265 @ v1.32.0`).
+       The runtime resolves the listener address when the callback fires.
+       (`crates/tokeira-runtime/src/publisher/outbound/nexus.rs`)
     2. **Callback-token header case** — the inbound `StartWorkflowExecution` path lowercases callback
        header keys (mirroring v1.31.0's `nexus.Header`), so the firing path's case-SENSITIVE
        `header.get("Temporal-Callback-Token")` missed → empty token → inbound 400 → caller hung. Now a

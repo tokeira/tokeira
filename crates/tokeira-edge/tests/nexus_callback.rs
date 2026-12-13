@@ -11,16 +11,20 @@ use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use proptest::prelude::*;
 use tokeira_edge::{
     CallbackResponse, WorkflowMutationOutcome, WorkflowRuntimeApi, handle_nexus_callback,
+    translate::nexus::nexus_task_to_proto_request,
 };
 use tokeira_kernel::{
     CancelRequest, NexusCompletionOutcome, NexusResolution, ResetRequest, SignalRequest,
     StartRequest, TerminateRequest, WorkflowTaskCompletedRequest,
 };
+use tokeira_proto::public::temporal::api::nexus::v1::request::Variant;
 use tokeira_runtime::{
-    AdmittedUpdateRequest, NexusCompletionFailureBody, NexusCompletionToken, QueryResult,
-    ResetWorkflowResult, SignalWithStartResult, StartWorkflowResult, UpdateLifecycleSnapshot,
+    AdmittedUpdateRequest, NexusCompletionFailureBody, NexusCompletionToken, NexusTaskRequest,
+    QueryResult, ResetWorkflowResult, SYSTEM_CALLBACK_URL, SignalWithStartResult,
+    StartWorkflowResult, TEMPORAL_CALLBACK_TOKEN_HEADER, UpdateLifecycleSnapshot,
     UpdateTransportResolution, UpdateWaitPolicy, nexus_content_type_header,
 };
 use tokeira_types::{
@@ -283,6 +287,49 @@ fn failure_body(message: &str) -> Vec<u8> {
         },
     }
     .encode()
+}
+
+proptest! {
+    // Feature: v132-nexus, Property 5: worker handlers receive the system callback URL
+    // A worker can echo the wire callback header unchanged to resolve the scheduled operation.
+    #[test]
+    fn worker_callback_header_routes_to_scheduled_operation(
+        run in any::<u128>(),
+        operation_id in "[a-z0-9_-]{1,32}",
+        event_id in 1..=i64::MAX,
+    ) {
+        let run_key = RunKey(Uuid::from_u128(run));
+        let request = NexusTaskRequest::StartOperation {
+            service: "service".into(),
+            operation: "operation".into(),
+            request_id: operation_id.clone(),
+            payload: None,
+            scheduled_time: None,
+            callback_url: Some(SYSTEM_CALLBACK_URL.into()),
+            callback_token: Some(encoded_token(run_key, &operation_id, event_id)),
+        };
+        let wire = nexus_task_to_proto_request(&request, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+        let Some(Variant::StartOperation(start)) = wire.variant else {
+            panic!("expected a start operation");
+        };
+        prop_assert_eq!(start.callback, "temporal://system");
+        let runtime = FakeRuntime::new(Behavior::Accepted);
+        let response = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
+            handle_nexus_callback(
+                &runtime,
+                start.callback_header.get(TEMPORAL_CALLBACK_TOKEN_HEADER).map(String::as_str),
+                Some("operation-token"),
+                Some("succeeded"),
+                &nexus_content_type_header(None),
+                b"",
+            )
+        );
+        prop_assert_eq!(response.status, 200);
+        let calls = runtime.calls();
+        prop_assert_eq!(calls.len(), 1);
+        let (key, op, event, _) = &calls[0];
+        prop_assert_eq!((*key, op, *event), (run_key, &operation_id, event_id));
+    }
 }
 
 #[tokio::test]

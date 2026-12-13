@@ -1109,7 +1109,7 @@ async fn describe_workflow_execution_returns_registered_completion_callbacks() {
                 completion_callbacks: vec![tokeira_proto::common::Callback {
                     variant: Some(tokeira_proto::common::callback::Variant::Nexus(
                         tokeira_proto::common::callback::Nexus {
-                            url: "https://callback.example/workflow-closed".to_string(),
+                            url: tokeira_runtime::SYSTEM_CALLBACK_URL.to_string(),
                             header: [("x-callback".to_string(), "enabled".to_string())]
                                 .into_iter()
                                 .collect(),
@@ -1146,7 +1146,7 @@ async fn describe_workflow_execution_returns_registered_completion_callbacks() {
     let callback_target = callback.callback.as_ref().expect("callback target");
     match callback_target.variant.as_ref().expect("callback variant") {
         tokeira_proto::common::callback::Variant::Nexus(nexus) => {
-            assert_eq!(nexus.url, "https://callback.example/workflow-closed");
+            assert_eq!(nexus.url, tokeira_runtime::SYSTEM_CALLBACK_URL);
             assert_eq!(
                 nexus.header.get("x-callback").map(String::as_str),
                 Some("enabled")

@@ -63,19 +63,14 @@ pub const NEXUS_OPERATION_TOKEN_HEADER: &str = "Nexus-Operation-Token";
 /// `/nexus/callback` server reads it to select the resolution shape.
 pub const NEXUS_OPERATION_STATE_HEADER: &str = "nexus-operation-state";
 
-/// In-cluster callback URL sentinel attached to a Worker-target `StartOperation`.
-/// Verbatim from `SystemCallbackURL = "temporal://system"`
-/// (`common/nexus/constants.go @ v1.31.0`). The runtime resolves it to the
-/// configured local HTTP listener (`NexusCompletionConfig.system_callback_url`)
-/// when firing — the loopback v1.31.0 performs via `routeSystemCallbackRequest`.
+/// Worker handlers receive this exact URL so a backing workflow can register
+/// the callback without knowing the listener address (common/nexus/constants.go:5
+/// and components/nexusoperations/executors.go:124-141 @ v1.32.0).
 pub const SYSTEM_CALLBACK_URL: &str = "temporal://system";
 
-/// Path of the inbound completion endpoint, appended to the resolved loopback base URL
-/// (`NexusCompletionConfig.system_callback_url`) when firing a `temporal://system`
-/// callback, and served by the `tokeirad` listener. A tokeira-local convention: v1.31.0
-/// routes the system callback to its frontend's per-namespace Nexus completion route
-/// (`routeSystemCallbackRequest @ v1.31.0`); the single-cluster loopback uses one fixed
-/// path. External callback URLs already encode their own path and are POSTed verbatim.
+/// Local completion path for [`SYSTEM_CALLBACK_URL`]. A single listener
+/// resolves the originator from the token, so the path needs no namespace
+/// (chasm/lib/callback/request.go:98-102 @ v1.32.0).
 pub const NEXUS_CALLBACK_PATH: &str = "/nexus/callback";
 
 /// Default Nexus-operation invocation retry policy (config-as-constant), mirroring
@@ -123,12 +118,8 @@ pub fn nexus_operation_next_attempt_at(
     Some(next)
 }
 
-/// The HTTP URL an async Nexus completion is `POST`ed to: the configured listener base
-/// (`NexusCompletionConfig.system_callback_url`) joined with [`NEXUS_CALLBACK_PATH`]. Used
-/// both when minting the callback URL handed to a Worker handler (which POSTs its eventual
-/// async outcome here) and when the firing client resolves a `temporal://system` callback
-/// to a concrete address. A trailing slash on the base is trimmed so the join never
-/// doubles `/`.
+/// Resolve [`SYSTEM_CALLBACK_URL`] at delivery time. The listener base may
+/// include a trailing slash and is never exposed to a worker handler.
 pub fn system_callback_post_url(base: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), NEXUS_CALLBACK_PATH)
 }

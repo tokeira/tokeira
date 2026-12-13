@@ -1191,6 +1191,8 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
 // Feature: edge-nexus-task-transport, Property 5: Dispatch-to-broker field preservation
 proptest! {
     #![proptest_config(ProptestConfig { cases: 16, .. ProptestConfig::default() })]
+    // Feature: v132-nexus, Property 5: worker handlers receive the system callback URL
+    // The completion token must identify the same scheduled operation as the broker.
     #[test]
     fn property_dispatch_to_broker_field_preservation(
         namespace_seed in any::<u128>(),
@@ -1283,7 +1285,7 @@ proptest! {
             prop_assert!(Uuid::parse_str(&start_task.token.task_id).is_ok());
             // The public token contains only delivery identity. The operation fence
             // remains in Tokeira's private broker correlation and must agree with the
-            // completion callback token (Property 1).
+            // completion callback token.
             let start_correlation = runtime
                 .nexus_task_broker()
                 .consume(&start_task.token.task_id)
@@ -1315,26 +1317,16 @@ proptest! {
                     prop_assert_eq!(actual_operation, expected_operation.clone());
                     prop_assert_eq!(request_id, expected_operation_id.clone());
                     prop_assert_eq!(payload, Some(Payload::new(input_bytes.clone())));
-                    // Property 1: a Worker-target dispatch carries the resolved HTTP
-                    // completion callback URL (the handler POSTs its async outcome here)
-                    // + a decodable, version-checked completion token whose routing keys
-                    // equal the dispatched operation's. The URL is the configured listener
-                    // base joined with the callback path — never the `temporal://system`
-                    // sentinel, which a Worker SDK cannot POST to.
-                    prop_assert_eq!(
-                        callback_url,
-                        Some(format!(
-                            "{}{}",
-                            NexusCompletionRuntimeConfig::default().system_callback_url,
-                            tokeira_runtime::NEXUS_CALLBACK_PATH
-                        ))
-                    );
+                    prop_assert_eq!(callback_url.as_deref(), Some("temporal://system"));
                     let encoded = callback_token.expect("completion token attached");
                     let token = NexusCompletionToken::decode(&encoded)
                         .expect("completion token decodes + version-checks");
                     prop_assert_eq!(token.originator_run_key, run_key);
                     prop_assert_eq!(token.operation_id, expected_operation_id.clone());
                     prop_assert_eq!(token.scheduled_event_id, task_scheduled_event_id);
+                    prop_assert_eq!(token.request_id, expected_operation_id.clone());
+                    prop_assert_eq!(token.service, expected_service.clone());
+                    prop_assert_eq!(token.operation, expected_operation.clone());
                 }
                 other => panic!("unexpected start request: {other:?}"),
             }
@@ -2251,6 +2243,23 @@ async fn close_workflow_with_callback(
     close: WorkflowCommand,
 ) -> Result<RunKey> {
     close_workflow_with_callbacks(runtime, namespace_id, workflow_id, vec![callback], close).await
+}
+
+#[tokio::test]
+async fn legacy_source_header_cannot_redirect_an_external_callback() -> Result<()> {
+    let client = RecordingCompletionClient::new(Vec::new(), CompletionDeliveryOutcome::Delivered);
+    let url = "https://example.com/callback";
+    tokeira_runtime::invoke_nexus_callback(
+        &client,
+        &NexusCompletionRuntimeConfig::default(),
+        url,
+        &[("source".to_owned(), "local".to_owned())].into(),
+        NexusCompletion::Succeeded(Payloads::default()),
+        &[],
+    )
+    .await?;
+    assert_eq!(client.calls()[0].url, url);
+    Ok(())
 }
 
 #[tokio::test]

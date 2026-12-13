@@ -114,9 +114,9 @@ pub async fn invoke_nexus_callback(
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
 
-    // Resolve the `temporal://system` sentinel to the configured local listener (the
-    // loopback v1.31.0 performs via `routeSystemCallbackRequest`), appending the fixed
-    // completion path; external URLs already encode their own path and are posted as-is.
+    // Only the exact system URL selects the local listener. A caller-supplied
+    // source header must never redirect an external request to it
+    // (chasm/lib/callback/config.go:41-48 and chasm/lib/callback/request.go:116-122 @ v1.32.0).
     let target = if url == SYSTEM_CALLBACK_URL {
         crate::nexus::system_callback_post_url(&config.system_callback_url)
     } else {

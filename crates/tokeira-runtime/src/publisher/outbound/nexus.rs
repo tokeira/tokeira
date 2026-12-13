@@ -232,21 +232,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     namespace_id,
                     task_queue,
                 } => {
-                    // Attach a completion callback so the Worker handler delivers the
-                    // eventual async outcome back to this originator's pending op. The
-                    // handler POSTs that completion itself, so the callback URL must be a
-                    // concrete `http(s)://…/nexus/callback` address it can reach — our own
-                    // inbound listener — NOT the `temporal://system` sentinel (a Worker SDK
-                    // rejects a non-HTTP scheme: "unknown scheme: temporal://system"). This
-                    // is the `UseSystemCallbackURL = false` shape (the callback-URL-template
-                    // mode, `components/nexusoperations/executors.go:122-160 @ v1.31.0`):
-                    // tokeira delivers Worker completions over HTTP to its own listener
-                    // rather than via the SDK's system-callback internal route, so it always
-                    // resolves the address up front. `request_id` reuses `operation_id` — the
-                    // only routing key in scope here — matching how `StartOperation.request_id`
-                    // is already populated below (a tokeira convention; v1.31.0's
-                    // `NexusOperationCompletion.request_id` is a distinct field, documented in
-                    // nexus-async-completion 3.1).
+                    // The handler copies this URL onto its backing workflow. Resolve
+                    // the listener only when that workflow closes, so admission needs
+                    // no external address rule for worker callbacks (components/nexusoperations/executors.go:124-141,
+                    // 258-265 @ v1.32.0). The token and request share the operation id
+                    // so completion can identify the original scheduled event.
                     let token = crate::nexus::NexusCompletionToken {
                         originator_run_key,
                         operation_id: operation_id.clone(),
@@ -260,9 +250,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     };
                     let (callback_url, callback_token) = match token.encode() {
                         Ok(encoded) => (
-                            Some(crate::nexus::system_callback_post_url(
-                                &self.nexus_completion_config.system_callback_url,
-                            )),
+                            Some(crate::nexus::SYSTEM_CALLBACK_URL.to_owned()),
                             Some(encoded),
                         ),
                         Err(error) => {

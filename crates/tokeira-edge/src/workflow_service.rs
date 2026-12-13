@@ -14839,53 +14839,60 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn start_use_existing_callback_total_exceeding_limit_is_failed_precondition() -> Result<()>
-    {
-        let (service, _runtime, _namespace_id, _workflow_id, _existing_run_id) =
-            update_test_service().await?;
-        let workflow_id = WorkflowId("callback-limit-workflow".to_string());
-        let callback = crate::translate::CompletionCallback {
-            url: "https://callback.example/run".to_string(),
-            header: Default::default(),
-            links: Vec::new(),
-        };
-        let mut first = start_request_for(
-            &workflow_id,
-            tokeira_kernel::WorkflowIdConflictPolicy::Fail,
-            "callback-limit-first",
-        );
-        first.completion_callbacks = vec![callback.clone()];
-        first.completion_callback_limit = 1;
-        service
-            .start_workflow_execution(&HeaderMap::new(), first)
-            .await?;
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
 
-        let mut second = start_request_for(
-            &workflow_id,
-            tokeira_kernel::WorkflowIdConflictPolicy::UseExisting,
-            "callback-limit-second",
-        );
-        second.completion_callbacks = vec![callback];
-        second.completion_callback_limit = 1;
-        second.on_conflict_options = Some(crate::translate::OnConflictOptions {
-            attach_request_id: true,
-            attach_completion_callbacks: true,
-            attach_links: false,
-        });
+        // Feature: v132-nexus, Property 4: execution cap
+        // Two individually admissible starts must respect the total on the existing run.
+        #[test]
+        fn callback_attachment_execution_cap(
+            (cap, existing, attaching) in (0usize..16).prop_flat_map(|cap| (Just(cap), 0..=cap, 0..=cap)),
+        ) {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let (service, _runtime, _, _, _) = update_test_service().await.unwrap();
+                let workflow_id = WorkflowId("callback-limit-workflow".into());
+                let callback = crate::translate::CompletionCallback {
+                    url: tokeira_runtime::SYSTEM_CALLBACK_URL.to_owned(),
+                    header: Default::default(),
+                    links: Vec::new(),
+                };
+                let mut first = start_request_for(
+                    &workflow_id,
+                    tokeira_kernel::WorkflowIdConflictPolicy::Fail,
+                    "callback-limit-first",
+                );
+                first.completion_callbacks = vec![callback.clone(); existing];
+                first.completion_callback_limit = cap;
+                let started = service.start_workflow_execution(&HeaderMap::new(), first).await.unwrap();
 
-        let error = service
-            .start_workflow_execution(&HeaderMap::new(), second)
-            .await
-            .expect_err("authoritative callback total exceeds the cap");
-        let EdgeError::FailedPrecondition(message) = error else {
-            panic!("callback limit must surface as failed precondition");
-        };
-        assert_eq!(
-            message,
-            "cannot attach more than 1 callbacks to a workflow (1 callbacks already attached)"
-        );
-        Ok(())
+                let mut second = start_request_for(
+                    &workflow_id,
+                    tokeira_kernel::WorkflowIdConflictPolicy::UseExisting,
+                    "callback-limit-second",
+                );
+                second.completion_callbacks = vec![callback; attaching];
+                second.completion_callback_limit = cap;
+                second.on_conflict_options = Some(crate::translate::OnConflictOptions {
+                    attach_request_id: true,
+                    attach_completion_callbacks: true,
+                    attach_links: false,
+                });
+                let result = service.start_workflow_execution(&HeaderMap::new(), second).await;
+                if existing + attaching > cap {
+                    let EdgeError::FailedPrecondition(message) = result.unwrap_err() else {
+                        panic!("callback limit must surface as failed precondition");
+                    };
+                    prop_assert_eq!(message, format!(
+                        "cannot attach more than {cap} callbacks to a workflow ({existing} callbacks already attached)"
+                    ));
+                } else {
+                    let attached = result.unwrap();
+                    prop_assert!(!attached.started);
+                    prop_assert_eq!(attached.run_id, started.run_id);
+                }
+                Ok(())
+            })?;
+        }
     }
 
     /// A start that reuses a request ID an earlier start attached to the

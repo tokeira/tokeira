@@ -105,40 +105,48 @@ flowchart LR
 
 ### Callback admission (Requirements 1, 2)
 
-Changes in `crates/tokeira-edge/src/grpc/translate.rs`:
+A start can carry up to 2000 callbacks. For example, a start with 2001 callbacks
+fails with `INVALID_ARGUMENT` and "cannot attach more than 2000 callbacks to an
+execution", even if the first URL is invalid
+(`chasm/lib/callback/config.go:17-21` and `chasm/lib/callback/validator.go:42-47 @ v1.32.0`).
+The edge passes this limit to the kernel as `completion_callback_limit`. When attaching
+callbacks to an existing run, the kernel checks the total against the state loaded for
+the transition, so concurrent attachments cannot both spend the same capacity
+(`chasm/lib/workflow/workflow.go:134-143 @ v1.32.0`).
 
-- Replace `MAX_CALLBACKS_PER_WORKFLOW = 32` and its key with
-  `MAX_CALLBACKS_PER_EXECUTION = 2000`, read under `callback.maxPerExecution` in the
-  conformance build. The refusal says "to an execution". The value passed on as
-  `completion_callback_limit` is the same cap, so the kernel's attach refusal
-  (`crates/tokeira-kernel/src/kernel.rs:1830, 9586-9593`) answers Requirement 2.3
-  unchanged.
-- Rename `CALLBACK_ALLOWED_ADDRESSES_KEY` to `callback.allowedAddresses` here and in
-  `crates/tokeira-conformance/src/lib.rs:377, 742`.
-- `callback_address_rules()` returns `Vec<CallbackAddressRule>` in both builds: the
-  stock empty list in production, the override (or empty on a malformed value) in the
-  conformance build. `validate_callback_url` loses its no-rules accept branch
-  (`:854-857`), so an empty list refuses every URL that is not System_Callback_URL or
-  Internal_Callback_URL.
-- The `http://` / `https://` prefix test becomes a scheme check on the parsed URI, so
-  the order of `AddressMatchRules.Validate` holds: parse error, scheme, host, rules.
-  The parse-error text stays `"invalid callback url: <error>"`; the error's own wording
-  comes from the Rust parser and is recorded as a remaining difference.
+The stock address list admits exactly `temporal://system` and `temporal://internal`.
+For example, `http://example.com/cb` matches no address and `temporal://system/x`
+fails the scheme check. For each Nexus callback the edge checks URL length, parses
+the URL, checks scheme and host, applies the first matching host and port rule, then
+checks header size. The standalone activity path shares the URL and header checks
+and owns its attachment cap (`chasm/lib/callback/config.go:82-149` and
+`chasm/lib/callback/validator.go:49-84 @ v1.32.0`).
 
-The standalone activity callback path calls the same `validate_callback_specs`, so it
-picks up the address policy without further change; its own attach cap
-(`crates/tokeira-chasm-activity/src/callbacks.rs:158`) is outside `v132-nexus`.
+Conformance builds read `callback.maxPerExecution` and `callback.allowedAddresses`
+through the override registry (`service/frontend/fx.go:906-912 @ v1.32.0`).
+An empty pattern is ignored. An invalid list falls back to the stock empty list
+(`chasm/lib/callback/config.go:152-178` and
+`common/dynamicconfig/collection.go:369-375 @ v1.32.0`).
+
+**Decision on parse errors.** The edge uses the Rust HTTP URI parser and reports
+its diagnostic after `invalid callback url: `. For example, a malformed authority
+in `ftp://[` produces a parse error before scheme validation. Temporal uses Go's
+`net/url` diagnostic in the same position (`chasm/lib/callback/config.go:105-111 @ v1.32.0`).
+Keeping the diagnostic tied to the parser that rejected the input avoids a second
+parser solely to reproduce another library's error wording. The edge preserves the
+distinction between a parse error and a missing host, so `https://` yields
+`invalid url: missing host`.
 
 ### Callback URL for worker handlers (Requirement 3)
 
-In `crates/tokeira-runtime/src/publisher/outbound/nexus.rs:231-260`, the worker-target
-arm sets the callback URL to `crate::nexus::SYSTEM_CALLBACK_URL` and keeps the token in
-the callback header. The comment there that justifies an http URL is replaced with the
-`1.32.0` citation. The external-target arm is unchanged.
-
-Nothing changes on the firing side: a handler workflow's callback with
-System_Callback_URL is admitted by Requirement 1.2 and fired to the local listener by
-`publisher.rs:117`. The inbound route never reads a `source` header.
+A worker receives `temporal://system` and the completion token in the
+`Temporal-Callback-Token` callback header
+(`components/nexusoperations/executors.go:124-141, 258-265 @ v1.32.0`).
+For example, a handler can attach that URL and header to a workflow under the stock
+address policy. When the workflow closes, the runtime resolves the URL to its local
+listener, which uses the token to identify the caller's scheduled operation. A
+`source` header cannot redirect delivery
+(`chasm/lib/callback/config.go:41-48` and `chasm/lib/callback/request.go:116-122 @ v1.32.0`).
 
 ### Command-time Nexus checks (Requirements 4, 6.1)
 
@@ -390,15 +398,14 @@ writes nothing; and no callback is registered.
 
 ## Remaining differences from `1.32.0`
 
-- The parse-error detail after `"invalid callback url: "` is the Rust URI parser's
-  wording, not Go's `net/url` wording. No corpus test asserts it.
 - Callbacks held for a sent update survive a reload in Tokeira (Architecture).
 
 ## Testing Strategy
 
 - Property tests (`proptest`) for Properties 1–4 and 6–7 in the edge, 8 and 11 against
   the kernel and runtime with the in-memory store, 9 and 10 in the edge.
-- Unit tests for Property 5 in the runtime's outbound publisher.
+- Property tests for Property 5 in the runtime and edge check the dispatched URL,
+  the callback header on the wire and the operation identified by the inbound handler.
 - Each property test carries `// Feature: v132-nexus, Property N: <title>`.
 - Corpus: the checkpoint tasks name the suites that must come out clean or classified
   three times.

@@ -150,6 +150,14 @@ fn failure_near(target: usize, over: bool) -> Failure {
     base(len)
 }
 
+fn assert_oversized_cause(cause: &Failure, original: &Failure) {
+    // "Oversized" uses 9 + 4 bytes and its application information uses 8
+    // of the 512 KiB warning limit (common/failure/failure.go:57-85 and
+    // service/frontend/workflow_handler.go:1299-1301,1895-1899,2021-2025 @ v1.32.0).
+    assert_eq!(cause.failure_info, original.failure_info);
+    assert_eq!(cause.message, "x".repeat(524_267));
+}
+
 fn small_failure() -> Failure {
     Failure {
         message: "ordinary".to_owned(),
@@ -537,9 +545,7 @@ async fn check_response(
                 assert!(is_server_failure(&recorded, "Failure exceeds size limit."));
                 assert_eq!(failures, vec![recorded.clone()]);
                 let cause = recorded.cause.context("the original is the cause")?;
-                assert_eq!(cause.message.len(), cause.message.chars().count());
-                assert!(cause.encoded_len() <= 512 * 1024);
-                assert!(original.message.starts_with(&cause.message));
+                assert_oversized_cause(&cause, &original);
             } else {
                 assert_eq!(recorded.message, original.message);
                 assert!(failures.is_empty());
@@ -666,8 +672,7 @@ async fn an_oversized_workflow_task_failure_is_replaced() -> Result<()> {
         if over {
             assert!(is_server_failure(&recorded, "Failure exceeds size limit."));
             let cause = recorded.cause.context("the original is the cause")?;
-            assert!(cause.encoded_len() <= 512 * 1024);
-            assert!(original.message.starts_with(&cause.message));
+            assert_oversized_cause(&cause, &original);
         } else {
             assert_eq!(recorded.message, original.message);
         }

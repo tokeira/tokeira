@@ -789,15 +789,17 @@ describe shows `sdk_name = "temporal-go"`; an activity that ran out of attempts 
      information and an activity failure wrapping a cancellation both permit one.
      Reset-workflow, child-workflow, Nexus operation and Nexus handler failures
      also permit a retry.
-8. WHEN an attempt's failure is kept while the activity retries and its encoded size
-   exceeds 4 KiB, THE attempt's failure SHALL be a server failure with the message
-   "Failure exceeds size limit." and `non_retryable` false, whose cause is the
-   failure truncated to fit; the failure of an attempt that closes the activity SHALL
-   be kept whole (`chasm/lib/activity/activity.go:1374-1378, 1396-1410`;
-   `common/dynamicconfig/constants.go:457-459`; `common/util.go:101 @ v1.32.0`).
-   - Example: attempt 1 fails with a 5 KiB application failure and a retry follows →
-     describe with `include_last_failure` returns that server failure, with the
-     truncated application failure as its cause.
+8. WHEN an attempt will retry, THE runtime SHALL keep failures up to and
+   including 4 KiB unchanged. For a larger encoded failure it SHALL keep a
+   server failure with the message `Failure exceeds size limit.` and
+   `non_retryable` false. The original failure gets the full 4 KiB as its
+   cause, following [the shared rule](../v132-lifecycle-fidelity/requirements.md#requirement-26-the-cause-of-an-oversized-failure-gets-the-full-limit).
+   An attempt that closes the activity keeps its failure whole
+   (`chasm/lib/activity/activity.go:1374-1378,1396-1410`,
+   `common/dynamicconfig/constants.go:457-462` and `common/util.go:101 @ v1.32.0`).
+   For example, when an application failure has an empty type and a 5 KiB
+   ASCII message, a describe with `include_last_failure` during retry returns
+   the server failure with 4,088 message bytes in its cause.
 9. WHEN a caller describes a standalone execution, THE response SHALL report the
    execution's approximate persisted size in `info.state_size_bytes`, including
    after close (`chasm/lib/activity/activity.go:1820-1824,1870-1874`,

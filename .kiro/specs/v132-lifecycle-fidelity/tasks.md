@@ -467,6 +467,17 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       validation and query suites keep their recorded counts.
     - _Requirements: 25.1–25.5_
 
+- [x] 7. Give the cause of an oversized failure the full limit
+  - [x] 7.1 Share the truncation rule across retries and worker replies.
+    - DONE. The server failure wraps the cause after the full budget goes to
+      its text, failure information and nested causes.
+    - _Requirements: 26.1–26.4_
+  - [x] 7.2 Test Property 28 and the admission and retry boundaries.
+    - DONE. Generated failures check retry storage and the longest UTF-8
+      prefix at each field. Examples cover nested causes, exhausted budgets,
+      standalone retries and both kinds of task failure.
+    - _Requirements: 26.1–26.4_
+
 ## Task Dependency Graph
 
 ```json
@@ -484,7 +495,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "3.10": ["3.3"], "3.11": ["3.3"], "3.12": [], "3.13": [],
   "4.1": ["1.19"], "4.2": ["4.1"], "4.3": ["4.1"], "4.4": ["4.2"], "4.5": ["4.3", "4.4"],
   "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4", "6.5"],
-  "6.1": [], "6.2": ["6.1"], "6.3": ["6.2"], "6.4": ["6.3"], "6.5": ["6.4"]
+  "6.1": [], "6.2": ["6.1"], "6.3": ["6.2"], "6.4": ["6.3"], "6.5": ["6.4"],
+  "7.1": [], "7.2": ["7.1"]
 }
 ```
 

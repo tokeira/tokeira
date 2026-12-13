@@ -1,0 +1,5 @@
+kind: fixed
+body: Oversized failures on activity retries and worker replies keep the same cause text as Temporal, with the full size limit available to the cause.
+time: 2026-12-13T12:47:30+00:00
+custom:
+    Slice: f9b88533-076a-4704-ae3a-8fafb994bcfb

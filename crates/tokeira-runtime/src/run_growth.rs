@@ -67,7 +67,7 @@ pub(crate) fn run_growth_limits() -> RunGrowthLimits {
 }
 
 /// The encoded size above which a retried activity's failure is replaced
-/// before it is stored (`run-growth-limits` criterion 2.8).
+/// before storage (`common/dynamicconfig/constants.go:457-462 @ v1.32.0`).
 pub(crate) fn stored_activity_failure_limit() -> usize {
     growth_limit(
         "limit.mutableStateActivityFailureSize.error",
@@ -83,12 +83,11 @@ pub fn retained_activity_failure(failure: Payload) -> Payload {
     stored_activity_failure(failure, stored_activity_failure_limit())
 }
 
-/// The failure a retried activity stores: the worker's, or, when its encoded
-/// size is over `limit`, a server failure `Failure exceeds size limit.` not
-/// marked non-retryable, whose cause is the worker's failure cut down so that
-/// the whole fits `limit` (`truncateRetryableActivityFailure`,
-/// mutable_state_impl.go:6587-6608 @ v1.31.0). The payload's data is the
-/// encoded `Failure`, which is what v1.31.0 measures.
+/// The payload data holds the encoded `Failure`, so its length decides whether
+/// to replace it. On retry the cause gets all of `limit`, even when the
+/// resulting server failure is larger. The caller has already decided to
+/// retry, so the server failure sets `non_retryable` to false
+/// (`service/history/workflow/mutable_state_impl.go:7111-7131 @ v1.32.0`).
 pub(crate) fn stored_activity_failure(failure: Payload, limit: usize) -> Payload {
     if failure.data.len() <= limit {
         return failure;
@@ -212,12 +211,31 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_retry_replaces_only_failures_encoded_above_four_kib() {
+        let mut failure = failure_proto::Failure {
+            message: "x".repeat(4093),
+            ..Default::default()
+        };
+        let at_limit = failure_to_payload(&failure);
+        assert_eq!(at_limit.data.len(), 4096);
+        assert_eq!(retained_activity_failure(at_limit.clone()), at_limit);
+
+        failure.message.push('x');
+        let over = failure_to_payload(&failure);
+        assert_eq!(over.data.len(), 4097);
+        let stored = payload_to_failure(&retained_activity_failure(over));
+        assert_eq!(stored.message, FAILURE_EXCEEDS_LIMIT);
+        assert_eq!(stored.cause.as_deref(), Some(&failure));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
-        // Feature: run-growth-limits, Property 4: A stored activity failure fits the limit
+        // Feature: v132-lifecycle-fidelity, Property 28
+        // Only oversized retries substitute a retryable server failure with a cause.
         #[test]
-        fn property_4_a_stored_activity_failure_fits_the_limit(failure in arb_failure()) {
+        fn a_stored_activity_failure_changes_only_over_the_limit(failure in arb_failure()) {
             let limit = limits::MUTABLE_STATE_ACTIVITY_FAILURE_SIZE_LIMIT_ERROR;
             let payload = failure_to_payload(&failure);
             prop_assert_eq!(payload.data.len(), failure.encoded_len());
@@ -225,9 +243,6 @@ mod tests {
             if failure.encoded_len() <= limit {
                 prop_assert_eq!(stored, payload);
             } else {
-                // The edge's tests check how the cause is cut down; here, the
-                // stored failure stands in for it and fits the limit.
-                prop_assert!(stored.data.len() <= limit);
                 let replaced = payload_to_failure(&stored);
                 prop_assert_eq!(replaced.message.as_str(), FAILURE_EXCEEDS_LIMIT);
                 prop_assert_eq!(
@@ -236,9 +251,10 @@ mod tests {
                         failure_proto::ServerFailureInfo { non_retryable: false }
                     ))
                 );
-                if let Some(cause) = replaced.cause {
-                    prop_assert!(failure.message.starts_with(&cause.message));
-                }
+                let cause = replaced.cause.expect("a replacement always has a cause");
+                prop_assert!(failure.source.starts_with(&cause.source));
+                prop_assert!(failure.message.starts_with(&cause.message));
+                prop_assert!(failure.stack_trace.starts_with(&cause.stack_trace));
             }
         }
     }

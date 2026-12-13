@@ -269,10 +269,12 @@ when the standalone bridge is absent.
   (`common/retrypolicy/retry_policy.go:21-63`,
   `chasm/lib/activity/activity.go:626-643` and
   `service/frontend/workflow_handler.go:1847-1853,2028-2033 @ v1.32.0`).
-- A kept attempt failure larger than 4 KiB is replaced while the activity retries, by
-  the rule workflow activities already apply (`tokeira-runtime`'s run-growth limits);
-  the failure of an attempt that closes the activity is kept whole (requirements
-  Requirement 15.8).
+- A retry gives the cause all 4 KiB when the encoded failure exceeds 4 KiB.
+  The runtime applies [the workflow activity rule](../v132-lifecycle-fidelity/requirements.md#requirement-26-the-cause-of-an-oversized-failure-gets-the-full-limit)
+  after deciding to retry. The server failure adds its own bytes. For example,
+  an empty application type and a 5 KiB ASCII message leave 4,088 message bytes
+  in the cause. A closing attempt keeps the whole failure (Requirement 15.8,
+  `chasm/lib/activity/activity.go:1374-1378,1396-1410 @ v1.32.0`).
 
 ### Paused status (Requirement 11)
 

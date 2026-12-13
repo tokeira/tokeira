@@ -27,8 +27,10 @@ pub use repository::*;
 /// (`service/frontend/namespace_handler.go:110-115 @ v1.31.0`).
 pub const DEFAULT_NAMESPACE_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 
-/// Longest namespace name, in bytes, a request may carry: the ID length limit
-/// (`common/rpc/interceptor/namespace_validator.go:124-129 @ v1.31.0`).
+/// Namespace names use the default ID limit in bytes, including names
+/// decoded from Nexus URLs (service/frontend/fx.go:676-684,
+/// common/dynamicconfig/constants.go:494-496 and
+/// common/rpc/interceptor/namespace_validator.go:131-137 @ v1.32.0).
 pub const MAX_NAMESPACE_NAME_LENGTH: usize = 1000;
 
 /// Shortest retention a request may set on a local namespace:

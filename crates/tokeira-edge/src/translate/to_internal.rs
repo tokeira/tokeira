@@ -449,12 +449,25 @@ pub fn poll_request(
     })
 }
 
+/// Translate a completion from a caller that still holds the wire token.
+/// Invalid token envelopes fail before any command reaches the runtime.
 pub fn workflow_task_completed_request(
     req: RespondWorkflowTaskCompletedRequest,
     context: &EdgeContext,
     now: OffsetDateTime,
 ) -> Result<WorkflowTaskCompletedRequest> {
     let (token, _) = crate::task_token::decode::<WorkflowTaskToken>(&req.task_token)?;
+    workflow_task_completed_with_token(req, token, context, now)
+}
+
+/// Admission owns the wire bytes for provenance and waiter lookup. The
+/// runtime must receive the same fencing token decoded from those bytes.
+pub(crate) fn workflow_task_completed_with_token(
+    req: RespondWorkflowTaskCompletedRequest,
+    token: WorkflowTaskToken,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+) -> Result<WorkflowTaskCompletedRequest> {
     let caller_identity = (!req.identity.is_empty()).then(|| req.identity.clone());
     let scope = context
         .claims

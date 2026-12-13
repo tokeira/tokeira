@@ -157,13 +157,15 @@ namespace behaviour can change without recreation.
     `UpdateNamespace` response SHALL carry an empty `bad_binaries`, not an absent one
     (`service/frontend/namespace_handler.go:198, 885 @ v1.31.0`).
 17. WHEN a request names a namespace longer than 1,000 bytes, THE admission layer SHALL
-    return `INVALID_ARGUMENT` with message `Namespace length exceeds limit.`, after
-    authorization and before the name is looked up; `RegisterNamespace` SHALL give the same
-    answer. An empty name on `RegisterNamespace` SHALL be refused next, by the admission
-    layer and before the request's own checks, with `INVALID_ARGUMENT` and message
-    `Namespace not set on request.`
-    (`common/rpc/interceptor/namespace_validator.go:34, 110-129, 273-279`;
-    `service/frontend/workflow_handler.go:451, 6676-6685 @ v1.31.0`).
+    return `INVALID_ARGUMENT` with "Namespace length exceeds limit." before authentication
+    and authorization (`service/frontend/fx.go:294-305,676-684`,
+    `common/dynamicconfig/constants.go:494-496` and
+    `common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0`).
+    For example, a `RegisterNamespace` request with a 1,001-byte name gets this error
+    even if the caller cannot register namespaces. An authorized `RegisterNamespace`
+    with an empty name SHALL return `INVALID_ARGUMENT` with "Namespace not set on request."
+    before the handler checks the registration
+    (`common/rpc/interceptor/namespace_validator.go:35,201-217,280-286 @ v1.32.0`).
 
 ### Requirement 2: DeprecateNamespace
 

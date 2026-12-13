@@ -346,7 +346,7 @@ pub struct PolledActivityTask {
 /// namespaces (tests/activity_standalone_test.go:1387-1395 @ v1.32.0). Keep
 /// the identity fields wire-compatible and Tokeira's extensions independent.
 #[derive(Debug, Clone)]
-struct ActivityTaskToken {
+pub(crate) struct ActivityTaskToken {
     stamp: i64,
     /// Server-authored release target; provenance authorizes scoped token use.
     version_target: Option<DeploymentVersionTarget>,
@@ -396,13 +396,19 @@ impl ActivityTaskToken {
         .encode_to_vec()
     }
 
-    /// Decode a wire token into the validated form. Fails `InvalidArgument` if the
-    /// bytes are not a `Task` carrying a well-formed `ChasmComponentRef` — the
-    /// `errDeserializingToken` / `malformed token` paths (`activity.go:797`).
+    /// Direct bridge callers already selected the standalone path, so an
+    /// unrecognized token is an error here.
     fn decode(bytes: &[u8]) -> EdgeResult<Self> {
-        let (task, component_ref) = Self::decode_proto(bytes)
-            .ok_or_else(|| EdgeError::BadRequest("malformed activity task token".to_owned()))?;
-        Ok(Self {
+        Self::from_worker_reply(bytes)
+            .ok_or_else(|| EdgeError::BadRequest("malformed activity task token".to_owned()))
+    }
+
+    /// Only a recognizable component reference diverts a reply from the
+    /// workflow activity codec, even when standalone execution is disabled
+    /// (service/frontend/workflow_handler.go:1445-1458 @ v1.32.0).
+    pub(crate) fn from_worker_reply(bytes: &[u8]) -> Option<Self> {
+        let (task, component_ref) = Self::decode_proto(bytes)?;
+        Some(Self {
             stamp: task.stamp,
             namespace_id: task.namespace_id,
             ref_namespace_id: component_ref.namespace_id,
@@ -429,6 +435,13 @@ impl ActivityTaskToken {
             return None;
         }
         Some((task, component_ref))
+    }
+
+    /// Only the outer namespace can fill in an omitted name
+    /// (common/rpc/interceptor/namespace_validator.go:143-150,341-352 @ v1.32.0).
+    /// The bridge checks the component's namespace independently.
+    pub(crate) fn namespace_id(&self) -> &str {
+        &self.namespace_id
     }
 
     fn check_namespace(&self, request_namespace_id: &str) -> EdgeResult<()> {
@@ -836,20 +849,22 @@ impl ActivityBridge {
         ArchetypeId(self.archetype_id)
     }
 
-    /// Whether `task_token` is one this bridge issued (a standalone-activity
-    /// token). The gRPC layer uses this to route a worker response onto the CHASM
-    /// path or fall through to the workflow-activity path — standalone and
-    /// workflow activities share the `RespondActivityTask*` RPCs. The discriminator
-    /// is a present, well-formed `component_ref` (`len(taskToken.GetComponentRef())
-    /// > 0`, `service/frontend/workflow_handler.go:1402 @ v1.31.0`).
+    /// Recognizes a standalone component reference without checking whether
+    /// its attempt is still live. Worker admission retains the decoded token
+    /// so the handler can skip this separate probe.
     pub fn owns_task_token(&self, task_token: &[u8]) -> bool {
         ActivityTaskToken::decode_proto(task_token).is_some()
     }
 
     /// Oversized heartbeats enter failure handling, where the namespace and
-    /// switch errors must precede failure validation too.
-    pub(crate) fn admit_failure_token(&self, token: &[u8], namespace_id: &str) -> EdgeResult<()> {
-        ActivityTaskToken::decode(token)?.check_namespace(namespace_id)?;
+    /// switch errors must precede failure validation too
+    /// (service/frontend/workflow_handler.go:1838-1857 @ v1.32.0).
+    pub(crate) fn admit_failure_token(
+        &self,
+        token: &ActivityTaskToken,
+        namespace_id: &str,
+    ) -> EdgeResult<()> {
+        token.check_namespace(namespace_id)?;
         self.ensure_enabled()
     }
 
@@ -1158,7 +1173,22 @@ impl ActivityBridge {
         request_namespace_id: &str,
         details: Vec<u8>,
     ) -> EdgeResult<bool> {
-        let token = ActivityTaskToken::decode(task_token)?;
+        self.record_heartbeat_decoded(
+            &ActivityTaskToken::decode(task_token)?,
+            request_namespace_id,
+            details,
+        )
+        .await
+    }
+
+    /// Return the cancellation flag from the same update that accepts the heartbeat
+    /// (chasm/lib/activity/activity.go:1714-1741 @ v1.32.0).
+    pub(crate) async fn record_heartbeat_decoded(
+        &self,
+        token: &ActivityTaskToken,
+        request_namespace_id: &str,
+        details: Vec<u8>,
+    ) -> EdgeResult<bool> {
         self.worker_update(token, request_namespace_id, |_, _| {
             ActivityEvent::Heartbeat {
                 details: details.clone(),
@@ -1359,10 +1389,26 @@ impl ActivityBridge {
         result: Vec<u8>,
         identity: String,
     ) -> EdgeResult<()> {
-        let token = ActivityTaskToken::decode(task_token)?;
-        let by_id = token.attempt == 0;
+        self.respond_activity_task_completed_decoded(
+            &ActivityTaskToken::decode(task_token)?,
+            request_namespace_id,
+            result,
+            identity,
+        )
+        .await
+    }
+
+    /// Only a by-ID reply (attempt zero) may complete an activity before pickup
+    /// (chasm/lib/activity/activity.go:590-592,2046-2054 @ v1.32.0).
+    pub(crate) async fn respond_activity_task_completed_decoded(
+        &self,
+        token: &ActivityTaskToken,
+        request_namespace_id: &str,
+        result: Vec<u8>,
+        identity: String,
+    ) -> EdgeResult<()> {
         self.worker_update(token, request_namespace_id, |_, _| {
-            if by_id {
+            if token.attempt == 0 {
                 ActivityEvent::CompletedById {
                     result: result.clone(),
                     identity: identity.clone(),
@@ -1392,7 +1438,28 @@ impl ActivityBridge {
         last_heartbeat_details: Option<Vec<u8>>,
         identity: String,
     ) -> EdgeResult<()> {
-        let token = ActivityTaskToken::decode(task_token)?;
+        self.respond_activity_task_failed_decoded(
+            &ActivityTaskToken::decode(task_token)?,
+            request_namespace_id,
+            failure,
+            failure_payload,
+            last_heartbeat_details,
+            identity,
+        )
+        .await
+    }
+
+    /// Even empty details count as a heartbeat when the field is present
+    /// (chasm/lib/activity/activity.go:629-635 @ v1.32.0).
+    pub(crate) async fn respond_activity_task_failed_decoded(
+        &self,
+        token: &ActivityTaskToken,
+        request_namespace_id: &str,
+        failure: String,
+        failure_payload: Vec<u8>,
+        last_heartbeat_details: Option<Vec<u8>>,
+        identity: String,
+    ) -> EdgeResult<()> {
         // Classify the full failure against the committed attempt before
         // truncating what a retry retains (chasm/lib/activity/activity.go:626-653,1374-1378 @ v1.32.0).
         self.worker_update(token, request_namespace_id, |state, now| {
@@ -1445,7 +1512,22 @@ impl ActivityBridge {
         request_namespace_id: &str,
         details: Vec<u8>,
     ) -> EdgeResult<()> {
-        let token = ActivityTaskToken::decode(task_token)?;
+        self.respond_activity_task_canceled_decoded(
+            &ActivityTaskToken::decode(task_token)?,
+            request_namespace_id,
+            details,
+        )
+        .await
+    }
+
+    /// Only the attempt with a pending cancellation can acknowledge it
+    /// (chasm/lib/activity/activity.go:670-675 @ v1.32.0).
+    pub(crate) async fn respond_activity_task_canceled_decoded(
+        &self,
+        token: &ActivityTaskToken,
+        request_namespace_id: &str,
+        details: Vec<u8>,
+    ) -> EdgeResult<()> {
         self.worker_update(token, request_namespace_id, |_, _| {
             ActivityEvent::Canceled {
                 details: details.clone(),
@@ -1608,12 +1690,11 @@ impl ActivityBridge {
         Ok(reference.execution_versioned_transition)
     }
 
-    // Validate the attempt on every CAS retry. A read before update cannot
-    // fence a late response if another worker fails and retries in between
-    // (chasm/lib/activity/activity.go:2040-2076 @ v1.32.0).
+    // The attempt can change after admission. Recheck the decoded token's attempt and
+    // stamp on every CAS retry (chasm/lib/activity/activity.go:2040-2076 @ v1.32.0).
     async fn worker_update(
         &self,
-        token: ActivityTaskToken,
+        token: &ActivityTaskToken,
         namespace: &str,
         event: impl Fn(&ActivityState, i64) -> ActivityEvent,
     ) -> EdgeResult<bool> {

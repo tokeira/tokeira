@@ -35,8 +35,8 @@ pub enum RouteTarget {
 
 #[async_trait]
 pub trait EdgeRouter: Send + Sync + 'static {
-    /// Whether every execution route is local. This avoids an extra admission
-    /// and state read when a task reply cannot require transport forwarding.
+    /// When every execution route is local, task replies can skip the run
+    /// read used for owner selection. Admission is required on either path.
     fn routes_locally(&self) -> bool {
         false
     }

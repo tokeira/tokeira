@@ -439,29 +439,43 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 18.4_
 
 - [ ] 6. Worker reply authorization and task tokens
-  - [ ] 6.1 Add a token step to worker preflight
-    - Decode after the name-length check and before lookup for a supplied name.
+  - [x] 6.1 Add a token step to worker preflight
+    - Check namespace name length before authentication and authorization on every
+      request. For a named reply, decode after authorization and before lookup.
       Decode first for an omitted name and use token backfill. Return the decoded
       token with the admitted context. Cover both activity token kinds, workflow,
-      query and Nexus tokens. Preserve ordinary preflight for polls and other calls.
+      query and Nexus tokens.
     - _Requirements: 25.1, 25.2, 25.3_
-  - [ ] 6.2 Admit each reply once
+    - DONE. `namespace_length_precedes_authentication_and_authorization` and
+      `overlong_namespace_precedes_nexus_authorization` cover the byte limit.
+      `worker_reply_skips_decoder_on_denial_or_excessive_name_length` and
+      `worker_reply_admission_order` pin the decoder's position and token backfill.
+  - [x] 6.2 Admit each reply once
     - Pass one request-local admission through the seven activity, workflow and
       query gRPC paths. Bind context, effective namespace, decoded token and
       checked provenance to the original bytes and action. Keep public methods
       taking headers as wrappers for direct callers. Apply the same preflight
       order to both Nexus replies.
     - _Requirements: 25.1, 25.2, 25.3, 25.5_
-  - [ ] 6.3 Reuse admission for routing and oversized replies
+    - DONE. `direct_and_forwarded_replies_require_their_own_admission` and
+      `nexus_operation_token_follows_decoding_and_precedes_task_field_checks`
+      cover direct callers, forwarded requests and Nexus validation.
+  - [x] 6.3 Reuse admission for routing and oversized replies
     - Reuse the decision for owner selection and local fallback. Keep the remote
       owner's independent check. Convert an oversized heartbeat, completion or
       cancellation only after admitting the original API.
     - _Requirements: 25.4, 25.5_
-  - [ ] 6.4 Property test for Property 27 — worker reply admission order
+    - DONE. `workflow_reply_local_fallback_reuses_admission`,
+      `property_9_query_update_and_reply_routing` and
+      `oversized_activity_replies_keep_the_original_api` count decisions on
+      local, forwarded and converted replies.
+  - [x] 6.4 Property test for Property 27 — worker reply admission order
     - Generate all nine reply types with an authorizer that counts, records the
       API and allows or denies. Check the first error and calls per node across
       routing, fallback and oversized replies.
     - _Requirements: 25.1–25.5_
+    - DONE. `worker_reply_admission_order` checks the first error, API and
+      authorization count for all nine replies with both policy outcomes.
   - [ ] 6.5 Checkpoint
     - Verify the bar passes and the standalone, parity, activity, Nexus
       validation and query suites keep their recorded counts.

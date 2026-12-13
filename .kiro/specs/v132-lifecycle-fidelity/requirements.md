@@ -1299,19 +1299,17 @@ and `RespondNexusTaskFailed`
 
 #### Acceptance Criteria
 
-1. WHEN a reply names its namespace, THE edge SHALL authenticate and authorize
-   the caller, check the name length, read the task token and resolve the named
-   namespace in that order. Temporal checks the length before authorization and
-   reads the token before resolving the request namespace during state validation
-   (`service/frontend/fx.go:294-305` and
-   `common/rpc/interceptor/namespace_validator.go:111-137,202-217,233-257 @ v1.32.0`).
-   Tokeira checks length after authorization so a denied caller learns nothing
-   about the name. For example, a denied `RespondActivityTaskCompleted` naming
-   `payments` gets `PERMISSION_DENIED` even with unreadable bytes. An allowed
-   caller gets `INVALID_ARGUMENT` with "Error deserializing task token." for those
-   bytes or "Task token not set on request." for an empty token, even if
-   `payments` does not exist
-   (`common/rpc/interceptor/namespace_validator.go:38-40,324-353 @ v1.32.0`).
+1. WHEN a reply names its namespace, THE edge SHALL check the name length,
+   authenticate and authorize the caller, read the task token and resolve the
+   named namespace in that order (`service/frontend/fx.go:294-305` and
+   `common/rpc/interceptor/namespace_validator.go:37-40,111-137,202-217,233-257 @ v1.32.0`).
+   For example, a `RespondActivityTaskCompleted` with a 1,001-byte name gets
+   `INVALID_ARGUMENT` with "Namespace length exceeds limit." without calling
+   the authorizer. With the name `payments`, a denied caller gets
+   `PERMISSION_DENIED` even with unreadable bytes. An allowed caller gets
+   `INVALID_ARGUMENT` with "Error deserializing task token." for those bytes
+   or "Task token not set on request." for an empty token, even if `payments`
+   does not exist (`common/rpc/interceptor/namespace_validator.go:324-353 @ v1.32.0`).
 2. WHEN the namespace is empty, THE edge SHALL read the token first and authorize
    against the namespace it identifies. An empty or unreadable token fails before
    authorization (`common/rpc/interceptor/namespace_validator.go:111-155,324-353 @ v1.32.0`).

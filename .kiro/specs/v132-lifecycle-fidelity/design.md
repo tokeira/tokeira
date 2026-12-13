@@ -79,13 +79,13 @@ Codex slice.
   `internal/protojson/json/encode.go:91-98` in go.temporal.io/api v1.63.5).
   The [HTTP gateway](../edge-http-api-gateway/design.md) keeps that payload
   canonical so the response is valid JSON and retains every metadata byte.
-- **Worker reply authorization.** Temporal checks namespace length before
-  authorization and can use the token namespace after a failed name lookup
-  (`service/frontend/fx.go:294-305` and
-  `common/rpc/interceptor/namespace_validator.go:111-137,233-257,355-364 @ v1.32.0`).
-  Tokeira authorizes a supplied name first and refuses an unknown name. This
-  hides validation details from denied callers and confines the action to the
-  authorized namespace.
+- **Worker reply authorization.** Tokeira refuses an unknown supplied name so
+  the reply can act only in the namespace the caller was authorized to use.
+  Temporal authorizes the supplied name and uses the token namespace if the
+  name lookup fails (`common/authorization/interceptor.go:160-174` and
+  `common/rpc/interceptor/namespace_validator.go:233-257,355-364 @ v1.32.0`).
+  For example, an allowed completion naming an unknown `billing` with a valid
+  `payments` token gets `NOT_FOUND` for `billing` in Tokeira.
 
 ## Architecture
 
@@ -605,14 +605,25 @@ basics after the fork's synchronized read; Ledger rows.
 
 ### Worker reply admission
 
-One request-local value carries admission through a reply. A worker variant of
-`begin_worker_preflight` in `interceptors.rs` runs a synchronous decoder after
-the name-length check in `begin_with_worker_target` and before namespace lookup.
-With no name, decode first and use `begin_worker_with_task_token_backfill`.
-Keep the poll and ordinary request paths unchanged. Use the workflow and standalone
-activity token decoders, the query waiter key and the Nexus decoder for their
-respective replies. Requirement 25 specifies how Tokeira applies the interceptor
-sequence in `service/frontend/fx.go:294-305 @ v1.32.0`.
+Every request that names a namespace checks the name's byte length before
+authentication and authorization. For example, a heartbeat with a 1,001-byte
+name gets `INVALID_ARGUMENT` with "Namespace length exceeds limit." even if
+the caller lacks permission to send heartbeats. The gRPC and HTTP APIs share
+this check in `begin_with_worker_target`. The admin call `DescribeMutableState`
+checks the request field separately because its authorization is cluster-wide.
+Nexus HTTP checks the decoded name against the same limit before authenticating
+the caller
+(`service/frontend/fx.go:294-305,676-684,1064-1071`,
+`common/dynamicconfig/constants.go:494-496`,
+`common/rpc/interceptor/namespace_validator.go:37,111-137` and
+`service/frontend/nexus_operation_http_handler.go:131-143 @ v1.32.0`).
+
+For a named reply, `begin_worker_reply` runs the token decoder after authorization
+and before namespace lookup. For an omitted name it decodes first and uses
+`begin_worker_with_task_token_backfill` to find the name to check and authorize
+(`common/rpc/interceptor/namespace_validator.go:111-200,233-257,324-353 @ v1.32.0`).
+Activity replies use the workflow or standalone activity decoder. Query replies
+use the query waiter key and Nexus replies use the Nexus decoder.
 
 Bind the admitted context, effective namespace, decoded token and checked scoped
 provenance to the original action and token bytes. The seven activity, workflow
@@ -962,10 +973,11 @@ Signal-with-start recognises only the run it is itself creating.
 
 *For any* of the nine replies, a named, omitted, unknown or overlong namespace,
 an empty, unreadable or valid token and an allowing or denying authorizer, the
-first error follows Requirement 25, including the length check after authorization
-and the refusal of an unknown name. Each node authorizes the original API at
-most once, including after routing, local fallback and conversion to failure.
-An omitted namespace and an empty or unreadable token yield no authorization call.
+first error follows Requirement 25. The length check precedes authentication
+and authorization. An overlong name skips both, as does an omitted name
+with an empty or unreadable token. An unknown supplied name is refused.
+Each node authorizes the original API at most once, including after routing,
+local fallback and conversion to failure.
 
 **Validates: Requirements 25.1–25.5**
 

@@ -73,7 +73,7 @@ use uuid::Uuid;
 
 use crate::{
     batch_engine::{resolve_reset_target_from_history, run_batch_operation},
-    chasm_activity::{ActivityBridge, PolledActivityTask},
+    chasm_activity::{ActivityBridge, ActivityTaskToken as StandaloneToken, PolledActivityTask},
     errors::{EdgeError, EdgeResult, NAMESPACE_STATES_DEFAULT},
     grpc::tracing_interceptor,
     history_wait::HistoryWaitRegistry,
@@ -1515,6 +1515,61 @@ pub struct WorkflowService {
 
 const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
 
+/// One node's admission of the original wire bytes. Routing may borrow it,
+/// but only local handling or forwarding can consume it. In particular, a
+/// translated DTO cannot replace the token used for provenance or delivery.
+pub(crate) struct WorkerReply<T> {
+    action: Action,
+    bytes: Vec<u8>,
+    token: T,
+    token_namespace_id: Option<tokeira_types::NamespaceId>,
+    context: EdgeContext,
+    namespace: String,
+    provenance: Option<[u8; 32]>,
+}
+
+impl<T> WorkerReply<T> {
+    fn require_action(&self, action: Action) -> EdgeResult<()> {
+        if self.action != action {
+            return Err(EdgeError::Internal(
+                "Worker reply admission does not match API".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl WorkerReply<tokeira_types::WorkflowTaskToken> {
+    /// Only the original token crosses the peer boundary. The owner must
+    /// authenticate the forwarded request with its own policy.
+    pub(crate) fn into_task_token(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// The component reference selects the bridge even if its feature switch
+/// rejects execution. Falling through to the JSON codec would hide that error.
+pub(crate) enum ActivityReplyToken<'a> {
+    Workflow(ActivityTaskToken),
+    Standalone(&'a ActivityBridge, StandaloneToken),
+}
+
+impl WorkerReply<ActivityReplyToken<'_>> {
+    /// The admitted namespace also covers callers that omitted the name.
+    pub(crate) fn standalone(
+        &self,
+    ) -> EdgeResult<Option<(&ActivityBridge, &StandaloneToken, String)>> {
+        match &self.token {
+            ActivityReplyToken::Workflow(_) => Ok(None),
+            ActivityReplyToken::Standalone(bridge, token) => Ok(Some((
+                bridge,
+                token,
+                self.context.namespace_id()?.0.to_string(),
+            ))),
+        }
+    }
+}
+
 fn validate_nexus_task_token(context: &EdgeContext, token: &NexusTaskToken) -> EdgeResult<()> {
     if token.task_queue.is_empty() || token.task_id.is_empty() {
         return Err(EdgeError::BadRequest("Invalid TaskToken.".to_string()));
@@ -1534,9 +1589,6 @@ fn validate_nexus_task_token(context: &EdgeContext, token: &NexusTaskToken) -> E
 // The namespace interceptor distinguishes missing bytes from unreadable ones
 // independently of the codec, including the separate query token format
 // (common/rpc/interceptor/namespace_validator.go:38-40,324-353 @ v1.32.0).
-// Temporal authorizes a request that names its namespace before reading the
-// token (service/frontend/fx.go:294-305 and common/rpc/interceptor/namespace_validator.go:202-257
-// @ v1.32.0), and only the Nexus replies follow that order here.
 fn decode_worker_task_token<T>(
     task_token: &[u8],
     decode: impl FnOnce(&[u8]) -> Option<T>,
@@ -1556,14 +1608,14 @@ fn decode_nexus_task_token(task_token: &[u8]) -> EdgeResult<NexusTaskToken> {
 
 /// Accept both legacy and namespaced tokens. Namespace authorization still
 /// needs the original bytes for scoped worker provenance.
-pub(crate) fn decode_json_task_token<T: DeserializeOwned>(
+fn decode_json_task_token<T: DeserializeOwned>(
     task_token: &[u8],
 ) -> EdgeResult<(T, Option<tokeira_types::NamespaceId>)> {
     decode_worker_task_token(task_token, |bytes| crate::task_token::decode(bytes).ok())
 }
 
 /// A legacy query reply names its namespace in the pending waiter's key.
-pub(crate) fn query_task_namespace_id(task_token: &[u8]) -> EdgeResult<tokeira_types::NamespaceId> {
+fn query_task_namespace_id(task_token: &[u8]) -> EdgeResult<tokeira_types::NamespaceId> {
     decode_worker_task_token(task_token, |bytes| {
         let namespace = std::str::from_utf8(bytes)
             .ok()?
@@ -2253,18 +2305,6 @@ impl WorkflowService {
         .await
     }
 
-    /// Enforce the same scoped token provenance as workflow-backed activities.
-    /// Unscoped callers retain the existing token-validation path.
-    pub(crate) async fn authorize_standalone_task_token(
-        &self,
-        context: &EdgeContext,
-        action: Action,
-        token: &[u8],
-    ) -> EdgeResult<Option<[u8; 32]>> {
-        self.authorize_scoped_task_token(context, action, token)
-            .await
-    }
-
     async fn register_scoped_task_provenance(
         &self,
         context: &EdgeContext,
@@ -2647,69 +2687,124 @@ impl WorkflowService {
             .map_err(EdgeError::BadRequest)
     }
 
-    async fn admit_json_task_token<T: DeserializeOwned>(
-        &self,
-        headers: &HeaderMap,
-        request_namespace: &str,
-        task_token: &[u8],
-        action: Action,
-    ) -> EdgeResult<(
-        T,
-        Option<tokeira_types::NamespaceId>,
-        EdgeContext,
-        String,
-        Option<[u8; 32]>,
-    )> {
-        let (token, token_namespace_id) = decode_json_task_token(task_token)?;
-        if request_namespace.is_empty() {
-            let (context, namespace) = self
-                .interceptors
-                .begin_worker_with_task_token_backfill(headers, token_namespace_id, action)
-                .await?;
-            let provenance = self
-                .authorize_scoped_task_token(&context, action, task_token)
-                .await?;
-            Ok((token, token_namespace_id, context, namespace, provenance))
-        } else {
-            // Only an authorized caller may learn that the token names a
-            // different namespace (service/frontend/fx.go:294-305 @ v1.32.0).
-            let context = self
-                .interceptors
-                .begin_worker_preflight(headers, Some(request_namespace), action, false)
-                .await?;
-            crate::interceptors::validate_task_token_namespace(&context, token_namespace_id)?;
-            let provenance = self
-                .authorize_scoped_task_token(&context, action, task_token)
-                .await?;
-            Ok((
-                token,
-                token_namespace_id,
-                context,
-                request_namespace.to_owned(),
-                provenance,
-            ))
-        }
-    }
-
-    /// Authenticate a workflow-task reply before choosing its execution owner.
-    /// This performs no waiter or workflow mutation: the owner must process the
-    /// original request so update hydration and buffered query replies use the
-    /// same registries that supplied the task's attachments.
-    pub(crate) async fn workflow_task_reply_route(
+    async fn admit_task_reply<T>(
         &self,
         headers: &HeaderMap,
         namespace: &str,
-        task_token: &[u8],
+        bytes: Vec<u8>,
         action: Action,
+        decode: impl FnOnce(&[u8]) -> EdgeResult<(T, Option<tokeira_types::NamespaceId>)>,
+    ) -> EdgeResult<WorkerReply<T>> {
+        let (context, namespace, (token, token_namespace_id)) = self
+            .interceptors
+            .begin_worker_reply(
+                headers,
+                namespace,
+                action,
+                || decode(&bytes),
+                |(_, id)| Ok(*id),
+            )
+            .await?;
+        crate::interceptors::validate_task_token_namespace(&context, token_namespace_id)?;
+        // Scoped credentials also need an exact resource decision. Keep it
+        // with the admission so a route lookup cannot repeat the store read.
+        let provenance = self
+            .authorize_scoped_task_token(&context, action, &bytes)
+            .await?;
+        Ok(WorkerReply {
+            action,
+            bytes,
+            token,
+            token_namespace_id,
+            context,
+            namespace,
+            provenance,
+        })
+    }
+
+    /// Admit before translation so both forwarding and local waiter delivery
+    /// use the exact bytes whose provenance the caller proved.
+    pub(crate) async fn admit_workflow_reply(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        bytes: Vec<u8>,
+        action: Action,
+    ) -> EdgeResult<WorkerReply<tokeira_types::WorkflowTaskToken>> {
+        self.admit_task_reply(headers, namespace, bytes, action, decode_json_task_token)
+            .await
+    }
+
+    /// Legacy query keys are also the opaque keys of the pending waiters.
+    pub(crate) async fn admit_query_reply(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        bytes: Vec<u8>,
+    ) -> EdgeResult<WorkerReply<tokeira_types::NamespaceId>> {
+        self.admit_task_reply(
+            headers,
+            namespace,
+            bytes,
+            Action::RespondQueryTaskCompleted,
+            |bytes| {
+                let id = query_task_namespace_id(bytes)?;
+                Ok((id, Some(id)))
+            },
+        )
+        .await
+    }
+
+    /// Bridge recognition itself reads the token, so it belongs inside the
+    /// same preflight step as the workflow decoder.
+    pub(crate) async fn admit_activity_reply<'a>(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        bytes: Vec<u8>,
+        action: Action,
+        bridge: Option<&'a ActivityBridge>,
+    ) -> EdgeResult<WorkerReply<ActivityReplyToken<'a>>> {
+        self.admit_task_reply(headers, namespace, bytes, action, |bytes| {
+            if let Some(bridge) = bridge
+                && let Some(token) = StandaloneToken::from_worker_reply(bytes)
+            {
+                // For a supplied name the bridge checks the outer ID exactly
+                // as issued, separately from the component reference.
+                let id = if namespace.is_empty() {
+                    Some(
+                        Uuid::parse_str(token.namespace_id())
+                            .map(tokeira_types::NamespaceId)
+                            .map_err(|_| EdgeError::BadRequest("Invalid TaskToken.".into()))?,
+                    )
+                } else {
+                    None
+                };
+                return Ok((ActivityReplyToken::Standalone(bridge, token), id));
+            }
+            let (token, id) = decode_json_task_token(bytes)?;
+            Ok((ActivityReplyToken::Workflow(token), id))
+        })
+        .await
+    }
+
+    /// A standalone transition consumes the original scoped grant only on
+    /// success, including when a payload limit changed the recorded outcome.
+    pub(crate) async fn finish_standalone_reply(&self, reply: WorkerReply<ActivityReplyToken<'_>>) {
+        self.delete_consumed_task_provenance(reply.provenance, reply.action)
+            .await;
+    }
+
+    /// Owner selection cannot consume admission. A missing run or a local
+    /// owner leaves the same decision available for the local handler.
+    pub(crate) async fn workflow_task_reply_route(
+        &self,
+        reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
     ) -> EdgeResult<crate::RouteTarget> {
         if self.router.routes_locally() {
             return Ok(crate::RouteTarget::Local);
         }
-        let (token, _, context, _, _) = self
-            .admit_json_task_token::<tokeira_types::WorkflowTaskToken>(
-                headers, namespace, task_token, action,
-            )
-            .await?;
+        let WorkerReply { token, context, .. } = reply;
         let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
             // Leave the existing handler responsible for its missing-task reply.
             return Ok(crate::RouteTarget::Local);
@@ -2725,21 +2820,41 @@ impl WorkflowService {
 
     async fn validate_legacy_task_namespace(
         &self,
-        effective_namespace: &str,
+        context: &EdgeContext,
         token_namespace_id: Option<tokeira_types::NamespaceId>,
         run_key: RunKey,
     ) -> EdgeResult<()> {
+        // A legacy envelope lacks the ID to compare during preflight. Fence
+        // the run against the admitted ID, since resolving the name again
+        // could select a different namespace after deletion and recreation.
         if token_namespace_id.is_none()
-            && !effective_namespace.is_empty()
-            && let LoadedRun::Existing(state) =
-                self.repo.load_run(run_key).await.map_err(EdgeError::from)?
+            && let Some(namespace) = &context.namespace
+            && let LoadedRun::Existing(state) = self.repo.load_run(run_key).await?
         {
             validate_authoritative_task_namespace(
-                Some(self.resolve_namespace_id(effective_namespace).await?),
+                Some(namespace.namespace_id),
                 state.namespace_id,
             )?;
         }
         Ok(())
+    }
+
+    async fn workflow_activity_reply(
+        &self,
+        reply: WorkerReply<ActivityReplyToken<'_>>,
+    ) -> EdgeResult<(ActivityTaskToken, EdgeContext, Option<[u8; 32]>)> {
+        let ActivityReplyToken::Workflow(token) = reply.token else {
+            return Err(EdgeError::Internal(
+                "Standalone reply reached workflow activity handler".into(),
+            ));
+        };
+        self.validate_legacy_task_namespace(
+            &reply.context,
+            reply.token_namespace_id,
+            token.run_key,
+        )
+        .await?;
+        Ok((token, reply.context, reply.provenance))
     }
 
     async fn admit_nexus_task_token(
@@ -2748,33 +2863,34 @@ impl WorkflowService {
         request_namespace: &str,
         task_token: &[u8],
         action: Action,
-    ) -> EdgeResult<(NexusTaskToken, EdgeContext, String, Option<[u8; 32]>)> {
-        if request_namespace.is_empty() {
-            let token = decode_nexus_task_token(task_token)?;
-            let namespace_id = Uuid::parse_str(&token.namespace_id)
-                .map(tokeira_types::NamespaceId)
-                .map_err(|_| EdgeError::BadRequest("Invalid TaskToken.".to_owned()))?;
-            let (context, namespace) = self
-                .interceptors
-                .begin_worker_with_task_token_backfill(headers, Some(namespace_id), action)
-                .await?;
-            let provenance = self
-                .authorize_scoped_task_token(&context, action, task_token)
-                .await?;
-            validate_nexus_task_token(&context, &token)?;
-            Ok((token, context, namespace, provenance))
-        } else {
-            let context = self
-                .interceptors
-                .begin_worker_preflight(headers, Some(request_namespace), action, false)
-                .await?;
-            let token = decode_nexus_task_token(task_token)?;
-            validate_nexus_task_token(&context, &token)?;
-            let provenance = self
-                .authorize_scoped_task_token(&context, action, task_token)
-                .await?;
-            Ok((token, context, request_namespace.to_owned(), provenance))
+        response: Option<&tokeira_proto::public::temporal::api::nexus::v1::Response>,
+    ) -> EdgeResult<(NexusTaskToken, String, Option<[u8; 32]>)> {
+        let (context, namespace, token) = self
+            .interceptors
+            .begin_worker_reply(
+                headers,
+                request_namespace,
+                action,
+                || decode_nexus_task_token(task_token),
+                |token| {
+                    Uuid::parse_str(&token.namespace_id)
+                        .map(|id| Some(tokeira_types::NamespaceId(id)))
+                        .map_err(|_| EdgeError::BadRequest("Invalid TaskToken.".to_owned()))
+                },
+            )
+            .await?;
+        // The interceptor needs readable bytes before the completion handler
+        // checks the operation token. Task fields are a later handler check
+        // (common/rpc/interceptor/namespace_validator.go:324-353 and
+        // service/frontend/workflow_handler.go:6388-6413,6455-6466 @ v1.32.0).
+        if let Some(response) = response {
+            validate_nexus_completed_response_token(response)?;
         }
+        validate_nexus_task_token(&context, &token)?;
+        let provenance = self
+            .authorize_scoped_task_token(&context, action, task_token)
+            .await?;
+        Ok((token, namespace, provenance))
     }
 
     pub async fn poll_nexus_task_queue(
@@ -3042,45 +3158,10 @@ impl WorkflowService {
             None,
             async move {
                 let response = req.response.unwrap_or_default();
-                let (token, provenance) = if req.namespace.is_empty() {
-                    // Namespace back-fill is an earlier interceptor than auth;
-                    // decoding therefore precedes handler-level operation-token
-                    // validation on the omitted-name branch.
-                    let (token, _ctx, effective_namespace, provenance) = self
-                        .admit_nexus_task_token(
-                            headers,
-                            &req.namespace,
-                            &req.task_token,
-                            Action::RespondNexusTaskCompleted,
-                        )
-                        .await?;
-                    req.namespace = effective_namespace;
-                    validate_nexus_completed_response_token(&response)?;
-                    (token, provenance)
-                } else {
-                    let context = self
-                        .interceptors
-                        .begin_worker_preflight(
-                            headers,
-                            Some(&req.namespace),
-                            Action::RespondNexusTaskCompleted,
-                            false,
-                        )
-                        .await?;
-                    // Preserve the Nexus handler's operation-token check before
-                    // its task-token decode (service/frontend/workflow_handler.go:6388-6413 @ v1.32.0).
-                    validate_nexus_completed_response_token(&response)?;
-                    let token = decode_nexus_task_token(&req.task_token)?;
-                    validate_nexus_task_token(&context, &token)?;
-                    let provenance = self
-                        .authorize_scoped_task_token(
-                            &context,
-                            Action::RespondNexusTaskCompleted,
-                            &req.task_token,
-                        )
-                        .await?;
-                    (token, provenance)
-                };
+                let (token, namespace, provenance) = self.admit_nexus_task_token(
+                    headers, &req.namespace, &req.task_token, Action::RespondNexusTaskCompleted, Some(&response),
+                ).await?;
+                req.namespace = namespace;
                 // v1.31.0 validates operation-error JSON only after the task token
                 // has been decoded and namespace-fenced, but before consuming its
                 // delivery correlation (`workflow_handler.go:6058-6077 @ v1.31.0`).
@@ -3282,12 +3363,13 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let (token, _ctx, effective_namespace, provenance) = self
+                let (token, effective_namespace, provenance) = self
                     .admit_nexus_task_token(
                         headers,
                         &req.namespace,
                         &req.task_token,
                         Action::RespondNexusTaskFailed,
+                        None,
                     )
                     .await?;
                 req.namespace = effective_namespace;
@@ -5763,34 +5845,42 @@ impl WorkflowService {
         headers: &HeaderMap,
         mut req: RespondWorkflowTaskCompletedRequest,
     ) -> EdgeResult<RespondWorkflowTaskCompletedResponse> {
+        let reply = self
+            .admit_workflow_reply(
+                headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RespondWorkflowTaskCompleted,
+            )
+            .await?;
+        self.respond_workflow_task_completed_admitted(headers, reply, req)
+            .await
+    }
+
+    /// Owner-local waiter delivery and cross-namespace checks use the original admitted caller.
+    pub(crate) async fn respond_workflow_task_completed_admitted(
+        &self,
+        headers: &HeaderMap,
+        reply: WorkerReply<tokeira_types::WorkflowTaskToken>,
+        mut req: RespondWorkflowTaskCompletedRequest,
+    ) -> EdgeResult<RespondWorkflowTaskCompletedResponse> {
         self.observe_edge_call(
             headers,
             "respond_workflow_task_completed",
             None,
             None,
             async move {
-                let (task_token, token_namespace_id, context, namespace, provenance) = self
-                    .admit_json_task_token::<tokeira_types::WorkflowTaskToken>(
-                        headers,
-                        &req.namespace,
-                        &req.task_token,
-                        Action::RespondWorkflowTaskCompleted,
-                    )
-                    .await?;
+                reply.require_action(Action::RespondWorkflowTaskCompleted)?;
+                self.validate_legacy_task_namespace(&reply.context, reply.token_namespace_id, reply.token.run_key).await?;
+                let WorkerReply {
+                    token: task_token,
+                    bytes,
+                    context,
+                    namespace,
+                    provenance,
+                    ..
+                } = reply;
                 req.namespace = namespace;
-                if token_namespace_id.is_none()
-                    && !req.namespace.is_empty()
-                    && let tokeira_kernel::LoadedRun::Existing(state) = self
-                        .repo
-                        .load_run(task_token.run_key)
-                        .await
-                        .map_err(EdgeError::from)?
-                {
-                    validate_authoritative_task_namespace(
-                        context.namespace.as_ref().map(|ns| ns.namespace_id),
-                        state.namespace_id,
-                    )?;
-                }
                 let namespace_id = match context.namespace.as_ref() {
                     Some(_) => resolved_namespace_id(&context, &req.namespace)?,
                     None => match self
@@ -5864,7 +5954,7 @@ impl WorkflowService {
                 let query_only = task_token.logical_seq.0 == 0;
 
                 for (query_id, result) in &req.query_results {
-                    if let Some(sender) = self.pending_queries.take(&req.task_token, query_id).await
+                    if let Some(sender) = self.pending_queries.take(&bytes, query_id).await
                     {
                         let _ = sender.send(match result {
                             QueryResultDto::Answered { result } => QueryResult::Completed {
@@ -6016,7 +6106,9 @@ impl WorkflowService {
                     )
                 };
 
-                let internal = to_internal::workflow_task_completed_request(req, &context, self.clock().now())
+                let internal = to_internal::workflow_task_completed_with_token(
+                    req, task_token, &context, self.clock().now(),
+                )
                     .map_err(EdgeError::from)?;
                 let run_key = internal.token.run_key;
                 let mut outcome = self
@@ -6134,11 +6226,26 @@ impl WorkflowService {
         .await
     }
 
+    /// Direct callers supply the original headers and token for admission.
     pub async fn respond_query_task_completed(
         &self,
         headers: &HeaderMap,
         namespace: String,
         task_token: Vec<u8>,
+        result: QueryResult,
+    ) -> EdgeResult<()> {
+        let reply = self
+            .admit_query_reply(headers, &namespace, task_token)
+            .await?;
+        self.respond_query_task_completed_admitted(headers, reply, result)
+            .await
+    }
+
+    /// Deliver only to the waiter keyed by the admitted bytes.
+    pub(crate) async fn respond_query_task_completed_admitted(
+        &self,
+        headers: &HeaderMap,
+        reply: WorkerReply<tokeira_types::NamespaceId>,
         result: QueryResult,
     ) -> EdgeResult<()> {
         self.observe_edge_call(
@@ -6147,40 +6254,12 @@ impl WorkflowService {
             None,
             None,
             async move {
-                let token_namespace_id = query_task_namespace_id(&task_token)?;
-                let context = if namespace.is_empty() {
-                    self.interceptors
-                        .begin_worker_with_task_token_backfill(
-                            headers,
-                            Some(token_namespace_id),
-                            Action::RespondQueryTaskCompleted,
-                        )
-                        .await?
-                        .0
-                } else {
-                    let context = self
-                        .interceptors
-                        .begin_worker_preflight(
-                            headers,
-                            Some(&namespace),
-                            Action::RespondQueryTaskCompleted,
-                            false,
-                        )
-                        .await?;
-                    crate::interceptors::validate_task_token_namespace(
-                        &context,
-                        Some(token_namespace_id),
-                    )?;
-                    context
-                };
-                let provenance = self
-                    .authorize_scoped_task_token(
-                        &context,
-                        Action::RespondQueryTaskCompleted,
-                        &task_token,
-                    )
-                    .await?;
-
+                reply.require_action(Action::RespondQueryTaskCompleted)?;
+                let WorkerReply {
+                    bytes: task_token,
+                    provenance,
+                    ..
+                } = reply;
                 if let Some(sender) = self
                     .pending_queries
                     .take(&task_token, LEGACY_QUERY_ID)
@@ -8219,9 +8298,30 @@ impl WorkflowService {
         .await
     }
 
+    /// Direct callers supply the original headers and token for admission.
     pub async fn respond_activity_task_completed(
         &self,
         headers: &HeaderMap,
+        mut req: RespondActivityTaskCompletedRequest,
+    ) -> EdgeResult<RespondActivityTaskCompletedResponse> {
+        let reply = self
+            .admit_activity_reply(
+                headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RespondActivityTaskCompleted,
+                None,
+            )
+            .await?;
+        self.respond_activity_task_completed_admitted(headers, reply, req)
+            .await
+    }
+
+    /// Apply the admitted completion after the wire result has passed size checks.
+    pub(crate) async fn respond_activity_task_completed_admitted(
+        &self,
+        headers: &HeaderMap,
+        reply: WorkerReply<ActivityReplyToken<'_>>,
         req: RespondActivityTaskCompletedRequest,
     ) -> EdgeResult<RespondActivityTaskCompletedResponse> {
         self.observe_edge_call(
@@ -8230,21 +8330,9 @@ impl WorkflowService {
             None,
             None,
             async move {
-                let (token, token_namespace_id, ctx, effective_namespace, provenance) = self
-                    .admit_json_task_token::<ActivityTaskToken>(
-                        headers,
-                        &req.namespace,
-                        &req.task_token,
-                        Action::RespondActivityTaskCompleted,
-                    )
-                    .await?;
-                self.validate_legacy_task_namespace(
-                    &effective_namespace,
-                    token_namespace_id,
-                    token.run_key,
-                )
-                .await?;
-                // service/frontend/workflow_handler.go:1599-1601 @ v1.31.0.
+                reply.require_action(Action::RespondActivityTaskCompleted)?;
+                let (token, ctx, provenance) = self.workflow_activity_reply(reply).await?;
+                // service/frontend/workflow_handler.go:1656-1658 @ v1.32.0.
                 check_worker_identity(&req.identity)?;
                 let request =
                     activity_control_request_context(&ctx, &req.identity, ctx.received_at);
@@ -8275,9 +8363,30 @@ impl WorkflowService {
         .await
     }
 
+    /// Direct callers supply the original headers and token for admission.
     pub async fn respond_activity_task_failed(
         &self,
         headers: &HeaderMap,
+        mut req: RespondActivityTaskFailedRequest,
+    ) -> EdgeResult<RespondActivityTaskFailedResponse> {
+        let reply = self
+            .admit_activity_reply(
+                headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RespondActivityTaskFailed,
+                None,
+            )
+            .await?;
+        self.respond_activity_task_failed_admitted(headers, reply, req)
+            .await
+    }
+
+    /// A server failure synthesized for an oversized reply retains the original API and provenance.
+    pub(crate) async fn respond_activity_task_failed_admitted(
+        &self,
+        headers: &HeaderMap,
+        reply: WorkerReply<ActivityReplyToken<'_>>,
         req: RespondActivityTaskFailedRequest,
     ) -> EdgeResult<RespondActivityTaskFailedResponse> {
         self.observe_edge_call(
@@ -8286,23 +8395,11 @@ impl WorkflowService {
             None,
             None,
             async move {
-                let (token, token_namespace_id, ctx, effective_namespace, provenance) = self
-                    .admit_json_task_token::<ActivityTaskToken>(
-                        headers,
-                        &req.namespace,
-                        &req.task_token,
-                        Action::RespondActivityTaskFailed,
-                    )
-                    .await?;
-                self.validate_legacy_task_namespace(
-                    &effective_namespace,
-                    token_namespace_id,
-                    token.run_key,
-                )
-                .await?;
+                let action = reply.action;
+                let (token, ctx, provenance) = self.workflow_activity_reply(reply).await?;
                 // A failure that is present must be an application failure,
                 // then the identity's length
-                // (service/frontend/workflow_handler.go:1791-1797 @ v1.31.0).
+                // (service/frontend/workflow_handler.go:1851-1857 @ v1.32.0).
                 if req.non_application_failure {
                     return Err(EdgeError::BadRequest(
                         crate::grpc::translate::FAILURE_MUST_HAVE_APPLICATION_FAILURE_INFO
@@ -8323,7 +8420,7 @@ impl WorkflowService {
                     )
                     .await
                     .map_err(EdgeError::from)?;
-                self.delete_consumed_task_provenance(provenance, Action::RespondActivityTaskFailed)
+                self.delete_consumed_task_provenance(provenance, action)
                     .await;
                 self.notify_history_run_key(
                     token.run_key,
@@ -8350,27 +8447,53 @@ impl WorkflowService {
         failure_details: Option<tokeira_types::Payload>,
         identity: String,
     ) -> EdgeResult<()> {
+        let reply = self
+            .admit_workflow_reply(
+                headers,
+                &namespace,
+                task_token,
+                Action::RespondWorkflowTaskFailed,
+            )
+            .await?;
+        self.respond_workflow_task_failed_admitted(
+            headers,
+            reply,
+            failure_cause,
+            failure_details,
+            identity,
+        )
+        .await
+    }
+
+    /// Local fallback after owner lookup must retain the original caller.
+    pub(crate) async fn respond_workflow_task_failed_admitted(
+        &self,
+        headers: &HeaderMap,
+        reply: WorkerReply<tokeira_types::WorkflowTaskToken>,
+        failure_cause: tokeira_kernel::WorkflowTaskFailedCause,
+        failure_details: Option<tokeira_types::Payload>,
+        identity: String,
+    ) -> EdgeResult<()> {
         self.observe_edge_call(
             headers,
             "respond_workflow_task_failed",
             None,
             None,
             async move {
-                let (token, token_namespace_id, ctx, effective_namespace, provenance) = self
-                    .admit_json_task_token::<tokeira_types::WorkflowTaskToken>(
-                        headers,
-                        &namespace,
-                        &task_token,
-                        Action::RespondWorkflowTaskFailed,
-                    )
-                    .await?;
+                reply.require_action(Action::RespondWorkflowTaskFailed)?;
                 self.validate_legacy_task_namespace(
-                    &effective_namespace,
-                    token_namespace_id,
-                    token.run_key,
+                    &reply.context,
+                    reply.token_namespace_id,
+                    reply.token.run_key,
                 )
                 .await?;
-                // service/frontend/workflow_handler.go:1227-1229 @ v1.31.0.
+                let WorkerReply {
+                    token,
+                    context: ctx,
+                    provenance,
+                    ..
+                } = reply;
+                // service/frontend/workflow_handler.go:1281-1283 @ v1.32.0.
                 check_worker_identity(&identity)?;
 
                 let run_key = token.run_key;
@@ -8406,9 +8529,30 @@ impl WorkflowService {
         .await
     }
 
+    /// Direct callers supply the original headers and token for admission.
     pub async fn record_activity_task_heartbeat(
         &self,
         headers: &HeaderMap,
+        mut req: RecordActivityTaskHeartbeatRequest,
+    ) -> EdgeResult<RecordActivityTaskHeartbeatResponse> {
+        let reply = self
+            .admit_activity_reply(
+                headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RecordActivityTaskHeartbeat,
+                None,
+            )
+            .await?;
+        self.record_activity_task_heartbeat_admitted(headers, reply, req)
+            .await
+    }
+
+    /// A successful heartbeat leaves its scoped grant live for the terminal reply.
+    pub(crate) async fn record_activity_task_heartbeat_admitted(
+        &self,
+        headers: &HeaderMap,
+        reply: WorkerReply<ActivityReplyToken<'_>>,
         req: RecordActivityTaskHeartbeatRequest,
     ) -> EdgeResult<RecordActivityTaskHeartbeatResponse> {
         self.observe_edge_call(
@@ -8417,20 +8561,8 @@ impl WorkflowService {
             None,
             None,
             async move {
-                let (token, token_namespace_id, _ctx, effective_namespace, _provenance) = self
-                    .admit_json_task_token::<ActivityTaskToken>(
-                        headers,
-                        &req.namespace,
-                        &req.task_token,
-                        Action::RecordActivityTaskHeartbeat,
-                    )
-                    .await?;
-                self.validate_legacy_task_namespace(
-                    &effective_namespace,
-                    token_namespace_id,
-                    token.run_key,
-                )
-                .await?;
+                reply.require_action(Action::RecordActivityTaskHeartbeat)?;
+                let (token, _, _) = self.workflow_activity_reply(reply).await?;
 
                 let outcome = self
                     .runtime
@@ -8452,9 +8584,30 @@ impl WorkflowService {
         .await
     }
 
+    /// Direct callers supply the original headers and token for admission.
     pub async fn respond_activity_task_canceled(
         &self,
         headers: &HeaderMap,
+        mut req: RespondActivityTaskCanceledRequest,
+    ) -> EdgeResult<RespondActivityTaskCanceledResponse> {
+        let reply = self
+            .admit_activity_reply(
+                headers,
+                &req.namespace,
+                std::mem::take(&mut req.task_token),
+                Action::RespondActivityTaskCanceled,
+                None,
+            )
+            .await?;
+        self.respond_activity_task_canceled_admitted(headers, reply, req)
+            .await
+    }
+
+    /// Apply the admitted cancellation after the wire details have passed size checks.
+    pub(crate) async fn respond_activity_task_canceled_admitted(
+        &self,
+        headers: &HeaderMap,
+        reply: WorkerReply<ActivityReplyToken<'_>>,
         req: RespondActivityTaskCanceledRequest,
     ) -> EdgeResult<RespondActivityTaskCanceledResponse> {
         self.observe_edge_call(
@@ -8463,21 +8616,9 @@ impl WorkflowService {
             None,
             None,
             async move {
-                let (token, token_namespace_id, ctx, effective_namespace, provenance) = self
-                    .admit_json_task_token::<ActivityTaskToken>(
-                        headers,
-                        &req.namespace,
-                        &req.task_token,
-                        Action::RespondActivityTaskCanceled,
-                    )
-                    .await?;
-                self.validate_legacy_task_namespace(
-                    &effective_namespace,
-                    token_namespace_id,
-                    token.run_key,
-                )
-                .await?;
-                // service/frontend/workflow_handler.go:2008-2010 @ v1.31.0.
+                reply.require_action(Action::RespondActivityTaskCanceled)?;
+                let (token, ctx, provenance) = self.workflow_activity_reply(reply).await?;
+                // service/frontend/workflow_handler.go:2072-2074 @ v1.32.0.
                 check_worker_identity(&req.identity)?;
                 let request =
                     activity_control_request_context(&ctx, &req.identity, ctx.received_at);

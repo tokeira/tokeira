@@ -54,9 +54,9 @@ use crate::{
     namespace_cache::{NamespaceCache, NamespaceState, ResolvedNamespace},
 };
 
-/// v1.31.0's global namespace ID limit
-/// (`common/dynamicconfig/constants.go:423 @ v1.31.0`).
-pub const MAX_NEXUS_ID_LENGTH: usize = 1000;
+/// Nexus checks the decoded name against the same limit as unary requests
+/// before authentication (service/frontend/nexus_operation_http_handler.go:131-143 @ v1.32.0).
+pub const MAX_NEXUS_ID_LENGTH: usize = crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH;
 /// v1.31.0's raw Nexus HTTP body and converted public Payload limit.
 pub const MAX_NEXUS_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -2354,6 +2354,49 @@ mod tests {
                 other => panic!("unexpected request variant: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn overlong_namespace_precedes_nexus_authorization() {
+        let policy = Arc::new(RecordingAuthorizer {
+            decision: NexusAuthorizationDecision::Deny { reason: None },
+            targets: Mutex::new(Vec::new()),
+        });
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        let at_limit = "é".repeat(500);
+        namespaces
+            .insert(ResolvedNamespace::active(&at_limit))
+            .await
+            .unwrap();
+        let handler = NexusHttpHandler::new(
+            namespaces,
+            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusTaskBroker::default(),
+            NexusHttpWaiterRegistry::default(),
+            policy.clone(),
+        );
+        let name = "%C3%A9".repeat(500);
+        let response = handler
+            .handle(start_request(
+                format!("/namespaces/{name}x/task-queues/queue/nexus-services/service/operation"),
+                Vec::new(),
+            ))
+            .await;
+        assert_eq!(response.status, 400);
+        let failure: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(failure["message"], "Namespace length exceeds limit.");
+        assert!(policy.targets.lock().unwrap().is_empty());
+
+        let response = handler
+            .handle(start_request(
+                format!("/namespaces/{name}/task-queues/queue/nexus-services/service/operation"),
+                Vec::new(),
+            ))
+            .await;
+        assert_eq!(response.status, 403);
+        let targets = policy.targets.lock().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].namespace, at_limit);
     }
 
     #[tokio::test]

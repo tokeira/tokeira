@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule, Worker Deployment and task-queue configuration calls are now authorized against their namespace before they act, over gRPC and the HTTP API, as in v1.31.0.
+time: 2026-12-13T14:05:00+00:00
+custom:
+    Slice: 51ef7415-597b-4dd2-b84d-cb595a4d0a88

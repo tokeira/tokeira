@@ -68,6 +68,7 @@ pub(super) fn completion(
         worker_deployment_name: None,
         sticky: None,
         commands: Vec::new(),
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
         heartbeat: Default::default(),
         force_new_workflow_task: false,

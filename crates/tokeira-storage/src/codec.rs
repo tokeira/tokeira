@@ -10,6 +10,19 @@
 //! pre-envelope blob can match them: a bare `WorkflowState` starts with the run key's
 //! 16-byte length prefix and a bare batch starts with its event count.
 //!
+//! # History batches
+//!
+//! TKHB and TKH2 use the frozen event layout in `history_v2`. TKH3 uses the
+//! kernel envelope with markers and metadata appended. One event needing TKH3
+//! promotes the entire batch. All other batches keep TKH2 bytes and History Size.
+//! Older readers reject TKH3 before reading an event.
+//!
+//! Append event variants to both kind definitions in the same order. New
+//! discriminants are self-identifying. For fields on existing events, append
+//! to the unreleased TKH3 layout and extend `requires_v3` and the fixtures.
+//! Preserve the old shape in `history_v2`. Once TKH3 ships, freeze its layout
+//! too and use another magic for any further positional change.
+//!
 //! # The state extension
 //!
 //! A hot-state blob may carry data that is not part of `WorkflowState`'s positional
@@ -43,7 +56,7 @@
 //!
 //! This release writes TKW4, protecting required activity-start receipts from
 //! older writers that would silently drop them. It also reads TKW3, TKWS and TKW2;
-//! positional state and history layouts stay frozen. TKW3 and TKW4 both interpret
+//! each released envelope version freezes its positional layout. TKW3 and TKW4 both interpret
 //! an absent outbound section as empty prepared metadata. TKWS/TKW2 still mean
 //! unknown outbound preparation and require the checked cutover before writing.
 //! A legacy started activity without a receipt remains valid, but cannot replay an
@@ -91,6 +104,7 @@ use crate::{BacklogPayload, ProjectionContext};
 mod activity_receipts;
 #[cfg(test)]
 mod activity_start_tests;
+mod history_v2;
 #[cfg(test)]
 mod outbound_tests;
 
@@ -109,7 +123,10 @@ pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 /// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// Magic prefix of an enveloped `history_batch.events_data` blob (`"TKH2"`).
+/// History with command markers or metadata (`"TKH3"`).
+pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
+
+/// Default envelope for history expressible without annotations (`"TKH2"`).
 pub const HISTORY_BATCH_ENVELOPE_VERSION: u32 = 0x544B_4832;
 
 /// History before required child reuse-policy persistence (`"TKHB"`).
@@ -722,22 +739,72 @@ pub(crate) fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 /// Batches are encoded as a vector because DSQL row limits and transaction shape are
 /// controlled by the commit path, not by individual event rows.
 pub fn encode_history_events(events: &[HistoryEvent]) -> Result<Vec<u8>> {
-    encode_enveloped(HISTORY_BATCH_ENVELOPE_VERSION, &events)
+    if events.iter().any(requires_v3) {
+        encode_enveloped(HISTORY_BATCH_V3, &events)
+    } else {
+        encode_enveloped(HISTORY_BATCH_ENVELOPE_VERSION, &history_v2::Batch(events))
+    }
+}
+
+fn requires_v3(event: &HistoryEvent) -> bool {
+    !event.event_group_markers.is_empty() || event.user_metadata.is_some()
 }
 
 /// Deserialize a committed history batch.
 ///
 /// Returns [`BlobFormatError`] for a blob without the envelope.
 pub fn decode_history_events(run_key: RunKey, bytes: &[u8]) -> Result<Vec<HistoryEvent>> {
-    decode(envelope_payload(
+    let payload = envelope_payload(
         "history_batch.events_data",
         &[
+            HISTORY_BATCH_V3,
             HISTORY_BATCH_ENVELOPE_VERSION,
             PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
         ],
         run_key,
         bytes,
-    )?)
+    )?;
+    let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
+    if version == HISTORY_BATCH_V3 {
+        decode(payload)
+    } else {
+        history_v2::decode(payload)
+    }
+}
+
+// A late marker promotes even the unannotated prefix. Keep both candidate
+// sizes so a split can also demote the next batch without rescanning it.
+#[derive(Clone, Copy)]
+struct EventBytes {
+    v2: Option<usize>,
+    v3: usize,
+}
+
+impl EventBytes {
+    fn measure(event: &HistoryEvent) -> Result<Self> {
+        Ok(Self {
+            v2: (!requires_v3(event))
+                .then(|| {
+                    postcard::experimental::serialized_size(&history_v2::EventRef::from(event))
+                })
+                .transpose()?,
+            v3: postcard::experimental::serialized_size(event)?,
+        })
+    }
+
+    fn append(self, event: Self) -> Self {
+        Self {
+            v2: self.v2.zip(event.v2).map(|(a, b)| a + b),
+            v3: self.v3 + event.v3,
+        }
+    }
+
+    fn enveloped_len(self) -> usize {
+        match self.v2 {
+            Some(len) => varint_len(u64::from(HISTORY_BATCH_ENVELOPE_VERSION)) + len,
+            None => varint_len(u64::from(HISTORY_BATCH_V3)) + self.v3,
+        }
+    }
 }
 
 /// Cut a reset's copied history into batches: consecutive ranges of `events`
@@ -759,24 +826,25 @@ pub fn reset_history_batches(
         events.len(),
         principals.len()
     );
-    let envelope = varint_len(u64::from(HISTORY_BATCH_ENVELOPE_VERSION));
     let mut batches = Vec::new();
     let mut start = 0;
-    let mut event_bytes = 0usize;
+    let mut event_bytes = EventBytes { v2: Some(0), v3: 0 };
     let mut principal_bytes = 0usize;
     for (index, (event, principal)) in events.iter().zip(principals).enumerate() {
-        let event_len = encode(event)?.len();
-        let principal_len = encode(principal)?.len();
+        let event_len = EventBytes::measure(event)?;
+        let candidate = event_bytes.append(event_len);
+        let principal_len = postcard::experimental::serialized_size(principal)?;
         let count = varint_len((index - start + 1) as u64);
-        let over = envelope + count + event_bytes + event_len > max_bytes
+        let over = count + candidate.enveloped_len() > max_bytes
             || count + principal_bytes + principal_len > max_bytes;
         if over && index > start {
             batches.push(start..index);
             start = index;
-            event_bytes = 0;
+            event_bytes = event_len;
             principal_bytes = 0;
+        } else {
+            event_bytes = candidate;
         }
-        event_bytes += event_len;
         principal_bytes += principal_len;
     }
     if start < events.len() {
@@ -858,8 +926,9 @@ mod tests {
     use proptest::prelude::*;
     use time::{Duration, OffsetDateTime};
     use tokeira_kernel::{
-        ActivityPauseInfo, ActivityState, HistoryEventKind, PendingWorkflowTask, Priority,
-        TimerState, WorkflowTaskType,
+        ActivityPauseInfo, ActivityState, EventGroupMarker, HistoryEventKind, PendingWorkflowTask,
+        Priority, TimerState, UserMetadata, WorkflowTaskFailedCause, WorkflowTaskProblem,
+        WorkflowTaskType,
     };
     use tokeira_types::{
         BuildId, DeploymentId, ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId,
@@ -877,6 +946,8 @@ mod tests {
     fn events(count: usize) -> Vec<HistoryEvent> {
         (1..=count)
             .map(|event_id| HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: event_id as i64,
                 happened_at: OffsetDateTime::UNIX_EPOCH,
                 kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -894,7 +965,7 @@ mod tests {
         // Feature: continue-as-new-advice, Property 9: envelopes round-trip and
         // reject pre-envelope blobs — the 0.1.2 layout was a bare `Vec<HistoryEvent>`.
         let batch = events(3);
-        let bare = encode(&batch).expect("bare batch encodes");
+        let bare = encode(&history_v2::Batch(&batch)).expect("bare batch encodes");
         let error = decode_history_events(run_key(), &bare)
             .expect_err("bare batch must not decode as an envelope")
             .downcast::<BlobFormatError>()
@@ -909,6 +980,49 @@ mod tests {
                 .downcast::<BlobFormatError>()
                 .is_ok_and(|error| error.observed == 0)
         );
+    }
+
+    #[test]
+    fn reported_cause_round_trips_in_hot_state_and_unannotated_history() {
+        let mut state = layout_state();
+        let cause = WorkflowTaskFailedCause::Reported(38);
+        assert_eq!(
+            encode(&WorkflowTaskFailedCause::PendingNexusOperationsLimitExceeded).unwrap(),
+            [24]
+        );
+        assert_eq!(encode(&cause).unwrap(), [25, 76]);
+        state.last_workflow_task_problem = Some(WorkflowTaskProblem::Failed(cause.clone()));
+        let bytes = encode_workflow_state(&state).unwrap();
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+            WORKFLOW_STATE_ENVELOPE_VERSION
+        );
+        let loaded = decode_workflow_state(state.run_key, &bytes).unwrap();
+        assert_eq!(
+            loaded.last_workflow_task_problem,
+            state.last_workflow_task_problem
+        );
+
+        let mut batch = events(1);
+        batch[0].kind = HistoryEventKind::WorkflowTaskFailed {
+            logical_seq: LogicalTaskSeq(1),
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            failure_cause: cause,
+            failure_details: None,
+            identity: WorkerIdentity("worker".into()),
+            base_run_id: None,
+            new_run_id: None,
+            fork_event_version: None,
+            fork_event_id: None,
+        };
+        batch[0].event_id = 4;
+        let bytes = encode_history_events(&batch).unwrap();
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+            HISTORY_BATCH_ENVELOPE_VERSION
+        );
+        assert_eq!(decode_history_events(state.run_key, &bytes).unwrap(), batch);
     }
 
     #[test]
@@ -930,7 +1044,7 @@ mod tests {
             count in 0usize..8,
             other_version in any::<u32>(),
         ) {
-            prop_assume!(other_version != HISTORY_BATCH_ENVELOPE_VERSION);
+            prop_assume!(![HISTORY_BATCH_V3, HISTORY_BATCH_ENVELOPE_VERSION, PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION].contains(&other_version));
             let batch = events(count);
             let encoded = encode_history_events(&batch).expect("encodes");
             prop_assert_eq!(decode_history_events(run_key(), &encoded).expect("decodes"), batch.clone());
@@ -941,6 +1055,62 @@ mod tests {
                 .downcast::<BlobFormatError>()
                 .expect("format error");
             prop_assert_eq!(error.observed, other_version);
+        }
+    }
+
+    proptest! {
+        // Feature: v132-gated-surfaces, Property 6: each batch is written in the oldest layout that holds it, and every layout reads
+        // Reset cuts must agree with measuring the encoded batches, including a late promotion.
+        #[test]
+        fn history_uses_the_oldest_lossless_layout(
+            entries in prop::collection::vec(
+                (0u8..4, prop::collection::vec(any::<u8>(), 0..32)), 0..16
+            ),
+            limit in 20usize..400,
+            plain in any::<bool>(),
+        ) {
+            let mut batch = events(entries.len());
+            for (event, (flags, bytes)) in batch.iter_mut().zip(entries) {
+                if !plain && flags & 1 != 0 {
+                    event.event_group_markers = vec![
+                        EventGroupMarker::Unset,
+                        EventGroupMarker::Label { id: "id".into(), label: Some(Payload::new(bytes)) },
+                    ];
+                }
+                if !plain && flags & 2 != 0 {
+                    event.user_metadata = Some(UserMetadata::default());
+                }
+            }
+            let bytes = encode_history_events(&batch).unwrap();
+            let (version, _) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
+            let previous = [HISTORY_BATCH_ENVELOPE_VERSION, PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION];
+            if batch.iter().all(|e| e.event_group_markers.is_empty() && e.user_metadata.is_none()) {
+                let fields: Vec<_> = batch.iter().map(|e| (e.event_id, e.happened_at, &e.kind)).collect();
+                prop_assert_eq!(version, HISTORY_BATCH_ENVELOPE_VERSION);
+                prop_assert_eq!(&bytes, &encode(&(version, &fields)).unwrap());
+                let older = encode(&(PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION, &fields)).unwrap();
+                prop_assert_eq!(decode_history_events(run_key(), &older).unwrap(), batch.clone());
+            } else {
+                prop_assert_eq!(version, HISTORY_BATCH_V3);
+                let error = envelope_payload("history_batch.events_data", &previous, run_key(), &bytes)
+                    .unwrap_err().downcast::<BlobFormatError>().unwrap();
+                prop_assert_eq!(error.observed, HISTORY_BATCH_V3);
+            }
+            prop_assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), batch.clone());
+            prop_assert_eq!(history_batch_encoded_len(&batch).unwrap(), bytes.len() as i64);
+
+            let cuts = reset_history_batches(&batch, &vec![None; batch.len()], limit).unwrap();
+            let mut start = 0;
+            for cut in cuts {
+                prop_assert_eq!(cut.start, start);
+                let actual = encode_history_events(&batch[cut.clone()]).unwrap();
+                prop_assert!(cut.len() == 1 || actual.len() <= limit);
+                if cut.end < batch.len() {
+                    prop_assert!(encode_history_events(&batch[start..=cut.end]).unwrap().len() > limit);
+                }
+                start = cut.end;
+            }
+            prop_assert_eq!(start, batch.len());
         }
     }
 

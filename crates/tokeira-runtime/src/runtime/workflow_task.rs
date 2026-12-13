@@ -1305,6 +1305,7 @@ where
         // (service/history/api/respondworkflowtaskcompleted/api.go:202-283,833-840 @ v1.32.0).
         req.commands.clear();
         req.command_sizes.clear();
+        req.command_annotations.clear();
         req.inline_workflow_task = None;
         tokeira_kernel::Kernel::apply(&BasicKernel, loaded, Command::WorkflowTaskCompleted(req))
             .map_err(|reject| {

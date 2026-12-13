@@ -330,6 +330,8 @@ fn heartbeat_failure_retry_is_fresh_but_history_only_transient_has_no_origin() {
     events.extend(started.history_events);
     let pending = started.next_state.pending_workflow_task.unwrap();
     events.push(HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: events.last().unwrap().event_id + 1,
         happened_at: at,
         kind: HistoryEventKind::WorkflowTaskTimedOut {

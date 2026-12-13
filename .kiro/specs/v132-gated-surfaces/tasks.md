@@ -141,13 +141,15 @@ test task. Corpus checkpoints run the named suites on
     - _Requirements: 11.1, 11.2, 11.5_
 
 - [ ] 3. Group C — event-group markers and the external-storage cause
-  - [ ] 3.1 Kernel marker type and envelope fields
+  - [x] 3.1 Kernel marker type and envelope fields
     - `EventGroupMarker`, `HistoryEvent.event_group_markers` and
       `HistoryEvent.user_metadata` (appended last), and
       `WorkflowTaskCompletedRequest.command_annotations`. Every `HistoryEvent`
       literal in the workspace gains the field.
     - _Requirements: 9.4, 9.6, 9.7_
-  - [ ] 3.2 History-batch envelope version, written only when needed
+    - DONE. The event envelope holds ordered markers and optional metadata.
+      Completions carry annotations by command index.
+  - [x] 3.2 History-batch envelope version, written only when needed
     - Follow the umbrella's § Stored history across the delta specs. If
       `v132-worker-deployments` has not yet introduced the shared new version, introduce
       it here: a new magic, a frozen decoder for today's layout (`"TKH2"` and `"TKHB"`)
@@ -158,31 +160,46 @@ test task. Corpus checkpoints run the named suites on
       statement; fix the raw `Vec<HistoryEvent>` fixtures at `codec.rs:307`.
     - Release note: the runs a rollback can no longer read (design § Data Models).
     - _Requirements: 9.6_
-  - [ ] 3.3 Kernel attaches markers to the recording event
+    - DONE. TKH3 holds batches that need either field. The TKH2 and TKHB
+      fixtures pin the original layout. Reset measures both encodings.
+  - [x] 3.3 Kernel attaches markers to the recording event
     - For the sixteen marker-bearing command kinds, put the command's markers and
       `user_metadata` on the first event it records; ignore them for every other kind.
     - _Requirements: 9.1, 9.2, 9.3, 9.7_
-  - [ ] 3.4 Edge in and out
+    - DONE. The first emission consumes the command's annotations before
+      payload accounting. Protocol messages and later events receive none.
+  - [x] 3.4 Edge in and out
     - The command translator collects markers and `user_metadata` per command index;
       the history serializer writes them for every event.
     - _Requirements: 9.4, 9.5_
-  - [ ] 3.5 Property test: Property 5 — markers land on the recording event, unchanged
+    - DONE. Translation assigns indexes after protocol resolution. Forward
+      and reverse history and worker polls use the same event serializer.
+  - [x] 3.5 Property test: Property 5 — markers land on the recording event, unchanged
     - Tag: `// Feature: v132-gated-surfaces, Property 5: markers land on the recording event, unchanged`
     - _Requirements: 9.1–9.6_
-  - [ ] 3.6 Property test: Property 6 — each batch is written in the oldest layout that holds it, and every layout reads
+    - DONE. `command_annotations_follow_the_recording_event` checks mixed
+      commands, immediate cancellation, updates, closes and postcard round trips.
+  - [x] 3.6 Property test: Property 6 — each batch is written in the oldest layout that holds it, and every layout reads
     - Generated batches with and without markers or metadata, plus the frozen fixtures.
     - Tag: `// Feature: v132-gated-surfaces, Property 6: each batch is written in the oldest layout that holds it, and every layout reads`
     - _Requirements: 9.6_
-  - [ ] 3.7 Reported causes recorded verbatim
+    - DONE. `history_uses_the_oldest_lossless_layout` checks the original
+      bytes, version selection, round trips, older readers and reset boundaries.
+  - [x] 3.7 Reported causes recorded verbatim
     - `WorkflowTaskFailedCause::Reported(i32)`, appended as the last variant; every
       cause number without a named variant maps to it and back; cause 36 keeps
       terminating the run.
     - _Requirements: 10.1, 10.2, 10.2a, 10.3_
-  - [ ] 3.8 gRPC round trip
+    - DONE. Named causes keep their routes. `Reported` preserves other numbers
+      in the event and hot state. Cause 36 terminates the run.
+  - [x] 3.8 gRPC round trip
     - A start-timer command with a label marker reads back from
       `GetWorkflowExecutionHistory`, with its command's `user_metadata`; workflow tasks
       failed with causes 38 and 7 read back as 38 and 7.
     - _Requirements: 9.5, 10.2_
+    - DONE. `grpc_roundtrip_command_annotations_and_failure_causes` covers the
+      timer and both causes. `command_history_reaches_every_reader` also covers
+      reverse history, worker polls, unknown causes and termination.
   - [ ] 3.9 Checkpoint: bar green; three clean runs each of `TestTimeSkippingTestSuite`,
     `TestTimeSkippingFastForwardFunctionalSuite`, `TestTimeSkippingPropagationTestSuite`,
     `TestWorkflowCompletionPaginationTestSuite`, `TestWorkerCommandsTaskSuite` and

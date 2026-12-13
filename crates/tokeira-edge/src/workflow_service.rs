@@ -10803,6 +10803,8 @@ async fn append_transient_suffix(
         return Ok(());
     }
     events.push(tokeira_kernel::HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: pending.scheduled_event_id,
         happened_at: pending.scheduled_at,
         kind: tokeira_kernel::HistoryEventKind::WorkflowTaskScheduled {
@@ -10817,6 +10819,8 @@ async fn append_transient_suffix(
         (pending.started_event_id, pending.started_at)
     {
         events.push(tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: started_event_id,
             happened_at: started_at,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
@@ -12489,6 +12493,7 @@ mod tests {
             completion_deployment: Default::default(),
             wire_completion_empty: commands.is_empty(),
             commands,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
             force_create_new_workflow_task: false,
@@ -13708,6 +13713,7 @@ mod tests {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;
@@ -13877,6 +13883,7 @@ mod tests {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;
@@ -14032,6 +14039,7 @@ mod tests {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;
@@ -15889,6 +15897,7 @@ mod tests {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(now),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;

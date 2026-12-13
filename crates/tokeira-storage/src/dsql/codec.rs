@@ -251,51 +251,51 @@ mod tests {
         0, 0, 0, 1, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
 
-    // A bare batch of three update events in the forms that hold an update's
+    // A TKHB batch of three update events in the forms that hold an update's
     // id, name and arguments only: admitted at event 5, accepted at 8 and
     // completed at 9. Literal bytes, for the reason given above.
     const UPDATE_EVENTS_WITHOUT_THE_REQUEST: &[u8] = &[
-        3, 10, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 56, 16, 102, 105, 120, 116, 117, 114, 101,
-        45, 97, 100, 109, 105, 116, 116, 101, 100, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104,
-        97, 110, 100, 108, 101, 114, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103,
-        115, 0, 0, 16, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 46, 14, 102, 105, 120, 116, 117,
-        114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104,
-        97, 110, 100, 108, 101, 114, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103,
-        115, 0, 0, 12, 18, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 54, 14, 102, 105, 120, 116,
-        117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117, 114, 101, 45,
-        104, 97, 110, 100, 108, 101, 114, 16, 0, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97,
-        114, 103, 115, 0, 0,
+        194, 144, 173, 162, 5, 3, 10, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 56, 16, 102, 105,
+        120, 116, 117, 114, 101, 45, 97, 100, 109, 105, 116, 116, 101, 100, 15, 102, 105, 120, 116,
+        117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 1, 12, 102, 105, 120, 116, 117, 114,
+        101, 45, 97, 114, 103, 115, 0, 0, 16, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 46, 14, 102,
+        105, 120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117,
+        114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 1, 12, 102, 105, 120, 116, 117, 114, 101,
+        45, 97, 114, 103, 115, 0, 0, 12, 18, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 54, 14, 102,
+        105, 120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117,
+        114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 16, 0, 1, 12, 102, 105, 120, 116, 117, 114,
+        101, 45, 97, 114, 103, 115, 0, 0,
     ];
 
-    // A bare batch of five update events in the forms that hold the admitted
+    // A TKH2 batch of five update events in the forms that hold the admitted
     // request and the worker's identity: admitted with a whole request at
     // event 10, accepted with that request at 11, accepted without a request
     // at 12, completed at 13, and admitted with a request that has neither
     // header nor arguments at 14. Literal bytes, for the reason given above.
     const UPDATE_EVENTS_WITH_THE_REQUEST: &[u8] = &[
-        5, 20, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 66, 14, 102, 105, 120, 116, 117, 114, 101,
-        45, 117, 112, 100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114, 101, 45, 99, 108, 105,
-        101, 110, 116, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114,
-        1, 1, 11, 102, 105, 120, 116, 117, 114, 101, 45, 107, 101, 121, 5, 118, 97, 108, 117, 101,
-        0, 0, 1, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103, 115, 0, 0, 15, 102,
-        105, 120, 116, 117, 114, 101, 45, 114, 101, 113, 117, 101, 115, 116, 1, 3, 1, 2, 3, 2, 2,
-        4, 5, 0, 1, 22, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 65, 14, 102, 105, 120, 116, 117,
-        114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104,
-        97, 110, 100, 108, 101, 114, 12, 1, 14, 102, 105, 120, 116, 117, 114, 101, 45, 117, 112,
-        100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114, 101, 45, 99, 108, 105, 101, 110, 116,
-        15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 1, 1, 11, 102,
-        105, 120, 116, 117, 114, 101, 45, 107, 101, 121, 5, 118, 97, 108, 117, 101, 0, 0, 1, 1, 12,
-        102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103, 115, 0, 0, 15, 102, 105, 120, 116,
-        117, 114, 101, 45, 114, 101, 113, 117, 101, 115, 116, 1, 3, 1, 2, 3, 2, 2, 4, 5, 0, 24,
-        206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 65, 16, 102, 105, 120, 116, 117, 114, 101, 45, 97,
-        100, 109, 105, 116, 116, 101, 100, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110,
-        100, 108, 101, 114, 12, 0, 26, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 67, 14, 102, 105,
+        178, 144, 173, 162, 5, 5, 20, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 66, 14, 102, 105,
         120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114,
-        101, 45, 119, 111, 114, 107, 101, 114, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97,
-        110, 100, 108, 101, 114, 16, 0, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103,
-        115, 0, 0, 28, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 66, 12, 102, 105, 120, 116, 117,
-        114, 101, 45, 98, 97, 114, 101, 0, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110,
-        100, 108, 101, 114, 0, 0, 0, 0, 0, 0,
+        101, 45, 99, 108, 105, 101, 110, 116, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97,
+        110, 100, 108, 101, 114, 1, 1, 11, 102, 105, 120, 116, 117, 114, 101, 45, 107, 101, 121, 5,
+        118, 97, 108, 117, 101, 0, 0, 1, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114,
+        103, 115, 0, 0, 15, 102, 105, 120, 116, 117, 114, 101, 45, 114, 101, 113, 117, 101, 115,
+        116, 1, 3, 1, 2, 3, 2, 2, 4, 5, 0, 1, 22, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 65, 14,
+        102, 105, 120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116,
+        117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 12, 1, 14, 102, 105, 120, 116, 117,
+        114, 101, 45, 117, 112, 100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114, 101, 45, 99,
+        108, 105, 101, 110, 116, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110, 100, 108,
+        101, 114, 1, 1, 11, 102, 105, 120, 116, 117, 114, 101, 45, 107, 101, 121, 5, 118, 97, 108,
+        117, 101, 0, 0, 1, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103, 115, 0, 0,
+        15, 102, 105, 120, 116, 117, 114, 101, 45, 114, 101, 113, 117, 101, 115, 116, 1, 3, 1, 2,
+        3, 2, 2, 4, 5, 0, 24, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 65, 16, 102, 105, 120, 116,
+        117, 114, 101, 45, 97, 100, 109, 105, 116, 116, 101, 100, 15, 102, 105, 120, 116, 117, 114,
+        101, 45, 104, 97, 110, 100, 108, 101, 114, 12, 0, 26, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0,
+        0, 67, 14, 102, 105, 120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 14, 102,
+        105, 120, 116, 117, 114, 101, 45, 119, 111, 114, 107, 101, 114, 15, 102, 105, 120, 116,
+        117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 16, 0, 1, 12, 102, 105, 120, 116, 117,
+        114, 101, 45, 97, 114, 103, 115, 0, 0, 28, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 66, 12,
+        102, 105, 120, 116, 117, 114, 101, 45, 98, 97, 114, 101, 0, 15, 102, 105, 120, 116, 117,
+        114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 0, 0, 0, 0, 0, 0,
     ];
 
     #[test]
@@ -304,7 +304,14 @@ mod tests {
         // The earlier forms decode to the events they were written as, and the
         // forms that carry the request and the worker's identity round-trip.
         let args = Payloads(vec![Payload::new(b"fixture-args".to_vec())]);
-        let decoded: Vec<HistoryEvent> = decode(UPDATE_EVENTS_WITHOUT_THE_REQUEST).unwrap();
+        let fixture_run = RunKey(Uuid::from_u128(1));
+        let decoded =
+            decode_history_events(fixture_run, UPDATE_EVENTS_WITHOUT_THE_REQUEST).unwrap();
+        assert!(
+            decoded
+                .iter()
+                .all(|event| event.event_group_markers.is_empty() && event.user_metadata.is_none())
+        );
         assert_eq!(
             decoded
                 .iter()
@@ -339,7 +346,11 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(encode(&decoded).unwrap(), UPDATE_EVENTS_WITHOUT_THE_REQUEST);
+        // Rewriting TKHB selects TKH2 with the very same positional payload.
+        assert_eq!(
+            &encode_history_events(&decoded).unwrap()[5..],
+            &UPDATE_EVENTS_WITHOUT_THE_REQUEST[5..]
+        );
 
         let request = tokeira_kernel::AdmittedUpdateRequest {
             update_id: "fixture-update".into(),
@@ -392,6 +403,8 @@ mod tests {
         .into_iter()
         .zip(10..)
         .map(|(kind, event_id)| HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at,
             kind,
@@ -399,13 +412,8 @@ mod tests {
         .collect();
         // The bytes pin each form's position in the event enum and the order
         // of the request's fields, which postcard encodes by position.
-        assert_eq!(encode(&current).unwrap(), UPDATE_EVENTS_WITH_THE_REQUEST);
-        assert_eq!(
-            decode::<Vec<HistoryEvent>>(UPDATE_EVENTS_WITH_THE_REQUEST).unwrap(),
-            current
-        );
-        let fixture_run = RunKey(Uuid::from_u128(1));
         let encoded = encode_history_events(&current).unwrap();
+        assert_eq!(encoded, UPDATE_EVENTS_WITH_THE_REQUEST);
         assert_eq!(
             decode_history_events(fixture_run, &encoded).unwrap(),
             current
@@ -425,7 +433,7 @@ mod tests {
         // The immediate pre-Tier-3.18 bytes remain readable as non-eager V1,
         // while the appended V2 shape durably round-trips an accepted marker.
         // The fixture is a bare pre-envelope batch: the enum variant is decoded
-        // through the raw codec, and the enveloped decoder must refuse the bytes
+        // under a TKHB prefix, and the enveloped decoder must refuse the bare bytes
         // rather than misread them (continue-as-new-advice, Requirement 10.3).
         let fixture_run = RunKey(Uuid::from_u128(1));
         let refused = decode_history_events(fixture_run, LEGACY_WORKFLOW_EXECUTION_STARTED_V1)
@@ -437,7 +445,12 @@ mod tests {
             refused.observed, 1,
             "a bare one-event batch leads with its count"
         );
-        let mut decoded: Vec<HistoryEvent> = decode(LEGACY_WORKFLOW_EXECUTION_STARTED_V1).unwrap();
+        let enveloped = [
+            &[194, 144, 173, 162, 5][..],
+            LEGACY_WORKFLOW_EXECUTION_STARTED_V1,
+        ]
+        .concat();
+        let mut decoded = decode_history_events(fixture_run, &enveloped).unwrap();
         assert_eq!(decoded.len(), 1);
         let legacy = decoded.pop().unwrap();
         assert!(matches!(
@@ -486,11 +499,14 @@ mod tests {
                     versioning_info,
                     worker_deployment_name,
                 },
+            ..
         } = legacy
         else {
             unreachable!("legacy fixture kind was asserted above")
         };
         let current = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at,
             kind: HistoryEventKind::WorkflowExecutionStartedV2 {

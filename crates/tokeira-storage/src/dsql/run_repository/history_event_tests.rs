@@ -65,6 +65,8 @@ async fn dsql_history_event_lookup_plan() -> Result<()> {
                 let first = batch * PLAN_EVENTS_PER_BATCH + 1;
                 let events = (first..first + PLAN_EVENTS_PER_BATCH)
                     .map(|event_id| HistoryEvent {
+                        event_group_markers: Vec::new(),
+                        user_metadata: None,
                         event_id,
                         happened_at: OffsetDateTime::UNIX_EPOCH,
                         kind: timer(usize::try_from(event_id).expect("positive")),

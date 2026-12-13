@@ -102,6 +102,8 @@ fn effects(mut transition: Transition, marker: u8) -> Transition {
         request_id: RequestId(format!("request-{marker}")),
     });
     transition.history_events.push(HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id,
         happened_at: now(),
         kind: crate::bulk_write_tests::signal(usize::from(marker), 8),
@@ -138,6 +140,8 @@ fn close(transition: &mut Transition) {
     transition.next_state.pending_workflow_task = None;
     transition.next_state.last_event_id += 1;
     transition.history_events.push(HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: transition.next_state.last_event_id,
         happened_at: now(),
         kind: HistoryEventKind::WorkflowExecutionCompleted {

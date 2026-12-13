@@ -1,3 +1,6 @@
+//! Authoritative events and their payloads. Storage versions the positional
+//! envelope separately so existing histories keep their event IDs and layout.
+
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use tokeira_types::{
@@ -18,6 +21,32 @@ use crate::{
     },
 };
 
+/// Opaque SDK annotations from temporal/api/sdk/v1/event_group_marker.proto.
+/// The server copies even empty markers and repeated IDs in wire order
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:382-387 @ v1.32.0).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventGroupMarker {
+    /// A marker with no selected oneof arm still occupies a list position.
+    Unset,
+    /// A reference may omit the payload even on its first appearance.
+    Label {
+        /// Opaque SDK identifier.
+        id: String,
+        /// Optional label, including its original encoding and metadata.
+        label: Option<Payload>,
+    },
+    /// SDK association with the event that triggered a handler.
+    InboundEvent {
+        /// The reference is retained without resolving it against this run.
+        inbound_event_id: i64,
+    },
+    /// A handler can run before its acceptance has an event ID.
+    InboundUpdate {
+        /// Update ID supplied by the SDK.
+        inbound_update_id: String,
+    },
+}
+
 /// Authoritative history event.
 ///
 /// The exact storage encoding may change, but the semantic shape matters. Event
@@ -31,6 +60,10 @@ pub struct HistoryEvent {
     pub happened_at: OffsetDateTime,
     /// Semantic content of the event.
     pub kind: HistoryEventKind,
+    /// Only the event that records a worker command carries its markers.
+    pub event_group_markers: Vec<EventGroupMarker>,
+    /// Command metadata. Start metadata belongs to the started event kind.
+    pub user_metadata: Option<UserMetadata>,
 }
 
 /// Count external-payload references and declared bytes in one history event.

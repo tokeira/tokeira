@@ -34,13 +34,15 @@ fn legacy_child_initiation_has_its_frozen_positional_layout() {
     assert_eq!(postcard::to_allocvec(&kind).unwrap(), frozen);
     assert_eq!(kind.child_reuse_policy(), None);
     let event = HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: 7,
         happened_at: OffsetDateTime::UNIX_EPOCH,
         kind,
     };
     let bytes = encode_enveloped(
         PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
-        &vec![event.clone()],
+        &history_v2::Batch(std::slice::from_ref(&event)),
     )
     .unwrap();
     assert_eq!(
@@ -113,7 +115,7 @@ proptest! {
                 initiated_event_id: 4, started_event_id: 6,
             }
         };
-        let events = vec![HistoryEvent { event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
+        let events = vec![HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
         prop_assert_eq!(decode_history_events(tests::layout_state().run_key, &encode_history_events(&events).unwrap()).unwrap(), events);
     }
 
@@ -121,7 +123,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 15: Large recovery data round-trips within bounded writes.
     #[test]
     fn external_resolution_metadata_round_trips(control in "[a-z0-9]{0,1024}", completed in 1i64..1000) {
-        let event = HistoryEvent { event_id: 9, happened_at: OffsetDateTime::UNIX_EPOCH,
+        let event = HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 9, happened_at: OffsetDateTime::UNIX_EPOCH,
             kind: tokeira_kernel::HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 {
                 initiated_event_id: 7, namespace_id: tests::layout_state().namespace_id,
                 namespace: None, target_workflow_id: WorkflowId("target".into()), target_run_id: None,
@@ -145,7 +147,7 @@ proptest! {
         let current = postcard::to_allocvec(&kind).unwrap();
         prop_assert_eq!(&current[1..current.len()-1], &legacy[1..]);
         prop_assert_eq!(current[0], 59);
-        let events = vec![HistoryEvent { event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
+        let events = vec![HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
         let encoded = encode_history_events(&events).unwrap();
         let run = tests::layout_state().run_key;
         prop_assert_eq!(decode_history_events(run, &encoded).unwrap(), events);

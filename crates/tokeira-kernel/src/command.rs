@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+//! Inputs to deterministic transitions, including worker commands and the
+//! request context that must survive a retry of the same transition.
+
+use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
@@ -9,7 +12,7 @@ use tokeira_types::{
 };
 
 use crate::{
-    event::{ActivityResolution, HistoryEventKind},
+    event::{ActivityResolution, EventGroupMarker, HistoryEventKind},
     state::{
         ActivityState, CompletionCallback, ContinueAsNewVersioningBehavior, Link,
         OnConflictOptions, ParentClosePolicy, Priority, UserMetadata, VersioningBehavior,
@@ -371,18 +374,18 @@ pub enum WorkflowTaskFailedCause {
     /// 33`; commands.go:173-181 @ v1.31.0). Appended to preserve every
     /// existing postcard discriminant.
     PendingNexusOperationsLimitExceeded,
+    /// Worker-supplied number without a named kernel variant. Keep this after
+    /// the existing postcard discriminants in both hot state and history
+    /// (service/history/api/respondworkflowtaskfailed/api.go:88-113 @ v1.32.0).
+    Reported(i32),
 }
 
 impl WorkflowTaskFailedCause {
-    /// The cause's v1.31.0 `String()` rendering — the CamelCase shorthand the
-    /// generated Go enum stringer produces (e.g.
-    /// `WORKFLOW_TASK_FAILED_CAUSE_BAD_RECORD_MARKER_ATTRIBUTES` →
-    /// `"BadRecordMarkerAttributes"`). The invalid-command wire message is
-    /// composed from this name (`workflowTaskFailedCause.Message()`,
-    /// respondworkflowtaskcompleted/workflow_task_completed_handler.go:1502-1510
-    /// @ v1.31.0), and the corpus asserts the rendered strings verbatim.
-    pub fn as_str(&self) -> &'static str {
-        match self {
+    /// API shorthand for failure messages and reported problems. Known names
+    /// borrow static strings. Only a number outside the API needs allocation
+    /// (enums/v1/failed_cause.pb.go:205-298 in go.temporal.io/api v1.63.5).
+    pub fn as_str(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             // v1.31.0's proto value is NON_DETERMINISTIC_ERROR; the variant
             // name predates the corpus campaign and stays.
             Self::NonDeterminismError => "NonDeterministicError",
@@ -412,7 +415,29 @@ impl WorkflowTaskFailedCause {
             Self::BadModifyWorkflowPropertiesAttributes => "BadModifyWorkflowPropertiesAttributes",
             Self::BadScheduleNexusOperationAttributes => "BadScheduleNexusOperationAttributes",
             Self::PendingNexusOperationsLimitExceeded => "PendingNexusOperationsLimitExceeded",
-        }
+            // Reported problems use the API name, or the decimal value for an unknown
+            // number (service/history/workflow/mutable_state_impl.go:7008 @ v1.32.0
+            // and enums/v1/failed_cause.pb.go:205-298 in go.temporal.io/api v1.63.5).
+            Self::Reported(value) => match value {
+                0 => "Unspecified",
+                7 => "BadCompleteWorkflowExecutionAttributes",
+                9 => "BadCancelWorkflowExecutionAttributes",
+                12 => "StartTimerDuplicateId",
+                13 => "ResetStickyTaskQueue",
+                18 => "FailoverCloseCommand",
+                19 => "BadSignalInputSize",
+                21 => "BadBinary",
+                22 => "ScheduleActivityDuplicateId",
+                31 => "UnhandledUpdate",
+                34 => "BadRequestCancelNexusOperationAttributes",
+                35 => "FeatureDisabled",
+                37 => "PayloadsTooLarge",
+                38 => "ExternalStorageFailure",
+                39 => "WorkflowPauseRequestedBeforeTaskStarted",
+                40 => "RequestTooLarge",
+                _ => return Cow::Owned(value.to_string()),
+            },
+        })
     }
 }
 
@@ -1688,6 +1713,16 @@ impl Default for WorkflowTaskHeartbeat {
     }
 }
 
+/// Optional data for the event returned by a worker command. A present
+/// empty metadata message is distinct from an absent one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandAnnotations {
+    /// Ordered SDK markers, including unset oneofs.
+    pub event_group_markers: Vec<EventGroupMarker>,
+    /// Both payloads are optional and opaque.
+    pub user_metadata: Option<UserMetadata>,
+}
+
 /// Request from a worker that has finished processing a
 /// workflow task and is returning a batch of commands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1733,6 +1768,9 @@ pub struct WorkflowTaskCompletedRequest {
     /// Ordered list of workflow commands produced by the
     /// worker's replay/execution.
     pub commands: Vec<WorkflowCommand>,
+    /// Sparse entries keyed by the final command index after protocol resolution.
+    #[serde(default)]
+    pub command_annotations: BTreeMap<usize, CommandAnnotations>,
     /// What the edge measured on each command, by index. Empty means
     /// unmeasured, which checks no size (`workflow-task-command-limits`).
     #[serde(default)]

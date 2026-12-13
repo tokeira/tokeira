@@ -135,6 +135,8 @@ fn poll_history(
     }
     if synthesize && continues {
         history.push(tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: scheduled_event_id,
             happened_at: started.scheduled_time,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskScheduled {
@@ -146,6 +148,8 @@ fn poll_history(
         });
         history_principals.push(None);
         history.push(tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: started.token.started_event_id,
             happened_at: started.started_time,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
@@ -533,6 +537,8 @@ mod tests {
     fn signaled(event_id: i64) -> tokeira_storage::AttributedHistoryEvent {
         tokeira_storage::AttributedHistoryEvent {
             event: tokeira_kernel::HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id,
                 happened_at: OffsetDateTime::UNIX_EPOCH,
                 kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionSignaled {

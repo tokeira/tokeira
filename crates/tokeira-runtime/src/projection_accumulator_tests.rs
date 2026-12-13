@@ -165,6 +165,8 @@ async fn projection_accumulator_runtime_reset_commits_from_materialized_state() 
     let at = OffsetDateTime::now_utc();
     let events = vec![
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 3,
             happened_at: at,
             kind: HistoryEventKind::WorkflowTaskStarted {
@@ -182,6 +184,8 @@ async fn projection_accumulator_runtime_reset_commits_from_materialized_state() 
             },
         },
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 4,
             happened_at: at,
             kind: HistoryEventKind::WorkflowTaskCompleted {

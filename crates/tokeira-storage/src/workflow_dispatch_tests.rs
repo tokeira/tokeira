@@ -1512,6 +1512,7 @@ pub(crate) fn run_completion_inline_cases(
                             schedule_to_start_timeout: Duration::seconds(5),
                         }),
                         commands: Vec::new(),
+                        command_annotations: Default::default(),
                         command_sizes: Vec::new(),
                         heartbeat: Default::default(),
                         force_new_workflow_task: reason == 0,

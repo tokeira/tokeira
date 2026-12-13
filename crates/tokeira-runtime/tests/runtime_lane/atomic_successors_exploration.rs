@@ -298,6 +298,7 @@ async fn start_and_poll(
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(request.now),
             now: request.now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         },
     ))

@@ -982,6 +982,7 @@ async fn child_release_fixture_complete(
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::now_utc()),
             now: OffsetDateTime::now_utc(),

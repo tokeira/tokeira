@@ -3634,6 +3634,8 @@ mod tests {
                 expected_seq: current.transition_seq,
                 next_state,
                 history_events: smallvec![HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: current.last_event_id + 1,
                     happened_at: OffsetDateTime::now_utc(),
                     kind: event_kind,
@@ -4408,6 +4410,8 @@ mod tests {
 
             let history_events = if self.include_continue_event {
                 smallvec![HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: current.last_event_id + 1,
                     happened_at: OffsetDateTime::now_utc(),
                     kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionContinuedAsNew {
@@ -4434,6 +4438,8 @@ mod tests {
                 }]
             } else {
                 smallvec![HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: current.last_event_id + 1,
                     happened_at: OffsetDateTime::now_utc(),
                     kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionCompleted {

@@ -363,6 +363,7 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await
@@ -475,6 +476,7 @@ async fn run_with_activity(
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -491,6 +493,8 @@ async fn seed_history_size_over_the_limit(store: &InMemoryStore, run_key: RunKey
     next.transition_seq = state.transition_seq.next();
     next.last_event_id = state.last_event_id + 1;
     let event = HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: next.last_event_id,
         happened_at: OffsetDateTime::now_utc(),
         kind: HistoryEventKind::WorkflowExecutionSignaled {

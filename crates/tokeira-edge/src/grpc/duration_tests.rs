@@ -290,6 +290,7 @@ fn completion(command: WorkflowCommand) -> (WorkflowState, WorkflowTaskCompleted
         worker_deployment_name: None,
         sticky: None,
         commands: vec![command],
+        command_annotations: Default::default(),
         command_sizes: vec![],
         eager_activities: Default::default(),
         inline_workflow_task: None,

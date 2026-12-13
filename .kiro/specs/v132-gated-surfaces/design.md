@@ -203,8 +203,9 @@ no effect on the worker.
 ### Group C — event-group markers and the external-storage cause
 
 **Edge in.** The command translator keeps `Command.event_group_markers` for each
-command and hands the kernel a list of markers per command index, next to the
-commands.
+command and hands the kernel its markers and metadata by final command index.
+For example, if a protocol message is inserted before the close command, the close
+command's annotations stay with it at its new index.
 
 **Kernel.** One domain type and two fields:
 
@@ -245,14 +246,17 @@ function of its input.
 **Edge out.** The history serializer writes `event_group_markers` and, where the envelope
 holds it, `user_metadata` for every event (`crates/tokeira-edge/src/translate/history_serializer.rs:240-260`), so the
 history call, the reverse history call and poll responses all carry them.
+A legacy close-only read can replace the recorded event with an unannotated
+continued-as-new event (`service/history/api/get_history_util.go:574-584,588-638 @ v1.32.0`).
 
 **Reported causes.** `WorkflowTaskFailedCause` (`command.rs:252`) gains one variant,
 `Reported(i32)`, appended last, which holds the number of any cause the kernel does not
-name: 38 (`EXTERNAL_STORAGE_FAILURE`), the other unmodelled causes such as 7, 9, 11, 16,
+name: 38 (`EXTERNAL_STORAGE_FAILURE`), the other unmodelled causes such as 7, 9, 12, 13,
 34, 35, 37 and 40, and numbers the API does not define. `wft_failed_cause_from_proto`
-(`translate.rs:1745`) maps every number without a named variant to it, in place of the
-fallback to `WORKFLOW_WORKER_UNHANDLED_FAILURE`, and `wft_failed_cause_i32`
-(`history_serializer.rs:2268`) writes the number back. One variant covers every cause a
+maps every number without a named variant to it and `wft_failed_cause_i32`
+writes the number back. For example, 7 is `Reported(7)` while 11 and 16 use
+`BadContinueAsNewAttributes` and `BadStartChildExecutionAttributes`
+(`proto/upstream/temporal/api/enums/v1/failed_cause.proto`). One variant covers every cause a
 worker can report, so a future API cause needs no kernel change.
 
 ## Data Models
@@ -263,7 +267,7 @@ This spec follows the umbrella's shared rule for stored history (`.kiro/specs/te
 
 | Change | Where | Stored-format effect |
 |---|---|---|
-| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | New fields on every event: the umbrella rule's second point. They go into the one new history-batch envelope version shared with `v132-worker-deployments`; whichever spec lands first introduces it, with a frozen decoder for today's layout (a private copy of today's `HistoryEvent`) that sets both fields empty, and frozen-bytes fixtures of batches the current release wrote. Under the rule's third point, a batch is written in the new version only when some event in it holds a marker or command metadata; every other batch keeps today's layout and magic, byte for byte, so its History Size (`history_batch_encoded_len`) does not change. In a batch that uses the new version, each event costs two more bytes (the empty list's length and the absent option) |
+| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | A batch with any marker or command metadata uses TKH3. Every other batch uses TKH2 with unchanged bytes and History Size. The frozen decoder for TKHB and TKH2 supplies empty markers and absent metadata. In TKH3 each unannotated event costs two additional bytes for the empty list and absent option. Reset measures both layouts because the last event can select TKH3 for the entire batch. |
 | `WorkflowTaskCompletedRequest.command_annotations` | kernel command | None: commands are not persisted |
 | `WorkflowTaskFailedCause::Reported(i32)` | kernel enum, appended as the last variant | Older blobs decode unchanged, because postcard writes a variant's index; no envelope moves. The cause is stored in two places: the `WorkflowTaskFailed` event in a history batch, and `WorkflowTaskProblem::Failed` in the run's hot state (`crates/tokeira-kernel/src/state.rs:26`). The hot-state envelope does not move for it |
 
@@ -347,7 +351,7 @@ marker-bearing command's first recorded event carries exactly its markers in ord
 Every other event carries none, and serializing then deserializing the event keeps
 them byte for byte.
 
-**Validates: Requirements 9.1–9.6**
+**Validates: Requirements 9.1–9.7**
 
 ### Property 6: Each batch is written in the oldest layout that holds it, and every layout reads
 
@@ -357,7 +361,7 @@ exactly the bytes the previous layout would write. *For any* batch encoded in ei
 layout, and *for any* frozen fixture the current release wrote, decoding returns the
 encoded events, with empty markers and no metadata for the previous layout.
 
-**Validates: Requirement 9.5 for batches stored before the change; Data Models**
+**Validates: Requirements 9.5–9.7 and Data Models**
 
 ## Testing Strategy
 
@@ -370,5 +374,6 @@ encoded events, with empty markers and no metadata for the previous layout.
   failure shape and the limit constant.
 - In-process gRPC tests pin both disabled worker commands. A gRPC
   round-trip test in `apps/tokeirad/tests/grpc_roundtrip.rs` sends a start-timer
-  command with markers and reads them back from history.
+  command with markers and metadata and reads them back from history. It also
+  reads back failure causes 38 and 7 from separate runs.
 - Corpus: the suites and leaves of Requirement 11.

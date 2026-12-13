@@ -25,23 +25,24 @@ use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityState, BasicKernel,
     CallbackAttemptOutcome, CallbackCompletionOutcome, CallbackSpec, CallbackState,
     CallbackTrigger, CancelRequest, ChildResolution, ChildResolvedRequest,
-    ChildStartConfirmedRequest, ChildStartResult, ChildWorkflowState, Command, CompletionCallback,
-    CompletionCallbackAttemptedRequest, ContinueAsNewVersioningBehavior, DispatchOp,
-    ExternalCancelResolvedRequest, ExternalCancelResult, ExternalSignalResolvedRequest,
-    ExternalSignalResult, ExternalWorkflowExecution, FieldChange, Link, LoadedRun,
-    NexusCompletionOutcome, NexusOperationCancellationState, NexusOperationResolvedRequest,
-    NexusResolution, NexusTimeoutType, ParentClosePolicy, PauseActivityRequest, PauseInfo,
-    PauseWorkflowRequest, PendingExternalCancel, PendingExternalSignal, PendingNexusOperation,
-    PendingUpdate, PendingWorkflowTask, Priority, Reject, ReplayContext, RequestDedupeOp,
-    ResetActivityRequest, ResetRequest, RetryContinuation, RetryState, SignalRequest, StartRequest,
-    StartWorkflowTaskRequest, TerminateRequest, TimerDueRequest, TimerOp, TimerState, Transition,
-    UnpauseActivityRequest, UnpauseWorkflowRequest, UpdateActivityOptionsRequest,
-    UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, UserMetadata, VersionTarget,
-    VersioningBehavior, VersioningOverride, VersioningOverrideChange, WorkerDeploymentVersionRef,
-    WorkerVersionStamp, WorkflowCommand, WorkflowExecutionTimedOutRequest, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits, WorkflowTaskFailedCause,
-    WorkflowTaskFailedRequest, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
-    WorkflowTimeoutType, WorkflowVersioningInfo,
+    ChildStartConfirmedRequest, ChildStartResult, ChildWorkflowState, Command, CommandAnnotations,
+    CompletionCallback, CompletionCallbackAttemptedRequest, ContinueAsNewVersioningBehavior,
+    DispatchOp, EventGroupMarker, ExternalCancelResolvedRequest, ExternalCancelResult,
+    ExternalSignalResolvedRequest, ExternalSignalResult, ExternalWorkflowExecution, FieldChange,
+    Link, LoadedRun, NexusCompletionOutcome, NexusOperationCancellationState,
+    NexusOperationResolvedRequest, NexusResolution, NexusTimeoutType, ParentClosePolicy,
+    PauseActivityRequest, PauseInfo, PauseWorkflowRequest, PendingExternalCancel,
+    PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Priority,
+    Reject, ReplayContext, RequestDedupeOp, ResetActivityRequest, ResetRequest, RetryContinuation,
+    RetryState, SignalRequest, StartRequest, StartWorkflowTaskRequest, TerminateRequest,
+    TimerDueRequest, TimerOp, TimerState, Transition, UnpauseActivityRequest,
+    UnpauseWorkflowRequest, UpdateActivityOptionsRequest, UpdateExecutionOptionsRequest,
+    UpdateProtocolBody, UpdateRequest, UserMetadata, VersionTarget, VersioningBehavior,
+    VersioningOverride, VersioningOverrideChange, WorkerDeploymentVersionRef, WorkerVersionStamp,
+    WorkflowCommand, WorkflowExecutionTimedOutRequest, WorkflowState, WorkflowTaskCompletedRequest,
+    WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
+    WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType, WorkflowTimeoutType,
+    WorkflowVersioningInfo,
     event::{HistoryEvent, HistoryEventKind},
     kernel::Kernel,
     merge_priority,
@@ -285,6 +286,7 @@ fn completion_request(
         delivered_update_ids: Vec::new(),
         request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         now,
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }
@@ -348,6 +350,134 @@ fn bounded_workflow_command(
             target_run_id: None,
             control: format!("cancel-{index}"),
         },
+    }
+}
+
+fn arb_annotations() -> impl Strategy<Value = CommandAnnotations> {
+    let marker = prop_oneof![
+        Just(EventGroupMarker::Unset),
+        ("[ab]{0,3}", prop::option::of(any::<Vec<u8>>())).prop_map(|(id, label)| {
+            EventGroupMarker::Label {
+                id,
+                label: label.map(Payload::new),
+            }
+        }),
+        any::<i64>()
+            .prop_map(|inbound_event_id| EventGroupMarker::InboundEvent { inbound_event_id }),
+        "[ab]{0,3}"
+            .prop_map(|inbound_update_id| EventGroupMarker::InboundUpdate { inbound_update_id }),
+    ];
+    let metadata = (prop::option::of(any::<u8>()), prop::option::of(any::<u8>())).prop_map(
+        |(summary, details)| UserMetadata {
+            summary: summary.map(|byte| Payload::new(vec![byte])),
+            details: details.map(|byte| Payload::new(vec![byte])),
+        },
+    );
+    (
+        prop::collection::vec(marker, 0..5),
+        prop::option::of(metadata),
+    )
+        .prop_map(|(event_group_markers, user_metadata)| CommandAnnotations {
+            event_group_markers,
+            user_metadata,
+        })
+}
+
+proptest! {
+    // Feature: v132-gated-surfaces, Property 5: markers land on the recording event, unchanged
+    // A second cancellation event and protocol updates cannot claim another event's annotations.
+    #[test]
+    fn command_annotations_follow_the_recording_event(
+        choices in prop::collection::vec((0u8..8, arb_annotations()), 0..9),
+        pairs in prop::collection::vec(arb_annotations(), 5),
+        close in 0u8..5,
+        last in arb_annotations(),
+    ) {
+        let now = fixed_now();
+        let state = with_pending_update(with_pending_wft(make_open_state(now), 3, Some(14), 1), "update");
+        let mut commands = Vec::new();
+        let mut expected = vec![CommandAnnotations::default()];
+        let mut annotations = BTreeMap::new();
+        for (index, (choice, annotation)) in choices.into_iter().enumerate() {
+            let command = match choice {
+                0..=3 => bounded_workflow_command(choice, index, state.namespace_id),
+                4 => WorkflowCommand::RecordMarker {
+                    marker_name: format!("marker-{index}"), details: Default::default(),
+                    failure: None, header: None,
+                },
+                5 => WorkflowCommand::UpsertMemoPatch(Default::default()),
+                6 => WorkflowCommand::UpsertSearchAttributesPatch(Default::default()),
+                _ => WorkflowCommand::StartTimer {timer_id: format!("t-{index}"), fire_at: now + Duration::minutes(1)},
+            };
+            commands.push(command);
+            expected.push(annotation.clone());
+            if annotation != CommandAnnotations::default() {
+                annotations.insert(index, annotation);
+            }
+        }
+
+        let scheduled = state.last_event_id + expected.len() as i64 + 1;
+        let more = [
+            bounded_workflow_command(1, commands.len(), state.namespace_id),
+            WorkflowCommand::RequestCancelActivity { scheduled_event_id: scheduled },
+            WorkflowCommand::ScheduleNexusOperation {
+                operation_id: "op".into(), endpoint: "endpoint".into(), service: "service".into(),
+                operation: "operation".into(), input: Default::default(), schedule_to_close_timeout: Some(Duration::minutes(1)),
+                schedule_to_start_timeout: None, start_to_close_timeout: None,
+            },
+            WorkflowCommand::CancelNexusOperation { scheduled_event_id: scheduled + 4 },
+            WorkflowCommand::ProtocolMessage {
+                message_id: "response".into(),
+                body: UpdateProtocolBody::Completed {
+                    update_id: "update".into(), meta_update_id: Some("update".into()), identity: "worker".into(),
+                    failure: None, result: Default::default(),
+                },
+            },
+        ];
+        for (command, annotation) in more.into_iter().zip(pairs) {
+            annotations.insert(commands.len(), annotation.clone());
+            if matches!(command, WorkflowCommand::ProtocolMessage { .. }) {
+                expected.push(Default::default());
+            } else {
+                expected.push(annotation);
+            }
+            if matches!(command, WorkflowCommand::RequestCancelActivity { .. }) {
+                expected.push(Default::default());
+                expected.push(Default::default());
+            }
+            commands.push(command);
+        }
+        commands.push(WorkflowCommand::StartTimerWithTimeout {timer_id: "cancel".into(), timeout: Duration::minutes(1)});
+        expected.push(Default::default());
+        annotations.insert(commands.len(), last.clone());
+        commands.push(WorkflowCommand::CancelTimer {timer_id: "cancel".into()});
+        expected.push(last.clone());
+        if close != 0 {
+            annotations.insert(commands.len(), last.clone());
+            expected.push(last);
+            commands.push(match close {
+                1 => WorkflowCommand::CompleteWorkflow {result: Default::default()},
+                2 => WorkflowCommand::FailWorkflow {failure: payload("failure")},
+                3 => WorkflowCommand::CancelWorkflow {details: None},
+                _ => WorkflowCommand::ContinueAsNew {
+                    new_run_id: RunId::new(), workflow_type: state.workflow_type.clone(), task_queue: state.task_queue.clone(),
+                    input: Default::default(), memo: Default::default(), search_attributes: Default::default(),
+                    workflow_execution_timeout: None, workflow_run_timeout: None, workflow_task_timeout: Duration::seconds(10),
+                    retry_policy: None, header: None, initial_versioning_behavior: Default::default(), successor_versioning_info: None,
+                },
+            });
+        }
+        let mut request = completion_request(&state, commands, Default::default(), None, None, false, now);
+        request.command_annotations = annotations;
+        let transition = BasicKernel.apply(LoadedRun::Existing(state), Command::WorkflowTaskCompleted(request)).unwrap();
+        prop_assert!(transition.history_events.len() >= expected.len());
+        for (index, event) in transition.history_events.iter().enumerate() {
+            let annotation = expected.get(index).cloned().unwrap_or_default();
+            prop_assert_eq!(&event.event_group_markers, &annotation.event_group_markers);
+            prop_assert_eq!(&event.user_metadata, &annotation.user_metadata);
+            let bytes = postcard::to_allocvec(event).unwrap();
+            prop_assert_eq!(&postcard::from_bytes::<HistoryEvent>(&bytes).unwrap(), event);
+        }
     }
 }
 
@@ -1686,6 +1816,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -1788,6 +1919,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -1831,6 +1963,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -1874,6 +2007,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -1916,6 +2050,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -2578,6 +2713,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         );
@@ -2955,6 +3091,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -3057,6 +3194,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -3345,6 +3483,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             ).unwrap();
@@ -3547,6 +3686,8 @@ proptest! {
             first_run_started_at: Some(now),
         };
         let start_event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: now,
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3596,6 +3737,8 @@ proptest! {
             let logical_seq = LogicalTaskSeq(index as u64 + 1);
             let scheduled_event_id = next_event_id;
             history.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: scheduled_event_id,
                 happened_at: now,
                 kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -3609,6 +3752,8 @@ proptest! {
 
             let started_event_id = next_event_id;
             history.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: started_event_id,
                 happened_at: now,
                 kind: HistoryEventKind::WorkflowTaskStarted {
@@ -3628,6 +3773,8 @@ proptest! {
             next_event_id += 1;
 
             history.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: next_event_id,
                 happened_at: now,
                 kind: HistoryEventKind::WorkflowTaskCompleted {
@@ -3883,6 +4030,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -3927,6 +4075,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -4010,6 +4159,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             ),
@@ -4191,6 +4341,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -4675,6 +4826,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5260,6 +5412,7 @@ fn property_23_request_cancel_activity_preserves_activity() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5319,6 +5472,7 @@ fn property_24_cancel_timer_removes_timer() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5391,6 +5545,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5477,6 +5632,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5553,6 +5709,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5779,6 +5936,7 @@ fn property_42_parent_close_policy_all_paths() {
                             time::OffsetDateTime::UNIX_EPOCH,
                         ),
                         now,
+                        command_annotations: Default::default(),
                         command_sizes: Vec::new(),
                     }),
                 )
@@ -5938,6 +6096,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5972,6 +6131,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -6019,6 +6179,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -6058,6 +6219,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -6100,6 +6262,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -6157,6 +6320,7 @@ fn property_57_close_clears_pending_updates() {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             )
@@ -6244,6 +6408,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -6300,6 +6465,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -6622,6 +6788,7 @@ fn property_63_close_preserves_execution_options() {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             )
@@ -6791,6 +6958,7 @@ fn drive_close(kind: &CloseKind, now: OffsetDateTime) -> Transition {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
     };
@@ -6934,6 +7102,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             ),
@@ -7018,6 +7187,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -7200,6 +7370,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -7263,6 +7434,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         );
@@ -7311,6 +7483,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -7515,6 +7688,7 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             )
@@ -7711,6 +7885,7 @@ proptest! {
                 time::OffsetDateTime::UNIX_EPOCH,
             ),
             now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         };
         let transition = kernel
@@ -7815,6 +7990,7 @@ proptest! {
                         received_at: now,
                     },
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             )
@@ -7946,6 +8122,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             );
@@ -8066,6 +8243,7 @@ fn fail_workflow_completion_request(state: &WorkflowState) -> WorkflowTaskComple
         delivered_update_ids: Vec::new(),
         request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
         now: fixed_now(),
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }

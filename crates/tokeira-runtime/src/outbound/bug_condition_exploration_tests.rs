@@ -284,6 +284,7 @@ impl Fixture {
                         delivered_update_ids: Vec::new(),
                         request: RequestContext::unattributed(start.now),
                         now: start.now,
+                        command_annotations: Default::default(),
                         command_sizes: Vec::new(),
                     }),
                     successor_plan,

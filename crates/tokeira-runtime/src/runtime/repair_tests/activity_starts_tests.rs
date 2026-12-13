@@ -143,6 +143,8 @@ async fn seed_start(repo: &Arc<Repo>) -> (WorkflowState, ActivityTaskStartReques
     activity.current_attempt_scheduled_at = Some(activity.scheduled_at);
     activity.start_to_close_timeout = Some(Duration::minutes(1));
     let event = HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: activity.schedule_event_id,
         happened_at: activity.scheduled_at,
         kind: HistoryEventKind::ActivityTaskScheduled {

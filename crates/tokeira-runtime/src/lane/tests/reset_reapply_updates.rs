@@ -26,6 +26,8 @@ fn history(kinds: Vec<HistoryEventKind>) -> Vec<HistoryEvent> {
         .into_iter()
         .zip(1..)
         .map(|(kind, event_id)| HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at: OffsetDateTime::UNIX_EPOCH,
             kind,

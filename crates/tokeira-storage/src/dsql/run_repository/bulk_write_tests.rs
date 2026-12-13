@@ -460,6 +460,8 @@ async fn dsql_bulk_purge_pages_delete_exact_rows() -> Result<()> {
                     first_event_id: event_id,
                     last_event_id: event_id,
                     events_data: codec::encode_history_events(&[HistoryEvent {
+                        event_group_markers: Vec::new(),
+                        user_metadata: None,
                         event_id,
                         happened_at,
                         kind: crate::bulk_write_tests::signal(index, 16),

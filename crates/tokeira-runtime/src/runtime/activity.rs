@@ -3438,6 +3438,8 @@ mod tests {
     /// and header from.
     fn scheduled_event(activity: &tokeira_kernel::ActivityState) -> tokeira_kernel::HistoryEvent {
         tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: activity.schedule_event_id,
             happened_at: activity.scheduled_at,
             kind: HistoryEventKind::ActivityTaskScheduled {

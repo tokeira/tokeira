@@ -204,6 +204,8 @@ pub(crate) fn with_events(
         .into_iter()
         .enumerate()
         .map(|(offset, kind)| HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: first + offset as i64,
             happened_at,
             kind,

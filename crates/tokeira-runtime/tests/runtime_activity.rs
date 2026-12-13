@@ -599,6 +599,7 @@ async fn resolve_activity_token_refuses_a_closed_run() -> Result<()> {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -699,6 +700,7 @@ async fn cancel_activity_task_emits_canceled_history_with_worker_identity() -> R
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(now),
             now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -968,6 +970,7 @@ async fn start_and_schedule_activity_with_version(
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;

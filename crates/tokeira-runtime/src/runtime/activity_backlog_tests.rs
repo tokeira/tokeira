@@ -69,6 +69,8 @@ pub(super) fn fixture(queue: &QueueKey, priorities: &[i32], future: bool) -> Tra
             last_heartbeat_at: None,
         };
         item.history_events.push(HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: activity.schedule_event_id,
             happened_at: at,
             kind: HistoryEventKind::ActivityTaskScheduled {

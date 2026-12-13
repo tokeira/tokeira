@@ -414,6 +414,8 @@ pub struct RespondWorkflowTaskCompletedRequest {
     pub worker_instance_key: String,
     pub worker_control_task_queue: String,
     pub commands: Vec<WorkflowCommand>,
+    /// Only annotated commands have an entry, indexed after protocol messages are inserted.
+    pub command_annotations: BTreeMap<usize, tokeira_kernel::CommandAnnotations>,
     /// What was measured on each command's proto, by index
     /// (`workflow-task-command-limits`).
     pub command_sizes: Vec<tokeira_kernel::CommandPayloadSizes>,
@@ -1793,6 +1795,8 @@ mod external_payload_stats_tests {
         ];
         let events = vec![
             tokeira_kernel::HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: time::OffsetDateTime::UNIX_EPOCH,
                 kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionSignaled {
@@ -1805,6 +1809,8 @@ mod external_payload_stats_tests {
                 },
             },
             tokeira_kernel::HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 2,
                 happened_at: time::OffsetDateTime::UNIX_EPOCH,
                 kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionSignaled {

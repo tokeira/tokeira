@@ -155,7 +155,7 @@ proptest! {
                 | HistoryEventKind::StartChildWorkflowExecutionInitiated { memo: m, search_attributes: a, .. } => { *m = memo.clone(); *a = search.clone(); },
                 _ => unreachable!(),
             }
-            let response = history_event_to_proto(&HistoryEvent { event_id: 1, happened_at: OffsetDateTime::UNIX_EPOCH, kind });
+            let response = history_event_to_proto(&HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 1, happened_at: OffsetDateTime::UNIX_EPOCH, kind });
             let (memo, search) = match response.attributes.unwrap() {
                 history::history_event::Attributes::WorkflowExecutionStartedEventAttributes(a) => (a.memo, a.search_attributes),
                 history::history_event::Attributes::WorkflowExecutionContinuedAsNewEventAttributes(a) => (a.memo, a.search_attributes),

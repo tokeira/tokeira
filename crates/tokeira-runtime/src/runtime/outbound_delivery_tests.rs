@@ -69,7 +69,7 @@ proptest! {
             let payload = Payloads(vec![Payload::new(bytes)]);
             let mut transition = BasicKernel.apply(LoadedRun::Absent, Command::Start(source.clone())).unwrap();
             let initiation = transition.next_state.last_event_id + 1;
-            transition.history_events.push(HistoryEvent { event_id: initiation, happened_at: source.now,
+            transition.history_events.push(HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: initiation, happened_at: source.now,
                 kind: HistoryEventKind::SignalExternalWorkflowExecutionInitiated { workflow_task_completed_event_id: 0,
                     namespace_id: target.namespace_id, namespace: None, target_workflow_id: target.workflow_id.clone(), target_run_id: Some(target.run_id),
                     signal_name: "signal".into(), input: payload.clone(), header: None, control: "control".into() } });

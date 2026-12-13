@@ -33,8 +33,8 @@ assigns this spec these new suites: `TestTimeSkippingTestSuite` (1 / 14 / 0 / 0)
 `TestDispatchCancelToWorkerWithEagerActivity` (0 / 1 / 0 / 0), plus the finding
 "Time skipping refused when present". This spec owns no regression of a `1.31.0` clean tier.
 
-This spec adds no crate, no dependency and no configuration option. It adds one kernel
-event field and one kernel failure cause (Requirements 9 and 10); the design states
+This spec adds no crate, no dependency and no configuration option. It adds two kernel
+event fields and one kernel failure cause (Requirements 9 and 10); the design states
 both as stored-format changes under the umbrella's shared rule for stored history
 (`.kiro/specs/temporal-v1.32-compatibility/design.md` § Stored history across the delta specs).
 
@@ -137,14 +137,13 @@ its default dynamic configuration:
 - **Worker config.** The handlers in `crates/tokeira-edge/src/grpc/workflow_service.rs`
   return the disabled command's name before request validation. The runtime
   dispatches no worker commands.
-- **Event-group markers.** `Command.event_group_markers` is dropped
-  (`UNSUPPORTED_FIELDS.md:120`). The kernel `HistoryEvent` has no envelope field for
-  them (`crates/tokeira-kernel/src/event.rs:21-34`). The history serializer writes an
-  empty list.
-- **External storage.** `sdk.v1.ExternalStorageReference` has no carrier in any API
-  message (`UNSUPPORTED_FIELDS.md:128-130`). `wft_failed_cause_from_proto` maps every
-  unmodelled cause, including `EXTERNAL_STORAGE_FAILURE` (38), to
-  `WORKFLOW_WORKER_UNHANDLED_FAILURE` (`translate.rs:1738-1776`).
+- **Event-group markers.** The command translator in
+  `crates/tokeira-edge/src/grpc/translate.rs` keeps markers and metadata beside
+  the command through protocol resolution. The kernel writes them on the
+  recording event and the history serializer returns them.
+- **External storage.** `sdk.v1.ExternalStorageReference` travels inside payload
+  content. `wft_failed_cause_from_proto` keeps the number of every cause without
+  a named kernel variant, including `EXTERNAL_STORAGE_FAILURE` (38).
 - **Propagation.** No run ever holds time-skipping state, and the history serializer
   never writes `time_skipping_config`, `time_skipping_state_propagation` or
   `time_skipping_info`. This already matches `1.32.0` under the stock gate.
@@ -453,15 +452,17 @@ appear on the event that command records, as `1.32.0` stores them.
 4. THE markers SHALL be stored as sent: no validation, no size check, an unset
    variant kept as unset. `1.32.0` makes no check of them.
 5. `GetWorkflowExecutionHistory`, its reverse form, and the history on a workflow-task
-   poll SHALL return each event's markers in field 304.
+   poll SHALL return each recorded event's markers in field 304. A synthetic close
+   event for a legacy client carries neither markers nor metadata. For example, a
+   close-only read without `follows-next-run-id` returns an unannotated
+   continued-as-new event when the completed event names a successor
+   (`service/history/api/get_history_util.go:574-584,588-638 @ v1.32.0`).
 6. Events that no command records SHALL carry no markers.
 7. WHEN a command of a kind in criterion 1 carries `user_metadata`, THE kernel SHALL
    record it, unchanged, on the same event that receives the command's markers, and every
    history read SHALL return it on that event. `1.32.0` copies it next to the markers,
    with no gate and no check (`workflow_task_completed_handler.go:382-384`;
-   `components/nexusoperations/workflow/commands.go:236, 306 @ v1.32.0`). Today Tokeira
-   writes `user_metadata` only on the started event
-   (`crates/tokeira-edge/src/translate/history_serializer.rs:309-317`). Example: a
+   `components/nexusoperations/workflow/commands.go:236, 306 @ v1.32.0`). Example: a
    start-timer command with `user_metadata.summary` "wait for payment" yields a
    `TIMER_STARTED` event whose `user_metadata.summary` is that payload. The protocol-message
    rule of criterion 3 applies to it too.
@@ -481,10 +482,9 @@ storage failures handled as `1.32.0` handles them.
    SHALL record that cause's number verbatim, including causes Tokeira's kernel does not
    name and numbers the API does not define. `1.32.0` passes `request.GetCause()` to the
    event unchanged (`service/history/api/respondworkflowtaskfailed/api.go:84-130
-   @ v1.32.0`). Today Tokeira records every cause it does not model as
-   `WORKFLOW_WORKER_UNHANDLED_FAILURE` (`crates/tokeira-edge/src/grpc/translate.rs:1738-1776`).
+   @ v1.32.0`).
    Example: a worker reporting `WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE` (38),
-   or `WORKFLOW_TASK_FAILED_CAUSE_RESET_STICKY_TASK_QUEUE` (7), gets a
+   or `WORKFLOW_TASK_FAILED_CAUSE_BAD_COMPLETE_WORKFLOW_EXECUTION_ATTRIBUTES` (7), gets a
    `WORKFLOW_TASK_FAILED` event with cause 38, or 7.
 2a. `WORKFLOW_TASK_FAILED_CAUSE_GRPC_MESSAGE_TOO_LARGE` SHALL keep terminating the run,
    as `1.32.0` does (`api.go:88-101 @ v1.32.0`) and Tokeira already does.

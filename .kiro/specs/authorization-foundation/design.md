@@ -211,8 +211,8 @@ pub struct CallTarget<'a> {
 ### Action classification (edge)
 
 `Action` grows the missing per-RPC variants (operator search-attribute trio, remote-cluster trio,
-Nexus-endpoint five, standalone-activity eight, `DescribeMutableState`) and gains a total
-function:
+Nexus-endpoint five, standalone-activity eight, `DescribeMutableState`, and the twenty-two
+Schedule, Worker Deployment and `UpdateTaskQueueConfig` calls) and gains a total function:
 
 ```rust
 impl Action {
@@ -266,6 +266,14 @@ pub trait Authenticator: Send + Sync {
   domain layer) — call `begin` with new standalone-activity actions (classification
   `metadata.go:91-98 @ v1.31.0`, noting `PollActivityExecution` is ReadOnly); AdminService
   `DescribeMutableState` (`grpc/admin_service.rs:39-77`) calls `begin` under cluster/Admin.
+  The Schedule, Worker Deployment and `UpdateTaskQueueConfig` handlers work on the namespace's
+  stores from the gRPC adapter itself, so they share one adapter helper that calls `begin` with
+  the handler's own action as its first step, ahead of every request check and store access —
+  the order of v1.31.0's interceptor chain, where authorization runs before the namespace state
+  check and the handler (`service/frontend/fx.go:256-290 @ v1.31.0`). The HTTP API transcodes
+  into the same handlers, so it needs no separate check. The helper turns `begin`'s not-found
+  for an empty name into `INVALID_ARGUMENT` `Namespace not set on request.`, which is what the
+  state check answers for these calls (`namespace_validator.go:306-311 @ v1.31.0`).
 - **Task-token namespace identity + enforcement** (Requirement 6). Today every token-bearing
   handler authorizes with `namespace = None` before decoding the token
   (`crates/tokeira-edge/src/workflow_service.rs:3437` pattern), and no tokeira token carries a

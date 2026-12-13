@@ -202,6 +202,31 @@ behaviour must remain byte-identical throughout (Invariant I1).
   - Run `cargo test --workspace` (campaign convention).
   - Run `cargo test --workspace --features conformance` equivalent for the gated crates.
 
+- [x] 11. Schedule, Worker Deployment and task-queue configuration admission
+  - [x] 11.1 Give the twenty-two Schedule, Worker Deployment and `UpdateTaskQueueConfig` calls
+    their own actions (classification and exact API name per `metadata.go:125-175 @ v1.31.0`) and
+    admit each through `begin` before any validation, lookup or store access; refuse an empty
+    namespace after authorization with `Namespace not set on request.`
+    - _Requirements: 4.4, 5.1, 5.2, 5.4_
+    - DONE. Every one of the twenty-two handlers now opens with the adapter's admission helper;
+      `UpdateSchedule`'s memo check, `CountSchedules`' and `UpdateTaskQueueConfig`'s namespace
+      checks, and `UpdateTaskQueueConfig`'s task-queue check moved behind it. An audit of every
+      WorkflowService, OperatorService and AdminService handler and of the HTTP API routes found
+      no other namespace-acting handler without admission; the remaining unadmitted handlers
+      answer with a constant refusal and touch no namespace.
+  - [x] 11.2 Table test over the twenty-two calls: a denying authorizer, a caller with no
+    credential and one with an unverifiable credential under a configured JWT issuer are each
+    refused with `PERMISSION_DENIED` `Request unauthorized.` and the namespace's schedules,
+    deployments and task-queue configuration are unchanged; an allowing authorizer serves each
+    call; the authorizer is asked once per call, for the call's own API name and namespace.
+    Unit rows for the new actions; an HTTP API test over one Schedule and one Worker Deployment
+    route.
+    - _Requirements: 5.1, 5.2, 5.4_
+    - DONE. `grpc_new_endpoints::namespace_call_authorization` (both tests),
+      `interceptors::tests::namespace_store_actions_carry_their_own_upstream_names`, and
+      `tokeira-engine`'s `http_api_namespace_authorization` (`403` and nothing created when
+      denied, `200` when allowed, one authorization per request).
+
 ## Task Dependency Graph
 
 ```json
@@ -214,7 +239,8 @@ behaviour must remain byte-identical throughout (Invariant I1).
     { "id": 4, "tasks": ["5.2", "6.2", "6.3", "7.1", "8.1"] },
     { "id": 5, "tasks": ["6.4", "6.5", "8.2"] },
     { "id": 6, "tasks": ["9.1", "9.2", "9.3", "9.4"] },
-    { "id": 7, "tasks": ["10"] }
+    { "id": 7, "tasks": ["10"] },
+    { "id": 8, "tasks": ["11.1", "11.2"] }
   ]
 }
 ```

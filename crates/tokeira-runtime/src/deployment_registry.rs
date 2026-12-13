@@ -1277,28 +1277,23 @@ impl DeploymentRegistry {
             .versions
             .get(&version.build_id)
             .ok_or(RegistryError::NotFound)?;
-        let mut view =
-            version_view_with_stats(&record.name, version_record, cmd.report_task_queue_stats);
-        if cmd.report_task_queue_stats {
-            // Read the ramp and membership from this same deployment snapshot.
-            // A ramp to unversioned also diverts part of the current queue's
-            // share (service/matching/task_queue_partition_manager.go:1384-1409 @ v1.32.0).
-            let routing = &record.routing_config;
-            let ramp = routing
-                .ramping_version
-                .as_ref()
-                .and_then(|key| record.versions.get(&key.build_id));
-            for membership in &mut view.task_queues {
-                if routing.ramping_to_unversioned
-                    || ramp.is_some_and(|version| {
-                        version.polled_task_queues.contains(&membership.task_queue)
-                    })
-                {
-                    membership.ramping_percentage = routing.ramping_version_percentage;
-                }
-            }
-        }
-        Ok(view)
+        Ok(version_view_with_stats(
+            &record.name,
+            version_record,
+            cmd.report_task_queue_stats,
+        ))
+    }
+
+    // Each queue type needs the membership of inactive versions as well as the
+    // two targets. Read the namespace once for all queues in a version describe.
+    pub(crate) async fn stats_deployments(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<StoredWorkerDeployment>, RegistryError> {
+        self.repository
+            .list_all_for_namespace(namespace_id)
+            .await
+            .map_err(RegistryError::from_storage_error)
     }
 
     pub async fn delete_version(&self, cmd: DeleteVersion) -> Result<(), RegistryError> {
@@ -2396,9 +2391,6 @@ pub struct VersionView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VersionTaskQueueView {
     pub task_queue: VersionTaskQueue,
-    /// Percentage of unversioned statistics assigned to the ramp for this queue.
-    /// Zero when no ramp applies to this task type.
-    pub ramping_percentage: f32,
     pub poller_count: Option<usize>,
     /// Live matching backlog, present only when the Describe request asked for
     /// task-queue stats.
@@ -2512,7 +2504,6 @@ pub fn version_view_with_stats(
             .cloned()
             .map(|task_queue| VersionTaskQueueView {
                 task_queue,
-                ramping_percentage: 0.0,
                 poller_count: report_task_queue_stats.then_some(0),
                 stats: report_task_queue_stats.then_some(Default::default()),
                 stats_by_priority_key: report_task_queue_stats.then_some(Default::default()),

@@ -5517,10 +5517,38 @@ pub fn describe_task_queue_request_to_edge(
     validate_queue_partition(task_queue, task_type, req.report_stats)
         .map_err(ProtoConversionError::InvalidArgument)?;
 
-    let task_kind = match req.task_queue_type {
+    let task_kind = match task_type {
         x if x == enums::TaskQueueType::Activity as i32 => TaskKind::Activity,
         _ => TaskKind::Workflow,
     };
+    // An omitted selector requests the default build (unversioned without
+    // assignment rules). An explicit empty selector selects nothing
+    // (service/matching/matching_engine.go:1451-1454,1795-1805 @ v1.32.0).
+    let enhanced = (req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32).then(|| {
+        let mut selection =
+            req.versions
+                .unwrap_or_else(|| taskqueue_proto::TaskQueueVersionSelection {
+                    unversioned: true,
+                    ..Default::default()
+                });
+        if selection.unversioned {
+            selection.build_ids.push(String::new());
+        }
+        crate::translate::EnhancedTaskQueueSelection {
+            build_ids: selection.build_ids.into_iter().collect(),
+            all_active: selection.all_active,
+            task_queue_types: if req.task_queue_types.is_empty() {
+                [
+                    enums::TaskQueueType::Workflow as i32,
+                    enums::TaskQueueType::Activity as i32,
+                ]
+                .into()
+            } else {
+                req.task_queue_types.into_iter().collect()
+            },
+            report_pollers: req.report_pollers,
+        }
+    });
 
     Ok(EdgeDescribeTaskQueueRequest {
         namespace: req.namespace,
@@ -5530,7 +5558,7 @@ pub fn describe_task_queue_request_to_edge(
             == Some(enums::TaskQueueKind::Sticky),
         include_status: req.include_task_queue_status,
         report_stats: req.report_stats,
-        enhanced: req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32,
+        enhanced,
     })
 }
 
@@ -5602,6 +5630,38 @@ fn task_queue_partition_to_proto(
 pub fn describe_task_queue_response_to_proto(
     resp: EdgeDescribeTaskQueueResponse,
 ) -> workflowservice::DescribeTaskQueueResponse {
+    // Enhanced replies have no legacy status, configuration or top-level
+    // statistics (service/matching/matching_engine.go:1551-1590 @ v1.32.0).
+    if let Some(versions) = resp.versions_info {
+        let versions_info = versions
+            .into_iter()
+            .map(|(id, types)| {
+                let types_info = types
+                    .into_iter()
+                    .map(|(kind, info)| {
+                        (
+                            kind,
+                            taskqueue_proto::TaskQueueTypeInfo {
+                                pollers: info.pollers.into_iter().map(poller_to_proto).collect(),
+                                stats: info.stats.map(task_queue_stats_to_proto),
+                            },
+                        )
+                    })
+                    .collect();
+                (
+                    id,
+                    taskqueue_proto::TaskQueueVersionInfo {
+                        types_info,
+                        task_reachability: enums::BuildIdTaskReachability::Unspecified as i32,
+                    },
+                )
+            })
+            .collect();
+        return workflowservice::DescribeTaskQueueResponse {
+            versions_info,
+            ..Default::default()
+        };
+    }
     // Worker-version capabilities are still absent, but queue-level Worker
     // Deployment versioning is published when the queue is owned by a deployment.
     let versioning_info = resp
@@ -5613,55 +5673,8 @@ pub fn describe_task_queue_response_to_proto(
         .map(|(priority_key, stats)| (priority_key, task_queue_stats_to_proto(stats)))
         .collect();
     let stats = resp.stats.map(task_queue_stats_to_proto);
-    let mut versions_info = std::collections::BTreeMap::new();
-    if resp.workflow_stats.is_some() || resp.activity_stats.is_some() {
-        let mut types_info = std::collections::BTreeMap::new();
-        if let Some(workflow_stats) = resp.workflow_stats {
-            types_info.insert(
-                enums::TaskQueueType::Workflow as i32,
-                taskqueue_proto::TaskQueueTypeInfo {
-                    pollers: Vec::new(),
-                    stats: Some(task_queue_stats_to_proto(workflow_stats)),
-                },
-            );
-        }
-        if let Some(activity_stats) = resp.activity_stats {
-            types_info.insert(
-                enums::TaskQueueType::Activity as i32,
-                taskqueue_proto::TaskQueueTypeInfo {
-                    pollers: Vec::new(),
-                    stats: Some(task_queue_stats_to_proto(activity_stats)),
-                },
-            );
-        }
-        versions_info.insert(
-            String::new(),
-            taskqueue_proto::TaskQueueVersionInfo {
-                types_info,
-                task_reachability: enums::BuildIdTaskReachability::Unspecified as i32,
-            },
-        );
-    }
     workflowservice::DescribeTaskQueueResponse {
-        pollers: resp
-            .pollers
-            .into_iter()
-            .map(
-                |poller| tokeira_proto::public::temporal::api::taskqueue::v1::PollerInfo {
-                    last_access_time: poller.last_access_time.map(to_proto_timestamp),
-                    identity: poller.identity,
-                    rate_per_second: poller.rate_per_second,
-                    worker_version_capabilities: None,
-                    deployment_options: poller.deployment.zip(poller.build_id).map(
-                        |(deployment_name, build_id)| deployment_proto::WorkerDeploymentOptions {
-                            deployment_name,
-                            build_id,
-                            worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-                        },
-                    ),
-                },
-            )
-            .collect(),
+        pollers: resp.pollers.into_iter().map(poller_to_proto).collect(),
         stats,
         stats_by_priority_key,
         versioning_info,
@@ -5673,7 +5686,23 @@ pub fn describe_task_queue_response_to_proto(
                 ..Default::default()
             }
         }),
-        versions_info,
+        versions_info: BTreeMap::new(),
+    }
+}
+
+fn poller_to_proto(poller: crate::translate::PollerInfo) -> taskqueue_proto::PollerInfo {
+    taskqueue_proto::PollerInfo {
+        last_access_time: poller.last_access_time.map(to_proto_timestamp),
+        identity: poller.identity,
+        rate_per_second: poller.rate_per_second,
+        worker_version_capabilities: None,
+        deployment_options: poller.deployment.zip(poller.build_id).map(
+            |(deployment_name, build_id)| deployment_proto::WorkerDeploymentOptions {
+                deployment_name,
+                build_id,
+                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+            },
+        ),
     }
 }
 
@@ -9538,7 +9567,7 @@ mod tests {
                 result
             };
             let mut merged = version.clone();
-            crate::grpc::runtime_adapter::absorb_unversioned_stats(&mut merged, source.clone(), 0.0, false);
+            tokeira_runtime::merge_priority_stats(&mut merged, tokeira_runtime::unversioned_share(source.clone(), 0.0, false));
             let total = tokeira_runtime::aggregate_priority_stats(&merged);
             for key in version.keys().chain(source.keys()) {
                 let stats = broker_backlog_stats_to_proto(merged[key]);
@@ -9608,13 +9637,7 @@ mod tests {
             },
         )]);
         for (ramping, expected) in [(false, (4, 7.0, 3.5)), (true, (2, 3.0, 1.5))] {
-            let mut bands = BTreeMap::new();
-            crate::grpc::runtime_adapter::absorb_unversioned_stats(
-                &mut bands,
-                source.clone(),
-                30.0,
-                ramping,
-            );
+            let bands = tokeira_runtime::unversioned_share(source.clone(), 30.0, ramping);
             let band = bands[&2];
             assert_eq!((band.count, band.add_rate, band.dispatch_rate), expected);
             assert!(band.rate_limiting_active);
@@ -9677,8 +9700,7 @@ mod tests {
                     ..Default::default()
                 },
             )]),
-            workflow_stats: None,
-            activity_stats: None,
+            versions_info: None,
         });
 
         assert_eq!(

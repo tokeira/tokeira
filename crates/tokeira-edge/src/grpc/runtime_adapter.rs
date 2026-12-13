@@ -18,7 +18,6 @@ use tokeira_runtime::{
 };
 use tokeira_storage::{
     CommitResult, ConflictToken, DeploymentKey, DeploymentTaskQueueType, RunRepository,
-    WorkerDeploymentVersionStatus,
 };
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, NamespaceId, Payload, Payloads,
@@ -32,40 +31,6 @@ use crate::{
         WorkflowRuntimeApi,
     },
 };
-
-// Split each band before adding it to a version. Rates conserve the total,
-// while both count shares round up and both keep the queue's flag
-// (service/matching/task_queue_partition_manager.go:1396-1409,1750-1822 @ v1.32.0).
-pub(super) fn absorb_unversioned_stats(
-    target: &mut tokeira_runtime::PriorityBacklogStats,
-    mut source: tokeira_runtime::PriorityBacklogStats,
-    ramp_percentage: f32,
-    ramping: bool,
-) {
-    if ramping && ramp_percentage == 0.0 {
-        return;
-    }
-    if ramp_percentage > 0.0 {
-        let share = if ramping {
-            ramp_percentage
-        } else {
-            100.0 - ramp_percentage
-        };
-        for band in source.values_mut() {
-            band.count = (band.count as f64 * f64::from(share) / 100.0).ceil() as usize;
-            if band.count == 0 {
-                band.oldest_age = std::time::Duration::ZERO;
-            }
-            let rate_share = |rate: f32| {
-                let ramp_rate = rate * ramp_percentage / 100.0;
-                if ramping { ramp_rate } else { rate - ramp_rate }
-            };
-            band.add_rate = rate_share(band.add_rate);
-            band.dispatch_rate = rate_share(band.dispatch_rate);
-        }
-    }
-    tokeira_runtime::merge_priority_stats(target, source);
-}
 
 #[derive(Clone, Debug)]
 pub struct RuntimeAdapter<R> {
@@ -469,6 +434,17 @@ where
         self.runtime
             .task_queue_backlog_stats_by_priority(queue)
             .await
+    }
+
+    async fn task_queue_stats_by_version(
+        &self,
+        queue: &QueueKey,
+        report_stats: bool,
+    ) -> EdgeResult<tokeira_runtime::TaskQueueVersionStats> {
+        self.runtime
+            .task_queue_stats_by_version(queue, report_stats)
+            .await
+            .map_err(registry_error_to_edge)
     }
 
     async fn sticky_task_queue_backlog_stats_by_priority(
@@ -1000,50 +976,10 @@ where
             .await
             .map_err(registry_error_to_edge)?;
         if report_stats {
-            for membership in &mut view.task_queues {
-                let task_kind = match membership.task_queue.task_queue_type {
-                    DeploymentTaskQueueType::Workflow => TaskKind::Workflow,
-                    DeploymentTaskQueueType::Activity => TaskKind::Activity,
-                    DeploymentTaskQueueType::Nexus | DeploymentTaskQueueType::Unspecified => {
-                        continue;
-                    }
-                };
-                let queue = QueueKey {
-                    namespace_id,
-                    task_queue: TaskQueueName(membership.task_queue.name.clone()),
-                    task_kind,
-                    deployment: Some(DeploymentId(view.deployment_name.0.clone())),
-                    build_id: Some(BuildId(view.build_id.0.clone())),
-                };
-                let mut stats_by_priority_key = self
-                    .runtime
-                    .task_queue_backlog_stats_by_priority(&queue)
-                    .await;
-                if matches!(
-                    view.record.status,
-                    WorkerDeploymentVersionStatus::Current | WorkerDeploymentVersionStatus::Ramping
-                ) {
-                    let unversioned = QueueKey {
-                        deployment: None,
-                        build_id: None,
-                        ..queue.clone()
-                    };
-                    let absorbed = self
-                        .runtime
-                        .task_queue_backlog_stats_by_priority(&unversioned)
-                        .await;
-                    absorb_unversioned_stats(
-                        &mut stats_by_priority_key,
-                        absorbed,
-                        membership.ramping_percentage,
-                        view.record.status == WorkerDeploymentVersionStatus::Ramping,
-                    );
-                }
-                membership.stats = Some(tokeira_runtime::aggregate_priority_stats(
-                    &stats_by_priority_key,
-                ));
-                membership.stats_by_priority_key = Some(stats_by_priority_key);
-            }
+            self.runtime
+                .populate_version_stats(namespace_id, &mut view)
+                .await
+                .map_err(registry_error_to_edge)?;
         }
         Ok(view)
     }

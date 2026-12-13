@@ -40,8 +40,9 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::activity_discovery::ActivityDiscoverySource as _;
 use crate::{
-    activity_discovery::ActivityDiscoverySource as _,
     activity_timeout::{
         ActivityTimeoutScannerConfig, ActivityTrackingState, run_activity_timeout_scanner,
     },
@@ -143,6 +144,7 @@ mod query;
 mod queue_home_delivery_exploration_tests;
 #[cfg(test)]
 mod queue_home_preservation_tests;
+mod queue_stats;
 mod ramp;
 #[cfg(test)]
 mod ramp_tests;
@@ -159,6 +161,7 @@ mod successor_semantics_tests;
 mod timer_deadline_tests;
 pub(crate) mod workflow_task;
 
+pub use queue_stats::{TaskQueueVersionStats, unversioned_share};
 pub use ramp::fingerprint32;
 pub use workflow_task::{PreparedWorkflowStart, continue_as_new_advice_policy};
 
@@ -1716,36 +1719,6 @@ where
             .collect()
     }
 
-    /// Snapshot live and durable backlog once, grouped by effective priority.
-    pub async fn task_queue_backlog_stats_by_priority(
-        &self,
-        queue: &QueueKey,
-    ) -> crate::PriorityBacklogStats {
-        let mut stats = match queue.task_kind {
-            TaskKind::Workflow => self.broker.backlog_stats_by_priority(queue).await,
-            TaskKind::Activity => {
-                self.activity_broker
-                    .volatile_backlog_stats_by_priority(queue)
-                    .await
-            }
-        };
-        if queue.task_kind == TaskKind::Workflow {
-            self.merge_workflow_dispatch_stats(queue, false, &mut stats)
-                .await;
-        } else {
-            self.merge_activity_dispatch_stats(queue, &mut stats).await;
-            // Durable intent can introduce a band the live broker has not
-            // offered yet. The flag belongs to the entire physical queue
-            // (service/matching/physical_task_queue_manager.go:687-701 @ v1.32.0).
-            if stats.values().any(|band| band.rate_limiting_active) {
-                for band in stats.values_mut() {
-                    band.rate_limiting_active = true;
-                }
-            }
-        }
-        stats
-    }
-
     /// Snapshot a directly addressed sticky workflow queue by priority band.
     ///
     /// This is a read-only matching observation. It does not make sticky work part
@@ -1755,17 +1728,6 @@ where
         queue: &QueueKey,
     ) -> crate::PriorityBacklogStats {
         let mut stats = self.broker.sticky_backlog_stats_by_priority(queue).await;
-        self.merge_workflow_dispatch_stats(queue, true, &mut stats)
-            .await;
-        stats
-    }
-
-    async fn merge_workflow_dispatch_stats(
-        &self,
-        queue: &QueueKey,
-        sticky: bool,
-        stats: &mut crate::PriorityBacklogStats,
-    ) {
         let source = crate::discovery::WorkflowSource {
             repo: self.repo.clone(),
             registry: self.worker_deployment_registry.clone(),
@@ -1777,84 +1739,44 @@ where
             let mut pages_left = 4usize;
             let limit =
                 std::num::NonZeroU32::new(crate::discovery::PAGE_SIZE).expect("nonzero page");
-            if sticky {
-                // Sticky intent is deliberately absent from the normal queue
-                // index. This rarely used diagnostic walks bounded home pages;
-                // it never widens the normal discovery query to include sticky work.
-                let count = self
-                    .shard_owner
-                    .read()
-                    .expect("shard owner lock poisoned")
-                    .shard_count();
-                for id in 0..count {
-                    let mut after = None;
-                    loop {
-                        if pages_left == 0 {
-                            return Ok(());
-                        }
-                        pages_left -= 1;
-                        let keys = self
-                            .repo
-                            .list_workflow_dispatch_for_home(ShardId(id), after, limit)
-                            .await?;
-                        for key in &keys {
-                            let LoadedRun::Existing(state) = self.repo.load_run(*key).await? else {
-                                continue;
-                            };
-                            if let Some(row) =
-                                tokeira_storage::derive_workflow_dispatch(&state, ShardId(id))
-                                && row.sticky
-                                && row.namespace_id == queue.namespace_id
-                                && row.queue_name == queue.task_queue
-                                && let Some(task) = source.resolve(&row).await?
-                                && task.queue == *queue
-                            {
-                                add_dispatch_stat(stats, &row, self.clock.now());
-                            }
-                        }
-                        if keys.len() < limit.get() as usize {
-                            break;
-                        }
-                        after = keys.last().copied();
+            // Sticky intent is deliberately absent from the normal queue
+            // index. This rarely used diagnostic walks bounded home pages;
+            // it never widens the normal discovery query to include sticky work.
+            let count = self
+                .shard_owner
+                .read()
+                .expect("shard owner lock poisoned")
+                .shard_count();
+            for id in 0..count {
+                let mut after = None;
+                loop {
+                    if pages_left == 0 {
+                        return Ok(());
                     }
-                }
-            } else {
-                let mut routes = vec![tokeira_storage::WorkflowDispatchRouting::Live];
-                if let Some(deployment) = &queue.deployment {
-                    routes.push(tokeira_storage::WorkflowDispatchRouting::Exact {
-                        deployment: deployment.clone(),
-                        build_id: queue.build_id.clone(),
-                    });
-                }
-                for routing in routes {
-                    let range = tokeira_storage::WorkflowDiscoveryRange {
-                        namespace_id: queue.namespace_id,
-                        queue_name: queue.task_queue.clone(),
-                        routing,
-                    };
-                    let mut after = None;
-                    loop {
-                        if pages_left == 0 {
-                            return Ok(());
+                    pages_left -= 1;
+                    let keys = self
+                        .repo
+                        .list_workflow_dispatch_for_home(ShardId(id), after, limit)
+                        .await?;
+                    for key in &keys {
+                        let LoadedRun::Existing(state) = self.repo.load_run(*key).await? else {
+                            continue;
+                        };
+                        if let Some(row) =
+                            tokeira_storage::derive_workflow_dispatch(&state, ShardId(id))
+                            && row.sticky
+                            && row.namespace_id == queue.namespace_id
+                            && row.queue_name == queue.task_queue
+                            && let Some(task) = source.resolve(&row).await?
+                            && task.queue == *queue
+                        {
+                            add_dispatch_stat(&mut stats, &row, self.clock.now());
                         }
-                        pages_left -= 1;
-                        let page = self
-                            .repo
-                            .list_workflow_dispatch_page(&range, after, limit)
-                            .await?;
-                        for row in &page.candidates {
-                            if range.matches(row)
-                                && let Some(task) = source.resolve(row).await?
-                                && task.queue == *queue
-                            {
-                                add_dispatch_stat(stats, row, self.clock.now());
-                            }
-                        }
-                        if page.exhausted {
-                            break;
-                        }
-                        after = page.last_examined;
                     }
+                    if keys.len() < limit.get() as usize {
+                        break;
+                    }
+                    after = keys.last().copied();
                 }
             }
             Ok(())
@@ -1863,75 +1785,7 @@ where
         if let Err(error) = result {
             tracing::warn!(?error, "failed to read workflow dispatch statistics");
         }
-    }
-
-    async fn merge_activity_dispatch_stats(
-        &self,
-        queue: &QueueKey,
-        stats: &mut crate::PriorityBacklogStats,
-    ) {
-        let source = crate::activity_discovery::ActivitySource {
-            repo: self.repo.clone(),
-            registry: self.worker_deployment_registry.clone(),
-            owner: self.shard_owner.clone(),
-        };
-        let range = tokeira_storage::ActivityDiscoveryRange {
-            namespace_id: queue.namespace_id,
-            queue_name: queue.task_queue.clone(),
-        };
-        let now = self.clock.now();
-        // Matching counts persisted work, including offers handed out but not
-        // started (service/matching/backlog_manager.go:200-207 @ v1.31.0). Future rows
-        // still represent history timers there. Keep this observation bounded
-        // to the same four physical pages as workflow statistics.
-        let mut durable = crate::PriorityBacklogStats::new();
-        let result: Result<()> = async {
-            let mut after = None;
-            let limit =
-                std::num::NonZeroU32::new(crate::discovery::PAGE_SIZE).expect("nonzero page");
-            for _ in 0..4 {
-                let page = self
-                    .repo
-                    .list_activity_dispatch_page(&range, now, after, limit)
-                    .await?;
-                for candidate in page.candidates {
-                    let row = match candidate.row {
-                        Ok(row) => row,
-                        Err(error) => {
-                            tracing::warn!(?error, "activity statistics row decode failed");
-                            continue;
-                        }
-                    };
-                    if range.matches(&row)
-                        && let Some(task) = source.resolve(&row).await?
-                        && task.queue == *queue
-                    {
-                        let priority =
-                            crate::task_ordering::effective_priority(row.priority.as_ref(), None);
-                        let band = durable.entry(i32::from(priority.priority_key)).or_default();
-                        band.count += 1;
-                        let age = (now - row.dispatch_at).try_into().unwrap_or_default();
-                        band.oldest_age = band.oldest_age.max(age);
-                    }
-                }
-                if page.exhausted {
-                    break;
-                }
-                after = page.last_examined;
-            }
-            Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => crate::broker::merge_priority_stats(stats, durable),
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    ?queue,
-                    "failed to read activity dispatch statistics"
-                );
-            }
-        }
+        stats
     }
 
     /// Cancel outstanding workflow polls and reject subsequent polls for a

@@ -35,6 +35,7 @@ use tokeira_kernel::{
 };
 use tokeira_proto::{
     conversions::{ProtoConversionError, common::failure_to_payload},
+    enums::TaskQueueType,
     public::temporal::api::{
         failure::v1 as failure_proto,
         rules::v1::{WorkflowRule, WorkflowRuleSpec},
@@ -892,6 +893,21 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         } else {
             std::collections::BTreeMap::from([(3, aggregate)])
         }
+    }
+
+    /// Read each source once before rendering default or enhanced statistics.
+    /// Runtimes without deployments have just the unversioned queue.
+    async fn task_queue_stats_by_version(
+        &self,
+        queue: &tokeira_types::QueueKey,
+        report_stats: bool,
+    ) -> EdgeResult<tokeira_runtime::TaskQueueVersionStats> {
+        let bands = if report_stats {
+            self.task_queue_backlog_stats_by_priority(queue).await
+        } else {
+            BTreeMap::new()
+        };
+        Ok(BTreeMap::from([(String::new(), bands)]))
     }
 
     /// Snapshot a directly addressed sticky workflow queue by priority band.
@@ -6874,6 +6890,80 @@ impl WorkflowService {
         .await
     }
 
+    async fn enhanced_task_queue_info(
+        &self,
+        queue: &tokeira_types::QueueKey,
+        selection: crate::translate::EnhancedTaskQueueSelection,
+        report_stats: bool,
+    ) -> EdgeResult<BTreeMap<String, BTreeMap<i32, crate::translate::TaskQueueTypeInfo>>> {
+        let mut versions = BTreeMap::new();
+        // Only an explicit ID (including unversioned) starts the partition
+        // lookup that expands all_active (service/matching/matching_engine.go:1466-1509 @ v1.32.0).
+        if selection.build_ids.is_empty() {
+            return Ok(versions);
+        }
+        for kind in selection.task_queue_types {
+            let task_kind = match TaskQueueType::try_from(kind) {
+                Ok(TaskQueueType::Workflow) => TaskKind::Workflow,
+                Ok(TaskQueueType::Activity) => TaskKind::Activity,
+                _ => continue,
+            };
+            let physical = tokeira_types::QueueKey {
+                task_kind,
+                ..queue.clone()
+            };
+            let mut sources = self
+                .runtime
+                .task_queue_stats_by_version(&physical, report_stats)
+                .await?;
+            let mut pollers = BTreeMap::<String, Vec<_>>::new();
+            if selection.report_pollers {
+                for poller in self.poller_registry.pollers(&physical, self.clock().now()) {
+                    let id = match (&poller.deployment, &poller.build_id) {
+                        (Some(deployment), Some(build)) => format!("{}:{}", deployment.0, build.0),
+                        _ => String::new(),
+                    };
+                    pollers
+                        .entry(id)
+                        .or_default()
+                        .push(active_poller_to_edge(poller));
+                }
+            }
+            // A loaded deployment queue also accepts the legacy dotted ID.
+            // Both spellings identify one source and return its canonical key
+            // (service/matching/task_queue_partition_manager.go:1323-1356,1483-1491 @ v1.32.0).
+            let aliases: BTreeMap<_, _> = sources
+                .keys()
+                .filter(|id| id.contains(':'))
+                .map(|id| (id.replacen(':', ".", 1), id.clone()))
+                .collect();
+            let mut selected = std::collections::BTreeSet::new();
+            for id in &selection.build_ids {
+                selected.insert(aliases.get(id).unwrap_or(id).clone());
+            }
+            if selection.all_active {
+                selected.extend(sources.keys().cloned());
+            }
+            for id in selected {
+                let stats = report_stats.then(|| {
+                    let bands = sources.remove(&id).unwrap_or_default();
+                    tokeira_runtime::aggregate_priority_stats(&bands).into()
+                });
+                let info = crate::translate::TaskQueueTypeInfo {
+                    pollers: pollers.remove(&id).unwrap_or_default(),
+                    stats,
+                };
+                versions
+                    .entry(id)
+                    .or_insert_with(BTreeMap::new)
+                    .insert(kind, info);
+            }
+        }
+        Ok(versions)
+    }
+
+    /// Default mode combines the selected type across versions. Enhanced mode
+    /// keeps the versions separate even for a queue without a backlog.
     pub async fn describe_task_queue(
         &self,
         headers: &HeaderMap,
@@ -6918,6 +7008,20 @@ impl WorkflowService {
                     None,
                     None,
                 );
+                if let Some(selection) = req.enhanced {
+                    let versions_info = self
+                        .enhanced_task_queue_info(&queue, selection, req.report_stats)
+                        .await?;
+                    return Ok(DescribeTaskQueueResponse {
+                        pollers: Vec::new(),
+                        backlog_count_hint: None,
+                        config: Default::default(),
+                        versioning_info: None,
+                        stats: None,
+                        stats_by_priority_key: BTreeMap::new(),
+                        versions_info: Some(versions_info),
+                    });
+                }
                 let namespace_id = context.namespace_id()?;
                 let task_queue = TaskQueueName(req.task_queue.clone());
                 let config = self
@@ -6943,94 +7047,36 @@ impl WorkflowService {
                     }
                     None => None,
                 };
-                let stats_version = versioning_view.as_ref().and_then(|view| {
-                    if view.ramping_percentage >= 100.0 {
-                        view.ramping_version.as_ref()
-                    } else {
-                        view.current_version.as_ref()
-                    }
-                });
-                let stats_deployment =
-                    stats_version.map(|version| DeploymentId(version.deployment_name.0.clone()));
-                let stats_build_id =
-                    stats_version.map(|version| BuildId(version.build_id.0.clone()));
-                let workflow_queue = queue_key_for_poll(
-                    namespace_id,
-                    &req.task_queue,
-                    TaskKind::Workflow,
-                    stats_deployment.clone(),
-                    stats_build_id.clone(),
-                );
-                let activity_queue = queue_key_for_poll(
-                    namespace_id,
-                    &req.task_queue,
-                    TaskKind::Activity,
-                    stats_deployment,
-                    stats_build_id,
-                );
-                let (workflow_stats, activity_stats, stats_by_priority_key) = if req.report_stats {
-                    let mut workflow = if req.sticky {
+                let (stats, stats_by_priority_key) = if req.report_stats {
+                    let bands = if req.sticky {
                         self.runtime
-                            .sticky_task_queue_backlog_stats_by_priority(&workflow_queue)
+                            .sticky_task_queue_backlog_stats_by_priority(&queue)
                             .await
                     } else {
-                        self.runtime
-                            .task_queue_backlog_stats_by_priority(&workflow_queue)
-                            .await
-                    };
-                    let mut activity = self
-                        .runtime
-                        .task_queue_backlog_stats_by_priority(&activity_queue)
-                        .await;
-                    // The family total includes the unversioned source once,
-                    // even when the selected version also has its own backlog
-                    // (service/matching/matching_engine.go:1631-1665 @ v1.32.0).
-                    if stats_version.is_some() {
-                        let unversioned_workflow = self
+                        // Matching totals every adjusted source exactly once,
+                        // including inactive builds with pinned tasks
+                        // (service/matching/matching_engine.go:1631-1696 @ v1.32.0).
+                        let mut bands = BTreeMap::new();
+                        for source in self
                             .runtime
-                            .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
-                                namespace_id,
-                                &req.task_queue,
-                                TaskKind::Workflow,
-                                None,
-                                None,
-                            ))
-                            .await;
-                        tokeira_runtime::merge_priority_stats(&mut workflow, unversioned_workflow);
-                        let unversioned_activity = self
-                            .runtime
-                            .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
-                                namespace_id,
-                                &req.task_queue,
-                                TaskKind::Activity,
-                                None,
-                                None,
-                            ))
-                            .await;
-                        tokeira_runtime::merge_priority_stats(&mut activity, unversioned_activity);
-                    }
-                    let selected = match req.task_kind {
-                        TaskKind::Activity => &activity,
-                        TaskKind::Workflow => &workflow,
+                            .task_queue_stats_by_version(&queue, true)
+                            .await?
+                            .into_values()
+                        {
+                            tokeira_runtime::merge_priority_stats(&mut bands, source);
+                        }
+                        bands
                     };
+                    let total = tokeira_runtime::aggregate_priority_stats(&bands);
                     (
-                        Some(crate::translate::TaskQueueStatsDto::from(
-                            tokeira_runtime::aggregate_priority_stats(&workflow),
-                        )),
-                        Some(crate::translate::TaskQueueStatsDto::from(
-                            tokeira_runtime::aggregate_priority_stats(&activity),
-                        )),
-                        selected
-                            .iter()
-                            .map(|(&key, &band)| (key, band.into()))
+                        Some(crate::translate::TaskQueueStatsDto::from(total)),
+                        bands
+                            .into_iter()
+                            .map(|(key, band)| (key, band.into()))
                             .collect(),
                     )
                 } else {
-                    (None, None, BTreeMap::new())
-                };
-                let stats = match req.task_kind {
-                    TaskKind::Activity => activity_stats,
-                    _ => workflow_stats,
+                    (None, BTreeMap::new())
                 };
 
                 // Surface Worker Deployment versioning for this task queue (current /
@@ -7054,8 +7100,7 @@ impl WorkflowService {
                     versioning_info,
                     stats,
                     stats_by_priority_key,
-                    workflow_stats: if req.enhanced { workflow_stats } else { None },
-                    activity_stats: if req.enhanced { activity_stats } else { None },
+                    versions_info: None,
                 })
             },
         )

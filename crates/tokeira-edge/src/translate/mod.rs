@@ -11,7 +11,7 @@
 //! - [`history_serializer`] — kernel `HistoryEvent` → proto history event
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::Duration,
 };
 
@@ -1434,8 +1434,21 @@ pub struct DescribeTaskQueueRequest {
     pub include_status: bool,
     /// Whether live matching backlog statistics were requested.
     pub report_stats: bool,
-    /// Whether enhanced mode should include statistics for both task kinds.
-    pub enhanced: bool,
+    /// Present even for an explicitly empty enhanced selection.
+    pub enhanced: Option<EnhancedTaskQueueSelection>,
+}
+
+/// An enhanced request selects versions independently of task types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnhancedTaskQueueSelection {
+    /// The empty ID requests the unversioned source.
+    pub build_ids: BTreeSet<String>,
+    /// Include the loaded queues alongside explicit selections.
+    pub all_active: bool,
+    /// Wire task types after applying the workflow and activity defaults.
+    pub task_queue_types: BTreeSet<i32>,
+    /// Pollers can be requested without scanning the backlog.
+    pub report_pollers: bool,
 }
 
 /// Live matching backlog values projected by `DescribeTaskQueue`.
@@ -1512,10 +1525,17 @@ pub struct DescribeTaskQueueResponse {
     pub stats: Option<TaskQueueStatsDto>,
     /// Real populated priority bands for the requested task kind.
     pub stats_by_priority_key: BTreeMap<i32, TaskQueueStatsDto>,
-    /// Workflow statistics included by enhanced mode.
-    pub workflow_stats: Option<TaskQueueStatsDto>,
-    /// Activity statistics included by enhanced mode.
-    pub activity_stats: Option<TaskQueueStatsDto>,
+    /// Enhanced mode returns only this map, even when the selection is empty.
+    pub versions_info: Option<BTreeMap<String, BTreeMap<i32, TaskQueueTypeInfo>>>,
+}
+
+/// One physical version and task type in an enhanced describe.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskQueueTypeInfo {
+    /// Only identities seen on this version when pollers were requested.
+    pub pollers: Vec<PollerInfo>,
+    /// Empty queues have zero-valued statistics when requested.
+    pub stats: Option<TaskQueueStatsDto>,
 }
 
 /// A `(deployment_name, build_id)` reference to one Worker Deployment Version,

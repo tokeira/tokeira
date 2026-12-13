@@ -275,6 +275,22 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - _Requirements: 11.1, 12.1, 14.1_
     - DONE. `changie batch patch --dry-run` includes the rates and limit flag,
       the queue refusals and the namespace capability.
+  - [x] 3.9a Attribute workflow and activity statistics before summing priority bands
+    - _Requirements: 11.11–11.13_
+    - DONE. Both describes read the same pinned and unversioned sources.
+      `auto_upgrade_activities_share_a_source_and_pinned_activities_stay_on_their_version`
+      covers the two activity sources on a 30% ramp.
+  - [x] 3.9b Property test for independent rounding by priority
+    - Tag: `// Feature: v132-batch-operations-and-workers, Property 10a: version shares round independently by priority`
+    - _Requirements: 11.11–11.13_
+    - DONE. `version_shares_round_independently_by_priority` checks both
+      version shares and the unversioned remainder against integer arithmetic.
+  - [x] 3.9c Return each selected version and type in enhanced mode
+    - _Requirements: 11.8–11.13_
+    - DONE. `enhanced_describe_selects_versions_and_types_even_without_tasks`
+      covers empty queues and selection defaults. `describes_share_unpinned_work_once_per_version`
+      compares the default and enhanced responses with deployment describes.
+      The `fixed` fragment covers selection and backlog attribution.
   - [ ] 3.10 Checkpoint: bar green; `TestTaskQueueSuite`, `TestPollerScalingFunctionalSuite`,
     the active leaves of `TestTaskQueueStats_Pri_Suite`, `TestPrioritySuite`,
     `TestFairnessSuite` and `TestFairnessAutoEnableSuite` clean three times; Ledger rows

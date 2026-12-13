@@ -269,7 +269,31 @@ The queue total sums the per-priority rates and copies the flag, as `MergeStats`
 
 **Proto mapping.** `broker_backlog_stats_to_proto` and `task_queue_stats_to_proto`
 (`crates/tokeira-edge/src/grpc/translate.rs:3405-3417, 5574-5586`) copy the three fields.
-The version-absorption merge in `runtime_adapter.rs:974-1010` adds rates and ORs the flag.
+The enhanced response maps each selected build ID and task type to its own statistics
+and pollers. The empty key selects the default physical queue. Explicit builds get an
+entry even without a task. For example, selecting `orders:blue` and unversioned for
+workflow returns two workflow entries and no top-level stats
+(`service/matching/matching_engine.go:1451-1454,1551-1589,1795-1805`,
+`service/matching/task_queue_partition_manager.go:1312-1357,1483-1491 @ v1.32.0`).
+
+**Statistics by version.** The runtime reads queue membership by name and type. It
+counts a durable task once against the queue where Temporal would hold its backlog.
+A pinned workflow or dependent pinned activity belongs to its version. A live task
+without that pin belongs to the default queue even if a particular worker version
+will receive it. For example, all 20 auto-upgrade activities enter the same count
+before a 30% ramp assigns six to the ramping version. The observation uses the
+validated run state and leaves dispatch resolution unchanged
+(`service/matching/task_queue_partition_manager.go:2186-2206,2227-2239 @ v1.32.0`).
+
+Each priority contributes its own rounded-up shares. Only a versioned target takes
+a share from the default queue. For five tasks at 30%, versioned targets report
+four and two, and the default queue retains zero. A nonempty share keeps the oldest
+age. Ramp rates are the percentage of the source rates and current takes the
+remainder. The flag follows both shares. The default describe sums the resulting
+bands across versions, the deployment describe returns one version's bands and total,
+and enhanced mode returns the selected totals
+(`service/matching/task_queue_partition_manager.go:1396-1477,1750-1822,1850-1863`,
+`service/matching/matching_engine.go:1687-1696,1744-1768 @ v1.32.0`).
 
 **Root partition.** The `DescribeTaskQueue` handler, when `report_stats` is set, parses the
 name with the `/_sys/<base>/<n>` form and refuses `n > 0` with the `1.32.0` text before
@@ -403,6 +427,15 @@ bucket lies within the last seven buckets by `min(now - bucket_start + 30s, now 
 flag equals the OR; absorbing unversioned statistics into a version obeys the same law.
 
 **Validates: Requirements 11.5, 11.6**
+
+### Property 10a: Version shares round independently by priority
+
+*For any* unversioned priority counts, pinned counts, current and ramping targets
+and percentage, each versioned target SHALL receive its own counts plus the ceiling
+of its share of each unversioned band. The default queue SHALL retain the nonnegative
+remainder after subtracting only assigned shares. Each source contributes once.
+
+**Validates: Requirements 11.11, 11.12, 11.13**
 
 ### Property 11: Refusals on partition names and worker-commands queues
 

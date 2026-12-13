@@ -1,17 +1,17 @@
 //! Visibility transaction startup against an explicitly configured ephemeral DSQL
-//! database. A single reservoir slot makes the next write depend on safe return.
+//! database. An embedded store of one connection makes the next write depend on
+//! safe return: it can only borrow the connection that replaces the one a
+//! cancelled start retired.
 
 use std::{
     path::Path,
     task::{Context, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
 use sqlx::postgres::PgPoolOptions;
-use tokeira_storage::dsql::{
-    DsqlConnectionDirector, DsqlPoolConfig, DsqlStore, MigrationConfig, ReservoirConfig,
-};
+use tokeira_storage::dsql::{DsqlStore, EmbeddedDsqlPoolConfig, MigrationConfig, WarmupDeadline};
 use tokeira_types::{ExecutionStatus, NamespaceId, RunKey};
 use uuid::Uuid;
 
@@ -21,16 +21,9 @@ use crate::{
     ProjectionSink, SortOrder, VisibilityStore,
 };
 
-async fn wait_for_ready_connection(director: &DsqlConnectionDirector) -> Result<()> {
-    // Distributed checkout is nonblocking; observe return/refill before borrowing.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while director.ready_connections() != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("single reservoir connection did not become ready")
-}
+/// How long the store may take to open its connection, and the write to get
+/// the replacement for the one the cancelled start retired.
+const CONNECT_WITHIN: Duration = Duration::from_secs(30);
 
 #[tokio::test]
 #[ignore = "requires an explicitly configured ephemeral DSQL database"]
@@ -43,19 +36,23 @@ async fn dsql_cancelled_visibility_start_preserves_next_write() -> Result<()> {
         .idle_timeout(None)
         .connect(&url)
         .await?;
-    let config = DsqlPoolConfig {
-        reservoir: ReservoirConfig {
-            target_ready: 1,
-            inflight_limit: 1,
-            ..Default::default()
-        },
+    // A distributed store keeps at least one connection per operation class;
+    // only the embedded pool goes down to a single connection.
+    let config = EmbeddedDsqlPoolConfig {
+        max_connections: 1,
+        concurrent_connection_creations: 1,
         migration: MigrationConfig {
             migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../tokeira-storage/migrations"),
         },
         ..Default::default()
     };
-    let dsql = DsqlStore::from_database_url_for_tests(url, config).await?;
+    let dsql = DsqlStore::embedded_from_database_url_for_tests(
+        url,
+        config,
+        WarmupDeadline::new(Instant::now() + CONNECT_WITHIN),
+    )
+    .await?;
     let store = DsqlVisibilityStore::new(dsql.connection_director_arc());
     let director = dsql.connection_director();
     let namespace_id = NamespaceId(Uuid::new_v4());
@@ -94,9 +91,13 @@ async fn dsql_cancelled_visibility_start_preserves_next_write() -> Result<()> {
             );
             drop(read);
         }
-        wait_for_ready_connection(director).await?;
-        ensure!(store.apply(&image, 0).await? == ApplyOutcome::Advanced);
-        wait_for_ready_connection(director).await?;
+        // Embedded checkout waits for a ready connection. The cancelled start
+        // retires its connection rather than returning it, so this write starts
+        // only on the replacement, once the refiller has opened it.
+        let applied = tokio::time::timeout(CONNECT_WITHIN, store.apply(&image, 0))
+            .await
+            .context("the write did not get a replacement connection")??;
+        ensure!(applied == ApplyOutcome::Advanced);
         let stored = store
             .get_row(run_key)
             .await

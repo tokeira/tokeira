@@ -74,6 +74,8 @@ pub mod controller_directive {
         Drain(super::DrainDirective),
         #[prost(message, tag = "2")]
         RoutingUpdate(super::RoutingUpdate),
+        /// No longer sent; see ConnectionBudgetDirective. Kept so that a controller
+        /// and a node of different versions still decode each other's streams.
         #[prost(message, tag = "3")]
         ConnectionBudget(super::ConnectionBudgetDirective),
         #[prost(message, tag = "4")]
@@ -82,6 +84,12 @@ pub mod controller_directive {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DrainDirective {}
+/// No longer sent. The engine manages its DSQL connections itself: a
+/// fleet-wide connection ledger and each process's own limits decide how many
+/// connections a node holds, so a controller of this version never sends this
+/// directive, and a node ignores one it receives. The message and its
+/// `connection_budget` arm stay so mixed versions still decode each other;
+/// their field numbers are never reused.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ConnectionBudgetDirective {
     #[prost(double, tag = "1")]

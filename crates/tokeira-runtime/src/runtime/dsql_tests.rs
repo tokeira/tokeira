@@ -152,11 +152,7 @@ async fn acquisition_spans_recovery_pages(activities: bool) -> Result<()> {
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 2,
-                ..Default::default()
-            },
+            reservoir: ReservoirConfig::default(),
             shard_count: 4096,
             projection_partition_count: 16,
             ..Default::default()
@@ -459,11 +455,7 @@ async fn workflow_dispatch_live_acquisition_rejects_superseded_tracker_installs(
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 2,
-                ..Default::default()
-            },
+            reservoir: ReservoirConfig::default(),
             shard_count: 8,
             ..Default::default()
         },
@@ -643,11 +635,7 @@ fn workflow_dispatch_live_fenced_repair_final_gate() {
                     migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                         .join("../tokeira-storage/migrations"),
                 },
-                reservoir: ReservoirConfig {
-                    target_ready: 5,
-                    inflight_limit: 2,
-                    ..Default::default()
-                },
+                reservoir: ReservoirConfig::default(),
                 shard_count: 256,
                 ..Default::default()
             },
@@ -802,11 +790,7 @@ async fn live_dispatch_observation(lost: Option<TaskKind>) -> Result<()> {
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 2,
-                ..Default::default()
-            },
+            reservoir: ReservoirConfig::default(),
             shard_count: 4096,
             projection_partition_count: 16,
             ..Default::default()
@@ -1401,11 +1385,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 2,
-                ..Default::default()
-            },
+            reservoir: ReservoirConfig::default(),
             shard_count: 8,
             projection_partition_count: 16,
             ..Default::default()

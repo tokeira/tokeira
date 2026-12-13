@@ -533,11 +533,7 @@ async fn activity_dispatch_live_read_counts() -> Result<()> {
                 migrations_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: tokeira_storage::dsql::ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 2,
-                ..Default::default()
-            },
+            reservoir: tokeira_storage::dsql::ReservoirConfig::default(),
             shard_count: 8,
             ..Default::default()
         },

@@ -39,6 +39,7 @@ fn entry(raw: i64, allocation: u32, expires_us: i64) -> NodeEntry {
             in_use: 1,
             waiting: 0,
             peak: allocation,
+            most: u32::MAX,
         },
         expires_us,
     }

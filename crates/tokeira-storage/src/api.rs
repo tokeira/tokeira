@@ -3152,18 +3152,6 @@ pub trait ControlRepository: Send + Sync {
 
     /// Read the current routing generation.
     async fn current_generation(&self) -> Result<GenerationCounter>;
-
-    /// Allocate connection budget with CAS protection.
-    async fn allocate_budget(
-        &self,
-        expected_version: u64,
-        allocator_id: Uuid,
-        rate_budget: f64,
-        capacity_budget: u64,
-    ) -> Result<BudgetAllocationResult>;
-
-    /// Read the current budget allocation version.
-    async fn current_budget_version(&self) -> Result<u64>;
 }
 
 /// Result of a generation-counter CAS attempt.
@@ -3171,13 +3159,6 @@ pub trait ControlRepository: Send + Sync {
 pub enum GenerationAdvanceResult {
     Advanced(GenerationCounter),
     Conflict(GenerationCounter),
-}
-
-/// Result of a budget-allocation CAS attempt.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BudgetAllocationResult {
-    Allocated { version: u64 },
-    Conflict { current_version: u64 },
 }
 
 /// Outcome of a lease acquire or renew attempt.
@@ -4027,22 +4008,6 @@ where
 
     async fn current_generation(&self) -> Result<GenerationCounter> {
         (**self).current_generation().await
-    }
-
-    async fn allocate_budget(
-        &self,
-        expected_version: u64,
-        allocator_id: Uuid,
-        rate_budget: f64,
-        capacity_budget: u64,
-    ) -> Result<BudgetAllocationResult> {
-        (**self)
-            .allocate_budget(expected_version, allocator_id, rate_budget, capacity_budget)
-            .await
-    }
-
-    async fn current_budget_version(&self) -> Result<u64> {
-        (**self).current_budget_version().await
     }
 }
 

@@ -16,9 +16,6 @@ pub struct ControllerConfig {
     pub partition_count: u32,
     pub shard_count: u32,
     pub hash_version: u32,
-    pub budget_directive_validity: Duration,
-    pub dsql_connection_rate_budget: f64,
-    pub dsql_connection_capacity_budget: u64,
 }
 
 impl Default for ControllerConfig {
@@ -32,9 +29,6 @@ impl Default for ControllerConfig {
             partition_count: 1024,
             shard_count: 64,
             hash_version: 1,
-            budget_directive_validity: Duration::seconds(30),
-            dsql_connection_rate_budget: 100.0,
-            dsql_connection_capacity_budget: 10_000,
         }
     }
 }
@@ -64,13 +58,6 @@ impl ControllerConfig {
         if self.grace_interval < self.heartbeat_interval {
             return Err(ControllerConfigError::GraceShorterThanHeartbeat);
         }
-        if self.dsql_connection_rate_budget <= 0.0 || !self.dsql_connection_rate_budget.is_finite()
-        {
-            return Err(ControllerConfigError::InvalidRateBudget);
-        }
-        if self.dsql_connection_capacity_budget == 0 {
-            return Err(ControllerConfigError::ZeroCapacityBudget);
-        }
         Ok(())
     }
 }
@@ -97,10 +84,6 @@ pub enum ControllerConfigError {
     NonPositiveHeartbeatInterval,
     #[error("grace_interval must be at least heartbeat_interval")]
     GraceShorterThanHeartbeat,
-    #[error("dsql_connection_rate_budget must be positive and finite")]
-    InvalidRateBudget,
-    #[error("dsql_connection_capacity_budget must be greater than zero")]
-    ZeroCapacityBudget,
 }
 
 #[cfg(test)]

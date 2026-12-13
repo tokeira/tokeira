@@ -62,6 +62,8 @@ message ControllerDirective {
   oneof directive {
     DrainDirective drain = 1;
     RoutingUpdate routing_update = 2;
+    // No longer sent; see ConnectionBudgetDirective. Kept so that a controller
+    // and a node of different versions still decode each other's streams.
     ConnectionBudgetDirective connection_budget = 3;
     DesiredPlacementDirective desired_placement = 4;
   }
@@ -69,6 +71,12 @@ message ControllerDirective {
 
 message DrainDirective {}
 
+// No longer sent. The engine manages its DSQL connections itself: a
+// fleet-wide connection ledger and each process's own limits decide how many
+// connections a node holds, so a controller of this version never sends this
+// directive, and a node ignores one it receives. The message and its
+// `connection_budget` arm stay so mixed versions still decode each other;
+// their field numbers are never reused.
 message ConnectionBudgetDirective {
   double rate_per_second = 1;
   uint64 capacity = 2;

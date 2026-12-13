@@ -27,6 +27,9 @@ aws-smithy-runtime-api = { version = "1", features = ["client"], optional = true
 metrics.workspace = true
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 rand = { version = "0.8", optional = true }
+# The process's open-file limit: raised to its hard limit at startup, and one
+# bound on the DSQL connections a node holds.
+rustix = { version = "1", features = ["process"], optional = true }
 serde.workspace = true
 sha2.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"], optional = true }
@@ -54,6 +57,7 @@ dsql = [
     "dep:aws-sdk-servicequotas",
     "dep:aws-smithy-runtime-api",
     "dep:rand",
+    "dep:rustix",
     "dep:sqlx",
 ]
 dsql-integration = ["dsql"]

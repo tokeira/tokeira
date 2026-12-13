@@ -212,18 +212,13 @@ and digest validation always occurs before the version decision.
 | `TARGET < C <= MAX` | Continue without a down-migration | Continue |
 | `C > MAX` or an applied version is unknown to the readable set | Reject as a future incompatible schema | Reject as a future incompatible schema |
 
-### Default embedded DSQL resource envelope
+### Embedded DSQL connections
 
-These are proposed safe defaults, not AWS limits. The design may expose lower host
-overrides but must not permit an embedded configuration to exceed the bounded envelope
-without explicitly selecting distributed mode.
-
-| Resource | Proposed default | Embedded maximum |
-|---|---:|---:|
-| Physical database connections | 8 | 16 |
-| Concurrent connection creations | 2 | 4 |
-| Connection creations per second | 8 | 16 |
-| Connection-creation burst | 2 | 4 |
+An embedded engine on DSQL that is a sole owner keeps the fleet's connection ledger in its own process
+([dsql-healthy-connections](../dsql-healthy-connections/requirements.md)). It holds its fair share of the fleet ceiling, which for a sole owner is the whole ceiling,
+within its process's own open-file and memory limits, and opens connections only as its ledger admits them.
+No connection count, creation concurrency, rate or burst is configured: the `limits` settings that once set
+them are accepted and ignored with a warning.
 
 ## Requirements
 
@@ -499,25 +494,33 @@ process-local concurrency admission.
 
 6.4 THE embedded DSQL startup path SHALL NOT require DynamoDB table names.
 
-6.5 THE embedded DSQL profile SHALL default to eight physical database connections.
+6.5 THE embedded DSQL profile SHALL hold its fair share of the fleet ceiling, which for an
+embedded engine that is a sole owner is the whole ceiling ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 3).
 
-6.6 THE embedded DSQL profile SHALL reject a physical connection limit greater than
-sixteen.
+6.6 WHEN the process's own limits hold the embedded engine below its fair share, THE embedded engine
+SHALL hold what they allow and SHALL log a warning that names the limit ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 4).
 
-6.7 THE embedded DSQL profile SHALL default to two concurrent connection creations.
+6.7 WHEN the embedded configuration sets `limits.max_connections`,
+`limits.concurrent_connection_creations`, `limits.connection_rate_per_second` or
+`limits.connection_burst`, THE embedded engine SHALL ignore the key and SHALL log one warning that
+names it as no longer used ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.4).
 
-6.8 THE embedded DSQL profile SHALL reject a concurrent connection-creation limit
-greater than four.
+6.8 THE embedded engine SHALL NOT refuse a configuration for any value of the keys 6.7 names
+([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.4).
 
-6.9 THE embedded DSQL profile SHALL default to eight connection creations per second.
+6.9 THE embedded engine SHALL open a new connection only with an admission from its in-process
+ledger ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 5.1 and 5.3).
 
-6.10 THE embedded DSQL profile SHALL reject a connection-creation rate greater than
-sixteen per second.
+6.10 THE in-process ledger SHALL admit no more than its learned rate and learned burst, which start at
+nine tenths of DSQL's connection rate and burst ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 2.10 and 5.4).
 
-6.11 THE embedded DSQL profile SHALL default to a connection-creation burst of two.
+6.11 WHILE the embedded engine should hold more connections than it does, THE embedded engine SHALL
+keep enough connection creations in flight to use every admission its ledger grants
+([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 5.8).
 
-6.12 THE embedded DSQL profile SHALL reject a connection-creation burst greater than
-four.
+6.12 WHEN DSQL refuses a connection for its rate or its connection limit, THE embedded engine SHALL
+open no new connection until a probe succeeds, and SHALL keep the connections it holds in service
+([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 7).
 
 6.13 THE connection director SHALL bound each connection class with explicit admission
 permits.

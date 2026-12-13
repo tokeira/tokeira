@@ -73,11 +73,7 @@ impl Fixture {
                 // points, each with an open transaction on a commit-class
                 // connection, beside their retries: twelve ready connections
                 // give the commit class four.
-                reservoir: ReservoirConfig {
-                    target_ready: 12,
-                    inflight_limit: 2,
-                    ..ReservoirConfig::default()
-                },
+                reservoir: ReservoirConfig::default(),
                 shard_count: SHARD_COUNT,
                 conflict_policy: CurrentExecutionConflictPolicy::Reject,
                 ..DsqlPoolConfig::default()

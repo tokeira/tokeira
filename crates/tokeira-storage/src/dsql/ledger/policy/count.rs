@@ -376,7 +376,7 @@ pub(crate) fn plan_limit(
 }
 
 /// What a node reports about its connections, for its entry.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NodeUse {
     /// Connections it holds.
     pub(crate) held: u32,
@@ -386,6 +386,23 @@ pub(crate) struct NodeUse {
     pub(crate) waiting: u32,
     /// The most in use at once recently.
     pub(crate) peak: u32,
+    /// The most connections its process allows now; `u32::MAX` when nothing
+    /// bounds them, and for an entry written before entries carried it.
+    pub(crate) most: u32,
+}
+
+impl Default for NodeUse {
+    /// A node that has reported nothing yet: it holds nothing and its process
+    /// bounds nothing, so it counts for a full share until its first report.
+    fn default() -> Self {
+        Self {
+            held: 0,
+            in_use: 0,
+            waiting: 0,
+            peak: 0,
+            most: u32::MAX,
+        }
+    }
 }
 
 /// One node's entry in its shard item.
@@ -427,9 +444,35 @@ pub(crate) fn mark_until_us(now_us: i64, nodes: u32) -> i64 {
     now_us + MARK_REFRESHES * refresh_interval_us(nodes)
 }
 
-/// The share of the ceiling each of `nodes` nodes may hold.
-pub(crate) fn fair_share(ceiling: i64, nodes: u32) -> u32 {
-    u32::try_from(ceiling.max(0) / i64::from(nodes.max(1))).unwrap_or(u32::MAX)
+/// The fair share of `ceiling`: what a node whose process does not bound it
+/// may hold, where `maxima` are the live nodes' process maxima, this node's
+/// included.
+///
+/// The ceiling is shared evenly, except that a node never counts for more
+/// than its maximum: a node whose maximum is no more than an even share is
+/// given its maximum and the rest is shared among the others, smallest
+/// maximum first, so a small host neither strands connections the fleet could
+/// hold nor lowers the share of a large one. Each node so given its maximum
+/// leaves the others at least as much each as before, which is why taking them
+/// smallest first ends with the largest share that fits. It is `u32::MAX`
+/// when every node is given its maximum.
+pub(crate) fn fair_share(ceiling: i64, maxima: &[u32]) -> u32 {
+    let mut maxima = maxima.to_vec();
+    maxima.sort_unstable();
+    let mut left = ceiling.max(0);
+    let mut sharing = i64::try_from(maxima.len()).unwrap_or(i64::MAX);
+    if sharing == 0 {
+        return u32::try_from(left).unwrap_or(u32::MAX);
+    }
+    for most in maxima {
+        let level = left / sharing;
+        if i64::from(most) > level {
+            return u32::try_from(level).unwrap_or(u32::MAX);
+        }
+        left -= i64::from(most);
+        sharing -= 1;
+    }
+    u32::MAX
 }
 
 /// The fleet as one node's latest refresh saw it.
@@ -441,21 +484,35 @@ pub(crate) struct Fleet {
     pub(crate) nodes: u32,
     pub(crate) short_until_us: i64,
     pub(crate) want_until_us: i64,
+    /// The fair share: see [`fair_share`].
+    pub(crate) fair_share: u32,
+    /// Live entries whose process holds them below [`Self::fair_share`],
+    /// this node's included.
+    pub(crate) capped: u32,
 }
 
 impl Fleet {
-    pub(crate) fn from_item(item: &CountItem, nodes: u32) -> Self {
+    /// The fleet from its count item and the process maxima of its live
+    /// nodes, this node's included.
+    pub(crate) fn from_item(item: &CountItem, maxima: &[u32]) -> Self {
+        let ceiling = item.get(CountField::Ceiling);
+        let fair_share = fair_share(ceiling, maxima);
+        let count = |nodes: usize| u32::try_from(nodes).unwrap_or(u32::MAX);
         Self {
-            ceiling: item.get(CountField::Ceiling),
+            ceiling,
             unallocated: item.get(CountField::Unallocated),
-            nodes: nodes.max(1),
+            nodes: count(maxima.len()).max(1),
             short_until_us: item.get(CountField::ShortUntil),
             want_until_us: item.get(CountField::WantUntil),
+            fair_share,
+            capped: count(maxima.iter().filter(|most| **most < fair_share).count()),
         }
     }
 
-    pub(crate) fn fair_share(&self) -> u32 {
-        fair_share(self.ceiling, self.nodes)
+    /// What a node whose process allows at most `most` allocates up to: its
+    /// fair share, or that maximum if it is lower.
+    pub(crate) fn share_for(&self, most: u32) -> u32 {
+        self.fair_share.min(most)
     }
 }
 
@@ -480,14 +537,15 @@ pub(crate) enum Decision {
 /// the fleet.
 ///
 /// Allocations move only for a reason: the ceiling fell below them, a node is
-/// below its fair share, or callers wait with every connection in use. Idle
-/// connections are never released for being idle, because an idle connection
-/// costs nothing. A node releases only connections it does not use, and only
-/// above its fair share; for a node whose callers wait, also above its own
-/// recent peak, so connections move to waiting callers only from a node that
-/// has not needed them lately.
+/// below its fair share, its process allows less than it holds, or callers
+/// wait with every connection in use. Idle connections are never released
+/// for being idle, because an idle connection costs nothing. A node releases
+/// only connections it does not use, and only above its fair share; for a
+/// node whose callers wait, also above its own recent peak, so connections
+/// move to waiting callers only from a node that has not needed them lately.
+/// A node never allocates past what its process allows.
 pub(crate) fn decide(allocation: u32, usage: NodeUse, fleet: &Fleet, now_us: i64) -> Decision {
-    let fair = fleet.fair_share();
+    let fair = fleet.share_for(usage.most);
     let unallocated = u32::try_from(fleet.unallocated.max(0)).unwrap_or(u32::MAX);
     let unused_above_fair = allocation.saturating_sub(fair.max(usage.in_use));
 
@@ -503,6 +561,15 @@ pub(crate) fn decide(allocation: u32, usage: NodeUse, fleet: &Fleet, now_us: i64
             return Decision::Release(count);
         }
     }
+    if allocation > usage.most {
+        // The process allows less than the node was given, so what it cannot
+        // hold goes back for the others, except connections still in use,
+        // which the reservoir retires as they come back.
+        let count = allocation - usage.most.max(usage.in_use);
+        if count > 0 {
+            return Decision::Release(count);
+        }
+    }
     if allocation < fair {
         let wanted = fair - allocation;
         let count = wanted.min(unallocated);
@@ -514,10 +581,14 @@ pub(crate) fn decide(allocation: u32, usage: NodeUse, fleet: &Fleet, now_us: i64
             },
         };
     }
-    if usage.waiting > 0 && usage.in_use >= usage.held {
+    if usage.waiting > 0 && usage.in_use >= usage.held && allocation < usage.most {
         if unallocated > 0 {
             return Decision::Allocate {
-                count: usage.waiting.min(fair.max(1)).min(unallocated),
+                count: usage
+                    .waiting
+                    .min(fair.max(1))
+                    .min(unallocated)
+                    .min(usage.most - allocation),
                 short: false,
             };
         }

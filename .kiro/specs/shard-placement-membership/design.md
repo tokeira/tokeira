@@ -39,7 +39,6 @@ The implementation is organized into 5 phases:
                                               │            │
                                               │ bundle_lease│
                                               │ routing_gen │
-                                              │ budget_alloc│
                                               │ workflow_hot│
                                               └────────────┘
 ```
@@ -484,6 +483,7 @@ message ControllerDirective {
     oneof directive {
         DrainDirective drain = 1;
         RoutingUpdate routing_update = 2;
+        // No longer sent (Req 9.1.1); kept so mixed versions decode each other.
         ConnectionBudgetDirective connection_budget = 3;
         DesiredPlacementDirective desired_placement = 4;
     }
@@ -501,7 +501,8 @@ message DesiredPlacementDirective {
 }
 
 message ConnectionBudgetDirective {
-    // Per-node share of the cluster-wide DSQL connection budget.
+    // No longer sent. A node that receives one logs it at debug level and
+    // changes nothing (Req 9.2); its fields are never reused.
     double rate_per_second = 1;
     uint64 capacity = 2;
     uint32 max_reservoir_size = 3;
@@ -671,10 +672,10 @@ pub enum GenerationAdvanceResult {
 
 #### Control Repository (`tokeira-storage`)
 
-The `ControlRepository` trait provides the storage surface for generation counter and budget allocation — the two CAS-protected DSQL rows that active-active controllers coordinate through:
+The `ControlRepository` trait provides the storage surface for the generation counter, the CAS-protected DSQL row that active-active controllers coordinate through. It exposes no connection budget allocation (Req 4.3a.4):
 
 ```rust
-/// Repository for controller coordination state (generation counter, budget allocation).
+/// Repository for controller coordination state: the generation counter.
 ///
 /// Separate from LeaseRepository because these operations are controller-only,
 /// not runtime-only. Both traits may be implemented by the same backing store.
@@ -687,26 +688,6 @@ pub trait ControlRepository: Send + Sync {
 
     /// Read the current generation.
     async fn current_generation(&self) -> Result<GenerationCounter>;
-
-    /// Attempt to allocate connection budget using CAS on the version column.
-    /// UPDATE budget_allocation SET version = version + 1, allocator_id = $id,
-    ///   allocated_at = now(), rate_budget = $rate, capacity_budget = $cap
-    /// WHERE id = 1 AND version = $expected RETURNING version
-    async fn allocate_budget(
-        &self,
-        expected_version: u64,
-        allocator_id: Uuid,
-        rate_budget: f64,
-        capacity_budget: u64,
-    ) -> Result<BudgetAllocationResult>;
-
-    /// Read the current budget allocation version.
-    async fn current_budget_version(&self) -> Result<u64>;
-}
-
-pub enum BudgetAllocationResult {
-    Allocated { version: u64 },
-    Conflict { current_version: u64 },
 }
 ```
 
@@ -775,28 +756,9 @@ pub fn compute_desired_placement(
 }
 ```
 
-#### Connection Budget Allocation
+#### DSQL Connections
 
-When the active node count changes, the controller recomputes per-node shares and sends `ConnectionBudgetDirective` with expiry:
-
-```rust
-pub fn compute_connection_budget(
-    cluster_rate: f64,
-    cluster_capacity: u64,
-    active_nodes: &[IncarnationId], // sorted for deterministic remainder distribution
-    valid_duration: Duration,
-) -> Vec<(IncarnationId, ConnectionBudgetDirective)> {
-    let node_count = active_nodes.len();
-    if node_count == 0 {
-        return vec![]; // handle zero active nodes
-    }
-    let base_rate = cluster_rate / node_count as f64;
-    let base_capacity = cluster_capacity / node_count as u64;
-    let remainder = cluster_capacity % node_count as u64;
-    // Distribute remainder deterministically by sorted IncarnationId
-    // Set valid_until = now + valid_duration
-}
-```
+The controller sends no `ConnectionBudgetDirective` and keeps no connection budget (Req 9.1). Each node's DSQL connections come from the fleet's connection ledger and the node's process limits, which [dsql-healthy-connections](../dsql-healthy-connections/design.md) owns.
 
 ### 7. Runtime Membership Client (`tokeira-runtime`)
 
@@ -817,12 +779,10 @@ pub trait MembershipShardLifecycle {
     fn heartbeat_inputs(&self, available_connections: u32, connection_rate_headroom: f32) -> HeartbeatInputs;
 }
 
-/// Boundary to whatever owns the connection reservoir. The engine's DSQL stack
-/// implements it over the `DsqlConnectionDirector` every repository shares;
-/// the in-memory stack supplies a no-op (Req 9.2.6).
-pub trait ConnectionBudgetApplier {
-    /// Async because applying a budget recomputes the director's class budgets.
-    async fn apply_budget(&self, rate_per_second: f64, capacity: u64, max_reservoir_size: u32) -> Result<()>;
+/// The node's spare DSQL connections, as the heartbeat reports them. The
+/// engine's DSQL stack implements it over the reservoir every repository
+/// shares; the in-memory stack reports zero.
+pub trait ConnectionHeadroom {
     /// Warm connections available right now, reported as heartbeat headroom.
     fn available_connections(&self) -> u32;
 }
@@ -832,8 +792,7 @@ pub struct MembershipClient {
     shard_lifecycle: Arc<dyn MembershipShardLifecycle>,
     shard_owner: Arc<RwLock<ShardOwner>>,
     drain: Arc<RuntimeDrain>,
-    budget_applier: Arc<dyn ConnectionBudgetApplier>,
-    last_budget_valid_until: Arc<Mutex<Option<BudgetExpiry>>>,
+    headroom: Arc<dyn ConnectionHeadroom>,
 }
 
 impl MembershipClient {
@@ -843,23 +802,17 @@ impl MembershipClient {
         // 1. Connect to the controller; send RuntimeRegistration as the first message
         // 2. Loop: on each heartbeat tick send heartbeat_message(); apply each directive
         // 3. DesiredPlacementDirective: shard_lifecycle.acquire_shard / relinquish_shard per bundle
-        // 4. ConnectionBudgetDirective: record valid_until, then
-        //    budget_applier.apply_budget(rate_per_second, capacity, max_reservoir_size).
-        //    The DSQL applier hands all three to
-        //    DsqlConnectionDirector::apply_connection_budget: the target becomes
-        //    min(configured, max_reservoir_size, capacity), floored at five; idle
-        //    excess is retired and the class budgets are recomputed (Req 9.2.2);
-        //    rate_per_second becomes the fallback limiter's rate (Req 9.2.1).
+        // 4. ConnectionBudgetDirective: log it at debug level and change
+        //    nothing (Req 9.2)
         // 5. DrainDirective: drain.begin(); relinquish every owned bundle through
         //    shard_lifecycle in sorted order; record drain progress from a fresh
         //    load snapshot (Req 8.2)
-        // 6. On stream drop: keep the last applied budget, even past valid_until
-        //    (Req 9.2.4); warn once when it goes stale (Req 9.1.5); back off; reconnect
+        // 6. On stream drop: back off; reconnect
     }
 
     /// One heartbeat: a live load snapshot plus drain re-evaluation (Req 8.2.10).
     pub fn heartbeat_message(&self) -> RuntimeHeartbeat {
-        // inputs = shard_lifecycle.heartbeat_inputs(budget_applier.available_connections(), 0.0)
+        // inputs = shard_lifecycle.heartbeat_inputs(headroom.available_connections(), 0.0)
         //   (rate headroom is zero by design on the distributed path, Req 2.2.4)
         // drain.record_progress(owned, inputs.runnable_transitions, inputs.pending_wft_replies)
         // inputs.drain_state = drain.state(); encode
@@ -1000,7 +953,8 @@ Edge retry is safe only because `request_dedupe` is persisted atomically with wo
 | `partition_count` | `u32` | `1024` | Total number of queue partitions |
 | `shard_count` | `u32` | `64` | Total number of shards (== bundle_count for MVP) |
 | `hash_version` | `u32` | `1` | Hash algorithm version for placement config |
-| `budget_directive_validity` | `Duration` | `60s` | How long a connection budget directive is valid |
+
+The controller's `dsql_connection_rate_budget`, `dsql_connection_capacity_budget`, `budget_interval_secs` and `membership.budget_directive_validity_secs` are accepted and ignored, with one warning each (Req 9.3).
 
 ### Edge Routing Configuration
 
@@ -1075,7 +1029,7 @@ VALUES (1, 0, 100.0, 10000)
 ON CONFLICT (id) DO NOTHING;
 ```
 
-The `version` column provides CAS protection: `UPDATE ... WHERE id = 1 AND version = $expected RETURNING version`. Competing active-active controllers race on the version — exactly one succeeds per allocation cycle.
+The table stays in the forward-only schema, and nothing reads or writes it (Req 4.3a.2).
 
 Each table is created by a dedicated migration file, with a separate seed file (one SQL statement per file per DSQL convention — 4 files total).
 
@@ -1090,7 +1044,7 @@ All controllers read the same DSQL lease rows and compute routing snapshots dete
 
 - **No split-brain risk from dual computation:** Two controllers computing snapshots from the same DSQL state produce identical routing maps. If they read at slightly different times, the CAS on the generation counter ensures only one publishes per increment.
 - **CAS failure is benign:** A controller that loses the CAS race simply re-reads the current generation and retries. No stale snapshot is published because the generation counter is monotonically increasing.
-- **Connection budget allocation:** Uses a narrow CAS-protected budget allocation row in DSQL. Multiple controllers may race to allocate, but CAS ensures only one succeeds per allocation cycle.
+- **No connection allocation:** Controllers allocate no DSQL connections. Nodes share the cluster's connections through the fleet's connection ledger, whose conditional writes keep the fleet within the cluster's limit.
 
 **Compared to leader election:** The previous design used a DSQL time-based lease for leader election, which had a stale-leader window where two controllers could both believe they were leader. Active-active eliminates this failure mode entirely — there is no leader, so there is no stale leader.
 
@@ -1125,17 +1079,9 @@ The desired-vs-actual split ensures the RoutingSnapshot never advertises ownersh
 
 **Key invariant:** The RoutingSnapshot is always a lagging view of DSQL truth. It may be stale (a lease expired but the snapshot hasn't updated yet), but it never advertises ownership that doesn't exist in DSQL. Stale routing is repaired by NotShardOwner.
 
-### Connection budget fair-share during controller coordination
+### DSQL connections during controller coordination
 
-With active-active controllers, connection budget allocation uses a CAS-protected DSQL row:
-
-- Any controller can attempt to allocate budgets.
-- CAS ensures only one allocation succeeds per cycle.
-- The `valid_until` field on directives marks when a share goes stale. A runtime keeps a stale share until the next directive (Req 9.2.4), so a controller outage leaves every node at its last share rather than collapsing the fleet's connections.
-
-**Bounded overshoot:** During the window between a node joining/leaving and the next budget reallocation, the sum of retained shares may not equal the cluster budget. Shares retained through an outage sum to no more than the budget they were drawn from; nodes that start during it run at their configured target (Req 9.2.5) and add to that sum. DSQL refuses connections past its limit with SQLSTATE `53300`, and the reservoir backs off from the refusal while its existing connections keep serving, so an overshoot costs refused connects, never a node.
-
-**Known limitation:** This is not work-conserving. If one node is idle and another is bursting, the idle node's unused share is not redistributed.
+The controller takes no part in DSQL connections, so a controller outage, or controllers racing, changes no node's connections. Each node holds its fair share of the cluster's connections through the fleet's connection ledger, and demand moves spare connections to the nodes that need them ([dsql-healthy-connections](../dsql-healthy-connections/design.md)).
 
 ### Two-phase drain safety
 
@@ -1163,9 +1109,8 @@ The previous design had a correctness bug: Start routed by queue partition (prod
 | At most one bundle owner can commit | DSQL epoch fence in same transaction | High | Depends on DSQL OCC detecting epoch read conflicts |
 | Routing snapshots are monotonically ordered | CAS-protected generation counter in DSQL | High | Any controller can advance; CAS ensures ordering |
 | Routing snapshot reflects only actual ownership | Controller reads DSQL leases, not desired state | High | Desired-vs-actual split is explicit |
-| Connection budget never exceeds cluster limit | CAS-protected allocation + valid_until expiry | Medium | Bounded overshoot during reallocation; not work-conserving |
 | Stale routing is recoverable | NotShardOwner + hint + controller refresh + DSQL fallback | High | Multiple recovery paths; request_dedupe ensures retry safety |
-| Controller unavailability does not affect correctness | DSQL leases + cached routing | High | Only rebalance and budget updates pause |
+| Controller unavailability does not affect correctness | DSQL leases + cached routing | High | Only rebalance pauses; no node's DSQL connections change |
 | Start and Signal route to same execution-home | Both use hash(namespace_id, workflow_id) | High | Correctness fix from previous design |
 | Commit fencing matches routing path | commit_transition accepts execution-home BundleId from edge | High | Prevents mismatch between routing hash and fencing hash |
 | Node endpoints are deterministic across controllers | Sourced from shard_lease.node_endpoint in DSQL | High | All controllers reading same lease rows produce same endpoint map |
@@ -1202,19 +1147,15 @@ The controller binary is a thin process wrapper around the `crates/tokeira-contr
    a. GenerationManager(Arc<dyn ControlRepository>)
    b. LiveMembership(grace_interval from config)
    c. PlacementEngine(placement_config from config)
-   d. BudgetAllocator(rate_budget, capacity_budget from config)
 8. Start gRPC server (grpc_listen_addr, default 0.0.0.0:7240):
    a. PlacementController service (RuntimeMembership, SubscribeRouting, RefreshBundle, NominateScaleInCandidates, MarkNodeDraining, DescribeNodeDrain)
    b. gRPC health service for ECS health checks
 9. Spawn placement loop (tokio::spawn):
    a. Every placement_interval_secs: list_bundle_leases → compute_routing_snapshot → advance_generation (CAS) → publish to subscribers
    b. On CAS conflict: re-read generation, retry
-10. Spawn budget allocation loop (tokio::spawn):
-    a. Every budget_interval_secs: read live membership → compute_connection_budget → allocate_budget (CAS) → send ConnectionBudgetDirective to each runtime stream
-    b. On CAS conflict: re-read version, retry
-11. Await shutdown signal (SIGTERM / ctrl-c via tokio::signal)
-12. Graceful drain:
-    a. Cancel placement and budget loops
+10. Await shutdown signal (SIGTERM / ctrl-c via tokio::signal)
+11. Graceful drain:
+    a. Cancel the placement loop
     b. Stop accepting new gRPC connections
     c. Allow in-flight RPCs to complete (with timeout)
     d. Close all membership streams
@@ -1246,19 +1187,17 @@ pub struct ControllerProcessConfig {
     /// How often the placement loop scans lease state and publishes snapshots.
     #[serde(default = "default_placement_interval")]
     pub placement_interval_secs: u64,  // 5
-    /// How often the budget allocation loop runs.
-    #[serde(default = "default_budget_interval")]
-    pub budget_interval_secs: u64,  // 10
+    /// Retired: accepted and ignored with a warning (Req 9.3).
+    #[serde(default)]
+    pub budget_interval_secs: Option<u64>,
     /// Cluster name for metrics labels.
     pub cluster_name: String,
-    /// Cluster-wide DSQL connection rate budget (connections/sec).
-    /// Matches DSQL's sustained rate limit.
-    #[serde(default = "default_rate_budget")]
-    pub dsql_connection_rate_budget: u32,  // 100
-    /// Cluster-wide DSQL connection capacity budget.
-    /// Matches DSQL's default connection limit.
-    #[serde(default = "default_capacity_budget")]
-    pub dsql_connection_capacity_budget: u32,  // 10_000
+    /// Retired: accepted and ignored with a warning (Req 9.3).
+    #[serde(default)]
+    pub dsql_connection_rate_budget: Option<f64>,
+    /// Retired: accepted and ignored with a warning (Req 9.3).
+    #[serde(default)]
+    pub dsql_connection_capacity_budget: Option<u64>,
     /// Placement parameters (bundle_count, partition_count, shard_count, hash_version).
     /// Embedded from the library crate's PlacementConfig.
     #[serde(default)]
@@ -1293,9 +1232,9 @@ pub struct MembershipConfigToml {
     /// Minimum interval between snapshot publications (seconds).
     #[serde(default = "default_snapshot_publish_interval")]
     pub snapshot_publish_interval_secs: u64,  // 5
-    /// How long a connection budget directive is valid (seconds).
-    #[serde(default = "default_budget_validity")]
-    pub budget_directive_validity_secs: u64,  // 60
+    /// Retired: accepted and ignored with a warning (Req 9.3).
+    #[serde(default)]
+    pub budget_directive_validity_secs: Option<u64>,
 }
 ```
 
@@ -1310,9 +1249,6 @@ cluster_name = "tokeira-prod"
 # grpc_listen_addr = "0.0.0.0:7240"
 # metrics_addr = "0.0.0.0:9090"
 # placement_interval_secs = 5
-# budget_interval_secs = 10
-# dsql_connection_rate_budget = 100
-# dsql_connection_capacity_budget = 10000
 
 # [placement]
 # bundle_count = 64
@@ -1324,7 +1260,6 @@ cluster_name = "tokeira-prod"
 # heartbeat_interval_secs = 5
 # grace_interval_secs = 30
 # snapshot_publish_interval_secs = 5
-# budget_directive_validity_secs = 60
 ```
 
 ### Relationship to Library Crate
@@ -1333,7 +1268,6 @@ The binary imports from `tokeira-controller`:
 - `PlacementControllerService` — the tonic gRPC service implementation
 - `LiveMembership` — tracks connected runtime nodes
 - `PlacementEngine` / `compute_routing_snapshot` — computes routing snapshots from lease state
-- `BudgetAllocator` / `compute_connection_budget` — divides connection budget across nodes
 - `GenerationManager` — CAS-based generation counter for snapshot versioning
 - `DrainCoordinator` — two-phase drain coordination
 - `ControllerConfig` — library-level configuration (placement parameters, intervals)
@@ -1418,65 +1352,6 @@ async fn run_placement_loop(
 }
 ```
 
-### Budget Allocation Loop Detail
-
-```rust
-async fn run_budget_loop(
-    control_repo: Arc<dyn ControlRepository>,
-    membership: Arc<RwLock<LiveMembership>>,
-    rate_budget: f64,
-    capacity_budget: u64,
-    validity: Duration,
-    interval: Duration,
-    cancel: CancellationToken,
-) {
-    let mut ticker = tokio::time::interval(interval);
-    let allocator_id = Uuid::new_v4(); // unique per controller instance
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = ticker.tick() => {
-                // 1. Get current budget version for CAS
-                let version = match control_repo.current_budget_version().await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to read budget version");
-                        continue;
-                    }
-                };
-
-                // 2. Attempt CAS allocation
-                match control_repo.allocate_budget(version, allocator_id, rate_budget, capacity_budget).await {
-                    Ok(BudgetAllocationResult::Allocated { .. }) => {
-                        // 3. Compute per-node shares
-                        let membership_guard = membership.read().await;
-                        let active: Vec<_> = membership_guard.active_node_ids_sorted();
-                        let budgets = compute_connection_budget(
-                            rate_budget,
-                            capacity_budget,
-                            &active,
-                            validity,
-                        );
-
-                        // 4. Send directives to each runtime
-                        for (node_id, directive) in budgets {
-                            membership_guard.send_budget_directive(node_id, directive).await;
-                        }
-                    }
-                    Ok(BudgetAllocationResult::Conflict { current_version }) => {
-                        tracing::debug!(version = current_version, "budget CAS conflict, will retry");
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "budget allocation failed");
-                    }
-                }
-            }
-        }
-    }
-}
-```
-
 ### Deployment
 
 - Runs as an ECS REPLICA service (1-3 instances, `cp-control` capacity provider)
@@ -1494,7 +1369,6 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 |--------|------|--------|-------------|
 | `tokeira_controller_placement_cycles_total` | Counter | `result={success,cas_conflict,error}` | Placement loop iterations |
 | `tokeira_controller_placement_duration_seconds` | Histogram | — | Time per placement cycle |
-| `tokeira_controller_budget_cycles_total` | Counter | `result={success,cas_conflict,error}` | Budget allocation iterations |
 | `tokeira_controller_active_nodes` | Gauge | — | Number of active runtime nodes in membership |
 | `tokeira_controller_draining_nodes` | Gauge | — | Number of nodes in drain state |
 | `tokeira_controller_owned_bundles` | Gauge | — | Total bundles with active owners |
@@ -1549,11 +1423,11 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 
 **Validates: Requirements 5.1.3, 5.1.4, 6.3.1, 6.3.2**
 
-### Property 8: A connection budget share holds until the next directive
+### Property 8: A connection budget directive changes nothing
 
-*For any* configured target of at least five and any sequence of `ConnectionBudgetDirective`s, stream drops, failed reconnects and passing `valid_until` times, the reservoir target the runtime applies SHALL be `max(5, min(configured_target_ready, max_reservoir_size, capacity))` of the latest directive received, or the configured target before the first; the fallback rate SHALL be that directive's `rate_per_second`; and no stream drop, failed reconnect or expiry SHALL change either.
+*For any* sequence of `ConnectionBudgetDirective`s, whether decoded as owned messages or as views, the runtime's heartbeat, drain state, owned shards and held leases SHALL be what they would be without them. This is Property 2 of [dsql-healthy-connections](../dsql-healthy-connections/design.md), whose test covers it.
 
-**Validates: Requirements 9.1.5, 9.2.1, 9.2.2, 9.2.4, 9.2.5**
+**Validates: Requirements 9.2.1**
 
 ## Error Handling
 
@@ -1582,11 +1456,6 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 - If relinquish fails due to DSQL unavailability, the runtime retries. The bundle will eventually expire if the runtime crashes.
 - Relinquish uses epoch-checked CAS to prevent race conditions during drain.
 
-### Connection Budget Expiry
-
-- When the last `ConnectionBudgetDirective` passes its `valid_until` without a new one, the runtime keeps applying it and logs once that the share is stale.
-- A disconnected runtime therefore never takes more than the share it was last given, and a controller outage never cuts every node's connections at once, which would leave the fleet without capacity and then refill every node together against the cluster's connection rate when the controller returned.
-
 ## Testing Strategy
 
 ### Property-Based Tests
@@ -1600,7 +1469,7 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 | Property 5: Bundle ownership consistency | `tokeira-controller/src/placement.rs` | Generate random BundleLease sets (at most one owner per bundle). Compute snapshot, verify 1:1 mapping with epoch. |
 | Property 6: Queue partition distribution | `tokeira-types/src/routing.rs` | Generate 10,000 random keys with deterministic seed, compute partitions, chi-squared test for uniformity. |
 | Property 7: Execution-home consistency | `tokeira-types/src/routing.rs` | Generate random (namespace_id, workflow_id) pairs, verify execution_home_bundle produces same result for same input. |
-| Property 8: Budget share holds | `tokeira-runtime/src/membership.rs` | Generate configured targets and interleavings of directives, drops, failed reconnects and clock advances past `valid_until` against a recording applier; verify the applied target and rate after every step. |
+| Property 8: A budget directive changes nothing | `tokeira-runtime/src/membership.rs` | Generate sequences of owned and view-decoded directives; verify the heartbeat, drain state, owned shards and leases are unchanged. |
 
 ### Unit Tests
 
@@ -1611,7 +1480,7 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 - **NotShardOwner retry:** Verify hint-based routing. Verify controller refresh fallback. Verify DSQL fallback. Verify max retries.
 - **Two-phase drain:** Verify the served `MarkNodeDraining` delivers the `DrainDirective` and `DescribeNodeDrain` follows the heartbeat. Verify a reopened stream of a draining node receives the drain again. Verify SAFE_TO_TERMINATE is held until the in-flight counters clear. Verify epoch-checked CAS relinquish and that work routed after relinquish is refused.
 - **Bundle relinquish:** Verify epoch validation. Verify epoch advancement on success.
-- **Connection budget:** Verify zero-node handling. Verify remainder distribution by sorted IncarnationId. Verify a directive caps the reservoir target at its capacity share, never raises it above configuration, and floors at five.
+- **Retired budget settings:** Verify each of the four retired controller keys loads, changes nothing, and logs one warning.
 
 ### Integration Tests
 

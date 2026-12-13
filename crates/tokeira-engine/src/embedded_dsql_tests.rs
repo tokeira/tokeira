@@ -442,8 +442,7 @@ async fn capture_connection(
     _: WarmupDeadline,
 ) -> Result<DsqlAuthConfig> {
     assert_eq!(auth.region.as_deref(), Some("eu-west-2"));
-    assert_eq!(pool.max_connections, 8);
-    assert_eq!(pool.concurrent_connection_creations, 2);
+    assert_eq!(pool.shard_count, 1);
     Ok(auth)
 }
 
@@ -652,7 +651,7 @@ async fn identity_disagreement_is_rejected_at_resolution_readiness_and_wake() {
 
 #[tokio::test]
 async fn invalid_existing_configuration_never_falls_back_to_memory() {
-    for field in 0..5 {
+    for field in 0..4 {
         let mut config = existing_config(PRIVATE);
         let EmbeddedStorageConfig::ExistingDsql(existing) = &mut config.storage else {
             unreachable!()
@@ -661,8 +660,7 @@ async fn invalid_existing_configuration_never_falls_back_to_memory() {
             0 => existing.endpoint.clear(),
             1 => existing.endpoint = " \t".to_owned(),
             2 => existing.cluster_id.clear(),
-            3 => existing.region.clear(),
-            _ => existing.limits.max_connections = 0,
+            _ => existing.region.clear(),
         }
         assert!(Engine::start_with_embedded_config(config).await.is_err());
     }

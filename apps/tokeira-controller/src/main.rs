@@ -1,9 +1,9 @@
 //! Tokeira placement controller binary.
 //!
-//! Active-active controller that orchestrates bundle placement, routing
-//! snapshot publication, and DSQL connection budget allocation across
-//! runtime nodes. Multiple controller instances race on CAS operations —
-//! no leader election required.
+//! Active-active controller that orchestrates bundle placement and routing
+//! snapshot publication across runtime nodes. Multiple controller instances
+//! race on CAS operations — no leader election required. It does not budget
+//! DSQL connections: the engine manages them itself.
 
 mod config;
 
@@ -26,7 +26,6 @@ use tokeira_storage::{
     ControlRepository, LeaseRepository,
     dsql::{DsqlAuthConfig, DsqlCoordinationConfig, DsqlPoolConfig, DsqlStore},
 };
-use tokeira_types::IncarnationId;
 use tokio::signal;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -80,6 +79,9 @@ async fn main() -> Result<()> {
     let readiness = ControllerReadiness::new();
     let _observability = install_process_observability(&config, readiness.registry.clone()).await?;
     log_build_info("tokeira-controller");
+    // Once per load, and only now: the configuration loaded before the
+    // subscriber existed, so a warning raised while parsing would be lost.
+    tokeira_config::warn_retired_settings(&config.retired_settings());
     let controller_config = config.to_controller_config();
 
     info!(
@@ -87,7 +89,6 @@ async fn main() -> Result<()> {
         grpc_addr = %config.grpc_listen_addr,
         metrics_addr = %config.metrics_addr,
         placement_interval_s = config.placement_interval_secs,
-        budget_interval_s = config.budget_interval_secs,
         "starting tokeira-controller"
     );
 
@@ -123,9 +124,6 @@ async fn main() -> Result<()> {
     );
     readiness.placement.ready();
 
-    // Unique identity for this controller instance's CAS budget allocations.
-    let allocator_id = IncarnationId::new();
-
     // Spawn the placement loop: scan leases → CAS advance generation → send
     // desired placement directives.
     let placement_state = state.clone();
@@ -134,15 +132,6 @@ async fn main() -> Result<()> {
         tokio::time::Duration::from_secs(config.placement_interval_secs.max(1));
     let placement_handle = tokio::spawn(async move {
         run_placement_loop(placement_state, placement_interval, placement_cancel).await;
-    });
-
-    // Spawn the budget allocation loop: periodic CAS allocation → compute
-    // per-node shares → send ConnectionBudgetDirective over membership streams.
-    let budget_state = state.clone();
-    let budget_cancel = cancel.clone();
-    let budget_interval = tokio::time::Duration::from_secs(config.budget_interval_secs.max(1));
-    let budget_handle = tokio::spawn(async move {
-        run_budget_loop(budget_state, allocator_id, budget_interval, budget_cancel).await;
     });
 
     // gRPC server with the PlacementController service via connect-rust.
@@ -173,8 +162,8 @@ async fn main() -> Result<()> {
     cancel.cancelled().await;
     info!("cancellation propagated, draining loops");
 
-    // Allow loops to finish their current iteration.
-    let _ = tokio::join!(placement_handle, budget_handle);
+    // Allow the placement loop to finish its current iteration.
+    let _ = placement_handle.await;
     // gRPC server drains in-flight RPCs after shutdown signal.
     let _ = grpc_handle.await;
 
@@ -259,46 +248,6 @@ async fn run_placement_loop(
     }
 
     info!("placement loop exited");
-}
-
-/// Periodic budget allocation loop.
-///
-/// Each tick: attempt CAS allocation of the cluster-wide DSQL connection
-/// budget, then compute per-node shares. Budget directives are delivered
-/// to runtimes through their membership streams.
-async fn run_budget_loop(
-    state: PlacementControllerState,
-    allocator_id: IncarnationId,
-    interval: tokio::time::Duration,
-    cancel: CancellationToken,
-) {
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = ticker.tick() => {}
-        }
-
-        match state
-            .allocate_and_publish_connection_budgets(allocator_id)
-            .await
-        {
-            Ok(delivered) if delivered > 0 => {
-                tracing::debug!(delivered, "budget loop: connection budgets published");
-            }
-            Ok(_) => {
-                // CAS conflict — another controller won this cycle.
-                tracing::trace!("budget loop: CAS conflict, skipping cycle");
-            }
-            Err(err) => {
-                warn!(%err, "budget loop: allocation failed");
-            }
-        }
-    }
-
-    info!("budget loop exited");
 }
 
 /// Build DSQL-backed lease and control repositories.
@@ -423,10 +372,10 @@ mod tests {
             grpc_listen_addr: "127.0.0.1:0".to_string(),
             metrics_addr: "127.0.0.1:0".to_string(),
             placement_interval_secs: 5,
-            budget_interval_secs: 10,
+            budget_interval_secs: None,
             cluster_name: "test-cluster".to_string(),
-            dsql_connection_rate_budget: 100.0,
-            dsql_connection_capacity_budget: 10_000,
+            dsql_connection_rate_budget: None,
+            dsql_connection_capacity_budget: None,
             placement: config::PlacementTable::default(),
             membership: config::MembershipTable::default(),
         }

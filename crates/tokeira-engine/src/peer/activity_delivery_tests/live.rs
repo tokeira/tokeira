@@ -551,11 +551,7 @@ pub(in crate::peer) fn run(suite: Suite) -> Result<()> {
                     migrations_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                         .join("../tokeira-storage/migrations"),
                 },
-                reservoir: ReservoirConfig {
-                    target_ready: 5,
-                    inflight_limit: 2,
-                    ..Default::default()
-                },
+                reservoir: ReservoirConfig::default(),
                 shard_count: 8,
                 ..Default::default()
             },

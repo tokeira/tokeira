@@ -3,8 +3,9 @@
 //! These settings are intentionally internal to the DSQL backend. The server
 //! configuration currently exposes only high-level deployment metadata; this
 //! module captures the mechanical details needed to keep DSQL connections
-//! healthy under IAM token lifetimes, per-class budgets, and migration safety
-//! rules.
+//! healthy under DSQL's connection duration, and migration safety rules. How
+//! many connections a node holds is not configured: the fleet's ledger and
+//! the process's limits decide it (`reservoir`).
 
 use std::path::PathBuf;
 
@@ -23,30 +24,19 @@ pub const DSQL_MAX_TRANSACTION: Duration = Duration::minutes(5);
 
 /// The latest a connection may still be handed out, measured from when it
 /// opened. A transaction begun on a connection just before its guard window
-/// may run for [`DSQL_MAX_TRANSACTION`], so the longest lifetime plus the guard
-/// window must leave that much of DSQL's connection duration; DSQL then never
-/// closes a connection under a transaction the reservoir handed out.
+/// may run for [`DSQL_MAX_TRANSACTION`], so the lifetime plus the guard window
+/// must leave that much of DSQL's connection duration; DSQL then never closes
+/// a connection under a transaction the reservoir handed out.
 const DSQL_LIFETIME_CUTOFF: Duration =
     DSQL_MAX_CONNECTION_DURATION.saturating_sub(DSQL_MAX_TRANSACTION);
 
-/// The smallest target a distributed reservoir runs at: one connection for
-/// each of the five operation classes, so every class can always be admitted.
+/// A node's starting connections: one for each of the five operation classes,
+/// so every class can always be admitted. A process whose limits allow fewer
+/// refuses to start, and warmup ends once a node holds this many.
 pub const MIN_TARGET: usize = 5;
-
-fn default_target_ready() -> usize {
-    50
-}
-
-fn default_inflight_limit() -> usize {
-    8
-}
 
 fn default_base_lifetime() -> Duration {
     Duration::minutes(50)
-}
-
-fn default_lifetime_jitter() -> Duration {
-    Duration::minutes(4)
 }
 
 fn default_guard_window() -> Duration {
@@ -56,23 +46,6 @@ fn default_guard_window() -> Duration {
 fn default_scan_interval() -> Duration {
     Duration::seconds(1)
 }
-
-fn default_rate_per_second() -> f64 {
-    100.0
-}
-
-fn default_burst_capacity() -> u64 {
-    1_000
-}
-
-const EMBEDDED_DEFAULT_MAX_CONNECTIONS: usize = 8;
-const EMBEDDED_DEFAULT_CONCURRENT_CREATIONS: usize = 2;
-const EMBEDDED_DEFAULT_RATE_PER_SECOND: f64 = 8.0;
-const EMBEDDED_DEFAULT_BURST: u64 = 2;
-const EMBEDDED_MAX_CONNECTIONS: usize = 16;
-const EMBEDDED_MAX_CONCURRENT_CREATIONS: usize = 4;
-const EMBEDDED_MAX_RATE_PER_SECOND: f64 = 16.0;
-const EMBEDDED_MAX_BURST: u64 = 4;
 
 fn default_shard_count() -> u32 {
     64
@@ -90,38 +63,21 @@ fn default_migrations_dir() -> PathBuf {
     PathBuf::from("crates/tokeira-storage/migrations")
 }
 
-/// Internal reservoir configuration for DSQL connections.
+/// Internal reservoir configuration for DSQL connections: the timings fixed in
+/// code, overridable only by tests.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReservoirConfig {
-    /// Desired number of warm connections available for checkout.
-    ///
-    /// This is a target, not a guarantee: rate limiting, endpoint failures, and
-    /// class-budget pressure can temporarily keep the ready pool below it.
-    #[serde(default = "default_target_ready")]
-    pub target_ready: usize,
-    /// Maximum number of connection creation attempts in flight.
-    ///
-    /// This protects the DSQL endpoint and IAM token path from a thundering herd
-    /// after process start or after a transient network outage.
-    #[serde(default = "default_inflight_limit")]
-    pub inflight_limit: usize,
-    /// Base connection lifetime before jitter is applied.
+    /// How long a connection serves before the rotator replaces it.
     #[serde(default = "default_base_lifetime")]
     pub base_lifetime: Duration,
-    /// Positive jitter added to the base lifetime.
+    /// Time reserved at the end of every connection's hand-out time.
     ///
-    /// Jitter prevents a process from retiring all warmed connections in one
-    /// synchronized wave.
-    #[serde(default = "default_lifetime_jitter")]
-    pub lifetime_jitter: Duration,
-    /// Time reserved at the end of every connection's lifetime.
-    ///
-    /// Returned and idle connections inside this guard window are retired
-    /// instead of being handed to new work.
+    /// A connection is handed out only while its age plus this window leaves
+    /// room for the longest transaction before DSQL closes it.
     #[serde(default = "default_guard_window")]
     pub guard_window: Duration,
-    /// Interval for scanning the ready pool for near-expired connections.
+    /// Interval for scanning the ready stack.
     #[serde(default = "default_scan_interval")]
     pub scan_interval: Duration,
 }
@@ -129,10 +85,7 @@ pub struct ReservoirConfig {
 impl Default for ReservoirConfig {
     fn default() -> Self {
         Self {
-            target_ready: default_target_ready(),
-            inflight_limit: default_inflight_limit(),
             base_lifetime: default_base_lifetime(),
-            lifetime_jitter: default_lifetime_jitter(),
             guard_window: default_guard_window(),
             scan_interval: default_scan_interval(),
         }
@@ -143,17 +96,8 @@ impl ReservoirConfig {
     /// Validate bounds that protect connection correctness rather than just
     /// syntactic shape.
     pub fn validate(&self) -> Result<()> {
-        if self.target_ready == 0 {
-            bail!("reservoir target_ready must be greater than zero");
-        }
-        if self.inflight_limit == 0 {
-            bail!("reservoir inflight_limit must be greater than zero");
-        }
         if self.base_lifetime <= Duration::ZERO {
             bail!("reservoir base_lifetime must be positive");
-        }
-        if self.lifetime_jitter < Duration::ZERO {
-            bail!("reservoir lifetime_jitter cannot be negative");
         }
         if self.guard_window <= Duration::ZERO {
             bail!("reservoir guard_window must be positive");
@@ -161,35 +105,16 @@ impl ReservoirConfig {
         if self.scan_interval <= Duration::ZERO {
             bail!("reservoir scan_interval must be positive");
         }
-        if self.base_lifetime + self.lifetime_jitter + self.guard_window > DSQL_LIFETIME_CUTOFF {
+        if self.base_lifetime + self.guard_window > DSQL_LIFETIME_CUTOFF {
             bail!(
-                "reservoir base_lifetime + lifetime_jitter + guard_window must not exceed {} \
-                 minutes: DSQL closes a connection after {} minutes and a transaction begun \
-                 on it may run for {} minutes",
+                "reservoir base_lifetime + guard_window must not exceed {} minutes: DSQL closes a \
+                 connection after {} minutes and a transaction begun on it may run for {} minutes",
                 DSQL_LIFETIME_CUTOFF.whole_minutes(),
                 DSQL_MAX_CONNECTION_DURATION.whole_minutes(),
                 DSQL_MAX_TRANSACTION.whole_minutes()
             );
         }
         Ok(())
-    }
-
-    /// Validate a distributed reservoir: [`Self::validate`], and a target of
-    /// at least [`MIN_TARGET`]. The embedded engine's pool may be smaller; its
-    /// class budgets are sized separately.
-    pub fn validate_distributed(&self) -> Result<()> {
-        self.validate()?;
-        if self.target_ready < MIN_TARGET {
-            bail!(
-                "reservoir target_ready must be at least {MIN_TARGET}, one connection for each \
-                 operation class"
-            );
-        }
-        Ok(())
-    }
-
-    pub fn max_lifetime_bound(&self) -> Duration {
-        self.base_lifetime + self.lifetime_jitter
     }
 }
 
@@ -337,14 +262,8 @@ pub struct DsqlPoolConfig {
     pub reservoir: ReservoirConfig,
     /// Migration discovery settings.
     pub migration: MigrationConfig,
-    /// DynamoDB coordination resources for the cluster-wide connection rate.
+    /// DynamoDB coordination resources for the fleet's connection ledger.
     pub coordination: DsqlCoordinationConfig,
-    /// Node-local connection creation rate.
-    ///
-    /// This caps new physical connections, not logical operation throughput.
-    pub connection_rate_per_second: f64,
-    /// Burst capacity for the node-local connection creation limiter.
-    pub burst_capacity: u64,
     /// Runtime shard count used for deterministic run-key ownership.
     pub shard_count: u32,
     /// Projection partition count used when writing projection-log records.
@@ -364,8 +283,6 @@ impl Default for DsqlPoolConfig {
             reservoir: ReservoirConfig::default(),
             migration: MigrationConfig::default(),
             coordination: DsqlCoordinationConfig::default(),
-            connection_rate_per_second: default_rate_per_second(),
-            burst_capacity: default_burst_capacity(),
             shard_count: default_shard_count(),
             projection_partition_count: default_projection_partition_count(),
             conflict_policy: CurrentExecutionConflictPolicy::default(),
@@ -378,13 +295,7 @@ impl DsqlPoolConfig {
     /// Validate config that must be true before constructing any background
     /// reservoir tasks.
     pub fn validate(&self) -> Result<()> {
-        self.reservoir.validate_distributed()?;
-        if self.connection_rate_per_second <= 0.0 {
-            bail!("connection_rate_per_second must be positive");
-        }
-        if self.burst_capacity == 0 {
-            bail!("burst_capacity must be greater than zero");
-        }
+        self.reservoir.validate()?;
         if self.coordination.rate_limiter_table.trim().is_empty() {
             bail!("rate_limiter_table must not be empty");
         }
@@ -403,20 +314,12 @@ impl DsqlPoolConfig {
 
 /// DynamoDB-free pool settings for one exclusive embedded engine process.
 ///
-/// `max_connections` is both the physical connection cap and the reservoir's
-/// idle capacity, so the resulting pool always preserves
-/// `max_idle_conns == max_conns`. The type deliberately has no distributed
-/// coordination field and cannot name a DynamoDB resource.
+/// The type deliberately has no distributed coordination field and cannot
+/// name a DynamoDB resource: the embedded engine's owner claim makes it the
+/// cluster's only engine, so its connection ledger lives in memory. Like a
+/// fleet node, it holds what the ledger and its process's limits allow.
 #[derive(Clone, Debug)]
 pub struct EmbeddedDsqlPoolConfig {
-    /// Maximum physical and idle DSQL connections.
-    pub max_connections: usize,
-    /// Maximum concurrent physical connection creation attempts.
-    pub concurrent_connection_creations: usize,
-    /// Sustained process-local connection creation rate.
-    pub connection_rate_per_second: f64,
-    /// Initial and maximum process-local creation burst.
-    pub connection_burst: u64,
     /// Migration discovery settings.
     pub migration: MigrationConfig,
     /// Runtime shard count used for deterministic run-key ownership.
@@ -432,10 +335,6 @@ pub struct EmbeddedDsqlPoolConfig {
 impl Default for EmbeddedDsqlPoolConfig {
     fn default() -> Self {
         Self {
-            max_connections: EMBEDDED_DEFAULT_MAX_CONNECTIONS,
-            concurrent_connection_creations: EMBEDDED_DEFAULT_CONCURRENT_CREATIONS,
-            connection_rate_per_second: EMBEDDED_DEFAULT_RATE_PER_SECOND,
-            connection_burst: EMBEDDED_DEFAULT_BURST,
             migration: MigrationConfig::default(),
             shard_count: default_shard_count(),
             projection_partition_count: default_projection_partition_count(),
@@ -446,43 +345,8 @@ impl Default for EmbeddedDsqlPoolConfig {
 }
 
 impl EmbeddedDsqlPoolConfig {
-    /// Construct the storage envelope from validated embedded limit values.
-    pub fn with_limits(
-        max_connections: usize,
-        concurrent_connection_creations: usize,
-        connection_rate_per_second: f64,
-        connection_burst: u64,
-    ) -> Self {
-        Self {
-            max_connections,
-            concurrent_connection_creations,
-            connection_rate_per_second,
-            connection_burst,
-            ..Self::default()
-        }
-    }
-
-    /// Validate the deliberately small embedded connection envelope.
+    /// Validate the embedded storage envelope.
     pub fn validate(&self) -> Result<()> {
-        if !(1..=EMBEDDED_MAX_CONNECTIONS).contains(&self.max_connections) {
-            bail!("embedded DSQL max_connections must be between 1 and 16");
-        }
-        if !(1..=EMBEDDED_MAX_CONCURRENT_CREATIONS).contains(&self.concurrent_connection_creations)
-        {
-            bail!("embedded DSQL concurrent connection creations must be between 1 and 4");
-        }
-        if self.concurrent_connection_creations > self.max_connections {
-            bail!("embedded DSQL concurrent connection creations exceed max_connections");
-        }
-        if !self.connection_rate_per_second.is_finite()
-            || self.connection_rate_per_second <= 0.0
-            || self.connection_rate_per_second > EMBEDDED_MAX_RATE_PER_SECOND
-        {
-            bail!("embedded DSQL connection rate must be finite and between 0 and 16");
-        }
-        if !(1..=EMBEDDED_MAX_BURST).contains(&self.connection_burst) {
-            bail!("embedded DSQL connection burst must be between 1 and 4");
-        }
         if self.shard_count == 0 {
             bail!("shard_count must be greater than zero");
         }
@@ -492,15 +356,11 @@ impl EmbeddedDsqlPoolConfig {
         if self.lease_duration <= Duration::ZERO {
             bail!("lease_duration must be positive");
         }
-        self.reservoir_config().validate()
+        Ok(())
     }
 
     pub(crate) fn reservoir_config(&self) -> ReservoirConfig {
-        ReservoirConfig {
-            target_ready: self.max_connections,
-            inflight_limit: self.concurrent_connection_creations,
-            ..ReservoirConfig::default()
-        }
+        ReservoirConfig::default()
     }
 }
 
@@ -517,14 +377,9 @@ mod tests {
     }
 
     #[test]
-    fn embedded_pool_has_no_coordination_and_keeps_all_connections_idle() {
+    fn embedded_pool_has_no_coordination() {
         let config = EmbeddedDsqlPoolConfig::default();
-        let reservoir = config.reservoir_config();
-
-        assert_eq!(reservoir.target_ready, config.max_connections);
-        assert_eq!(reservoir.inflight_limit, 2);
-        assert_eq!(config.connection_rate_per_second, 8.0);
-        assert_eq!(config.connection_burst, 2);
+        assert_eq!(config.reservoir_config(), ReservoirConfig::default());
         assert!(!std::any::type_name::<EmbeddedDsqlPoolConfig>().contains("Coordination"));
     }
 
@@ -567,32 +422,16 @@ mod tests {
     #[test]
     fn rejects_invalid_reservoir_values() {
         let mut config = ReservoirConfig {
-            target_ready: 0,
+            base_lifetime: Duration::ZERO,
             ..ReservoirConfig::default()
         };
         assert!(config.validate().is_err());
 
         config = ReservoirConfig {
-            target_ready: 1,
-            base_lifetime: Duration::minutes(54),
-            lifetime_jitter: Duration::minutes(1),
+            base_lifetime: Duration::minutes(55),
             ..ReservoirConfig::default()
         };
         assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn a_distributed_reservoir_holds_one_connection_for_each_class() {
-        let mut config = DsqlPoolConfig::default();
-        config.reservoir.target_ready = MIN_TARGET - 1;
-        assert!(config.validate().is_err());
-        assert!(
-            config.reservoir.validate().is_ok(),
-            "the embedded pool may be smaller"
-        );
-
-        config.reservoir.target_ready = MIN_TARGET;
-        config.validate().unwrap();
     }
 
     #[test]
@@ -600,12 +439,8 @@ mod tests {
         let config = ReservoirConfig::default();
         config.validate().unwrap();
         assert_eq!(config.base_lifetime, Duration::minutes(50));
-        assert_eq!(config.lifetime_jitter, Duration::minutes(4));
         assert!(
-            config.base_lifetime
-                + config.lifetime_jitter
-                + config.guard_window
-                + DSQL_MAX_TRANSACTION
+            config.base_lifetime + config.guard_window + DSQL_MAX_TRANSACTION
                 <= DSQL_MAX_CONNECTION_DURATION
         );
     }

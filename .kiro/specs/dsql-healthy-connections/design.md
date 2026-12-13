@@ -278,6 +278,9 @@ write to join, the booking costs one as it would anyway, and a node behind the f
 - A node behind the front asks again when its place should come up: one interval after the next free slot
   for each place ahead of it, less its lead, but no sooner than `PLACE_TIME` (5 ms) for each place ahead. If
   the front lapses sooner, it asks then. It never waits more than half of `FRONT_GRACE`.
+- While its slot is out of reach, the front asks again when it comes within its lead, and within half of
+  `FRONT_GRACE` whatever the slot: the slot moves earlier when a burst step opens or the level falls back, and
+  the front's lapse with it.
 - The front books when its slot is within its lead. The booking checks that the place is still the front,
   and moves the front on. It also sets the new front's deadline: the moment the next slot comes within the
   priority's lead, or now if that is later, plus `FRONT_GRACE` (1 s). A busy booking checks only that the
@@ -286,7 +289,12 @@ write to join, the booking costs one as it would anyway, and a node behind the f
 - A node that crashes, or stops asking because it no longer wants a connection, keeps its place, and the line
   stops behind it.
 - The front lapses once two things hold: its deadline has passed, and by the slot as it now stands, it could
-  have booked for `FRONT_GRACE`. Any node in the line may then skip it. The skip checks:
+  have booked for `FRONT_GRACE`. The slot is taken at the step the item holds, and counts as within reach only
+  since that step opened and the level was last set. A step opening or the level falling back moves the slot
+  earlier for every node at once, and by the new pace it can read as within reach for seconds, though a front
+  that kept asking could not have booked by it before. A step that only a booking would open is not counted:
+  while the front has stopped asking, nothing at its priority books, and the line would wait on it for good.
+  Any node in the line may then skip it. The skip checks:
   - the front it read;
   - the arrival time, level and step it computed the slot from;
   - that no pause is under way.
@@ -438,6 +446,11 @@ less the sum of every node's allocation.
 **The fair share** divides the ceiling evenly among the live entries, except that a node never counts for
 more than its process maximum. Each entry carries that maximum, `m`. What a capped node cannot hold is shared
 among the others, so the fleet still holds a healthy number of connections when one host is small.
+- The share is water-filled: taking the nodes smallest maximum first, a node whose maximum is no more than
+  an even split of what is left is given its maximum, and the rest is split among the others.
+- An entry without `m`, written by an earlier version, counts as a node its process does not bound.
+- A node logs one line each time its fair share changes, with the ceiling, the nodes and how many of them
+  their process holds below an even share (13.6).
 
 The refresh loop applies the policy:
 
@@ -562,9 +575,11 @@ impl ProcessLimits {
 - **Memory.**
   - The limit is cgroup v2 `memory.max` when it is set. Otherwise it is `MemTotal` from `/proc/meminfo`
     (4.5).
-  - Use is the resident set from `/proc/self/statm`.
-  - The cost of one connection is the slope of use against connections held, sampled as the reservoir fills.
-    The engine keeps the largest slope seen, so the estimate errs high (4.3).
+  - Use is the resident set, `VmRSS` in `/proc/self/status`.
+  - The cost of one connection is the slope of use against connections held, sampled as the reservoir fills,
+    over spans of at least `COST_SPAN` (10) connections opened, so one allocation's noise is not read as a
+    connection's cost. A span over which the resident set did not grow says nothing. The engine keeps the
+    largest slope seen, so the estimate errs high (4.3).
   - The process allows `(limit − 2 × other memory) / cost` connections (4.4).
 - **Hosts other than Linux.** The open-file rules apply through `rustix` wherever it supports `RLIMIT_NOFILE`.
   The memory rules need `/proc` or a cgroup. Where neither exists, as on macOS, the engine applies no memory
@@ -598,6 +613,9 @@ impl Reservoir {
   - The stack is unbounded, because a raised target must never block a return.
 - **Sizer.** The node should hold `min(allocation, process max)`. It recomputes that on every view and
   sets the live count's target to it.
+  - While no caller waits, the refiller fills to one below that, so the rotator always has a place for the
+    replacement it opens before it retires the old connection (9.2). With callers waiting it fills to the
+    whole of it. A node at its starting size keeps no such place.
   - The live count still caps what the node holds.
   - When the target falls, the scanner and the return processor retire connections as today. Nothing in
     use is interrupted.
@@ -621,7 +639,18 @@ impl Reservoir {
   - Every `LIFETIME / held` (50 minutes divided by the connections held), it takes the turn of the ready
     connection opened longest ago. It books a `Rotation` admission, connects the replacement, puts it in the ready
     queue, and only then retires the old connection.
-  - An admission refused or not granted within its lead skips the turn, and the old connection stays (9.3).
+  - Turns are timed from when the last was due, not from when it ended, so a turn's booking and connect do not
+    stretch the interval. The held count is read again at least every second while a turn is awaited, so an
+    interval fixed while the node held one connection does not last a lifetime. A turn that outlasts its whole
+    interval starts the next interval from then, with no burst to catch up (9.1).
+  - A rotation told to wait, behind the front of its line or for the open burst, keeps its place and asks
+    again, as the refiller does (8.4). In a pause, while another node's probe is in flight, or out of reach,
+    the ledger admits nothing: the turn is skipped, and the old connection stays (9.3). A rotation that takes
+    the probe connects within `PROBE_TIMEOUT`, as the refiller's does.
+  - A turn that finds every place taken while no caller waits, above the refiller's fill level, retires the
+    connection whose turn it is without a replacement. A node comes to hold its whole limit when callers
+    waited, or when a lowered limit left the scanner retiring down to it; trimming returns it to the fill
+    level, so later turns have a place. With callers waiting, the old connection stays.
   - The random lifetime jitter goes. Every connection is handed out only while
     `age + GUARD_WINDOW + 5 min ≤ 60 min`, so the hand-out age is at most 54 min 15 s (9.4). The scanner
     retires any connection at that age, whether or not a replacement was admitted (9.5).
@@ -640,10 +669,12 @@ impl Reservoir {
     thinks it holds more than it does, so it opens fewer, never more.
 - **Settler** (10.3, 10.4).
   - A permit dropped in the middle of an exchange returns its connection marked *unsettled* rather than
-    *bad*. The permit sees that because the operation's future was dropped, or because a transaction was
-    still open.
-  - `guard_transaction_start` marks *unsettled* instead of *bad*.
-  - The return processor hands unsettled connections to the settler. The settler calls `ping()`, which first
+    *bad*. The permit sees that because the operation's future was dropped before it finished, or because
+    the operation failed: a transaction dropped on failure queues its `ROLLBACK` on the connection.
+  - `guard_transaction_start` marks *unsettled* instead of *bad*, and so does a checkout ping that is
+    cancelled.
+  - The return path hands unsettled connections to the settler, and so do a checkout and a scan that meet
+    one in the ready stack. The settler calls `ping()`, which first
     reads every reply still owed, then sends `ROLLBACK`, then returns the connection to the ready stack.
     `ROLLBACK` outside a transaction only warns, so it is safe unconditionally.
   - A connection that fails to settle, or does not settle within `SETTLE_TIMEOUT` (5 s), is closed and
@@ -751,10 +782,14 @@ has an `endpoint` label naming the DSQL endpoint.
 
 New gauges:
 
-- `tokeira_dsql_connections_fair_share`
-- `tokeira_dsql_connections_allocation`
-- `tokeira_dsql_connections_held`, with label `limited_by` = `open_files` / `memory` / none (13.1, 13.2)
-- `tokeira_dsql_connections_in_use`
+- `tokeira_dsql_node_connection_fair_share`
+- `tokeira_dsql_node_connection_allocation`
+- `tokeira_dsql_node_connections_held`, with label `limited_by` = `open_files` / `memory` / `none` (13.1,
+  13.2)
+- `tokeira_dsql_node_connections_in_use`
+
+They sit beside the fleet's gauges, `tokeira_dsql_fleet_*`, and meet the engine's rule of four name segments
+after `tokeira_`.
 - `tokeira_dsql_cluster_connection_limit`, with label `source` = `cluster` / `account` / `default` (13.3,
   13.4)
 - `tokeira_dsql_fleet_connection_ceiling`
@@ -814,7 +849,7 @@ node that finds it missing creates it with `unallocated = ceiling − Σ allocat
 
 **Shard items**, `dsql_connect_nodes#{endpoint}#{0..63}`. Each holds one map attribute `n`, with one entry
 per node: `{a: allocation, h: held, u: in use, w: callers waiting, p: recent peak, m: process maximum,
-x: expires_us}`.
+x: expires_us}`. An entry without `m` reads as unbounded.
 
 **Sizes and write rates** (5.9). Every item stays under 1 KB except the shard items. At 64 shards, a fleet
 of 1,000 nodes puts about 16 entries in each, about 1 KB.
@@ -831,7 +866,8 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 ### In-memory
 
 - **`LedgerView`**, as in *Components*.
-- **`NodeUse`**: held, in use, callers waiting at each priority, and recent peak, reported by the reservoir.
+- **`NodeUse`**: held, in use, callers waiting, and recent peak (the most in use over `PEAK_WINDOW`),
+  reported by the reservoir each second.
 - **The connection entry**: `ReservoirEntry` loses `max_lifetime` and gains `last_used: Instant` for the
   liveness checks, and a state of `Ready`, `InUse`, `Unsettled` or `Retiring`.
 
@@ -1154,7 +1190,13 @@ under 1,000 a second.
   - process limits.
 
   Nodes run the production `Ledger` over `InProcessLedgerStore`. Each property's test drives the production
-  loop, at ten and at a hundred nodes, for Properties 6, 8, 9, 10, 11, 13, 14, 16, 17 and 22.
+  loop, at ten and at a hundred nodes, for Properties 6, 8, 9, 10, 11, 13, 14, 16, 17 and 22. The refiller,
+  the follower, the rotation pace and the rotation booking are the production code; a simulated scanner
+  retires idle connections above a node's limit, and a simulated turn replaces the oldest connection, as the
+  reservoir's do.
+- **The ledger in tests.** Many test processes share one cluster, each with a ledger of its own, so a test
+  ledger reads a fixed test limit of 50 instead of the account's quota. At the real quota each would fill
+  towards nine thousand connections and together they would pass the cluster's limit.
 - **Reservoir and class tests, in `reservoir.rs` and `connection.rs`.**
   - Properties 18, 19, 20 and 23 use a fake connection factory whose connections can be closed by the
     "server" or left mid-exchange.

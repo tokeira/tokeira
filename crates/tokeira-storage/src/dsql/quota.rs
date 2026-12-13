@@ -32,7 +32,7 @@ use aws_sdk_servicequotas::{
 use rand::Rng;
 
 use super::ledger::policy::count::LimitSource;
-#[cfg(any(test, feature = "dsql-integration"))]
+#[cfg(test)]
 use super::ledger::policy::count::PUBLISHED_LIMIT;
 
 /// DSQL's service code in Service Quotas.
@@ -192,17 +192,40 @@ impl ServiceQuotasReader {
     }
 }
 
-/// DSQL's published limit, for a ledger with no AWS account behind it: the
-/// database-URL path the storage tests take.
-#[cfg(any(test, feature = "dsql-integration"))]
+/// DSQL's published limit, for a ledger with no AWS account behind it, as the
+/// fleet simulations read it.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct PublishedQuota;
 
-#[cfg(any(test, feature = "dsql-integration"))]
+#[cfg(test)]
 #[async_trait]
 impl QuotaReader for PublishedQuota {
     async fn read(&self, _endpoint: &str) -> Result<(u32, LimitSource), QuotaReadError> {
         Ok((PUBLISHED_LIMIT, LimitSource::Default))
+    }
+}
+
+/// The connection limit a test's ledger reads.
+///
+/// Every test process books from a ledger of its own in memory, while the
+/// processes of one run share a single test cluster. At DSQL's published limit
+/// each would fill towards nine thousand connections, and together they would
+/// pass the cluster's limit. A limit of 50 gives each a fleet ceiling of 45,
+/// about what a test pool held before its share was learned from the fleet.
+#[cfg(any(test, feature = "dsql-integration"))]
+pub(crate) const TEST_CONNECTION_LIMIT: u32 = 50;
+
+/// [`TEST_CONNECTION_LIMIT`], as a quota reader.
+#[cfg(any(test, feature = "dsql-integration"))]
+#[derive(Debug)]
+pub(crate) struct TestQuota;
+
+#[cfg(any(test, feature = "dsql-integration"))]
+#[async_trait]
+impl QuotaReader for TestQuota {
+    async fn read(&self, _endpoint: &str) -> Result<(u32, LimitSource), QuotaReadError> {
+        Ok((TEST_CONNECTION_LIMIT, LimitSource::Default))
     }
 }
 

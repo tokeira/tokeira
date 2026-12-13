@@ -93,7 +93,7 @@ flowchart LR
         Edge --> Runtime[tokeira-runtime]
         Runtime --> Repositories[Existing DSQL repositories]
         Repositories --> Director[DSQL connection director]
-        Director --> Local[Process-local rate and slot coordinator]
+        Director --> Local[Reservoir and in-process connection ledger]
         Local --> Database[(Aurora DSQL)]
         Schema --> Database
         Lease --> Database
@@ -233,13 +233,13 @@ pub enum DsqlMigrationPolicy {
     ValidateOnly,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddedDsqlLimits {
-    pub max_connections: usize,
-    pub concurrent_connection_creations: usize,
-    pub connection_rate_per_second: f64,
-    pub connection_burst: u64,
+    pub max_connections: Option<usize>,
+    pub concurrent_connection_creations: Option<usize>,
+    pub connection_rate_per_second: Option<f64>,
+    pub connection_burst: Option<u64>,
 }
 ```
 
@@ -247,11 +247,10 @@ pub struct EmbeddedDsqlLimits {
 wait budget while remaining one end-to-end deadline shared by AWS polling, wake-up,
 schema work, ownership, and stack construction.
 
-`EmbeddedDsqlLimits::default()` is `(8, 2, 8.0, 2)`. Validation enforces the
-requirements' `(16, 4, 16.0, 4)` maxima, positive values, and
-`concurrent_connection_creations <= max_connections`. Hosts may choose a smaller
-physical pool; the five existing `DbClass` semaphores remain positive logical admission
-budgets and contend for that smaller shared reservoir.
+`EmbeddedDsqlLimits` is retired. Its four fields are accepted, never refused for any
+value and never applied; the engine logs one warning for each field set (Requirements
+6.7, 6.8; [dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.4). The engine's connections come from its fair share of
+the fleet ceiling, within the process's own limits (Requirements 6.5, 6.6).
 
 `Engine::start()` and `Engine::start_with_config(TokeiraConfig)` remain backward
 compatible and construct `EmbeddedEngineConfig` with `InMemory`. The new durable entry
@@ -418,38 +417,14 @@ service errors, and documented conflicts are retryable only inside `StartupDeadl
 bounded and jittered in production; tests inject a deterministic clock/sleeper and never
 sleep.
 
-### 3. Connection-foundation isolation (`crates/tokeira-storage/src/dsql`)
+### 3. Embedded connections (`crates/tokeira-storage/src/dsql`)
 
-Initial-launch embedded support does not refactor the established distributed reservoir.
-The distributed path continues to construct `DistributedTokenBucket`, validate its
-DynamoDB table, start `SlotBlockManager`, and pass both concrete components directly to
-`Reservoir::start`. The implementation in `reservoir.rs` retains one refiller task, its
-existing immediate empty-reservoir backpressure, its existing acquire/release ordering,
-and its existing DynamoDB shutdown path. `distributed_bucket.rs` and
-`slot_block_manager.rs` are unchanged by this feature.
-
-Embedded mode instead owns a separate `EmbeddedReservoir` and a private
-`EmbeddedConnectionCoordinator`. This keeps its bounded parallel creation,
-deadline-aware warmup, cancellation-safe pending slot charge, ready-channel waiting, and
-draining shutdown out of `tokeirad`'s distributed connection mechanics.
+An embedded engine on DSQL runs the same `Reservoir` as `tokeirad`, with the fleet's
+connection ledger kept in its own process ([dsql-healthy-connections](../dsql-healthy-connections/design.md)). One reservoir serves both paths, so
+every behaviour of it (pacing, refusals, liveness, settling, rotation, process limits) is
+written and tested once.
 
 ```rust
-#[async_trait]
-pub(crate) trait EmbeddedConnectionCoordinator: Send + Sync + Debug {
-    async fn validate(&self) -> anyhow::Result<()>;
-    async fn acquire_slot(&self) -> anyhow::Result<()>;
-    async fn acquire_creation_token(&self) -> anyhow::Result<()>;
-    fn release_slot(&self);
-    async fn shutdown(&self) -> anyhow::Result<()>;
-}
-
-pub(crate) struct ProcessLocalConnectionCoordinator<C = SystemMonotonicClock> {
-    bucket: ProcessLocalTokenBucket<C>,
-    slots: AtomicSlotBudget,
-}
-
-pub(crate) struct EmbeddedReservoir { /* embedded-only lifecycle state */ }
-
 impl DsqlStore {
     pub async fn connect_distributed(
         auth: DsqlAuthConfig,
@@ -465,47 +440,20 @@ impl DsqlStore {
 }
 ```
 
-`connect_embedded` constructs no AWS DynamoDB config, client, or table names. The engine
-passes the remaining startup budget as `WarmupDeadline`, so waking an inactive cluster is
-bounded by the host deadline. The local token bucket starts with the configured burst,
-replenishes from a monotonic clock, and uses `Notify` to wake waiters. Its atomic slot
-counter is capped at `max_connections`, which also equals the embedded ready-channel
-capacity and maximum idle count. That cap prevents multiple embedded refillers from
-creating `target + in-flight` physical connections.
-
-The repository implementations, five `DbClass` budgets, connection-lifetime policy, and
-permit API remain shared. The connection director selects one of two reservoir variants:
-its distributed branch performs the pre-feature immediate checkout and concrete
-`SlotBlockManager` return; its embedded branch waits on the bounded embedded channel and
-drains checked-out permits during shutdown. This dispatch does not adapt the distributed
-DynamoDB primitives behind a new interface.
-
-#### Deferred post-launch shared-reservoir proposal
-
-A shared-reservoir redesign is explicitly outside the initial public launch and requires
-a separate consent-gated specification. The future design should evaluate the complete
-distributed concurrency model rather than enabling additional refill workers in
-isolation:
-
-- Account atomically for ready, creating, checked-out, and retiring connections so a
-  refill target is also a provable physical-connection bound.
-- Couple slot-block allocation to the cluster's effective concurrent-connection quota,
-  serialize process-local block expansion, and avoid deterministic low-block probing
-  during fleet cold starts.
-- Separate the distributed token bucket's monotonic CAS revision from its wall-clock
-  refill timestamp and use jittered conflict/throttling retries.
-- Model the single global rate row under the documented 100-connections/second and
-  1,000-connection burst limits, including the DynamoDB capacity consumed by failed
-  conditional writes and hot-key contention.
-- Require deterministic concurrency properties plus multi-process cold-start,
-  cancellation, throttling, and scale-to-zero recovery tests before changing
-  `tokeirad` defaults.
-
-The relevant service boundaries are the current
-[Aurora DSQL quotas](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html),
-[DynamoDB partition-key limits](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html),
-and [conditional-write capacity rules](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html).
-Recording these questions is not approval to implement the redesign in this feature.
+- `connect_embedded` constructs no DynamoDB configuration, client or table name. Its
+  ledger is an `InProcessLedgerStore`, and it reads the cluster's connection quota
+  itself (Requirements 6.3, 6.4, 6.9, 6.10).
+- A sole owner's fair share is the whole fleet ceiling; the process's open-file and
+  memory limits bound what it holds, and it warns when they hold it below that share
+  (Requirements 6.5, 6.6).
+- The refiller keeps as many connects in flight as the ledger's learned burst, and a
+  refusal from DSQL pauses connects until a probe succeeds while held connections keep
+  serving (Requirements 6.11, 6.12).
+- The engine passes the remaining startup budget as `WarmupDeadline`, so waking an
+  inactive cluster is bounded by the host deadline.
+- The embedded director keeps its owner gate and its draining shutdown: shutdown
+  rejects new admissions, waits for checked-out connections and closes the reservoir
+  (Requirements 6.17, 6.18).
 
 ### 4. Schema contract and build metadata
 
@@ -940,10 +888,10 @@ sequences; they do not use wall-clock sleeps.
 *For any* serialized embedded configuration, decoding and validation SHALL select exactly
 one of the three declared modes, default an absent mode only to in-memory, default managed
 migration only after explicit `create_or_recover`, require an existing-mode migration
-policy, reject unknown fields, and enforce the embedded resource envelope without
-changing modes.
+policy, reject unknown fields, and accept the retired connection limits for any value
+without applying them or changing modes.
 
-**Validates: Requirements 1.1–1.6, 5.1–5.3, 6.5–6.12, 7.10–7.11**
+**Validates: Requirements 1.1–1.6, 5.1–5.3, 6.7–6.8, 7.10–7.11**
 
 ### Property 2: Descriptor CAS admits one canonical history
 
@@ -1012,22 +960,25 @@ fencing, and converge on target or an explicit failure without checksum drift.
 
 **Validates: Requirements 5.5–5.12, 13.8–13.9**
 
-### Property 9: Process-local creation limiting obeys rate and burst
+### Property 9: Embedded creation stays within the learned rate and burst
 
-*For any* monotonic time/arrival sequence, the local token-bucket model SHALL admit no
-more than the initial burst plus replenished tokens, SHALL never exceed configured rate or
-burst capacity, and SHALL make progress when time and capacity advance.
+*For any* sequence of admissions and refusals, the in-process ledger SHALL admit no more
+than its learned burst plus its learned rate over time, SHALL never learn above its
+start, and SHALL make progress when time advances. This is Properties 5, 6 and 14 of
+[dsql-healthy-connections](../dsql-healthy-connections/design.md), whose tests cover it.
 
-**Validates: Requirements 6.1, 6.7–6.12, 13.10–13.11**
+**Validates: Requirements 6.1, 6.9–6.12, 13.10–13.11**
 
-### Property 10: Connection slot and class accounting is conserved
+### Property 10: Connection and class accounting is conserved
 
-*For any* sequence of create successes/failures, checkouts, bad returns, expirations,
-leaks, and shutdown, occupied plus available physical slots SHALL never exceed the
-configured maximum, every physical connection SHALL own exactly one slot, each class
-SHALL remain explicitly bounded, and final shutdown SHALL reach zero slots/connections.
+*For any* sequence of create successes and failures, checkouts, bad returns,
+expirations, leaks and shutdown, the connections live SHALL never exceed the node's
+allocation or its process's allowance, every physical connection SHALL hold exactly one
+place in the live count, admissions SHALL never outnumber the connections held, and
+final shutdown SHALL reach zero connections. This is Properties 9, 20, 21 and 23 of
+[dsql-healthy-connections](../dsql-healthy-connections/design.md), whose tests cover it.
 
-**Validates: Requirements 6.2–6.6, 6.13–6.18, 13.10–13.11**
+**Validates: Requirements 6.2, 6.5, 6.6, 6.13–6.18, 13.10–13.11**
 
 ### Property 11: Embedded ownership has at most one admitted owner
 

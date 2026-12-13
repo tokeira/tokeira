@@ -41,10 +41,12 @@
 //!   order the store applies their writes in. A node that cannot book takes
 //!   a place at the end, and books once its place is the front and its slot
 //!   is within its lead. A front that stops asking keeps its place until it
-//!   lapses: its deadline has passed and its slot has stood within its lead
-//!   for `FRONT_GRACE`. Any node behind may then skip it, and a node behind
-//!   asks again within half of `FRONT_GRACE`, so it is never skipped while
-//!   it keeps asking. A probe that connects starts every line afresh.
+//!   lapses: its deadline has passed and, at the step and level the item
+//!   holds, its slot has stood within its lead for `FRONT_GRACE` since they
+//!   took effect. Any node behind may then skip it. Every node in a line,
+//!   the front included, asks again within half of `FRONT_GRACE`, so a front
+//!   is never skipped while it keeps asking. A probe that connects starts
+//!   every line afresh.
 //!
 //! Every function here is pure: it reads a node's last view of the item and
 //! the time, and returns the conditional update that would make the change.
@@ -495,15 +497,23 @@ impl Line {
         self.done < place && place <= self.end
     }
 
-    /// When the front lapses, given the slot as it now stands. Both
-    /// conditions are needed. The deadline alone would skip a front whose
-    /// slot bookings at a higher priority pushed back. The slot alone would
-    /// skip the front a skip has just made: its slot may already have stood
-    /// within reach for longer than `FRONT_GRACE`.
-    fn lapses_at_us(self, slot_us: i64, lead_us: i64) -> i64 {
+    /// When the front lapses, given the slot as it now stands under a pace
+    /// in force since `paced_since_us`. Both conditions are needed. The
+    /// deadline alone would skip a front whose slot bookings at a higher
+    /// priority pushed back. The slot alone would skip the front a skip has
+    /// just made: its slot may already have stood within reach for longer
+    /// than `FRONT_GRACE`.
+    ///
+    /// The slot counts as within reach only since the pace it is taken at
+    /// came into force. A burst step that opens, or a level that falls back,
+    /// moves the slot earlier for every node at once, and by the new pace it
+    /// can read as within reach for seconds; a front that kept asking could
+    /// not have booked by it before.
+    fn lapses_at_us(self, slot_us: i64, lead_us: i64, paced_since_us: i64) -> i64 {
         self.front_until_us.max(
             slot_us
                 .saturating_sub(lead_us)
+                .max(paced_since_us)
                 .saturating_add(FRONT_GRACE_US),
         )
     }
@@ -631,6 +641,16 @@ pub(crate) fn plan_admission(seen: &RateItem, request: Request) -> AdmissionPlan
         .check(Check::Equals(RateField::Level, seen.get(RateField::Level)))
         .effect(Effect::Set(RateField::LastAdmit, now));
     let step;
+    // The step a node behind judges the front by, and when the pace it gives
+    // came into force (see `Line::lapses_at_us`). It is the step the item
+    // holds, not one this admission would open: only a booking opens a step,
+    // and while the front has stopped asking nothing at its priority books,
+    // so a step judged as opening now would hold the front's lapse off for
+    // as long as the line waited. A quiet second judges by the first step,
+    // the smallest burst and so the latest slot, which the front reads too.
+    let judged_step;
+    let paced_since;
+    let level_at = seen.get(RateField::LevelAt);
     // An admission at or after `recent` came within the last second; one
     // before it leaves a whole second with none, which is quiet.
     let recent = now.saturating_sub(QUIET_US).saturating_add(1);
@@ -638,6 +658,8 @@ pub(crate) fn plan_admission(seen: &RateItem, request: Request) -> AdmissionPlan
         // A quiet second: whatever step the item holds, DSQL's own bucket
         // may have been spent meanwhile by clients the ledger never saw.
         step = 0;
+        judged_step = 0;
+        paced_since = level_at;
         update = update
             .check(Check::Below(RateField::LastAdmit, recent))
             .effect(Effect::Set(RateField::Step, 0))
@@ -647,6 +669,8 @@ pub(crate) fn plan_admission(seen: &RateItem, request: Request) -> AdmissionPlan
         let current = seen.get(RateField::Step).clamp(0, 32) as u32;
         let admitted = seen.get(RateField::StepAdmitted);
         let opened_at = seen.get(RateField::StepAt);
+        judged_step = current;
+        paced_since = opened_at.max(level_at);
         update = update
             .check(Check::AtLeast(RateField::LastAdmit, recent))
             .check(Check::Equals(RateField::Step, i64::from(current)));
@@ -684,11 +708,27 @@ pub(crate) fn plan_admission(seen: &RateItem, request: Request) -> AdmissionPlan
     let place = request.place.filter(|&place| line.holds(place));
     match place {
         Some(place) if place != line.front() => {
-            return behind(seen, request, line, place, slot, pace.interval_us);
+            let judged_tolerance = tolerance_us(
+                priority,
+                open_burst(judged_step, pace.burst),
+                pace.interval_us,
+            );
+            let judged = Judged {
+                slot_us: arrival.saturating_sub(judged_tolerance),
+                paced_since_us: paced_since,
+            };
+            return behind(seen, request, line, place, slot, judged, pace.interval_us);
         }
+        // The front asks again when its slot comes within its lead, and
+        // within half of `FRONT_GRACE` whatever the slot. The slot moves
+        // earlier when a burst step opens, and the front's lapse with it: a
+        // front told to wait for the slot it read could find, on asking, that
+        // a node behind had skipped it, by the step's slot, while it waited.
+        // Asking again at least half of `FRONT_GRACE` before that lapse
+        // leaves its booking time to land, as it does for a node behind.
         Some(_) if !within_reach => {
             return AdmissionPlan::Wait {
-                until_us: slot - lead,
+                until_us: (slot - lead).min(now.saturating_add(FRONT_GRACE_US / 2)),
                 hold: Hold::Spent,
             };
         }
@@ -750,6 +790,14 @@ pub(crate) fn plan_admission(seen: &RateItem, request: Request) -> AdmissionPlan
     })
 }
 
+/// The slot a node behind judges the front by, at the step the item holds,
+/// and when the pace that sets it came into force.
+#[derive(Clone, Copy, Debug)]
+struct Judged {
+    slot_us: i64,
+    paced_since_us: i64,
+}
+
 /// Plan for a node whose place is behind the front: skip the front if it has
 /// lapsed, or wait.
 ///
@@ -773,12 +821,13 @@ fn behind(
     line: Line,
     place: i64,
     slot_us: i64,
+    judged: Judged,
     interval_us: i64,
 ) -> AdmissionPlan {
     let now = request.now_us;
     let priority = request.priority;
     let lead = priority.lead_us();
-    let lapses_at = line.lapses_at_us(slot_us, lead);
+    let lapses_at = line.lapses_at_us(judged.slot_us, lead, judged.paced_since_us);
     if now >= lapses_at {
         // The skip checks everything the lapse was computed from: the front,
         // the arrival time and the level and step that set the slot, and

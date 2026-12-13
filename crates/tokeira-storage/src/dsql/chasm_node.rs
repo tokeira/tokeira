@@ -1040,10 +1040,7 @@ mod tests {
     fn test_pool_config() -> DsqlPoolConfig {
         DsqlPoolConfig {
             reservoir: ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 1,
                 base_lifetime: Duration::minutes(5),
-                lifetime_jitter: Duration::ZERO,
                 guard_window: Duration::seconds(45),
                 scan_interval: Duration::seconds(60),
             },

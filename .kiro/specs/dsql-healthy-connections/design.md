@@ -278,6 +278,9 @@ write to join, the booking costs one as it would anyway, and a node behind the f
 - A node behind the front asks again when its place should come up: one interval after the next free slot
   for each place ahead of it, less its lead, but no sooner than `PLACE_TIME` (5 ms) for each place ahead. If
   the front lapses sooner, it asks then. It never waits more than half of `FRONT_GRACE`.
+- While its slot is out of reach, the front asks again when it comes within its lead, and within half of
+  `FRONT_GRACE` whatever the slot: the slot moves earlier when a burst step opens or the level falls back, and
+  the front's lapse with it.
 - The front books when its slot is within its lead. The booking checks that the place is still the front,
   and moves the front on. It also sets the new front's deadline: the moment the next slot comes within the
   priority's lead, or now if that is later, plus `FRONT_GRACE` (1 s). A busy booking checks only that the
@@ -286,7 +289,12 @@ write to join, the booking costs one as it would anyway, and a node behind the f
 - A node that crashes, or stops asking because it no longer wants a connection, keeps its place, and the line
   stops behind it.
 - The front lapses once two things hold: its deadline has passed, and by the slot as it now stands, it could
-  have booked for `FRONT_GRACE`. Any node in the line may then skip it. The skip checks:
+  have booked for `FRONT_GRACE`. The slot is taken at the step the item holds, and counts as within reach only
+  since that step opened and the level was last set. A step opening or the level falling back moves the slot
+  earlier for every node at once, and by the new pace it can read as within reach for seconds, though a front
+  that kept asking could not have booked by it before. A step that only a booking would open is not counted:
+  while the front has stopped asking, nothing at its priority books, and the line would wait on it for good.
+  Any node in the line may then skip it. The skip checks:
   - the front it read;
   - the arrival time, level and step it computed the slot from;
   - that no pause is under way.

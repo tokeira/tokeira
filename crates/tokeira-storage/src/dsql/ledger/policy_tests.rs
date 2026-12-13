@@ -16,11 +16,11 @@ use super::{
             refresh_interval_us,
         },
         rate::{
-            ADMISSION_ATTEMPTS, AdmissionPlan, Booking, FIRST_STEP, FLOOR_BURST, FLOOR_RATE, Hold,
-            LEVEL_MAX, LEVEL_RAISE_SPACING_US, LEVEL_RECOVERY_US, Line, NodeId, PAUSE_FIRST_US,
-            PAUSE_LONGEST_US, Pace, Priority, ProbeOutcome, ProbeResult, QUIET_US, RateField,
-            RateItem, Refusal, Request, SECOND_US, STEP_SETTLE_US, level_of, next_ask_us,
-            open_burst, pause_length_us, paused_until, plan_admission, plan_charge,
+            ADMISSION_ATTEMPTS, AdmissionPlan, Booking, FIRST_STEP, FLOOR_BURST, FLOOR_RATE,
+            FRONT_GRACE_US, Hold, LEVEL_MAX, LEVEL_RAISE_SPACING_US, LEVEL_RECOVERY_US, Line,
+            NodeId, PAUSE_FIRST_US, PAUSE_LONGEST_US, Pace, Priority, ProbeOutcome, ProbeResult,
+            QUIET_US, RateField, RateItem, Refusal, Request, SECOND_US, STEP_SETTLE_US, level_of,
+            next_ask_us, open_burst, pause_length_us, paused_until, plan_admission, plan_charge,
             plan_level_recovery, plan_probe_result, plan_refusal, step_size, tolerance_us,
         },
     },
@@ -1515,4 +1515,90 @@ fn an_unused_update_is_not_a_policy() {
     let mut item = CountItem::default();
     assert!(Update::<CountField>::new().apply(&mut item));
     assert_eq!(item, CountItem::default());
+}
+
+/// A rate item at level 5 (an interval of 355,556 µs and a learned burst of
+/// 28) in its first step, whose whole step was admitted a second or more
+/// ago, with one node at the front of `priority`'s line and one behind it.
+fn line_at_level_five(priority: Priority, now: i64, arrival: i64, front_until: i64) -> RateItem {
+    let mut item = RateItem::default();
+    item.set(RateField::Level, 5);
+    item.set(RateField::Step, 0);
+    item.set(RateField::StepAdmitted, i64::from(FIRST_STEP));
+    item.set(RateField::StepAt, now - 7 * SECOND_US);
+    item.set(RateField::LastAdmit, now - 100 * MS);
+    item.set(RateField::Arrival, arrival);
+    item.set(RateField::LineEnd(priority), 2);
+    item.set(RateField::FrontUntil(priority), front_until);
+    item
+}
+
+fn in_line(priority: Priority, index: usize, now: i64, place: i64) -> Request {
+    Request {
+        place: Some(place),
+        ..request(priority, index, now)
+    }
+}
+
+#[test]
+fn a_front_waiting_on_a_spent_burst_asks_again_within_half_a_grace() {
+    // Its step is still filling and its slot is 1.4 s away; a step that
+    // opens meanwhile could bring its lapse sooner than that.
+    let now = T0 + 5 * SECOND_US;
+    let mut item = line_at_level_five(Priority::Rotation, now, now + 2_822_224, now + SECOND_US);
+    item.set(RateField::StepAdmitted, 5);
+    match plan_admission(&item, in_line(Priority::Rotation, 0, now, 1)) {
+        AdmissionPlan::Wait {
+            until_us,
+            hold: Hold::Spent,
+        } => assert_eq!(until_us, now + FRONT_GRACE_US / 2),
+        other => panic!("the front should wait for its slot: {other:?}"),
+    }
+}
+
+#[test]
+fn a_step_that_only_a_booking_would_open_does_not_lapse_the_front() {
+    // At the step the item holds the front's slot is out of reach; the next
+    // step, which the front would open by booking, has had it within reach
+    // for seconds. The front's deadline has passed.
+    let now = T0 + 7 * SECOND_US;
+    let item = line_at_level_five(Priority::Refill, now, now + 3_400_000, now - 100 * MS);
+    let plan = plan_admission(&item, in_line(Priority::Refill, 1, now, 2));
+    assert!(
+        matches!(
+            plan,
+            AdmissionPlan::Wait {
+                hold: Hold::Behind,
+                ..
+            }
+        ),
+        "{plan:?}"
+    );
+    // The front books by the step it opens.
+    let front = plan_admission(&item, in_line(Priority::Refill, 0, now, 1));
+    assert!(matches!(front, AdmissionPlan::Book(_)), "{front:?}");
+}
+
+#[test]
+fn a_level_that_has_just_fallen_does_not_lapse_the_front() {
+    // The level fell back 200 ms ago; by the faster pace the front's slot
+    // has been within reach for seconds, but not by the pace before it.
+    let now = T0 + 7 * SECOND_US;
+    let mut item = line_at_level_five(Priority::Refill, now, now, now - 100 * MS);
+    item.set(RateField::LevelAt, now - 200 * MS);
+    let plan = plan_admission(&item, in_line(Priority::Refill, 1, now, 2));
+    assert!(
+        matches!(
+            plan,
+            AdmissionPlan::Wait {
+                hold: Hold::Behind,
+                ..
+            }
+        ),
+        "{plan:?}"
+    );
+    // A grace after the fall, a front that stopped asking lapses.
+    let later = now + 800 * MS;
+    let plan = plan_admission(&item, in_line(Priority::Refill, 1, later, 2));
+    assert!(matches!(plan, AdmissionPlan::Skip(_)), "{plan:?}");
 }

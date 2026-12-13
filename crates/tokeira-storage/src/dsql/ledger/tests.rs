@@ -73,6 +73,7 @@ fn usage(held: u32, in_use: u32) -> NodeUse {
         in_use,
         waiting: 0,
         peak: in_use,
+        most: u32::MAX,
     }
 }
 

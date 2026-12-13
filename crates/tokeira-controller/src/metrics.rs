@@ -5,7 +5,7 @@
 //! values and would make controller metrics expensive in multi-node clusters.
 
 use metrics::{counter, gauge, histogram};
-use tokeira_observability::{ControllerCasOutcomeLabel, OutcomeLabel};
+use tokeira_observability::ControllerCasOutcomeLabel;
 use tokeira_types::MetricType;
 #[cfg(test)]
 use tokeira_types::validate_metric_name;
@@ -17,7 +17,6 @@ pub(crate) const ROUTING_SNAPSHOT_SIZE: &str = "tokeira_controller_routing_snaps
 pub(crate) const BUNDLE_OWNERSHIP_CHURN_TOTAL: &str =
     "tokeira_controller_bundle_ownership_churn_total";
 pub(crate) const DRAIN_ACTIVE_NODES: &str = "tokeira_controller_drain_active_nodes";
-pub(crate) const BUDGET_ALLOCATION_TOTAL: &str = "tokeira_controller_budget_allocation_total";
 pub(crate) const MEMBERSHIP_NODES_TOTAL: &str = "tokeira_controller_membership_nodes_total";
 
 pub const METRIC_NAMES: &[(&str, MetricType)] = &[
@@ -29,7 +28,6 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (ROUTING_SNAPSHOT_SIZE, MetricType::Gauge),
     (BUNDLE_OWNERSHIP_CHURN_TOTAL, MetricType::Counter),
     (DRAIN_ACTIVE_NODES, MetricType::Gauge),
-    (BUDGET_ALLOCATION_TOTAL, MetricType::Counter),
     (MEMBERSHIP_NODES_TOTAL, MetricType::Gauge),
 ];
 
@@ -53,10 +51,6 @@ pub(crate) fn record_bundle_ownership_churn(count: usize) {
 
 pub(crate) fn set_drain_active_nodes(count: usize) {
     gauge!(DRAIN_ACTIVE_NODES).set(count as f64);
-}
-
-pub(crate) fn record_budget_allocation(outcome: OutcomeLabel) {
-    counter!(BUDGET_ALLOCATION_TOTAL, "outcome" => outcome.as_str()).increment(1);
 }
 
 pub(crate) fn set_membership_nodes_total(count: usize) {
@@ -107,7 +101,6 @@ mod tests {
             set_routing_snapshot_size(32);
             record_bundle_ownership_churn(4);
             set_drain_active_nodes(2);
-            record_budget_allocation(OutcomeLabel::Conflict);
             set_membership_nodes_total(5);
         });
 
@@ -130,10 +123,6 @@ mod tests {
             snapshot.get(DRAIN_ACTIVE_NODES).unwrap().1,
             DebugValue::Gauge(2.0.into())
         );
-
-        let (labels, value) = snapshot.get(BUDGET_ALLOCATION_TOTAL).unwrap();
-        assert_eq!(labels.get("outcome"), Some(&"conflict".to_string()));
-        assert_eq!(value, &DebugValue::Counter(1));
 
         assert_eq!(
             snapshot.get(MEMBERSHIP_NODES_TOTAL).unwrap().1,

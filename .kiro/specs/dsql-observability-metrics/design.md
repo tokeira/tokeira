@@ -398,8 +398,6 @@ The authoritative rule is that the `operation` label is the DSQL repository meth
 | `relinquish_bundle` | `relinquish_bundle` |
 | `advance_generation` | `advance_generation` |
 | `current_generation` | `current_generation` |
-| `allocate_budget` | `allocate_budget` |
-| `current_budget_version` | `current_budget_version` |
 
 #### `Reservoir` (reservoir.rs)
 

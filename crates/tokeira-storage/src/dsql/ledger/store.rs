@@ -683,6 +683,7 @@ fn entry_value(entry: &NodeEntry) -> AttributeValue {
         ("u".to_owned(), number(i64::from(entry.usage.in_use))),
         ("w".to_owned(), number(i64::from(entry.usage.waiting))),
         ("p".to_owned(), number(i64::from(entry.usage.peak))),
+        ("m".to_owned(), number(i64::from(entry.usage.most))),
         ("x".to_owned(), number(entry.expires_us)),
     ]))
 }
@@ -736,6 +737,12 @@ fn parse_shard(attributes: Option<&HashMap<String, AttributeValue>>) -> Result<S
                     in_use: count("u")?,
                     waiting: count("w")?,
                     peak: count("p")?,
+                    // A node of an earlier version writes no maximum: it
+                    // counts as one its process does not bound.
+                    most: match map.get("m") {
+                        Some(_) => count("m")?,
+                        None => u32::MAX,
+                    },
                 },
                 expires_us: field("x")?,
             },
@@ -792,6 +799,7 @@ mod tests {
                 in_use: 2,
                 waiting: 1,
                 peak: 5,
+                most: 40,
             },
             expires_us: 1_800_000_000_000_000,
         };

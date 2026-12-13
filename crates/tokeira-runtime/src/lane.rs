@@ -1017,18 +1017,14 @@ where
 ///
 /// `ceiling` is the repository's
 /// [`commit_concurrency_ceiling`](RunRepository::commit_concurrency_ceiling).
-/// For DSQL it is the `Commit` share that `default_allocations` (in
-/// `tokeira-storage`'s connection director) gives the reservoir's configured
-/// target, and `ClassBudgets::acquire` makes every commit hold one of those
-/// permits. A controller budget only lowers the target
-/// (`Reservoir::reconfigure_target` never raises it past the configuration),
-/// and the class budgets are recomputed from the lowered target, so no more
-/// commits than the ceiling ever run at once. An activation past that could
-/// only wait on the commit semaphore while holding a loaded image and a
-/// serving-gate read permit: more memory and a longer quiesce for acquisition
-/// repair, and no more throughput. The ceiling rather than the live target is
-/// used so `N` is fixed when the lanes are built; when a controller lowers the
-/// live budget, the commit semaphore is the tighter limit.
+/// For DSQL it is the most connections the process allowed at startup, capped
+/// by the fleet's ceiling. Every commit runs on a connection the node holds,
+/// so an activation past that could only wait for a connection while holding
+/// a loaded image and a serving-gate read permit: more memory and a longer
+/// quiesce for acquisition repair, and no more throughput. The ceiling is
+/// fixed for the connection director's life, so `N` is fixed when the lanes
+/// are built; when the fleet's ledger gives the node fewer connections, class
+/// admission is the tighter limit.
 ///
 /// The `lane_count` floor keeps at least the one activation per lane a node
 /// had when each lane ran one activation at a time, so a small connection

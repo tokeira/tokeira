@@ -74,9 +74,9 @@ use crate::{
     PlacementPage, PlacementProgress, TimerPosition,
     api::{
         ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPersistError,
-        BudgetAllocationResult, BulkWritePhase, BundleLease, CommitResult, ConflictToken,
-        ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy, DbClass, DbPermit,
-        DeleteRunRequest, DeleteRunResult, DeploymentCasResult, DeploymentKey, DeploymentName,
+        BulkWritePhase, BundleLease, CommitResult, ConflictToken, ConnectionDirector,
+        ControlRepository, CurrentExecutionConflictPolicy, DbClass, DbPermit, DeleteRunRequest,
+        DeleteRunResult, DeploymentCasResult, DeploymentKey, DeploymentName,
         DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
         GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository, ProjectionImageKey,
         ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut, RequestRecord,
@@ -253,7 +253,11 @@ struct StoreState {
     bundle_lease_expiries: HashMap<ShardId, OffsetDateTime>,
     /// Controller routing generation singleton.
     routing_generation: GenerationCounter,
-    /// CAS version for controller connection-budget allocation.
+    /// The version of the controller's connection-budget allocation, which
+    /// nothing advances now that the engine manages its DSQL connections
+    /// itself. Kept, and carried through snapshots, because the snapshot
+    /// document is positional: dropping the slot would stop earlier
+    /// snapshots decoding.
     budget_version: u64,
     /// Durable dispatch source for activity work.
     ///
@@ -3750,30 +3754,6 @@ impl ControlRepository for InMemoryStore {
     async fn current_generation(&self) -> Result<GenerationCounter> {
         Ok(self.inner.lock().await.routing_generation)
     }
-
-    async fn allocate_budget(
-        &self,
-        expected_version: u64,
-        _allocator_id: uuid::Uuid,
-        _rate_budget: f64,
-        _capacity_budget: u64,
-    ) -> Result<BudgetAllocationResult> {
-        let mut store = self.inner.lock().await;
-        if store.budget_version == expected_version {
-            store.budget_version += 1;
-            Ok(BudgetAllocationResult::Allocated {
-                version: store.budget_version,
-            })
-        } else {
-            Ok(BudgetAllocationResult::Conflict {
-                current_version: store.budget_version,
-            })
-        }
-    }
-
-    async fn current_budget_version(&self) -> Result<u64> {
-        Ok(self.inner.lock().await.budget_version)
-    }
 }
 
 #[async_trait]
@@ -4335,22 +4315,6 @@ mod tests {
                 .await
                 .unwrap(),
             GenerationAdvanceResult::Conflict(GenerationCounter(1))
-        );
-
-        let allocator_id = uuid::Uuid::new_v4();
-        assert_eq!(
-            store
-                .allocate_budget(0, allocator_id, 10.0, 100)
-                .await
-                .unwrap(),
-            BudgetAllocationResult::Allocated { version: 1 }
-        );
-        assert_eq!(
-            store
-                .allocate_budget(0, allocator_id, 10.0, 100)
-                .await
-                .unwrap(),
-            BudgetAllocationResult::Conflict { current_version: 1 }
         );
     }
 

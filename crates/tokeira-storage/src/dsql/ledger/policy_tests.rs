@@ -1167,11 +1167,12 @@ struct RefreshNode {
     usage: NodeUse,
 }
 
-/// One node's refresh, applied to the count item as `Ledger` applies it.
-fn refresh(model: &mut RefreshNode, item: &mut CountItem, nodes: u32, now: i64) -> Decision {
-    let fleet = Fleet::from_item(item, nodes);
+/// One node's refresh, applied to the count item as `Ledger` applies it,
+/// in a fleet whose live nodes' process maxima are `maxima`.
+fn refresh(model: &mut RefreshNode, item: &mut CountItem, maxima: &[u32], now: i64) -> Decision {
+    let fleet = Fleet::from_item(item, maxima);
     let decision = decide(model.allocation, model.usage, &fleet, now);
-    let mark_until = mark_until_us(now, nodes);
+    let mark_until = mark_until_us(now, fleet.nodes);
     match decision {
         Decision::Keep => {}
         Decision::Allocate { count, short } => {
@@ -1203,23 +1204,27 @@ proptest! {
     #[test]
     fn every_node_reaches_its_fair_share(
         ceiling_limit in 100_u32..5_000,
-        shapes in vec((0_u32..=200, 0_u32..=100), 2..10),
+        shapes in vec((0_u32..=200, 0_u32..=100, prop::option::of(5_u32..400)), 2..10),
         phases in vec(0_i64..1_000, 10),
         orders in vec(any::<u64>(), 3),
     ) {
         let nodes = shapes.len() as u32;
         let ceiling = ceiling_target(ceiling_limit);
-        let fair = fair_share(ceiling, nodes);
+        let maxima: Vec<u32> = shapes.iter().map(|(_, _, most)| most.unwrap_or(u32::MAX)).collect();
+        let fair_share = fair_share(ceiling, &maxima);
         // Allocations as generated, scaled down until they fit under the
-        // ceiling; every node uses at most its fair share.
+        // ceiling; every node uses at most its fair share, and no more than
+        // its process allows. A capped node may start above its maximum.
         let mut models: Vec<RefreshNode> = shapes
             .iter()
-            .map(|(percent, in_use_percent)| {
+            .map(|(percent, in_use_percent, most)| {
+                let most = most.unwrap_or(u32::MAX);
+                let fair = fair_share.min(most);
                 let allocation = (u64::from(fair) * u64::from(*percent) / 100) as u32;
-                let in_use = (u64::from(fair) * u64::from(*in_use_percent) / 100) as u32;
+                let in_use = ((u64::from(fair) * u64::from(*in_use_percent) / 100) as u32).min(allocation);
                 RefreshNode {
                     allocation,
-                    usage: NodeUse { held: allocation, in_use: in_use.min(allocation), waiting: 0, peak: in_use.min(allocation) },
+                    usage: NodeUse { held: allocation, in_use, waiting: 0, peak: in_use, most },
                 }
             })
             .collect();
@@ -1243,12 +1248,46 @@ proptest! {
             schedule.sort_by_key(|(phase, index)| (*phase, (*index as u64).wrapping_mul(*order) % 97));
             for (phase, index) in schedule {
                 let now = T0 + round as i64 * interval + phase;
-                refresh(&mut models[index], &mut item, nodes, now);
+                refresh(&mut models[index], &mut item, &maxima, now);
             }
         }
         for model in &models {
+            let fair = fair_share.min(model.usage.most);
             prop_assert!(model.allocation >= fair, "a node holds {} of a fair share of {fair}", model.allocation);
+            prop_assert!(
+                model.allocation <= model.usage.most.max(model.usage.in_use),
+                "a node holds {} above the {} its process allows", model.allocation, model.usage.most
+            );
         }
+    }
+
+    // Feature: dsql-healthy-connections, Property 10: Every node reaches its fair share
+    #[test]
+    fn a_capped_node_counts_only_for_its_maximum(
+        ceiling in 0_i64..20_000,
+        maxima in vec(prop_oneof![Just(u32::MAX), 0_u32..2_000], 1..40),
+    ) {
+        // The fair share is the largest that fits: what each node is given
+        // fits under the ceiling, and what is left could not give every node
+        // that wants more one more each.
+        let fair = fair_share(ceiling, &maxima);
+        let given: i64 = maxima.iter().map(|most| i64::from(fair.min(*most))).sum();
+        prop_assert!(given <= ceiling.max(0), "shares of {given} over a ceiling of {ceiling}");
+        let wanting = maxima.iter().filter(|most| **most > fair).count() as i64;
+        if wanting > 0 {
+            prop_assert!(
+                ceiling.max(0) - given < wanting,
+                "{} left over with {wanting} nodes wanting more", ceiling.max(0) - given
+            );
+        } else {
+            prop_assert_eq!(fair, u32::MAX);
+        }
+        // With no process bounding any node, the share is the even split.
+        let unbounded = vec![u32::MAX; maxima.len()];
+        prop_assert_eq!(
+            i64::from(fair_share(ceiling, &unbounded)),
+            ceiling.max(0) / maxima.len() as i64
+        );
     }
 
     // Feature: dsql-healthy-connections, Property 11: Demand moves only spare connections
@@ -1264,39 +1303,53 @@ proptest! {
         nodes in 1_u32..20,
         short_ms in -2_000_i64..2_000,
         want_ms in -2_000_i64..2_000,
+        most in prop_oneof![Just(u32::MAX), 0_u32..400],
     ) {
         let held = allocation * held_percent / 100;
         let in_use = held * in_use_percent / 100;
         let peak = (held * peak_percent / 100).max(in_use);
-        let usage = NodeUse { held, in_use, waiting, peak };
-        let fleet = Fleet {
-            ceiling,
-            unallocated,
-            nodes,
-            short_until_us: T0 + short_ms * MS,
-            want_until_us: T0 + want_ms * MS,
-        };
-        let fair = fleet.fair_share();
+        let usage = NodeUse { held, in_use, waiting, peak, most };
+        let mut item = CountItem::default();
+        item.set(CountField::Ceiling, ceiling);
+        item.set(CountField::Unallocated, unallocated);
+        item.set(CountField::ShortUntil, T0 + short_ms * MS);
+        item.set(CountField::WantUntil, T0 + want_ms * MS);
+        let mut maxima = vec![u32::MAX; nodes as usize - 1];
+        maxima.push(most);
+        let fleet = Fleet::from_item(&item, &maxima);
+        let fair = fleet.share_for(most);
+        let above_most = allocation > most;
         let decision = decide(allocation, usage, &fleet, T0);
         let short = fleet.short_until_us > T0;
         let want = fleet.want_until_us > T0;
         match decision {
             Decision::Release(count) => {
-                prop_assert!(short || want || unallocated < 0, "released for no reason");
+                prop_assert!(short || want || unallocated < 0 || above_most, "released for no reason");
                 prop_assert!(count <= allocation.saturating_sub(fair.max(in_use)), "released used or fair connections");
-                if !short && unallocated >= 0 {
+                if !short && unallocated >= 0 && !above_most {
                     prop_assert!(allocation - count >= peak, "released below its own recent peak");
                 }
             }
             Decision::Mark(Mark::Want) => {
                 prop_assert!(unallocated <= 0, "marked wanting with connections unallocated");
+                prop_assert!(allocation < most, "marked wanting beyond what its process allows");
             }
             Decision::Allocate { count, .. } => {
                 prop_assert!(i64::from(count) <= unallocated.max(0));
+                prop_assert!(
+                    u64::from(allocation) + u64::from(count) <= u64::from(most),
+                    "allocated beyond what its process allows"
+                );
             }
             Decision::Keep | Decision::Mark(Mark::Short) => {}
         }
-        if waiting > 0 && in_use >= held && allocation >= fair && unallocated > 0 {
+        if above_most && in_use < allocation {
+            prop_assert!(
+                matches!(decision, Decision::Release(_)),
+                "kept {allocation} with a process maximum of {most}: {decision:?}"
+            );
+        }
+        if waiting > 0 && in_use >= held && allocation >= fair && allocation < most && unallocated > 0 {
             let releases = matches!(decision, Decision::Release(_));
             prop_assert!(
                 releases || matches!(decision, Decision::Allocate { .. }),

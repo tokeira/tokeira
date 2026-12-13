@@ -395,9 +395,6 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 
 | Field | Class | Default | Required in optional section | Restart | Owning feature | Guidance |
 |---|---|---|---|---|---|---|
-| `capacity.dsql.burst_capacity` | capacity | `1000` | no | yes | — | DSQL connection-rate burst allowance. |
-| `capacity.dsql.connection_rate_per_second` | capacity | `100` | no | yes | — | Fleet-wide DSQL connection establishment rate. |
-| `capacity.dsql.max_connections` | capacity | `10000` | no | yes | — | Fleet-wide DSQL connection ceiling. |
 | `capacity.performance.target_p99_wft_latency_ms` | capacity | `50` | no | yes | — | Capacity-planning workflow-task p99 latency target. |
 | `capacity.performance.target_workflow_starts_per_second` | capacity | `1000` | no | yes | — | Capacity-planning workflow-start target. |
 | `emergency.cap_poll_admission` | emergency | `<unset>` | no | yes | — | Emergency-only cap on concurrent poll admission. |
@@ -409,7 +406,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `infrastructure.dsql.conn_lease_table` | infrastructure | `<unset>` | no | yes | — | No longer used; still accepted so existing configurations load, ignored with a warning at startup. |
 | `infrastructure.dsql.endpoint` | infrastructure | `<unset>` | yes | yes | — | Required when storage is dsql; normally written by the provisioner. |
 | `infrastructure.dsql.migration_policy` | infrastructure | `<unset>` | no | yes | — | Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused. |
-| `infrastructure.dsql.rate_limiter_table` | infrastructure | `<unset>` | no | yes | — | DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections. |
+| `infrastructure.dsql.rate_limiter_table` | infrastructure | `<unset>` | no | yes | — | DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections. It also needs servicequotas:GetServiceQuota on the DSQL connection quota, and a hard open-file limit of at least 65,536 to hold its fair share of the cluster's connections; see What the Engine Needs Where It Runs in docs/architecture/060-connection-management.md. |
 | `infrastructure.dsql.readonly_role_arn` | infrastructure | `<unset>` | no | yes | — | Read-only identity for inspection tooling. |
 | `infrastructure.dsql.region` | infrastructure | `<unset>` | no | yes | — | Optional DSQL signing region; defaults to infrastructure.region. |
 | `infrastructure.dsql.runtime_role_arn` | infrastructure | `<unset>` | no | yes | — | Runtime identity for authoritative DSQL reads and writes. |

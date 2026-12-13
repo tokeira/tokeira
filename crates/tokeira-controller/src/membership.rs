@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokeira_types::{IncarnationId, NodeReachability, ShardId};
 use tokio::sync::mpsc;
 
-use crate::placement::{ConnectionBudgetDirective, DesiredPlacementDirective};
+use crate::placement::DesiredPlacementDirective;
 
 /// Runtime registration sent as the first membership-stream message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,12 +54,14 @@ pub struct RuntimeHeartbeat {
 }
 
 /// Transport-neutral directive queued for one runtime membership stream.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// There is no connection-budget directive: the engine manages its DSQL
+/// connections itself, so this controller never sends the wire's
+/// `ConnectionBudgetDirective`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControllerDirective {
     /// The bundles this runtime should acquire or relinquish.
     DesiredPlacement(DesiredPlacementDirective),
-    /// This runtime's share of the cluster-wide DSQL connection budget.
-    ConnectionBudget(ConnectionBudgetDirective),
     /// Begin the two-phase drain: relinquish every owned bundle and report
     /// progress through heartbeats until `SafeToTerminate`.
     Drain,

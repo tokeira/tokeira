@@ -31,50 +31,79 @@ Connection lifecycle:
 
 ```mermaid
 flowchart LR
-    A["Refiller"] --> B["Live count"]
+    A["Refiller / Rotator"] --> B["Live count"]
     B --> C["Connection ledger<br/>(DynamoDB, or in memory when embedded)"]
     C --> D["ConnectionFactory"]
-    D --> E["Ready channel"]
-    E -->|"checkout, up to 1 s"| F["DsqlPermit"]
-    F -->|"use, then return"| G["Return processor"]
-    G -->|"healthy, within the target"| E
-    F --> H["Retire"]
-    G -->|"bad, broken, guard window, above the target"| H
-    I["Expiry scanner"] --> H
+    D --> E["Ready stack"]
+    E -->|"checkout, up to 1 s;<br/>ping if idle 1 s"| F["DsqlPermit"]
+    F -->|"use, then return"| G["Return path"]
+    G -->|"healthy, within the limit"| E
+    G -->|"left mid-exchange"| S["Settler"]
+    S -->|"settled"| E
+    S -->|"not settled in 5 s"| H["Retire"]
+    G -->|"bad, broken, too old, above the limit"| H
+    I["Scanner"] --> H
     H -->|"place given back"| B
 ```
 
-The reservoir has three background tasks:
+The served `tokeirad` and the embedded engine run the same reservoir. Its background tasks:
 
-- `Refiller`: takes a place in the live count, waits for the [connection ledger](#connection-ledger) to admit a creation, creates a raw connection, and places it in the ready channel. It asks at the `Needed` priority while callers wait or while the node holds fewer than one connection for each operation class, and at `Refill` otherwise. As many creations run at once as the learned burst, so refilling fifty connections after a mass retirement takes a handful of connect latencies rather than fifty. A connect that fails without a refusal frees its place, and the next admission tries again; a refusal pauses the whole fleet, so no node backs off on its own.
-- `Expiry scanner`: scans at most half of the target ready channel per pass and retires connections that are broken, inside the guard window, or above a lowered target.
-- `Return processor`: accepts returned permits and validates only lifetime, the bad and broken flags and the live count. It performs no network ping and never waits for room: the ready channel holds the configured target, and ready connections are a subset of live ones.
+- `Refiller`: takes a place in the live count, waits for the [connection ledger](#connection-ledger) to admit a creation, creates a raw connection, and puts it on the ready stack. It asks at the `Needed` priority while callers wait or while the node holds fewer than one connection for each operation class, and at `Refill` otherwise. As many creations run at once as the learned burst, so refilling after a mass retirement takes a handful of connect latencies rather than one per connection. A connect that fails without a refusal frees its place, and the next admission tries again; a refusal pauses the whole fleet, so no node backs off on its own.
+- `Rotator`: every `LIFETIME / held` (50 minutes divided by the connections held) it takes the ready connection opened longest ago, books a `Rotation` admission, connects the replacement, puts it on the ready stack, and only then retires the old connection. So a node never dips while it renews its connections, and its replacement connects are spread evenly instead of arriving in waves. Turns are timed from when each was due, so the connect does not stretch the interval, and the held count is read again each second, so a node that fills renews at the pace of what it holds now. A rotation told to wait its turn in the ledger's line waits, as the refiller does; in a pause, during another node's probe or out of reach the turn is skipped and the old connection stays. A turn that finds every place taken while no caller waits retires the old connection without a replacement, which gives the node back the place it keeps for rotation.
+- `Scanner`: once a second it retires ready connections that are broken, too old to hand out, or above the node's limit, hands unsettled ones to the settler, and pings the idle connections whose check is due.
+- `Settler`: settles each connection a caller left in the middle of an exchange (see [Liveness and Settling](#liveness-and-settling)).
+- `Follower`: follows the ledger's view of the fleet, sets the node's limit, and reports the node's use to the ledger every second: the connections it holds and has in use, its callers waiting, the most it had in use over the last minute, and its process maximum.
+
+The return path runs on the caller's side as a permit is dropped. It checks only the connection's age, its bad, broken and unsettled flags and the live count. It performs no network I/O and never waits for room: the ready stack is unbounded, because a raised limit must never block a return.
 
 ## Live Connections
 
-A node holds no more live connections than its target or its allocation from the ledger, whichever is lower. Live connections are the ready ones, the ones checked out and the ones being created; counting the checked-out ones means a node under load does not replace connections that are only in use, so its connections never exceed that bound however busy it is.
+A node holds no more live connections than its allocation from the ledger or what its own process allows, whichever is lower. Live connections are the ready ones, the ones checked out, the ones settling and the ones being created; counting the checked-out ones means a node under load does not replace connections that are only in use, so its connections never exceed that bound however busy it is.
 
-The refiller takes a place in the live count before it asks the ledger, so a node never spends the cluster's rate on a connection it has no room for. The place is a `LiveCharge` that travels with the attempt and then with the connection, through the ready channel, the caller's permit and the return path, and gives the place back when it is dropped. No path releases a place by hand, so none can release one twice or forget to: a failed, timed-out or cancelled connect, a retirement by any task, and a connection dropped at shutdown each give their place back by dropping the charge.
+The refiller takes a place in the live count before it asks the ledger, so a node never spends the cluster's rate on a connection it has no room for. The place is a `LiveCharge` that travels with the attempt and then with the connection, through the ready stack, the caller's permit and the return path, and gives the place back when it is dropped. No path releases a place by hand, so none can release one twice or forget to: a failed, timed-out or cancelled connect, a retirement by any task, and a connection dropped at shutdown each give their place back by dropping the charge.
+
+While no caller waits, the refiller fills to one below the node's limit, so the rotator always has a place for the replacement it opens before it retires the old connection. With callers waiting it fills to the whole of it. A node at its starting size keeps no such place. When the limit falls, the scanner and the return path retire connections above it; nothing in use is interrupted.
 
 ## Fleet Capacity
 
-The fleet stays within DSQL's connection limit because each node stays within its target and its allocation, and the ledger keeps the fleet's allocations within the fleet ceiling, nine tenths of the cluster's limit (see [Connection Ledger](#connection-ledger)). The placement controller also divides the cluster's connections among the nodes it budgets. A connection budget directive carries the node's `capacity` share of the cluster's connections, a `rate_per_second` share that the node ignores because the ledger paces the fleet, and a `max_reservoir_size` ceiling. The node's target becomes `min(configured target, max_reservoir_size, capacity)`, at least five, one connection for each operation class; idle connections above it retire at once, and checked-out ones as they come back, so a lower target never interrupts work. The class budgets are recomputed from the new target, so admitted callers never outnumber the connections the node may hold. A directive only lowers the target: the cluster's share is a ceiling on the node, not a licence to exceed its configuration.
+The fleet stays within DSQL's connection limit because each node holds no more than its allocation, and the ledger keeps the fleet's allocations within the fleet ceiling, nine tenths of the cluster's limit (see [Connection Ledger](#connection-ledger)). No connection count is configured anywhere: the placement controller does not budget connections, a node ignores a connection budget directive from an earlier controller, and the retired `capacity` settings are accepted and ignored with a warning.
 
-A node keeps its last share through a controller outage, past the directive's `valid_until`, until the next directive arrives, and warns once that the share is stale. Shares kept this way sum to no more than the budget they came from; collapsing every node to one connection instead would take the fleet's capacity with the controller. Nodes that start during an outage run at their configured target, still within their allocations from the ledger. Should the fleet meet DSQL's limit anyway, the `53300` pauses every node's new connections and lowers the fleet ceiling to what the fleet holds, and every node keeps the connections it holds.
+Every node fills to its **fair share** of the ceiling, whether or not its work needs the connections yet. An idle connection costs nothing, and a node that already holds its connections never waits on the cluster's connection rate when its load rises. The fair share divides the ceiling evenly among the nodes, except that a node never counts for more than its own process allows: a small host is given what it can hold, and the rest is shared among the others, so the fleet still holds a healthy number of connections. A sole owner's fair share is the whole ceiling, about 9,000 connections.
 
-An allocation is not a lease a node must hold to keep working. A node that loses the ledger's table keeps its connections and opens new ones within its last allocation, and a node whose entry lapses while it is stalled allocates again for the connections it holds. Only a node that has never read the table opens nothing.
+Allocations move only for a reason: the ceiling fell below them, a node is below its fair share, its process allows less than it holds, or its callers wait with every connection in use. A node whose callers wait may allocate connections no node holds, beyond its fair share. A node that cannot reach its fair share because the others hold the ceiling marks the count item, and a node above its fair share then releases connections it does not use; a node whose callers wait releases only above its own recent peak too, so connections move to waiting callers only from a node that has not needed them lately. No connection is released for being idle.
+
+An allocation is not a lease a node must hold to keep working. A node that loses the ledger's table keeps its connections and opens new ones within its last allocation, and a node whose entry lapses while it is stalled allocates again for the connections it holds. Only a node that has never read the table opens nothing. Should the fleet meet DSQL's limit anyway, the `53300` pauses every node's new connections and lowers the fleet ceiling to what the fleet holds, and every node keeps the connections it holds.
+
+## Process Limits
+
+Every DSQL connection costs the process one open file and some memory. Running out of either is far worse than holding fewer connections: a full file table refuses the gRPC listener's next `accept`, and exhausted memory brings the OOM killer. So a node holds at most what its process allows, and two rules decide that, each leaving the process as much headroom as everything other than DSQL connections uses, measured while it runs:
+
+- **Open files.** The engine raises its soft open-file limit to the hard limit at startup. Other files are the files in use less the connections held, and the process allows `limit − 2 × other files` connections.
+- **Memory.** The limit is cgroup v2's `memory.max` when it is set, and otherwise the host's `MemTotal`. Use is the resident set. The cost of one connection is measured, never configured: the slope of the resident set against connections held, over spans of at least ten connections as the reservoir fills, keeping the largest slope seen so the estimate errs toward fewer connections. The process allows `(limit − 2 × other memory) ÷ cost` connections.
+
+Where the engine cannot read a memory limit, as on macOS, it applies no memory bound and says so once. If the limits allow fewer than five connections, one per operation class, the engine refuses to start and its error names the limit, its value and how to raise it. Each time a limit holds the node below its fair share, it logs one warning that names the limit, and `tokeira_dsql_node_connections_held` carries the limit as its `limited_by` label. Each node's entry in the ledger carries its process maximum, so the fair share counts it for only what it can hold.
+
+## Liveness and Settling
+
+A connection DSQL or the network has closed must not reach a caller, and a caller that gives up must never cost a connection.
+
+- **On checkout.** A connection idle for at least a second is pinged before it is handed out. A ping is sqlx's `ping()`: a protocol `Sync`, with no SQL. If it fails or does not answer within a second, the connection is retired and checkout takes the next one, within the same wait. A connection used within the last second is not pinged, because its own traffic shows whether it is alive.
+- **The idle check.** Each ready connection idle for five minutes is pinged, paced evenly, so each is pinged about once every five minutes: at 9,000 idle connections, 30 pings a second. A connection whose ping fails or times out is retired, and its place freed at once. Pinging every idle connection each second would cost a sole owner 9,000 round trips a second; a connection found dead late errs safe, because the fleet thinks it holds more than it does and so opens fewer, never more.
+- **Settling.** A connection returned in the middle of an exchange is marked *unsettled* rather than bad: the operation's future was dropped before it finished, it failed with a transaction open, whose `ROLLBACK` sqlx queues on the connection, its transaction start was cancelled, or a checkout ping was cancelled. The settler pings it, which first reads every reply still owed, then sends `ROLLBACK`, which outside a transaction only warns, and returns it to the ready stack. A connection that does not settle within five seconds is closed and retired: DSQL bills every second a transaction stays open, Tokeira's statements take milliseconds, and a new connection costs less than keeping one stuck. A settling connection still counts as held but cannot be checked out.
 
 ## Admission Path
 
-Every storage operation first acquires a class permit from `ClassBudgets`, then checks a connection out of the reservoir. If the class semaphore is saturated, the operation queues at the class boundary until a permit frees or the request is cancelled. Checkout takes a ready connection at once, or waits up to one second (`CHECKOUT_WAIT`) for one to be returned or created. If none arrives, the class permit is dropped and `ReservoirError::Empty` is returned. Checkout itself never connects or calls DynamoDB, and its wait is cancel-safe: a request dropped while it waits takes no connection out of the ready channel.
+Every storage operation is first admitted by its class (`ClassAdmission`), then checks a connection out of the reservoir. Any class takes any free connection, while `commit` and `control` each keep a reserve of `max(1, recent peak)` over the last minute, so a burst of reads or projection work cannot take the connections commits need, and no class waits beside a connection another class is not using. Waiters are woken in arrival order, control first, then commit, then the rest. An operation holds at most one admission at a time: one that took a second while holding the first could wait forever on itself, so an operation that runs several statements runs them on the connection it holds.
 
-The class budgets sum to the target, so after admission only a connection between retirement and its replacement can be missing: a returned connection arrives within microseconds and a replacement within one connect. One second covers that gap with room to spare and stays far below the deadlines clients set on their calls. The storage layer does not see a request's deadline, so the wait is fixed rather than deadline-aware.
+Checkout takes the ready connection returned most recently at once, or waits up to one second (`CHECKOUT_WAIT`) for one to be returned or created. If none arrives, the admission is dropped and `ReservoirError::Empty` is returned. Checkout itself never connects or calls DynamoDB, and its wait is cancel-safe: a request dropped while it waits takes no connection off the ready stack. Taking the most recent connection keeps a small working set busy, with sqlx's prepared statements warm on it, while the rest stay idle and cost nothing; handed out oldest first, thousands of connections would take turns, and most requests would land on one that had not prepared their statement.
 
-A class permit travels with its connection. When an operation finishes, its permit goes to the return processor along with the connection and returns to the class only once the connection is back in the ready channel or retired. If the permit came back first, the next caller of that class could be admitted while the connection it needs is still in the return queue, and find the reservoir empty although the class budgets were respected.
+Admissions never outnumber the connections the node holds, so after admission only a connection between retirement and its replacement can be missing: a returned connection arrives within microseconds and a replacement within one connect. One second covers that gap with room to spare and stays far below the deadlines clients set on their calls. The storage layer does not see a request's deadline, so the wait is fixed rather than deadline-aware.
+
+An admission travels with its connection. When an operation finishes, its admission is released only once the connection is back on the ready stack or retired. If the admission came back first, the next caller of that class could be admitted while the connection it needs is still on its way back, and find the reservoir empty.
 
 An empty reservoir reaches the client as `RESOURCE_EXHAUSTED`, with cause `RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_LIMIT` and scope `RESOURCE_EXHAUSTED_SCOPE_SYSTEM`: the director marks the error `PersistenceCapacityExhausted`, and the frontend answers it the way Temporal answers a persistence rate limit (`common/persistence/persistence_rate_limited_clients.go` @ v1.31.0). SDKs retry it with backoff.
 
-Default classes match the runtime `DbClass` enum:
+The classes match the runtime `DbClass` enum:
 
 - `control`
 - `commit`
@@ -82,11 +111,9 @@ Default classes match the runtime `DbClass` enum:
 - `projection`
 - `maintenance`
 
-The default allocation is derived from the target and preserves at least one permit per class, so projection work can never starve commits of their permits. Commit gets the largest share because the transition log is the authoritative write path.
-
 ## Broken Connections
 
-A connection whose transport failed, or whose session the server ended with a FATAL error, must not reach another caller, but nothing on the connection says so afterwards: sqlx has no synchronous health check, and the return path does no network I/O. So every storage operation runs inside `in_operation`, which records each connection the operation checks out. When the operation fails with an IO, TLS or protocol error, or a FATAL error response, every recorded connection is flagged broken. The return processor, checkout and the expiry scanner each retire a flagged connection when they meet it, and the refiller replaces it.
+A connection whose transport failed, or whose session the server ended with a FATAL error, must not reach another caller, but nothing on the connection says so afterwards: sqlx has no synchronous health check, and the return path does no network I/O. So every storage operation runs inside `in_operation`, which records each connection the operation checks out. When the operation fails with an IO, TLS or protocol error, or a FATAL error response, every recorded connection is flagged broken. The return path, checkout and the scanner each retire a flagged connection when they meet it, and the refiller replaces it.
 
 The flag is set once the operation has failed, after its permit has returned the connection, so a caller that checks the connection out in that short window fails on it the same way and flags it again. An operation that held more than one connection retires them all; such failures are rare, and a spare reconnect costs less than handing the next caller a dead connection.
 
@@ -106,7 +133,7 @@ The ledger starts at nine tenths of DSQL's published rate and burst: 90 connecti
 
 **Refusals.** Only SQLSTATE `53400` and `53300` count as refusals. A DNS failure, a transport error or a timeout does not, because DSQL never answered. A refusal on any node pauses every node's new connections: for a second at first, and twice as long after each refused probe, up to 30 seconds. When the pause ends, the next node that asks takes the probe, a single connect that must end within five seconds, and no other node books while it is in flight. A probe that connects ends the pause; one that times out, or fails before DSQL answers, passes to the next node that asks. The burst then reopens in steps of 10, 20, 40 and onwards: each doubles once the whole step has been admitted and has stood a second without a refusal. A `53400` also lowers the learned rate and burst one level, at most once a second, down to one connection a second and a burst of 10. A `53300` lowers the fleet ceiling to what the fleet holds. The level falls back by one after a minute without a `53400`, and the ceiling rises by a twentieth of the limit after a minute without a `53300`. Every node keeps its connections through a pause.
 
-**The count.** The ledger reads the cluster's connection limit from Service Quotas about every ten minutes: the cluster's own value if one is set, otherwise the account's value for the Region. Until a read succeeds it uses DSQL's published 10,000, and after a failed read it keeps the last value it read. The fleet ceiling is nine tenths of the limit; the rest is left for connections the ledger does not book, such as schema commands. Every refresh interval, `max(1 s, nodes ÷ 200 s)`, a node reads every item in one `BatchGetItem` and renews its entry. Its allocation moves only for a reason: the ceiling fell below the fleet's allocations, the node is below its fair share of the ceiling, or its callers wait with every connection in use. An idle connection costs nothing, so none is released for being idle. An entry not renewed for `max(30 s, 3 refreshes)` has lapsed, and the first node that reads it releases its allocation, once.
+**The count.** The ledger reads the cluster's connection limit from Service Quotas about every ten minutes: the cluster's own value if one is set, otherwise the account's value for the Region. Until a read succeeds it uses DSQL's published 10,000, and after a failed read it keeps the last value it read. The fleet ceiling is nine tenths of the limit; the rest is left for connections the ledger does not book, such as schema commands. Every refresh interval, `max(1 s, nodes ÷ 200 s)`, a node reads every item in one `BatchGetItem` and renews its entry with its allocation, the connections it holds and has in use, its callers waiting, its recent peak and its process maximum. Its allocation then moves as [Fleet Capacity](#fleet-capacity) describes. An entry written by an earlier release, without a process maximum, counts as a node its process does not bound. An entry not renewed for `max(30 s, 3 refreshes)` has lapsed, and the first node that reads it releases its allocation, once.
 
 **Out of reach.** A node that cannot reach the table, after the SDK's own retries, admits through a process-local limiter at its share of the fleet's pace, within its last allocation, and charges the rate item for what it opened once the table answers. `tokeira_dsql_connection_ledger_unreachable` reads one meanwhile. A node that has never read the table starts and opens no connection until the table answers, and warns once, naming the table.
 
@@ -121,7 +148,7 @@ A step that fails gives back what the steps before it took.
 
 ## What the Engine Needs Where It Runs
 
-The operator provides these for a served `tokeirad` on DSQL. An embedded engine that owns its cluster needs only the quota permission.
+The operator provides these for a served `tokeirad` on DSQL. An embedded engine that owns its cluster needs only the quota permission and the host's limits.
 
 - **The ledger's table.** A DynamoDB table in the cluster's Region, with partition key `pk` (string) and no sort key, on-demand billing, and time to live on `ttl_epoch`. `infrastructure.dsql.rate_limiter_table` names it; unset, it is `{cluster_name}-dsql-rate-limiter`, from `infrastructure.cluster_name`. The engine creates its items on first use. A table made for the earlier rate limiter already has this shape.
 - **Permissions on the table:** `dynamodb:GetItem`, `dynamodb:UpdateItem` and `dynamodb:BatchGetItem`.
@@ -130,20 +157,24 @@ The operator provides these for a served `tokeirad` on DSQL. An embedded engine 
   - An `UpdateItem` creates an item that is missing, so the engine never needs `PutItem`.
   - A node that has never read the table opens no connections, so without these permissions a node starts but cannot serve. It warns, naming the table.
 - **The quota permission:** `servicequotas:GetServiceQuota` on `arn:aws:servicequotas:*:*:dsql/L-AA07A0EE`. Without it, the ledger uses DSQL's published 10,000 and warns, naming the permission.
+- **Open files.** A hard open-file limit of at least 65,536, so a node can hold its fair share with room for everything else: `ulimit -Hn`, `LimitNOFILE=` in a systemd unit, or the container's `nofile` ulimit. The engine raises its own soft limit to the hard limit.
+- **Memory.** Enough memory for the process's work and its connections, as a cgroup `memory.max` or the host's own. The engine measures what a connection costs and holds no more than fits in what it is given, keeping as much again free as everything else uses.
+
+Neither host limit is required: a node whose limits allow less than its fair share holds what they allow and says so, naming the limit to raise.
 
 ## Startup
 
-A node starts serving once its reservoir reaches its target, or after the 30-second warmup with the connections it holds, warning how many it has; the refiller keeps filling. A fleet started at once shares one pace: the burst opens at 10 connections and doubles each second up to 900, and the fleet then opens 90 a second. A hundred nodes of fifty reach their 5,000 connections in under a minute, and each holds a connection for every class within a few seconds, because a node asks at the `Needed` priority until it does.
+A node starts serving once it holds its starting connections, one per operation class, or after the 30-second warmup with the connections it holds, warning how many it has; the refiller keeps filling to its fair share. A node asks at the `Needed` priority until it holds a connection for every class, so each node of a fleet started at once does so within a few seconds. A fleet started at once shares one pace: the burst opens at 10 connections and doubles each second up to 900, and the fleet then opens 90 a second, so it fills its 9,000 connections in under two minutes.
 
 ## Embedded Coordination
 
 A single-owner embedded engine has no peer processes to coordinate with, so it
 constructs no DynamoDB resources. `DsqlStore::connect_embedded` keeps the same
 connection ledger in memory (`crates/tokeira-storage/src/dsql/ledger/`), with the
-same pacing, refusals, pause and probe, and its own read of the cluster's quota.
-A process-local slot budget caps the physical connections the embedded reservoir
-holds; the reservoir takes a slot before it asks the ledger, as the distributed
-path takes a place in its live count first.
+same pacing, refusals, pause and probe, and its own read of the cluster's quota, over
+the same reservoir. Its fair share is the whole fleet ceiling, within its process's
+own limits. The `limits` settings that once fixed an embedded connection count and
+creation rate are accepted and ignored with a warning.
 
 This applies to both embedded modes that use DSQL, managed and adopted. The
 embedded engine is the sole owner of its cluster's connections, so a ledger in
@@ -153,25 +184,26 @@ its own memory is the whole coordination problem.
 
 The reservoir uses internal constants:
 
-- target ready connections: 50, at least 5
+- starting connections: 5, one per operation class
 - in-flight connection creations: the learned burst, 900 at level 0
-- base lifetime: 50 minutes
-- lifetime jitter: up to 4 minutes
+- lifetime: 50 minutes, after which the rotator has replaced a connection
 - guard window: 45 seconds
 - scan interval: 1 second
-- scan budget: 25 entries per pass
 - warmup timeout: 30 seconds
 - checkout wait: 1 second
+- checkout ping, for a connection idle at least: 1 second
+- idle check interval: 5 minutes
+- ping timeout: 1 second
+- settle timeout: 5 seconds
 - connect timeout: 30 seconds
-- ready channel capacity: the configured target
 
 The safety invariant is:
 
 ```text
-base_lifetime + lifetime_jitter + guard_window + 5 minutes ≤ 60 minutes
+hand-out age + guard_window + 5 minutes ≤ 60 minutes
 ```
 
-DSQL closes a connection after 60 minutes, and a transaction may run for 5. A connection is handed out only before its guard window, so a transaction begun on it at the last moment still ends before DSQL closes it: 54 minutes plus 45 seconds plus 5 minutes is 59:45. The token does not bound the lifetime, because DSQL checks it only when the connection opens. Long lifetimes keep the fleet's replacement rate low: two hundred nodes of fifty replace about 3 connections a second, out of the ledger's 90. Jitter spreads the retirement of connections created together over four minutes.
+DSQL closes a connection after 60 minutes, and a transaction may run for 5. A connection is handed out only while its age plus the guard window stays within 55 minutes, at most 54 minutes 15 seconds, so a transaction begun on it at the last moment still ends before DSQL closes it. The rotator renews each connection about 50 minutes after it opened; the scanner retires any connection that reaches the hand-out age, whether or not its replacement was admitted. The token does not bound the lifetime, because DSQL checks it only when the connection opens. Long lifetimes keep the fleet's replacement rate low: a fleet holding 9,000 connections replaces 3 a second, out of the ledger's 90.
 
 ## Schema Commands
 
@@ -185,9 +217,10 @@ Connection metrics use existing `tokeira_dsql_pool_*` names where a signal alrea
 - `tokeira_dsql_pool_checkout_duration_seconds`
 - `tokeira_dsql_pool_empty_reservoir_total`
 - `tokeira_dsql_pool_connections_created_total`
-- `tokeira_dsql_pool_connections_retired_total`
+- `tokeira_dsql_pool_connections_retired_total`, by `reason` = `expired` (replaced by rotation), `guard_window` (reached the hand-out age), `broken`, `budget_cap` (above the node's limit, or trimmed to keep a place for rotation), `dead_idle`, `unsettled` or `shutdown`
 - `tokeira_dsql_pool_connections_returned_total`
 - `tokeira_dsql_reservoir_live_connections`
+- `tokeira_dsql_pool_class_budget_total` (the connections held in reserve for the class), `tokeira_dsql_pool_class_in_use` and `tokeira_dsql_pool_class_waiters`, by `class`
 - `tokeira_dsql_class_permit_wait_duration_seconds`
 - `tokeira_dsql_connection_error_total`, whose `refused` kind counts connects DSQL refused
 
@@ -202,8 +235,11 @@ The ledger's metrics each carry an `endpoint` label:
 - `tokeira_dsql_connection_refusals_total`, by `sqlstate`
 - `tokeira_dsql_connection_pauses_total`
 - `tokeira_dsql_connection_probes_total`, by `outcome` = `connected`, `refused` or `unanswered`
+- `tokeira_dsql_node_connection_fair_share` and `tokeira_dsql_node_connection_allocation`
+- `tokeira_dsql_node_connections_held`, by `limited_by` = `open_files`, `memory` or `none`; only the series naming what holds the node now reads above zero
+- `tokeira_dsql_node_connections_in_use`
 
-These metrics are emitted unconditionally through the `metrics` crate. Operators should read empty-reservoir rate as storage backpressure, the unreachable gauge as a node that cannot reach the ledger's table, refusals as a fleet at the cluster's connection rate or limit, and a learned rate or a fleet ceiling below its start as a cluster whose quotas other clients share.
+These metrics are emitted unconditionally through the `metrics` crate. Operators should read empty-reservoir rate as storage backpressure, a node's held connections below its fair share as a host whose limits hold it back, with `limited_by` naming the limit, the unreachable gauge as a node that cannot reach the ledger's table, refusals as a fleet at the cluster's connection rate or limit, and a learned rate or a fleet ceiling below its start as a cluster whose quotas other clients share.
 
 What a connection is used for is counted in round trips. `tokeira_dsql_operation_round_trips` records, for each DSQL operation, the statements it sent plus the BEGIN of each transaction, one sample per transaction it ended, labelled by operation, by the command or request that caused it, and by whether the transaction committed or rolled back. The process's tracing subscriber counts them from SQLx's statement events, whatever the log filter (`tokeira_observability::statement_accounting`). `tokeira_dsql_unattributed_statements_total` counts statements sent outside every operation and should stay at zero. A commit's latency is mostly its round trips, so a rise in a commit's samples is a rise in its latency, and `rolled_back` samples are round trips spent on attempts that lost.
 

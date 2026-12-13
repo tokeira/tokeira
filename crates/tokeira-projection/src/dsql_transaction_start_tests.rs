@@ -1,7 +1,7 @@
 //! Visibility transaction startup against an explicitly configured ephemeral DSQL
-//! database. An embedded store of one connection makes the next write depend on
-//! safe return: it can only borrow the connection that replaces the one a
-//! cancelled start retired.
+//! database. A cancelled start leaves its connection unsettled; the store
+//! settles it and keeps it, so the next write proceeds and every connection of
+//! a store at its starting size serves again.
 
 use std::{
     path::Path,
@@ -11,7 +11,10 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use sqlx::postgres::PgPoolOptions;
-use tokeira_storage::dsql::{DsqlStore, EmbeddedDsqlPoolConfig, MigrationConfig, WarmupDeadline};
+use tokeira_storage::{
+    ConnectionDirector, DbClass,
+    dsql::{DsqlStore, EmbeddedDsqlPoolConfig, MIN_TARGET, MigrationConfig, WarmupDeadline},
+};
 use tokeira_types::{ExecutionStatus, NamespaceId, RunKey};
 use uuid::Uuid;
 
@@ -21,8 +24,8 @@ use crate::{
     ProjectionSink, SortOrder, VisibilityStore,
 };
 
-/// How long the store may take to open its connection, and the write to get
-/// the replacement for the one the cancelled start retired.
+/// How long the store may take to open its connections, and the cancelled
+/// start's connection to settle.
 const CONNECT_WITHIN: Duration = Duration::from_secs(30);
 
 #[tokio::test]
@@ -36,11 +39,8 @@ async fn dsql_cancelled_visibility_start_preserves_next_write() -> Result<()> {
         .idle_timeout(None)
         .connect(&url)
         .await?;
-    // A distributed store keeps at least one connection per operation class;
-    // only the embedded pool goes down to a single connection.
+    // The store holds its starting connections, one per operation class.
     let config = EmbeddedDsqlPoolConfig {
-        max_connections: 1,
-        concurrent_connection_creations: 1,
         migration: MigrationConfig {
             migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../tokeira-storage/migrations"),
@@ -51,6 +51,7 @@ async fn dsql_cancelled_visibility_start_preserves_next_write() -> Result<()> {
         url,
         config,
         WarmupDeadline::new(Instant::now() + CONNECT_WITHIN),
+        MIN_TARGET,
     )
     .await?;
     let store = DsqlVisibilityStore::new(dsql.connection_director_arc());
@@ -71,8 +72,8 @@ async fn dsql_cancelled_visibility_start_preserves_next_write() -> Result<()> {
             }),
         };
         ensure!(cursor_predicate(SortOrder::Default, page.after.as_ref(), 2).is_err());
-        ensure!(director.reservoir_target() == 1);
-        ensure!(director.ready_connections() == 1);
+        ensure!(director.reservoir_target() == MIN_TARGET);
+        ensure!(director.ready_connections() == MIN_TARGET);
         {
             // A mismatched cursor fails synchronously after BEGIN, before any
             // SELECT. Once checkout consumes the ready slot, Pending can only
@@ -86,18 +87,35 @@ async fn dsql_cancelled_visibility_start_preserves_next_write() -> Result<()> {
                 "visibility BEGIN did not suspend on its first poll"
             );
             ensure!(
-                director.ready_connections() == 0,
+                director.ready_connections() == MIN_TARGET - 1,
                 "visibility read suspended before checking out the connection"
             );
             drop(read);
         }
-        // Embedded checkout waits for a ready connection. The cancelled start
-        // retires its connection rather than returning it, so this write starts
-        // only on the replacement, once the refiller has opened it.
         let applied = tokio::time::timeout(CONNECT_WITHIN, store.apply(&image, 0))
             .await
-            .context("the write did not get a replacement connection")??;
+            .context("the write did not get a connection")??;
         ensure!(applied == ApplyOutcome::Advanced);
+        // The cancelled start's connection holds its read admission until it
+        // is settled, so one operation of each class can take every
+        // connection only once it serves again.
+        let every_connection = async {
+            let mut permits = Vec::new();
+            for class in [
+                DbClass::Control,
+                DbClass::Commit,
+                DbClass::Read,
+                DbClass::Projection,
+                DbClass::Maintenance,
+            ] {
+                permits.push(ConnectionDirector::acquire(director, class).await?);
+            }
+            Ok::<_, anyhow::Error>(permits)
+        };
+        let permits = tokio::time::timeout(CONNECT_WITHIN, every_connection)
+            .await
+            .context("the cancelled start's connection did not serve again")??;
+        drop(permits);
         let stored = store
             .get_row(run_key)
             .await

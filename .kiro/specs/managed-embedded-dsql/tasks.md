@@ -7,7 +7,7 @@
       startup deadline, and embedded DSQL resource limits with unknown-field rejection.
     - Preserve the existing `Engine::start*` configuration path by defaulting only that
       compatibility path to in-memory storage.
-    - _Requirements: 1.1–1.6, 5.1–5.3, 6.5–6.12, 7.10–7.11, 8.14_
+    - _Requirements: 1.1–1.6, 5.1–5.3, 6.7–6.8, 7.10–7.11, 8.14_
   - [x] 1.2 Extend listener-backed DSQL configuration with an explicit migration policy
     - Add the optional serialized field to `DsqlInfraConfig`; defer its required-value
       validation to DSQL startup so non-DSQL configurations remain unaffected.
@@ -18,17 +18,17 @@
     - Cover exact defaults and maxima, positive-value and cross-field validation,
       unknown fields, missing identity/intent/policy, lossless TOML round trips, and
       error messages that identify the invalid field without exposing secrets.
-    - _Requirements: 1.1–1.6, 5.1–5.3, 6.5–6.12, 7.10–7.11_
+    - _Requirements: 1.1–1.6, 5.1–5.3, 6.7–6.8, 7.10–7.11_
   - [x] 1.4 Property test: Property 1 — embedded configuration is explicit and closed
     - Add a `proptest` model with at least 100 cases covering decoding, defaulting,
       validation, and rejection without storage-mode fallback.
     - Tag: `// Feature: managed-embedded-dsql, Property 1: embedded configuration is explicit and closed`
-    - _Requirements: 1.1–1.6, 5.1–5.3, 6.5–6.12, 7.10–7.11_
+    - _Requirements: 1.1–1.6, 5.1–5.3, 6.7–6.8, 7.10–7.11_
 
 - [x] 2. Checkpoint: embedded configuration is green
   - Run formatting plus focused `tokeira-config` check, clippy, and nextest commands
     with `--locked`; confirm serialization tests and Property 1 pass with no warnings.
-  - _Requirements: 1.1–1.6, 5.1–5.3, 6.5–6.12, 7.10–7.11_
+  - _Requirements: 1.1–1.6, 5.1–5.3, 6.7–6.8, 7.10–7.11_
 
 - [x] 3. Create the managed DSQL lifecycle crate and durable descriptor store
   - [x] 3.1 Add `tokeira-managed-dsql` as a documented workspace crate
@@ -223,29 +223,26 @@
       class/in-flight permit, then process-local physical slot, then process-local
       creation-rate token, then physical connection.
     - _Requirements: 6.1–6.4, 6.13–6.16, 14.2, 14.7_
-  - [x] 9.2 Implement the process-local token bucket and atomic slot budget
-    - Use an injected monotonic clock and `Notify`, initialize to the configured burst,
-      cap replenishment and slots, and release exactly one slot on every failure,
-      retirement, and bad-return path.
+  - [x] 9.2 Pace embedded connection creation from the in-process ledger
+    - The embedded engine books every connect from its in-process connection ledger and
+      holds one place in the live count for every connection and connect in flight;
+      [dsql-healthy-connections](../dsql-healthy-connections/tasks.md) builds both.
     - _Requirements: 6.1–6.2, 6.5–6.14, 13.10–13.11_
   - [x] 9.3 Add `DsqlStore::connect_embedded` and bounded shutdown
-    - Construct no DynamoDB configuration/client/table names; use a separate embedded
-      reservoir with the existing director, five `DbClass` budgets, leak diagnostics,
-      authentication, and repository path with `max_idle_conns == max_conns`.
-    - Make only the embedded reservoir's warmup and ready-channel waiting deadline/
-      cancellation aware; close its admission, refillers, checked-out permits,
-      coordinator, and physical pool during shutdown.
+    - Construct no DynamoDB configuration/client/table names; use the shared reservoir
+      with the existing director, class admission, leak diagnostics, authentication,
+      and repository path with `max_idle_conns == max_conns`.
+    - Make warmup deadline and cancellation aware; close admission, the reservoir's
+      tasks, checked-out permits and the physical connections during shutdown.
     - _Requirements: 1.5, 1.9, 6.1–6.18, 8.2, 13.10–13.11_
-  - [x] 9.4 Property test: Property 9 — process-local creation limiting obeys rate and burst
-    - Compare generated monotonic arrival/time sequences with a token-bucket reference
-      model for at least 100 cases.
-    - Tag: `// Feature: managed-embedded-dsql, Property 9: process-local creation limiting obeys rate and burst`
-    - _Requirements: 6.1, 6.7–6.12, 13.10–13.11_
-  - [x] 9.5 Property test: Property 10 — connection slot and class accounting is conserved
-    - Generate embedded creation/check-out/return/expiry/leak/shutdown sequences for at
-      least 100 cases, checking the physical-slot and class-budget conservation model.
-    - Tag: `// Feature: managed-embedded-dsql, Property 10: connection slot and class accounting is conserved`
-    - _Requirements: 6.2–6.6, 6.13–6.18, 13.10–13.11_
+  - [x] 9.4 Property test: Property 9 — embedded creation stays within the learned rate and burst
+    - Covered by the property tests of [dsql-healthy-connections](../dsql-healthy-connections/tasks.md) for its Properties 5, 6 and 14, which run
+      the same ledger policy the embedded engine runs.
+    - _Requirements: 6.1, 6.9–6.12, 13.10–13.11_
+  - [x] 9.5 Property test: Property 10 — connection and class accounting is conserved
+    - Covered by the tests of [dsql-healthy-connections](../dsql-healthy-connections/tasks.md) for its Properties 9, 20, 21 and 23, over the same
+      reservoir and class admission the embedded engine runs.
+    - _Requirements: 6.2, 6.5, 6.6, 6.13–6.18, 13.10–13.11_
   - [x] 9.6 Add focused embedded-reservoir tests
     - Prove no DynamoDB object is constructed, all connection classes remain bounded,
       warmup uses the remaining startup deadline, bad connections release slots, leak

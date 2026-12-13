@@ -3,11 +3,17 @@
 //! Distinct from `tokeira_controller::ControllerConfig` which holds library-level
 //! placement parameters. This struct owns the full process lifecycle config
 //! including DSQL connection details, listen addresses, and loop intervals.
+//!
+//! The controller no longer budgets DSQL connections: the engine manages them
+//! itself. The four keys that configured the budget still parse, so an older
+//! file keeps loading under `deny_unknown_fields`; nothing reads them, no value
+//! is refused, and the process warns once for each one set
+//! ([`ControllerProcessConfig::retired_settings`]).
 
 use serde::Deserialize;
 
 /// Top-level process configuration loaded from TOML.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ControllerProcessConfig {
     pub dsql_endpoint: String,
@@ -19,13 +25,16 @@ pub(crate) struct ControllerProcessConfig {
     pub metrics_addr: String,
     #[serde(default = "default_placement_interval_secs")]
     pub placement_interval_secs: u64,
-    #[serde(default = "default_budget_interval_secs")]
-    pub budget_interval_secs: u64,
+    /// Retired; was the period of the connection-budget loop.
+    #[serde(default)]
+    pub budget_interval_secs: Option<u64>,
     pub cluster_name: String,
-    #[serde(default = "default_dsql_connection_rate_budget")]
-    pub dsql_connection_rate_budget: f64,
-    #[serde(default = "default_dsql_connection_capacity_budget")]
-    pub dsql_connection_capacity_budget: u64,
+    /// Retired; was the cluster's connection rate divided among nodes.
+    #[serde(default)]
+    pub dsql_connection_rate_budget: Option<f64>,
+    /// Retired; was the cluster's connection count divided among nodes.
+    #[serde(default)]
+    pub dsql_connection_capacity_budget: Option<u64>,
     #[serde(default)]
     pub placement: PlacementTable,
     #[serde(default)]
@@ -33,7 +42,7 @@ pub(crate) struct ControllerProcessConfig {
 }
 
 /// Nested `[placement]` table with topology parameters.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlacementTable {
     #[serde(default = "default_bundle_count")]
@@ -58,7 +67,7 @@ impl Default for PlacementTable {
 }
 
 /// Nested `[membership]` table with timing parameters.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MembershipTable {
     #[serde(default = "default_heartbeat_interval_secs")]
@@ -67,8 +76,9 @@ pub(crate) struct MembershipTable {
     pub grace_interval_secs: u64,
     #[serde(default = "default_snapshot_publish_interval_secs")]
     pub snapshot_publish_interval_secs: u64,
-    #[serde(default = "default_budget_directive_validity_secs")]
-    pub budget_directive_validity_secs: u64,
+    /// Retired; was how long a connection-budget directive stayed valid.
+    #[serde(default)]
+    pub budget_directive_validity_secs: Option<u64>,
 }
 
 impl Default for MembershipTable {
@@ -77,12 +87,40 @@ impl Default for MembershipTable {
             heartbeat_interval_secs: default_heartbeat_interval_secs(),
             grace_interval_secs: default_grace_interval_secs(),
             snapshot_publish_interval_secs: default_snapshot_publish_interval_secs(),
-            budget_directive_validity_secs: default_budget_directive_validity_secs(),
+            budget_directive_validity_secs: None,
         }
     }
 }
 
 impl ControllerProcessConfig {
+    /// The retired keys this configuration sets, by full dotted path, in
+    /// declaration order: one entry per key, none for a key left out.
+    ///
+    /// Pure, so a load can be checked without a log capture. `main` passes the
+    /// result to `tokeira_config::warn_retired_settings` once, after the
+    /// tracing subscriber is installed: the configuration loads before logging
+    /// exists, so a warning raised while parsing would be lost.
+    pub(crate) fn retired_settings(&self) -> Vec<&'static str> {
+        [
+            ("budget_interval_secs", self.budget_interval_secs.is_some()),
+            (
+                "dsql_connection_rate_budget",
+                self.dsql_connection_rate_budget.is_some(),
+            ),
+            (
+                "dsql_connection_capacity_budget",
+                self.dsql_connection_capacity_budget.is_some(),
+            ),
+            (
+                "membership.budget_directive_validity_secs",
+                self.membership.budget_directive_validity_secs.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
+
     /// Fail-fast validation. Called immediately after TOML deserialization.
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if self.dsql_endpoint.is_empty() {
@@ -110,11 +148,6 @@ impl ControllerProcessConfig {
             partition_count: self.placement.partition_count,
             shard_count: self.placement.shard_count,
             hash_version: self.placement.hash_version,
-            budget_directive_validity: time::Duration::seconds(
-                self.membership.budget_directive_validity_secs as i64,
-            ),
-            dsql_connection_rate_budget: self.dsql_connection_rate_budget,
-            dsql_connection_capacity_budget: self.dsql_connection_capacity_budget,
         }
     }
 }
@@ -135,18 +168,6 @@ fn default_metrics_addr() -> String {
 
 fn default_placement_interval_secs() -> u64 {
     5
-}
-
-fn default_budget_interval_secs() -> u64 {
-    10
-}
-
-fn default_dsql_connection_rate_budget() -> f64 {
-    100.0
-}
-
-fn default_dsql_connection_capacity_budget() -> u64 {
-    10_000
 }
 
 fn default_bundle_count() -> u32 {
@@ -177,10 +198,6 @@ fn default_snapshot_publish_interval_secs() -> u64 {
     5
 }
 
-fn default_budget_directive_validity_secs() -> u64 {
-    60
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,9 +216,6 @@ mod tests {
         assert_eq!(config.grpc_listen_addr, "0.0.0.0:9091");
         assert_eq!(config.metrics_addr, "0.0.0.0:9090");
         assert_eq!(config.placement_interval_secs, 5);
-        assert_eq!(config.budget_interval_secs, 10);
-        assert_eq!(config.dsql_connection_rate_budget, 100.0);
-        assert_eq!(config.dsql_connection_capacity_budget, 10_000);
         assert_eq!(config.placement.bundle_count, 64);
         assert_eq!(config.placement.partition_count, 1024);
         assert_eq!(config.placement.shard_count, 64);
@@ -209,9 +223,72 @@ mod tests {
         assert_eq!(config.membership.heartbeat_interval_secs, 5);
         assert_eq!(config.membership.grace_interval_secs, 30);
         assert_eq!(config.membership.snapshot_publish_interval_secs, 5);
-        assert_eq!(config.membership.budget_directive_validity_secs, 60);
+        assert!(config.retired_settings().is_empty());
 
         config.validate().unwrap();
+    }
+
+    // Settings have no effect, for the controller: every subset of the retired
+    // keys, at zero, negative and ordinary values, loads, changes nothing else,
+    // and is named once among the warnings.
+    #[test]
+    fn retired_keys_load_change_nothing_and_are_named_once() {
+        const BASE: &str = "dsql_endpoint = 'test.invalid'\ncluster_name = 'test'\n\
+                            placement_interval_secs = 7\n";
+        let without: ControllerProcessConfig = toml::from_str(BASE).unwrap();
+        without.validate().unwrap();
+
+        for values in [["0", "-1.5", "0", "0"], ["10", "100.0", "10000", "60"]] {
+            let retired = [
+                ("budget_interval_secs", values[0]),
+                ("dsql_connection_rate_budget", values[1]),
+                ("dsql_connection_capacity_budget", values[2]),
+                ("membership.budget_directive_validity_secs", values[3]),
+            ];
+            for subset in 0u8..16 {
+                let set = retired
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| subset & (1 << index) != 0)
+                    .map(|(_, entry)| *entry)
+                    .collect::<Vec<_>>();
+                let mut document = BASE.to_owned();
+                let mut membership = String::from("[membership]\n");
+                for (key, value) in &set {
+                    match key.strip_prefix("membership.") {
+                        Some(key) => membership.push_str(&format!("{key} = {value}\n")),
+                        None => document.push_str(&format!("{key} = {value}\n")),
+                    }
+                }
+                document.push_str(&membership);
+
+                let config: ControllerProcessConfig = toml::from_str(&document)
+                    .unwrap_or_else(|error| panic!("{document} must load: {error}"));
+                config
+                    .validate()
+                    .unwrap_or_else(|error| panic!("{document} must validate: {error}"));
+                assert_eq!(
+                    config.retired_settings(),
+                    set.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                    "{document}"
+                );
+                assert_eq!(
+                    config.to_controller_config(),
+                    without.to_controller_config()
+                );
+                let cleared = ControllerProcessConfig {
+                    budget_interval_secs: None,
+                    dsql_connection_rate_budget: None,
+                    dsql_connection_capacity_budget: None,
+                    membership: MembershipTable {
+                        budget_directive_validity_secs: None,
+                        ..config.membership.clone()
+                    },
+                    ..config
+                };
+                assert_eq!(cleared, without, "{document}");
+            }
+        }
     }
 
     #[test]

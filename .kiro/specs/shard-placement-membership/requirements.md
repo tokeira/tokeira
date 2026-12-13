@@ -2,7 +2,7 @@
 
 ## Introduction
 
-This document captures the requirements for implementing the shard placement and membership system — the foundation for multi-node Tokeira deployments. Currently Tokeira runs single-node with in-memory shard ownership. This spec introduces distributed shard assignment via a placement controller, runtime membership streams, routing snapshot distribution, edge routing caches, a node drain protocol for safe scale-in, and controller-coordinated DSQL connection budget allocation.
+This document captures the requirements for implementing the shard placement and membership system — the foundation for multi-node Tokeira deployments. Currently Tokeira runs single-node with in-memory shard ownership. This spec introduces distributed shard assignment via a placement controller, runtime membership streams, routing snapshot distribution, edge routing caches, and a node drain protocol for safe scale-in. The controller does not budget DSQL connections: the fleet's connection ledger decides how many each node holds ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md)).
 
 The authoritative architecture documents are [035-placement-and-membership](../../../docs/architecture/035-placement-and-membership.md), [037-dynamic-placement](../../../docs/architecture/037-dynamic-placement.md), [045-autoscaling-on-ecs-ec2](../../../docs/architecture/045-autoscaling-on-ecs-ec2.md), and [090-failover-and-recovery](../../../docs/architecture/090-failover-and-recovery.md).
 
@@ -45,7 +45,7 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 - **Placement_Controller**: Internal service that receives runtime heartbeats, observes DSQL lease state, computes desired bundle and queue-partition placement, and publishes routing snapshots. Runs as a small REPLICA ECS service. Multiple instances run active-active — no leader election required.
 - **Runtime_Node**: A Tokeira runtime process that owns zero or more lease bundles, hosts lanes and run actors, and commits authoritative transitions to DSQL.
 - **Edge_Node**: A Tokeira edge process that routes incoming API requests to the correct runtime node using a locally cached routing map.
-- **Membership_Stream**: A long-lived bidirectional gRPC stream between a runtime node and the placement controller, carrying registration, heartbeat data (node identity, pressure metrics, drain state), and controller directives (placement directives, connection budgets, drain commands).
+- **Membership_Stream**: A long-lived bidirectional gRPC stream between a runtime node and the placement controller, carrying registration, heartbeat data (node identity, pressure metrics, drain state), and controller directives (placement directives, drain commands).
 - **Bundle**: The authoritative ownership unit. A bundle groups many queue partitions and workflow executions under a single DSQL lease row. Bundles keep routing fine-grained while keeping the authoritative lease set small.
 - **Bundle_Epoch**: Monotonically increasing fence token for bundle ownership. Owner changes bump the epoch; renewals keep the same epoch. Every mutating workflow commit validates the expected bundle_id and epoch.
 - **Queue_Partition**: A placement unit derived from `hash(placement_key) mod N`. Queue partitions are the main unit of dynamic placement — finer-grained than bundles. A queue partition is always scoped to a queue family — the full key is `QueuePartitionKey { namespace_id, task_queue, task_kind, partition }`. For this spec (MVP), queue-home always coincides with bundle ownership via `bundle_for_partition`. Independent queue-partition placement is deferred to 037-dynamic-placement.
@@ -80,7 +80,7 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 2. ALL Placement_Controller instances SHALL be able to serve full routing snapshots, since the computation is deterministic from the same DSQL lease state.
 3. THE Placement_Controller SHALL NOT use leader election or a control lease for computing or publishing placement.
 4. WHEN mutating the generation counter, THE Placement_Controller SHALL use a DSQL CAS operation scoped to the singleton row (`UPDATE ... WHERE id = 1 AND generation = $expected RETURNING generation`) so that only one controller succeeds per increment.
-5. THE Placement_Controller SHALL use a narrow CAS-protected budget allocation row in DSQL for connection budget distribution, not broad controller leadership.
+5. THE Placement_Controller SHALL NOT budget DSQL connections, so it needs no controller leadership for them ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5).
 6. WHEN multiple controllers attempt to advance the generation counter simultaneously, exactly one SHALL succeed and the others SHALL retry with the new base generation.
 
 ### Requirement 1.2: Controller gRPC Service
@@ -146,7 +146,7 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 1. THE heartbeat message SHALL include the Runtime_Node's current owned bundle count and list of owned bundle IDs.
 2. THE heartbeat message SHALL include queue pressure metrics: runnable transitions queued per lane, backlog depth.
 3. THE heartbeat message SHALL include per-lane pressure metrics via a repeated `LanePressure` field containing: lane identifier, runnable depth, active actor count, and utilization ratio.
-4. THE heartbeat message SHALL include DSQL connection-budget headroom: available connections, reported as the reservoir's warm ready count, and connection creation-rate headroom, reported as zero on the distributed path because the creation rate is enforced by the cluster-shared token bucket and a node cannot measure its own share of it.
+4. THE heartbeat message SHALL include DSQL connection-budget headroom: available connections, reported as the reservoir's warm ready count, and connection creation-rate headroom, reported as zero on the distributed path because the creation rate is enforced by the fleet's connection ledger and a node cannot measure its own share of it.
 5. THE heartbeat message SHALL include the Runtime_Node's current Drain_State (active, draining, or safe-to-terminate).
 
 ### Requirement 2.3: Stream Drop Handling
@@ -252,16 +252,16 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 2. THE RoutingDelta SHALL carry `base_generation` and `generation` fields so that subscribers can validate delta ordering.
 3. IF a CAS increment fails (another controller advanced the generation), THE controller SHALL re-read the current generation and retry.
 
-### Requirement 4.3a: Generation and Budget Storage Surface
+### Requirement 4.3a: Generation Storage Surface
 
-**User Story:** As a Tokeira developer, I want DSQL migration files and a repository API for the `routing_generation` and `budget_allocation` tables, so that the generation counter and budget allocation have a concrete storage implementation.
+**User Story:** As a Tokeira developer, I want DSQL migration files and a repository API for the `routing_generation` table, so that the generation counter has a concrete storage implementation.
 
 #### Acceptance Criteria
 
 1. THE `routing_generation` table SHALL be created by a dedicated migration file (one SQL statement per file per DSQL convention).
-2. THE `budget_allocation` table SHALL be created by a dedicated migration file. Each table SHALL have a separate seed migration file that inserts the singleton row.
+2. THE `budget_allocation` table and its seed SHALL stay in the schema, whose migrations are forward-only, and nothing SHALL write them: the controller does not budget connections ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5). Each table SHALL have a separate seed migration file that inserts the singleton row.
 3. THE `LeaseRepository` trait (or a new `ControlRepository` trait) SHALL expose `advance_generation(expected: GenerationCounter) -> Result<GenerationAdvanceResult>` and `current_generation() -> Result<GenerationCounter>` methods.
-4. THE `LeaseRepository` trait (or `ControlRepository`) SHALL expose `allocate_budget(expected_version: u64, allocator_id: Uuid, rate_budget: f64, capacity_budget: u64) -> Result<BudgetAllocationResult>` with CAS protection on a `version` column. Competing controllers race on the version — exactly one succeeds per allocation cycle.
+4. THE `ControlRepository` SHALL NOT expose a connection budget allocation ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5).
 5. THE `InMemoryStore` SHALL implement these methods for testing.
 6. THE `DsqlRunRepository` SHALL implement these methods against the DSQL tables.
 
@@ -406,7 +406,7 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 4. WHEN a `MarkNodeDraining` request is accepted, THE Placement_Controller SHALL send a `DrainDirective` on the node's Membership_Stream, releasing its membership lock before awaiting stream capacity so a slow runtime cannot stall heartbeat processing for the rest of the controller.
 5. WHEN a `MarkNodeDraining` request names a node the Placement_Controller has no membership record of, THE Placement_Controller SHALL reject it with `accepted = false` and send nothing.
 6. WHEN a `MarkNodeDraining` request repeats for a node already draining, THE Placement_Controller SHALL accept it and SHALL NOT demote a recorded `SAFE_TO_TERMINATE` to `DRAINING`.
-7. WHEN a node under drain reopens its Membership_Stream, THE Placement_Controller SHALL keep it in `DRAINING`, exclude it from placement and budget allocation, and send the `DrainDirective` again in place of the placement and budget baseline (drain is level-triggered).
+7. WHEN a node under drain reopens its Membership_Stream, THE Placement_Controller SHALL keep it in `DRAINING`, exclude it from placement, and send the `DrainDirective` again in place of the placement baseline (drain is level-triggered).
 8. WHILE a node is under controller-initiated drain, THE Placement_Controller SHALL treat an `ACTIVE` heartbeat as the directive not yet applied and SHALL keep the node's recorded drain state `DRAINING`; `DRAINING` and `SAFE_TO_TERMINATE` heartbeats SHALL be recorded as reported.
 9. WHEN the Placement_Controller receives a `DescribeNodeDrain` request, THE Placement_Controller SHALL return `known = false` for a node it has no record of, `ACTIVE` for a registered node that is not draining, and otherwise the drain state last recorded for the node, without changing any state.
 
@@ -441,43 +441,47 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 
 ---
 
-## Feature 9: Connection Budget Allocation
+## Feature 9: Connection Budgets
 
-### Requirement 9.1: Controller-Coordinated Connection Budget with Expiry
+The controller does not budget DSQL connections. The fleet's connection ledger admits every new connection and
+decides how many each node holds, and each node's own process limits bound it ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md)).
 
-**User Story:** As a Tokeira developer, I want the controller to distribute DSQL connection budget shares to runtime nodes with expiry, so that multi-node deployments respect the cluster-wide connection rate limit (100/sec sustained) and connection limit (10,000 default), and a node whose share has gone stale keeps working within it.
+### Requirement 9.1: The Controller Sends No Connection Budget
 
-#### Acceptance Criteria
-
-1. THE Placement_Controller SHALL compute a per-node connection rate share as `cluster_connection_rate / active_node_count` and a per-node connection capacity share as `cluster_connection_budget / active_node_count`.
-2. WHEN a Runtime_Node joins or leaves the active membership, THE Placement_Controller SHALL recompute and redistribute connection budget shares to all active nodes.
-3. THE Placement_Controller SHALL send connection budget shares to each Runtime_Node via a `ConnectionBudgetDirective` on the Membership_Stream.
-4. THE `ConnectionBudgetDirective` SHALL carry `rate_per_second: f64`, `capacity: u64`, `max_reservoir_size: u32`, and `valid_until: Timestamp` fields.
-5. WHEN the `valid_until` timestamp passes without a new directive, THE Runtime_Node SHALL keep applying its last share and SHALL log a warning that the share is stale.
-6. WHEN there are zero active nodes, THE Placement_Controller SHALL handle the edge case without division by zero.
-7. WHEN distributing remainder capacity, THE Placement_Controller SHALL distribute deterministically by sorted Incarnation_Id.
-
-### Requirement 9.2: Runtime Connection Budget Application
-
-**User Story:** As a Tokeira developer, I want each runtime node to apply the controller-assigned connection budget to its reservoir and its fallback rate limiter, so that the cluster-wide limits are respected across all nodes.
+**User Story:** As a Tokeira developer, I want the controller to leave DSQL connections to the fleet's
+connection ledger, so that no share the controller computes can leave a node short of connections or take the
+fleet past DSQL's quotas.
 
 #### Acceptance Criteria
 
-1. WHEN a Runtime_Node receives a `ConnectionBudgetDirective`, THE Runtime_Node SHALL hand `rate_per_second` to the reservoir as the rate of its fallback limiter, which admits connection creations while the DynamoDB token bucket cannot be reached (DSQL reservoir redesign Requirement 7.9), and SHALL NOT write it to the DynamoDB token bucket: the shared item enforces the cluster's rate for every node, and a per-node share written there would replace the cluster rate with a fraction of it.
-2. WHEN a Runtime_Node receives a `ConnectionBudgetDirective`, THE Runtime_Node SHALL cap its reservoir target at `min(configured_target_ready, max_reservoir_size, capacity)`, floored at five (one connection for each operation class), through the connection director's `apply_connection_budget`, which reconfigures the reservoir's target and recomputes the class budgets from it. A directive never raises the target above the operator's configuration.
-3. IF the reservoir's live connections exceed the new cap, THE Runtime_Node SHALL proactively retire idle excess connections; connections checked out by in-flight work are not interrupted, and the reservoir retires them as they are returned until its live connections are within the cap.
-4. WHEN the Membership_Stream drops, THE Runtime_Node SHALL retain its last-known connection budget share, past its `valid_until`, until the next directive. A controller outage therefore leaves every node at the share it was last given, which together sum to no more than the cluster budget they were drawn from, rather than collapsing every node's connections and refilling them all at once when the controller returns.
-5. WHEN a Runtime_Node starts without a controller connection, THE Runtime_Node SHALL run its reservoir at the operator-configured `target_ready` until a directive arrives.
-6. WHERE the Runtime_Node runs on the in-memory store, THE Runtime_Node SHALL accept and discard connection budget directives: there is no reservoir to budget.
+1. THE Placement_Controller SHALL NOT compute or send connection budget shares ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5).
+2. THE `ConnectionBudgetDirective` message and the directive's `connection_budget` arm SHALL stay in the
+   protocol, never sent, so that a controller and a node of different versions still decode each other's
+   streams; their field numbers SHALL NOT be reused ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5).
 
-### Requirement 9.3: Connection Budget Configuration
+### Requirement 9.2: A Node Ignores a Connection Budget Directive
 
-**User Story:** As a Tokeira operator, I want the cluster-wide DSQL connection budget configurable in the controller config, so that the budget can be tuned for different DSQL cluster sizes.
+**User Story:** As a Tokeira developer, I want a node to ignore a connection budget directive from a controller
+of an earlier version, so that mixed versions during a rollout never cap a node's connections.
 
 #### Acceptance Criteria
 
-1. THE ControllerConfig SHALL include `dsql_connection_rate_budget` (default: 100, matching DSQL's sustained rate) and `dsql_connection_capacity_budget` (default: 10,000, matching DSQL's default connection limit).
-2. THE Placement_Controller SHALL use these values when computing per-node shares.
+1. WHEN a Runtime_Node receives a `ConnectionBudgetDirective`, THE Runtime_Node SHALL log it at debug level and
+   SHALL change nothing ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5).
+2. THE Runtime_Node's reservoir target SHALL come from the fleet's connection ledger and the process's own
+   limits ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirements 3 and 4).
+
+### Requirement 9.3: Retired Connection Budget Settings
+
+**User Story:** As a Tokeira operator, I want a controller configuration written for an earlier release to keep
+loading, so that upgrading the controller needs no configuration change.
+
+#### Acceptance Criteria
+
+1. WHEN the controller's configuration sets `dsql_connection_rate_budget`, `dsql_connection_capacity_budget`,
+   `budget_interval_secs` or `membership.budget_directive_validity_secs`, THE controller SHALL accept the
+   configuration, SHALL ignore the key, and SHALL log one warning that names the key as no longer used
+   ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.3).
 
 ### Requirement 9.4: Controller Advisory Connection Headroom
 
@@ -494,7 +498,7 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 
 ### Requirement 10.1: Controller Process Lifecycle
 
-**User Story:** As a Tokeira operator, I want a standalone `tokeira-controller` binary that loads configuration, connects to DSQL, starts the gRPC membership server, and runs the placement and budget allocation loops, so that I can deploy the controller as an independent ECS service.
+**User Story:** As a Tokeira operator, I want a standalone `tokeira-controller` binary that loads configuration, connects to DSQL, starts the gRPC membership server, and runs the placement loop, so that I can deploy the controller as an independent ECS service.
 
 #### Acceptance Criteria
 
@@ -503,7 +507,7 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 3. THE binary SHALL construct a DSQL connection from the config to obtain `LeaseRepository` and `ControlRepository` implementations.
 4. THE binary SHALL start a gRPC server on `grpc_listen_addr` serving the `PlacementController` service (bidirectional streaming for runtime membership, server-streaming for routing subscriptions, unary RPCs for refresh, nominate, mark-draining, and describe-drain).
 5. THE binary SHALL run the placement loop on `placement_interval`: scan DSQL lease state → compute routing snapshot → advance generation via CAS → publish to subscribed edges and runtimes.
-6. THE binary SHALL run the budget allocation loop on `budget_interval`: aggregate heartbeat data from live membership → compute per-node connection budgets → send `ConnectionBudgetDirective` over membership streams.
+6. THE binary SHALL NOT run a connection budget loop ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5).
 7. THE binary SHALL shut down gracefully on SIGTERM or ctrl-c: stop accepting new streams, drain active streams, allow in-flight RPCs to complete.
 8. THE binary SHALL install structured tracing (JSON or text format, configurable via `RUST_LOG` env filter).
 9. THE binary SHALL expose a Prometheus metrics endpoint on a configurable port (default `0.0.0.0:9090`) for scraping by the Alloy sidecar.
@@ -514,7 +518,7 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 
 #### Acceptance Criteria
 
-1. THE `ControllerConfig` SHALL include: `dsql_endpoint` (required), `dsql_region` (default: `us-east-1`), `grpc_listen_addr` (default: `0.0.0.0:7240`), `metrics_addr` (default: `0.0.0.0:9090`), `placement_interval_secs` (default: 5), `budget_interval_secs` (default: 10), `cluster_name` (required), `dsql_connection_rate_budget` (default: 100), `dsql_connection_capacity_budget` (default: 10000).
+1. THE `ControllerConfig` SHALL include: `dsql_endpoint` (required), `dsql_region` (default: `us-east-1`), `grpc_listen_addr` (default: `0.0.0.0:7240`), `metrics_addr` (default: `0.0.0.0:9090`), `placement_interval_secs` (default: 5), `cluster_name` (required). It SHALL accept `budget_interval_secs`, `dsql_connection_rate_budget` and `dsql_connection_capacity_budget`, and ignore them (Requirement 9.3).
 2. THE config SHALL use `serde(deny_unknown_fields)` to reject typos at parse time.
 3. THE config SHALL be loadable from a file path specified via `--config` CLI argument, defaulting to `controller.toml` in the working directory.
 
@@ -526,5 +530,5 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 
 1. THE controller binary SHALL be deployable as an ECS REPLICA service with multiple instances running active-active.
 2. ALL controller instances SHALL independently serve routing snapshots and membership streams — no instance is special.
-3. THE controller SHALL NOT hold any DSQL lease for its own operation (unlike the autoscaler which uses a shard lease for leader election). The only DSQL mutations are CAS on `routing_generation` and `budget_allocation` singleton rows.
+3. THE controller SHALL NOT hold any DSQL lease for its own operation (unlike the autoscaler which uses a shard lease for leader election). The only DSQL mutation is CAS on the `routing_generation` singleton row.
 4. THE controller SHALL expose a health check endpoint (gRPC health or HTTP `/health`) for ECS service health monitoring.

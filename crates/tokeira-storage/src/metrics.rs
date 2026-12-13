@@ -85,6 +85,11 @@ pub const DSQL_CONNECTION_ADMISSIONS_TOTAL: &str = "tokeira_dsql_connection_admi
 pub const DSQL_CONNECTION_REFUSALS_TOTAL: &str = "tokeira_dsql_connection_refusals_total";
 pub const DSQL_CONNECTION_PAUSES_TOTAL: &str = "tokeira_dsql_connection_pauses_total";
 pub const DSQL_CONNECTION_PROBES_TOTAL: &str = "tokeira_dsql_connection_probes_total";
+// One node's connections, named beside the fleet's (`DSQL_FLEET_*`).
+pub const DSQL_CONNECTIONS_FAIR_SHARE: &str = "tokeira_dsql_node_connection_fair_share";
+pub const DSQL_CONNECTIONS_ALLOCATION: &str = "tokeira_dsql_node_connection_allocation";
+pub const DSQL_CONNECTIONS_HELD: &str = "tokeira_dsql_node_connections_held";
+pub const DSQL_CONNECTIONS_IN_USE: &str = "tokeira_dsql_node_connections_in_use";
 
 /// Committed pages of stopped-cluster outbound preparation.
 pub const OUTBOUND_UPGRADE_PAGES_TOTAL: &str = "tokeira_storage_outbound_upgrade_pages_total";
@@ -122,6 +127,10 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (DSQL_CONNECTION_REFUSALS_TOTAL, MetricType::Counter),
     (DSQL_CONNECTION_PAUSES_TOTAL, MetricType::Counter),
     (DSQL_CONNECTION_PROBES_TOTAL, MetricType::Counter),
+    (DSQL_CONNECTIONS_FAIR_SHARE, MetricType::Gauge),
+    (DSQL_CONNECTIONS_ALLOCATION, MetricType::Gauge),
+    (DSQL_CONNECTIONS_HELD, MetricType::Gauge),
+    (DSQL_CONNECTIONS_IN_USE, MetricType::Gauge),
     (DSQL_POOL_CLASS_BUDGET_TOTAL, MetricType::Gauge),
     (DSQL_POOL_CLASS_IN_USE, MetricType::Gauge),
     (DSQL_POOL_CLASS_WAITERS, MetricType::Gauge),
@@ -313,6 +322,41 @@ pub fn record_dsql_connection_ledger(gauges: DsqlLedgerGauges<'_>) {
     });
 }
 
+/// What one node holds of the fleet's connections to one DSQL endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DsqlNodeGauges<'a> {
+    pub endpoint: &'a str,
+    pub fair_share: u32,
+    pub allocation: u32,
+    pub held: usize,
+    pub in_use: usize,
+    /// The process limit that bounds what the node may hold, `open_files` or
+    /// `memory`, or `none`.
+    pub limited_by: &'static str,
+}
+
+/// Every value of the held gauge's `limited_by` label. The series of the
+/// limits not binding read zero, so the node's held count is their sum.
+const DSQL_HELD_LIMITS: [&str; 3] = ["open_files", "memory", "none"];
+
+pub fn record_dsql_node_connections(gauges: DsqlNodeGauges<'_>) {
+    let endpoint = gauges.endpoint.to_owned();
+    gauge!(DSQL_CONNECTIONS_FAIR_SHARE, "endpoint" => endpoint.clone())
+        .set(f64::from(gauges.fair_share));
+    gauge!(DSQL_CONNECTIONS_ALLOCATION, "endpoint" => endpoint.clone())
+        .set(f64::from(gauges.allocation));
+    for limit in DSQL_HELD_LIMITS {
+        let value = if limit == gauges.limited_by {
+            gauges.held as f64
+        } else {
+            0.0
+        };
+        gauge!(DSQL_CONNECTIONS_HELD, "endpoint" => endpoint.clone(), "limited_by" => limit)
+            .set(value);
+    }
+    gauge!(DSQL_CONNECTIONS_IN_USE, "endpoint" => endpoint).set(gauges.in_use as f64);
+}
+
 /// One new connection the ledger admitted, by why it was asked for.
 pub fn record_dsql_connection_admission(endpoint: &str, priority: &'static str) {
     counter!(DSQL_CONNECTION_ADMISSIONS_TOTAL, "endpoint" => endpoint.to_owned(), "priority" => priority)
@@ -336,15 +380,17 @@ pub fn record_dsql_connection_probe(endpoint: &str, outcome: &'static str) {
         .increment(1);
 }
 
-pub fn record_dsql_pool_class_budget(
+/// One class's admission: the connections held in reserve for it, those it
+/// has in use, and its callers waiting, recorded together on one label set.
+/// The reserve keeps the gauge name `tokeira_dsql_pool_class_budget_total`,
+/// which dashboards already read.
+pub fn record_dsql_pool_class_admission(
     class: DbClassLabel,
-    total: usize,
+    reserve: usize,
     in_use: usize,
     waiters: usize,
 ) {
-    // Class-budget metrics are recorded together so operators can compare
-    // configured permits, live usage, and wait pressure on the same label set.
-    gauge!(DSQL_POOL_CLASS_BUDGET_TOTAL, "class" => class.as_str()).set(total as f64);
+    gauge!(DSQL_POOL_CLASS_BUDGET_TOTAL, "class" => class.as_str()).set(reserve as f64);
     gauge!(DSQL_POOL_CLASS_IN_USE, "class" => class.as_str()).set(in_use as f64);
     gauge!(DSQL_POOL_CLASS_WAITERS, "class" => class.as_str()).set(waiters as f64);
 }
@@ -613,7 +659,7 @@ mod tests {
             record_dsql_pool_connection_retired("expired");
             record_dsql_pool_connection_returned();
             record_dsql_pool_rate_limiter(4.0, 100.0);
-            record_dsql_pool_class_budget(DbClassLabel::Commit, 5, 1, 0);
+            record_dsql_pool_class_admission(DbClassLabel::Commit, 5, 1, 0);
             increment_dsql_pool_waiting(DbClassLabel::Commit);
             decrement_dsql_pool_waiting(DbClassLabel::Commit);
             record_dsql_class_permit_wait_duration(
@@ -730,6 +776,14 @@ mod tests {
                 learned_burst: 900,
                 reachable: true,
             });
+            record_dsql_node_connections(DsqlNodeGauges {
+                endpoint: "cluster.dsql.example.on.aws",
+                fair_share: 90,
+                allocation: 90,
+                held: 89,
+                in_use: 12,
+                limited_by: "none",
+            });
             record_dsql_connection_admission("cluster.dsql.example.on.aws", "needed");
             record_dsql_connection_refusal("cluster.dsql.example.on.aws", "53400");
             record_dsql_connection_pause("cluster.dsql.example.on.aws");
@@ -786,6 +840,10 @@ mod tests {
             DSQL_CONNECTION_REFUSALS_TOTAL,
             DSQL_CONNECTION_PAUSES_TOTAL,
             DSQL_CONNECTION_PROBES_TOTAL,
+            DSQL_CONNECTIONS_FAIR_SHARE,
+            DSQL_CONNECTIONS_ALLOCATION,
+            DSQL_CONNECTIONS_HELD,
+            DSQL_CONNECTIONS_IN_USE,
         ] {
             assert!(snapshot.contains_key(name), "{name} recorded");
         }

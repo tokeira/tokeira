@@ -263,7 +263,7 @@ proptest! {
             let now = fixture.runtime.clock.now();
             match race {
                 0 => { assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Started(_))); },
-                1 => { fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap(); },
+                1 => { fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { pause_request_id: String::new(), target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap(); },
                 2 => { fixture.runtime.pause_workflow(fixture.execution(), PauseWorkflowRequest { identity: "control".into(), reason: "pause".into(), request: request_context(now), now }).await.unwrap(); },
                 _ => { fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap(); },
             }
@@ -330,7 +330,7 @@ proptest! {
                     fixture.runtime.unpause_workflow(fixture.execution(), UnpauseWorkflowRequest { identity: "control".into(), reason: "resume".into(), request: request_context(now), now }).await.unwrap();
                 },
                 1 => {
-                    fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap();
+                    fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { pause_request_id: String::new(), target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap();
                     prop_assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Suppressed));
                     fixture.runtime.unpause_activities(before.run_key, UnpauseActivitiesRequest { target: ActivityControlTarget::All, reset_attempts: false, reset_heartbeat: false, jitter: None, request: request_context(now), now }).await.unwrap();
                     prop_assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Stale));
@@ -463,7 +463,7 @@ proptest! {
             let fixture = Fixture::new(data, true, running, false).await;
             let now = fixture.runtime.clock.now();
             if !running {
-                fixture.runtime.pause_activities(fixture.start.run_key, PauseActivityRequest { target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap();
+                fixture.runtime.pause_activities(fixture.start.run_key, PauseActivityRequest { pause_request_id: String::new(), target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap();
             }
             fixture.runtime.activity_broker.remove_run(fixture.start.run_key).await;
             fixture.runtime.reset_activities(fixture.start.run_key, ResetActivitiesRequest { target: ActivityControlTarget::All, reset_heartbeat, keep_paused: !running, jitter: None, restore_original_options: false, request: request_context(now), now }).await.unwrap();

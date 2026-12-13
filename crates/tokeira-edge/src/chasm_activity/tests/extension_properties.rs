@@ -11,7 +11,8 @@ use tokeira_runtime::chasm::{
 
 #[test]
 fn untargeted_task_token_preserves_v1_31_bytes() {
-    let bytes = ActivityTaskToken::encode("a", "b", "c", 2, 7, None).unwrap();
+    let key = ExecutionKey::new("a", "b", "c");
+    let bytes = ActivityTaskToken::encode(&key, 2, 0, 7, None);
     assert_eq!(
         bytes,
         b"\x0a\x01a\x1a\x01c\x28\x02\x32\x01b\x72\x0b\x0a\x01a\x12\x01b\x1a\x01c\x20\x07"
@@ -23,7 +24,7 @@ fn untargeted_task_token_preserves_v1_31_bytes() {
             .is_none()
     );
     let version = target(Some(2));
-    let targeted = ActivityTaskToken::encode("a", "b", "c", 2, 7, version.clone()).unwrap();
+    let targeted = ActivityTaskToken::encode(&key, 2, 0, 7, version.clone());
     assert!(targeted.starts_with(&bytes));
     assert_eq!(
         ActivityTaskToken::decode(&targeted).unwrap().version_target,

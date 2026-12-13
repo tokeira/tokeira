@@ -1332,6 +1332,46 @@ and `RespondNexusTaskFailed`
    of commands targeting other namespaces is separate
    (`common/authorization/interceptor.go:179-182,362-413 @ v1.32.0`).
 
+### Requirement 26: The cause of an oversized failure gets the full limit
+
+**User Story:** As a worker author, I want to see the same failure text that
+Temporal keeps, so I can diagnose a failed attempt from its recorded cause.
+
+#### Acceptance Criteria
+
+1. WHEN a workflow or standalone activity retries, THE runtime SHALL keep the
+   failure unchanged if its protobuf encoding is at most 4 KiB. Above 4 KiB it
+   SHALL store a server failure with message `Failure exceeds size limit.` and
+   `non_retryable` false. Its cause gets all 4 KiB. For example, a failure
+   containing only a 4,097-byte ASCII message keeps the first 4,096 bytes of
+   that message in the cause. The server failure adds its own bytes
+   (`service/history/workflow/mutable_state_impl.go:7111-7131`,
+   `chasm/lib/activity/activity.go:1374-1378,1396-1410`,
+   `common/dynamicconfig/constants.go:457-466` and `common/util.go:101 @ v1.32.0`).
+2. WHEN a worker reports a workflow task or activity task failure, by token or
+   by activity ID where supported, THE edge SHALL leave a failure of at most
+   2 MiB unchanged. Above 2 MiB it SHALL use the same server message with
+   `non_retryable` true and give the cause the full 512 KiB warning limit.
+   For example, an application failure of type `Boom` with only a 3 MiB ASCII
+   message keeps 524,272 message bytes in its cause
+   (`service/frontend/workflow_handler.go:1285-1302,1859-1860,1884-1900,1985-1986,2010-2026`,
+   `common/util.go:604-633` and `common/dynamicconfig/constants.go:387-396 @ v1.32.0`).
+3. WHEN forming the cause, THE server SHALL keep application or server
+   information with its `non_retryable` flag. It takes the application type
+   first, then charges eight bytes for application information or four for
+   server information. It takes the source, message and stack trace in order.
+   Each string keeps the longest UTF-8 prefix that fits the remaining bytes.
+   A nonempty prefix costs its byte length plus four. An empty prefix costs
+   nothing. Zero or fewer bytes yield empty text. All other fields except the
+   nested cause are dropped. For example, with two bytes left, a source of
+   `😀` leaves both bytes for a message of `héllo`, which keeps `h`
+   (`common/failure/failure.go:57-85` and `common/util/strings.go:9-19 @ v1.32.0`).
+4. WHEN more than four bytes remain and a nested cause exists, THE server
+   SHALL give it the remainder minus four and apply the same rule, down to
+   twenty causes below the original failure. Four bytes leave no cause.
+   Five bytes keep the cause with one byte for its text, even if it keeps
+   no fields (`common/failure/failure.go:48-55,86-90 @ v1.32.0`).
+
 ## Iteration and Feedback Notes
 
 - Replays on 2026-09-15 against the campaign head reproduced the baseline exactly for

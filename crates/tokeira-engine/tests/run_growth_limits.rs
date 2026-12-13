@@ -10,7 +10,8 @@
 //! v1.31.0`). A workflow task's completion over the 4 MiB history batch
 //! terminates the run the same way, with the error as details
 //! (`service/history/api/respondworkflowtaskcompleted/api.go:645-674 @
-//! v1.31.0`). A retried activity's failure is stored cut to 4 KiB.
+//! v1.31.0`). A retry gives an oversized failure's cause all 4 KiB
+//! (`service/history/workflow/mutable_state_impl.go:7111-7131 @ v1.32.0`).
 
 #[path = "support/limits_engine.rs"]
 mod limits_engine;
@@ -547,10 +548,8 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
     Ok(())
 }
 
-/// A failure over 4 KiB that the activity retries after is stored as a server
-/// failure whose cause is the worker's failure cut to 4 KiB.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_retried_activity_s_failure_is_stored_cut_to_the_limit() -> Result<()> {
+async fn a_retried_activity_gives_its_failure_cause_the_full_limit() -> Result<()> {
     let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "activity-failure";
@@ -611,13 +610,10 @@ async fn a_retried_activity_s_failure_is_stored_cut_to_the_limit() -> Result<()>
         stored.failure_info
     );
     let cause = stored.cause.context("cause")?;
-    ensure!(
-        cause.message.len() < failure.message.len()
-            && cause.message.len() <= STORED_FAILURE_LIMIT
-            && failure.message.starts_with(&cause.message),
-        "cause of {} bytes",
-        cause.message.len()
-    );
+    // Only the nine-byte type, its overhead and the application information
+    // precede the message (common/failure/failure.go:57-85 @ v1.32.0).
+    assert_eq!(cause.failure_info, failure.failure_info);
+    assert_eq!(cause.message, "m".repeat(STORED_FAILURE_LIMIT - 9 - 4 - 8));
     engine.shutdown().await?;
     Ok(())
 }

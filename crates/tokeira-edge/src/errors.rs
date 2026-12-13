@@ -482,11 +482,18 @@ impl From<anyhow::Error> for EdgeError {
                     .into(),
             );
         }
-        if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::UnknownActivity(
-            activity,
-        ))) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        // The activity selectors share one pending-set refusal, including
+        // an empty all-selection (service/history/consts/const.go:47 @ v1.32.0).
+        if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::UnknownActivity(_))) =
+            value.downcast_ref::<tokeira_runtime::KernelRejected>()
         {
-            return Self::NotFound(format!("activity not found for ID: {activity}"));
+            return Self::NotFound("Can't find pending activity with such ID. Invalid activityID or activity already completed".into());
+        }
+        if let Some(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::ActivityAlreadyPaused,
+        )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::FailedPrecondition("activity is already paused".into());
         }
         if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::ResetConstraintViolation { reason },
@@ -494,12 +501,11 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::BadRequest(reason.clone());
         }
-        // A rejected activity-options patch (an unmergeable retry-policy subfield,
-        // or — under a rare race — a type/all match set that grew a member with no
-        // resolved original options) is a client-argument error, matching
-        // v1.31.0's `INVALID_ARGUMENT` for these cases, not an internal fault.
+        // History returns the validator's text without a workflow or activity
+        // prefix (service/history/api/updateactivityoptions/api.go:204-212 @ v1.32.0).
         if let Some(tokeira_runtime::KernelRejected(
-            tokeira_kernel::Reject::InvalidActivityOptions(reason),
+            tokeira_kernel::Reject::InvalidActivityRetryPolicy(reason)
+            | tokeira_kernel::Reject::InvalidActivityOptions(reason),
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
         {
             return Self::BadRequest(reason.clone());

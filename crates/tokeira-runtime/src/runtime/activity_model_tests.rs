@@ -194,24 +194,8 @@ async fn reschedule(
     }
     let before = f.state().await.activities[&f.token.activity_id].clone();
     let now = f.runtime.clock.now();
-    let p = RetryPolicy {
-        initial_interval: initial,
-        maximum_interval: maximum,
-        backoff_coefficient: coefficient,
-        ..policy()
-    };
-    let expected = model::next_scheduled_time(
-        &wire_policy(&p),
-        before.attempt as i32,
-        before
-            .current_attempt_scheduled_at
-            .unwrap()
-            .unix_timestamp_nanos(),
-        before
-            .last_attempt_complete_time
-            .map(|t| t.unix_timestamp_nanos()),
-    );
-    f.runtime
+    let update = f
+        .runtime
         .update_activity_options(
             f.token.run_key,
             UpdateActivitiesOptionsRequest {
@@ -233,8 +217,43 @@ async fn reschedule(
                 now,
             },
         )
-        .await
-        .unwrap();
+        .await;
+    if maximum.is_some_and(|cap| cap.is_positive() && cap < initial) {
+        // History rejects this pair before deriving a new schedule
+        // (service/history/api/updateactivityoptions/api.go:204-212,
+        // common/retrypolicy/retry_policy.go:123-125 @ v1.32.0).
+        let error = update.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::KernelRejected>(),
+            Some(crate::KernelRejected(
+                tokeira_kernel::Reject::InvalidActivityRetryPolicy(_)
+            ))
+        ));
+        assert_eq!(f.state().await.activities[&f.token.activity_id], before);
+        discovery_tests::stop(&f.runtime).await;
+        return;
+    }
+    update.unwrap();
+    // The schedule uses the validated policy, including the duration cap
+    // (common/primitives/timestamp/duration.go:10-12,82-85 @ v1.32.0).
+    let limit = Duration::days(100 * 365);
+    let p = RetryPolicy {
+        initial_interval: initial.min(limit),
+        maximum_interval: maximum.map(|d| d.min(limit)),
+        backoff_coefficient: coefficient,
+        ..policy()
+    };
+    let expected = model::next_scheduled_time(
+        &wire_policy(&p),
+        before.attempt as i32,
+        before
+            .current_attempt_scheduled_at
+            .unwrap()
+            .unix_timestamp_nanos(),
+        before
+            .last_attempt_complete_time
+            .map(|t| t.unix_timestamp_nanos()),
+    );
     let actual = f.state().await.activities[&f.token.activity_id]
         .current_attempt_scheduled_at
         .unwrap()

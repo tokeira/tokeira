@@ -1017,6 +1017,10 @@ pub struct ActivityState {
     /// Pause metadata when the activity is individually
     /// paused.
     pub pause_info: Option<ActivityPauseInfo>,
+    /// Only the current pause owns this id. Storage keeps nonempty ids in
+    /// the run extension so positional activity records remain readable.
+    #[serde(skip)]
+    pub pause_request_id: String,
     /// Monotonic stamp incremented on pause/unpause/option
     /// changes to invalidate in-flight deliveries.
     pub stamp: u64,
@@ -2100,6 +2104,7 @@ pub(crate) mod tests {
         let activity = ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,

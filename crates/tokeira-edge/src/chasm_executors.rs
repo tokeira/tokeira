@@ -636,6 +636,9 @@ impl SideEffectExecutor for StartActivityExecutor {
                 self.max_id_length,
                 None,
                 StartActivity {
+                    links: Vec::new(),
+                    attach_links: false,
+                    attach_callbacks: false,
                     start_delay_nanos: None,
                     namespace_id: key.namespace_id.clone(),
                     activity_id: request.activity_id,

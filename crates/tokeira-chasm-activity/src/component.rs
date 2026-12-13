@@ -67,6 +67,49 @@ impl ActivityExecution {
             .unwrap_or(ActivityStatus::Unspecified)
     }
 
+    /// Append a validated start's links at most once. A retry of a committed
+    /// attachment succeeds even after close or a reduction in the limit
+    /// (chasm/lib/activity/activity.go:498-522 @ v1.32.0).
+    /// Returns false when the caller can discard the transaction.
+    pub fn attach_links(
+        &mut self,
+        request_id: &str,
+        links: &[Vec<u8>],
+        limit: i64,
+    ) -> Result<bool, ChasmError> {
+        let state = self.state.value_mut().ok_or_else(|| {
+            ChasmError::Internal("activity state node not materialized".to_owned())
+        })?;
+        if links.is_empty()
+            || state
+                .request_links
+                .iter()
+                .any(|entry| entry.request_id == request_id)
+        {
+            return Ok(false);
+        }
+        if state.status().is_terminal() {
+            return Err(ChasmError::FailedPrecondition(
+                "cannot attach links to a closed activity".to_owned(),
+            ));
+        }
+        let existing: usize = state
+            .request_links
+            .iter()
+            .map(|entry| entry.links.len())
+            .sum();
+        if (existing + links.len()) as i64 > limit {
+            return Err(ChasmError::FailedPrecondition(format!(
+                "cannot attach more than {limit} links to an activity ({existing} links already attached)"
+            )));
+        }
+        state.request_links.push(crate::state::RequestLinks {
+            request_id: request_id.to_owned(),
+            links: links.to_vec(),
+        });
+        Ok(true)
+    }
+
     /// Apply an [`ActivityEvent`] to the activity, scheduling resulting tasks via
     /// `ctx`. Delegates to the stamp-fenced [`statemachine::apply`]
     /// (Requirement 11.4–11.7).
@@ -277,6 +320,22 @@ impl Library for ActivityLibrary {
 mod tests {
     use super::*;
     use tokeira_chasm::{Component as _, Registry};
+
+    #[test]
+    fn closed_execution_accepts_only_prior_link_requests() {
+        let mut execution = ActivityExecution::new(ActivityState::default());
+        let links = [vec![1], vec![1]];
+        assert!(execution.attach_links("first", &links, 2).unwrap());
+        assert!(execution.attach_links("second", &links, 2).is_err());
+        let mut state = execution.activity_state().unwrap().clone();
+        state.set_status(ActivityStatus::Completed);
+        let mut closed = ActivityExecution::new(state.clone());
+        assert!(!closed.attach_links("first", &links, 1).unwrap());
+        assert!(
+            matches!(closed.attach_links("second",&links,4), Err(ChasmError::FailedPrecondition(reason)) if reason == "cannot attach links to a closed activity")
+        );
+        assert_eq!(closed.activity_state(), Some(&state));
+    }
 
     #[test]
     fn registers_under_activity_archetype() {

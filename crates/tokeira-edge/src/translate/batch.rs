@@ -5,6 +5,7 @@
 //! of the runtime store.
 
 use proto_batch::{
+    batch_operation_reset_activities::Activity as BatchResetActivity,
     batch_operation_unpause_activities::Activity as BatchUnpauseActivity,
     batch_operation_update_activity_options::Activity as BatchUpdateActivity,
 };
@@ -536,10 +537,35 @@ pub fn start_batch_request_to_edge(
                 },
             )
         }
-        workflowservice::start_batch_operation_request::Operation::ResetActivitiesOperation(_) => {
-            return Err(BatchTranslateError::Unsupported(
-                "BatchOperationResetActivities",
-            ));
+        workflowservice::start_batch_operation_request::Operation::ResetActivitiesOperation(op) => {
+            // The batcher forwards a ResetActivity. That operation always resets
+            // attempts, irrespective of the batch's reset_attempts field
+            // (service/worker/batcher/activities.go:792-815 @ v1.32.0).
+            let target = match op.activity {
+                Some(BatchResetActivity::Type(kind)) if !kind.is_empty() => {
+                    tokeira_kernel::ActivityControlTarget::Type(kind)
+                }
+                Some(BatchResetActivity::MatchAll(true)) => {
+                    tokeira_kernel::ActivityControlTarget::All
+                }
+                None => return Err(refuse("must provide ActivityType or MatchAll")),
+                _ => {
+                    return Err(refuse(
+                        "Either activity type must be set, or match all should be set to true",
+                    ));
+                }
+            };
+            (
+                BatchOperationType::ResetActivity,
+                BatchOperationParams::ResetActivity {
+                    identity: op.identity,
+                    target,
+                    reset_heartbeat: op.reset_heartbeat,
+                    keep_paused: op.keep_paused,
+                    jitter: crate::grpc::translate::proto_duration_value(op.jitter.as_ref()),
+                    restore_original_options: op.restore_original_options,
+                },
+            )
         }
         workflowservice::start_batch_operation_request::Operation::UpdateActivityOptionsOperation(
             op,
@@ -577,6 +603,7 @@ pub fn start_batch_request_to_edge(
             let patch = crate::workflow_service::build_activity_options_patch(
                 target,
                 options.as_ref(),
+                crate::grpc::translate::retry_interval_checks(op.activity_options.as_ref(), &update_mask),
                 &update_mask,
                 op.restore_original,
                 // StartBatchOperation rejects restore_original combined with a
@@ -727,6 +754,7 @@ pub fn batch_operation_type_to_proto(value: BatchOperationType) -> enums::BatchO
             enums::BatchOperationType::UpdateWorkflowExecutionOptions
         }
         BatchOperationType::UnpauseActivity => enums::BatchOperationType::UnpauseActivity,
+        BatchOperationType::ResetActivity => enums::BatchOperationType::ResetActivity,
         BatchOperationType::UpdateActivityOptions => {
             enums::BatchOperationType::UpdateActivityOptions
         }
@@ -824,6 +852,64 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn batch_activity_selectors_reach_every_pending_activity() {
+        let params = |operation| {
+            start_batch_request_to_edge(workflowservice::StartBatchOperationRequest {
+                namespace: "default".into(),
+                job_id: "job".into(),
+                reason: "maintenance".into(),
+                visibility_query: "WorkflowId = 'wf'".into(),
+                operation: Some(operation),
+                ..Default::default()
+            })
+            .expect("valid batch")
+            .operation_params
+        };
+        assert!(matches!(
+            params(StartOperation::ResetActivitiesOperation(
+                proto_batch::BatchOperationResetActivities {
+                    activity: Some(BatchResetActivity::MatchAll(true)),
+                    reset_heartbeat: true,
+                    keep_paused: true,
+                    restore_original_options: true,
+                    ..Default::default()
+                }
+            )),
+            BatchOperationParams::ResetActivity {
+                target: tokeira_kernel::ActivityControlTarget::All,
+                reset_heartbeat: true,
+                keep_paused: true,
+                restore_original_options: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            params(StartOperation::UnpauseActivitiesOperation(
+                proto_batch::BatchOperationUnpauseActivities {
+                    activity: Some(BatchUnpauseActivity::MatchAll(true)),
+                    ..Default::default()
+                }
+            )),
+            BatchOperationParams::UnpauseActivity {
+                target: tokeira_kernel::ActivityControlTarget::All,
+                ..
+            }
+        ));
+        let update = params(StartOperation::UpdateActivityOptionsOperation(
+            proto_batch::BatchOperationUpdateActivityOptions {
+                activity: Some(BatchUpdateActivity::MatchAll(true)),
+                restore_original: true,
+                ..Default::default()
+            },
+        ));
+        assert!(matches!(
+            update,
+            BatchOperationParams::UpdateActivityOptions { patch, .. }
+                if matches!(patch.target, tokeira_kernel::ActivityControlTarget::All)
+        ));
+    }
+
     fn sample_snapshot(
         operation_type: BatchOperationType,
         state: BatchOperationState,
@@ -854,6 +940,7 @@ mod tests {
             Just(BatchOperationType::Reset),
             Just(BatchOperationType::UpdateWorkflowExecutionOptions),
             Just(BatchOperationType::UnpauseActivity),
+            Just(BatchOperationType::ResetActivity),
             Just(BatchOperationType::UpdateActivityOptions),
         ]
     }
@@ -921,6 +1008,7 @@ mod tests {
                     enums::BatchOperationType::UpdateWorkflowExecutionOptions
                 }
                 BatchOperationType::UnpauseActivity => enums::BatchOperationType::UnpauseActivity,
+                BatchOperationType::ResetActivity => enums::BatchOperationType::ResetActivity,
                 BatchOperationType::UpdateActivityOptions => {
                     enums::BatchOperationType::UpdateActivityOptions
                 }

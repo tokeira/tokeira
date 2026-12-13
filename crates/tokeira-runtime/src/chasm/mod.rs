@@ -177,6 +177,8 @@ pub enum CommitOutcome {
 /// Read-only snapshot of a component (Requirement 6.1, `ReadComponent`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadOutcome {
+    /// Encoded node paths, metadata and data at this transition, including outboxes.
+    pub state_size_bytes: i64,
     /// The serialized root-component data, if the execution exists.
     pub data: Option<Vec<u8>>,
     /// The root component's lifecycle, if known.

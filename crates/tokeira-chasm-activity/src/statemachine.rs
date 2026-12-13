@@ -1,8 +1,8 @@
 //! The activity legal transition table and the stamp-fenced `apply`.
 //!
-//! Ground truth: `chasm/lib/activity/statemachine.go @ v1.31.0`. The legal
-//! `(from, event) → to` table is reproduced exactly from the `NewTransition`
-//! source-state lists there (Requirement 11.4, 11.5):
+//! A worker token addresses a started attempt. Completion by ID can also
+//! supply the result before pickup (chasm/lib/activity/statemachine.go:192-225
+//! @ v1.32.0).
 //!
 //! | event | legal from | to |
 //! |-------|-----------|----|
@@ -10,16 +10,12 @@
 //! | `Rescheduled` | `Started` | `Scheduled` |
 //! | `Started` | `Scheduled` | `Started` |
 //! | `Completed` | `Started`, `CancelRequested` | `Completed` |
+//! | `CompletedById` | `Scheduled`, `Started`, `CancelRequested` | `Completed` |
 //! | `Failed` | `Started`, `CancelRequested` | `Failed` |
 //! | `CancelRequested` | `Scheduled`, `Started`, `CancelRequested` | `CancelRequested` |
 //! | `Canceled` | `CancelRequested` | `Canceled` |
 //! | `Terminated` | `Scheduled`, `Started`, `CancelRequested` | `Terminated` |
 //! | `TimedOut` | `Scheduled`, `Started`, `CancelRequested` | `TimedOut` |
-//!
-//! Note this is the *ground-truth* table, which is broader than the design's
-//! simplified mermaid (e.g. `Completed`/`Failed` are legal from `CancelRequested`,
-//! and `CancelRequested` is idempotent). Per `AGENTS §8`, the targeted release
-//! wins over the design sketch.
 //!
 //! An illegal `(from, event)` returns [`ChasmError::IllegalTransition`] leaving the
 //! state untouched (Requirement 11.5). A [`ActivityEvent::TimedOut`] whose `stamp`
@@ -146,11 +142,8 @@ pub enum ActivityEvent {
         /// Identity reported with the failed attempt. This can differ from the
         /// polling identity and therefore replaces `last_worker_identity`.
         identity: String,
-        /// Encoded `Payloads` of the prior attempt's last heartbeat details, carried
-        /// across the retry so the next attempt's poll observes them
-        /// (`HeartbeatDetailsAvailableOnRetry`). Empty when none; an empty value does
-        /// not clobber details a heartbeat already recorded.
-        last_heartbeat_details: Vec<u8>,
+        /// Presence counts as a heartbeat even for an empty Payloads message.
+        last_heartbeat_details: Option<Vec<u8>>,
         /// The backoff interval before the retry, in nanoseconds. The new attempt is
         /// scheduled at `now + interval_nanos` (`attemptScheduleTimeForRetry @
         /// v1.31.0`); the delayed dispatch and the re-anchored schedule-to-start
@@ -167,6 +160,13 @@ pub enum ActivityEvent {
         started_time_nanos: i64,
         /// Identity of the worker that picked up the attempt (recorded as the
         /// activity's `last_worker_identity`).
+        identity: String,
+    },
+    /// Completion by ID may supply a result before any worker picks up this attempt.
+    CompletedById {
+        /// Encoded worker result.
+        result: Vec<u8>,
+        /// Identity from the completion request.
         identity: String,
     },
     /// The activity completed successfully.
@@ -189,10 +189,8 @@ pub enum ActivityEvent {
         failure_payload: Vec<u8>,
         /// Identity reported by the worker failing the attempt.
         identity: String,
-        /// Encoded `Payloads` of the worker's last heartbeat details supplied on the
-        /// fail request, recorded onto the activity so describe echoes them
-        /// (`statemachine.go:220 @ v1.31.0`). Empty when none were supplied.
-        last_heartbeat_details: Vec<u8>,
+        /// Omission preserves the checkpoint recorded by earlier heartbeats.
+        last_heartbeat_details: Option<Vec<u8>>,
     },
     /// A cancel was requested.
     CancelRequested {
@@ -252,7 +250,7 @@ impl ActivityEvent {
             ActivityEvent::Scheduled => "Scheduled",
             ActivityEvent::Rescheduled { .. } => "Rescheduled",
             ActivityEvent::Started { .. } => "Started",
-            ActivityEvent::Completed { .. } => "Completed",
+            ActivityEvent::CompletedById { .. } | ActivityEvent::Completed { .. } => "Completed",
             ActivityEvent::Failed { .. } => "Failed",
             ActivityEvent::CancelRequested { .. } => "CancelRequested",
             ActivityEvent::Canceled { .. } => "Canceled",
@@ -280,6 +278,9 @@ pub fn legal_target(from: ActivityStatus, event: &ActivityEvent) -> Option<Activ
         ActivityEvent::Scheduled => legal(&[Unspecified], Scheduled),
         ActivityEvent::Rescheduled { .. } => legal(&[Started], Scheduled),
         ActivityEvent::Started { .. } => legal(&[Scheduled], Started),
+        ActivityEvent::CompletedById { .. } => {
+            legal(&[Scheduled, Started, CancelRequested], Completed)
+        }
         ActivityEvent::Completed { .. } => legal(&[Started, CancelRequested], Completed),
         ActivityEvent::Failed { .. } => legal(&[Started, CancelRequested], Failed),
         ActivityEvent::CancelRequested { .. } => {
@@ -384,11 +385,8 @@ pub fn apply(
             // (`chasm/lib/activity/statemachine.go @ v1.31.0`).
             state.last_worker_identity = identity.clone();
             state.started_time_nanos = 0;
-            // Carry the prior attempt's heartbeat details forward; an empty value
-            // must not clobber details already recorded (mirrors the Failed-path
-            // guard, `statemachine.go:220 @ v1.31.0`).
-            if !last_heartbeat_details.is_empty() {
-                state.last_heartbeat_details = last_heartbeat_details.clone();
+            if let Some(details) = last_heartbeat_details {
+                record_heartbeat(state, details, now);
             }
             // Re-arm schedule-to-start (anchored at the retry time) and the delayed
             // dispatch; do NOT re-arm schedule-to-close (it spans attempts).
@@ -438,7 +436,14 @@ pub fn apply(
                 )?;
             }
         }
-        ActivityEvent::Completed { result, identity } => {
+        ActivityEvent::CompletedById { result, identity }
+        | ActivityEvent::Completed { result, identity } => {
+            // Force completion has no matching pickup or start timers
+            // (chasm/lib/activity/statemachine.go:206-217 @ v1.32.0).
+            if from == ActivityStatus::Scheduled {
+                state.started_time_nanos = now;
+            }
+            state.last_attempt_complete_time_nanos = now;
             state.result = result.clone();
             state.last_worker_identity = identity.clone();
         }
@@ -468,12 +473,8 @@ pub fn apply(
                 failure_payload.clone()
             });
             state.last_worker_identity = identity.clone();
-            // Only overwrite when the worker supplied details, mirroring v1.31.0's
-            // `if details := req.GetLastHeartbeatDetails(); details != nil` guard
-            // (`statemachine.go:220`) — an empty field must not clobber details a
-            // prior heartbeat recorded.
-            if !last_heartbeat_details.is_empty() {
-                state.last_heartbeat_details = last_heartbeat_details.clone();
+            if let Some(details) = last_heartbeat_details {
+                record_heartbeat(state, details, now);
             }
         }
         ActivityEvent::CancelRequested {
@@ -506,8 +507,7 @@ pub fn apply(
         // outbox. At close, validation drops timers anchored before this heartbeat
         // (`activity.go:576-585`, `activity_tasks.go:236-247 @ v1.31.0`).
         ActivityEvent::Heartbeat { details } => {
-            state.last_heartbeat_details = details.clone();
-            state.last_heartbeat_time_nanos = now;
+            record_heartbeat(state, details, now);
             if state.heartbeat_nanos > 0 {
                 schedule_pure(
                     ctx,
@@ -579,6 +579,15 @@ pub fn apply(
         state.close_time_nanos = now;
     }
     Ok(())
+}
+
+// A failure checkpoint counts even though it arms no heartbeat timer.
+// Absence on failure leaves both the time and the details unchanged
+// (chasm/lib/activity/activity.go:629-635,1714-1736 @ v1.32.0).
+fn record_heartbeat(state: &mut ActivityState, details: &[u8], now: i64) {
+    state.total_heartbeat_count += 1;
+    state.last_heartbeat_details = details.to_vec();
+    state.last_heartbeat_time_nanos = now;
 }
 
 /// The same anchor releases dispatch and starts schedule-to-start. Only the
@@ -861,7 +870,7 @@ mod tests {
                 ctx.tasks.clear();
                 apply(&mut state, ActivityEvent::Rescheduled {
                     failure: "retry".into(), failure_payload: vec![], identity: "worker".into(),
-                    last_heartbeat_details: vec![], interval_nanos: interval,
+                    last_heartbeat_details: None, interval_nanos: interval,
                 }, &mut ctx).unwrap();
                 dispatch += interval;
             }

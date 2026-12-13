@@ -228,8 +228,10 @@ the same refusal:
 - **Pause is idempotent by state.** A pause of an already-paused activity is a no-op
   whatever its request id, and the runtime's per-run request dedupe answers a reused
   request id from its table (`crates/tokeira-kernel/src/kernel.rs:1525-1560`).
-- **Standalone-activity batch operations answer a missing-field error**
-  (`crates/tokeira-edge/src/translate/batch.rs:325-331`).
+- **Standalone activity batches are refused before other batch validation.**
+  For example, a cancel operation with no job ID names `CancelActivitiesOperation`
+  in the `INVALID_ARGUMENT` response (`crates/tokeira-edge/src/translate/batch.rs:169-184`,
+  `service/frontend/workflow_handler.go:5749-5762 @ v1.32.0`).
 - **Already matching `1.32.0`:** the standalone RPC surface built by
   `activity-executions-first-class` (start, describe, poll, list, count, cancel,
   terminate, delete, worker responses, by-id responses, typed already-started error);
@@ -594,14 +596,37 @@ paused.
 **User Story:** As an operator, I want an options update and a workflow's pending
 activity list to report what Temporal `1.32.0` reports.
 
-Example: an options update setting `retry_policy.maximum_interval` below the policy's
-`initial_interval` is refused with the retry-policy validation error.
+An operator can replace a retry policy or edit individual fields. For example,
+setting only the maximum interval to 1s fails if the activity retries after 10s
+and allows three attempts.
 
 #### Acceptance Criteria
 
-1. WHEN an options update's mask names `retry_policy` or a path under it, THE merged
-   retry policy SHALL be validated and a failure SHALL answer its `INVALID_ARGUMENT`
-   (`service/history/api/updateactivityoptions/api.go:205-212 @ v1.32.0`).
+1. WHEN the mask selects retry settings, THE workflow activity update SHALL apply
+   the following checks.
+   1. WHEN `UpdateActivityExecutionOptions` selects `retry_policy`, THE edge SHALL
+      fill in defaults and validate the replacement before changing the activity.
+      For example, an initial interval of 10s, maximum of 1s, coefficient of 2 and
+      three attempts give `INVALID_ARGUMENT` "MaximumInterval cannot be less than
+      InitialInterval on retry policy." (`chasm/lib/activity/validator.go:612-621`,
+      `common/retrypolicy/retry_policy.go:76-140 @ v1.32.0`).
+   2. WHEN `UpdateActivityExecutionOptions` selects individual retry fields, THE
+      edge SHALL check each selected value before forwarding the request. For
+      example, selecting a coefficient of 0 gives `INVALID_ARGUMENT` even if the
+      activity allows only one attempt (`chasm/lib/activity/validator.go:622-641 @ v1.32.0`).
+   3. WHEN `UpdateActivityOptions` selects `retry_policy` without a path beneath it,
+      THE legacy API SHALL accept a supplied replacement without defaulting or
+      validating it. For example, the same 10s initial interval, 1s maximum,
+      coefficient of 2 and three attempts succeed (`service/frontend/workflow_handler.go:7118-7154`,
+      `common/activityoptions/merge.go:77-82`, `service/history/api/updateactivityoptions/api.go:204-212`,
+      `common/util/proto.go:50-65 @ v1.32.0`).
+   4. WHEN either API selects a path beneath `retry_policy`, THE kernel SHALL
+      validate each merged policy in the same transition and reject the whole
+      update with the validator's `INVALID_ARGUMENT` if any fails. For example,
+      setting only `retry_policy.maximum_interval` to 1s on two activities with
+      initial intervals of 1s and 10s and three attempts changes neither activity
+      (`service/history/api/updateactivityoptions/api.go:157-168,204-212`,
+      `common/util/proto.go:50-65`, `service/history/api/update_workflow_util.go:70-74,112-114 @ v1.32.0`).
 2. WHEN a workflow's pending activity is scheduled, has a retry policy, and is paused,
    THE `PendingActivityInfo` SHALL leave `next_attempt_schedule_time` and
    `current_retry_interval` unset (`service/history/workflow/activity.go:117-134 @
@@ -789,15 +814,17 @@ describe shows `sdk_name = "temporal-go"`; an activity that ran out of attempts 
      information and an activity failure wrapping a cancellation both permit one.
      Reset-workflow, child-workflow, Nexus operation and Nexus handler failures
      also permit a retry.
-8. WHEN an attempt's failure is kept while the activity retries and its encoded size
-   exceeds 4 KiB, THE attempt's failure SHALL be a server failure with the message
-   "Failure exceeds size limit." and `non_retryable` false, whose cause is the
-   failure truncated to fit; the failure of an attempt that closes the activity SHALL
-   be kept whole (`chasm/lib/activity/activity.go:1374-1378, 1396-1410`;
-   `common/dynamicconfig/constants.go:457-459`; `common/util.go:101 @ v1.32.0`).
-   - Example: attempt 1 fails with a 5 KiB application failure and a retry follows →
-     describe with `include_last_failure` returns that server failure, with the
-     truncated application failure as its cause.
+8. WHEN an attempt will retry, THE runtime SHALL keep failures up to and
+   including 4 KiB unchanged. For a larger encoded failure it SHALL keep a
+   server failure with the message `Failure exceeds size limit.` and
+   `non_retryable` false. The original failure gets the full 4 KiB as its
+   cause, following [the shared rule](../v132-lifecycle-fidelity/requirements.md#requirement-26-the-cause-of-an-oversized-failure-gets-the-full-limit).
+   An attempt that closes the activity keeps its failure whole
+   (`chasm/lib/activity/activity.go:1374-1378,1396-1410`,
+   `common/dynamicconfig/constants.go:457-462` and `common/util.go:101 @ v1.32.0`).
+   For example, when an application failure has an empty type and a 5 KiB
+   ASCII message, a describe with `include_last_failure` during retry returns
+   the server failure with 4,088 message bytes in its cause.
 9. WHEN a caller describes a standalone execution, THE response SHALL report the
    execution's approximate persisted size in `info.state_size_bytes`, including
    after close (`chasm/lib/activity/activity.go:1820-1824,1870-1874`,
@@ -945,10 +972,15 @@ current attempt and a stale worker token to remain fenced.
      the attempt-one token gets `NOT_FOUND`.
 2. WHEN a standalone activity is scheduled and no worker has started it, THE server
    SHALL accept completion by ID, record the start and completion at the time of
-   completion and return the supplied result. A failure, cancellation or heartbeat
-   by ID requires an attempt in progress and otherwise gives `NOT_FOUND`
-   "activity task not found" (`chasm/lib/activity/activity.go:153-163,586-605,617-619,670-672,1714-1717,2046-2051`
+   completion and return the supplied result (`chasm/lib/activity/activity.go:586-605`
    and `chasm/lib/activity/statemachine.go:192-225 @ v1.32.0`).
+   WHEN no attempt is in progress, THE server SHALL return `NOT_FOUND`
+   "activity not found for ID: <id>" for a failure, cancellation or heartbeat by
+   ID or for any reply using a numbered worker token. Both references carry the
+   activity ID, so CHASM names the activity in the public error
+   (`chasm/lib/activity/activity.go:153-163,590-592,617-619,670-672,1714-1717,2046-2051`,
+   `service/history/handler.go:276-288,403-417,454-468,505-519` and
+   `service/history/chasm_engine.go:520-528,1335-1355 @ v1.32.0`).
    - Example: complete by ID with result `ready` before the first pickup. Poll
      returns `ready` and the worker cannot pick up the closed execution.
 3. WHEN a worker reports cancellation for a started attempt without a cancellation

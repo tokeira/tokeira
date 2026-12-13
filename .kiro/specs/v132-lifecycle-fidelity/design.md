@@ -629,6 +629,30 @@ that decision on the receiving node preserves the API seen by the authorizer.
 A remote owner checks the forwarded reply independently. Preserve token routing,
 retry rules and feature switches.
 
+### Oversized failures (Requirement 26)
+
+The edge and runtime check the original protobuf size once. The edge replaces
+a worker's failure above 2 MiB and passes 512 KiB to
+`tokeira_proto::failure_limits::oversized_failure`. Workflow and standalone
+activity retries use `stored_activity_failure` and pass 4 KiB above the 4 KiB
+threshold. The server failure wraps the result of `truncate_failure` even
+when the cause has no fields. It adds its own bytes, so a 4,097-byte ASCII
+message alone leaves 4,096 message bytes in the cause. Reading a stored
+failure never applies the rule again
+(`service/frontend/workflow_handler.go:1285-1302,1884-1900,2010-2026`,
+`service/history/workflow/mutable_state_impl.go:7111-7131` and
+`chasm/lib/activity/activity.go:1396-1410 @ v1.32.0`).
+
+The order of the charges determines which characters survive. The application
+type gets first use of the budget, before the charge for failure information.
+Source, message and stack trace follow. Each nonempty prefix costs four bytes
+beyond its UTF-8 length. A character that cannot fit at the start of a field
+leaves the budget available to the next field. Subtraction can stop at zero
+because a negative balance also yields empty text. Each nested cause needs
+more than four bytes left and gets the balance less four. The depth count
+starts at the original failure, so its twentieth cause can still keep text
+(`common/failure/failure.go:48-90` and `common/util/strings.go:9-19 @ v1.32.0`).
+
 ## Data Models
 
 | Type | Change | Contract source |
@@ -944,6 +968,17 @@ most once, including after routing, local fallback and conversion to failure.
 An omitted namespace and an empty or unreadable token yield no authorization call.
 
 **Validates: Requirements 25.1–25.5**
+
+### Property 28: Oversized failures keep the longest prefixes in field order
+
+*For any* activity failure, retry storage SHALL preserve its bytes through
+4 KiB and keep a retryable server failure with a cause above that threshold.
+*For any* failure and truncation budget, each retained string SHALL be the
+longest UTF-8 prefix allowed by the bytes left after earlier fields. Each
+level SHALL keep only application or server information with its original
+retry flag and follow a nested cause exactly when its budget and depth allow.
+
+**Validates: Requirements 26.1, 26.3, 26.4**
 
 ## Error Handling
 

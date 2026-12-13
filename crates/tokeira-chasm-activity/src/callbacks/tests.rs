@@ -143,7 +143,7 @@ fn complete(activity: &mut ActivityExecution, terminal: u8, ctx: &mut TestContex
             failure: "failed".into(),
             failure_payload: vec![10],
             identity: "worker".into(),
-            last_heartbeat_details: vec![],
+            last_heartbeat_details: None,
         },
         2 => ActivityEvent::Canceled { details: vec![11] },
         3 => ActivityEvent::Terminated {

@@ -898,7 +898,7 @@ pub struct PauseWorkflowRequest {
     pub identity: String,
     /// Human-readable reason for the pause.
     pub reason: String,
-    /// Caller-supplied request context for dedupe and tracing.
+    /// Attribution only. A later pause may legitimately reuse the same id.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1016,6 +1016,17 @@ impl ActivityPriorityPatch {
     }
 }
 
+/// Facts about a retry subpath that the normalized intervals cannot express.
+/// A legacy update can target activities with different attempt limits, so
+/// even malformed intervals must wait for the per-activity check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActivityRetryIntervalChecks {
+    /// The selected initial interval has seconds and nanos of opposite signs.
+    pub initial_mixed_signs: bool,
+    /// The selected maximum interval has seconds and nanos of opposite signs.
+    pub maximum_mixed_signs: bool,
+}
+
 /// Field-mask patch for one activity retry policy.
 ///
 /// Keeping nested fields explicit lets a type-targeted request merge against
@@ -1023,6 +1034,9 @@ impl ActivityPriorityPatch {
 /// distinct policies into one replacement value.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActivityRetryPolicyPatch {
+    /// Present for any wire subpath, including one with no writable field.
+    /// This is input to the command only. The activity stores just its policy.
+    pub interval_checks: Option<ActivityRetryIntervalChecks>,
     /// Replace the complete policy when the mask selects `retry_policy`.
     pub replacement: FieldChange<Option<RetryPolicy>>,
     /// Replace only `initial_interval`.
@@ -1038,13 +1052,23 @@ pub struct ActivityRetryPolicyPatch {
 }
 
 impl ActivityRetryPolicyPatch {
+    // A replacement alone bypasses history validation. A child path still
+    // counts when the mask also selects its parent (common/util/proto.go:50-65,
+    // service/history/api/updateactivityoptions/api.go:204-212 @ v1.32.0).
+    pub(crate) fn has_subpath(&self) -> bool {
+        self.interval_checks.is_some()
+            || !matches!(self.initial_interval, FieldChange::Unchanged)
+            || !matches!(self.backoff_coefficient, FieldChange::Unchanged)
+            || !matches!(self.maximum_interval, FieldChange::Unchanged)
+            || !matches!(self.maximum_attempts, FieldChange::Unchanged)
+            || !matches!(self.non_retryable_error_types, FieldChange::Unchanged)
+    }
+
     /// Apply this field-mask patch to an activity retry policy in place.
     ///
-    /// Shared by the kernel (which mutates the persisted activity) and the
-    /// runtime (which precomputes the resulting retry backoff) so the retry
-    /// timing can never be derived from a different policy than the one stored.
-    /// Returns `Err` with a static reason when a nested field is selected but
-    /// no base policy exists to merge into.
+    /// Runtime backoff calculation and kernel application share the merge and
+    /// duration cap. Only the kernel checks validity against the authoritative
+    /// activity. A patch cannot clear the policy and edit its fields together.
     pub fn apply_to(&self, policy: &mut Option<RetryPolicy>) -> Result<(), &'static str> {
         match &self.replacement {
             FieldChange::Set(replacement) => *policy = replacement.clone(),
@@ -1052,17 +1076,23 @@ impl ActivityRetryPolicyPatch {
             FieldChange::Unchanged => {}
         }
 
-        let nested_change = !matches!(self.initial_interval, FieldChange::Unchanged)
-            || !matches!(self.backoff_coefficient, FieldChange::Unchanged)
-            || !matches!(self.maximum_interval, FieldChange::Unchanged)
-            || !matches!(self.maximum_attempts, FieldChange::Unchanged)
-            || !matches!(self.non_retryable_error_types, FieldChange::Unchanged);
-        if !nested_change {
+        if !self.has_subpath() {
             return Ok(());
         }
-        let policy = policy
-            .as_mut()
-            .ok_or("retry-policy subfields require an existing retry policy")?;
+        // History always constructs a base from the stored scalar fields,
+        // even if no policy was supplied at schedule time. Using schedule
+        // defaults here would invent a coefficient and mask a refusal
+        // (service/history/api/updateactivityoptions/api.go:186-212 @ v1.32.0).
+        if policy.is_none() && !matches!(self.replacement, FieldChange::Unchanged) {
+            return Err("RetryPolicy is not provided");
+        }
+        let policy = policy.get_or_insert_with(|| RetryPolicy {
+            initial_interval: Duration::ZERO,
+            backoff_coefficient: 0.0,
+            maximum_interval: None,
+            maximum_attempts: 0,
+            non_retryable_error_types: Vec::new(),
+        });
         if let FieldChange::Set(value) = &self.initial_interval {
             policy.initial_interval = *value;
         }
@@ -1079,6 +1109,15 @@ impl ActivityRetryPolicyPatch {
         }
         if let FieldChange::Set(value) = &self.non_retryable_error_types {
             policy.non_retryable_error_types.clone_from(value);
+        }
+        // Backoff calculation and the stored policy must use the same cap.
+        // A single attempt skips validation, including the duration cap
+        // (common/retrypolicy/retry_policy.go:109-123,
+        // common/primitives/timestamp/duration.go:10-12,82-85 @ v1.32.0).
+        if policy.maximum_attempts != 1 {
+            const LIMIT: Duration = Duration::days(100 * 365);
+            policy.initial_interval = policy.initial_interval.min(LIMIT);
+            policy.maximum_interval = policy.maximum_interval.map(|value| value.min(LIMIT));
         }
         Ok(())
     }
@@ -1151,6 +1190,9 @@ pub struct ActivityOriginalOptions {
 /// dispatched until explicitly unpaused.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PauseActivityRequest {
+    /// Wire id for this pause, independent of the tracing id. Legacy
+    /// callers and workflow rules may supply the empty string.
+    pub pause_request_id: String,
     /// Activities to pause (at least one must match the open set).
     pub target: ActivityControlTarget,
     /// Identity of the caller who issued the pause.

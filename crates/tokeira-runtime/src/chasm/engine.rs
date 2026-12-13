@@ -925,6 +925,28 @@ impl ChasmEngine {
         let (tree, _) = self.load_tree(key).await?;
         match tree.node(ROOT_PATH) {
             Some(root) => Ok(Some(ReadOutcome {
+                // Temporal counts the path and encoded node for every persisted
+                // CHASM entry (service/history/workflow/mutable_state_impl.go:575-579,
+                // 2542-2548,7721-7728 and chasm/context.go:192-196 @ v1.32.0).
+                // Here the node is split into postcard metadata (including tasks)
+                // and component data. Standalone runs have no buffered workflow
+                // events. Measure the same snapshot as the returned transition.
+                state_size_bytes: tree.subtree(ROOT_PATH).try_fold(
+                    0i64,
+                    |total, (path, node)| {
+                        let metadata =
+                            tokeira_storage::codec::encode(&node.metadata).map_err(|e| {
+                                ChasmError::Internal(format!("measure node metadata: {e}"))
+                            })?;
+                        Ok::<_, ChasmError>(
+                            total
+                                + (path.len()
+                                    + metadata.len()
+                                    + node.data.as_ref().map_or(0, Vec::len))
+                                    as i64,
+                        )
+                    },
+                )?,
                 data: root.data.clone(),
                 lifecycle: root.metadata.lifecycle_state,
                 execution_vt: tree.execution_vt(),

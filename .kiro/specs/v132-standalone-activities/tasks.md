@@ -194,24 +194,32 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       155 pass / 25 fail / 1 skip (Ledger rows 6.33 and 14.63). The activity,
       client and API rules suites passed all 9, 5 and 4 leaves respectively.
 
-- [ ] 2. Group 2 — operator RPCs and workflow-activity operations
-  - [ ] 2.1 Standalone_Path refusal
+- [x] 2. Group 2 — operator RPCs and workflow-activity operations
+  - DONE. All eight operator suites have repeatable results. The only failure
+    belongs to batch start validation.
+  - [x] 2.1 Standalone_Path refusal
     - The four handlers replace their Deferred_Stubs; empty `workflow_id` answers by
       the effective switch before any validation; Feature_Matrix rows and
       `grpc_deferred_handlers.rs` updated.
     - _Requirements: 5.1, 5.2, 5.3, 5.4, 6.6_
-  - [ ] 2.2 Embedded_Path validation and forwarding
+    - DONE. `standalone_operator_refusal` covers both switch settings and malformed requests.
+      `activity_execution_operators_have_handlers` guards the four RPCs.
+  - [x] 2.2 Embedded_Path validation and forwarding
     - Per-RPC validation in the Requirement 6.1 order; build the Legacy_RPC request
       with the Requirement 6.3 mapping; reuse `translate::*_to_edge` and the edge
       operations; return `activity_options` from the options update; serve without the
       standalone bridge.
     - _Requirements: 1.3, 6.1, 6.2, 6.3, 6.4, 6.5_
-  - [ ] 2.3 Property tests: Property 3, Property 4, Property 5
+    - DONE. `embedded_operator_order` checks admission errors. `embedded_matches_legacy` compares
+      the responses and workflow state without a standalone bridge.
+  - [x] 2.3 Property tests: Property 3, Property 4, Property 5
     - Tags: `… Property 3: the standalone path refuses without looking`,
       `… Property 4: embedded path validation order`,
       `… Property 5: embedded path equals the legacy RPC`
     - _Requirements: 5.1–5.4, 6.1–6.4_
-  - [ ] 2.4 Pause request id in the kernel
+    - DONE. `standalone_operator_refusal`, `embedded_operator_order` and `embedded_matches_legacy`
+      exercise generated requests on all four operations.
+  - [x] 2.4 Pause request id in the kernel
     - Carry the wire `request_id` through the edge and kernel `PauseActivityRequest`;
       kernel activity record `pause_request_id` (`#[serde(skip)]`), stored in a new
       state-extension section with a frozen payload layout, documented in the
@@ -220,15 +228,22 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       pause; clear on unpause and on a reset that unpauses; the edge passes an empty
       legacy request id through unchanged.
     - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 7.7_
-  - [ ] 2.5 Property tests: Property 6, Property 14
+    - DONE. `conflicting_pause_rejects_the_entire_type` covers atomic rejection.
+      `pauses_without_the_section_load_with_empty_ids` and `reader_without_pause_ids_skips_the_section`
+      cover both directions of stored state compatibility.
+  - [x] 2.5 Property tests: Property 6, Property 14
     - Tags: `… Property 6: pause request-id idempotency`,
       `… Property 14: the pause request id survives a store round trip`
     - _Requirements: 7.1, 7.2, 7.3, 7.6, 7.7_
-  - [ ] 2.6 All_Selectors
+    - DONE. `pause_request_id_idempotency` covers the live pause and reuse after unpause.
+      `pause_ids_round_trip` checks which IDs survive persistence.
+  - [x] 2.6 All_Selectors
     - `activity_control_target` maps `MatchAll` to `ActivityControlTarget::All`;
       single and batch forms of reset, unpause and options update.
     - _Requirements: 8.1, 8.2, 8.3, 8.4_
-  - [ ] 2.7 Reset, unpause and closed workflows
+    - DONE. `all_pending_activities` covers the pending set. `batch_activity_selectors_reach_every_pending_activity`
+      checks all three batch requests and the reset controls.
+  - [x] 2.7 Reset, unpause and closed workflows
     - Reset unpauses unless `keep_paused`, even when started; schedule only when
       neither running nor paused; verify and test that a timeout due during a pause
       fires at unpause; verify `NOT_FOUND` "workflow execution already completed" on
@@ -241,15 +256,28 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       - `Clear/WhileScheduled/WorkflowActivity`
       - `Clear/WhileStarted/WorkflowActivity`
     - _Requirements: 6.3, 9.1, 9.2, 9.3, 9.4_
-  - [ ] 2.8 Options update retry policy and pending-activity fields
-    - Validate the merged retry policy when the mask touches it; paused scheduled
+    - DONE. `overdue_started_timeout_fires_on_unpause_or_reset` covers a timeout during a pause.
+      `pause_ownership_and_closed_workflow_errors` checks all four closed-run errors.
+      `reset_heartbeat_reaches_workflow_activity` covers both heartbeat choices before and after a start.
+  - [x] 2.8 Options update retry policy and pending-activity fields
+    - Default and validate replacements and check selected fields on the execution
+      API. Accept a bare replacement on the legacy API. In the kernel's options
+      transition, validate each merged policy when the mask selects a retry
+      subfield. Map a rejection to `INVALID_ARGUMENT` and test that no selected
+      activity changes. Cover both masks in Property 12. Paused scheduled
       activities leave the two retry fields unset.
     - _Requirements: 10.1, 10.2, 10.3_
-  - [ ] 2.9 Property tests: Property 7, Property 8, Property 12
+    - DONE. `retry_policy_replacement_depends_on_api_and_mask` covers both APIs.
+      `retry_policy_update_is_atomic` and `retry_policy_subfield_rejection_preserves_every_target`
+      check the kernel rejection and unchanged run. `pending_retry_fields` covers Describe.
+  - [x] 2.9 Property tests: Property 7, Property 8, Property 12
     - Tags: `… Property 7: all selectors select every pending activity`,
-      `… Property 8: reset unpause matrix`, `… Property 12: pending retry fields`
-    - _Requirements: 8.1, 8.2, 9.1, 9.2, 10.2, 10.3_
-  - [ ] 2.10 Checkpoint: `TestActivityApiPauseClientTestSuite`,
+      `… Property 8: reset unpause matrix`, `… Property 12: retry policy updates`,
+      `… Property 12: pending retry fields`
+    - _Requirements: 8.1, 8.2, 9.1, 9.2, 10.1, 10.2, 10.3_
+    - DONE. `all_pending_activities`, `reset_unpause_matrix` and `pending_retry_fields` cover
+      generated activity sets, reset decisions and the retry timestamps returned by Describe.
+  - [x] 2.10 Checkpoint: `TestActivityApiPauseClientTestSuite`,
     `TestActivityApiResetClientTestSuite`, `TestActivityApiUpdateClientTestSuite`,
     `TestActivityUpdateExecutionOptionsApi`,
     `TestActivityApiBatchUpdateOptionsClientTestSuite`,
@@ -260,32 +288,70 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     Ledger row for Tier 6.34 and new rows for the suites outside the ordered plan
     record the counts.
     - _Requirements: 14.3, 14.4_
+    - DONE. Each of three runs gave 66 pass / 1 fail / 1 skip across the eight
+      suites. The corpus skips unpause with reset on the execution API.
+      `TestActivityBatchReset_Failed` passes with the query syntax check in
+      `validate_start_batch_request` owned by
+      [batch start validation](../v132-batch-operations-and-workers/tasks.md).
+      Ledger rows 6.34, 13.74, 13.60 and 14.75 record the counts.
 
-- [ ] 3. Group 3 — batch refusal, carried-over work, registry and Ledger
-  - [ ] 3.1 Batch refusal
-    - Exact text for the three standalone-activity operations in
-      `translate/batch.rs`; replace `activity_batch_variants_retain_unknown_operation_error`;
-      Denominator owner for `frontend.enableBatchOperationsForStandaloneActivities`.
+- [x] 3. Group 3 — batch refusal, carried-over work, registry and Ledger
+  - DONE. The Ledger and functional test order cover all 17 entrypoints,
+    including the registry exclusion for context metadata.
+  - [x] 3.1 Batch refusal
     - _Requirements: 12.1, 12.2, 12.3, 12.4_
-  - [ ] 3.2 Property test: Property 9 — batch refusal
-    - Tag: `… Property 9: batch refusal`
+    - DONE. `standalone_activity_operations_are_refused_first` pins the exact
+      cancel, terminate and delete messages in `translate/batch.rs`
+      (`service/frontend/workflow_handler.go:5749-5762 @ v1.32.0`). This spec
+      owns `frontend.enableBatchOperationsForStandaloneActivities` in the Denominator.
+  - [x] 3.2 Property test: Property 9 — batch refusal
+    - Tag: `// Feature: v132-standalone-activities, Property 9: batch refusal`
     - _Requirements: 12.1, 12.2, 12.3_
-  - [ ] 3.3 Carried over from `activity-executions-first-class`
-    - [ ] 3.3.1 Property test: Property 11 — current run never tears (from that spec's
+    - DONE. `standalone_batch_refusal` checks the gRPC `INVALID_ARGUMENT` code and
+      exact message for each operation with both standalone settings and generated
+      queries, job IDs and reasons.
+  - [x] 3.3 Carried over from `activity-executions-first-class`
+    - DONE. The current-run property and verification records below cover the
+      transferred work. Task 3.5 owns the full suite checkpoint.
+    - [x] 3.3.1 Property test: Property 11 — current run never tears (from that spec's
       task 1.6)
-      - Tag: `… Property 11: current run never tears`
+      - Tag: `// Feature: v132-standalone-activities, Property 11: current run never tears`
       - _Requirements: 13.1_
-    - [ ] 3.3.2 Verify `TestDelete/DeleteNonExistent`, `TestDelete/DeleteActivityNoRunID`
+      - DONE. `current_run_never_tears` races starts under generated reuse and
+        conflict policies. It checks the stored roots, current pointer, repeated
+        start and the run ID and input returned by describe without a run ID.
+    - [x] 3.3.2 Verify `TestDelete/DeleteNonExistent`, `TestDelete/DeleteActivityNoRunID`
       and describe without a run id (from task 1.7)
       - _Requirements: 13.2_
-    - [ ] 3.3.3 Verify the `TestComplete`, `TestFail`, `TestRequestCancel` and
+      - DONE. The following cases passed in one live run of
+        `TestStandaloneActivityTestSuite` at `6483cff8`.
+        - `TestDelete/DeleteNonExistent` and `TestDelete/DeleteActivityNoRunID`
+        - `TestDescribeActivityExecution/InvalidArgument/RunIdNotRequiredWhenLongPollTokenAbsent`
+        - `TestDescribeActivityExecution/InvalidArgument/RunIdNotRequiredWhenWaitPolicyAbsent`
+        - `TestDescribeActivityExecution/NotFound`
+        - `TestDescribeActivityExecution/NotFound/LongPollNonExistentActivity`
+        - `TestDescribeActivityExecution/NotFound/NonExistentActivityID`
+        - `TestDescribeActivityExecution/NotFound/NonExistentNamespace`
+        - `TestDescribeActivityExecution/NotFound/NonExistentRunID`
+    - [x] 3.3.3 Verify the `TestComplete`, `TestFail`, `TestRequestCancel` and
       `TestHeartbeat` token leaves
-      (`StaleToken`, `StaleAttemptToken`, `MismatchedTokenComponentRef`,
-      `MismatchedTokenNamespace`) (from task 3.2)
+      (from task 3.2)
       - _Requirements: 13.3_
-    - [ ] 3.3.4 Mark the absorbed spec's open tasks as moved here (from task 5.1; its
+      - DONE. The following cases passed in one live run of
+        `TestStandaloneActivityTestSuite` at `6483cff8`.
+        - `TestComplete/StaleToken`, `TestComplete/StaleAttemptToken`,
+          `TestComplete/MismatchedTokenComponentRef`, `TestComplete/MismatchedTokenNamespace`
+        - `TestFail/StaleToken`, `TestFail/StaleAttemptToken`,
+          `TestFail/MismatchedTokenComponentRef`, `TestFail/MismatchedTokenNamespace`
+        - `TestRequestCancel/StaleToken`, `TestRequestCancel/StaleAttemptToken`,
+          `TestRequestCancel/MismatchedTokenComponentRef`, `TestRequestCancel/MismatchedTokenNamespace`
+        - `TestHeartbeat/StaleToken`, `TestHeartbeat/StaleAttemptToken`,
+          `TestHeartbeat/MismatchedTokenComponentRef`, `TestHeartbeat/MismatchedNamespaceToken`
+    - [x] 3.3.4 Mark the absorbed spec's open tasks as moved here (from task 5.1; its
       checkpoint is task 3.5)
       - _Requirements: 13.4_
+      - DONE. [The absorbed plan](../activity-executions-first-class/tasks.md)
+        points each transferred task to its owner here, including the open checkpoint.
   - [x] 3.4 Registry skips by name, each citing the setting's `v1.32.0` default:
     tests that need `history.enableStandaloneActivityOperatorCommands`
     (the standalone `TestPauseActivityExecution`, `TestUnpauseActivityExecution`,
@@ -300,7 +366,7 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       `tests/testcore/tokeira_conformance_skip.go`. Its companion
       `tokeira_conformance_skip_audit.json` lists all 81 names. Ledger rows
       6.33 and 14.63 distinguish skips from tests that never start.
-  - [ ] 3.5 Checkpoint: every suite in the Introduction clean or classified three runs
+  - [x] 3.5 Checkpoint: every suite in the Introduction clean or classified three runs
     in a row, including `TestActivityAPIBatchCancelClientTestSuite`,
     `TestActivityAPIBatchDeleteClientTestSuite`,
     `TestActivityAPIBatchTerminateClientTestSuite` and
@@ -310,13 +376,19 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     `TestScheduleActivityOnPerNSTQ_Blocked` recorded against the reserved-queue change;
     Ledger and `docs/readiness/functional-test-order.md` updated.
     - _Requirements: 14.2, 14.3, 14.4, 14.5_
+    - DONE. Each run gave 465 pass / 1 fail / 6 skip / 0 unfinished. All three
+      `TestBatchOperationsForStandaloneActivitiesDisabled` cases and both
+      `TestCallbacksDisabled` cases passed. Ledger row 13.73 credits
+      `TestScheduleActivityOnPerNSTQ_Blocked` to the reserved-queue change in
+      `v132-lifecycle-fidelity`. The batch start failure is classified above.
 
-- [ ] 4. Remaining standalone surface
+- [x] 4. Remaining standalone surface
+  - DONE. All 36 named cases passed in each of three runs.
 
   `SA/` denotes `TestStandaloneActivityTestSuite/` and `AP/` denotes
   `TestActivityParityTestSuite/`. Each path names a corpus case.
 
-  - [ ] 4.1 Return the approximate size of the persisted execution on describe,
+  - [x] 4.1 Return the approximate size of the persisted execution on describe,
     including after close and during a wait for a state change.
     - `SA/TestDescribeActivityExecution/Completed/successful_completion`
     - `SA/TestDescribeActivityExecution/Completed/failure_completion`
@@ -325,7 +397,9 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `SA/TestDescribeActivityExecution/WaitAnyStateChange`
     - `SA/TestStartToCloseTimeout`
     - _Requirements: 15.9_
-  - [ ] 4.2 Count heartbeats across attempts, including details on failed
+    - DONE. Describe measures paths, metadata and data from the returned tree,
+      including waiting reads and closed executions.
+  - [x] 4.2 Count heartbeats across attempts, including details on failed
     responses. Return the total even when the caller omits the details flag.
     - `SA/TestHeartbeat/HeartbeatCountIncrementsPerHeartbeat`
     - `SA/TestHeartbeat/HeartbeatDetailsAvailableOnRetry`
@@ -337,11 +411,14 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `SA/TestRequestCancel/with_run_ID`
     - `SA/TestRequestCancel/without_run_ID`
     - _Requirements: 15.10_
-  - [ ] 4.3 Return the start response link for both a new and a reused run.
+    - DONE. Direct heartbeats and present failure checkpoints update the total with
+      the details, independently of disclosure.
+  - [x] 4.3 Return the start response link for both a new and a reused run.
     - `SA/TestStart/ResponseFields`
     - `SA/TestIDConflictPolicy/UseExisting/SecondStartReturnsExistingRun`
     - _Requirements: 17.1_
-  - [ ] 4.4 Validate, retain and describe the links for each request. Apply
+    - DONE. The response link uses the resolved run on both creation and reuse.
+  - [x] 4.4 Validate, retain and describe the links for each request. Apply
     `attach_links` on conflict and enforce the per-execution cap on creation
     and attachment. Honor the conformance override of `chasm.maxLinksPerComponent`.
     - `SA/TestStart/RequestLinksSurfacedOnDescribe`
@@ -349,7 +426,9 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `SA/TestStart/AttachLinksOnConflictStoresRawInput`
     - `SA/TestStart/PerExecutionCapEnforcedOnCreate`
     - _Requirements: 17.2, 17.3, 17.4_
-  - [ ] 4.5 Use the current attempt for by-ID replies, allow completion before
+    - DONE. Start validates links and stores each list once per request. Creation and
+      attachment enforce the cumulative limit with the conformance override.
+  - [x] 4.5 Use the current attempt for by-ID replies, allow completion before
     pickup and keep the stale worker token checks.
     - `SA/TestComplete/ByIDAfterRetry`
     - `SA/TestFail/ByIDAfterRetry`
@@ -357,14 +436,20 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `SA/TestHeartbeat/ByIDAfterRetry`
     - `AP/TestCompleteByID/BeforeStarted/StandaloneActivity`
     - _Requirements: 13.3, 18.1, 18.2_
-  - [ ] 4.6 Refuse worker cancellation without an outstanding cancel request.
+    - DONE. By-ID replies use the live attempt inside the fenced write. Completion can
+      supply a result before pickup. Numbered attempts and stamps remain fenced.
+  - [x] 4.6 Refuse worker cancellation without an outstanding cancel request.
     - `AP/TestRespondCanceledWithoutRequest/StandaloneActivity`
     - `AP/TestRespondCanceledByIDWithoutRequest/StandaloneActivity`
     - _Requirements: 18.3_
-  - [ ] 4.7 Include the normalized retry policy on the worker poll response.
+    - DONE. Both cancellation paths reject an unsolicited reply and leave the started
+      attempt intact.
+  - [x] 4.7 Include the normalized retry policy on the worker poll response.
     - `SA/TestUpdateActivityExecutionOptions/NilRetryPolicyOnStartUsesDefaultRetryPolicy`
     - _Requirements: 15.11_
-  - [ ] 4.8 Emit the activity counters and timers in Tokeira, including queue
+    - DONE. Worker polls carry the stored effective retry policy, including the
+      default.
+  - [x] 4.8 Emit the activity counters and timers in Tokeira, including queue
     breakdown with `metrics.breakdownByTaskQueue` both enabled and disabled.
     Verify the same series for the workflow and standalone legs where compared.
     - `AP/TestMetrics/Terminate`
@@ -375,17 +460,27 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `AP/TestScheduleToStartMetric/TaskQueueBreakdownDisabled/FirstAttempt`
     - `AP/TestScheduleToStartMetric/TaskQueueBreakdownDisabled/RetryAttempt`
     - _Requirements: 19.1, 19.2, 19.3, 19.4_
-  - [ ] 4.9 In a separate change to the conformance fork, map the emitted
+    - DONE. Runtime and edge record pickup, heartbeat, timeout and termination
+      metrics. Tests cover both queue settings and committed workflow and standalone
+      timeouts.
+  - [x] 4.9 In a separate change to the conformance fork, map the emitted
     metrics and their tags in `tests/testcore/tokeira_metrics_bridge.go`.
     Verify the seven `AP/TestMetrics` and `AP/TestScheduleToStartMetric`
     cases named in 4.8 against the server recordings.
     - _Requirements: 19.5_
-  - [ ] 4.10 Checkpoint. Run `TestStandaloneActivityTestSuite` and
+    - DONE. Fork change `7f1e5624` maps the counters, timers and tags and gives
+      parity its own timeout in both runners. All seven metrics cases passed
+      in each run with that mapping.
+  - [x] 4.10 Checkpoint. Run `TestStandaloneActivityTestSuite` and
     `TestActivityParityTestSuite` three times with the separate fork mapping.
     Confirm all 36 cases above pass on every run, reconcile any remaining failures
     with their owners, and update the Ledger. Verify `TestActivityTestSuite`
     and `TestActivityClientTestSuite` remain clean.
     - _Requirements: 14.1, 14.3, 14.4, 15.9–15.11, 17.1–17.4, 18.1–18.3, 19.1–19.5_
+    - DONE. Server `f7632349` and fork `af21f04b` gave 173 pass / 4 skip for
+      standalone and 206 pass / 1 skip for parity in all three runs (Ledger
+      rows 6.33 and 14.63). The activity and client suites passed all 9 and 5
+      tests respectively.
 
 ## Task Dependency Graph
 
@@ -415,7 +510,7 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
 
 - Tasks 3.4 and 4.9 are separate changes on Conformance_Branch. The registry
   change applies at checkpoint 1.16 and the metrics mapping at checkpoint 4.10.
-- The kernel changes only in tasks 1.6 (message text) and 2.4 and 2.7 (the pause
-  request id and the reset unpause).
+- The four pure kernel changes are in tasks 1.6 (message text), 2.4 (pause
+  request id), 2.7 (reset unpause) and 2.8 (merged retry policy validation).
 - Storage uses optional fields on `ActivityState` and a state-extension section
   for the pause request id. There is no migration or new envelope version.

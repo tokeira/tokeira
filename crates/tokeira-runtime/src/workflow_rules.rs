@@ -430,6 +430,7 @@ mod tests {
             pause_info: None,
             stamp: 0,
             priority: None,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             last_heartbeat_at: None,

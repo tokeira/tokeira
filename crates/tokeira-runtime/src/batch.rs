@@ -32,6 +32,8 @@ pub enum BatchOperationType {
     UpdateWorkflowExecutionOptions,
     /// Unpause matching pending activities in every selected workflow.
     UnpauseActivity,
+    /// Reset pending activities without resetting their enclosing workflow.
+    ResetActivity,
     /// Patch matching pending activity options in every selected workflow.
     UpdateActivityOptions,
 }
@@ -106,6 +108,21 @@ pub enum BatchOperationParams {
         /// Maximum randomized redispatch delay.
         jitter: Option<Duration>,
     },
+    /// Each workflow receives its own reset with the same selector and controls.
+    ResetActivity {
+        /// Caller recorded on each workflow mutation.
+        identity: String,
+        /// Batch resets admit a type or every pending activity.
+        target: ActivityControlTarget,
+        /// Clear progress on the next attempt.
+        reset_heartbeat: bool,
+        /// Preserve an existing pause through the reset.
+        keep_paused: bool,
+        /// Bound on randomized dispatch delay.
+        jitter: Option<Duration>,
+        /// Restore the options recorded at schedule time.
+        restore_original_options: bool,
+    },
     /// Workflow-scoped activity-options patch carried by a batch.
     UpdateActivityOptions {
         /// Client identity recorded on each workflow mutation.
@@ -179,6 +196,7 @@ impl BatchOperationParams {
             | BatchOperationParams::Reset { identity, .. }
             | BatchOperationParams::UpdateWorkflowExecutionOptions { identity, .. }
             | BatchOperationParams::UnpauseActivity { identity, .. }
+            | BatchOperationParams::ResetActivity { identity, .. }
             | BatchOperationParams::UpdateActivityOptions { identity, .. } => identity,
         }
     }

@@ -248,27 +248,14 @@ fn worker_identity_from_request(identity: String) -> Option<WorkerIdentity> {
     }
 }
 
-fn activity_control_target(
-    target: ActivityTarget,
-) -> EdgeResult<tokeira_kernel::ActivityControlTarget> {
+fn activity_control_target(target: ActivityTarget) -> tokeira_kernel::ActivityControlTarget {
+    // History selects by oneof presence, including an explicitly false value
+    // (service/history/api/resetactivity/api.go:42-59, service/history/api/unpauseactivity/api.go:83-100,
+    // service/history/api/updateactivityoptions/api.go:256-271 @ v1.32.0).
     match target {
-        ActivityTarget::Id(activity_id) => {
-            Ok(tokeira_kernel::ActivityControlTarget::Id(activity_id))
-        }
-        ActivityTarget::Type(activity_type) => {
-            Ok(tokeira_kernel::ActivityControlTarget::Type(activity_type))
-        }
-        // Temporal v1.31.0 serves the `match_all` / `unpause_all` selectors on the
-        // wire, but every history handler resolves activities by switching only on
-        // Id/Type (`getActivityIDs` in unpauseactivity/resetactivity/
-        // updateactivityoptions api.go @ v1.31.0). An all-target request therefore
-        // resolves to an empty id set and returns activity-not-found — even for
-        // the server's own batch worker. Match that rather than silently mutating
-        // every pending activity.
-        ActivityTarget::MatchAll => Err(EdgeError::NotFound(
-            "activity not found: match_all/unpause_all selectors are not served by v1.31.0"
-                .to_string(),
-        )),
+        ActivityTarget::Id(id) => tokeira_kernel::ActivityControlTarget::Id(id),
+        ActivityTarget::Type(kind) => tokeira_kernel::ActivityControlTarget::Type(kind),
+        ActivityTarget::MatchAll => tokeira_kernel::ActivityControlTarget::All,
     }
 }
 
@@ -309,6 +296,7 @@ fn build_update_activity_options_command(
     let patch = build_activity_options_patch(
         req.target.clone(),
         req.activity_options.as_ref(),
+        req.retry_interval_checks,
         &req.update_mask,
         req.restore_original,
         // Direct RPC: v1.31.0's updateactivityoptions only rejects
@@ -341,6 +329,7 @@ fn build_update_activity_options_command(
 pub(crate) fn build_activity_options_patch(
     target: ActivityTarget,
     activity_options: Option<&crate::translate::ActivityOptions>,
+    retry_interval_checks: Option<tokeira_kernel::ActivityRetryIntervalChecks>,
     update_mask: &[String],
     restore_original: bool,
     // Whether a populated ActivityOptions body alongside `restore_original` is an
@@ -356,7 +345,7 @@ pub(crate) fn build_activity_options_patch(
             ));
         }
         return Ok(BatchActivityOptionsPatch {
-            target: activity_control_target(target)?,
+            target: activity_control_target(target),
             task_queue: FieldChange::Unchanged,
             schedule_to_close_timeout: FieldChange::Unchanged,
             schedule_to_start_timeout: FieldChange::Unchanged,
@@ -401,7 +390,8 @@ pub(crate) fn build_activity_options_patch(
         FieldChange::Unchanged
     };
 
-    let retry_policy = build_activity_retry_policy_patch(update_mask, options)?;
+    let mut retry_policy = build_activity_retry_policy_patch(update_mask, options)?;
+    retry_policy.interval_checks = retry_interval_checks;
     let priority = if whole_priority_selected {
         tokeira_kernel::ActivityPriorityPatch::Replace(options.priority.as_ref().map(|priority| {
             tokeira_kernel::Priority {
@@ -424,7 +414,7 @@ pub(crate) fn build_activity_options_patch(
         tokeira_kernel::ActivityPriorityPatch::Unchanged
     };
     let patch = BatchActivityOptionsPatch {
-        target: activity_control_target(target)?,
+        target: activity_control_target(target),
         task_queue,
         schedule_to_close_timeout: optional_duration_change(
             schedule_to_close_selected,
@@ -453,6 +443,10 @@ pub(crate) fn build_activity_options_patch(
             tokeira_kernel::ActivityPriorityPatch::Unchanged
         )
         && patch.retry_policy == ActivityRetryPolicyPatch::default()
+        // Merged by the shared options API, but absent from workflow
+        // activity state (common/activityoptions/merge.go:124-126 and
+        // service/history/api/updateactivityoptions/api.go:223-248 @ v1.32.0).
+        && !option_field_exact_selected(update_mask, "start_delay")
     {
         return Err(EdgeError::BadRequest(
             "update_activity_options requires at least one changed option".to_string(),
@@ -471,41 +465,34 @@ fn build_activity_retry_policy_patch(
         "retry_policy.backoff_coefficient",
         "retry_policy.maximum_interval",
         "retry_policy.maximum_attempts",
-        "retry_policy.non_retryable_error_types",
     ]
     .into_iter()
-    .any(|field| option_field_selected(update_mask, field));
-    let source = (replacement_selected || nested_selected)
-        .then_some(options.retry_policy.as_ref())
-        .flatten();
-    if nested_selected && source.is_none() {
-        return Err(EdgeError::BadRequest(
-            "RetryPolicy is not provided".to_string(),
-        ));
-    }
+    .any(|field| option_field_exact_selected(update_mask, field));
     let mut patch = ActivityRetryPolicyPatch::default();
-    if replacement_selected {
-        patch.replacement = FieldChange::Set(options.retry_policy.clone());
+    if !replacement_selected && !nested_selected {
         return Ok(patch);
     }
-    let Some(source) = source else {
-        return Ok(patch);
-    };
-    if option_field_selected(update_mask, "retry_policy.initial_interval") {
+    let source = options
+        .retry_policy
+        .as_ref()
+        .ok_or_else(|| EdgeError::BadRequest("RetryPolicy is not provided".into()))?;
+    if replacement_selected {
+        // Both paths may be present. Keep the children so history still
+        // validates the result (common/activityoptions/merge.go:77-122,
+        // common/util/proto.go:50-65 @ v1.32.0).
+        patch.replacement = FieldChange::Set(Some(source.clone()));
+    }
+    if option_field_exact_selected(update_mask, "retry_policy.initial_interval") {
         patch.initial_interval = FieldChange::Set(source.initial_interval);
     }
-    if option_field_selected(update_mask, "retry_policy.backoff_coefficient") {
+    if option_field_exact_selected(update_mask, "retry_policy.backoff_coefficient") {
         patch.backoff_coefficient = FieldChange::Set(source.backoff_coefficient);
     }
-    if option_field_selected(update_mask, "retry_policy.maximum_interval") {
+    if option_field_exact_selected(update_mask, "retry_policy.maximum_interval") {
         patch.maximum_interval = FieldChange::Set(source.maximum_interval);
     }
-    if option_field_selected(update_mask, "retry_policy.maximum_attempts") {
+    if option_field_exact_selected(update_mask, "retry_policy.maximum_attempts") {
         patch.maximum_attempts = FieldChange::Set(source.maximum_attempts);
-    }
-    if option_field_selected(update_mask, "retry_policy.non_retryable_error_types") {
-        patch.non_retryable_error_types =
-            FieldChange::Set(source.non_retryable_error_types.clone());
     }
     Ok(patch)
 }
@@ -4135,6 +4122,30 @@ impl WorkflowService {
                 .await;
         }
         self.notify_history_run_key(result.successor_run_key, 0)
+            .await;
+        Ok(())
+    }
+
+    /// Batch resets resolve and fence each run independently, as direct resets do.
+    pub(crate) async fn reset_activity_batch_internal(
+        &self,
+        ctx: &BatchDispatchContext,
+        workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
+        request: tokeira_runtime::ResetActivitiesRequest,
+    ) -> EdgeResult<()> {
+        ensure_local(
+            self.router
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
+                .await?,
+        )?;
+        validate_activity_jitter(request.jitter)?;
+        let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
+        let outcome = self
+            .runtime
+            .reset_activities(run_key, request)
+            .await
+            .map_err(EdgeError::from)?;
+        self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
     }
@@ -8742,36 +8753,40 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
-                    .await?;
-                let command =
-                    build_update_activity_options_command(&ctx, &req, self.clock().now())?;
-                let outcome = self
-                    .runtime
-                    .update_activity_options(run_key, command)
-                    .await
-                    .map_err(EdgeError::from)?;
-                let activity_options = self
-                    .load_activity_options_for_target(
-                        run_key,
-                        &req.namespace,
-                        &req.workflow_id,
-                        &req.target,
-                    )
-                    .await?;
-                self.notify_history_run_key(run_key, outcome.last_event_id)
-                    .await;
-                Ok(UpdateActivityOptionsResponse {
-                    activity_options: Some(activity_options),
-                })
+                self.update_activity_options_admitted(ctx, req).await
             },
         )
         .await
+    }
+
+    /// Both activity APIs share this operation after admission under their own action.
+    pub(crate) async fn update_activity_options_admitted(
+        &self,
+        ctx: EdgeContext,
+        req: UpdateActivityOptionsRequest,
+    ) -> EdgeResult<UpdateActivityOptionsResponse> {
+        let run_key = self
+            .resolve_execution_run_key(&req.namespace, &req.workflow_id, req.run_id.as_deref())
+            .await?;
+        let command = build_update_activity_options_command(&ctx, &req, self.clock().now())?;
+        let outcome = self
+            .runtime
+            .update_activity_options(run_key, command)
+            .await
+            .map_err(EdgeError::from)?;
+        let activity_options = self
+            .load_activity_options_for_target(
+                run_key,
+                &req.namespace,
+                &req.workflow_id,
+                &req.target,
+            )
+            .await?;
+        self.notify_history_run_key(run_key, outcome.last_event_id)
+            .await;
+        Ok(UpdateActivityOptionsResponse {
+            activity_options: Some(activity_options),
+        })
     }
 
     pub async fn pause_activity(
@@ -8790,35 +8805,41 @@ impl WorkflowService {
                     .interceptors
                     .begin(headers, Some(&req.namespace), Action::PauseActivity, false)
                     .await?;
-                let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
-                    .await?;
-                let now = self.clock().now();
-                let outcome = self
-                    .runtime
-                    .pause_activities(
-                        run_key,
-                        tokeira_kernel::PauseActivityRequest {
-                            target: activity_control_target(req.target)?,
-                            identity: req.identity.clone(),
-                            reason: req.reason,
-                            rule_id: None,
-                            request: activity_control_request_context(&ctx, &req.identity, now),
-                            now,
-                        },
-                    )
-                    .await
-                    .map_err(EdgeError::from)?;
-                self.notify_history_run_key(run_key, outcome.last_event_id)
-                    .await;
-                Ok(PauseActivityResponse)
+                self.pause_activity_admitted(ctx, req).await
             },
         )
         .await
+    }
+
+    /// Both activity APIs share this operation after admission under their own action.
+    pub(crate) async fn pause_activity_admitted(
+        &self,
+        ctx: EdgeContext,
+        req: PauseActivityRequest,
+    ) -> EdgeResult<PauseActivityResponse> {
+        let run_key = self
+            .resolve_execution_run_key(&req.namespace, &req.workflow_id, req.run_id.as_deref())
+            .await?;
+        let now = self.clock().now();
+        let outcome = self
+            .runtime
+            .pause_activities(
+                run_key,
+                tokeira_kernel::PauseActivityRequest {
+                    pause_request_id: req.pause_request_id,
+                    target: activity_control_target(req.target),
+                    identity: req.identity.clone(),
+                    reason: req.reason,
+                    rule_id: None,
+                    request: activity_control_request_context(&ctx, &req.identity, now),
+                    now,
+                },
+            )
+            .await
+            .map_err(EdgeError::from)?;
+        self.notify_history_run_key(run_key, outcome.last_event_id)
+            .await;
+        Ok(PauseActivityResponse)
     }
 
     pub async fn unpause_activity(
@@ -8842,36 +8863,41 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                validate_activity_jitter(req.jitter)?;
-                let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
-                    .await?;
-                let now = self.clock().now();
-                let outcome = self
-                    .runtime
-                    .unpause_activities(
-                        run_key,
-                        tokeira_runtime::UnpauseActivitiesRequest {
-                            target: activity_control_target(req.target)?,
-                            reset_attempts: req.reset_attempts,
-                            reset_heartbeat: req.reset_heartbeat,
-                            jitter: req.jitter,
-                            request: activity_control_request_context(&ctx, &req.identity, now),
-                            now,
-                        },
-                    )
-                    .await
-                    .map_err(EdgeError::from)?;
-                self.notify_history_run_key(run_key, outcome.last_event_id)
-                    .await;
-                Ok(UnpauseActivityResponse)
+                self.unpause_activity_admitted(ctx, req).await
             },
         )
         .await
+    }
+
+    /// Both activity APIs share this operation after admission under their own action.
+    pub(crate) async fn unpause_activity_admitted(
+        &self,
+        ctx: EdgeContext,
+        req: UnpauseActivityRequest,
+    ) -> EdgeResult<UnpauseActivityResponse> {
+        validate_activity_jitter(req.jitter)?;
+        let run_key = self
+            .resolve_execution_run_key(&req.namespace, &req.workflow_id, req.run_id.as_deref())
+            .await?;
+        let now = self.clock().now();
+        let outcome = self
+            .runtime
+            .unpause_activities(
+                run_key,
+                tokeira_runtime::UnpauseActivitiesRequest {
+                    target: activity_control_target(req.target),
+                    reset_attempts: req.reset_attempts,
+                    reset_heartbeat: req.reset_heartbeat,
+                    jitter: req.jitter,
+                    request: activity_control_request_context(&ctx, &req.identity, now),
+                    now,
+                },
+            )
+            .await
+            .map_err(EdgeError::from)?;
+        self.notify_history_run_key(run_key, outcome.last_event_id)
+            .await;
+        Ok(UnpauseActivityResponse)
     }
 
     pub async fn reset_activity(
@@ -8890,37 +8916,42 @@ impl WorkflowService {
                     .interceptors
                     .begin(headers, Some(&req.namespace), Action::ResetActivity, false)
                     .await?;
-                validate_activity_jitter(req.jitter)?;
-                let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
-                    .await?;
-                let now = self.clock().now();
-                let outcome = self
-                    .runtime
-                    .reset_activities(
-                        run_key,
-                        tokeira_runtime::ResetActivitiesRequest {
-                            target: activity_control_target(req.target)?,
-                            reset_heartbeat: req.reset_heartbeat,
-                            keep_paused: req.keep_paused,
-                            jitter: req.jitter,
-                            restore_original_options: req.restore_original_options,
-                            request: activity_control_request_context(&ctx, &req.identity, now),
-                            now,
-                        },
-                    )
-                    .await
-                    .map_err(EdgeError::from)?;
-                self.notify_history_run_key(run_key, outcome.last_event_id)
-                    .await;
-                Ok(ResetActivityResponse)
+                self.reset_activity_admitted(ctx, req).await
             },
         )
         .await
+    }
+
+    /// Both activity APIs share this operation after admission under their own action.
+    pub(crate) async fn reset_activity_admitted(
+        &self,
+        ctx: EdgeContext,
+        req: ResetActivityRequest,
+    ) -> EdgeResult<ResetActivityResponse> {
+        validate_activity_jitter(req.jitter)?;
+        let run_key = self
+            .resolve_execution_run_key(&req.namespace, &req.workflow_id, req.run_id.as_deref())
+            .await?;
+        let now = self.clock().now();
+        let outcome = self
+            .runtime
+            .reset_activities(
+                run_key,
+                tokeira_runtime::ResetActivitiesRequest {
+                    target: activity_control_target(req.target),
+                    reset_heartbeat: req.reset_heartbeat,
+                    keep_paused: req.keep_paused,
+                    jitter: req.jitter,
+                    restore_original_options: req.restore_original_options,
+                    request: activity_control_request_context(&ctx, &req.identity, now),
+                    now,
+                },
+            )
+            .await
+            .map_err(EdgeError::from)?;
+        self.notify_history_run_key(run_key, outcome.last_event_id)
+            .await;
+        Ok(ResetActivityResponse)
     }
 
     // ── Advanced workflow endpoints ──
@@ -9880,9 +9911,8 @@ impl WorkflowService {
             });
         };
         // Reuse the kernel's selector predicate/label so this response-builder
-        // resolves exactly the set the command mutated (MatchAll is already
-        // rejected upstream at command construction, so it cannot reach here).
-        let kernel_target = activity_control_target(target.clone())?;
+        // uses the same selector as the command.
+        let kernel_target = activity_control_target(target.clone());
         let activity = state
             .activities
             .values()
@@ -10733,7 +10763,8 @@ fn validate_reset_target(history: &[HistoryEvent], fork_event_id: i64) -> EdgeRe
     )))
 }
 
-fn batch_request_context(ctx: &BatchDispatchContext) -> RequestContext {
+/// Attribute a batch item to its admitted caller, including the event principal.
+pub(crate) fn batch_request_context(ctx: &BatchDispatchContext) -> RequestContext {
     RequestContext {
         request_id: RequestId(ctx.edge_context.request_id.as_str().to_string()),
         caller_identity: Some(ctx.identity.clone()),
@@ -11290,7 +11321,7 @@ pub fn not_wired_runtime() -> anyhow::Error {
 }
 
 #[cfg(test)]
-pub(crate) use tests::started_heartbeat_activity;
+pub(crate) use tests::{started_heartbeat_activity, started_workflow_activities};
 
 #[cfg(test)]
 mod tests {
@@ -13261,6 +13292,18 @@ mod tests {
         RunId,
         tokeira_types::ActivityTaskToken,
     )> {
+        started_workflow_activities(&[1]).await
+    }
+
+    pub(crate) async fn started_workflow_activities(
+        initial_intervals: &[i64],
+    ) -> Result<(
+        WorkflowService,
+        Arc<TokeiraRuntime<InMemoryStore>>,
+        WorkflowId,
+        RunId,
+        tokeira_types::ActivityTaskToken,
+    )> {
         let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
         let task = runtime
             .poll_workflow_task(
@@ -13288,29 +13331,33 @@ mod tests {
                 deployment_version: None,
                 worker_deployment_name: None,
                 sticky: None,
-                commands: vec![WorkflowCommand::ScheduleActivity {
-                    activity_id: "activity-1".to_string(),
-                    activity_type: "activity-type".to_string(),
-                    task_queue: TaskQueueName("activity-q".to_string()),
-                    input: Payloads(vec![Payload::new(b"input")]),
-                    header: None,
-                    request_eager_execution: false,
-                    use_workflow_build_id: false,
-                    retry_policy: Some(tokeira_types::RetryPolicy {
-                        initial_interval: Duration::seconds(1),
-                        backoff_coefficient: 2.0,
-                        maximum_interval: None,
-                        maximum_attempts: 0,
-                        non_retryable_error_types: Vec::new(),
-                    }),
-                    deployment: None,
-                    build_id: None,
-                    schedule_to_close_timeout: Some(Duration::minutes(5)),
-                    schedule_to_start_timeout: None,
-                    start_to_close_timeout: Some(Duration::minutes(1)),
-                    heartbeat_timeout: Some(Duration::seconds(20)),
-                    priority: None,
-                }],
+                commands: initial_intervals
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &initial)| WorkflowCommand::ScheduleActivity {
+                        activity_id: format!("activity-{}", index + 1),
+                        activity_type: "activity-type".to_string(),
+                        task_queue: TaskQueueName("activity-q".to_string()),
+                        input: Payloads(vec![Payload::new(b"input")]),
+                        header: None,
+                        request_eager_execution: false,
+                        use_workflow_build_id: false,
+                        retry_policy: Some(tokeira_types::RetryPolicy {
+                            initial_interval: Duration::seconds(initial),
+                            backoff_coefficient: 2.0,
+                            maximum_interval: None,
+                            maximum_attempts: 0,
+                            non_retryable_error_types: Vec::new(),
+                        }),
+                        deployment: None,
+                        build_id: None,
+                        schedule_to_close_timeout: Some(Duration::minutes(5)),
+                        schedule_to_start_timeout: None,
+                        start_to_close_timeout: Some(Duration::minutes(1)),
+                        heartbeat_timeout: Some(Duration::seconds(20)),
+                        priority: None,
+                    })
+                    .collect(),
                 eager_activities: Default::default(),
                 inline_workflow_task: None,
                 heartbeat: Default::default(),
@@ -15014,6 +15061,7 @@ mod tests {
                 }),
                 update_mask: update_mask.clone(),
                 restore_original: false,
+                retry_interval_checks: None,
                 activity_type: None,
             };
 
@@ -15071,6 +15119,7 @@ mod tests {
                 }),
                 update_mask,
                 restore_original: false,
+                retry_interval_checks: None,
                 activity_type: None,
             };
 
@@ -15102,6 +15151,7 @@ mod tests {
                 }),
                 update_mask: vec![update_mask.to_string()],
                 restore_original: false,
+                retry_interval_checks: None,
                 activity_type: None,
             };
         let whole = build_update_activity_options_command(

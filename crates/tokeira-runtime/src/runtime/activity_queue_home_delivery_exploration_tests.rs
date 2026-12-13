@@ -299,6 +299,7 @@ async fn publication_with_fault(
             .pause_activities(
                 run,
                 PauseActivityRequest {
+                    pause_request_id: String::new(),
                     target: ActivityControlTarget::All,
                     identity: "control".into(),
                     reason: "pause".into(),

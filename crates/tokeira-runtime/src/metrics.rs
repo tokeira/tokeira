@@ -187,6 +187,23 @@ pub const WORKER_COMPUTE_METRIC_LABEL_KEYS: &[(&str, &[&str])] = &[
 pub const NEXUS_OUTBOUND_REQUESTS_TOTAL: &str = "tokeira_runtime_nexus_outbound_requests_total";
 pub const NEXUS_OUTBOUND_LATENCY_SECONDS: &str = "tokeira_runtime_nexus_outbound_latency_seconds";
 
+/// Time from the dispatch of this attempt until accepted pickup.
+pub const TASK_SCHEDULE_TO_START_LATENCY_SECONDS: &str =
+    "tokeira_runtime_task_schedule_to_start_latency_seconds";
+/// Time from the initial schedule until a terminal timeout, including retries.
+pub const ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS: &str =
+    "tokeira_runtime_activity_schedule_to_close_latency_seconds";
+/// Fired activity deadlines, including retried attempts.
+pub const ACTIVITY_TASK_TIMEOUT_TOTAL: &str = "tokeira_runtime_activity_task_timeout_total";
+/// Timeouts that close the activity.
+pub const ACTIVITY_TIMEOUT_TOTAL: &str = "tokeira_runtime_activity_timeout_total";
+/// Standalone terminations, excluding repeated requests.
+pub const ACTIVITY_TERMINATE_TOTAL: &str = "tokeira_runtime_activity_terminate_total";
+/// Accepted heartbeats, including failure checkpoints.
+pub const ACTIVITY_HEARTBEAT_COUNT_TOTAL: &str = "tokeira_runtime_activity_heartbeat_count_total";
+/// Encoded activity payload bytes, counted only for nonempty payloads.
+pub const ACTIVITY_PAYLOAD_SIZE_TOTAL: &str = "tokeira_runtime_activity_payload_size_total";
+
 /// Discovery observations, including repeated observations of unresolved work.
 pub const OUTBOUND_PENDING_OBSERVATIONS_TOTAL: &str =
     "tokeira_runtime_outbound_pending_observations_total";
@@ -315,6 +332,19 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
         MetricType::DurationHistogram,
     ),
     (WORKER_COMPUTE_HEALTH, MetricType::Gauge),
+    (
+        TASK_SCHEDULE_TO_START_LATENCY_SECONDS,
+        MetricType::DurationHistogram,
+    ),
+    (
+        ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS,
+        MetricType::DurationHistogram,
+    ),
+    (ACTIVITY_TASK_TIMEOUT_TOTAL, MetricType::Counter),
+    (ACTIVITY_TIMEOUT_TOTAL, MetricType::Counter),
+    (ACTIVITY_TERMINATE_TOTAL, MetricType::Counter),
+    (ACTIVITY_HEARTBEAT_COUNT_TOTAL, MetricType::Counter),
+    (ACTIVITY_PAYLOAD_SIZE_TOTAL, MetricType::Counter),
     (NEXUS_OUTBOUND_REQUESTS_TOTAL, MetricType::Counter),
     (
         NEXUS_OUTBOUND_LATENCY_SECONDS,
@@ -470,6 +500,126 @@ pub fn record_broker_publish(queue: &QueueKey) {
         "task_type" => task_type_name(queue.task_kind),
     )
     .increment(1);
+}
+
+// The namespace and queue remain in the same scope when breakdown is off.
+// Only the queue value changes (common/metrics/task_queues.go:13-26,64-79
+// and common/dynamicconfig/constants.go:1361-1366 @ v1.32.0).
+fn activity_queue_label(queue: &str) -> String {
+    #[cfg(feature = "conformance")]
+    if crate::conformance::reads().get_bool("metrics.breakdownByTaskQueue") == Some(false) {
+        return "__omitted__".into();
+    }
+    queue.to_owned()
+}
+
+/// Record only a new worker pickup. Backoff and start delay precede dispatch
+/// (chasm/lib/activity/activity.go:291-317,362-380 and
+/// service/history/api/recordactivitytaskstarted/api.go:261-282 @ v1.32.0).
+pub fn record_activity_pickup(namespace: &str, queue: &str, wait: std::time::Duration) {
+    histogram!(TASK_SCHEDULE_TO_START_LATENCY_SECONDS,
+        "namespace" => namespace.to_owned(), "operation" => "RecordActivityTaskStarted",
+        "partition" => "__normal__", "service_name" => "history",
+        "task_type" => "Activity", "taskqueue" => activity_queue_label(queue)
+    )
+    .record(wait.as_secs_f64());
+}
+
+/// A present, empty checkpoint counts as a heartbeat with no payload bytes
+/// (chasm/lib/activity/activity.go:2123-2138 and
+/// service/history/workflow/mutable_state_impl.go:2117-2127 @ v1.32.0).
+pub fn record_activity_heartbeat(namespace: &str, bytes: usize) {
+    counter!(ACTIVITY_HEARTBEAT_COUNT_TOTAL,
+        "namespace" => namespace.to_owned(), "service_name" => "history",
+        "operation" => "RecordActivityTaskHeartbeat", "has_details" => (bytes > 0).to_string()
+    )
+    .increment(1);
+    if bytes > 0 {
+        counter!(ACTIVITY_PAYLOAD_SIZE_TOTAL,
+            "namespace" => namespace.to_owned(), "service_name" => "history",
+            "operation" => "RecordActivityTaskHeartbeat"
+        )
+        .increment(bytes as u64);
+    }
+}
+
+/// History's activity dimensions, independent of the attempt that closed
+/// (common/metrics/activity.go:9-29 @ v1.32.0).
+#[derive(Debug)]
+pub struct ActivityMetrics<'a> {
+    namespace: &'a str,
+    queue: &'a str,
+    activity: &'a str,
+    workflow: &'a str,
+    behavior: &'static str,
+}
+
+impl<'a> ActivityMetrics<'a> {
+    /// A standalone execution has no owning workflow or workflow version
+    /// (chasm/lib/activity/activity.go:71,2085-2104 @ v1.32.0).
+    pub fn standalone(namespace: &'a str, queue: &'a str, activity: &'a str) -> Self {
+        Self {
+            namespace,
+            queue,
+            activity,
+            workflow: "__temporal_standalone_activity__",
+            behavior: "Unspecified",
+        }
+    }
+
+    pub(crate) fn workflow(
+        namespace: &'a str,
+        state: &'a tokeira_kernel::WorkflowState,
+        activity: &'a tokeira_kernel::ActivityState,
+    ) -> Self {
+        let behavior = match state.effective_behavior() {
+            tokeira_kernel::VersioningBehavior::Unspecified => "Unspecified",
+            tokeira_kernel::VersioningBehavior::Pinned => "Pinned",
+            tokeira_kernel::VersioningBehavior::AutoUpgrade => "AutoUpgrade",
+        };
+        Self {
+            namespace,
+            queue: &activity.task_queue.0,
+            activity: &activity.activity_type,
+            workflow: &state.workflow_type.0,
+            behavior,
+        }
+    }
+
+    fn labels(&self, operation: &'static str) -> Vec<metrics::Label> {
+        vec![
+            metrics::Label::new("namespace", self.namespace.to_owned()),
+            metrics::Label::new("service_name", "history"),
+            metrics::Label::new("operation", operation),
+            metrics::Label::new("taskqueue", activity_queue_label(self.queue)),
+            metrics::Label::new("activityType", self.activity.to_owned()),
+            metrics::Label::new("workflowType", self.workflow.to_owned()),
+            metrics::Label::new("versioning_behavior", self.behavior),
+        ]
+    }
+
+    /// Termination bypasses completion latency (chasm/lib/activity/activity.go:2182-2188 @ v1.32.0).
+    pub fn terminated(&self) {
+        counter!(ACTIVITY_TERMINATE_TOTAL, self.labels("ActivityTerminated")).increment(1);
+    }
+
+    /// Preserve the fired timer even when the final failure reports a different
+    /// timeout. Supply elapsed time only for a terminal timeout
+    /// (service/history/timer_queue_active_task_executor.go:312-337,
+    /// service/history/workflow/metrics.go:203-217,229-233 and
+    /// chasm/lib/activity/activity.go:2107-2110,2211-2220 @ v1.32.0).
+    pub fn timed_out(&self, kind: &'static str, terminal_age: Option<std::time::Duration>) {
+        let mut labels = self.labels("TimerActiveTaskActivityTimeout");
+        if let Some(elapsed) = terminal_age {
+            histogram!(ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS, labels.clone())
+                .record(elapsed.as_secs_f64());
+        }
+        labels.push(metrics::Label::new("timeout_type", kind));
+        counter!(ACTIVITY_TASK_TIMEOUT_TOTAL, labels.clone()).increment(1);
+        if terminal_age.is_some() {
+            counter!(ACTIVITY_TIMEOUT_TOTAL, labels).increment(1);
+        }
+    }
 }
 
 /// Record one outbound Nexus request, tagged by the originator `namespace` (name), the
@@ -830,6 +980,118 @@ mod tests {
         for (name, kind) in METRIC_NAMES {
             validate_metric_name(name, *kind).unwrap();
         }
+    }
+
+    #[test]
+    fn activity_metric_scopes_preserve_counts_bytes_and_terminal_latency() {
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || {
+            let tags = ActivityMetrics::standalone("ns", "queue", "ship");
+            tags.timed_out("StartToClose", None);
+            tags.timed_out("StartToClose", Some(std::time::Duration::from_secs(7)));
+            tags.terminated();
+            record_activity_heartbeat("ns", 23);
+            record_activity_pickup("ns", "queue", std::time::Duration::from_secs(1));
+            record_activity_pickup("ns", "queue", std::time::Duration::from_secs(2));
+        });
+        let snapshot = snapshot_map(&recorder);
+        let (labels, value) = &snapshot[TASK_SCHEDULE_TO_START_LATENCY_SECONDS];
+        assert_eq!(
+            labels,
+            &HashMap::from([
+                ("namespace".into(), "ns".into()),
+                ("operation".into(), "RecordActivityTaskStarted".into()),
+                ("service_name".into(), "history".into()),
+                ("partition".into(), "__normal__".into()),
+                ("task_type".into(), "Activity".into()),
+                ("taskqueue".into(), "queue".into()),
+            ])
+        );
+        assert!(matches!(value, DebugValue::Histogram(values) if values.len()==2));
+        for (name, count) in [
+            (ACTIVITY_TASK_TIMEOUT_TOTAL, 2),
+            (ACTIVITY_TIMEOUT_TOTAL, 1),
+        ] {
+            let (labels, value) = &snapshot[name];
+            assert_eq!(value, &DebugValue::Counter(count));
+            assert_eq!(labels.len(), 8);
+            assert_eq!(labels["timeout_type"], "StartToClose");
+            assert_eq!(labels["operation"], "TimerActiveTaskActivityTimeout");
+            assert_eq!(labels["activityType"], "ship");
+            assert_eq!(labels["versioning_behavior"], "Unspecified");
+            assert_eq!(labels["workflowType"], "__temporal_standalone_activity__");
+        }
+        let (labels, value) = &snapshot[ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS];
+        assert_eq!(labels.len(), 7);
+        assert!(!labels.contains_key("timeout_type"));
+        assert!(
+            matches!(value, DebugValue::Histogram(values) if values.len()==1 && values[0].into_inner()==7.0)
+        );
+        assert_eq!(
+            snapshot[ACTIVITY_TERMINATE_TOTAL].0["operation"],
+            "ActivityTerminated"
+        );
+        assert_eq!(snapshot[ACTIVITY_TERMINATE_TOTAL].1, DebugValue::Counter(1));
+        assert_eq!(
+            snapshot[ACTIVITY_HEARTBEAT_COUNT_TOTAL].0["has_details"],
+            "true"
+        );
+        assert_eq!(
+            snapshot[ACTIVITY_PAYLOAD_SIZE_TOTAL].1,
+            DebugValue::Counter(23)
+        );
+        assert!(
+            !snapshot[ACTIVITY_PAYLOAD_SIZE_TOTAL]
+                .0
+                .contains_key("has_details")
+        );
+    }
+
+    #[test]
+    fn empty_activity_heartbeat_has_no_payload_sample() {
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || record_activity_heartbeat("ns", 0));
+        let snapshot = snapshot_map(&recorder);
+        assert_eq!(
+            snapshot[ACTIVITY_HEARTBEAT_COUNT_TOTAL].0["has_details"],
+            "false"
+        );
+        assert_eq!(
+            snapshot[ACTIVITY_HEARTBEAT_COUNT_TOTAL].1,
+            DebugValue::Counter(1)
+        );
+        assert!(!snapshot.contains_key(ACTIVITY_PAYLOAD_SIZE_TOTAL));
+    }
+
+    #[cfg(feature = "conformance")]
+    #[test]
+    fn activity_metrics_queue_override_is_live_for_pickup_and_timeout() {
+        crate::conformance::install_registry_reads();
+        let overrides = tokeira_conformance::overrides();
+        let key = "metrics.breakdownByTaskQueue";
+        for (enabled, expected) in [(false, "__omitted__"), (true, "queue")] {
+            overrides
+                .set(key, tokeira_conformance::OverrideValue::Bool(enabled))
+                .unwrap();
+            let recorder = DebuggingRecorder::new();
+            with_local_recorder(&recorder, || {
+                record_activity_pickup("ns", "queue", std::time::Duration::ZERO);
+                ActivityMetrics::standalone("ns", "queue", "ship").timed_out("Heartbeat", None);
+            });
+            let snapshot = snapshot_map(&recorder);
+            assert_eq!(
+                snapshot[TASK_SCHEDULE_TO_START_LATENCY_SECONDS].0["taskqueue"],
+                expected
+            );
+            assert_eq!(
+                snapshot[ACTIVITY_TASK_TIMEOUT_TOTAL].0["taskqueue"],
+                expected
+            );
+            assert!(!snapshot.contains_key(ACTIVITY_TIMEOUT_TOTAL));
+            assert!(!snapshot.contains_key(ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS));
+        }
+        overrides.clear(key);
+        assert_eq!(activity_queue_label("queue"), "queue");
     }
 
     #[test]

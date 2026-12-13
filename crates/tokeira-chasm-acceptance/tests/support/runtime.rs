@@ -194,7 +194,7 @@ impl Stack {
                     &key().namespace_id,
                     failure.message.clone(),
                     failure.encode_to_vec(),
-                    vec![],
+                    None,
                     "worker-v1".into(),
                 )
                 .await

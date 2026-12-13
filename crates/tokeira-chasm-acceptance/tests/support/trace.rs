@@ -240,7 +240,7 @@ async fn delayed_dispatch_probe(stack: &Stack) {
             &key().namespace_id,
             failure.message.clone(),
             failure.encode_to_vec(),
-            vec![],
+            None,
             "clock-probe".into(),
         )
         .await

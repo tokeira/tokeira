@@ -194,7 +194,9 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       155 pass / 25 fail / 1 skip (Ledger rows 6.33 and 14.63). The activity,
       client and API rules suites passed all 9, 5 and 4 leaves respectively.
 
-- [ ] 2. Group 2 — operator RPCs and workflow-activity operations
+- [x] 2. Group 2 — operator RPCs and workflow-activity operations
+  - DONE. All eight operator suites have repeatable results. The only failure
+    belongs to batch start validation.
   - [x] 2.1 Standalone_Path refusal
     - The four handlers replace their Deferred_Stubs; empty `workflow_id` answers by
       the effective switch before any validation; Feature_Matrix rows and
@@ -275,7 +277,7 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - _Requirements: 8.1, 8.2, 9.1, 9.2, 10.1, 10.2, 10.3_
     - DONE. `all_pending_activities`, `reset_unpause_matrix` and `pending_retry_fields` cover
       generated activity sets, reset decisions and the retry timestamps returned by Describe.
-  - [ ] 2.10 Checkpoint: `TestActivityApiPauseClientTestSuite`,
+  - [x] 2.10 Checkpoint: `TestActivityApiPauseClientTestSuite`,
     `TestActivityApiResetClientTestSuite`, `TestActivityApiUpdateClientTestSuite`,
     `TestActivityUpdateExecutionOptionsApi`,
     `TestActivityApiBatchUpdateOptionsClientTestSuite`,
@@ -286,8 +288,16 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     Ledger row for Tier 6.34 and new rows for the suites outside the ordered plan
     record the counts.
     - _Requirements: 14.3, 14.4_
+    - DONE. Each of three runs gave 66 pass / 1 fail / 1 skip across the eight
+      suites. The corpus skips unpause with reset on the execution API.
+      `TestActivityBatchReset_Failed` passes with the query syntax check in
+      `validate_start_batch_request` owned by
+      [batch start validation](../v132-batch-operations-and-workers/tasks.md).
+      Ledger rows 6.34, 13.74, 13.60 and 14.75 record the counts.
 
-- [ ] 3. Group 3 — batch refusal, carried-over work, registry and Ledger
+- [x] 3. Group 3 — batch refusal, carried-over work, registry and Ledger
+  - DONE. The Ledger and functional test order cover all 17 entrypoints,
+    including the registry exclusion for context metadata.
   - [x] 3.1 Batch refusal
     - _Requirements: 12.1, 12.2, 12.3, 12.4_
     - DONE. `standalone_activity_operations_are_refused_first` pins the exact
@@ -356,7 +366,7 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       `tests/testcore/tokeira_conformance_skip.go`. Its companion
       `tokeira_conformance_skip_audit.json` lists all 81 names. Ledger rows
       6.33 and 14.63 distinguish skips from tests that never start.
-  - [ ] 3.5 Checkpoint: every suite in the Introduction clean or classified three runs
+  - [x] 3.5 Checkpoint: every suite in the Introduction clean or classified three runs
     in a row, including `TestActivityAPIBatchCancelClientTestSuite`,
     `TestActivityAPIBatchDeleteClientTestSuite`,
     `TestActivityAPIBatchTerminateClientTestSuite` and
@@ -366,8 +376,14 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     `TestScheduleActivityOnPerNSTQ_Blocked` recorded against the reserved-queue change;
     Ledger and `docs/readiness/functional-test-order.md` updated.
     - _Requirements: 14.2, 14.3, 14.4, 14.5_
+    - DONE. Each run gave 465 pass / 1 fail / 6 skip / 0 unfinished. All three
+      `TestBatchOperationsForStandaloneActivitiesDisabled` cases and both
+      `TestCallbacksDisabled` cases passed. Ledger row 13.73 credits
+      `TestScheduleActivityOnPerNSTQ_Blocked` to the reserved-queue change in
+      `v132-lifecycle-fidelity`. The batch start failure is classified above.
 
-- [ ] 4. Remaining standalone surface
+- [x] 4. Remaining standalone surface
+  - DONE. All 36 named cases passed in each of three runs.
 
   `SA/` denotes `TestStandaloneActivityTestSuite/` and `AP/` denotes
   `TestActivityParityTestSuite/`. Each path names a corpus case.
@@ -447,17 +463,24 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - DONE. Runtime and edge record pickup, heartbeat, timeout and termination
       metrics. Tests cover both queue settings and committed workflow and standalone
       timeouts.
-  - [ ] 4.9 In a separate change to the conformance fork, map the emitted
+  - [x] 4.9 In a separate change to the conformance fork, map the emitted
     metrics and their tags in `tests/testcore/tokeira_metrics_bridge.go`.
     Verify the seven `AP/TestMetrics` and `AP/TestScheduleToStartMetric`
     cases named in 4.8 against the server recordings.
     - _Requirements: 19.5_
-  - [ ] 4.10 Checkpoint. Run `TestStandaloneActivityTestSuite` and
+    - DONE. Fork change `7f1e5624` maps the counters, timers and tags and gives
+      parity its own timeout in both runners. All seven metrics cases passed
+      in each run with that mapping.
+  - [x] 4.10 Checkpoint. Run `TestStandaloneActivityTestSuite` and
     `TestActivityParityTestSuite` three times with the separate fork mapping.
     Confirm all 36 cases above pass on every run, reconcile any remaining failures
     with their owners, and update the Ledger. Verify `TestActivityTestSuite`
     and `TestActivityClientTestSuite` remain clean.
     - _Requirements: 14.1, 14.3, 14.4, 15.9–15.11, 17.1–17.4, 18.1–18.3, 19.1–19.5_
+    - DONE. Server `f7632349` and fork `af21f04b` gave 173 pass / 4 skip for
+      standalone and 206 pass / 1 skip for parity in all three runs (Ledger
+      rows 6.33 and 14.63). The activity and client suites passed all 9 and 5
+      tests respectively.
 
 ## Task Dependency Graph
 

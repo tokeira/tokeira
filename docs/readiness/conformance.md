@@ -421,54 +421,69 @@ those entries to `go test -skip`. The other 13 tests in the first suite and all
 
 ### Standalone activities checkpoint
 
-Measured on 2026-12-12 on macOS against engine
-`8d5da83c946dfcdee67d6e97a2bdd5b6a22f190e` and conformance fork
-`fc92cb0c6a8e5013388c43f3be6485b81e36333d`. The server was built with
-`cargo build -p tokeirad --features conformance --locked`. Its SHA-256 is
-`a838f147137b2a56f17be2ad920385803f168fdf42d8eaefed9f2e86a766837b`, the same binary
-for every run. The Go toolchain is 1.26.8, the version the fork's `go.mod` names.
-No `GOTOOLCHAIN` variable was set.
+Each of three runs gave **465 pass / 1 fail / 6 skip / 0 unfinished**. The same
+tests had the same outcomes in every run. Each suite ran against a fresh
+`tokeirad` built with `--features conformance` at
+`f7632349d053ad912fe883d307e8fee3b2f7a98a`, using the v1.32.0 conformance
+fork at `af21f04b`.
 
-The fork includes the standalone registry entries. Its tree is identical to
-`fbc345f86e818cd64e0baaec3a7df4958a9709ae` on the fork branch. Engine
-`908073dfd07ea52366a1922c68ae2894106b35d5` differs from the measured engine
-only in documentation and a changelog entry.
+Counts are **pass / fail / skip / unfinished** per run. Only terminal tests
+count. A failing suite and its failing subtest contribute one failure. Tests
+excluded before they start contribute no outcome. The baseline uses the same
+rule on the [v1.32.0 outcomes](../../.kiro/specs/temporal-v1.32-compatibility/reference/outcomes-v1.32.0.json).
 
-The `tokeirad` configuration is the one the
-[schedules checkpoint](#schedules-checkpoint) describes, and each run used a fresh
-process, started and reached as the [reset checkpoint](#reset-checkpoint) shows.
+| Suite | Baseline | Each of three runs |
+|---|---:|---:|
+| `TestStandaloneActivityTestSuite` | 1 / 268 / 3 / 0 | 173 / 0 / 4 / 0 |
+| `TestActivityParityTestSuite` | 24 / 60 / 1 / 99 | 206 / 0 / 1 / 0 |
+| `TestActivityTestSuite` | 9 / 0 / 0 / 0 | 9 / 0 / 0 / 0 |
+| `TestActivityClientTestSuite` | 5 / 0 / 0 / 0 | 5 / 0 / 0 / 0 |
+| `TestActivityApiRulesClientTestSuite` | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 |
+| `TestActivityApiPauseClientTestSuite` | 8 / 9 / 1 / 0 | 17 / 0 / 1 / 0 |
+| `TestActivityApiResetClientTestSuite` | 9 / 13 / 0 / 0 | 22 / 0 / 0 / 0 |
+| `TestActivityApiUpdateClientTestSuite` | 4 / 4 / 0 / 0 | 8 / 0 / 0 / 0 |
+| `TestActivityUpdateExecutionOptionsApi` | 0 / 4 / 0 / 0 | 4 / 0 / 0 / 0 |
+| `TestActivityApiBatchUpdateOptionsClientTestSuite` | 2 / 1 / 0 / 0 | 3 / 0 / 0 / 0 |
+| `TestActivityAPIBatchResetClientTestSuite` | 0 / 5 / 0 / 0 | 4 / 1 / 0 / 0 |
+| `TestActivityApiBatchUnpauseClientTestSuite` | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 |
+| `TestActivityAPIBatchCancelClientTestSuite` | 0 / 4 / 0 / 0 | 1 / 0 / 0 / 0 |
+| `TestActivityAPIBatchDeleteClientTestSuite` | 0 / 4 / 0 / 0 | 1 / 0 / 0 / 0 |
+| `TestActivityAPIBatchTerminateClientTestSuite` | 0 / 9 / 0 / 0 | 3 / 0 / 0 / 0 |
+| `TestActivityAPIBatchSecurityTestSuite` | 0 / 1 / 0 / 0 | 1 / 0 / 0 / 0 |
+| `TestActivityApiPause_AttributesToActivityInContextMetadata` | 0 / 1 / 0 / 0 | 0 / 0 / 0 / 0 |
 
-Counts are terminal Go leaf outcomes (pass / fail / skip), excluding parent nodes.
-The "before" column is the recorded v1.32.0 baseline
-(`.kiro/specs/temporal-v1.32-compatibility/reference/outcomes-v1.32.0.json`). Each
-suite produced the same counts in all three runs with the same failing leaves.
+**Batch start validation.** `TestActivityBatchReset_Failed` expects
+`INVALID_ARGUMENT` for a deletion batch with visibility query `()`
+(`tests/activity_api_batch_reset_test.go:564-576 @ v1.32.0`). The measured
+server accepted it. Temporal checks syntax before starting the batch
+(`service/frontend/workflow_handler.go:5765-5772 @ v1.32.0`). This test passes
+on the separate build with the syntax check in `validate_start_batch_request`
+from [batch start validation](../../.kiro/specs/v132-batch-operations-and-workers/tasks.md).
+The counts above keep the measured failure.
 
-| Suite | Before (P / F / S) | Each of final runs 1–3 (P / F / S) | Checkpoint status |
-|---|---:|---:|---|
-| `TestStandaloneActivityTestSuite` | 1 / 268 / 3 | 147 / 26 / 4 | Standalone activity failures, four registry skips |
-| `TestActivityParityTestSuite` | 24 / 60 / 1 + 99 unfinished | 155 / 25 / 1 | Parity failures, one corpus skip |
-| `TestActivityTestSuite` | 9 / 0 / 0 | 9 / 0 / 0 | Clean, unchanged |
-| `TestActivityClientTestSuite` | 5 / 0 / 0 | 5 / 0 / 0 | Clean, unchanged |
-| `TestActivityApiRulesClientTestSuite` | 4 / 0 / 0 | 4 / 0 / 0 | Clean, unchanged |
+**Default refusals and reserved queues.** The cancel, delete and terminate
+cases of `TestBatchOperationsForStandaloneActivitiesDisabled` and both cases of
+`TestCallbacksDisabled` passed every time. The pass for
+`TestScheduleActivityOnPerNSTQ_Blocked` belongs to the
+[reserved per-namespace queue change](../../.kiro/specs/v132-lifecycle-fidelity/tasks.md).
 
-Four registry entries report skips inside the standalone suite for
-`TestCallbacks`, `TestPauseActivityExecution`, `TestUnpauseActivityExecution` and
-`TestResetActivityExecution`. The parity suite itself skips
-`TestUnpauseWithoutPause/WorkflowActivity`
-(`tests/activity_parity_test.go:529-534 @ v1.32.0`). The registry excludes its
-`StandaloneActivity` counterpart. The other standalone exclusions never start
-and contribute no outcomes.
+**Metrics.** All 36 named [standalone and parity cases](../../.kiro/specs/v132-standalone-activities/tasks.md)
+passed, including the seven `TestMetrics` and `TestScheduleToStartMetric` cases
+for termination, timeouts and first and retry attempts with queue breakdown
+on and off. The fork includes the metrics and tag mappings from `7f1e5624`.
 
-The 26 standalone failures cover execution size on describe, heartbeat totals,
-response and request links, replies by ID after a retry and the retry policy
-returned on poll. Of the 25 parity failures, 15 exercise workflow activity
-operator RPCs or pending retry fields, three cover standalone completion by ID
-and cancellation checks, and seven cover activity counters and timers.
-
-In single runs on the same server, `TestNexusAPIValidationTestSuite` returned
-15 / 1 / 0 with the same failure as before, `TestQueryWorkflowSuite` returned
-8 / 0 / 0, `TestAdvancedVisibilitySuite` and `TestAdvancedVisibilitySuiteLegacy`
-each returned 21 / 0 / 1, and `TestWorkflowVisibilityTestSuite` returned 1 / 0 / 0.
+**Skips and exclusions.** The standalone registry reports four skips for
+`TestCallbacks`, `TestPauseActivityExecution`, `TestUnpauseActivityExecution`
+and `TestResetActivityExecution`. These need callbacks or standalone operator
+commands enabled (`chasm/lib/activity/config.go:37-47 @ v1.32.0`).
+The corpus itself skips parity's `TestUnpauseWithoutPause/WorkflowActivity`
+and the pause suite's `execution-api/TestActivityPauseApi_WithReset`
+(`tests/activity_parity_test.go:529-534` and
+`tests/activity_api_pause_test.go:551-555 @ v1.32.0`).
+The registry excludes the context metadata entrypoint before it starts.
+It needs `frontend.contextMetadataSetTrailer` enabled at startup, which defaults
+to false (`tests/activity_api_pause_test.go:980-990`, `service/frontend/fx.go:521-526`
+and `common/dynamicconfig/constants.go:869-873 @ v1.32.0`).
 
 ## Tier-2 functional corpus — cluster status
 
@@ -549,7 +564,13 @@ live DSQL and embedded snapshot recovery are outside its evidence.
 
 | Tier | Suite | Result | Date | Notes |
 |------|-------|--------|------|-------|
-| 14.63 | `TestActivityParityTestSuite` | **155 pass / 25 fail / 1 skip** | 2026-12-12 | Three identical v1.32.0 runs. Failures include workflow activity operations, retry fields, standalone replies and metrics. The corpus skips unpause without pause on a workflow activity ([standalone activities checkpoint](#standalone-activities-checkpoint)). |
+| 14.75 | `TestActivityAPIBatchResetClientTestSuite` + `TestActivityApiBatchUnpauseClientTestSuite` | **8 pass / 1 fail / 0 skip / 0 unfinished** | — | Reset passes four and fails `TestActivityBatchReset_Failed` on query syntax. Unpause passes all four. See [batch start validation](#standalone-activities-checkpoint). |
+| 14.64 | `TestActivityAPIBatchCancelClientTestSuite` + `TestActivityAPIBatchDeleteClientTestSuite` + `TestActivityAPIBatchTerminateClientTestSuite` | **5 pass / 0 fail / 0 skip / 0 unfinished** | — | Cancel, delete and terminate pass 1, 1 and 3 tests respectively, including all three [default refusals](#standalone-activities-checkpoint). |
+| 14.63 | `TestActivityParityTestSuite` | **206 pass / 0 fail / 1 skip / 0 unfinished** | — | All seven named metrics cases pass. The corpus skips unpause without pause on a workflow activity ([standalone activities checkpoint](#standalone-activities-checkpoint)). |
+| 13.74 | `TestActivityApiPauseClientTestSuite` | **17 pass / 0 fail / 1 skip / 0 unfinished** | — | The execution API has no reset flag on unpause. The corpus skips that [case](#standalone-activities-checkpoint). |
+| — | `TestActivityApiPause_AttributesToActivityInContextMetadata` | **0 pass / 0 fail / 0 skip / 0 unfinished** | — | The [registry exclusion](#standalone-activities-checkpoint) for the startup trailer setting prevents this test from starting. |
+| 13.73 | `TestActivityAPIBatchSecurityTestSuite` | **1 pass / 0 fail / 0 skip / 0 unfinished** | — | `TestScheduleActivityOnPerNSTQ_Blocked` passes under the [reserved-queue change](../../.kiro/specs/v132-lifecycle-fidelity/tasks.md). |
+| 13.60 | `TestActivityUpdateExecutionOptionsApi` | **4 pass / 0 fail / 0 skip / 0 unfinished** | — | All four execution options tests pass in each [run](#standalone-activities-checkpoint). |
 | 13.59 | `TestTimeSkippingPropagationTestSuite` | **0 pass / 0 fail / 0 skip** | 2026-12-12 | Three identical v1.32.0 runs. No test starts. The registry excludes 12 tests requiring time skipping enabled ([time-skipping checkpoint](#time-skipping-checkpoint)). |
 | 12.58 | `TestTimeSkippingFastForwardFunctionalSuite` | **0 pass / 0 fail / 0 skip** | 2026-12-12 | Three identical v1.32.0 runs. No test starts. The registry excludes 10 tests requiring time skipping enabled ([time-skipping checkpoint](#time-skipping-checkpoint)). |
 | 11.52 | `TestTimeSkippingTestSuite` | **1 pass / 0 fail / 0 skip** | 2026-12-12 | Three identical v1.32.0 runs. Only `TestTimeSkipping_FeatureDisabled` runs. The registry excludes 13 tests requiring time skipping enabled ([time-skipping checkpoint](#time-skipping-checkpoint)). |
@@ -564,8 +585,8 @@ live DSQL and embedded snapshot recovery are outside its evidence.
 | 7.37 | `TestNexusWorkflowTestSuite` | ✅ **CLEAN — 19 active leaves / 0 fail / 0 skips** (23 passing outcomes including parents; 2× consecutive fresh-process runs) | 2026-07-18 | Nexus cancellation now has a durable child lifecycle attached to each authoritative pending operation. A pre-start request remains undispatched until the handler's `Started` outcome supplies its token; successful delivery emits `NexusOperationCancelRequestCompleted`, non-retryable delivery emits `NexusOperationCancelRequestFailed`, and retryable delivery backs off without a history event or workflow task before the runtime scanner re-dispatches it. Describe exposes the cancellation state/attempt/failure/deadline fields and orders pending operations by immutable scheduled-event ID for stable output. The parent Nexus operation remains pending after cancellation acknowledgement, matching v1.31.0. External HTTP response admission enforces both the 2 MiB raw-body cap and the decoded public Payload protobuf-size cap, and terminal call errors retain the v1.31.0 outer Nexus-operation failure chain. Kernel work is limited to deterministic serializable state, event emission, replay, fencing, and derived dispatch; HTTP, retry classification/backoff, clocks, and scanning remain runtime-owned. Focused kernel/runtime/edge tests and clippy pass. |
 | 7.36 | `TestNexusAPIValidationTestSuite` | ✅ **CLEAN — 16 active leaves / 0 fail / 0 skips** (23 passing outcomes including parents; 2× consecutive fresh-process runs) | 2026-07-17 | Tokeira now serves caller-facing Nexus Start/Cancel HTTP routes on the existing tonic listener and dispatches through the disposable runtime Nexus broker to ordinary SDK Nexus workers. Both namespace/task-queue and endpoint routes implement v1.31.0 preprocessing, percent decoding, 2 MiB payload admission, timeout propagation, operation-token precedence, exact worker response/failure serialization, and terminal/preprocess telemetry. The worker transport uses the exact v1.31.0 protobuf Nexus task token, validates namespace identity and response/failure shapes before atomically consuming broker correlation, and resolves HTTP waiters without placing delivery correctness in the kernel. Authorization runs after target resolution and before payload conversion/publication; production uses the shared auth foundation, while a conformance-only namespace-scoped callback bridge preserves each corpus `SetOnAuthorize` closure without adding a production callback surface. Principal attribution, stable workflow/activity token namespace envelopes, and cross-namespace WFT-command reauthorization were completed as shared auth-foundation work; the pure kernel gained only deterministic per-event principal stamps, persisted atomically as a history sidecar and projected through public history field 303. The first harness attempt exposed only a Shape-2 observation gap: Tokeira already emitted the exact `namespace_not_found` counter, but the shared-process scraper discarded it because a deliberately missing namespace cannot belong to a registered namespace set. The fork now serializes capture windows and admits only that terminal outcome through the unknown-namespace filter, recreating Temporal's per-cluster metric-registry isolation without fabricating samples or editing corpus tests. Native auth (21), edge/conformance (438), runtime, kernel, storage+DSQL, and focused harness tests pass. |
 | 7.35 | `TestNexusEndpointsFunctionalSuite` | ✅ **CLEAN — 42 active leaves / 0 fail / 0 skips** (54 passing outcomes including parents; 2× consecutive fresh-process runs) | 2026-07-16 | Tokeira's existing OperatorService endpoint implementation passed every public create/get/update/delete/list validation and fidelity assertion without a product change. The initial 15-pass/13-fail baseline was a Shape-2 harness defect: the corpus's shared setup and Matching/Common leaves call Temporal's private MatchingService and persistence-manager views, while the out-of-process shim embedded a nil generated client. The Temporal fork now translates those views onto the real Tokeira OperatorService registry, preserving v1.31.0's ID-ordered internal pagination, endpoint/table versions, long-poll wakeup, error typing, persistence ordering, namespace-ID representation, and non-nil internal HLC projection. Only the private matching-owner table-version/notification metadata is kept in the harness because the public API has no representation for it; all endpoint records and mutations remain authoritative in Tokeira. Cluster-global endpoints retain their registered namespace IDs across per-suite cluster teardown through a process-scoped identity catalog, without widening per-cluster metric scope. Focused Shape-2 adapter tests pass. No Tokeira code, kernel, skip-registry, or corpus-test change. |
-| 6.34 | `TestActivityApiResetClientTestSuite` + `TestActivityAPIUpdateClientTestSuite` + `TestActivityApiBatchUpdateOptionsClientTestSuite` + `TestActivityApiRulesClientTestSuite` | ✅ **CLEAN — 15 active leaves / 0 fail / 0 skips** (2× fresh-process runs for rules, direct update, and batch update; repeated clean reset runs) | 2026-07-16 | The workflow-scoped activity-control RPCs are restored to the v1.31.0 surface: their API comments announce future deprecation but the target release has neither formal deprecation markers nor replacement RPCs. Pause is idempotent, fences only scheduled work, and lets a running attempt finish; paused retryable failure advances the attempt, clears started fields, and parks without dispatch. Reset applies attempt-one, keep-paused, jitter, restore-original options, deferred heartbeat clearing, and reset/pause heartbeat flags; unpause is a no-op when already unpaused and bumps the stamp for every actual unpause. The shared attempt validator remains intact, matching `IsActivityTaskNotFoundForToken` in v1.31.0. UpdateActivityOptions supports id/type/all selectors, retry-policy field masks, original schedule-event restoration, and both direct and batch execution. Workflow Rules now use a durable namespace registry with v1.31.0 duplicate, capacity, expiration-retention, and CRUD-gate semantics. Ordinary, eager, retry-preparation, and retry-timer paths all evaluate current rules independently of the CRUD gate and persist rule-derived pause provenance before dispatch; a deterministic parked-poll regression and six fresh-process `PrePause` runs cover the former admission race. Kernel work remains limited to deterministic activity state/dispatch decisions; rule registry/evaluation, heartbeat, and retry preparation stay storage/runtime-owned. Runner totals: reset 6/6, direct update 5/5, batch update 3/3, rules 5/5. No Temporal-fork change. |
-| 6.33 | `TestStandaloneActivityTestSuite` | ✅ **CLEAN — 174 pass / 0 fail / 0 native skips / 0 unfinished + 3 existing registry exclusions** (2× consecutive fresh-process runs with wire capture) | 2026-09-17 | CHASM extension stage 16 rerun, detailed above, preserves the release baseline after the archetype, callback, clock, and native-visibility changes. Original implementation verification (2026-07-14): Baseline with standalone activities disabled was 2 pass / 125 fail; after delivering the suite's live overrides, the actionable baseline was 125 pass / 39 fail. The conformance bridge now applies v1.31.0's standalone-activity enablement, long-poll timeout/buffer, and visibility page-size settings at runtime, and conformance builds keep the timer sweeper available so an enablement override received after process start is effective. Standalone polling now waits on committed dispatch notifications for delayed and timer-created retries, while never-seen queues still fall through to ordinary workflow activity polling. Activity state preserves completion/failure worker identity, cancellation requester identity and details, termination identity, prior-attempt completion time, current retry interval, and current-attempt scheduled time; Describe returns normalized retry-policy and timeout defaults, explicit empty search attributes, and omits `last_failure` for canceled/terminated outcomes. Caller search attributes flow into activity visibility, list results retain them, count supports `GROUP BY ExecutionStatus` with public payload encoding, page sizes default/cap at 1,000, and invalid visibility expressions map to `INVALID_ARGUMENT`. All behavior was verified against the standalone CHASM implementation in Temporal v1.31.0. No kernel or Temporal-fork change: the implementation remains in the CHASM activity component/state machine, edge, projection, conformance bridge, and conformance-only boot wiring. Focused CHASM, edge, projection, and conformance tests pass. Each of three runs against v1.32.0 recorded 147 pass / 26 fail / 4 registry skips ([standalone activities checkpoint](#standalone-activities-checkpoint)). |
+| 6.34 | `TestActivityApiResetClientTestSuite` + `TestActivityApiUpdateClientTestSuite` + `TestActivityApiBatchUpdateOptionsClientTestSuite` + `TestActivityApiRulesClientTestSuite` | **37 pass / 0 fail / 0 skip / 0 unfinished** | — | Reset, direct update, batch update and rules pass 22, 8, 3 and 4 tests respectively in each [run](#standalone-activities-checkpoint). |
+| 6.33 | `TestStandaloneActivityTestSuite` | **173 pass / 0 fail / 4 skip / 0 unfinished** | — | Both callback refusal cases pass. The four [registry skips](#standalone-activities-checkpoint) require callbacks or standalone operator commands enabled. |
 | 5.32 | `TestCallbacksSuiteHSM` + `TestCallbacksSuiteCHASM` | ✅ **CLEAN — 11 active HSM leaf passes / 0 fail / 1 classified top-level CHASM exclusion** (2× consecutive fresh-process final-binary HSM runs) | 2026-07-13 | Combined baseline: 6 pass / 22 fail. The edge now applies v1.31.0 callback count, URL, header, scheme/host, wildcard-address, and `AllowInsecure` validation with exact messages; the conformance bridge carries the three scalar overrides plus structured `allowedAddresses` JSON. Continuation closes no longer fire callbacks: continue-as-new and retry-in-progress failure/timeout preserve `Standby` callbacks for the successor, while chain-terminal closes still dispatch. Callback attempts now record a one-based count and completion timestamp for every result, clear prior failure on success, decode Nexus handler errors to v1.31.0's public error text, and expose the complete state through Describe. The retry scanner dispatches due callbacks independently, eliminating a deterministic multi-callback head-of-line deadlock. Kernel involvement is limited to the authoritative continuation-vs-terminal eligibility clamp and attempt-state transition; all HTTP/config work remains runtime/edge. CHASM is an exact registry exclusion because the suite requires the stock server's internal CHASM feature mode, already outside the campaign scope. Each final HSM runner tally was 14 pass / 0 fail / 0 skip including parents. Production external-callback allow-list configuration remains OPEN: feature-off Tokeira retains accept-after-shape-validation rather than v1.31.0's empty-list rejection default. |
 | 5.31 | `TestLinksTestSuite` | ✅ **CLEAN — 4 active leaf passes / 0 fail / 0 skips** (2× consecutive fresh-process final-binary runs) | 2026-07-13 | Baseline 2/4: SignalWorkflow and SignalWithStart already preserved links, while RequestCancel and Terminate validated their links with the shared v1.31.0 count/size/type/identity rules but dropped them before the transition. The corrected `grpc-edge-transport` spec now requires lifecycle-link preservation. The edge maps validated ordered links into the existing internal model, the pure kernel carries them as deterministic request/event data on `WorkflowExecutionCancelRequested` and `WorkflowExecutionTerminated`, and the history serializer emits them on the outer `HistoryEvent.links` field. Internal lifecycle producers explicitly author empty link lists. Generated edge round-trip and kernel event-pass-through properties plus a 100-case serializer property prove ordered equality for both operations. The kernel change is data-shape only: no I/O, async, storage, metrics, or new transition decision. Each final runner tally was 5 pass / 0 fail / 0 skip including the suite parent. No Temporal-fork change. |
 | 5.30 | `TestScheduleV1` | ✅ **CLEAN — 15 active public leaves pass / 0 fail / 4 classified internal-implementation exclusions** (2× consecutive fresh-process final-binary runs) | 2026-07-13 | The V1 schedule surface now preserves workflow input, headers, user metadata, schedule-owned search attributes, terminal action status, last successful completion result, and continued failure; schedule firings are ordinary workflow starts rather than Workflow Cron executions. Calendar/cron normalization now matches v1.31.0 for stepped singleton ranges, omitted zero interval phase, comments, `(start, end]` matching-time bounds, first-evaluation creation bounds, and the ten-entry ListSchedules spec projection limit. Update preserves absent search attributes, rejects memo replacement with the v1.31.0 precondition, duplicate creation carries `WorkflowExecutionAlreadyStartedFailure`, internal per-namespace task queues are rejected, schedule visibility filters support conjunctions/disjunctions and `TemporalSchedulePaused`, and scheduled starts observe the conformance-wired `worker.schedulerNamespaceStartWorkflowRPS` per-namespace rate. The Temporal fork also binds proto assertions to each Shape-2 subtest and unwraps the runner's single namespace-constrained dynamic-config value without inventing multi-constraint precedence. Classified exclusions: `TestRefresh` and `TestNextTimeCache` inspect Temporal's private scheduler-workflow history/state; the two CHASM-sentinel leaves require its unavailable in-process `SchedulerClient` and migration internals. Because the runner applies these through `go test -skip`, its final tally is 18 pass / 0 fail / 0 emitted skip (suite parent + 15 active leaves + two nested internal-task-queue cases); focused registry tests prove all four exclusions and keep public siblings active. Tokeira's native schedule store, carried completion/failure state, and rate limiter remain process-local; restart durability is still open. No kernel change. |

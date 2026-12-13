@@ -8,6 +8,11 @@
 > A tier identifies the suite and its owner. The fork's skip registry can exclude individual
 > tests or an entire entrypoint. [`conformance.md`](./conformance.md) records the results.
 
+Activity counts are **pass / fail / skip / unfinished** for terminal tests in each of three
+runs on server `f7632349` with fork `af21f04b`. Counts follow the order of the suites in
+each row. The [standalone activities checkpoint](./conformance.md#standalone-activities-checkpoint)
+explains the skips, exclusions and batch query failure.
+
 ## Ordering principle
 
 Foundational suites gate everything else. A broken start / workflow-task / activity path cascades into
@@ -23,7 +28,7 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 |---|-------|-----------|
 | 1 | `TestWorkflowTestSuite` | Start → WFT → complete; the spine. |
 | 2 | `TestWorkflowTaskTestSuite` | WFT lifecycle, completion commands, failures. |
-| 3 | `TestActivityTestSuite`, `TestActivityClientTestSuite` | Schedule → start → complete/fail/cancel, heartbeats, timeouts. |
+| 3 | `TestActivityTestSuite`, `TestActivityClientTestSuite` | Scheduling, worker replies, heartbeats and timeouts. 9 / 0 / 0 / 0 and 5 / 0 / 0 / 0. |
 | 4 | `TestStickyTqTestSuite` | Sticky task-queue replay boundary. |
 | 5 | `TestUserTimersTestSuite`, `TestWorkflowTimerTestSuite` | Timer start/fire/cancel. |
 | 6 | `TestTransientTaskSuite` | Transient WFT / retry. |
@@ -74,12 +79,12 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 | 31 | `TestLinksTestSuite` | Event links. |
 | 32 | `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM` | Completion callback admission and delivery in both modes (`v132-nexus`). |
 
-### Tier 6 — Standalone Activities (Public Preview; gated on by the test)
+### Tier 6 — Standalone activities and workflow activity controls
 
 | # | Suite | Exercises |
 |---|-------|-----------|
-| 33 | `TestStandaloneActivityTestSuite` | First-class activity executions (C1). |
-| 34 | `TestActivityApiResetClientTestSuite`, `TestActivityAPIUpdateClientTestSuite`, `TestActivityApiBatchUpdateOptionsClientTestSuite`, `TestActivityApiRulesClientTestSuite` | Workflow-scoped activity control and rules — confirmed in-surface for v1.31.0; clean in Tier 6.34. |
+| 33 | `TestStandaloneActivityTestSuite` | Standalone execution, description, links, worker replies and callback refusals. 173 / 0 / 4 / 0. |
+| 34 | `TestActivityApiResetClientTestSuite`, `TestActivityApiUpdateClientTestSuite`, `TestActivityApiBatchUpdateOptionsClientTestSuite`, `TestActivityApiRulesClientTestSuite` | Workflow activity reset, direct update, batch update and rules. 22 / 0 / 0 / 0, 8 / 0 / 0 / 0, 3 / 0 / 0 / 0 and 4 / 0 / 0 / 0. |
 
 ### Tier 7 — Nexus
 
@@ -158,19 +163,23 @@ task forwarding, poll forwarding or asynchronous matching. See the
 | # | Suite | Exercises |
 |---|-------|-----------|
 | 59 | `TestTimeSkippingPropagationTestSuite` | Propagation of time skipping across executions (`v132-gated-surfaces`). |
-| 73 | `TestActivityAPIBatchSecurityTestSuite` | `v132-standalone-activities` tracks the suite. `v132-lifecycle-fidelity` owns the refusal to schedule a workflow activity on the reserved per-namespace queue. |
-| 74 | `TestActivityApiPauseClientTestSuite` | Pausing and unpausing workflow activities through the legacy and execution APIs (`v132-standalone-activities`). |
-| 60 | `TestActivityUpdateExecutionOptionsApi` | Updating activity execution options (`v132-standalone-activities`). |
+| 73 | `TestActivityAPIBatchSecurityTestSuite` | `TestScheduleActivityOnPerNSTQ_Blocked` covers the reserved per-namespace queue refusal in `v132-lifecycle-fidelity`. 1 / 0 / 0 / 0. |
+| 74 | `TestActivityApiPauseClientTestSuite` | Pausing and unpausing workflow activities through the legacy and execution APIs (`v132-standalone-activities`). 17 / 0 / 1 / 0. |
+| 60 | `TestActivityUpdateExecutionOptionsApi` | Updating activity execution options (`v132-standalone-activities`). 4 / 0 / 0 / 0. |
 | 61 | `TestWorkflowAPIBatchCancelClientTestSuite`, `TestWorkflowAPIBatchDeleteClientTestSuite`, `TestWorkflowAPIBatchTerminateClientTestSuite` | Cancelling, deleting and terminating workflows by target or query (`v132-batch-operations-and-workers`). |
 | 62 | `TestWorkflowAPIBatchResetClientTestSuite`, `TestWorkflowAPIBatchSignalClientTestSuite`, `TestWorkflowAPIBatchUpdateOptionsClientTestSuite` | Resetting, signalling and updating selected workflows (`v132-batch-operations-and-workers`). |
+
+The registry excludes `TestActivityApiPause_AttributesToActivityInContextMetadata`
+before it starts because it requires `frontend.contextMetadataSetTrailer` enabled at
+startup. This separate entrypoint has 0 / 0 / 0 / 0.
 
 ### Tier 14 — Activity parity, activity batches and Nexus operations
 
 | # | Suite | Exercises |
 |---|-------|-----------|
-| 63 | `TestActivityParityTestSuite` | Comparing workflow and standalone activities across retries and operator actions (`v132-standalone-activities`). |
-| 75 | `TestActivityAPIBatchResetClientTestSuite`, `TestActivityApiBatchUnpauseClientTestSuite` | Resetting and unpausing activities in workflows selected by a visibility query (`v132-standalone-activities`). |
-| 64 | `TestActivityAPIBatchCancelClientTestSuite`, `TestActivityAPIBatchDeleteClientTestSuite`, `TestActivityAPIBatchTerminateClientTestSuite` | Cancelling, deleting and terminating standalone activities in batches (`v132-standalone-activities`). |
+| 63 | `TestActivityParityTestSuite` | Comparing workflow and standalone retries, operator actions and metrics (`v132-standalone-activities`). 206 / 0 / 1 / 0. |
+| 75 | `TestActivityAPIBatchResetClientTestSuite`, `TestActivityApiBatchUnpauseClientTestSuite` | Resetting and unpausing activities selected by query (`v132-standalone-activities`). 4 / 1 / 0 / 0 and 4 / 0 / 0 / 0. `TestActivityBatchReset_Failed` passes with the batch start syntax check in `v132-batch-operations-and-workers`. |
+| 64 | `TestActivityAPIBatchCancelClientTestSuite`, `TestActivityAPIBatchDeleteClientTestSuite`, `TestActivityAPIBatchTerminateClientTestSuite` | Refusing standalone batch cancellation, deletion and termination by default (`v132-standalone-activities`). 1 / 0 / 0 / 0, 1 / 0 / 0 / 0 and 3 / 0 / 0 / 0. |
 | 65 | `TestNexusWorkflowTestSuiteCHASM` | Workflow Nexus operations through CHASM (`v132-nexus`). |
 
 ### Tier 15 — Workflow signals and updates through Nexus

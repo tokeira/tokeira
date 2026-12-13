@@ -1370,6 +1370,61 @@ Temporal keeps, so I can diagnose a failed attempt from its recorded cause.
    Five bytes keep the cause with one byte for its text, even if it keeps
    no fields (`common/failure/failure.go:48-55,86-90 @ v1.32.0`).
 
+### Requirement 27: Bound the search for a schedule's next time
+
+**User Story:** As a schedule owner, I want a clear error when exclusions
+prevent the scheduler from finding a next time, so I can fix the spec.
+
+For example, a calendar that includes and excludes every second can be
+created or supplied in an update. Asking for matching times in the next
+hour returns an error. `TestMirroredIncludeExcludeSpec` and
+`TestMirroredIncludeExcludeSpecOnUpdate` exercise both paths with a limit of
+1,000 (`tests/schedule_test.go:5236-5312 @ v1.32.0`).
+
+#### Acceptance Criteria
+
+1. WHEN searching for one next time, THE scheduler SHALL count each distinct
+   nominal time rejected by an exclusion once, before jitter, starting again
+   after every accepted time. A second that no inclusion matches and a time
+   beyond the spec's inclusive end do not count
+   (`service/worker/scheduler/spec.go:295-340,344-385 @ v1.32.0`).
+2. WHEN the count reaches 86,400, THE search SHALL flag a warning and continue.
+   WHEN it reaches 1,209,600, THE search SHALL stop before another candidate.
+   WHERE the conformance build has a `scheduler.specMaxIterations` override,
+   THE search SHALL use that integer as the hard limit, with a nonpositive
+   value disabling it. Production uses the two constants
+   (`common/dynamicconfig/constants.go:3517-3530` and
+   `service/worker/scheduler/spec.go:304-324 @ v1.32.0`).
+3. IF any next-time search hits the hard limit, THEN `ListScheduleMatchingTimes`
+   SHALL answer `INVALID_ARGUMENT` with “the schedule calendar specification has
+   too many exclusions. Please modify the specification.” and no partial list.
+   THE query SHALL search strictly after the start, test its inclusive end
+   after each search, and stop after 1,000 results
+   (`chasm/lib/scheduler/scheduler.go:107,811-825`,
+   `service/worker/scheduler/workflow.go:94,1173-1189` and
+   `service/worker/scheduler/spec.go:60-61 @ v1.32.0`).
+4. WHEN a running schedule hits the hard limit, THE scheduler SHALL keep
+   actions already found and leave no next wakeup. Ordinary idle retention
+   applies. THE schedule SHALL remain editable, with its pause flag and notes
+   unchanged. WHEN the spec is updated, THE scheduler SHALL search it afresh
+   (`chasm/lib/scheduler/spec_processor.go:197-209,230-238`,
+   `chasm/lib/scheduler/generator_tasks.go:137-184`,
+   `chasm/lib/scheduler/scheduler.go:930-938` and
+   `service/worker/scheduler/workflow.go:611-628,1679-1691 @ v1.32.0`).
+5. WHEN describe searches for future actions, THE response SHALL include only
+   times found before the limit, empty if the first search fails, with no
+   invalid-schedule error (`chasm/lib/scheduler/generator.go:98-114` and
+   `chasm/lib/scheduler/scheduler.go:723-739 @ v1.32.0`).
+6. WHEN processing a range of scheduled or backfill actions, THE scheduler
+   SHALL log and increment `schedule_compute_limit_exceeded` once on a hard
+   stop, or `schedule_compute_limit_warning` once if any search warned and
+   none failed. THE counters SHALL carry `namespace` and
+   `scheduler_backend=chasm`. THE read APIs SHALL emit neither counter
+   (`chasm/lib/scheduler/spec_processor.go:87-108,135-136,197-238`,
+   `chasm/lib/scheduler/backfiller_tasks.go:179-211`,
+   `chasm/lib/scheduler/util.go:43-49` and
+   `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
+
 ## Iteration and Feedback Notes
 
 - Replays on 2026-09-15 against the campaign head reproduced the baseline exactly for

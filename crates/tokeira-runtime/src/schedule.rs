@@ -6,6 +6,10 @@
 //! module deliberately stores codec-neutral domain values so the edge crate can
 //! translate protobufs without owning schedule behavior.
 
+mod search;
+
+use search::{Limits, search};
+pub use search::{list_schedule_matching_times, schedule_backfill_times};
 use tokeira_kernel::deadline_after;
 
 use std::{
@@ -42,6 +46,9 @@ pub struct ScheduleId(pub String);
 pub struct ScheduleEntry {
     pub schedule_id: ScheduleId,
     pub namespace_id: NamespaceId,
+    /// The scheduler's counters use the namespace name even when evaluated
+    /// asynchronously, after the creating request has gone away.
+    pub namespace: String,
     pub spec: ScheduleSpec,
     pub action: ScheduleAction,
     pub policies: SchedulePolicies,
@@ -56,6 +63,17 @@ pub struct ScheduleEntry {
     /// the next start as Temporal's `ContinuedFailure`.
     pub continued_failure: Option<Payload>,
     pub conflict_token: Vec<u8>,
+}
+
+impl ScheduleEntry {
+    /// Describe and visibility share the generator's terminal result. Moving
+    /// the preview start forward must not expose times past a hard stop.
+    pub fn future_action_times(&self, now: OffsetDateTime, count: usize) -> Vec<OffsetDateTime> {
+        if self.info.wakeup == Wakeup::Stopped {
+            return Vec::new();
+        }
+        compute_next_times(&self.spec, now, count, &self.schedule_id)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -152,9 +170,9 @@ pub const MIN_CATCHUP_WINDOW: Duration = Duration::seconds(10);
 /// @ v1.32.0`). Tokeira keeps it as a constant rather than a setting.
 pub const SCHEDULE_RETENTION: Duration = Duration::days(7);
 
-/// How far ahead the idle check looks for a schedule's next spec time. It is
-/// the ceiling [`compute_next_times`] already searches to, so the check never
-/// scans further than describe does.
+/// Without exclusions the idle check and describe share a preview horizon.
+/// Exclusions need the full next-time search to distinguish a hard stop
+/// from a sparse calendar.
 const NEXT_TIME_HORIZON: Duration = Duration::days(366);
 
 /// The time of the last event that happened to a schedule: its creation, its
@@ -249,8 +267,19 @@ pub struct ScheduleState {
     pub remaining_actions: i64,
 }
 
+// The tick loop must not start a fresh exclusion count every second. This
+// in-memory generator result belongs to the spec, independently of action
+// bookkeeping, manual triggers and the public pause flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wakeup {
+    Unsearched,
+    At(OffsetDateTime),
+    Stopped,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleInfo {
+    wakeup: Wakeup,
     pub action_count: i64,
     pub missed_catchup_window: i64,
     pub overlap_skipped: i64,
@@ -273,6 +302,7 @@ pub struct ScheduleInfo {
 impl ScheduleInfo {
     pub fn new(now: OffsetDateTime) -> Self {
         Self {
+            wakeup: Wakeup::Unsearched,
             action_count: 0,
             missed_catchup_window: 0,
             overlap_skipped: 0,
@@ -396,11 +426,9 @@ pub struct ScheduleStore {
     next_start: tokio::sync::Mutex<HashMap<NamespaceId, tokio::time::Instant>>,
     /// The idle check's memo: for a schedule found able to fire again, the
     /// conflict token it was checked at and the time until which that answer
-    /// holds. Calendar specs are matched second by second, so searching an
-    /// idle schedule's next time on every tick would cost up to a year's scan
-    /// each second; the answer cannot change until the schedule changes (its
-    /// token moves) or the time found arrives. It is a cache only: losing it
-    /// on restart repeats one search, never changes an expiration.
+    /// holds. The answer cannot change until the schedule changes (its token
+    /// moves) or the time found arrives. Losing this cache on restart repeats
+    /// one search without changing an expiration.
     next_time_holds: DashMap<(NamespaceId, ScheduleId), (Vec<u8>, OffsetDateTime)>,
 }
 
@@ -465,7 +493,21 @@ impl ScheduleStore {
         if !conflict_token.is_empty() && entry.conflict_token != conflict_token {
             return Err(ScheduleError::StaleConflictToken);
         }
+        let previous = (entry.info.wakeup != Wakeup::Unsearched).then(|| {
+            (
+                entry.spec.clone(),
+                entry.info.update_time,
+                entry.state.paused,
+            )
+        });
         updater(&mut entry);
+        if let Some((spec, updated, paused)) = previous
+            && (entry.spec != spec
+                || entry.info.update_time != updated
+                || entry.state.paused != paused)
+        {
+            entry.info.wakeup = Wakeup::Unsearched;
+        }
         entry.info.buffer_size = entry.info.buffered_actions.len() as i64;
         // Every successful mutation advances the token so any concurrent holder
         // of the previous token now reads as stale.
@@ -540,12 +582,19 @@ impl ScheduleStore {
         !(can_take_scheduled_action && self.may_fire_after(entry, now))
     }
 
-    /// Whether `entry`'s spec has a time after `now`, searched no further
-    /// than [`NEXT_TIME_HORIZON`] and remembered in `next_time_holds` until
-    /// the schedule changes or the time found arrives. Finding none within
-    /// the horizon proves exhaustion only when [`spec_ends_by`] says so;
-    /// otherwise the schedule is held for another horizon.
+    /// A missing wakeup after a complete search is terminal. A preview
+    /// limited to [`NEXT_TIME_HORIZON`] proves exhaustion only when
+    /// [`spec_ends_by`] rules out every later time.
     fn may_fire_after(&self, entry: &ScheduleEntry, now: OffsetDateTime) -> bool {
+        if !entry.spec.exclude_calendars.is_empty() {
+            // An exhausted or over-excluded search has no next wakeup even
+            // for a repeating spec (chasm/lib/scheduler/generator_tasks.go:146-184 @ v1.32.0).
+            return match entry.info.wakeup {
+                Wakeup::Stopped => false,
+                Wakeup::At(time) if time > now => true,
+                _ => !entry.future_action_times(now, 1).is_empty(),
+            };
+        }
         let key = (entry.namespace_id, entry.schedule_id.clone());
         if let Some(hold) = self.next_time_holds.get(&key)
             && hold.0 == entry.conflict_token
@@ -718,7 +767,7 @@ fn schedule_matches(
     };
     let next_action_time = filter
         .references_next_action_time()
-        .then(|| compute_next_times(&schedule.spec, now, 1, &schedule.schedule_id))
+        .then(|| schedule.future_action_times(now, 1))
         .and_then(|times| times.first().copied());
     filter.matches(&ScheduleFilterTarget {
         schedule_id: &schedule.schedule_id.0,
@@ -801,29 +850,24 @@ pub fn scheduled_workflow_search_attributes(
     attributes
 }
 
-/// Compute the next `count` firing times at or after `now`.
-///
-/// Walks forward a day at a time rather than evaluating an unbounded range so
-/// sparse specs (e.g. "once a year") still terminate; the 366-day ceiling caps
-/// the search for specs that never match again.
+/// Preview up to `count` next firing times. An over-excluded spec returns
+/// its resolved prefix, as for a schedule that ends there
+/// (chasm/lib/scheduler/generator.go:98-114 @ v1.32.0).
 pub fn compute_next_times(
     spec: &ScheduleSpec,
     now: OffsetDateTime,
     count: usize,
     schedule_id: &ScheduleId,
 ) -> Vec<OffsetDateTime> {
-    let mut out = Vec::new();
-    let mut cursor = now;
-    while out.len() < count && cursor < deadline_after(now, Duration::days(366)) {
-        let end = deadline_after(cursor, Duration::hours(24));
-        out.extend(compute_matching_times(spec, cursor, end, schedule_id));
-        out.sort();
-        out.dedup();
-        out.retain(|time| *time >= now);
-        cursor = deadline_after(end, Duration::seconds(1));
-    }
-    out.truncate(count);
-    out
+    let end = if spec.exclude_calendars.is_empty() {
+        deadline_after(now, NEXT_TIME_HORIZON)
+    } else {
+        search::CALENDAR_END
+    };
+    let Some(start) = now.checked_add(Duration::nanoseconds(1)) else {
+        return Vec::new();
+    };
+    search(spec, start, end, schedule_id, count, Limits::current()).times
 }
 
 /// Compute the first-WFT delay for a client-authored cron start.
@@ -1068,13 +1112,9 @@ fn parse_cron_value(value: &str) -> Result<i32, ScheduleError> {
     }
 }
 
-/// Enumerate every firing time the spec matches within `[range_start,
-/// range_end]`.
-///
-/// This is the core firing oracle: the engine calls it each tick with the
-/// window since the last tick to find actions that came due. Calendar matching
-/// is done in the schedule's local timezone (so DST shifts track wall-clock
-/// intent), then per-firing jitter and exclude-calendar filtering are applied.
+/// Return firing times in the inclusive range up to the first search that
+/// hits the exclusion limit. The matching-times RPC needs the error as well
+/// and uses [`list_schedule_matching_times`] instead.
 pub fn compute_matching_times(
     spec: &ScheduleSpec,
     range_start: OffsetDateTime,
@@ -1084,87 +1124,15 @@ pub fn compute_matching_times(
     if range_start > range_end {
         return Vec::new();
     }
-    let start = spec
-        .start_time
-        .map_or(range_start, |value| value.max(range_start));
-    let end = spec
-        .end_time
-        .map_or(range_end, |value| value.min(range_end));
-    if start > end {
-        return Vec::new();
-    }
-
-    let mut times = interval_matches(spec, start, end);
-    if !spec.structured_calendars.is_empty() {
-        // Calendar specs match on wall-clock fields, so scan second-by-second in
-        // the schedule's local time. Interval specs above are absolute and do
-        // not need this walk.
-        let mut cursor = truncate_to_second(start);
-        while cursor <= end {
-            let local = to_schedule_local_time(cursor, &spec.timezone_name);
-            if spec
-                .structured_calendars
-                .iter()
-                .any(|calendar| calendar_matches(calendar, local))
-            {
-                times.push(cursor);
-            }
-            let Some(next) = cursor.checked_add(Duration::seconds(1)) else {
-                break;
-            };
-            cursor = next;
-        }
-    }
-
-    times.sort();
-    times.dedup();
-    times.retain(|time| {
-        let local = to_schedule_local_time(*time, &spec.timezone_name);
-        !spec
-            .exclude_calendars
-            .iter()
-            .any(|calendar| calendar_matches(calendar, local))
-    });
-    times
-        .into_iter()
-        .map(|time| apply_jitter(time, spec.jitter, schedule_id))
-        // Jitter can push a firing outside the requested window; drop those so
-        // a time is never reported for a range it no longer falls in.
-        .filter(|time| *time >= range_start && *time <= range_end)
-        .collect()
-}
-
-fn interval_matches(
-    spec: &ScheduleSpec,
-    start: OffsetDateTime,
-    end: OffsetDateTime,
-) -> Vec<OffsetDateTime> {
-    let mut out = Vec::new();
-    for interval in &spec.intervals {
-        if interval.interval <= Duration::ZERO {
-            continue;
-        }
-        let interval_ns = interval.interval.whole_nanoseconds();
-        let phase_ns = interval.phase.whole_nanoseconds();
-        let start_ns = start.unix_timestamp_nanos() - phase_ns;
-        let mut n = div_floor(start_ns, interval_ns);
-        loop {
-            let candidate_ns = n * interval_ns + phase_ns;
-            let Ok(candidate) = OffsetDateTime::from_unix_timestamp_nanos(candidate_ns) else {
-                break;
-            };
-            if candidate < start {
-                n += 1;
-                continue;
-            }
-            if candidate > end {
-                break;
-            }
-            out.push(candidate);
-            n += 1;
-        }
-    }
-    out
+    search(
+        spec,
+        range_start,
+        range_end,
+        schedule_id,
+        usize::MAX,
+        Limits::current(),
+    )
+    .times
 }
 
 fn calendar_matches(spec: &StructuredCalendarSpec, time: OffsetDateTime) -> bool {
@@ -1232,10 +1200,6 @@ fn apply_jitter(
     deadline_after(time, Duration::nanoseconds(offset))
 }
 
-fn truncate_to_second(time: OffsetDateTime) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(time.unix_timestamp()).unwrap_or(time)
-}
-
 fn month_number(month: Month) -> i32 {
     month as i32
 }
@@ -1249,16 +1213,6 @@ fn weekday_number(weekday: Weekday) -> i32 {
         Weekday::Thursday => 4,
         Weekday::Friday => 5,
         Weekday::Saturday => 6,
-    }
-}
-
-fn div_floor(lhs: i128, rhs: i128) -> i128 {
-    let quotient = lhs / rhs;
-    let remainder = lhs % rhs;
-    if remainder != 0 && ((remainder > 0) != (rhs > 0)) {
-        quotient - 1
-    } else {
-        quotient
     }
 }
 
@@ -1305,6 +1259,74 @@ impl Default for ScheduleEngineConfig {
     }
 }
 
+impl ScheduleStore {
+    fn due_times(
+        &self,
+        entry: &ScheduleEntry,
+        last_tick: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Vec<OffsetDateTime> {
+        let start = last_tick
+            .max(entry.info.create_time)
+            .max(entry.info.update_time.unwrap_or(last_tick));
+        if entry.spec.exclude_calendars.is_empty() {
+            if entry.state.paused {
+                return Vec::new();
+            }
+            return compute_matching_times(&entry.spec, start, now, &entry.schedule_id);
+        }
+
+        // A paused schedule still searches from the end of the window.
+        // Otherwise keep the previously resolved action and look ahead once
+        // past the due actions (chasm/lib/scheduler/spec_processor.go:96-114,135-137,197-209 @ v1.32.0).
+        let skip = entry.state.paused
+            || (entry.state.limited_actions && entry.state.remaining_actions <= 0);
+        let mut due = Vec::new();
+        let after = match entry.info.wakeup {
+            Wakeup::Stopped => return due,
+            Wakeup::At(time) if time > now => return due,
+            _ if skip => now,
+            Wakeup::At(time) => {
+                due.push(time);
+                time
+            }
+            Wakeup::Unsearched => start,
+        };
+        let Some(first) = after.checked_add(Duration::nanoseconds(1)) else {
+            return due;
+        };
+        let matches = search(
+            &entry.spec,
+            first,
+            now,
+            &entry.schedule_id,
+            usize::MAX,
+            Limits::current(),
+        );
+        // Never hold the map lock through a long search. An update or
+        // recreation must not inherit a stale stop. Recording a wakeup is
+        // internal and does not consume the client's conflict token.
+        {
+            let Some(mut current) = self
+                .schedules
+                .get_mut(&(entry.namespace_id, entry.schedule_id.clone()))
+            else {
+                return Vec::new();
+            };
+            if current.conflict_token != entry.conflict_token
+                || current.info.create_time != entry.info.create_time
+                || current.spec != entry.spec
+            {
+                return Vec::new();
+            }
+            current.info.wakeup = matches.next.map_or(Wakeup::Stopped, Wakeup::At);
+        }
+        matches.outcome.record(entry);
+        due.extend(matches.times);
+        due
+    }
+}
+
 /// Evaluate every active schedule for the elapsed tick window.
 ///
 /// Running-workflow reconciliation happens first so that overlap decisions made
@@ -1319,14 +1341,9 @@ pub async fn evaluate_all_schedules<R>(
     R: RunRepository + 'static,
 {
     reconcile_running_workflows(store, runtime).await;
-    for entry in store.all_active_schedules() {
+    for entry in store.all_schedules() {
         let schedule_id = entry.schedule_id.clone();
-        // A newly-created schedule must not catch a matching boundary that
-        // occurred earlier in the engine's global tick window. Temporal's
-        // scheduler begins action evaluation from the schedule's own creation
-        // state, so the first recorded nominal time is never pre-creation.
-        let window_start = last_tick.max(entry.info.create_time);
-        let times = compute_matching_times(&entry.spec, window_start, now, &schedule_id);
+        let times = store.due_times(&entry, last_tick, now);
         for nominal_time in times {
             handle_due_action(
                 store,
@@ -1960,6 +1977,8 @@ fn decode_page_token(token: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    mod search_limit;
+
     use super::*;
     use proptest::prelude::*;
     use tokeira_storage::{InMemoryStore, RunRepository};
@@ -1989,6 +2008,7 @@ mod tests {
         ScheduleEntry {
             schedule_id: ScheduleId(id.to_string()),
             namespace_id: NamespaceId::new(),
+            namespace: "default".into(),
             spec: ScheduleSpec {
                 intervals: vec![IntervalSpec {
                     interval: Duration::seconds(60),

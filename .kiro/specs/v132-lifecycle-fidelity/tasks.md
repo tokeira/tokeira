@@ -492,6 +492,24 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       standalone retries and both kinds of task failure.
     - _Requirements: 26.1–26.4_
 
+- [x] 8. Bound the search for a schedule's next time
+  - [x] 8.1 Count excluded candidates, honour the conformance override,
+    translate the list error and handle the running schedule and its metrics.
+    - DONE. One ordered search supplies the list, previews, automatic
+      wakeups and backfills. Only range processing emits counters.
+    - _Requirements: 27.1–27.6_
+  - [x] 8.2 Test Property 29 against a walk of distinct candidates.
+    - DONE. `consecutive_exclusions_match_an_independent_walk` compares
+      accepted times, warnings and stops across gaps and duplicate matches.
+    - _Requirements: 27.1–27.3, 27.5, 27.6_
+  - [x] 8.3 Checkpoint
+    - Verify both mirrored calendars, the thresholds, describe, idle
+      retention and recovery after an update.
+    - DONE. The gRPC test covers mirrored calendars on create and update.
+      Runtime tests cover the thresholds, counters, preview, idle expiration
+      and the first action after a spec change.
+    - _Requirements: 27.1–27.6_
+
 ## Task Dependency Graph
 
 ```json
@@ -510,7 +528,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "4.1": ["1.19"], "4.2": ["4.1"], "4.3": ["4.1"], "4.4": ["4.2"], "4.5": ["4.3", "4.4"],
   "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4", "6.5"],
   "6.1": [], "6.2": ["6.1"], "6.3": ["6.2"], "6.4": ["6.3"], "6.5": ["6.4"],
-  "7.1": [], "7.2": ["7.1"]
+  "7.1": [], "7.2": ["7.1"],
+  "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"]
 }
 ```
 

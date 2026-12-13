@@ -289,6 +289,13 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Double,
         disposition: Disposition::Wired,
     },
+    // The scheduler reads this global integer before searching, including
+    // specs compiled before an override (service/worker/scheduler/spec.go:304-311 @ v1.32.0).
+    KeySpec {
+        key: "scheduler.specMaxIterations",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
     // Shutdown poll cancellation is a matching/runtime liveness policy. The
     // v1.31.0 default is false; the task-queue corpus enables it per test.
     KeySpec {

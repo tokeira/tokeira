@@ -537,8 +537,9 @@ whatever the mode, as Requirement 14 asks.
   makes, guarded by the conflict token the schedule was judged at, so a request that
   changes the schedule meanwhile keeps it. The expiration is derived from the stored
   create time, update time and recent actions, and is never stored itself. The next-time
-  search covers the 366 days describe's future action times cover; finding none proves
-  the spec exhausted only when its end time or its calendars' year bounds rule out
+  search without exclusions covers the 366 days that describe previews.
+  Finding none proves the spec exhausted only when its end time or its
+  calendars' year bounds rule out
   every later time, so a spec without a year bound, such as 29 February, is kept.
   The answer is remembered per conflict token until the time found arrives, so an idle
   calendar schedule is searched once rather than every tick.
@@ -549,6 +550,58 @@ whatever the mode, as Requirement 14 asks.
   across later actions, as v1.32.0 does (`service/worker/scheduler/workflow.go:276-278,
   1027 @ v1.32.0`). The idle retention's last event reads the actions' own times, so
   it does not depend on the update time moving with them.
+
+#### Decision on excluded schedule times
+
+Count the candidates the schedule rejects while looking for one next time.
+For example, an interval and a calendar that both include midnight contribute
+one candidate. If two calendars exclude it, the count advances by one. An
+accepted time resets the count. The next search starts with the next nominal
+time, even if it falls in another day or tick.
+
+`crates/tokeira-runtime/src/schedule/search.rs` merges interval and calendar
+matches in time order at whole-second precision, removing ties before
+testing exclusions. Jitter stays short of the next nominal time, so no
+later candidate can fire first (`service/worker/scheduler/spec.go:333-375,403-406
+@ v1.32.0`). The search can stop without building a whole day of matches.
+Only a spec with exclusions needs to look
+beyond a requested range for a hard stop. For such a spec the next-time
+search continues across the 366-day preview horizon up to the spec end or
+the last calendar year, 2100. A time outside the request ends the list only
+after it survives exclusion. The spec end is checked before exclusion. Thus
+a one-hour query can fail even with a limit of two weeks of one-second
+candidates (`service/worker/scheduler/calendar.go:35`,
+`service/worker/scheduler/spec.go:295-340` and
+`chasm/lib/scheduler/scheduler.go:811-825 @ v1.32.0`).
+
+| Setting | Production | Conformance | Effect |
+|---|---|---|---|
+| `scheduler.specWarnIterations` | 86,400 | Same | Continue and flag the search |
+| `scheduler.specMaxIterations` | 1,209,600 | Live integer override, nonpositive disables | Return no next time at the bound |
+
+These are the defaults passed to the compiled spec
+(`common/dynamicconfig/constants.go:3517-3530`, `chasm/lib/scheduler/fx.go:22-23`
+and `service/worker/scheduler/spec.go:304-324 @ v1.32.0`). A list query
+turns a hard stop into the public invalid argument and discards its prefix.
+Describe keeps the prefix. The engine keeps due actions and remembers the
+next wakeup or the stop in the in-memory schedule store. This prevents each
+tick from repeating the search or eventually firing a time beyond the bound.
+Replacing the spec starts a new search
+(`chasm/lib/scheduler/scheduler.go:495-502,930-938 @ v1.32.0`).
+The stop participates in idle
+retention without changing the pause flag, notes or conflict token. Manual
+requests and independent list queries still run.
+
+Tokeira processes a range at a time, so it uses the CHASM counter tags and
+counts once per range, including the final look ahead. This keeps the count
+independent of how many searches a range contains. A hard stop takes
+precedence over every warning in that range. The workflow scheduler tags
+`scheduler_backend=legacy` and counts per search while filling its cache
+(`service/worker/scheduler/workflow.go:247-250,611-628 @ v1.32.0`).
+The range rule uses `scheduler_backend=chasm` and the schedule's namespace
+name (`chasm/lib/scheduler/util.go:43-49` and
+`chasm/lib/scheduler/spec_processor.go:135-136,197-238 @ v1.32.0`).
+
 ### Phase D — reset
 
 **D1. Linkage and chain (Req 16).** The base run's state already records
@@ -992,6 +1045,17 @@ retry flag and follow a nested cause exactly when its budget and depth allow.
 
 **Validates: Requirements 26.1, 26.3, 26.4**
 
+### Property 29: Only consecutive excluded candidates count
+
+*For any* finite sequence of interval and calendar matches, exclusion set
+and positive limits, the runtime SHALL agree with a walk of the sorted
+distinct nominal times. The first run of excluded times reaching the hard
+limit ends the walk immediately. Otherwise the accepted times are preserved
+and a warning is due exactly when some run reaches the warning threshold.
+Duplicate inclusions, duplicate exclusions and gaps leave the outcome unchanged.
+
+**Validates: Requirements 27.1, 27.2, 27.3, 27.5, 27.6**
+
 ## Error Handling
 
 | Condition | Internal error | External status / message |
@@ -1013,6 +1077,7 @@ retry flag and follow a nested cause exactly when its budget and depth allow.
 | Schedule patch missing, or notes too long | same | `INVALID_ARGUMENT` `"Patch is not set on request."` / `"Schedule notes exceeds limit."` |
 | Schedule payload over blob limit | same | `INVALID_ARGUMENT` per `CheckEventBlobSizeLimit` |
 | Invalid schedule duration | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is not a valid duration: …"` / `"… phase …"` |
+| Matching-times query reaches the exclusion bound | `ScheduleError::InvalidArgument` | `INVALID_ARGUMENT` `"the schedule calendar specification has too many exclusions. Please modify the specification."` |
 | Unsupported schedule query | existing | `INVALID_ARGUMENT` `"unsupported schedule query"` |
 | Status message over 4000 bytes | — | same code, truncated message |
 

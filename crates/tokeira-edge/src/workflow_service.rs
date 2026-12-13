@@ -57,8 +57,8 @@ use tokeira_runtime::{
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
     ValidateComputeConfig, VersionMetadataView, VersionView, WorkerRegistrationKey, WorkerRegistry,
     WorkerVersionMetadata, WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound,
-    WorkflowExecution, WorkflowExecutionStatus, compute_matching_times, decide_overlap,
-    nexus_operation_next_attempt_at, schedule_workflow_id, scheduled_workflow_search_attributes,
+    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, nexus_operation_next_attempt_at,
+    schedule_backfill_times, schedule_workflow_id, scheduled_workflow_search_attributes,
 };
 use tokeira_storage::{
     AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
@@ -4496,12 +4496,7 @@ impl WorkflowService {
                 .schedule_store
                 .describe(namespace_id, schedule_id)
                 .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-            let times = compute_matching_times(
-                &entry.spec,
-                backfill.start_time,
-                backfill.end_time,
-                schedule_id,
-            );
+            let times = schedule_backfill_times(&entry, backfill.start_time, backfill.end_time);
             for nominal_time in times {
                 self.handle_schedule_due_action(
                     namespace_id,

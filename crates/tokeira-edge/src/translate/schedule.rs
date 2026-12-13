@@ -354,6 +354,7 @@ pub fn create_schedule_request_to_edge(
     let entry = domain::ScheduleEntry {
         schedule_id: schedule_id.clone(),
         namespace_id,
+        namespace: request.namespace,
         spec,
         action,
         policies,
@@ -409,6 +410,7 @@ pub fn update_schedule_request_to_edge(
     let entry = domain::ScheduleEntry {
         schedule_id: schedule_id.clone(),
         namespace_id,
+        namespace: request.namespace,
         spec,
         action,
         policies,

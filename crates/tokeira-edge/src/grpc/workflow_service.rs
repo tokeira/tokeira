@@ -29,7 +29,7 @@ use tokeira_proto::{
 };
 use tokeira_runtime::{
     ScheduleError, TaskQueueConfigFieldPatch, TaskQueueConfigKey, TaskQueueConfigKind,
-    TaskQueueConfigMetadata, TaskQueueConfigPatch, compute_matching_times, compute_next_times,
+    TaskQueueConfigMetadata, TaskQueueConfigPatch, list_schedule_matching_times,
 };
 use tokeira_types::{NamespaceId, TaskQueueName, WorkerIdentity, WorkerTaskClass};
 
@@ -2784,8 +2784,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let mut entry = store
             .describe(namespace_id, &schedule_id)
             .map_err(schedule_error_status)?;
-        entry.info.future_action_times =
-            compute_next_times(&entry.spec, self.inner.clock().now(), 10, &schedule_id);
+        entry.info.future_action_times = entry.future_action_times(self.inner.clock().now(), 10);
         entry.info.running_workflows = self
             .inner
             .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
@@ -2864,15 +2863,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .as_ref()
             .and_then(proto_timestamp_to_time)
             .unwrap_or(start);
-        // v1.31.0 repeatedly asks for the next time strictly after StartTime,
-        // while accepting a match equal to EndTime
-        // (`service/worker/scheduler/workflow.go:1119-1137 @ v1.31.0`).
-        let times = compute_matching_times(
-            &entry.spec,
-            start + time::Duration::nanoseconds(1),
-            end,
-            &schedule_id,
-        );
+        let times =
+            list_schedule_matching_times(&entry, start, end).map_err(schedule_error_status)?;
         Ok(Response::new(schedule::matching_times_response_to_proto(
             times,
         )))
@@ -2920,8 +2912,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             )
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         for entry in &mut entries {
-            entry.info.future_action_times =
-                compute_next_times(&entry.spec, now, 10, &entry.schedule_id);
+            entry.info.future_action_times = entry.future_action_times(now, 10);
         }
         // The list entry keeps the first five of these
         // (`schedule::SCHEDULE_LIST_ACTION_COUNT`).
@@ -4609,6 +4600,7 @@ mod tests {
     // RespondNexusTaskFailed error); exercising them is required for v1.31.0.
     #![allow(deprecated)]
 
+    mod schedule_search;
     mod standalone;
     mod worker_inventory;
 

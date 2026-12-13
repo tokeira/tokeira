@@ -7342,12 +7342,14 @@
     {
       "temporal_key": "scheduler.specMaxIterations",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target stops the schedule after 1209600 excluded candidate times without finding an action. The lifecycle delta owns bounded schedule search and its observable failure.",
-      "owner": ".kiro/specs/v132-lifecycle-fidelity",
-      "conformance_override": "none",
+      "tokeira_treatment": "Production stops the next-time search after 1,209,600 consecutive exclusions. Conformance builds read the integer override at search time. A nonpositive override disables the bound.",
+      "owner": "crates/tokeira-runtime",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:3517 @ v1.32.0",
-        ".kiro/specs/v132-lifecycle-fidelity"
+        "service/worker/scheduler/spec.go:295-340 @ v1.32.0",
+        "chasm/lib/scheduler/spec_processor.go:197-238 @ v1.32.0",
+        "crates/tokeira-runtime/src/schedule.rs"
       ],
       "added_in": "v1.32.0",
       "temporal_default": "2 * 7 * 24 * 60 * 60",
@@ -7355,13 +7357,15 @@
     },
     {
       "temporal_key": "scheduler.specWarnIterations",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira scheduler telemetry owns warning thresholds separately from the target's hard search bound.",
-      "owner": "crates/tokeira-observability",
+      "classification": "pinned-behavioral-constant",
+      "tokeira_treatment": "After 86,400 consecutive exclusions the search continues. The scheduler reports a warning once per processed range unless the search hits the hard limit.",
+      "owner": "crates/tokeira-runtime",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:3524 @ v1.32.0",
-        "crates/tokeira-observability"
+        "service/worker/scheduler/spec.go:295-340 @ v1.32.0",
+        "chasm/lib/scheduler/spec_processor.go:197-238 @ v1.32.0",
+        "crates/tokeira-runtime/src/schedule.rs"
       ],
       "added_in": "v1.32.0",
       "temporal_default": "24 * 60 * 60",

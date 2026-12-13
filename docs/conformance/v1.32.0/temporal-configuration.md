@@ -18,8 +18,8 @@ Counts below include dynamic settings and the separately audited static groups.
 | Tokeira treatment | Count |
 |---|---:|
 | deployment policy | 11 |
-| pinned behavioral constant | 236 |
-| auto-tuned mechanical setting | 376 |
+| pinned behavioral constant | 237 |
+| auto-tuned mechanical setting | 375 |
 | conformance-only override | 50 |
 | architecturally irrelevant or excluded | 22 |
 
@@ -101,8 +101,8 @@ Added keys include renames and consolidations. Defaults are source expressions; 
 | `nexusoperation.longPollBuffer` | v1.32.0 |  | — | `common.DefaultLongPollBuffer` | `.kiro/specs/v132-nexus` | Target buffer is one second (common.DefaultLongPollBuffer); the Nexus delta owns deadline handling for the gated standalone surface. |
 | `nexusoperation.longPollTimeout` | v1.32.0 |  | — | `common.DefaultLongPollTimeout` | `.kiro/specs/v132-nexus` | Target long-poll timeout is 60 seconds (common.DefaultLongPollTimeout); the Nexus delta owns deadline handling for the gated standalone surface. |
 | `nexusoperation.retryPolicy` | v1.32.0 | `nexusoperation.retryPolicy.initialInterval`, `nexusoperation.retryPolicy.maxInterval` | — | `defaultRetryPolicyConfig.build()` | `.kiro/specs/v132-nexus` | Target structured retry policy replaces the initial/max interval keys with equivalent defaults of one second and one hour and no expiration. The Nexus delta owns observable retry behavior. |
-| `scheduler.specMaxIterations` | v1.32.0 |  | — | `2 * 7 * 24 * 60 * 60` | `.kiro/specs/v132-lifecycle-fidelity` | Target stops the schedule after 1209600 excluded candidate times without finding an action. The lifecycle delta owns bounded schedule search and its observable failure. |
-| `scheduler.specWarnIterations` | v1.32.0 |  | — | `24 * 60 * 60` | `crates/tokeira-observability` | No production raw-key control; Tokeira scheduler telemetry owns warning thresholds separately from the target's hard search bound. |
+| `scheduler.specMaxIterations` | v1.32.0 |  | — | `2 * 7 * 24 * 60 * 60` | `crates/tokeira-runtime` | Production stops the next-time search after 1,209,600 consecutive exclusions. Conformance builds read the integer override at search time. A nonpositive override disables the bound. |
+| `scheduler.specWarnIterations` | v1.32.0 |  | — | `24 * 60 * 60` | `crates/tokeira-runtime` | After 86,400 consecutive exclusions the search continues. The scheduler reports a warning once per processed range unless the search hits the hard limit. |
 | `system.disableStreamingAuthorizer` | v1.32.0 |  | — | `false` | `docs/architecture/000-overview.md` | Target false keeps authorization enabled on Temporal internal streaming endpoints; Tokeira exposes no matching internal stream topology or disable switch. |
 | `system.enableActivityEagerExecution` | — |  | `false` | `true` | `.kiro/specs/v132-lifecycle-fidelity` | Target false -> true enables eager activity execution by default; policy.compatibility.enable_activity_eager_execution = false restores the earlier default. |
 | `system.enableCancelActivityWorkerCommand` | v1.32.0 |  | — | `false` | `.kiro/specs/v132-gated-surfaces` | Target default false keeps worker-command activity cancellation gated; the gated-surfaces delta owns the stock contract. |
@@ -719,8 +719,8 @@ These historical records are excluded from target counts. A wired override here 
 | `scheduler.retryPolicy.initialInterval` | global / `Duration` | `time.Second` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `chasm/lib/scheduler/config.go:64` |
 | `scheduler.retryPolicy.maxInterval` | global / `Duration` | `time.Minute` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `chasm/lib/scheduler/config.go:70` |
 | `scheduler.serviceCallTimeout` | global / `Duration` | `2 * time.Second` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `chasm/lib/scheduler/config.go:76` |
-| `scheduler.specMaxIterations` | global / `Int` | `2 * 7 * 24 * 60 * 60` | pinned behavioral constant — Target stops the schedule after 1209600 excluded candidate times without finding an action. The lifecycle delta owns bounded schedule search and its observable failure. | none | `.kiro/specs/v132-lifecycle-fidelity` | `common/dynamicconfig/constants.go:3517` |
-| `scheduler.specWarnIterations` | global / `Int` | `24 * 60 * 60` | auto-tuned mechanical setting — No production raw-key control; Tokeira scheduler telemetry owns warning thresholds separately from the target's hard search bound. | none | `crates/tokeira-observability` | `common/dynamicconfig/constants.go:3524` |
+| `scheduler.specMaxIterations` | global / `Int` | `2 * 7 * 24 * 60 * 60` | pinned behavioral constant — Production stops the next-time search after 1,209,600 consecutive exclusions. Conformance builds read the integer override at search time. A nonpositive override disables the bound. | wired | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:3517` |
+| `scheduler.specWarnIterations` | global / `Int` | `24 * 60 * 60` | pinned behavioral constant — After 86,400 consecutive exclusions the search continues. The scheduler reports a warning once per processed range unless the search hits the hard limit. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:3524` |
 | `scheduler.tweakables` | namespace / `Typed` | `DefaultTweakables` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `chasm/lib/scheduler/config.go:59` |
 | `system.clusterMetadataRefreshInterval` | global / `Duration` | `time.Minute` | pinned behavioral constant — No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog. | none | `.kiro/specs/configuration-policy` | `common/dynamicconfig/constants.go:163` |
 | `system.deadlock.AbortProcess` | global / `Bool` | `false` | pinned behavioral constant — No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog. | none | `.kiro/specs/configuration-policy` | `common/dynamicconfig/constants.go:352` |

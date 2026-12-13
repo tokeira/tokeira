@@ -19,8 +19,8 @@ Counts below include dynamic settings and the separately audited static groups.
 |---|---:|
 | deployment policy | 11 |
 | pinned behavioral constant | 236 |
-| auto-tuned mechanical setting | 377 |
-| conformance-only override | 49 |
+| auto-tuned mechanical setting | 376 |
+| conformance-only override | 50 |
 | architecturally irrelevant or excluded | 22 |
 
 ## Changes from v1.31.0
@@ -637,7 +637,7 @@ These historical records are excluded from target counts. A wired override here 
 | `matching.getUserDataRefresh` | global / `Duration` | `5 * time.Minute` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1421` |
 | `matching.historyMaxPageSize` | namespace / `Int` | `primitives.GetHistoryMaxPageSize` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1289` |
 | `matching.listNexusEndpointsLongPollTimeout` | global / `Duration` | `5*time.Minute - 10*time.Second` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1472` |
-| `matching.longPollExpirationInterval` | task-queue / `Duration` | `time.Minute` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1278` |
+| `matching.longPollExpirationInterval` | task-queue / `Duration` | `time.Minute` | conformance-only override — Production caps task polls at one minute before jitter. Conformance builds read the override for the polled queue before each jitter draw. | wired | `crates/tokeira-edge` | `common/dynamicconfig/constants.go:1278` |
 | `matching.maxDeployments` | namespace / `Int` | `100` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1518` |
 | `matching.maxFairnessKeyWeightOverrides` | task-queue / `Int` | `1000` | conformance-only override — No production raw-key control; a typed conformance consult site exercises the supported behavior. | wired | `crates/tokeira-conformance` | `common/dynamicconfig/constants.go:1615` |
 | `matching.maxTaskBatchSize` | task-queue / `Int` | `100` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1331` |

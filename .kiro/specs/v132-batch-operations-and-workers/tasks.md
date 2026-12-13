@@ -291,6 +291,12 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       covers empty queues and selection defaults. `describes_share_unpinned_work_once_per_version`
       compares the default and enhanced responses with deployment describes.
       The `fixed` fragment covers selection and backlog attribution.
+  - [x] 3.9d Honour `matching.longPollExpirationInterval` in conformance builds
+    - _Requirements: 15.4, 15.5_
+    - DONE. Each task poll reads the queue's cap before jitter
+      (`service/matching/config.go:463-465`, `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+      `matching_long_poll_override_applies_before_jitter` checks that a namespace
+      override of ten seconds gives an idle poll a ten-second wait.
   - [ ] 3.10 Checkpoint: bar green; `TestTaskQueueSuite`, `TestPollerScalingFunctionalSuite`,
     the active leaves of `TestTaskQueueStats_Pri_Suite`, `TestPrioritySuite`,
     `TestFairnessSuite` and `TestFairnessAutoEnableSuite` clean three times; Ledger rows

@@ -79,7 +79,7 @@ use crate::{
     grpc::tracing_interceptor,
     history_wait::HistoryWaitRegistry,
     interceptors::{Action, EdgeContext, EdgeInterceptors, cross_namespace_commands_enabled},
-    long_poll::{LongPollGate, LongPollPermit},
+    long_poll::{LongPollGate, LongPollPermit, activity_poll_cap, task_poll_cap},
     metrics as edge_metrics,
     namespace_cache::{
         MIN_NAMESPACE_RETENTION_GLOBAL, MIN_NAMESPACE_RETENTION_LOCAL, NamespaceCache,
@@ -3088,18 +3088,23 @@ impl WorkflowService {
                         .await?,
                 )?;
 
+                let poll_cap = task_poll_cap(
+                    crate::long_poll::TASK_POLL_TIMEOUT,
+                    &req.namespace,
+                    &req.task_queue,
+                    req.is_sticky,
+                    req.normal_task_queue.as_deref(),
+                    TaskQueueType::Nexus,
+                );
                 // Answer empty at once when the caller's deadline leaves no more than the
-                // tail room, before the poll registers anywhere; otherwise wait until a
-                // second before that deadline, capped at the minute less this poll's
-                // jitter. v1.31.0's frontend checks here (`contextNearDeadline`,
-                // `service/frontend/workflow_handler.go:5989 @ v1.31.0`) and matching
+                // tail room, before the poll registers anywhere. The frontend checks here
+                // (`service/frontend/workflow_handler.go:6333-6335 @ v1.32.0`) and matching
                 // jitters and buffers the Nexus wait like every task poll's (`pollTask`,
                 // `service/matching/matching_engine.go:2755, 3036-3050 @ v1.32.0`).
                 let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
                     req.caller_deadline,
                     tokio::time::Instant::now(),
-                    self.long_polls
-                        .task_poll_timeout(crate::long_poll::TASK_POLL_TIMEOUT),
+                    self.long_polls.task_poll_timeout(poll_cap()),
                 ) else {
                     return Ok(None);
                 };
@@ -5597,16 +5602,25 @@ impl WorkflowService {
                         .await?,
                 )?;
 
+                let poll_cap = task_poll_cap(
+                    req.timeout,
+                    &req.namespace,
+                    &req.task_queue,
+                    req.is_sticky,
+                    req.normal_task_queue.as_deref(),
+                    TaskQueueType::Workflow,
+                );
                 // Answer empty at once when the caller's deadline leaves no more than the
                 // tail room: an empty response is a success the SDK re-polls at once, a
-                // deadline error one it backs off from. v1.31.0 checks after admission and
-                // before registering the poller (`service/frontend/workflow_handler.go`,
-                // `contextNearDeadline` @ v1.31.0). The wait cap takes this poll's jitter
+                // deadline error one it backs off from. The frontend checks after admission
+                // and before registering the poller
+                // (`service/frontend/workflow_handler.go:1112-1114 @ v1.32.0`).
+                // The wait cap takes this poll's jitter
                 // (`pollTask`, `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
                 let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
                     req.caller_deadline,
                     tokio::time::Instant::now(),
-                    self.long_polls.task_poll_timeout(req.timeout),
+                    self.long_polls.task_poll_timeout(poll_cap()),
                 ) else {
                     return Ok(None);
                 };
@@ -5661,11 +5675,7 @@ impl WorkflowService {
                 };
                 let is_sticky = req.is_sticky;
                 let caller_deadline = req.caller_deadline;
-                let poll_timeout = req.timeout;
-                let rewait = || {
-                    self.long_polls
-                        .task_poll_wait(caller_deadline, poll_timeout)
-                };
+                let rewait = || self.long_polls.task_poll_wait(caller_deadline, poll_cap());
                 let internal = to_internal::poll_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
                 if internal.queue.deployment.is_some() {
@@ -8115,16 +8125,18 @@ impl WorkflowService {
 
                 // Answer empty at once when the caller's deadline leaves no more than the
                 // tail room: an empty response is a success the SDK re-polls at once, a
-                // deadline error one it backs off from. v1.31.0 checks after admission and
-                // before registering the poller (`service/frontend/workflow_handler.go`,
-                // `contextNearDeadline` @ v1.31.0). A caller that built the deadline
+                // deadline error one it backs off from. The frontend checks after admission
+                // and before registering the poller
+                // (`service/frontend/workflow_handler.go:1367-1369 @ v1.32.0`).
+                // A caller that built the deadline
                 // already drew this poll's jitter; otherwise it is drawn here (`pollTask`,
                 // `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+                let poll_cap = activity_poll_cap(&req);
                 let Some(deadline) = poll_deadline.or_else(|| {
                     crate::long_poll::task_poll_deadline(
                         req.caller_deadline,
                         tokio::time::Instant::now(),
-                        self.long_polls.task_poll_timeout(req.timeout),
+                        self.long_polls.task_poll_timeout(poll_cap()),
                     )
                 }) else {
                     return Ok(ActivityPollResult::Workflow(None));
@@ -8179,16 +8191,13 @@ impl WorkflowService {
                     namespace_id,
                 );
                 let caller_deadline = req.caller_deadline;
-                let poll_timeout = req.timeout;
                 // A discarded task restarts the wait, and the end of that fresh wait is
                 // kept here: a standalone wake that finds no work re-enters the poll,
                 // which must resume the wait it is in, not the one it began with.
                 let wait_ends = std::sync::Mutex::new(deadline);
                 let wait_end = || *wait_ends.lock().expect("poll wait end lock poisoned");
                 let rewait = || {
-                    let wait = self
-                        .long_polls
-                        .task_poll_wait(caller_deadline, poll_timeout);
+                    let wait = self.long_polls.task_poll_wait(caller_deadline, poll_cap());
                     *wait_ends.lock().expect("poll wait end lock poisoned") =
                         tokio::time::Instant::now() + wait;
                     wait

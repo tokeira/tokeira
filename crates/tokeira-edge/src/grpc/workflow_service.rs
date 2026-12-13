@@ -1425,18 +1425,19 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .admit_activity_task_queue_poll(&headers, &edge_req)
             .await?;
         // Answer empty at once when the caller's deadline leaves no more than the tail
-        // room, after admission (service/frontend/workflow_handler.go:1313-1315
-        // @ v1.31.0). With standalone activities on, standalone availability and
+        // room, after admission (service/frontend/workflow_handler.go:1367-1369
+        // @ v1.32.0). With standalone activities on, standalone availability and
         // workflow offers share this deadline, so the poll's first jitter is drawn
         // here (`pollTask`, `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
         // With them off, this deadline decides only the answer below, and the
         // workflow-activity poll draws again for its own wait. Either way, a task the
         // poll is handed and then discards draws again for the wait that follows.
         let entered = tokio::time::Instant::now();
+        let poll_cap = crate::long_poll::activity_poll_cap(&edge_req);
         let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
             edge_req.caller_deadline,
             entered,
-            self.inner.long_polls().task_poll_timeout(edge_req.timeout),
+            self.inner.long_polls().task_poll_timeout(poll_cap()),
         ) else {
             return Ok(Response::new(
                 workflowservice::PollActivityTaskQueueResponse::default(),
@@ -9353,17 +9354,52 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn idle_task_polls_end_at_the_jittered_cap() {
         IDLE_POLLS_WAIT
-            .scope((), idle_task_polls_end_at_the_jittered_cap_body())
+            .scope(
+                (),
+                assert_idle_task_polls(&[
+                    (0.0, "70S", 60),
+                    (0.5, "70S", 55),
+                    (0.9, "70S", 51),
+                    (0.5, "30S", 29),
+                ]),
+            )
             .await;
     }
 
-    async fn idle_task_polls_end_at_the_jittered_cap_body() {
-        for (draw, timeout, waited) in [
-            (0.0, "70S", 60),
-            (0.5, "70S", 55),
-            (0.9, "70S", 51),
-            (0.5, "30S", 29),
-        ] {
+    #[cfg(feature = "conformance")]
+    #[tokio::test(start_paused = true)]
+    async fn matching_long_poll_override_applies_before_jitter() {
+        crate::conformance::overrides::install_registry_reads();
+        let registry = tokeira_conformance::overrides();
+        let key = "matching.longpollexpirationinterval";
+        IDLE_POLLS_WAIT
+            .scope((), async {
+                for (seconds, waited) in [(10, 10), (3, 3), (24, 22)] {
+                    registry
+                        .set(
+                            key,
+                            tokeira_conformance::OverrideValue::Duration(
+                                std::time::Duration::from_secs(seconds),
+                            ),
+                        )
+                        .unwrap();
+                    assert_idle_task_polls(&[(0.5, "90S", waited)]).await;
+                }
+                assert_idle_task_polls(&[(0.5, "15S", 14)]).await;
+                let scoped = r#"[{"Constraints":{"Namespace":"other"},"Value":1000000000},
+                              {"Constraints":{"Namespace":"default"},"Value":10000000000}]"#;
+                registry
+                    .set(key, tokeira_conformance::OverrideValue::Json(scoped.into()))
+                    .unwrap();
+                assert_idle_task_polls(&[(0.9, "90S", 10)]).await;
+                registry.clear(key);
+                assert_idle_task_polls(&[(0.5, "90S", 55)]).await;
+            })
+            .await;
+    }
+
+    async fn assert_idle_task_polls(cases: &[(f64, &str, u64)]) {
+        for &(draw, timeout, waited) in cases {
             let (grpc, _broker) = nexus_test_service_with_gate(
                 Arc::new(PollNoneRuntime),
                 crate::nexus_http::NexusHttpWaiterRegistry::default(),

@@ -91,6 +91,10 @@ pub enum ValueType {
     Text,
     /// Duration-valued setting.
     Duration,
+    /// A duration or a JSON list of task-queue constraints and durations.
+    /// Shared test clusters wrap the scalar with the test namespace
+    /// (`tests/testcore/test_env.go:529-553,614-623 @ v1.32.0`).
+    TaskQueueDuration,
     /// Structured setting transported as JSON text.
     Json,
 }
@@ -313,6 +317,11 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     KeySpec {
         key: "matching.autoEnableV2",
         value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "matching.longPollExpirationInterval",
+        value_type: ValueType::TaskQueueDuration,
         disposition: Disposition::Wired,
     },
     // Worker Deployment admission and drainage are runtime-registry policy. The
@@ -625,7 +634,11 @@ impl ConformanceOverrides {
             Disposition::Wired => {}
         }
         let got = value.value_type();
-        if got != spec.value_type {
+        let matches_type = match spec.value_type {
+            ValueType::TaskQueueDuration => matches!(got, ValueType::Duration | ValueType::Json),
+            expected => got == expected,
+        };
+        if !matches_type {
             return Err(OverrideError::TypeMismatch {
                 key: key.to_string(),
                 expected: spec.value_type,
@@ -892,6 +905,33 @@ mod tests {
     }
 
     #[test]
+    fn task_poll_duration_accepts_scalar_and_constrained_values() {
+        let registry = ConformanceOverrides::default();
+        let key = "matching.longPollExpirationInterval";
+        let timeout = Duration::from_secs(10);
+        registry
+            .set(
+                "matching.longpollexpirationinterval",
+                OverrideValue::Duration(timeout),
+            )
+            .unwrap();
+        assert_eq!(registry.get_duration(key), Some(timeout));
+        assert!(matches!(
+            registry.set(key, OverrideValue::Int(10)),
+            Err(OverrideError::TypeMismatch { .. })
+        ));
+        assert_eq!(registry.get_duration(key), Some(timeout));
+        let scoped = r#"[{"Constraints":{"Namespace":"ns"},"Value":10000000000}]"#;
+        registry
+            .set(key, OverrideValue::Json(scoped.into()))
+            .unwrap();
+        assert_eq!(registry.get_duration(key), None);
+        assert_eq!(registry.get_json(key).as_deref(), Some(scoped));
+        registry.clear(key);
+        assert_eq!(registry.get_json(key), None);
+    }
+
+    #[test]
     fn workflow_task_heartbeat_override_is_duration_and_scope_reset_drops_it() {
         let registry = ConformanceOverrides::default();
         let key = "history.workflowTaskHeartbeatTimeout";
@@ -1030,6 +1070,9 @@ mod tests {
             ValueType::Bool => overrides.get_bool(spec.key).is_some(),
             ValueType::Text => overrides.get_str(spec.key).is_some(),
             ValueType::Duration => overrides.get_duration(spec.key).is_some(),
+            ValueType::TaskQueueDuration => {
+                overrides.get_duration(spec.key).is_some() || overrides.get_json(spec.key).is_some()
+            }
             ValueType::Json => overrides.get_json(spec.key).is_some(),
         })
     }
@@ -1145,7 +1188,13 @@ mod tests {
                         prop_assert!(matches!(result, Err(OverrideError::NotEnforced(_))));
                     }
                     Disposition::Wired => {
-                        if value.value_type() == spec.value_type {
+                        let accepted = match spec.value_type {
+                            ValueType::TaskQueueDuration => {
+                                matches!(value, OverrideValue::Duration(_) | OverrideValue::Json(_))
+                            }
+                            _ => value.value_type() == spec.value_type,
+                        };
+                        if accepted {
                             prop_assert!(result.is_ok());
                         } else {
                             prop_assert!(

@@ -6230,13 +6230,15 @@
       "temporal_key": "matching.longPollExpirationInterval",
       "temporal_default": "time.Minute",
       "temporal_scope": "TaskQueue",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "Production caps task polls at one minute before jitter. Conformance builds read the override for the polled queue before each jitter draw.",
+      "owner": "crates/tokeira-edge",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:1278 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        "service/matching/config.go:463-465 @ v1.32.0",
+        "service/matching/matching_engine.go:3036-3050 @ v1.32.0",
+        "crates/tokeira-edge/src/long_poll.rs"
       ]
     },
     {

@@ -613,15 +613,26 @@ the engine's `WallClock` and run on Tokio's paused time.
     fifth probe connected, and the burst reopened from its first step. A node of 500 made as many round
     trips per workflow as its warm count and prepared no statement once warm.
 
-- [ ] 19. Validation runs on the second PR's build
-  - [ ] 19.1 The load rig at 100 and 250 new workflows a second
+- [x] 19. Validation runs on the second PR's build
+  - [x] 19.1 The load rig at 100 and 250 new workflows a second
     - Run the requirements' evidence steps again. The pass condition is no wait for a read permit while the
       cluster has connections to spare. If latency moves, check per-connection plan caching first.
     - _Requirements: 3.1, 3.2, 12.2_
-  - [ ] 19.2 Restart after an overload
+    - DONE — On the same rig and a fresh cluster, with start admission only observing as in the evidence
+      runs, the node held 8,999 connections about two minutes after it started. At 100 a second all 12,000
+      workflows completed, p99 366 ms against 480 ms before. At 250 a second all 30,000 completed, p99
+      318 ms, where before every start timed out. The read permit wait p99 stayed under a microsecond, no
+      sample showed a read waiter, and at most 95 connections were in use. Latency fell rather than rose,
+      so plan caching needed no check; the live test of a node of 500 found no statement prepared once warm.
+  - [x] 19.2 Restart after an overload
     - Measure how long a restarted node takes to recover its shards and listen. If it is still slow, record
       it for a separate defect, as the requirements' notes say.
     - _Requirements: 11.1_
+    - DONE — A step at 1,000 a second left tens of thousands of runs open. The restarted node was still not
+      listening an hour later. It brought its shards back one at a time, about 200 seconds apart, and had 17
+      of 32 back within the hour. It used about 3% of one core, at most 31 connections were in use, and no
+      read waited for a permit, so the larger read share did not shorten it. It is still slow, so it is a
+      separate defect.
 
 - [x] 20. Deferral sweep
   - Search code comments for `dsql-healthy-connections`, this plan's task numbers, `distributed_bucket`,

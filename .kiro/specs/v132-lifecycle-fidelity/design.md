@@ -43,6 +43,50 @@ Codex slice.
   update limits (A6).
 - The `TestHTTPAPIHeaders` assertion (expected until the claim flips).
 
+## Architecture departures
+
+- **One scheduler.** Tokeira uses one schedule record and one execution path.
+  The same schedule must have the same describe and query results in every
+  namespace. Temporal defaults to the workflow-backed scheduler
+  (`common/dynamicconfig/constants.go:3159-3168 @ v1.32.0`). Tokeira uses its
+  failure and timeout pause notes, including the failure message when present
+  (`service/worker/scheduler/workflow.go:923-938 @ v1.32.0`). Temporal's CHASM
+  notes name the status and workflow ID
+  (`chasm/lib/scheduler/scheduler.go:667-676 @ v1.32.0`).
+  - Tokeira uses the CHASM catchup rule so unset and nonpositive windows
+    both select the default of 365 days. The workflow-backed scheduler clamps
+    nonpositive windows to 10 seconds
+    (`chasm/lib/scheduler/config.go:88-89`, `chasm/lib/scheduler/spec_processor.go:242-249`
+    and `service/worker/scheduler/workflow.go:201-202,1333-1342 @ v1.32.0`).
+  - Temporal's CHASM scheduler reports approximate execution size and exposes
+    the next action time and running and buffered counts to query validation
+    (`chasm/lib/scheduler/scheduler.go:745,1001-1026` and
+    `service/frontend/workflow_handler.go:5158-5177 @ v1.32.0`). The workflow
+    scheduler leaves size unset and has no mapper for those fields. Tokeira
+    measures the stored schedule and exposes all three fields because the same
+    record supplies them for every schedule.
+- **Stable diagnostic spacing.** Temporal renders malformed schedule durations
+  and undecodable search attributes with Go protobuf text
+  (`service/frontend/workflow_handler.go:6908-6930` and
+  `common/searchattribute/validator.go:155-160,174-180 @ v1.32.0`). That encoder
+  can insert an extra space between fields (`internal/encoding/text/encode.go:227-242`
+  in google.golang.org/protobuf v1.36.11). Tokeira uses one space so the same
+  invalid input gives a reproducible diagnostic.
+- **Payload bytes in JSON.** Temporal enables shorthand at the HTTP frontend
+  (`service/frontend/protojson_marshaler.go:34-74 @ v1.32.0`). For an invalid
+  UTF-8 message type the shorthand writer can leave a JSON string unfinished
+  (`internal/temporalcommonv1/payload_json.go:164-178,196,366-381` and
+  `internal/protojson/json/encode.go:91-98` in go.temporal.io/api v1.63.5).
+  The [HTTP gateway](../edge-http-api-gateway/design.md) keeps that payload
+  canonical so the response is valid JSON and retains every metadata byte.
+- **Worker reply authorization.** Temporal checks namespace length before
+  authorization and can use the token namespace after a failed name lookup
+  (`service/frontend/fx.go:294-305` and
+  `common/rpc/interceptor/namespace_validator.go:111-137,233-257,355-364 @ v1.32.0`).
+  Tokeira authorizes a supplied name first and refuses an unknown name. This
+  hides validation details from denied callers and confines the action to the
+  authorized namespace.
+
 ## Architecture
 
 Every change sits on an existing request path. The diagram marks where each
@@ -497,10 +541,7 @@ whatever the mode, as Requirement 14 asks.
   the spec exhausted only when its end time or its calendars' year bounds rule out
   every later time, so a spec without a year bound, such as 29 February, is kept.
   The answer is remembered per conflict token until the time found arrives, so an idle
-  calendar schedule is searched once rather than every tick. v1.32.0's third hold, an
-  allow-all backfill still in progress (`service/worker/scheduler/workflow.go:874-877
-  @ v1.32.0`), has no counterpart: Tokeira finishes a backfill's actions inside the
-  patch request.
+  calendar schedule is searched once rather than every tick.
 - *Update time.* `ScheduleInfo::update_time` in `crates/tokeira-runtime/src/schedule.rs`
   is `None` until an update applies, and only `UpdateSchedule` sets it. Neither action
   path, `trigger_schedule_action` nor the edge's `trigger_scheduled_workflow`, writes
@@ -508,26 +549,6 @@ whatever the mode, as Requirement 14 asks.
   across later actions, as v1.32.0 does (`service/worker/scheduler/workflow.go:276-278,
   1027 @ v1.32.0`). The idle retention's last event reads the actions' own times, so
   it does not depend on the update time moving with them.
-- *Backfills, a difference that remains.* Tokeira works through a backfill's whole
-  range inside the PatchSchedule request: it lists every matching time, then takes each
-  one's overlap decision in turn, one store read and one store write per time, so the
-  request's time grows with the range. Under `BUFFER_ALL` no buffer limit applies and
-  nothing is counted in `buffer_dropped`. v1.32.0 queues the request and works through
-  it incrementally: past 1,000 queued backfill requests one is dropped and counted in
-  `BufferDropped` (`service/worker/scheduler/workflow.go:487-494 @ v1.32.0`); each pass
-  takes at most 10 actions, and only while fewer than 500 starts, half of the 1,000
-  `MaxBufferSize`, are buffered (`workflow.go:212-213, 847-872`); a start past 1,000
-  buffered is dropped and counted (`addStart`, `workflow.go:1354-1361`). For example,
-  one backfill of the hour from 09:00:00 to 10:00:00 on a 1-second schedule under
-  `BUFFER_ALL`, whose workflow never completes, matches 3,601 times. Tokeira starts one
-  run and buffers the other 3,600 before PatchSchedule answers, with `buffer_dropped`
-  0. v1.32.0 answers at once, then adds 10 of the backfill's times each time the
-  scheduler wakes, every second for this schedule: it starts one run, stops adding at
-  500 buffered starts and leaves the rest of the range queued until the buffer
-  drains, with `BufferDropped` 0. In both, the schedule's own firings keep buffering
-  behind the running workflow; v1.32.0 drops and counts each one past 1,000
-  buffered, and Tokeira buffers them all.
-
 ### Phase D — reset
 
 **D1. Linkage and chain (Req 16).** The base run's state already records
@@ -581,6 +602,32 @@ none (`worker_versioning.go:1115-1123 @ v1.32.0`).
 Registry skip for the in-process metric leaf; ledger amendments for the two keys;
 verification of `limit.blobSize.*`; re-run of the kept-clean suites and the HTTP
 basics after the fork's synchronized read; Ledger rows.
+
+### Worker reply admission
+
+One request-local value carries admission through a reply. A worker variant of
+`begin_worker_preflight` in `interceptors.rs` runs a synchronous decoder after
+the name-length check in `begin_with_worker_target` and before namespace lookup.
+With no name, decode first and use `begin_worker_with_task_token_backfill`.
+Keep the poll and ordinary request paths unchanged. Use the workflow and standalone
+activity token decoders, the query waiter key and the Nexus decoder for their
+respective replies. Requirement 25 specifies how Tokeira applies the interceptor
+sequence in `service/frontend/fx.go:294-305 @ v1.32.0`.
+
+Bind the admitted context, effective namespace, decoded token and checked scoped
+provenance to the original action and token bytes. The seven activity, workflow
+and query gRPC paths pass this crate-private value to internal handlers, following
+`admit_activity_task_queue_poll` and `poll_activity_task_queue_admitted` in
+`workflow_service.rs`. Public methods taking headers admit direct callers.
+Both Nexus replies use the same ordering in `admit_nexus_task_token`. Headers,
+shared state and task-local storage cannot confer admission.
+
+Use the same value for owner selection, local handling after a route lookup and
+conversion of an oversized activity reply to failure. For example, a large
+heartbeat reaches the failure handler with the heartbeat authorization. Reusing
+that decision on the receiving node preserves the API seen by the authorizer.
+A remote owner checks the forwarded reply independently. Preserve token routing,
+retry rules and feature switches.
 
 ## Data Models
 
@@ -886,6 +933,17 @@ when it is the id that started the run, and is otherwise left to the policies.
 Signal-with-start recognises only the run it is itself creating.
 
 **Validates: Requirements 21.1, 21.2**
+
+### Property 27: Worker reply admission order
+
+*For any* of the nine replies, a named, omitted, unknown or overlong namespace,
+an empty, unreadable or valid token and an allowing or denying authorizer, the
+first error follows Requirement 25, including the length check after authorization
+and the refusal of an unknown name. Each node authorizes the original API at
+most once, including after routing, local fallback and conversion to failure.
+An omitted namespace and an empty or unreadable token yield no authorization call.
+
+**Validates: Requirements 25.1–25.5**
 
 ## Error Handling
 

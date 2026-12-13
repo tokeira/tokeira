@@ -6,7 +6,7 @@ has a required property-based test task. Corpus checkpoints run the named suites
 `tokeira/conformance-v1.32.0` three times against `tokeirad` built with
 `--features conformance`.
 
-- [ ] 1. Group A — time skipping
+- [x] 1. Group A — time skipping
   - [x] 1.1 One refusal seam
     - Add `ProtoConversionError::Unimplemented(String)` and map it to
       `Status::unimplemented` in `proto_conversion_status`. Add the shared
@@ -81,11 +81,15 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - _Requirements: 4.1–4.4_
     - DONE. `time_skipping_partial_masks_follow_versioning_faults` generates masks
       from the options field table and checks the first merge fault.
-  - [ ] 1.11 Checkpoint: bar green; `TestTimeSkippingTestSuite/TestTimeSkipping_FeatureDisabled`
+  - [x] 1.11 Checkpoint: bar green; `TestTimeSkippingTestSuite/TestTimeSkipping_FeatureDisabled`
     passes, and the time-skipping Registry_Skips are recorded, three clean runs each of
     `TestTimeSkippingTestSuite`, `TestTimeSkippingFastForwardFunctionalSuite` and
     `TestTimeSkippingPropagationTestSuite`; Ledger rows added.
     - _Requirements: 11.1, 11.2, 11.5_
+    - DONE. The bar passed. In three runs apiece, the disabled-feature test
+      passed (1 / 0 / 0) and the fast-forward and propagation suites passed
+      empty (0 / 0 / 0 each). The registry excludes 13, 10 and 12 tests
+      respectively (Ledger rows 11.52, 12.58 and 13.59).
 
 - [ ] 2. Group B — completion pagination, capabilities, worker config
   - [ ] 2.1 Carry `paginated` from the edge to the runtime
@@ -113,9 +117,8 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - Keep the seven keys of the Contract Policy table as pinned behavioural constants
       owned by this spec; update `frontend.WorkerCommandsEnabled`'s treatment text
       and owner. Remove the four rows from `UNSUPPORTED_FIELDS.md` and add the
-      external-storage sentence, restate the two `time_skipping_config` rows, and record
-      the old-layout `TimeSkippingConfig` and options-batch differences.
-    - _Requirements: 11.3, 11.4, 12.1_
+      external-storage sentence and restate the two `time_skipping_config` rows.
+    - _Requirements: 11.3, 11.4_
   - [ ] 2.7 Checkpoint: bar green; `TestWorkflowCompletionPaginationTestSuite/TestPaginationDisabledRejected`
     passes; the pagination and worker-command Registry_Skips are recorded; three clean
     runs each of `TestWorkflowCompletionPaginationTestSuite`, `TestWorkerCommandsTaskSuite`

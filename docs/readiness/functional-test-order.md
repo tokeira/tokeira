@@ -1,17 +1,19 @@
 # Functional conformance — suite test order
 
 > The order in which to drive Temporal's functional Go test suites (the Tier-2 corpus) against
-> `tokeirad`. Suites are enumerated from the v1.31.0 fork (`../temporal` @ tag `v1.31.0`, `tests/`).
-> Scope follows [`../conformance/v1.31.0/`](../conformance/v1.31.0/README.md): in-scope = the GA /
-> Public-Preview surface; deferred = under decision/research; out = internal/replication/admin/
-> experimental. Status of runs lives in [`conformance.md`](./conformance.md); this is the **plan**.
+> `tokeirad`. The first ten tiers follow the [v1.31.0 scope](../conformance/v1.31.0/README.md).
+> For v1.32.0, rows 4.24, 5.30 and 5.32 pair additional entrypoints with their original suites.
+> Tiers 11–15 cover the other suites marked `new-suite` in the
+> [per-suite comparison](../../.kiro/specs/temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md#per-suite-comparison).
+> A tier identifies the suite and its owner. The fork's skip registry can exclude individual
+> tests or an entire entrypoint. [`conformance.md`](./conformance.md) records the results.
 
 ## Ordering principle
 
 Foundational suites gate everything else. A broken start / workflow-task / activity path cascades into
 every later suite's *setup*, so the corpus's failures collapse into a few root causes (FINDINGS). Fix and
 verify the foundation first; each tier assumes the tiers above it pass. Within a tier, order is by
-dependency then cost.
+dependency then cost. Run the rows in table order. Their numbers stay fixed so the Ledger can cite them.
 
 ## In-scope — run in this order
 
@@ -57,7 +59,7 @@ dependency then cost.
 | # | Suite | Exercises |
 |---|-------|-----------|
 | 23 | `TestWorkflowVisibilityTestSuite` | List/Count, basic query surface. |
-| 24 | `TestAdvancedVisibilitySuite` | ORDER BY / BETWEEN / STARTS_WITH / keyword IN / null close-time. |
+| 24 | `TestAdvancedVisibilitySuite`, `TestAdvancedVisibilitySuiteLegacy` | ORDER BY, BETWEEN, STARTS_WITH, keyword IN and null close times. Both entrypoints exercise the same converter (`v132-visibility-query-converter`). |
 | 25 | `TestWorkflowMemoTestSuite` | Memo round-trip. |
 | 26 | `TestWorkflowAliasSearchAttributeTestSuite` | Search-attribute aliasing. |
 | 27 | `TestUserMetadataSuite` | `user_metadata` threading. |
@@ -68,9 +70,9 @@ dependency then cost.
 
 | # | Suite | Exercises |
 |---|-------|-----------|
-| 30 | Schedule suite (`tests/schedule_test.go`) | Create/Describe/Update/Patch/Delete/List, calendar/cron round-trip. |
+| 30 | `TestScheduleV1`, `TestScheduleCHASM` | Schedule creation, description, updates, patches, deletion, listing and calendar/cron round-trips in both modes (`v132-lifecycle-fidelity`). |
 | 31 | `TestLinksTestSuite` | Event links. |
-| 32 | Callbacks suite (`tests/callbacks_test.go`) | Completion-callback admission + delivery. |
+| 32 | `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM` | Completion callback admission and delivery in both modes (`v132-nexus`). |
 
 ### Tier 6 — Standalone Activities (Public Preview; gated on by the test)
 
@@ -119,6 +121,65 @@ dependency then cost.
 |---|-------|-----------|
 | 45 | `TestPrioritySuite`, `TestFairnessSuite`, `TestFairnessAutoEnableSuite` | Task Queue Priority, sticky/normal ordering, opt-in User Fairness, auto-enable behavior, and backlog migration observations. |
 
+### Tier 11 — Workflow requests, delivery and task queue statistics
+
+| # | Suite | Exercises |
+|---|-------|-----------|
+| 46 | `TestWorkflowTypeEncodingSuite` | Workflow type names on the wire (`v132-lifecycle-fidelity`). |
+| 47 | `TestSignalWorkflowTestSuiteChasm` | Signal delivery through CHASM (`v132-lifecycle-fidelity`). |
+| 48 | `TestVersioning3OneTimeOverrideFunctionalSuite` | One-time deployment overrides (`v132-worker-deployments`). |
+| 49 | `TestWorkflowCompletionPaginationTestSuite` | Workflow task completion pagination (`v132-gated-surfaces`). |
+| 50 | `TestWorkerCommandsTaskSuite` | Delivery of worker commands (`v132-gated-surfaces`). |
+| 51 | `TestDispatchCancelToWorkerWithEagerActivity` | Cancellation on an eager activity dispatch (`v132-gated-surfaces`). |
+| 52 | `TestTimeSkippingTestSuite` | Workflow time skipping and the disabled feature response (`v132-gated-surfaces`). |
+| 68 | `TestNilSearchAttributeSuite` | Filtering nil memo and search attribute values on workflow start and describe (`v132-lifecycle-fidelity`). |
+| 69 | `TestPrematureEosTestSuite`, `TestRelayTaskTestSuite` | History pagination when a signal arrives between pages and workflow task attempts after a relay timeout (`v132-lifecycle-fidelity`). |
+| 70 | `TestPauseWorkflowExecutionSuite` | The seven workflow pause cases shared with v1.31.0, including pause and unpause request validation (`v132-lifecycle-fidelity`). |
+| 71 | `TestTaskQueueStats_Pri_Suite` | `DescribeTaskQueue` statistics with default matching, empty queues and non-root partition validation (`v132-batch-operations-and-workers`). |
+
+For row 11.71 the registry excludes the cache lifetime test and the seven scenarios that force
+task forwarding, poll forwarding or asynchronous matching. See the
+[exact exclusions](../../.kiro/specs/temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md#exact-registry-additions).
+
+### Tier 12 — Callbacks, standalone Nexus, schedules and fast-forward
+
+| # | Suite | Exercises |
+|---|-------|-----------|
+| 72 | `TestCallbacksMigrationSuite` | Callback delivery when the callback mode changes during a workflow (`v132-nexus`). |
+| 53 | `TestNexusStandaloneTestSuite` | Standalone Nexus operations (`v132-nexus`). |
+| 54 | `TestMirroredIncludeExcludeSpec`, `TestMirroredIncludeExcludeSpecOnUpdate` | Matching-time limits with identical include and exclude calendars on create and update (`v132-lifecycle-fidelity`). |
+| 55 | `TestScheduleFarFutureActionTimes`, `TestScheduleManyCalendars` | Calendar limits and distant action times (`v132-lifecycle-fidelity`). |
+| 56 | `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility` | Filtering by schedule counts and next action time (`v132-lifecycle-fidelity`). |
+| 57 | `TestScheduleCHASMWorkflowPauseInteraction`, `TestScheduleV1WorkflowPauseInteraction` | Schedule interaction with paused workflows in both scheduler modes (`v132-lifecycle-fidelity`). |
+| 58 | `TestTimeSkippingFastForwardFunctionalSuite` | Fast-forwarding a workflow clock (`v132-gated-surfaces`). |
+
+### Tier 13 — Clock propagation, activity controls and workflow batches
+
+| # | Suite | Exercises |
+|---|-------|-----------|
+| 59 | `TestTimeSkippingPropagationTestSuite` | Propagation of time skipping across executions (`v132-gated-surfaces`). |
+| 73 | `TestActivityAPIBatchSecurityTestSuite` | `v132-standalone-activities` tracks the suite. `v132-lifecycle-fidelity` owns the refusal to schedule a workflow activity on the reserved per-namespace queue. |
+| 74 | `TestActivityApiPauseClientTestSuite` | Pausing and unpausing workflow activities through the legacy and execution APIs (`v132-standalone-activities`). |
+| 60 | `TestActivityUpdateExecutionOptionsApi` | Updating activity execution options (`v132-standalone-activities`). |
+| 61 | `TestWorkflowAPIBatchCancelClientTestSuite`, `TestWorkflowAPIBatchDeleteClientTestSuite`, `TestWorkflowAPIBatchTerminateClientTestSuite` | Cancelling, deleting and terminating workflows by target or query (`v132-batch-operations-and-workers`). |
+| 62 | `TestWorkflowAPIBatchResetClientTestSuite`, `TestWorkflowAPIBatchSignalClientTestSuite`, `TestWorkflowAPIBatchUpdateOptionsClientTestSuite` | Resetting, signalling and updating selected workflows (`v132-batch-operations-and-workers`). |
+
+### Tier 14 — Activity parity, activity batches and Nexus operations
+
+| # | Suite | Exercises |
+|---|-------|-----------|
+| 63 | `TestActivityParityTestSuite` | Comparing workflow and standalone activities across retries and operator actions (`v132-standalone-activities`). |
+| 75 | `TestActivityAPIBatchResetClientTestSuite`, `TestActivityApiBatchUnpauseClientTestSuite` | Resetting and unpausing activities in workflows selected by a visibility query (`v132-standalone-activities`). |
+| 64 | `TestActivityAPIBatchCancelClientTestSuite`, `TestActivityAPIBatchDeleteClientTestSuite`, `TestActivityAPIBatchTerminateClientTestSuite` | Cancelling, deleting and terminating standalone activities in batches (`v132-standalone-activities`). |
+| 65 | `TestNexusWorkflowTestSuiteCHASM` | Workflow Nexus operations through CHASM (`v132-nexus`). |
+
+### Tier 15 — Workflow signals and updates through Nexus
+
+| # | Suite | Exercises |
+|---|-------|-----------|
+| 66 | `TestSignalWithStartFromWorkflowTestSuite` | Signal-with-start through the Nexus system endpoint (`v132-lifecycle-fidelity`). |
+| 67 | `TestNexusWorkflowUpdateTestSuite` | Workflow updates interacting with Nexus operations (`v132-nexus`). |
+
 ## Deferred — in v1.31.0 but blocked on a decision/research
 
 No public v1.31.0 functional suite is currently deferred on a surface decision. Task Queue Priority
@@ -142,14 +203,13 @@ Reason in parentheses; see [`excluded.md`](../conformance/v1.31.0/excluded.md).
   `TestDeleteExecutionReplicationTestSuite`, `TestReplicationEnableTestSuite`,
   `TestNexusRequestForwardingTestSuite`, `TestNexusStateReplicationTestSuite`,
   `TestFuncClustersTestSuite`, `TestFuncClustersWithRedirectionTestSuite`,
-  `TestScheduleMigrationTestSuite`, `TestCallbacksMigrationSuite`,
+  `TestScheduleMigrationTestSuite`,
   `TestWorkflowTaskReportedProblemsReplicationSuite`, `TestVisibilityTestSuite` (all `tests/xdc/`, `tests/ndc/`).
 - **Admin / DLQ / internal task** (internal): `TestAddTasksSuite`,
-  `TestAdminBatchRefreshWorkflowTasksTestSuite`, `TestDLQSuite`, `TestPurgeDLQTasksSuite`,
-  `TestRelayTaskTestSuite`.
-- **Experimental / out** : `TestPauseWorkflowExecutionSuite` (experimental), `TestArchivalSuite`
-  (experimental), `TestTLSFunctionalSuite` (transport/auth — TBD), `TestChasmSuite`,
-  `TestChasmTestSuite` (framework internals), `TestPrematureEosTestSuite` (transport edge).
+  `TestAdminBatchRefreshWorkflowTasksTestSuite`, `TestDLQSuite`, `TestPurgeDLQTasksSuite`.
+- **Experimental / out** : `TestArchivalSuite` (experimental),
+  `TestTLSFunctionalSuite` (transport/auth — TBD), `TestChasmSuite`,
+  `TestChasmTestSuite` (framework internals).
 - **Harness self-tests** (test Temporal's own harness, not the API): `TestFunctionalTestBaseSuite`,
   `TestMetricCaptureSuite`.
 

@@ -45,12 +45,18 @@ code, no history event and no storage migration.
 
 ### Departures from Temporal's mechanism
 
-| `1.32.0` mechanism | Tokeira mechanism | Same observable answer because |
+| `1.32.0` mechanism | Tokeira mechanism | Effect on the query |
 |---|---|---|
-| `sqlparser.Parse("select * from table1 where …")` over a MySQL grammar, then a generic converter over a store-specific expression builder (`converter.go:238-256`). | One recursive-descent parser for the subset the converter accepts, producing `FilterExpr` directly. | The converter refuses every SQL form outside the subset with a fixed text (`converter.go:326-354`); the parser refuses the same forms with the same texts. Only the text after `malformed SQL query: ` for unparsable input differs (see "Differences that remain"). |
+| Temporal parses MySQL syntax before converting expressions (`common/persistence/visibility/store/query/converter.go:238-254,326-354 @ v1.32.0`). | One recursive-descent parser builds the expression tree used by the converter. | Both stores use the same grammar and field validation. |
 | Store columns per search attribute in `executions_visibility`; a missing value is SQL `NULL`. | One attribute-value table per type joined by `attr_id` (`projection-visibility`); a missing value is the absence of a row. | Today absence acts as `NULL` only for a single positive comparison and scalar `!=`; both stores negate a two-valued match for `NOT` and `NOT STARTS_WITH`, and treat `KeywordList`/`Text` `!=` as "no matching value", so they return runs with no value (requirements, "Current Tokeira behaviour"). This design moves both stores to SQL's three-valued logic (Property 8). |
-| The division is a stored Keyword column; CHASM executions store their archetype id there and every query not naming the field filters `IS NULL` or `= <archetype id>` (`converter.go:196-232`). | Every row carries a first-class `archetype_id`, and each endpoint forces its archetype (`crates/tokeira-projection/src/query_service.rs:59,89,150,179`). The division column exists only as the predefined attribute a start request may set. | On the workflow endpoints the converter adds `TemporalNamespaceDivision IS NULL` exactly as `1.32.0` does. On the activity endpoints the division compares against the archetype id, the value `1.32.0` would have stored. The forced scope is narrower than `1.32.0`'s, never wider (see "Differences that remain"). |
+| Temporal supplies a default division only when the query omits it (`common/persistence/visibility/store/query/converter.go:201-232,507-509 @ v1.32.0`). | Tokeira applies the endpoint's archetype after conversion in `query_service.rs`. | A division predicate can narrow the result. It cannot make an activity appear in a workflow response or a workflow in an activity response. |
 | `GROUP BY` is part of the converted query; the SQL list statement ignores it (`postgresql/query_converter.go:127-181`). | Same: the parser returns the group field; list ignores it, count uses it. | Direct match. |
+
+**Endpoint scope.** Naming a division in Temporal suppresses the default
+archetype predicate. Tokeira always restricts the query to the endpoint's
+archetype because the response and field aliases are specific to that kind
+of execution. For example, an activity query naming a scheduler division
+returns no schedulers. This restriction applies to lists and counts.
 
 History is authority (`AGENTS.md` §3): nothing here writes; the converter reads
 projection rows that are derived from committed transitions. The kernel is untouched
@@ -198,11 +204,10 @@ Steps, in the order requirements Requirement 1.5 fixes:
   runs the rollup counts that have no division.
   Making the rollup itself skip divided runs would change what the rollup stores and is
   out of scope.
-  Measured on DSQL with 8,000 runs of three attributes each, the condition adds
-  about 6% to the list statement and 12% to the count statement, and the status
-  count pays one index probe per run that has a division. Tokeira never sets a
-  division itself, so only runs started with a caller-set division pay it. The
-  full rule stands.
+  On DSQL with 8,000 runs and three keyword attributes per run, adding the
+  condition costs 2–4% on a list and 9–12% on a count. The status count also
+  subtracts runs with a division from each status total. Its extra cost grows
+  from 21% with no divided runs to 73% with 80. The full rule stands.
 - The `WorkflowType` and `TaskQueue` rollup arms (`query_service.rs:103-120,189-198`)
   become unreachable from the public endpoints, because the converter refuses those
   `GROUP BY` fields.
@@ -263,42 +268,13 @@ upgrade restarts; the changelog says so.
 
 ## Replay signatures
 
-Focused replays on the conformance branch at the baseline engine (`FINDINGS-v1.32.0.md`):
+| Leaf | `1.32.0` |
+|---|---|
+| `TestCountGroupByWorkflow` | `invalid query: operation is not supported: 'GROUP BY' clause is not supported for search attribute WorkflowType`. |
+| `TestCountGroupByNamespaceDivision` | Accepted with `count = 10`, including 6 in `""` and 4 in `es-functional-division`. |
 
-| Leaf | Tokeira today | `1.32.0` |
-|---|---|---|
-| `TestCountGroupByWorkflow` | `GROUP BY WorkflowType` → `INVALID_ARGUMENT` `'GROUP BY' clause is only supported for ExecutionStatus` (`translate.rs:4170-4174`); the corpus looks for `'group by' clause is not supported for`. | `invalid query: operation is not supported: 'GROUP BY' clause is not supported for search attribute WorkflowType`. |
-| `TestCountGroupByNamespaceDivision` | `GROUP BY TemporalNamespaceDivision` refused by the same edge check. | Accepted; `count = 10`, groups `""` → 6, `es-functional-division` → 4. |
-
-Both entrypoints (`TestAdvancedVisibilitySuite`, `…Legacy`) fail the same two leaves.
-
-## Differences that remain
-
-1. **Malformed-query detail.** After `invalid query: malformed SQL query: `, `1.32.0`
-   prints `sqlparser`'s yacc message. Tokeira prints the same
-   `syntax error at position <n> near '<token>'` shape, but for some inputs the
-   position or token can differ, because the parsers differ. No corpus test reads that
-   detail.
-   Some forms `sqlparser` reads and the converter then refuses are refused here as
-   malformed, so the refusal text differs while both refuse: bind variables
-   (`A = ?`, `A = :x`), hex and bit literals (`A = 0x1F`, `A = x'1F'`, `A = b'01'`),
-   the `!` prefix (`A = !1`), a bare exponent (`A = 1e`), and a reserved word used as
-   a function name (`current_date = 1`).
-2. **Archetype scope.** A `1.32.0` workflow query that names a CHASM archetype's
-   division (for example `TemporalNamespaceDivision = '<scheduler archetype id>'`) lists
-   that archetype's executions through `ListWorkflowExecutions`, and an activity query
-   that names a division drops the activity filter. Tokeira keeps each endpoint's
-   archetype forced, so such queries return no executions of another archetype.
-3. **Text match.** `1.32.0`'s PostgreSQL store matches a `Text` value against any of
-   the query's tokens (`strings.Join(tokens, " | ")`,
-   `common/persistence/sql/sqlplugin/postgresql/query_converter.go:112 @ v1.32.0`).
-   Tokeira's DSQL store matches only a literal of one token, and its in-memory store
-   needs every token of the literal. For example, `Notes = 'hello world'` returns a run
-   whose `Notes` is `"hello there"` in `1.32.0` and returns nothing in Tokeira. This
-   is stored match behaviour, outside this spec.
-4. **Archetype ids.** On the activity endpoints the division compares against Tokeira's
-   archetype id. Where Tokeira's id for an archetype is not the number `1.32.0`
-   computes, a query naming `1.32.0`'s number matches nothing.
+`TestAdvancedVisibilitySuite` and `TestAdvancedVisibilitySuiteLegacy` each pass
+both leaves in the [advanced visibility checkpoint](../../../docs/readiness/conformance.md#advanced-visibility-checkpoint).
 
 ## Correctness Properties
 

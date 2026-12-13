@@ -172,8 +172,10 @@ has a required property-based test task. Corpus checkpoints run the named suites
       workflow `GROUP BY ExecutionStatus` count as the rollup minus the grouped count
       of runs with a division (design, "Query service"); measure on DSQL the list and
       count paths with the condition present, and report the numbers in the PR.
-    - The full rule stands. With the division's attribute id derived (task 2.11),
-      the condition costs a few percent on the DSQL list and count statements.
+    - On DSQL with 8,000 runs and three keyword attributes per run, adding the
+      condition costs 2–4% on a list and 9–12% on a count. The status count also
+      subtracts runs with a division from each status total. Its extra cost grows
+      from 21% with no divided runs to 73% with 80. The full rule stands.
     - DONE. `workflow_division_sql_uses_only_the_current_version`,
       `status_counts_subtract_divided_runs_and_use_api_names` and
       `activity_division_is_the_decimal_archetype_keyword` pin the full rule.

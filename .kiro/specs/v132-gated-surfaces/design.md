@@ -18,10 +18,13 @@ which it records as reported. Tokeira serves both.
   (`crates/tokeira-edge/src/grpc/translate.rs:1545-1667`). Time-skipping refusals are
   frontend checks, so they become translation faults placed in the frontend's order.
   The partial-path refusal is a history check, so it joins the carried merge fault.
-- **No switch, no knob.** `1.32.0` reads each gate per namespace from dynamic config.
-  Tokeira has no setting for any of them: the answer is the stock answer, written as
-  code with its citation. This adds no configuration option. The classification
-  ledger already records the keys as pinned behavioural constants.
+- **Time skipping stays disabled.** Temporal checks the namespace setting
+  `frontend.WorkflowTimeSkippingEnabled`, which defaults to false
+  (`common/dynamicconfig/constants.go:3639-3643` and
+  `service/frontend/workflow_handler.go:705-715 @ v1.32.0`). Tokeira has no
+  dynamic configuration and applies the stock refusal in every namespace.
+  For example, an empty time-skipping config on a valid start yields
+  `UNIMPLEMENTED`. The classification ledger records the gates as constants.
 - **Pagination refusal after the kernel's task match, before commit.** `1.32.0` checks
   pagination in history after matching the task token and checking pause and
   versioning (`service/history/api/respondworkflowtaskcompleted/api.go:200-283
@@ -243,17 +246,11 @@ previous release during a rolling upgrade. The release note states both cases.
 
 ## Wire notes
 
-- `TimeSkippingConfig` moved from `temporal.api.workflow.v1` to
-  `temporal.api.common.v1`. A package move does not change the bytes on the wire;
-  field numbers do. `enabled` stays tag 1. `disable_propagation` moved from tag 2 to
-  tag 3; tag 2 is now `fast_forward_config`. The `bound` oneof (tags 4–6) was removed
-  and tag 4 is now `max_session_skip_count`. A new-layout client is answered as
-  Requirement 1 says. An old-layout client that sets tag 2 or tag 4 meets a wire-type
-  mismatch. Go's decoder keeps such a field as unknown
-  (`google.golang.org/protobuf/internal/impl/codec_field.go:175-178`;
-  `decode.go:216-224`), so `1.32.0` still answers Time_Skipping_Refusal. Tokeira's
-  decoder rejects the message, and the call fails with `INTERNAL` before any handler
-  runs. Requirement 12 records this.
+- `temporal.api.common.v1.TimeSkippingConfig` carries `enabled` at tag 1,
+  `fast_forward_config` at 2, `disable_propagation` at 3 and
+  `max_session_skip_count` at 4
+  (`proto/upstream/temporal/api/common/v1/message.proto:421-445`). Presence alone
+  triggers the refusal, including an empty message.
 - `PollWorkflowExecutionTimeSkippingResponse`, `FastForwardPollingResult`,
   `TimeSkippingInfo` and `TimeSkippingStatePropagation` are never written.
 

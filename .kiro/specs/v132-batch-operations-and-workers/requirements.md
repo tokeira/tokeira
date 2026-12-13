@@ -237,15 +237,14 @@ request shape works against Tokeira and the targeted release.
    criteria 2–6, criterion 7, then the concurrent-batch limit
    (`workflow_handler.go:5745-5791 @ v1.32.0`). Tokeira has neither the batch-API gate,
    which `1.32.0` leaves on by default, nor the concurrent-batch limit (criterion 10).
-9. WHEN `visibility_query` holds only whitespace, THE edge SHALL refuse the start with
-   `INVALID_ARGUMENT`, as `1.32.0` does. `1.32.0` counts the blank query as a selector
-   and its syntax check then fails to parse `select * from dummy where` followed by the
-   blanks (`workflow_handler.go:5764-5771`; `common/sqlquery/query.go:14 @ v1.32.0`).
-   Tokeira counts a blank query as no selector, so only the text differs: Tokeira
-   answers "must provide required parameters: BatchType,Reason,Namespace, AND one of
-   (Query OR Executions OR TargetExecutions)" where `1.32.0` answers "invalid visibility
-   query: <parse error>". Example: a terminate start with reason "cleanup", no
-   executions and the query `"   "` is refused on both, with those two texts.
+9. WHEN `visibility_query` holds only whitespace, THE edge SHALL count it as a
+   selector. With executions it fails the mutual exclusion check. As the sole
+   selector it fails the syntax check with `INVALID_ARGUMENT` and
+   `invalid visibility query: <parser error>`. For example, a terminate operation
+   with reason `cleanup` and query `"   "` leaves the SQL condition empty
+   (`service/worker/batcher/workflow.go:178-189,204-209`,
+   `service/frontend/workflow_handler.go:5761-5771` and
+   `common/sqlquery/query.go:14 @ v1.32.0`).
 10. THE edge SHALL NOT limit how many batches run at once in one namespace. This is a
     deliberate difference: `1.32.0` refuses a start while
     `frontend.MaxConcurrentBatchOperationPerNamespace` batches are open, 1 by default,
@@ -324,8 +323,9 @@ transient reason, so that a short spell of load does not mark items failed.
    `tests/workflow_api_batch_signal_test.go:56-85`).
 9. WHEN one attempt's call is refused with an answer its `1.32.0` client retries, THE
    batch SHALL retry that call inside the same attempt, as that client retries it, with fixed
-   ground-truth timings and no configuration. The attempt lasts at most 30 seconds
-   (`defaultTaskTimeout`, `service/worker/batcher/activities.go:45, 564-575, 634 @ v1.32.0`):
+   delays and no configuration. The deadline for retries is 30 seconds. An in-flight
+   call runs to completion as described in [Architecture departures](design.md#architecture-departures)
+   (`service/worker/batcher/activities.go:45,568-573,634-635 @ v1.32.0`).
    - a terminate or cancel attempt goes through the Go SDK client
      (`activities.go:682, 687 @ v1.32.0`), which retries any `RESOURCE_EXHAUSTED` or
      `UNAVAILABLE` answer. It does not retry `INTERNAL`, because `1.32.0` advertises
@@ -499,8 +499,8 @@ and leave and whether a rate limit is holding them back.
    `service/matching/ratelimit_manager.go:140-167`) and the fairness-key rate, each
    including a zero rate. `1.32.0` also caps every partition at a stock system dispatch
    rate of 1000 per second (`admin.matchingNamespaceTaskqueueToPartitionDispatchRate`);
-   Tokeira has no such cap, so above it the two releases answer differently (design,
-   § Differences from `1.32.0` that remain).
+   Tokeira uses [load-driven admission](design.md#architecture-departures), so
+   crossing that rate alone leaves the flag false.
 5. WHEN stats are reported per priority, THE add and dispatch rates SHALL be measured
    per priority key and `rate_limiting_active` SHALL carry the queue's flag on every
    key (`physical_task_queue_manager.go:687-701`).

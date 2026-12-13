@@ -196,7 +196,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Tag: `… Property 13: pause gate and validation order`
     - _Requirements: 10.1–10.4_
 
-- [ ] 3. Phase C — schedules
+- [x] 3. Phase C — schedules
   - [x] 3.1 Manual actions and paused reconciliation
     - `manual` flag through due and buffered actions; gates and decrement bypassed;
       reconcile every schedule; inclusive backfill start.
@@ -438,6 +438,35 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [ ] 5.5 Checkpoint: bar green; all D6 Ledger rows clean or classified.
     - _Requirements: 18.4_
 
+- [ ] 6. Worker reply authorization and task tokens
+  - [ ] 6.1 Add a token step to worker preflight
+    - Decode after the name-length check and before lookup for a supplied name.
+      Decode first for an omitted name and use token backfill. Return the decoded
+      token with the admitted context. Cover both activity token kinds, workflow,
+      query and Nexus tokens. Preserve ordinary preflight for polls and other calls.
+    - _Requirements: 25.1, 25.2, 25.3_
+  - [ ] 6.2 Admit each reply once
+    - Pass one request-local admission through the seven activity, workflow and
+      query gRPC paths. Bind context, effective namespace, decoded token and
+      checked provenance to the original bytes and action. Keep public methods
+      taking headers as wrappers for direct callers. Apply the same preflight
+      order to both Nexus replies.
+    - _Requirements: 25.1, 25.2, 25.3, 25.5_
+  - [ ] 6.3 Reuse admission for routing and oversized replies
+    - Reuse the decision for owner selection and local fallback. Keep the remote
+      owner's independent check. Convert an oversized heartbeat, completion or
+      cancellation only after admitting the original API.
+    - _Requirements: 25.4, 25.5_
+  - [ ] 6.4 Property test for Property 27 — worker reply admission order
+    - Generate all nine reply types with an authorizer that counts, records the
+      API and allows or denies. Check the first error and calls per node across
+      routing, fallback and oversized replies.
+    - _Requirements: 25.1–25.5_
+  - [ ] 6.5 Checkpoint
+    - Verify the bar passes and the standalone, parity, activity, Nexus
+      validation and query suites keep their recorded counts.
+    - _Requirements: 25.1–25.5_
+
 ## Task Dependency Graph
 
 ```json
@@ -454,7 +483,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8", "3.10", "3.11", "3.12", "3.13"],
   "3.10": ["3.3"], "3.11": ["3.3"], "3.12": [], "3.13": [],
   "4.1": ["1.19"], "4.2": ["4.1"], "4.3": ["4.1"], "4.4": ["4.2"], "4.5": ["4.3", "4.4"],
-  "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4"]
+  "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4", "6.5"],
+  "6.1": [], "6.2": ["6.1"], "6.3": ["6.2"], "6.4": ["6.3"], "6.5": ["6.4"]
 }
 ```
 

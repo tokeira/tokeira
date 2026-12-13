@@ -220,9 +220,10 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     - _Requirements: 9.1, 9.2, 9.3, 12.5_
 
 - [ ] 6. Corpus drive-to-green on `tokeira/conformance-v1.32.0`
-  - [ ] 6.1 Append the new suites to `docs/readiness/functional-test-order.md` as
+  - [x] 6.1 Append the new suites to `docs/readiness/functional-test-order.md` as
     tiers 11 onward, each naming its delta spec.
     - _Requirements: 10.2_
+    - DONE. All 45 `new-suite` entries have a tier and a delta spec. Tiers 11–15 cover 42 and rows 4.24, 5.30 and 5.32 pair three modes with their suites. None is on the do-not-run list.
   - [ ] 6.2 Regression sweep of tiers 1.1–10.45 as delta implementations land; three
     runs each; Ledger rows updated.
     - _Requirements: 10.1, 10.3, 10.4_

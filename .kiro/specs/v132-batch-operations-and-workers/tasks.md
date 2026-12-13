@@ -218,7 +218,9 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       leaves in each of three runs, including `TestWorkerRegistry_CountWorkers`
       (7 pass / 0 fail / 0 skip, Ledger row 8.42).
 
-- [ ] 3. Task-queue statistics and poll refusals
+- [x] 3. Task-queue statistics and poll refusals
+  - DONE. Across the six suites, 23 terminal tests passed and six skipped
+    in each of three runs on `6ef121a6` with fork `af21f04b`.
   - [x] 3.1 `TaskEventWindow`
     - Pure ring of seven 5-second buckets over 30 seconds; caller-supplied monotonic
       instants; module docs citing `task_tracker.go` and `matching_engine.go:3820-3822`.
@@ -301,12 +303,13 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       (`service/matching/config.go:463-465`, `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
       `matching_long_poll_override_applies_before_jitter` checks that a namespace
       override of ten seconds gives an idle poll a ten-second wait.
-  - [ ] 3.10 Checkpoint: bar green; `TestTaskQueueSuite`, `TestPollerScalingFunctionalSuite`,
+  - [x] 3.10 Checkpoint: bar green; `TestTaskQueueSuite`, `TestPollerScalingFunctionalSuite`,
     the active leaves of `TestTaskQueueStats_Pri_Suite`, `TestPrioritySuite`,
     `TestFairnessSuite` and `TestFairnessAutoEnableSuite` clean three times; Ledger rows
     4.29 and 10.45 updated and the new stats tier added.
     - _Requirements: 15.3, 15.4, 15.5_
-    - Corpus. Each of three runs on `6ef121a6` with fork `af21f04b` gave
+    - DONE. The full bar passed on `baea7576` (5,847 nextest passes) and
+      `c4d6602c` (5,852), with 11 skips each. Each corpus run gave
       7 passes and 4 skips for task queues, 4 passes for poller scaling,
       7 passes and 1 skip for statistics, 3 passes for priority, 1 pass for
       fairness and 1 pass and 1 skip for auto-enable. No test failed or

@@ -402,7 +402,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       owned by `v132-batch-operations-and-workers`. Ledger rows under "Reset checkpoint"
       in `docs/readiness/conformance.md`.
 
-- [ ] 5. Phase E — registry, ledger, kept-clean suites
+- [x] 5. Phase E — registry, ledger, kept-clean suites
+  - DONE. All 43 suites gave identical outcomes in three runs on `6ef121a6`
+    with fork `af21f04b`. The eight schedule suites matched those outcomes
+    again on `c4d6602c` with the same fork.
   - [x] 5.1 Registry skips, each with its cited reason: the in-process metric leaf,
     and the pause tests outside this campaign
     - _Requirements: 18.1, 11.3_
@@ -442,14 +445,18 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `StartWorkflowExecution` tagged with its namespace
       (`tests/http_api_test.go:90-114 @ v1.32.0`). Only `TestHTTPAPIHeaders`
       failed, `expected-until-flip` while the server advertises `1.31.0`.
-  - [ ] 5.5 Checkpoint: bar green; all D6 Ledger rows clean or classified.
+  - [x] 5.5 Checkpoint: bar green; all D6 Ledger rows clean or classified.
     - _Requirements: 18.4_
-    - Corpus. The [lifecycle and batch checkpoint](../../../docs/readiness/conformance.md#lifecycle-and-batch-checkpoint)
+    - DONE. The full bar passed on `baea7576` (5,847 nextest passes) and
+      `c4d6602c` (5,852), with 11 skips each.
+      The [lifecycle and batch checkpoint](../../../docs/readiness/conformance.md#lifecycle-and-batch-checkpoint)
       records all three runs and the registry exclusions. The header, five
       paused-path failures and the Nexus system endpoint account for every
       failure in the lifecycle rows. The endpoint failure interrupts 11 tests.
 
-- [ ] 6. Worker reply authorization and task tokens
+- [x] 6. Worker reply authorization and task tokens
+  - DONE. Admission checks cover all nine reply types. The worker reply
+    suites gave the same results in all three runs.
   - [x] 6.1 Add a token step to worker preflight
     - Check namespace name length before authentication and authorization on every
       request. For a named reply, decode after authorization and before lookup.
@@ -487,11 +494,12 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 25.1–25.5_
     - DONE. `worker_reply_admission_order` checks the first error, API and
       authorization count for all nine replies with both policy outcomes.
-  - [ ] 6.5 Checkpoint
+  - [x] 6.5 Checkpoint
     - Verify the bar passes and the standalone, parity, activity, Nexus
       validation and query suites keep their recorded counts.
     - _Requirements: 25.1–25.5_
-    - Corpus. In three runs on `6ef121a6` with fork `af21f04b`, standalone
+    - DONE. The full bar passed on `baea7576` and `c4d6602c`.
+      In three runs on `6ef121a6` with fork `af21f04b`, standalone
       (173 pass, 4 skip), parity (206 pass, 1 skip), activity (9 pass) and
       activity client (5 pass) match the standalone checkpoint test for test.
       Nexus validation repeats 15 passes and the missing `service_name` failure.

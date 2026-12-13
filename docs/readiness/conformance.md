@@ -499,6 +499,13 @@ result counts as unfinished. An exclusion before the test starts contributes
 no outcome. The [v1.32.0 baseline](../../.kiro/specs/temporal-v1.32-compatibility/reference/outcomes-v1.32.0.json)
 uses the same counting rule.
 
+The eight schedule suites ran once more on `tokeirad` built with
+`--features conformance` at `c4d6602c` with fork `af21f04b`. Every terminal
+outcome matched the three runs below. Including parent tests, the runner
+reported 50 passes for `TestScheduleV1`, 65 for `TestScheduleCHASM` and
+one for each of the other six suites. The terminal counts were **109 pass /
+0 fail / 11 skip / 0 unfinished**.
+
 | Suite | Baseline | Each of three runs |
 |---|---:|---:|
 | `TestWorkflowTypeEncodingSuite` | 16 / 0 / 0 / 0 | 16 / 0 / 0 / 0 |
@@ -699,6 +706,7 @@ three runs on server `6ef121a6` and fork `af21f04b` for rows 1.3,
 2.10, 4.29, 5.30, 6.33, the batch update in 6.34, 7.36, 8.39–40, 9.43,
 10.45, 11.46–47, 11.68–71, 12.54–56, 13.61–62, 13.73, 14.63–64, 14.75
 and 15.66. Each of these rows gives the combined terminal counts per run.
+The additional run on `c4d6602c` confirmed rows 5.30 and 12.54–56.
 
 | Tier | Suite | Result | Date | Notes |
 |------|-------|--------|------|-------|

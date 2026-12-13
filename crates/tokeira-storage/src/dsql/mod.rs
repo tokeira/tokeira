@@ -222,6 +222,37 @@ impl DsqlStore {
         Self::from_reservoir(reservoir, config).await
     }
 
+    /// Construct an embedded DSQL foundation from a database URL for tests.
+    ///
+    /// The embedded counterpart of [`Self::from_database_url_for_tests`]: no
+    /// IAM and no DynamoDB, a connection ledger in memory, and the embedded
+    /// pool's process-local slots. A distributed node keeps at least
+    /// [`MIN_TARGET`] connections, one per operation class; an embedded pool
+    /// may hold a single one, which lets a test make the next borrower wait
+    /// for the connection that replaces the last one retired.
+    #[cfg(any(test, feature = "dsql-integration"))]
+    pub async fn embedded_from_database_url_for_tests(
+        url: impl Into<String>,
+        config: config::EmbeddedDsqlPoolConfig,
+        warmup_deadline: embedded_reservoir::WarmupDeadline,
+    ) -> anyhow::Result<Self> {
+        config.validate()?;
+        let factory = Arc::new(connection_factory::DatabaseUrlConnectionFactory::new(url));
+        let slots: Arc<dyn embedded_reservoir::EmbeddedSlots> = Arc::new(
+            embedded_reservoir::ProcessLocalSlots::new(config.max_connections)?,
+        );
+        let ledger = ledger::Ledger::alone_for_tests("embedded.dsql.test").await;
+        let reservoir = embedded_reservoir::EmbeddedReservoir::start_with_deadline(
+            config.reservoir_config(),
+            factory,
+            slots,
+            ledger,
+            warmup_deadline.instant(),
+        )
+        .await?;
+        Self::from_embedded_reservoir(reservoir, StoreFoundationConfig::from(config)).await
+    }
+
     async fn from_reservoir(
         reservoir: reservoir::Reservoir,
         config: config::DsqlPoolConfig,

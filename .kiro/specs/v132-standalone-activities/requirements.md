@@ -228,8 +228,10 @@ the same refusal:
 - **Pause is idempotent by state.** A pause of an already-paused activity is a no-op
   whatever its request id, and the runtime's per-run request dedupe answers a reused
   request id from its table (`crates/tokeira-kernel/src/kernel.rs:1525-1560`).
-- **Standalone-activity batch operations answer a missing-field error**
-  (`crates/tokeira-edge/src/translate/batch.rs:325-331`).
+- **Standalone activity batches are refused before other batch validation.**
+  For example, a cancel operation with no job ID names `CancelActivitiesOperation`
+  in the `INVALID_ARGUMENT` response (`crates/tokeira-edge/src/translate/batch.rs:169-184`,
+  `service/frontend/workflow_handler.go:5749-5762 @ v1.32.0`).
 - **Already matching `1.32.0`:** the standalone RPC surface built by
   `activity-executions-first-class` (start, describe, poll, list, count, cancel,
   terminate, delete, worker responses, by-id responses, typed already-started error);

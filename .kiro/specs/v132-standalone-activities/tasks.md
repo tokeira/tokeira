@@ -288,30 +288,60 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - _Requirements: 14.3, 14.4_
 
 - [ ] 3. Group 3 — batch refusal, carried-over work, registry and Ledger
-  - [ ] 3.1 Batch refusal
-    - Exact text for the three standalone-activity operations in
-      `translate/batch.rs`; replace `activity_batch_variants_retain_unknown_operation_error`;
-      Denominator owner for `frontend.enableBatchOperationsForStandaloneActivities`.
+  - [x] 3.1 Batch refusal
     - _Requirements: 12.1, 12.2, 12.3, 12.4_
-  - [ ] 3.2 Property test: Property 9 — batch refusal
-    - Tag: `… Property 9: batch refusal`
+    - DONE. `standalone_activity_operations_are_refused_first` pins the exact
+      cancel, terminate and delete messages in `translate/batch.rs`
+      (`service/frontend/workflow_handler.go:5749-5762 @ v1.32.0`). This spec
+      owns `frontend.enableBatchOperationsForStandaloneActivities` in the Denominator.
+  - [x] 3.2 Property test: Property 9 — batch refusal
+    - Tag: `// Feature: v132-standalone-activities, Property 9: batch refusal`
     - _Requirements: 12.1, 12.2, 12.3_
-  - [ ] 3.3 Carried over from `activity-executions-first-class`
-    - [ ] 3.3.1 Property test: Property 11 — current run never tears (from that spec's
+    - DONE. `standalone_batch_refusal` checks the gRPC `INVALID_ARGUMENT` code and
+      exact message for each operation with both standalone settings and generated
+      queries, job IDs and reasons.
+  - [x] 3.3 Carried over from `activity-executions-first-class`
+    - DONE. The current-run property and verification records below cover the
+      transferred work. Task 3.5 owns the full suite checkpoint.
+    - [x] 3.3.1 Property test: Property 11 — current run never tears (from that spec's
       task 1.6)
-      - Tag: `… Property 11: current run never tears`
+      - Tag: `// Feature: v132-standalone-activities, Property 11: current run never tears`
       - _Requirements: 13.1_
-    - [ ] 3.3.2 Verify `TestDelete/DeleteNonExistent`, `TestDelete/DeleteActivityNoRunID`
+      - DONE. `current_run_never_tears` races starts under generated reuse and
+        conflict policies. It checks the stored roots, current pointer, repeated
+        start and the run ID and input returned by describe without a run ID.
+    - [x] 3.3.2 Verify `TestDelete/DeleteNonExistent`, `TestDelete/DeleteActivityNoRunID`
       and describe without a run id (from task 1.7)
       - _Requirements: 13.2_
-    - [ ] 3.3.3 Verify the `TestComplete`, `TestFail`, `TestRequestCancel` and
+      - DONE. The following cases passed in one live run of
+        `TestStandaloneActivityTestSuite` at `6483cff8`.
+        - `TestDelete/DeleteNonExistent` and `TestDelete/DeleteActivityNoRunID`
+        - `TestDescribeActivityExecution/InvalidArgument/RunIdNotRequiredWhenLongPollTokenAbsent`
+        - `TestDescribeActivityExecution/InvalidArgument/RunIdNotRequiredWhenWaitPolicyAbsent`
+        - `TestDescribeActivityExecution/NotFound`
+        - `TestDescribeActivityExecution/NotFound/LongPollNonExistentActivity`
+        - `TestDescribeActivityExecution/NotFound/NonExistentActivityID`
+        - `TestDescribeActivityExecution/NotFound/NonExistentNamespace`
+        - `TestDescribeActivityExecution/NotFound/NonExistentRunID`
+    - [x] 3.3.3 Verify the `TestComplete`, `TestFail`, `TestRequestCancel` and
       `TestHeartbeat` token leaves
-      (`StaleToken`, `StaleAttemptToken`, `MismatchedTokenComponentRef`,
-      `MismatchedTokenNamespace`) (from task 3.2)
+      (from task 3.2)
       - _Requirements: 13.3_
-    - [ ] 3.3.4 Mark the absorbed spec's open tasks as moved here (from task 5.1; its
+      - DONE. The following cases passed in one live run of
+        `TestStandaloneActivityTestSuite` at `6483cff8`.
+        - `TestComplete/StaleToken`, `TestComplete/StaleAttemptToken`,
+          `TestComplete/MismatchedTokenComponentRef`, `TestComplete/MismatchedTokenNamespace`
+        - `TestFail/StaleToken`, `TestFail/StaleAttemptToken`,
+          `TestFail/MismatchedTokenComponentRef`, `TestFail/MismatchedTokenNamespace`
+        - `TestRequestCancel/StaleToken`, `TestRequestCancel/StaleAttemptToken`,
+          `TestRequestCancel/MismatchedTokenComponentRef`, `TestRequestCancel/MismatchedTokenNamespace`
+        - `TestHeartbeat/StaleToken`, `TestHeartbeat/StaleAttemptToken`,
+          `TestHeartbeat/MismatchedTokenComponentRef`, `TestHeartbeat/MismatchedNamespaceToken`
+    - [x] 3.3.4 Mark the absorbed spec's open tasks as moved here (from task 5.1; its
       checkpoint is task 3.5)
       - _Requirements: 13.4_
+      - DONE. [The absorbed plan](../activity-executions-first-class/tasks.md)
+        points each transferred task to its owner here, including the open checkpoint.
   - [x] 3.4 Registry skips by name, each citing the setting's `v1.32.0` default:
     tests that need `history.enableStandaloneActivityOperatorCommands`
     (the standalone `TestPauseActivityExecution`, `TestUnpauseActivityExecution`,

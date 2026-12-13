@@ -531,14 +531,9 @@ impl WorkflowServiceGrpc {
         Ok(())
     }
 
-    /// Build a CHASM [`tokeira_chasm::ExecutionKey`] for a standalone-activity
-    /// cancel/terminate/delete operation.
-    ///
-    /// MVP deviation: the public proto allows an empty `run_id` to mean "the
-    /// latest run", but the CHASM bridge addresses an execution by its exact key
-    /// and no latest-run index exists yet. An empty `run_id` is therefore
-    /// rejected with `INVALID_ARGUMENT` rather than silently targeting the wrong
-    /// run; clients pass the `run_id` returned by `StartActivityExecution`.
+    /// An explicit run ID always targets that execution. With no run ID, use the
+    /// authoritative pointer, which can still name a closed run until reuse or
+    /// deletion (`service/history/api/consistency_checker.go:187-198,236-269 @ v1.32.0`).
     async fn activity_execution_key(
         &self,
         bridge: &crate::chasm_activity::ActivityBridge,
@@ -551,10 +546,8 @@ impl WorkflowServiceGrpc {
         bridge.ensure_enabled()?;
         let namespace_id = self.resolve_namespace_id(namespace).await?;
         let resolved_run_id = if run_id.is_empty() {
-            // Bare-id request: resolve the current run via the authoritative
-            // current-run pointer (`activity-executions-first-class` Req 1). No current
-            // run names the activity id in a NotFound, mirroring v1.31.0's
-            // `frontend.go` (the message already lands via `map_activity_not_found`).
+            // No component lookup follows a missing pointer, so preserve the same
+            // ID-specific error here (service/history/chasm_engine.go:1342-1355 @ v1.32.0).
             match bridge
                 .current_run(&namespace_id.0.to_string(), &activity_id)
                 .await?

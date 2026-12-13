@@ -1,5 +1,5 @@
 kind: fixed
-body: Workflow activities honor pause IDs and all-activity selectors and validate retry edits atomically. Rewriting a run after rollback drops pause IDs and can break retries.
+body: Workflow activities honor pause IDs and all-activity selectors and validate retry edits atomically. Older releases drop stored pause IDs, so a retried pause request may be refused.
 time: 2026-12-13T13:28:48+00:00
 custom:
     Slice: 995de1ae-61f7-4b21-befe-ca66487b8d86

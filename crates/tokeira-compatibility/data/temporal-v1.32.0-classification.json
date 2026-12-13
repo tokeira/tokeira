@@ -776,12 +776,13 @@
     {
       "temporal_key": "frontend.enableBatchOperationsForStandaloneActivities",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default false gates batch cancel, terminate, and delete fields for standalone activities. The batch-operations delta owns admission and stock rejection.",
-      "owner": ".kiro/specs/v132-batch-operations-and-workers",
+      "tokeira_treatment": "Batch cancel, terminate, and delete of standalone activities return INVALID_ARGUMENT before other batch validation, even when standalone activities are enabled.",
+      "owner": ".kiro/specs/v132-standalone-activities",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:1140 @ v1.32.0",
-        ".kiro/specs/v132-batch-operations-and-workers"
+        "service/frontend/workflow_handler.go:5749-5759 @ v1.32.0",
+        ".kiro/specs/v132-standalone-activities"
       ],
       "added_in": "v1.32.0",
       "temporal_default": "false",

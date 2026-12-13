@@ -3473,11 +3473,46 @@ mod tests {
         assert!(matches!(err, EdgeError::NotFound(_)));
     }
 
+    async fn assert_worker_namespace_refusal(
+        bridge: &ActivityBridge,
+        token: &[u8],
+        namespace: &str,
+        expected: &str,
+    ) {
+        for error in [
+            bridge
+                .respond_activity_task_completed(token, namespace, vec![1], "worker-1".into())
+                .await
+                .unwrap_err(),
+            bridge
+                .respond_activity_task_failed(
+                    token,
+                    namespace,
+                    "failed".into(),
+                    vec![],
+                    vec![],
+                    "worker-1".into(),
+                )
+                .await
+                .unwrap_err(),
+            bridge
+                .respond_activity_task_canceled(token, namespace, vec![])
+                .await
+                .unwrap_err(),
+            bridge
+                .record_heartbeat(token, namespace, vec![])
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, EdgeError::BadRequest(message) if message == expected),
+                "{error:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn worker_respond_token_from_other_namespace_is_rejected() {
-        // A token whose namespace differs from the request's is rejected before any
-        // state change, mirroring the namespace-validator interceptor's
-        // `errTaskTokenNamespaceMismatch` (`MismatchedTokenNamespace @ v1.31.0`).
         let bridge = worker_bridge();
         let req = start_request();
         let task_queue = req.task_queue.clone();
@@ -3489,34 +3524,19 @@ mod tests {
             .expect("poll")
             .expect("a queued task");
 
-        let err = bridge
-            .respond_activity_task_completed(
-                &task.task_token,
-                "some-other-namespace",
-                vec![1],
-                "worker-1".to_owned(),
-            )
-            .await
-            .unwrap_err();
-        match err {
-            EdgeError::BadRequest(message) => {
-                assert_eq!(
-                    message,
-                    "Operation requested with a token from a different namespace."
-                );
-            }
-            other => panic!("expected BadRequest, got {other:?}"),
-        }
+        // The outer namespace check precedes the component lookup
+        // (common/rpc/interceptor/namespace_validator.go:39,355-363 @ v1.32.0).
+        assert_worker_namespace_refusal(
+            &bridge,
+            &task.task_token,
+            "some-other-namespace",
+            "Operation requested with a token from a different namespace.",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn worker_token_component_ref_tamper_is_rejected() {
-        // Wire-compatibility proof + `MismatchedTokenComponentRef @ v1.31.0`: the
-        // issued token decodes as a `tokenspb.Task` carrying a `ChasmComponentRef`
-        // (so the corpus's `tasktoken.Serializer` round-trip works). Swapping the
-        // ref's namespace while leaving the top-level namespace intact passes the
-        // interceptor check but fails `validateActivityTaskToken` ->
-        // InvalidArgument "token does not match namespace".
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -3529,7 +3549,6 @@ mod tests {
             .expect("poll")
             .expect("a queued task");
 
-        // The token is a real tokenspb.Task with a populated component_ref.
         let mut wire = ProtoTaskToken::decode(task.task_token.as_slice()).expect("decode Task");
         assert_eq!(wire.namespace_id, key.namespace_id);
         let mut component_ref =
@@ -3537,27 +3556,19 @@ mod tests {
         assert_eq!(component_ref.namespace_id, key.namespace_id);
         assert_eq!(component_ref.business_id, key.business_id);
 
-        // Tamper only the ref's namespace, re-serialize, and respond in the original
-        // namespace (so check 1 passes, check 2 fires).
+        // Keep the outer namespace intact to reach the independent component check
+        // (chasm/lib/activity/activity.go:2064-2074 @ v1.32.0).
         component_ref.namespace_id = "tampered-namespace".to_owned();
         wire.component_ref = component_ref.encode_to_vec();
         let tampered = wire.encode_to_vec();
 
-        let err = bridge
-            .respond_activity_task_completed(
-                &tampered,
-                &key.namespace_id,
-                vec![1],
-                "worker-1".to_owned(),
-            )
-            .await
-            .unwrap_err();
-        match err {
-            EdgeError::BadRequest(message) => {
-                assert_eq!(message, "token does not match namespace");
-            }
-            other => panic!("expected BadRequest, got {other:?}"),
-        }
+        assert_worker_namespace_refusal(
+            &bridge,
+            &tampered,
+            &key.namespace_id,
+            "token does not match namespace",
+        )
+        .await;
     }
 }
 

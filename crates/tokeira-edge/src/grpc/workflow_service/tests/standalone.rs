@@ -1,5 +1,6 @@
 //! Standalone wire contracts under a fixed CHASM clock, including delayed pickup and retry.
 
+mod current_run;
 mod operators;
 mod shared_poll;
 mod staged;
@@ -28,7 +29,8 @@ use tokeira_runtime::chasm::{
     ChasmEngine, ChasmTimerSweeper, CollectingVisibilitySink, DispatchMultiplexer, Engine,
     OutboxRebuildScanner, ProjectionVisibilitySink, TypedEngine,
 };
-use tokeira_storage::{InMemoryChasmNodeStore, WorkerTaskProvenanceStore};
+use tokeira_storage::{ChasmNodeRepository, InMemoryChasmNodeStore, WorkerTaskProvenanceStore};
+use workflowservice::start_batch_operation_request::Operation as BatchOperation;
 
 const SEC: i64 = 1_000_000_000;
 const QUEUE: &str = "standalone-golden";
@@ -38,7 +40,7 @@ struct Harness {
     bridge: Arc<ActivityBridge>,
     engine: Arc<ChasmEngine>,
     clock: Arc<AtomicI64>,
-    store: Arc<InMemoryChasmNodeStore>,
+    store: Arc<dyn ChasmNodeRepository>,
     mux: Arc<DispatchMultiplexer>,
     namespace: String,
 }
@@ -68,7 +70,7 @@ impl Harness {
         config: ActivityConfig,
         visibility: Arc<dyn crate::workflow_service::VisibilityApi>,
         runtime: Arc<dyn WorkflowRuntimeApi>,
-        store: Arc<InMemoryChasmNodeStore>,
+        store: Arc<dyn ChasmNodeRepository>,
     ) -> Self {
         Self::with_runtime_store_sink(
             config,
@@ -83,7 +85,7 @@ impl Harness {
         config: ActivityConfig,
         visibility: Arc<dyn crate::workflow_service::VisibilityApi>,
         runtime: Arc<dyn WorkflowRuntimeApi>,
-        store: Arc<InMemoryChasmNodeStore>,
+        store: Arc<dyn ChasmNodeRepository>,
         sink: Arc<dyn tokeira_runtime::chasm::VisibilitySink>,
     ) -> Self {
         let cache = Arc::new(StaticNamespaceCache);
@@ -227,6 +229,43 @@ impl Harness {
         assert!(!response.task_token.is_empty());
         trace.record(label, &response);
         response.task_token
+    }
+}
+
+proptest! {
+    // Feature: v132-standalone-activities, Property 9: batch refusal
+    // The operation gate precedes batch validation even when standalone starts are enabled
+    // (service/frontend/workflow_handler.go:5745-5762 @ v1.32.0).
+    #[test]
+    fn standalone_batch_refusal(
+        query in prop_oneof![Just(String::new()), any::<String>()],
+        job_id in prop_oneof![Just(String::new()), any::<String>()],
+        reason in prop_oneof![Just(String::new()), any::<String>()],
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            for enable_standalone in [true, false] {
+                let h = Harness::with_config(ActivityConfig { enable_standalone, ..Default::default() });
+                for (operation, name) in [
+                    (BatchOperation::CancelActivitiesOperation(Default::default()), "CancelActivitiesOperation"),
+                    (BatchOperation::TerminateActivitiesOperation(Default::default()), "TerminateActivitiesOperation"),
+                    (BatchOperation::DeleteActivitiesOperation(Default::default()), "DeleteActivitiesOperation"),
+                ] {
+                    let error = h.grpc.start_batch_operation(Request::new(workflowservice::StartBatchOperationRequest {
+                        namespace: "default".into(),
+                        operation: Some(operation),
+                        visibility_query: query.clone(),
+                        job_id: job_id.clone(),
+                        reason: reason.clone(),
+                        ..Default::default()
+                    })).await.unwrap_err();
+                    prop_assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                    prop_assert_eq!(error.message(), format!(
+                        "The operation type *workflowservice.StartBatchOperationRequest_{name} is not supported for this namespace"
+                    ));
+                }
+            }
+            Ok(())
+        })?;
     }
 }
 
@@ -2421,6 +2460,40 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+#[tokio::test]
+async fn worker_responses_from_a_previous_attempt_leave_the_retry_intact() {
+    let h = Harness::new();
+    let mut trace = Trace::default();
+    let run = "00000000-0000-4000-8000-000000000016";
+    h.start("retry", run, &mut trace).await;
+    let first = h.poll(&mut trace, "first").await;
+    token_action(&h.grpc, first.clone(), 1).await.unwrap();
+    h.advance(SEC);
+    let retry = h.poll(&mut trace, "retry").await;
+    assert_ne!(first, retry);
+
+    // The execution is still live, but only its current attempt may change it
+    // (chasm/lib/activity/activity.go:2046-2062 and
+    // service/history/chasm_engine.go:1342-1355 @ v1.32.0).
+    let key = ExecutionKey::new(&h.namespace, "retry", run);
+    let before = h.engine.read_component(&key).await.unwrap();
+    for action in 0..4 {
+        let error = token_action(&h.grpc, first.clone(), action)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        assert_eq!(error.message(), "activity not found for ID: retry");
+    }
+    assert_eq!(
+        h.engine.read_component(&key).await.unwrap().execution_vt,
+        before.execution_vt
+    );
+    token_action(&h.grpc, retry.clone(), 0).await.unwrap();
+    let late_failure = token_action(&h.grpc, retry, 1).await.unwrap_err();
+    assert_eq!(late_failure.code(), tonic::Code::NotFound);
+    assert_eq!(late_failure.message(), "activity not found for ID: retry");
 }
 
 #[tokio::test]

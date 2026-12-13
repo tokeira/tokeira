@@ -654,7 +654,7 @@ fn collect_admission_links(
     combined
 }
 
-fn validate_links(links: &[proto_common::Link]) -> Result<(), ProtoConversionError> {
+pub(super) fn validate_links(links: &[proto_common::Link]) -> Result<(), ProtoConversionError> {
     // Mirror `links.Validate` (`common/links/validator.go:14-65 @ v1.32.0`), which
     // Start, signal-with-start, Signal, RequestCancel and Terminate all call
     // (`service/frontend/workflow_handler.go:695, 2250, 2295, 2359, 2454 @ v1.32.0`):

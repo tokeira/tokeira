@@ -4,6 +4,7 @@ mod current_run;
 mod operators;
 mod shared_poll;
 mod staged;
+mod surface;
 mod timeouts;
 
 use super::*;
@@ -35,6 +36,13 @@ use workflowservice::start_batch_operation_request::Operation as BatchOperation;
 const SEC: i64 = 1_000_000_000;
 const QUEUE: &str = "standalone-golden";
 
+#[async_trait::async_trait]
+impl tokeira_runtime::nexus::NexusNamespaceResolver for InMemoryNamespaceCache {
+    async fn name_for_id(&self, id: NamespaceId) -> anyhow::Result<Option<String>> {
+        Ok(self.get_by_id(&id.0.to_string()).await?.map(|ns| ns.name))
+    }
+}
+
 struct Harness {
     grpc: WorkflowServiceGrpc,
     bridge: Arc<ActivityBridge>,
@@ -43,6 +51,7 @@ struct Harness {
     store: Arc<dyn ChasmNodeRepository>,
     mux: Arc<DispatchMultiplexer>,
     namespace: String,
+    metric_namespaces: Arc<InMemoryNamespaceCache>,
 }
 
 impl Harness {
@@ -124,8 +133,11 @@ impl Harness {
             queue,
         ));
         mux.register(executor.clone()).unwrap();
+        let metric_namespaces = Arc::new(InMemoryNamespaceCache::new());
         let bridge = Arc::new(
-            ActivityBridge::new(engine.clone(), config, 1000).with_dispatch_executor(executor),
+            ActivityBridge::new(engine.clone(), config, 1000)
+                .with_dispatch_executor(executor)
+                .with_namespace_resolver(metric_namespaces.clone()),
         );
         Self {
             grpc: WorkflowServiceGrpc::new(service).with_chasm_activity(bridge.clone()),
@@ -135,6 +147,7 @@ impl Harness {
             store,
             mux,
             namespace: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
+            metric_namespaces,
         }
     }
 
@@ -144,6 +157,9 @@ impl Harness {
 
     fn start_request(&self, id: &str, run: &str) -> StartActivity {
         StartActivity {
+            links: Vec::new(),
+            attach_links: false,
+            attach_callbacks: false,
             start_delay_nanos: None,
             callbacks: Vec::new(),
             version_target: None,
@@ -180,11 +196,7 @@ impl Harness {
             .unwrap();
         trace.record(
             &format!("start/{id}"),
-            &workflowservice::StartActivityExecutionResponse {
-                run_id: result.reference.execution_key.run_id,
-                started: result.started,
-                link: None,
-            },
+            &activity_start_response("default".to_owned(), result),
         );
         self.describe(id, run, trace, "scheduled").await;
     }

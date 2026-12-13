@@ -878,7 +878,7 @@ mod handler_tests {
                     failure_payload: crate::timeouts::build_timeout_failure(kind),
                     failure: format!("activity {} timeout", kind.as_str()),
                     identity: state.last_worker_identity.clone(),
-                    last_heartbeat_details: vec![],
+                    last_heartbeat_details: None,
                     interval_nanos: interval,
                 },
                 RetryOutcome::Terminal(_) => timeout_event(&state, kind, now),

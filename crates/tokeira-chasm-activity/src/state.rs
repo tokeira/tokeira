@@ -380,6 +380,23 @@ pub struct ActivityState {
     /// a legacy record that stored its attempt failure in tag 24.
     #[prost(bytes = "vec", optional, tag = "45")]
     pub attempt_failure_payload: Option<Vec<u8>>,
+    /// Includes empty heartbeats and failure checkpoints across attempts.
+    #[prost(int64, tag = "46")]
+    pub total_heartbeat_count: i64,
+    /// One entry per contributing start, retaining duplicates within each request.
+    #[prost(message, repeated, tag = "47")]
+    pub request_links: Vec<RequestLinks>,
+}
+
+/// The request id is the idempotency key, even when two requests have identical links.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RequestLinks {
+    /// Start that contributed these links.
+    #[prost(string, tag = "1")]
+    pub request_id: String,
+    /// Encoded Link messages in request order.
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub links: Vec<Vec<u8>>,
 }
 
 impl ActivityState {
@@ -439,6 +456,29 @@ mod tests {
     use tokeira_chasm::DeploymentVersionTarget;
 
     #[test]
+    fn frozen_activity_extensions_preserve_legacy_fields_in_both_directions() {
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        struct Legacy {
+            #[prost(int32, tag = "1")]
+            status: i32,
+            #[prost(bytes = "vec", optional, tag = "45")]
+            attempt_failure_payload: Option<Vec<u8>>,
+        }
+        let old = b"\x08\x02\xea\x02\x01f";
+        let new = b"\x08\x02\xea\x02\x01f\xf0\x02\x03\xfa\x02\x09\x0a\x01r\x12\x01l\x12\x01l";
+        let mut state = ActivityState::decode(old.as_slice()).unwrap();
+        assert_eq!(state.encode_to_vec(), old);
+        state.total_heartbeat_count = 3;
+        state.request_links.push(RequestLinks {
+            request_id: "r".into(),
+            links: vec![vec![b'l'], vec![b'l']],
+        });
+        assert_eq!(state.encode_to_vec(), new);
+        assert_eq!(ActivityState::decode(new.as_slice()).unwrap(), state);
+        assert_eq!(Legacy::decode(new.as_slice()).unwrap().encode_to_vec(), old);
+    }
+
+    #[test]
     fn legacy_state_bytes_leave_extension_fields_absent() {
         let bytes = [8, 2];
         let state = ActivityState::decode(bytes.as_slice()).expect("legacy Started state");
@@ -450,6 +490,8 @@ mod tests {
         assert_eq!(state.sdk_version, None);
         assert_eq!(state.retry_state, None);
         assert_eq!(state.attempt_failure_payload, None);
+        assert_eq!(state.total_heartbeat_count, 0);
+        assert!(state.request_links.is_empty());
         assert_eq!(state.first_dispatch_nanos(), state.scheduled_time_nanos);
         assert_eq!(state.encode_to_vec(), bytes);
     }

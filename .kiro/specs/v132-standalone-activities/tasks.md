@@ -372,7 +372,7 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
   `SA/` denotes `TestStandaloneActivityTestSuite/` and `AP/` denotes
   `TestActivityParityTestSuite/`. Each path names a corpus case.
 
-  - [ ] 4.1 Return the approximate size of the persisted execution on describe,
+  - [x] 4.1 Return the approximate size of the persisted execution on describe,
     including after close and during a wait for a state change.
     - `SA/TestDescribeActivityExecution/Completed/successful_completion`
     - `SA/TestDescribeActivityExecution/Completed/failure_completion`
@@ -381,7 +381,9 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `SA/TestDescribeActivityExecution/WaitAnyStateChange`
     - `SA/TestStartToCloseTimeout`
     - _Requirements: 15.9_
-  - [ ] 4.2 Count heartbeats across attempts, including details on failed
+    - DONE. Describe measures paths, metadata and data from the returned tree,
+      including waiting reads and closed executions.
+  - [x] 4.2 Count heartbeats across attempts, including details on failed
     responses. Return the total even when the caller omits the details flag.
     - `SA/TestHeartbeat/HeartbeatCountIncrementsPerHeartbeat`
     - `SA/TestHeartbeat/HeartbeatDetailsAvailableOnRetry`
@@ -393,11 +395,14 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `SA/TestRequestCancel/with_run_ID`
     - `SA/TestRequestCancel/without_run_ID`
     - _Requirements: 15.10_
-  - [ ] 4.3 Return the start response link for both a new and a reused run.
+    - DONE. Direct heartbeats and present failure checkpoints update the total with
+      the details, independently of disclosure.
+  - [x] 4.3 Return the start response link for both a new and a reused run.
     - `SA/TestStart/ResponseFields`
     - `SA/TestIDConflictPolicy/UseExisting/SecondStartReturnsExistingRun`
     - _Requirements: 17.1_
-  - [ ] 4.4 Validate, retain and describe the links for each request. Apply
+    - DONE. The response link uses the resolved run on both creation and reuse.
+  - [x] 4.4 Validate, retain and describe the links for each request. Apply
     `attach_links` on conflict and enforce the per-execution cap on creation
     and attachment. Honor the conformance override of `chasm.maxLinksPerComponent`.
     - `SA/TestStart/RequestLinksSurfacedOnDescribe`
@@ -405,7 +410,9 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `SA/TestStart/AttachLinksOnConflictStoresRawInput`
     - `SA/TestStart/PerExecutionCapEnforcedOnCreate`
     - _Requirements: 17.2, 17.3, 17.4_
-  - [ ] 4.5 Use the current attempt for by-ID replies, allow completion before
+    - DONE. Start validates links and stores each list once per request. Creation and
+      attachment enforce the cumulative limit with the conformance override.
+  - [x] 4.5 Use the current attempt for by-ID replies, allow completion before
     pickup and keep the stale worker token checks.
     - `SA/TestComplete/ByIDAfterRetry`
     - `SA/TestFail/ByIDAfterRetry`
@@ -413,14 +420,20 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `SA/TestHeartbeat/ByIDAfterRetry`
     - `AP/TestCompleteByID/BeforeStarted/StandaloneActivity`
     - _Requirements: 13.3, 18.1, 18.2_
-  - [ ] 4.6 Refuse worker cancellation without an outstanding cancel request.
+    - DONE. By-ID replies use the live attempt inside the fenced write. Completion can
+      supply a result before pickup. Numbered attempts and stamps remain fenced.
+  - [x] 4.6 Refuse worker cancellation without an outstanding cancel request.
     - `AP/TestRespondCanceledWithoutRequest/StandaloneActivity`
     - `AP/TestRespondCanceledByIDWithoutRequest/StandaloneActivity`
     - _Requirements: 18.3_
-  - [ ] 4.7 Include the normalized retry policy on the worker poll response.
+    - DONE. Both cancellation paths reject an unsolicited reply and leave the started
+      attempt intact.
+  - [x] 4.7 Include the normalized retry policy on the worker poll response.
     - `SA/TestUpdateActivityExecutionOptions/NilRetryPolicyOnStartUsesDefaultRetryPolicy`
     - _Requirements: 15.11_
-  - [ ] 4.8 Emit the activity counters and timers in Tokeira, including queue
+    - DONE. Worker polls carry the stored effective retry policy, including the
+      default.
+  - [x] 4.8 Emit the activity counters and timers in Tokeira, including queue
     breakdown with `metrics.breakdownByTaskQueue` both enabled and disabled.
     Verify the same series for the workflow and standalone legs where compared.
     - `AP/TestMetrics/Terminate`
@@ -431,6 +444,9 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `AP/TestScheduleToStartMetric/TaskQueueBreakdownDisabled/FirstAttempt`
     - `AP/TestScheduleToStartMetric/TaskQueueBreakdownDisabled/RetryAttempt`
     - _Requirements: 19.1, 19.2, 19.3, 19.4_
+    - DONE. Runtime and edge record pickup, heartbeat, timeout and termination
+      metrics. Tests cover both queue settings and committed workflow and standalone
+      timeouts.
   - [ ] 4.9 In a separate change to the conformance fork, map the emitted
     metrics and their tags in `tests/testcore/tokeira_metrics_bridge.go`.
     Verify the seven `AP/TestMetrics` and `AP/TestScheduleToStartMetric`

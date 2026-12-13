@@ -230,9 +230,9 @@
     {
       "temporal_key": "chasm.maxLinksPerComponent",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target limit 2000 links per component. The standalone-activity delta owns cumulative link admission; no new raw-key control is exposed.",
+      "tokeira_treatment": "Standalone activities admit up to 2000 attached links across requests. Conformance tests can override the execution limit.",
       "owner": ".kiro/specs/v132-standalone-activities",
-      "conformance_override": "none",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:1115 @ v1.32.0",
         ".kiro/specs/v132-standalone-activities"
@@ -6979,9 +6979,9 @@
       "temporal_default": "true",
       "temporal_scope": "TaskQueue",
       "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
+      "tokeira_treatment": "Activity metrics include task queue names by default. Conformance tests can disable the breakdown.",
       "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:1361 @ v1.32.0",
         ".kiro/specs/configuration-policy/requirements.md"

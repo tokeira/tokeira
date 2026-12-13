@@ -588,7 +588,7 @@ async fn shared_poll_delayed_retry_waits_until_release() {
                 ..Default::default()
             }
             .encode_to_vec(),
-            Vec::new(),
+            None,
             "worker".into(),
         )
         .await

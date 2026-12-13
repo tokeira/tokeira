@@ -204,6 +204,18 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
+    // The fork supplies one constrained scalar per test. Keep these reads
+    // live so cleanup restores the production defaults for the next call.
+    KeySpec {
+        key: "chasm.maxLinksPerComponent",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "metrics.breakdownByTaskQueue",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
     // Standalone Describe/Poll read both values at long-poll admission. The
     // corpus overrides them per sub-test to keep deadline assertions fast.
     KeySpec {
@@ -833,6 +845,25 @@ mod tests {
         overrides.reset();
         assert_eq!(overrides.scope_generation(), 1);
         assert_eq!(overrides.get_i64(REPORTED_PROBLEMS_KEY), None);
+    }
+
+    #[test]
+    fn standalone_limits_and_metrics_use_the_fork_scalar_types() {
+        let overrides = ConformanceOverrides::default();
+        overrides
+            .set("chasm.maxlinkspercomponent", OverrideValue::Int(2))
+            .unwrap();
+        overrides
+            .set("metrics.breakdownbytaskqueue", OverrideValue::Bool(false))
+            .unwrap();
+        assert_eq!(overrides.get_i64("chasm.maxLinksPerComponent"), Some(2));
+        assert_eq!(
+            overrides.get_bool("metrics.breakdownByTaskQueue"),
+            Some(false)
+        );
+        overrides.reset();
+        assert_eq!(overrides.get_i64("chasm.maxLinksPerComponent"), None);
+        assert_eq!(overrides.get_bool("metrics.breakdownByTaskQueue"), None);
     }
 
     #[test]

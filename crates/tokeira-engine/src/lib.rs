@@ -4208,6 +4208,10 @@ where
     };
 
     let worker_compute_deployment_repository = worker_deployment_repository.clone();
+    let namespace_resolver: Arc<dyn NexusNamespaceResolver> =
+        Arc::new(CacheNexusNamespaceResolver {
+            namespaces: namespaces.clone(),
+        });
     let runtime = TokeiraRuntime::new_with_construction(
         repo.clone(),
         runtime_config.lane_count,
@@ -4228,9 +4232,7 @@ where
         // Namespace names for the publisher, resolved through the shared edge
         // namespace cache: the External-endpoint outbound Nexus metric's tag, and
         // the target namespace in external signal and cancel resolving events.
-        Some(Arc::new(CacheNexusNamespaceResolver {
-            namespaces: namespaces.clone(),
-        }) as Arc<dyn NexusNamespaceResolver>),
+        Some(namespace_resolver.clone()),
         clock.clone(),
         construction,
     )
@@ -4842,6 +4844,7 @@ where
                 DEFAULT_MAX_ID_LENGTH,
             )
             .with_dispatch_executor(dispatch_executor.clone())
+            .with_namespace_resolver(namespace_resolver)
             .with_start_limit(start_limit.clone()),
         );
         // Weak engine handles break the ownership cycle. Register every role before

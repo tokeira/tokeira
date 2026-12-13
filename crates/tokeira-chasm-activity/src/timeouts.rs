@@ -79,7 +79,7 @@ pub fn timeout_event(state: &ActivityState, timeout_type: TimeoutType, now: i64)
                     failure_payload: build_timeout_failure(timeout_type),
                     failure: format!("activity {} timeout", timeout_type.as_str()),
                     identity: state.last_worker_identity.clone(),
-                    last_heartbeat_details: Vec::new(),
+                    last_heartbeat_details: None,
                     interval_nanos: interval,
                 };
             }

@@ -972,10 +972,15 @@ current attempt and a stale worker token to remain fenced.
      the attempt-one token gets `NOT_FOUND`.
 2. WHEN a standalone activity is scheduled and no worker has started it, THE server
    SHALL accept completion by ID, record the start and completion at the time of
-   completion and return the supplied result. A failure, cancellation or heartbeat
-   by ID requires an attempt in progress and otherwise gives `NOT_FOUND`
-   "activity task not found" (`chasm/lib/activity/activity.go:153-163,586-605,617-619,670-672,1714-1717,2046-2051`
+   completion and return the supplied result (`chasm/lib/activity/activity.go:586-605`
    and `chasm/lib/activity/statemachine.go:192-225 @ v1.32.0`).
+   WHEN no attempt is in progress, THE server SHALL return `NOT_FOUND`
+   "activity not found for ID: <id>" for a failure, cancellation or heartbeat by
+   ID or for any reply using a numbered worker token. Both references carry the
+   activity ID, so CHASM names the activity in the public error
+   (`chasm/lib/activity/activity.go:153-163,590-592,617-619,670-672,1714-1717,2046-2051`,
+   `service/history/handler.go:276-288,403-417,454-468,505-519` and
+   `service/history/chasm_engine.go:520-528,1335-1355 @ v1.32.0`).
    - Example: complete by ID with result `ready` before the first pickup. Poll
      returns `ready` and the worker cannot pick up the closed execution.
 3. WHEN a worker reports cancellation for a started attempt without a cancellation

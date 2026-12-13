@@ -152,6 +152,19 @@ where
         reference: &ComponentRef,
         mut f: impl FnMut(&mut C, &mut dyn MutableContext) -> Result<R, ChasmError>,
     ) -> Result<(R, UpdateOutcome), ChasmError> {
+        self.update_if(reference, |component, ctx| f(component, ctx).map(Some))
+            .await
+            .map(|result| result.expect("unconditional update always proposes a commit"))
+    }
+
+    /// As [`Self::update`], but a closure returning None discards all staged
+    /// changes. An idempotent replay can then succeed on a closed snapshot
+    /// without advancing its transition clock or attempting a forbidden write.
+    pub async fn update_if<R>(
+        &self,
+        reference: &ComponentRef,
+        mut f: impl FnMut(&mut C, &mut dyn MutableContext) -> Result<Option<R>, ChasmError>,
+    ) -> Result<Option<(R, UpdateOutcome)>, ChasmError> {
         let attempts = self.engine.config().max_commit_retries.max(1);
         for _ in 0..attempts {
             let snapshot = self.engine.read_component(&reference.execution_key).await?;
@@ -165,7 +178,9 @@ where
                 snapshot.execution_vt,
                 self.engine.now(),
             );
-            let returned = f(&mut component, &mut ctx)?;
+            let Some(returned) = f(&mut component, &mut ctx)? else {
+                return Ok(None);
+            };
 
             // Compute derived outputs before consuming the component for its data.
             let lifecycle = component.lifecycle_state(&ctx);
@@ -185,7 +200,7 @@ where
                 visibility,
             };
             match self.engine.update_component(request).await? {
-                CommitOutcome::Applied(outcome) => return Ok((returned, outcome)),
+                CommitOutcome::Applied(outcome) => return Ok(Some((returned, outcome))),
                 CommitOutcome::Conflict => continue,
             }
         }

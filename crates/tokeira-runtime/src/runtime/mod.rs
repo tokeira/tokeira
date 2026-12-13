@@ -1047,7 +1047,8 @@ where
         let wft_timeout_tracking = wft_timeout_tracking.with_hint_gate(hint_gate.clone());
         let close_attempt_tracking =
             Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let activity_tracking = ActivityTrackingState::default();
+        let activity_tracking =
+            ActivityTrackingState::default().with_metric_namespaces(namespace_resolver.clone());
         let nexus_timeout_tracking = NexusTimeoutTrackingState::default();
         let completion_callback_tracking = CompletionCallbackTrackingState::default();
         #[cfg(feature = "test-support")]

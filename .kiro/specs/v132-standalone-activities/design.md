@@ -347,11 +347,44 @@ The property test and the three verification tasks of
   their tags. The test overrides for link count and queue breakdown do not
   add production settings. See Requirements 17.4 and 19.
 
+Describe measures the stored execution at the same transition it returns.
+Temporal sums each CHASM path and serialized node and includes buffered
+events (`service/history/workflow/mutable_state_impl.go:575-579,2542-2548,7721-7728`
+and `chasm/context.go:192-196 @ v1.32.0`). A standalone execution has no
+buffered workflow events. Tokeira sums the path, encoded metadata and component
+data of every node in that snapshot. For example, a describe that waits for
+completion reports the size of the closed tree, including the result even
+when the caller omits it from the response.
+
+Each accepted checkpoint increments the durable total. For example, a
+heartbeat followed by a failed attempt with empty but present details gives
+two heartbeats. An omitted checkpoint leaves the previous details intact
+(`chasm/lib/activity/activity.go:629-635,1714-1736 @ v1.32.0`). An attachment
+retains its original list even when the same request arrives after close
+(`chasm/lib/activity/activity.go:498-522 @ v1.32.0`).
+
+Each retry of the fenced write checks the worker token against the attempt it
+would change. For example, attempt zero addresses a running second attempt,
+while a token for the first attempt fails. A nonzero stamp must match when
+the started attempt also has a stamp (`chasm/lib/activity/activity.go:2040-2076
+@ v1.32.0`). Tokeira puts the stamp at field 50000 on every polled standalone
+token. Field 15 keeps the deployment target. Older readers skip the stamp,
+and a missing stamp reads as zero.
+
+Timers need the current namespace name after the request ends. The standalone
+bridge and workflow scanner resolve it from the namespace ID after commit.
+For example, two committed timeouts with a retry between them give two
+task timeouts, one terminal timeout and one schedule-to-close observation.
+A repeated scan of the same deadline adds nothing
+(`chasm/lib/activity/activity_tasks.go:205-220,293-302` and
+`service/history/timer_queue_active_task_executor.go:312-337 @ v1.32.0`).
+
 ## Data Models
 
 | Item | Change | Compatibility |
 |---|---|---|
 | `tokeira_chasm_activity::ActivityState` | `#[prost(int64, optional, tag = "41")] start_delay_nanos`; optional tags 42–44 `sdk_name`, `sdk_version`, `retry_state`; `#[prost(bytes = "vec", optional, tag = "45")] attempt_failure_payload` | Additive prost fields; old rows decode as absent, and a record with no attempt failure reads its last failure from `failure_payload` as before |
+| `tokeira_chasm_activity::ActivityState` | Protobuf fields 46 (heartbeat total) and 47 (request id and repeated encoded links) | Absent fields read as zero and no links. Readers unaware of these fields skip them and drop them on rewrite. |
 | Kernel activity record (`ActivityPauseInfo`) | `pause_request_id: String`, `#[serde(skip)]` | Positional layout unchanged; stored in a new state-extension section with a frozen payload layout; a run without the section reads `""` |
 | Edge and kernel `PauseActivityRequest` | `pause_request_id: String` | In-memory types only |
 | `ActivityExecutionSummary` | `execution_time: Option<OffsetDateTime>` | In-memory type only |

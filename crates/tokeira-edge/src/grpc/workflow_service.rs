@@ -445,10 +445,7 @@ impl WorkflowServiceGrpc {
                 .as_ref()
                 .map(|f| f.encode_to_vec())
                 .unwrap_or_default();
-            let heartbeat_details = req
-                .last_heartbeat_details
-                .map(|p| p.encode_to_vec())
-                .unwrap_or_default();
+            let heartbeat_details = req.last_heartbeat_details.map(|p| p.encode_to_vec());
             bridge
                 .respond_activity_task_failed(
                     &req.task_token,
@@ -505,10 +502,7 @@ impl WorkflowServiceGrpc {
                 .as_ref()
                 .map(|f| f.encode_to_vec())
                 .unwrap_or_default();
-            let heartbeat_details = req
-                .last_heartbeat_details
-                .map(|p| p.encode_to_vec())
-                .unwrap_or_default();
+            let heartbeat_details = req.last_heartbeat_details.map(|p| p.encode_to_vec());
             bridge
                 .fail_by_id(
                     &namespace_id.0.to_string(),
@@ -621,6 +615,27 @@ fn proto_timestamp_to_time(value: &prost_types::Timestamp) -> Option<OffsetDateT
         .map(|time| deadline_after(time, time::Duration::nanoseconds(i64::from(value.nanos))))
 }
 
+// The proposed run id is discarded on reuse (chasm/lib/activity/handler.go:166-179 @ v1.32.0).
+fn activity_start_response(
+    namespace: String,
+    outcome: crate::chasm_activity::StartActivityOutcome,
+) -> workflowservice::StartActivityExecutionResponse {
+    let key = outcome.reference.execution_key;
+    workflowservice::StartActivityExecutionResponse {
+        link: Some(tokeira_proto::common::Link {
+            variant: Some(tokeira_proto::common::link::Variant::Activity(
+                tokeira_proto::common::link::Activity {
+                    namespace,
+                    activity_id: key.business_id,
+                    run_id: key.run_id.clone(),
+                },
+            )),
+        }),
+        run_id: key.run_id,
+        started: outcome.started,
+    }
+}
+
 /// Build a `PollActivityTaskQueueResponse` for a standalone-activity task served
 /// from the CHASM bridge. Only the fields meaningful for a standalone activity are
 /// populated; `activity_run_id` carries the run id (field 20, "only set for
@@ -640,6 +655,9 @@ fn chasm_activity_poll_response(
         input: tokeira_proto::common::Payloads::decode(task.input.as_slice()).ok(),
         attempt: task.attempt,
         activity_run_id: task.run_id,
+        // Poll echoes the effective policy, including defaults fixed at start
+        // (chasm/lib/activity/activity.go:331-339 and service/frontend/workflow_handler.go:1428 @ v1.32.0).
+        retry_policy: decode_echo(&task.retry_policy),
         // Timeouts / priority / header / times the worker needs to honor the task,
         // echoed verbatim from the started activity (`standalone_activity_test.go:322-329`).
         schedule_to_close_timeout: nanos_to_proto_duration(task.schedule_to_close_nanos),
@@ -881,6 +899,15 @@ fn chasm_activity_info(
         // echoed on a CANCEL_REQUESTED describe (`standalone_activity_test.go:1313`).
         canceled_reason: description.cancel_reason.clone(),
         state_transition_count: description.execution_vt.transition_count,
+        // None of these fields depends on the payload opt-ins
+        // (chasm/lib/activity/activity.go:1853-1854,1872-1873 @ v1.32.0).
+        state_size_bytes: description.state_size_bytes,
+        total_heartbeat_count: description.total_heartbeat_count,
+        links: description
+            .links
+            .iter()
+            .filter_map(|bytes| decode_echo(bytes))
+            .collect(),
         last_worker_identity: description.worker_identity.clone(),
         current_retry_interval: waiting
             .then(|| nanos_to_proto_duration(description.current_retry_interval_nanos))
@@ -1525,6 +1552,21 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             }
         };
 
+        // Matching can replay an already committed start. Only an original
+        // start contributes a sample (service/history/api/recordactivitytaskstarted/api.go:261-282 @ v1.32.0).
+        if let Some(task) = &edge_resp
+            && !task.replayed
+            && let (Some(started), Some(dispatch)) = (
+                task.started_time,
+                task.current_attempt_scheduled_time.or(task.scheduled_time),
+            )
+        {
+            tokeira_runtime::record_activity_pickup(
+                &req.namespace,
+                &task_queue,
+                (started - dispatch).try_into().unwrap_or_default(),
+            );
+        }
         let has_task = edge_resp.is_some();
         debug!(has_task, "poll_activity_task_queue response");
         Ok(Response::new(match edge_resp {
@@ -1632,8 +1674,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &mut req.failure,
             "RespondActivityTaskFailed",
         );
+        let checkpoint = req
+            .last_heartbeat_details
+            .as_ref()
+            .map(|details| (req.namespace.clone(), details.encoded_len()));
         self.fail_activity_task(bridge, &headers, req, non_application_failure)
             .await?;
+        if let Some((namespace, size)) = checkpoint {
+            tokeira_runtime::record_activity_heartbeat(&namespace, size);
+        }
         Ok(Response::new(
             workflowservice::RespondActivityTaskFailedResponse { failures },
         ))
@@ -1673,6 +1722,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 },
             ));
         }
+        let size = payload_limits::encoded_size(req.details.as_ref());
         if let Some(bridge) = bridge {
             let context = self
                 .inner
@@ -1695,6 +1745,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             let cancel_requested = bridge
                 .record_heartbeat(&req.task_token, &namespace_id, details)
                 .await?;
+            tokeira_runtime::record_activity_heartbeat(&req.namespace, size);
             return Ok(Response::new(
                 workflowservice::RecordActivityTaskHeartbeatResponse {
                     cancel_requested,
@@ -1702,11 +1753,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 },
             ));
         }
+        let namespace = req.namespace.clone();
         let edge_req = translate::record_heartbeat_to_edge(req).map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
             .record_activity_task_heartbeat(&headers, edge_req)
             .await?;
+        tokeira_runtime::record_activity_heartbeat(&namespace, size);
         Ok(Response::new(translate::record_heartbeat_to_proto(
             edge_resp,
         )))
@@ -2089,6 +2142,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         // Empty workflow id discriminates a standalone activity, as on the other
         // by-id RPCs (`workflow_handler.go:1671 @ v1.31.0`).
+        let size = payload_limits::encoded_size(req.details.as_ref());
         if let Some(bridge) = &self.chasm_activity
             && req.workflow_id.is_empty()
         {
@@ -2110,6 +2164,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     details,
                 )
                 .await?;
+            tokeira_runtime::record_activity_heartbeat(&req.namespace, size);
             return Ok(Response::new(
                 workflowservice::RecordActivityTaskHeartbeatByIdResponse {
                     cancel_requested,
@@ -2117,12 +2172,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 },
             ));
         }
+        let namespace = req.namespace.clone();
         let edge_req = translate::record_activity_heartbeat_by_id_to_edge(req)
             .map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
             .record_activity_task_heartbeat_by_id(&headers, edge_req)
             .await?;
+        tokeira_runtime::record_activity_heartbeat(&namespace, size);
         Ok(Response::new(
             translate::record_activity_heartbeat_by_id_to_proto(edge_resp),
         ))
@@ -2214,7 +2271,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &mut req.failure,
             "RespondActivityTaskFailedById",
         );
+        let checkpoint = req
+            .last_heartbeat_details
+            .as_ref()
+            .map(|details| (req.namespace.clone(), details.encoded_len()));
         self.fail_activity_task_by_id(&headers, req).await?;
+        if let Some((namespace, size)) = checkpoint {
+            tokeira_runtime::record_activity_heartbeat(&namespace, size);
+        }
         Ok(Response::new(
             workflowservice::RespondActivityTaskFailedByIdResponse { failures },
         ))
@@ -4116,12 +4180,29 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             ));
         }
         let callbacks = activity_callback_specs(&req.completion_callbacks)?;
+        // Link shape is validated even when a conflict will drop these links
+        // (chasm/lib/activity/frontend.go:417-432 and chasm/lib/activity/validator.go:252-267 @ v1.32.0).
+        translate::validate_links(&req.links).map_err(proto_conversion_status)?;
+        let conflict = req.on_conflict_options.unwrap_or_default();
+        if conflict.attach_completion_callbacks && !conflict.attach_request_id {
+            return Err(Status::invalid_argument(
+                "on_conflict_options: attach_completion_callbacks requires attach_request_id to be set",
+            ));
+        }
+        if conflict.attach_request_id && callbacks.is_empty() && req.links.is_empty() {
+            return Err(Status::invalid_argument(
+                "on_conflict_options: attach_request_id requires at least one completion callback or link",
+            ));
+        }
         let policy = policy.map_err(proto_conversion_status)?;
         let run_id = self.inner.identities().next_uuid().to_string();
         let retry_policy = defaulted_retry_policy(req.retry_policy.as_ref());
         let (retry_initial, retry_coefficient, retry_maximum, retry_max_attempts) =
             retry_policy_fields(&retry_policy);
         let start = crate::chasm_activity::StartActivity {
+            links: req.links.iter().map(|link| link.encode_to_vec()).collect(),
+            attach_links: conflict.attach_links,
+            attach_callbacks: conflict.attach_completion_callbacks,
             start_delay_nanos,
             callbacks,
             version_target: None,
@@ -4164,13 +4245,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .unwrap_or_default(),
         };
         let outcome = bridge.start(start).await?;
-        Ok(Response::new(
-            workflowservice::StartActivityExecutionResponse {
-                run_id: outcome.reference.execution_key.run_id,
-                started: outcome.started,
-                link: None,
-            },
-        ))
+        Ok(Response::new(activity_start_response(
+            req.namespace,
+            outcome,
+        )))
     }
     async fn describe_activity_execution(
         &self,

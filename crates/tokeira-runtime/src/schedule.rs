@@ -8,7 +8,7 @@
 
 mod search;
 
-use search::{Limits, search};
+use search::{Limits, SearchState, search};
 pub use search::{list_schedule_matching_times, schedule_backfill_times};
 use tokeira_kernel::deadline_after;
 
@@ -69,7 +69,7 @@ impl ScheduleEntry {
     /// Describe and visibility share the generator's terminal result. Moving
     /// the preview start forward must not expose times past a hard stop.
     pub fn future_action_times(&self, now: OffsetDateTime, count: usize) -> Vec<OffsetDateTime> {
-        if self.info.wakeup == Wakeup::Stopped {
+        if self.info.search.wakeup == Wakeup::Stopped {
             return Vec::new();
         }
         compute_next_times(&self.spec, now, count, &self.schedule_id)
@@ -267,11 +267,11 @@ pub struct ScheduleState {
     pub remaining_actions: i64,
 }
 
-// The tick loop must not start a fresh exclusion count every second. This
-// in-memory generator result belongs to the spec, independently of action
-// bookkeeping, manual triggers and the public pause flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// The tick loop must not start a fresh exclusion count every second.
+// Patches and action bookkeeping reuse the last automatic search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Wakeup {
+    #[default]
     Unsearched,
     At(OffsetDateTime),
     Stopped,
@@ -279,7 +279,7 @@ enum Wakeup {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleInfo {
-    wakeup: Wakeup,
+    search: SearchState,
     pub action_count: i64,
     pub missed_catchup_window: i64,
     pub overlap_skipped: i64,
@@ -302,7 +302,7 @@ pub struct ScheduleInfo {
 impl ScheduleInfo {
     pub fn new(now: OffsetDateTime) -> Self {
         Self {
-            wakeup: Wakeup::Unsearched,
+            search: SearchState::default(),
             action_count: 0,
             missed_catchup_window: 0,
             overlap_skipped: 0,
@@ -454,6 +454,7 @@ impl ScheduleStore {
                 // A recreated schedule starts at the same token as the one it
                 // replaces, so a memo left from that one must not answer for it.
                 self.next_time_holds.remove(slot.key());
+                entry.info.search.reset_warnings();
                 let token = entry.conflict_token.clone();
                 slot.insert(entry);
                 Ok(token)
@@ -493,20 +494,18 @@ impl ScheduleStore {
         if !conflict_token.is_empty() && entry.conflict_token != conflict_token {
             return Err(ScheduleError::StaleConflictToken);
         }
-        let previous = (entry.info.wakeup != Wakeup::Unsearched).then(|| {
-            (
-                entry.spec.clone(),
-                entry.info.update_time,
-                entry.state.paused,
-            )
-        });
+        // Backfill may have reported a search before the first tick.
+        let previous_spec = (!entry.spec.exclude_calendars.is_empty()).then(|| entry.spec.clone());
+        let previous_update_time = entry.info.update_time;
         updater(&mut entry);
-        if let Some((spec, updated, paused)) = previous
-            && (entry.spec != spec
-                || entry.info.update_time != updated
-                || entry.state.paused != paused)
+        // Only UpdateSchedule sets update_time. It recompiles even an unchanged
+        // spec, clearing cached stops and allowing the same time to warn again.
+        // Patches keep both (service/worker/scheduler/workflow.go:426-430,
+        // 465-518,995-1011,1027 @ v1.32.0).
+        if entry.info.update_time != previous_update_time
+            || previous_spec.is_some_and(|spec| entry.spec != spec)
         {
-            entry.info.wakeup = Wakeup::Unsearched;
+            entry.info.search = SearchState::default();
         }
         entry.info.buffer_size = entry.info.buffered_actions.len() as i64;
         // Every successful mutation advances the token so any concurrent holder
@@ -589,7 +588,7 @@ impl ScheduleStore {
         if !entry.spec.exclude_calendars.is_empty() {
             // An exhausted or over-excluded search has no next wakeup even
             // for a repeating spec (chasm/lib/scheduler/generator_tasks.go:146-184 @ v1.32.0).
-            return match entry.info.wakeup {
+            return match entry.info.search.wakeup {
                 Wakeup::Stopped => false,
                 Wakeup::At(time) if time > now => true,
                 _ => !entry.future_action_times(now, 1).is_empty(),
@@ -1266,6 +1265,8 @@ impl ScheduleStore {
         last_tick: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Vec<OffsetDateTime> {
+        // After a full update the fresh search must skip any pending action
+        // before the update (service/worker/scheduler/workflow.go:711-719 @ v1.32.0).
         let start = last_tick
             .max(entry.info.create_time)
             .max(entry.info.update_time.unwrap_or(last_tick));
@@ -1277,12 +1278,13 @@ impl ScheduleStore {
         }
 
         // A paused schedule still searches from the end of the window.
-        // Otherwise keep the previously resolved action and look ahead once
-        // past the due actions (chasm/lib/scheduler/spec_processor.go:96-114,135-137,197-209 @ v1.32.0).
+        // Consume a cached wakeup without charging its search again, then
+        // look ahead once past the due actions
+        // (service/worker/scheduler/workflow.go:578-596,695-711 @ v1.32.0).
         let skip = entry.state.paused
             || (entry.state.limited_actions && entry.state.remaining_actions <= 0);
         let mut due = Vec::new();
-        let after = match entry.info.wakeup {
+        let after = match entry.info.search.wakeup {
             Wakeup::Stopped => return due,
             Wakeup::At(time) if time > now => return due,
             _ if skip => now,
@@ -1304,8 +1306,9 @@ impl ScheduleStore {
             Limits::current(),
         );
         // Never hold the map lock through a long search. An update or
-        // recreation must not inherit a stale stop. Recording a wakeup is
-        // internal and does not consume the client's conflict token.
+        // recreation must not inherit a stale stop. Saving a wakeup leaves
+        // the client's token unchanged, so also compare the old wakeup to
+        // prevent two ticks from publishing the same search and its metrics.
         {
             let Some(mut current) = self
                 .schedules
@@ -1316,12 +1319,13 @@ impl ScheduleStore {
             if current.conflict_token != entry.conflict_token
                 || current.info.create_time != entry.info.create_time
                 || current.spec != entry.spec
+                || current.info.search.wakeup != entry.info.search.wakeup
             {
                 return Vec::new();
             }
-            current.info.wakeup = matches.next.map_or(Wakeup::Stopped, Wakeup::At);
+            current.info.search.wakeup = matches.next.map_or(Wakeup::Stopped, Wakeup::At);
         }
-        matches.outcome.record(entry);
+        matches.record(entry);
         due.extend(matches.times);
         due
     }

@@ -1404,26 +1404,32 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    `service/worker/scheduler/workflow.go:94,1173-1189` and
    `service/worker/scheduler/spec.go:60-61 @ v1.32.0`).
 4. WHEN a running schedule hits the hard limit, THE scheduler SHALL keep
-   actions already found and leave no next wakeup. Ordinary idle retention
-   applies. THE schedule SHALL remain editable, with its pause flag and notes
-   unchanged. WHEN the spec is updated, THE scheduler SHALL search it afresh
-   (`chasm/lib/scheduler/spec_processor.go:197-209,230-238`,
-   `chasm/lib/scheduler/generator_tasks.go:137-184`,
-   `chasm/lib/scheduler/scheduler.go:930-938` and
-   `service/worker/scheduler/workflow.go:611-628,1679-1691 @ v1.32.0`).
+   actions already found and stop automatic searches until the schedule is
+   updated. Ordinary idle retention applies. THE schedule SHALL remain
+   editable, with its pause flag and notes unchanged. WHEN `UpdateSchedule`
+   succeeds, THE scheduler SHALL search again on the next tick even if the
+   spec is unchanged. A pause or unpause through `PatchSchedule` preserves
+   the stop (`service/worker/scheduler/workflow.go:426-430,508-517,593-596,611-628,995-1011,1679-1691 @ v1.32.0`).
 5. WHEN describe searches for future actions, THE response SHALL include only
    times found before the limit, empty if the first search fails, with no
    invalid-schedule error (`chasm/lib/scheduler/generator.go:98-114` and
    `chasm/lib/scheduler/scheduler.go:723-739 @ v1.32.0`).
-6. WHEN processing a range of scheduled or backfill actions, THE scheduler
-   SHALL log and increment `schedule_compute_limit_exceeded` once on a hard
-   stop, or `schedule_compute_limit_warning` once if any search warned and
-   none failed. THE counters SHALL carry `namespace` and
-   `scheduler_backend=chasm`. THE read APIs SHALL emit neither counter
-   (`chasm/lib/scheduler/spec_processor.go:87-108,135-136,197-238`,
-   `chasm/lib/scheduler/backfiller_tasks.go:179-211`,
-   `chasm/lib/scheduler/util.go:43-49` and
-   `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
+6. WHEN a search for the next scheduled or backfill action reaches a
+   threshold, THE scheduler SHALL report one outcome for that search.
+   A hard stop increments `schedule_compute_limit_exceeded` only. A search
+   that reaches the warning threshold and finishes without a hard stop
+   increments `schedule_compute_limit_warning`, even at the end of the spec.
+   Each increment carries `namespace` and `scheduler_backend=legacy` and
+   produces one warning log with the namespace and schedule ID. Repeated
+   ticks and overlapping backfills count a resolved time at most once until
+   the schedule is updated. A full update lets that time warn again.
+   Patches preserve the record of warnings
+   (`service/worker/scheduler/workflow.go:426-430,465-518,995-1011 @ v1.32.0`).
+   Listing matching times and previewing future actions emit neither
+   logs nor counters. For example, two searches that warn before a
+   third hits the limit produce two warnings and one exceeded count
+   (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
+   and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

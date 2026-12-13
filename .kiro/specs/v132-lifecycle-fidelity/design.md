@@ -586,21 +586,45 @@ turns a hard stop into the public invalid argument and discards its prefix.
 Describe keeps the prefix. The engine keeps due actions and remembers the
 next wakeup or the stop in the in-memory schedule store. This prevents each
 tick from repeating the search or eventually firing a time beyond the bound.
-Replacing the spec starts a new search
-(`chasm/lib/scheduler/scheduler.go:495-502,930-938 @ v1.32.0`).
-The stop participates in idle
-retention without changing the pause flag, notes or conflict token. Manual
-requests and independent list queries still run.
+The stop participates in idle retention without changing the pause flag,
+notes or conflict token. Manual requests and independent list queries still run.
 
-Tokeira processes a range at a time, so it uses the CHASM counter tags and
-counts once per range, including the final look ahead. This keeps the count
-independent of how many searches a range contains. A hard stop takes
-precedence over every warning in that range. The workflow scheduler tags
-`scheduler_backend=legacy` and counts per search while filling its cache
-(`service/worker/scheduler/workflow.go:247-250,611-628 @ v1.32.0`).
-The range rule uses `scheduler_backend=chasm` and the schedule's namespace
-name (`chasm/lib/scheduler/util.go:43-49` and
-`chasm/lib/scheduler/spec_processor.go:135-136,197-238 @ v1.32.0`).
+Count each search for a next time as the default workflow scheduler does.
+For example, if two searches warn and the third hits the hard limit, the
+scheduler records two warnings and one hard stop. Temporal creates schedules
+on the workflow scheduler by default
+(`common/dynamicconfig/constants.go:3159-3164` and
+`service/frontend/workflow_handler.go:3843-3845,3868-3886 @ v1.32.0`).
+Its counters carry the namespace name and `scheduler_backend=legacy`.
+Each search that reaches the warning threshold increments
+`schedule_compute_limit_warning`, even if the calendar ends without a match.
+A search that hits the hard limit increments only
+`schedule_compute_limit_exceeded`. Each increment produces one warning log
+with the namespace and schedule ID
+(`service/worker/scheduler/workflow.go:246-250,599-636` and
+`common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
+
+The scheduler counts the search that finds the next wakeup, including a
+time past the range end. A tick publishes its results only if the schedule
+and its previous wakeup still match. Later ticks use the saved wakeup.
+Overlapping backfills can revisit a time even after it fires, so the
+schedule remembers which resolved times produced warnings until the schedule
+is updated. This set affects only reporting. Each new entry needs at least
+86,400 distinct excluded seconds. Matching-time queries and describe previews
+bypass reporting (`service/worker/scheduler/workflow.go:578-596,695-711,857-869,1107-1125,1152-1155,1173-1189 @ v1.32.0`).
+
+A hard stop prevents further automatic searches until the schedule is updated.
+Every successful `UpdateSchedule` recompiles the spec and clears the cache,
+even when only the action, policies or state change. For example, after an
+update to the notes alone, the next tick can count a second hard stop or
+warn again for the same time. A patch, including a pause or unpause, leaves
+the cache in place (`service/worker/scheduler/workflow.go:426-430,465-518,593-596,611-628,995-1011 @ v1.32.0`).
+
+Only a full update sets `info.update_time`. When that time or the spec
+changes, the store discards both the saved wakeup and the record of warnings.
+The next automatic search skips actions before the update time, including
+any earlier pending wakeup
+(`service/worker/scheduler/workflow.go:711-719,1027 @ v1.32.0`).
 
 ### Phase D — reset
 
@@ -1049,9 +1073,10 @@ retry flag and follow a nested cause exactly when its budget and depth allow.
 
 *For any* finite sequence of interval and calendar matches, exclusion set
 and positive limits, the runtime SHALL agree with a walk of the sorted
-distinct nominal times. The first run of excluded times reaching the hard
-limit ends the walk immediately. Otherwise the accepted times are preserved
-and a warning is due exactly when some run reaches the warning threshold.
+distinct nominal times. Each run of exclusions that reaches the warning
+threshold without hitting the hard limit produces one warning. The first
+run reaching the hard limit ends the walk with one hard stop, preserving
+all earlier accepted times and warnings.
 Duplicate inclusions, duplicate exclusions and gaps leave the outcome unchanged.
 
 **Validates: Requirements 27.1, 27.2, 27.3, 27.5, 27.6**

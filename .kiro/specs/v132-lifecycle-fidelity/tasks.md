@@ -512,12 +512,19 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - [x] 8. Bound the search for a schedule's next time
   - [x] 8.1 Count excluded candidates, honour the conformance override,
     translate the list error and handle the running schedule and its metrics.
-    - DONE. One ordered search supplies the list, previews, automatic
-      wakeups and backfills. Only range processing emits counters.
+    - DONE. Automatic scheduling and backfills report each search with the
+      namespace and `scheduler_backend=legacy`. Each warning or hard stop
+      logs the namespace and schedule ID. Reads and saved wakeups stay silent.
+      Hard stops and the record of warnings last until the schedule is updated.
+      A full update clears both even for an unchanged spec. Patches preserve
+      both (`service/worker/scheduler/workflow.go:426-430,508-517,995-1011 @ v1.32.0`).
     - _Requirements: 27.1–27.6_
   - [x] 8.2 Test Property 29 against a walk of distinct candidates.
     - DONE. `consecutive_exclusions_match_an_independent_walk` compares
-      accepted times, warnings and stops across gaps and duplicate matches.
+      accepted times, each warning and the first hard stop across gaps and
+      duplicate matches. Examples check the tags, log fields, saved wakeups,
+      warnings before a hard stop, repeated counts after a full update and
+      a hard stop across pause and unpause.
     - _Requirements: 27.1–27.3, 27.5, 27.6_
   - [x] 8.3 Checkpoint
     - Verify both mirrored calendars, the thresholds, describe, idle

@@ -1,9 +1,10 @@
 //! Exclusion boundaries and the different consequences for reads and automatic starts.
 
+use std::{io::Write, sync::Mutex};
+
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::*;
-use crate::schedule::search::Outcome;
 
 const START: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
@@ -37,12 +38,7 @@ fn last_exclusion_counts_before_spec_end_and_across_days() {
     let limits = Limits::current();
     assert_eq!((limits.warn, limits.max), (86_400, 1_209_600));
     let first = day(1) - Duration::seconds(2);
-    for (n, expected) in [
-        (1, Outcome::Normal),
-        (2, Outcome::Warning),
-        (3, Outcome::Warning),
-        (4, Outcome::Exceeded),
-    ] {
+    for n in 1..=4 {
         let end = first + Duration::seconds(n - 1);
         entry.spec.end_time = Some(end);
         let result = search(
@@ -53,7 +49,11 @@ fn last_exclusion_counts_before_spec_end_and_across_days() {
             1,
             Limits { warn: 2, max: 4 },
         );
-        assert_eq!(result.outcome, expected);
+        assert_eq!(result.exceeded, n == 4);
+        assert_eq!(
+            result.warnings,
+            if n == 2 || n == 3 { vec![None] } else { vec![] }
+        );
         assert!(result.times.is_empty());
     }
 }
@@ -72,10 +72,13 @@ fn the_limit_minus_one_allows_a_match_and_the_limit_discards_it() {
             Limits { warn: 3, max },
         )
     };
-    assert_eq!(check(4).times, [START + Duration::seconds(3)]);
-    assert_eq!(check(4).outcome, Outcome::Warning);
-    assert!(check(3).times.is_empty());
-    assert_eq!(check(3).outcome, Outcome::Exceeded);
+    let resolved = check(4);
+    assert_eq!(resolved.times, [START + Duration::seconds(3)]);
+    assert_eq!(resolved.warnings, [Some(resolved.times[0])]);
+    let stopped = check(3);
+    assert!(stopped.times.is_empty());
+    assert!(stopped.warnings.is_empty());
+    assert!(stopped.exceeded);
 }
 
 #[test]
@@ -90,7 +93,7 @@ fn sparse_candidates_span_the_preview_horizon() {
         1,
         Limits { warn: 2, max: 3 },
     );
-    assert_eq!(result.outcome, Outcome::Exceeded);
+    assert!(result.exceeded);
 }
 
 #[test]
@@ -108,7 +111,7 @@ fn interval_and_calendar_ties_count_once_before_jitter() {
         1,
         Limits { warn: 2, max: 3 },
     );
-    assert_eq!(matches.outcome, Outcome::Warning);
+    assert_eq!(matches.warnings, [Some(matches.times[0])]);
     assert_eq!(matches.times[0].unix_timestamp(), 2);
 }
 
@@ -139,7 +142,7 @@ fn both_occurrences_of_a_repeated_hour_count() {
         1,
         Limits { warn: 1, max: 2 },
     );
-    assert_eq!(matches.outcome, Outcome::Exceeded);
+    assert!(matches.exceeded);
 }
 
 #[test]
@@ -152,23 +155,29 @@ fn list_stops_at_the_result_cap_before_another_search() {
     assert_eq!(times[999], START + Duration::seconds(1000));
 }
 
-fn assert_counter(recorder: &DebuggingRecorder, expected: &str) {
+fn assert_counters(recorder: &DebuggingRecorder, namespace: &str, warnings: u64, exceeded: u64) {
     let counters = recorder.snapshotter().snapshot().into_vec();
-    let [(key, _, _, value)] = counters.as_slice() else {
-        panic!("expected one counter, got {counters:?}");
-    };
-    assert_eq!(key.key().name(), expected);
-    assert_eq!(value, &DebugValue::Counter(1));
-    let labels: std::collections::BTreeMap<_, _> =
-        key.key().labels().map(|l| (l.key(), l.value())).collect();
-    assert_eq!(
-        labels,
-        [("namespace", "default"), ("scheduler_backend", "chasm")].into()
-    );
+    let mut expected = HashMap::from([
+        ("schedule_compute_limit_warning", warnings),
+        ("schedule_compute_limit_exceeded", exceeded),
+    ]);
+    expected.retain(|_, count| *count > 0);
+    for (key, _, _, value) in counters {
+        assert_eq!(
+            expected.remove(key.key().name()).map(DebugValue::Counter),
+            Some(value)
+        );
+        let labels: HashMap<_, _> = key.key().labels().map(|l| (l.key(), l.value())).collect();
+        assert_eq!(
+            labels,
+            [("namespace", namespace), ("scheduler_backend", "legacy")].into()
+        );
+    }
+    assert!(expected.is_empty(), "missing counters: {expected:?}");
 }
 
 #[test]
-fn warning_is_once_per_range_and_reads_are_silent() {
+fn backfill_warns_for_each_search_including_exhaustion_and_reads_are_silent() {
     let mut entry = every_second();
     entry.spec.exclude_calendars[0].day_of_month = vec![Range {
         start: 1,
@@ -191,7 +200,208 @@ fn warning_is_once_per_range_and_reads_are_silent() {
         assert_eq!(times.first(), Some(&day(1)));
         assert_eq!(times.last(), Some(&(day(2) - Duration::seconds(1))));
     });
-    assert_counter(&recorder, "schedule_compute_limit_warning");
+    assert_counters(&recorder, "default", 2, 0);
+}
+
+#[test]
+fn each_resolved_time_warns_once_across_ticks_and_backfill() {
+    let mut entry = every_second();
+    entry.namespace = "billing".into();
+    entry.spec.start_time = Some(day(1));
+    entry.spec.exclude_calendars[0].day_of_month = vec![Range {
+        start: 2,
+        end: 4,
+        step: 2,
+    }];
+    let store = ScheduleStore::new();
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        let initial = read();
+        let due = store.due_times(&initial, START, day(3));
+        assert_eq!(due.first(), Some(&day(2)));
+        assert_eq!(due.last(), Some(&(day(3) - Duration::seconds(1))));
+        assert!(store.due_times(&initial, START, day(2)).is_empty());
+        assert_eq!(read().info.search.wakeup, Wakeup::At(day(4)));
+
+        store
+            .update(namespace, &id, &[], |current| current.state.paused = true)
+            .unwrap();
+        let paused = read();
+        assert_eq!(paused.info.search.wakeup, Wakeup::At(day(4)));
+        assert!(
+            store
+                .due_times(&paused, day(3), day(3) + Duration::hours(1))
+                .is_empty()
+        );
+        assert_eq!(schedule_backfill_times(&paused, day(3), day(4)), [day(4)]);
+        store
+            .update(namespace, &id, &[], |current| current.state.paused = false)
+            .unwrap();
+        assert_eq!(store.due_times(&read(), day(3), day(4)), [day(4)]);
+        assert_eq!(schedule_backfill_times(&read(), day(1), day(2)), [day(2)]);
+    });
+    assert_counters(&recorder, "billing", 2, 0);
+}
+
+#[test]
+fn changing_the_spec_clears_warnings_shared_by_overlapping_backfills() {
+    let mut entry = every_second();
+    entry.spec.exclude_calendars[0].day_of_month = vec![Range {
+        start: 1,
+        end: 2,
+        step: 1,
+    }];
+    let store = ScheduleStore::new();
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        assert!(schedule_backfill_times(&read(), START, day(1)).is_empty());
+        assert_eq!(schedule_backfill_times(&read(), day(1), day(2)), [day(2)]);
+        assert!(store.due_times(&read(), START, day(1)).is_empty());
+        assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
+        store
+            .update(namespace, &id, &[], |entry| {
+                entry.spec.end_time = Some(day(2));
+            })
+            .unwrap();
+        assert_eq!(schedule_backfill_times(&read(), START, day(2)), [day(2)]);
+    });
+    assert_counters(&recorder, "default", 2, 0);
+}
+
+#[test]
+fn a_full_update_can_warn_again_for_the_same_wakeup() {
+    let mut entry = every_second();
+    entry.spec.exclude_calendars[0].day_of_month = vec![Range {
+        start: 1,
+        end: 2,
+        step: 1,
+    }];
+    let store = ScheduleStore::new();
+    let (namespace, id) = keys(&entry);
+    let token = store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        let update = START + Duration::seconds(1);
+        assert!(store.due_times(&read(), START, update).is_empty());
+        assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
+        let changed = store
+            .update(namespace, &id, &token, |current| {
+                current.policies.pause_on_failure = true;
+                current.info.update_time = Some(update);
+            })
+            .unwrap();
+        assert!(store.due_times(&changed, update, day(1)).is_empty());
+        assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
+
+        let later = store
+            .update(namespace, &id, &changed.conflict_token, |current| {
+                current.info.update_time = Some(day(2) + Duration::milliseconds(500));
+            })
+            .unwrap();
+        let next = day(2) + Duration::seconds(1);
+        assert_eq!(store.due_times(&later, day(1), next), [next]);
+    });
+    assert_counters(&recorder, "default", 2, 0);
+}
+
+#[test]
+fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
+    let store = ScheduleStore::new();
+    let entry = every_second();
+    let (namespace, id) = keys(&entry);
+    let token = store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let at = |second| START + Duration::seconds(second);
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        assert!(store.due_times(&read(), START, at(1)).is_empty());
+        assert_eq!(read().info.search.wakeup, Wakeup::Stopped);
+        let changed = store
+            .update(namespace, &id, &token, |current| {
+                current.state.notes = "updated".into();
+                current.info.update_time = Some(at(1));
+            })
+            .unwrap();
+        assert_eq!(changed.info.search.wakeup, Wakeup::Unsearched);
+        assert!(store.due_times(&changed, at(1), at(2)).is_empty());
+        assert_eq!(read().info.search.wakeup, Wakeup::Stopped);
+
+        for (second, paused) in [(2, true), (3, false)] {
+            let patched = store
+                .update(namespace, &id, &[], |current| current.state.paused = paused)
+                .unwrap();
+            assert_eq!(patched.info.search.wakeup, Wakeup::Stopped);
+            assert!(
+                store
+                    .due_times(&patched, at(second), at(second + 1))
+                    .is_empty()
+            );
+        }
+    });
+    assert_counters(&recorder, "default", 0, 2);
+}
+
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn hard_stop_keeps_earlier_warnings_and_logs_each_search_with_schedule_identity() {
+    let mut entry = every_second();
+    entry.namespace = "billing".into();
+    entry.spec.exclude_calendars[0].day_of_month = vec![
+        Range {
+            start: 1,
+            end: 1,
+            step: 1,
+        },
+        Range {
+            start: 3,
+            end: 31,
+            step: 1,
+        },
+    ];
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .without_time()
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        let times = schedule_backfill_times(&entry, START, day(2));
+        assert_eq!(times.first(), Some(&day(1)));
+        assert_eq!(times.last(), Some(&(day(2) - Duration::seconds(1))));
+    });
+    assert_counters(&recorder, "billing", 1, 1);
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].contains("crossed the warn threshold"));
+    assert!(lines[1].contains("taking no further action until the spec is changed"));
+    for line in lines {
+        assert!(line.contains("WARN"));
+        assert!(line.contains("namespace=billing"));
+        assert!(line.contains("schedule_id=exclusions"));
+    }
 }
 
 #[tokio::test]
@@ -213,9 +423,9 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
         evaluate_all_schedules(&store, &runtime, START, START + Duration::seconds(1)).await;
         evaluate_all_schedules(&store, &runtime, day(5), day(5) + Duration::seconds(1)).await;
     }
-    assert_counter(&recorder, "schedule_compute_limit_exceeded");
+    assert_counters(&recorder, "default", 0, 1);
     let stopped = store.describe(namespace, &id).unwrap();
-    assert_eq!(stopped.info.wakeup, Wakeup::Stopped);
+    assert_eq!(stopped.info.search.wakeup, Wakeup::Stopped);
     assert_eq!(stopped.info.action_count, 0);
     assert_eq!(stopped.state.notes, "owned by user");
     assert!(!stopped.state.paused);
@@ -252,15 +462,19 @@ fn a_failed_lookahead_discards_only_the_query_prefix() {
     let mut entry = every_second();
     entry.spec.exclude_calendars = vec![seconds(2, 4)];
     let end = START + Duration::seconds(1);
-    assert!(list_schedule_matching_times(&entry, START, end).is_err());
-    assert_eq!(entry.future_action_times(START, 10), [end]);
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        assert!(list_schedule_matching_times(&entry, START, end).is_err());
+        assert_eq!(entry.future_action_times(START, 10), [end]);
+    });
+    assert_counters(&recorder, "default", 0, 0);
     let store = ScheduleStore::new();
     let (namespace, id) = keys(&entry);
     store.create(entry).unwrap();
     let current = store.describe(namespace, &id).unwrap();
     assert_eq!(store.due_times(&current, START, end), [end]);
     assert_eq!(
-        store.describe(namespace, &id).unwrap().info.wakeup,
+        store.describe(namespace, &id).unwrap().info.search.wakeup,
         Wakeup::Stopped
     );
     tokeira_conformance::overrides().clear(key);
@@ -319,24 +533,30 @@ proptest! {
         let result = search(&entry.spec, START, end, &entry.schedule_id, usize::MAX, Limits { warn, max });
         let mut expected = Vec::new();
         let mut run = 0;
-        let mut longest = 0;
+        let mut warnings = Vec::new();
         for (s, (include, exclude)) in cases.into_iter().enumerate() {
             if !include && s % period != 0 {
                 continue;
             }
             if !exclude {
-                expected.push(START + Duration::seconds(s as i64));
+                let time = START + Duration::seconds(s as i64);
+                expected.push(time);
+                if run >= warn {
+                    warnings.push(Some(time));
+                }
                 run = 0;
                 continue;
             }
             run += 1;
-            longest = longest.max(run);
             if run == max {
                 break;
             }
         }
-        let outcome = if longest == max { Outcome::Exceeded } else if longest >= warn { Outcome::Warning } else { Outcome::Normal };
-        prop_assert_eq!(result.outcome, outcome);
+        if run >= warn && run < max {
+            warnings.push(None);
+        }
+        prop_assert_eq!(result.exceeded, run == max);
+        prop_assert_eq!(result.warnings, warnings);
         prop_assert_eq!(result.times, expected);
     }
 }

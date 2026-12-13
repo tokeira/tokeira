@@ -2,15 +2,22 @@
 //! Only a rejected member of that stream consumes a search iteration. A caller's
 //! time window limits the answer, never the search for its next member.
 
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 use super::{
-    ScheduleEntry, ScheduleError, ScheduleId, ScheduleSpec, StructuredCalendarSpec, apply_jitter,
-    calendar_matches, month_number, ranges_match, to_schedule_local_time, weekday_number,
+    ScheduleEntry, ScheduleError, ScheduleId, ScheduleSpec, StructuredCalendarSpec, Wakeup,
+    apply_jitter, calendar_matches, month_number, ranges_match, to_schedule_local_time,
+    weekday_number,
 };
 
 // The installed getters use these defaults even with no dynamic configuration
-// (common/dynamicconfig/constants.go:3517-3530, chasm/lib/scheduler/fx.go:22-23 @ v1.32.0).
+// (common/dynamicconfig/constants.go:3517-3530 and
+// service/worker/scheduler/workflow.go:231-238 @ v1.32.0).
 const WARN_ITERATIONS: usize = 24 * 60 * 60;
 const MAX_ITERATIONS: usize = 2 * 7 * WARN_ITERATIONS;
 
@@ -46,33 +53,38 @@ impl Limits {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Outcome {
-    #[default]
-    Normal,
-    Warning,
-    Exceeded,
+#[derive(Clone, Debug, Default)]
+pub(super) struct SearchState {
+    pub(super) wakeup: Wakeup,
+    // Independent backfills can overlap each other or revisit a wakeup
+    // after it fired. Snapshots share the times that warned until the next
+    // full update. Each requires another WARN_ITERATIONS distinct whole seconds
+    // before CALENDAR_END, so even a dense spec contributes at most one
+    // entry per day of candidates. This never gates an action.
+    warned: Arc<Mutex<BTreeSet<OffsetDateTime>>>,
 }
 
-impl Outcome {
-    pub(super) fn record(self, entry: &ScheduleEntry) {
-        // Range processing folds warnings into the terminal result. A hard
-        // stop takes precedence, and read-only previews never record either
-        // counter (chasm/lib/scheduler/spec_processor.go:197-238, util.go:43-49,
-        // common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0).
-        let (counter, message) = match self {
-            Self::Normal => return,
-            Self::Warning => (
-                "schedule_compute_limit_warning",
-                "Schedule search crossed the exclusion warning threshold and will continue",
-            ),
-            Self::Exceeded => (
-                "schedule_compute_limit_exceeded",
-                "Schedule search hit the exclusion limit. Edit the schedule spec to resume automatic actions",
-            ),
-        };
-        metrics::counter!(counter, "namespace" => entry.namespace.clone(), "scheduler_backend" => "chasm").increment(1);
-        tracing::warn!(namespace = %entry.namespace, schedule_id = %entry.schedule_id.0, "{message}");
+impl PartialEq for SearchState {
+    fn eq(&self, other: &Self) -> bool {
+        // Publishing a metric cannot change the schedule's value.
+        self.wakeup == other.wakeup
+    }
+}
+
+impl SearchState {
+    pub(super) fn reset_warnings(&mut self) {
+        // A caller may create a schedule from a clone of another entry.
+        // Its snapshots must not suppress each other's warnings.
+        self.warned = Arc::default();
+    }
+
+    fn first_warning(&self, time: OffsetDateTime) -> bool {
+        // Claim the time atomically across snapshots. Release the lock
+        // before calling either the metrics recorder or the subscriber.
+        self.warned
+            .lock()
+            .expect("warning times lock is not poisoned")
+            .insert(time)
     }
 }
 
@@ -80,7 +92,51 @@ impl Outcome {
 pub(super) struct Matches {
     pub(super) times: Vec<OffsetDateTime>,
     pub(super) next: Option<OffsetDateTime>,
-    pub(super) outcome: Outcome,
+    // A search that exhausts the calendar can still warn, even though it
+    // resolves to no time.
+    pub(super) warnings: Vec<Option<OffsetDateTime>>,
+    pub(super) exceeded: bool,
+}
+
+impl Matches {
+    // The default workflow scheduler reports each search while filling its
+    // cache. A hard stop replaces only its own warning. Defer reporting until
+    // the caller accepts the search so stale ticks and reads stay silent
+    // (service/worker/scheduler/workflow.go:246-250,578-596,611-628 and
+    // common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0).
+    pub(super) fn record(&self, entry: &ScheduleEntry) {
+        for &time in &self.warnings {
+            if let Some(time) = time
+                && !entry.info.search.first_warning(time)
+            {
+                continue;
+            }
+            metrics::counter!(
+                "schedule_compute_limit_warning",
+                "namespace" => entry.namespace.clone(),
+                "scheduler_backend" => "legacy"
+            )
+            .increment(1);
+            tracing::warn!(
+                namespace = %entry.namespace,
+                schedule_id = %entry.schedule_id.0,
+                "schedule spec next-time search crossed the warn threshold; continuing (spec may be over-excluded)"
+            );
+        }
+        if self.exceeded {
+            metrics::counter!(
+                "schedule_compute_limit_exceeded",
+                "namespace" => entry.namespace.clone(),
+                "scheduler_backend" => "legacy"
+            )
+            .increment(1);
+            tracing::warn!(
+                namespace = %entry.namespace,
+                schedule_id = %entry.schedule_id.0,
+                "schedule spec next-time search hit the compute limit; taking no further action until the spec is changed"
+            );
+        }
+    }
 }
 
 /// Search strictly after the request start, including the request end. Failure
@@ -105,7 +161,7 @@ pub fn list_schedule_matching_times(
         1000,
         Limits::current(),
     );
-    if matches.outcome == Outcome::Exceeded {
+    if matches.exceeded {
         // The public error differs from the scheduler's internal compute error
         // (service/worker/scheduler/spec.go:60-61 @ v1.32.0).
         return Err(ScheduleError::InvalidArgument(
@@ -130,7 +186,7 @@ pub fn schedule_backfill_times(
         usize::MAX,
         Limits::current(),
     );
-    matches.outcome.record(entry);
+    matches.record(entry);
     matches.times
 }
 
@@ -171,14 +227,10 @@ pub(super) fn search(
             // (service/worker/scheduler/spec.go:315-330 @ v1.32.0).
             excluded += 1;
             if excluded >= limits.max {
-                result.outcome = Outcome::Exceeded;
+                result.exceeded = true;
                 break;
             }
-            if excluded >= limits.warn {
-                result.outcome = Outcome::Warning;
-            }
         } else {
-            excluded = 0;
             // A later nominal time cannot fire before this one. This makes
             // it safe to stop at the first action beyond the requested end
             // (service/worker/scheduler/spec.go:333-340,403-406 @ v1.32.0).
@@ -194,6 +246,10 @@ pub(super) fn search(
                     .map_or(amount, |next| next - nominal - Duration::nanoseconds(1))
             });
             let actual = apply_jitter(nominal, jitter, id);
+            if excluded >= limits.warn {
+                result.warnings.push(Some(actual));
+            }
+            excluded = 0;
             if actual > end {
                 result.next = Some(actual);
                 break;
@@ -204,6 +260,13 @@ pub(super) fn search(
             break;
         };
         cursor = next;
+    }
+    // GetNextTime returns the warning even at the spec end. The workflow
+    // checks it before testing for a zero next time
+    // (service/worker/scheduler/spec.go:319-330 and
+    // service/worker/scheduler/workflow.go:613-628 @ v1.32.0).
+    if !result.exceeded && excluded >= limits.warn {
+        result.warnings.push(None);
     }
     result
 }

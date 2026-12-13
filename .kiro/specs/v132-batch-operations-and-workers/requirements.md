@@ -640,6 +640,16 @@ every skip recorded where the campaign records them.
    SHALL be appended to `docs/readiness/functional-test-order.md` as tiers naming this
    spec. The activity-operation leaves of the batch suites, if any enable stock-disabled
    activity batches, SHALL be registry skips naming `v132-standalone-activities`.
+6. THE registry SHALL skip
+   `TestTaskQueueStats_Pri_Suite/TestVersioningSuite/NoTaskForwardNoPollForwardAllowSyncSuite/TestMultipleTasks_ValidateStats`
+   (`tests/testcore/tokeira_conformance_skip.go:326` on fork `af21f04b`).
+   The helper takes the first entry satisfying `info.Name == tqName || info.Type == tqType`
+   (`tests/task_queue_stats_test.go:1512 @ v1.32.0`). For example, when workflow
+   and activity queues share a name, the activity check can read the workflow
+   backlog. The response follows Go map iteration order, so a retry can pass
+   solely because the activity entry comes first
+   (`service/worker/workerdeployment/client.go:1746-1754,1798-1810` and
+   `tests/task_queue_stats_test.go:1505-1523 @ v1.32.0`).
 
 ### Requirement 16: What each item receives
 

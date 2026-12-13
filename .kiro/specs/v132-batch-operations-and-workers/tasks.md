@@ -6,7 +6,11 @@ implements; every design property has a required property-based test task. Corpu
 checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times against
 `tokeirad` built with `--features conformance`.
 
-- [ ] 1. Batch operations
+- [x] 1. Batch operations
+  - DONE. All six workflow batch suites passed all 21 terminal tests in
+    each of three runs on `6ef121a6` with fork `af21f04b` (Ledger rows
+    13.61 and 13.62). All five activity reset tests also passed, including
+    `TestActivityBatchReset_Failed` with the malformed query `()`.
   - [x] 1.1 Emit the workflow batch types
     - `batch_operation_type_to_proto` maps the six workflow variants to values 13–18 and
       keeps the two activity variants; drop the `#[allow(deprecated)]` and the
@@ -302,11 +306,24 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     `TestFairnessSuite` and `TestFairnessAutoEnableSuite` clean three times; Ledger rows
     4.29 and 10.45 updated and the new stats tier added.
     - _Requirements: 15.3, 15.4, 15.5_
+    - Corpus. Each of three runs on `6ef121a6` with fork `af21f04b` gave
+      7 passes and 4 skips for task queues, 4 passes for poller scaling,
+      7 passes and 1 skip for statistics, 3 passes for priority, 1 pass for
+      fairness and 1 pass and 1 skip for auto-enable. No test failed or
+      remained unfinished (Ledger rows 4.29, 11.71 and 10.45).
 
-- [ ] 4. Registry and ledger
-  - [ ] 4.1 Registry skips for the two `TestAdminGetTaskQueueUserData_*` leaves, citing
+- [x] 4. Registry and ledger
+  - DONE. The registry and the measured outcomes distinguish named exclusions
+    from reported skips in the [ledger](../../../docs/readiness/conformance.md#lifecycle-and-batch-checkpoint).
+  - [x] 4.1 Registry skips for the two `TestAdminGetTaskQueueUserData_*` leaves, citing
     AdminService; carry the umbrella's `TestTaskQueueStats_Pri_Suite` exclusions forward.
-    - _Requirements: 15.1, 15.2_
+    - _Requirements: 15.1, 15.2, 15.6_
+    - DONE. Fork `af21f04b` names `TestAdminGetTaskQueueUserData_RootPartition`
+      and `TestAdminGetTaskQueueUserData_NonRootPartition` for their internal
+      AdminService calls and `NoTaskForwardNoPollForwardAllowSyncSuite/TestMultipleTasks_ValidateStats`
+      for its order-dependent choice of queue. All three are excluded before
+      they start. The cache and seven matching scenarios retain their entries
+      (`tests/testcore/tokeira_conformance_skip.go:37-44,324-326`).
   - [x] 4.2 Append the batch and stats tiers to `docs/readiness/functional-test-order.md`
     - _Requirements: 15.5_
     - DONE. Row 11.71 covers task queue statistics and rows 13.61 and 13.62 cover all six workflow batch suites. None enables standalone activity batches.

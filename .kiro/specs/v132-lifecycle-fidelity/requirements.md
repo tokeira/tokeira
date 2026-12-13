@@ -1433,7 +1433,11 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
   matching RPC; the replay shows the fork's matching adapter already bridges it and the
   leaves fail on the deprecated describe fields and the missing batch post-reset
   options. Requirement 16.4–16.5 follow the replay.
-- The pause suite existed at `1.31.0` but was classed experimental and never run
-  (`docs/readiness/functional-test-order.md:150`); it enters the surface here because
-  Tokeira implements pause and `1.32.0` gates it identically. Only the 7 tests it
-  shares with `1.31.0` are in the claim (Requirement 11).
+- All seven pause tests shared with `1.31.0` run with the gate on. Only
+  `TestPauseWorkflowExecutionRequestValidation` and
+  `TestUnpauseWorkflowExecutionRequestValidation` check the validation order in
+  Requirement 10. Requirement 11.4 leaves fixes to the paused path outside
+  this campaign. The five tests that exercise it are
+  `TestPauseUnpauseWorkflowExecution`, `TestPauseWorkflowAndActivity`,
+  `TestUnpauseWorkflowKeepsActivityPaused`, `TestQueryWorkflowWhenPaused` and
+  `TestPauseWorkflowExecutionAlreadyPaused`.

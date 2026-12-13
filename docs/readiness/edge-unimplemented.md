@@ -10,7 +10,6 @@
 > `crates/tokeira-edge/src/grpc/{workflow_service,operator_service}.rs`.
 > **Regenerate:** grep those two files for `unimplemented` and `deferred_unary!`, then drop any RPC that
 > `excluded.md` classifies as out-of-surface.
-> **As of:** regenerated for Tier 8.42 · 2026-07-21.
 
 ## Work to be done
 
@@ -24,20 +23,11 @@ only; _No (n/N)_ = `tasks.md` exists, n of N tasks checked.
 | `AddOrUpdateRemoteCluster` | Operator | `unimplemented` | `api-conformance-remote-cluster` (registry only) | No (0/14) |
 | `RemoveRemoteCluster` | Operator | `unimplemented` | `api-conformance-remote-cluster` (registry only) | No (0/14) |
 | `ListClusters` | Operator | `unimplemented` | `api-conformance-remote-cluster` (registry only) | No (0/14) |
-| `FetchWorkerConfig` | Workflow | `deferred_unary!` | `worker-config-management` | No spec (placeholder) |
-| `UpdateWorkerConfig` | Workflow | `deferred_unary!` | `worker-config-management` | No spec (placeholder) |
-| `StartActivityExecution` | Workflow | `unimplemented` (off by default) | `activity-executions-first-class` | Partial (15/19) |
-| `DescribeActivityExecution` | Workflow | `unimplemented` (off by default) | `activity-executions-first-class` | Partial (15/19) |
-| `PollActivityExecution` | Workflow | `unimplemented` (off by default) | `activity-executions-first-class` | Partial (15/19) |
-| `ListActivityExecutions` | Workflow | `unimplemented` (off by default) | `activity-executions-first-class` | Partial (15/19) |
-| `CountActivityExecutions` | Workflow | `unimplemented` (off by default) | `activity-executions-first-class` | Partial (15/19) |
-| `RequestCancelActivityExecution` | Workflow | `unimplemented` (off by default) | `activity-executions-first-class` | Partial (15/19) |
-| `TerminateActivityExecution` | Workflow | `unimplemented` (off by default) | `activity-executions-first-class` | Partial (15/19) |
-| `DeleteActivityExecution` | Workflow | `unimplemented` (off by default) | `activity-executions-first-class` | Partial (15/19) |
+| `FetchWorkerConfig` | Workflow | `deferred_unary!` | [`v132-gated-surfaces`](../../.kiro/specs/v132-gated-surfaces/tasks.md) | No (12/30) |
+| `UpdateWorkerConfig` | Workflow | `deferred_unary!` | [`v132-gated-surfaces`](../../.kiro/specs/v132-gated-surfaces/tasks.md) | No (12/30) |
 
-The standalone-activity RPCs (Public Preview in v1.31.0) are bridged through the CHASM `ActivityBridge`
-but the bridge is **off by default** (`enable_standalone_activities = false`), so they answer
-`UNIMPLEMENTED` at default config even though the substrate is partly built (15/19 spec tasks).
+Both worker configuration stubs still need the stock refusal text for disabled
+worker commands (`service/frontend/workflow_handler.go:7491-7503 @ v1.32.0`).
 
 ## Cross-reference with supported.md (minimality)
 
@@ -55,13 +45,16 @@ This list is **minimal and complete** when:
 | `RemoveSearchAttributes` | Search attributes (operator) |
 | `AddOrUpdateRemoteCluster`, `RemoveRemoteCluster`, `ListClusters` | Remote-cluster registry |
 | `FetchWorkerConfig`, `UpdateWorkerConfig` | Worker configuration |
-| Standalone-activity RPCs (×8) | Standalone Activities (Public Preview) |
 
 To re-verify: confirm each row still maps to a `supported.md` feature area, and that no `supported.md`
 area has an RPC answering `UNIMPLEMENTED` that is absent from this list.
 
 ## Notes
 
+- The eight [standalone activity RPCs](../../.kiro/specs/v132-standalone-activities/tasks.md)
+  are implemented and enabled by default (`enable_standalone_activities = true`).
+  Their [functional results](./conformance.md#standalone-activities-checkpoint)
+  include the default refusals for optional operations.
 - This is the **whole-RPC** view. Field-level gaps (RPCs that respond but drop fields) are in
   `crates/tokeira-edge/UNSUPPORTED_FIELDS.md`.
 - Worker Deployment RPCs are **not** here: they no longer answer `UNIMPLEMENTED` (the registry gates them

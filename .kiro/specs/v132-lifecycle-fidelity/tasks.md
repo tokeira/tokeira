@@ -430,13 +430,24 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `crates/tokeira-edge/src/grpc/payload_limits.rs`, which the schedule size checks
       use. No ledger amendment.
     - _Requirements: 18.3_
-  - [ ] 5.4 Re-run `TestWorkflowTypeEncodingSuite`, `TestPrematureEosTestSuite`,
+  - [x] 5.4 Re-run `TestWorkflowTypeEncodingSuite`, `TestPrematureEosTestSuite`,
     `TestRelayTaskTestSuite`, and `TestHttpApiTestSuite` (with the fork's synchronized
     read); confirm the HTTP metric bridge emits a namespace-tagged sample; record the
     header leaf as `expected-until-flip`.
     - _Requirements: 17.1, 17.2, 17.3_
+    - DONE. In each of three runs on server `6ef121a6` and fork `af21f04b`,
+      the first three suites passed 16, 1 and 1 terminal tests. HTTP passed
+      nine, including all four basics cases with the synchronized history read.
+      Each asserts an `HTTPServiceRequests` sample of one for
+      `StartWorkflowExecution` tagged with its namespace
+      (`tests/http_api_test.go:90-114 @ v1.32.0`). Only `TestHTTPAPIHeaders`
+      failed, `expected-until-flip` while the server advertises `1.31.0`.
   - [ ] 5.5 Checkpoint: bar green; all D6 Ledger rows clean or classified.
     - _Requirements: 18.4_
+    - Corpus. The [lifecycle and batch checkpoint](../../../docs/readiness/conformance.md#lifecycle-and-batch-checkpoint)
+      records all three runs and the registry exclusions. The header, five
+      paused-path failures and the Nexus system endpoint account for every
+      failure in the lifecycle rows. The endpoint failure interrupts 11 tests.
 
 - [ ] 6. Worker reply authorization and task tokens
   - [x] 6.1 Add a token step to worker preflight
@@ -480,6 +491,12 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Verify the bar passes and the standalone, parity, activity, Nexus
       validation and query suites keep their recorded counts.
     - _Requirements: 25.1–25.5_
+    - Corpus. In three runs on `6ef121a6` with fork `af21f04b`, standalone
+      (173 pass, 4 skip), parity (206 pass, 1 skip), activity (9 pass) and
+      activity client (5 pass) match the standalone checkpoint test for test.
+      Nexus validation repeats 15 passes and the missing `service_name` failure.
+      All eight active query tests pass. The registry excludes the baseline's
+      skipped multi-page query before it starts.
 
 - [x] 7. Give the cause of an oversized failure the full limit
   - [x] 7.1 Share the truncation rule across retries and worker replies.
@@ -507,7 +524,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       retention and recovery after an update.
     - DONE. The gRPC test covers mirrored calendars on create and update.
       Runtime tests cover the thresholds, counters, preview, idle expiration
-      and the first action after a spec change.
+      and the first action after a spec change. `TestMirroredIncludeExcludeSpec`
+      and `TestMirroredIncludeExcludeSpecOnUpdate` each passed in all three
+      runs on server `6ef121a6` and fork `af21f04b` (Ledger row 12.54).
     - _Requirements: 27.1–27.6_
 
 ## Task Dependency Graph

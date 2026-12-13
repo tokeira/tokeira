@@ -4844,9 +4844,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokeira-auth"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97b5a758291244aff333d1eec31703c1965692ea50687e7ed0cf0a5291a03f71"
+checksum = "3301c176dc9233e45856ae325c57c5011f1483bb23e8920ab78960c94a532c44"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4869,9 +4869,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-build-info"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94916b8a2f36d36185fb8b3b2be28c0d1480460e05236e1584c082b88ede7fd8"
+checksum = "d049c6efea92bf6730e1266c8da8bfb8731d7aedf1325ce4c5d8cd67c5511a9c"
 dependencies = [
  "regex",
  "toml 0.8.23",
@@ -4879,9 +4879,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-chasm"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6b96466b5ed8d3aca2969681c85f9e5a17abbd65bfd78d8873a7de3a0517cd3"
+checksum = "f37c48c8144d948665a09cfc3c7d080a88e3009aa3be97f4feb0d5e08d81785f"
 dependencies = [
  "prost",
  "serde",
@@ -4892,9 +4892,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-chasm-activity"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9f79b218156a133c0dad8bac851ff06edb8731016b417be23b0f181ba9cf32d"
+checksum = "ae2c4dac70251e6391b44ffcc08171d0263cd705ccb3aac397d337c2ec46df5d"
 dependencies = [
  "postcard",
  "prost",
@@ -4908,9 +4908,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-chasm-derive"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fbd673d3447f80539f3e05bcec1e1fd8ca1629c792f10126d9107c2aed3263c"
+checksum = "8a8fb993cd2fb3b3fb93c400c9df12a30b3e86cdc91a73946ebb56f100e4a41e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4919,18 +4919,18 @@ dependencies = [
 
 [[package]]
 name = "tokeira-clock"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55a8114f90c821f073698ba9c3877a31e903da1783192a295b14aec2d8f24327"
+checksum = "1fbf6003f16d82d9dc60a73bb53cb76181e85ead6a50001212d66bef4ebda89d"
 dependencies = [
  "time",
 ]
 
 [[package]]
 name = "tokeira-compatibility"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "298b43cf7b44efafa0f6a52505f82cd30303e123e9306a33ebd75c08f79be937"
+checksum = "8e129e67606e6ff607e921ed57ab6bb962de1e8548ba1b1c8672989b9769228f"
 dependencies = [
  "serde",
  "serde_json",
@@ -4941,9 +4941,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-config"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9a317af081a716a5974e7860eaf3e07675b64c5d5296188ba74be401bd8c9d3"
+checksum = "6f7287bf8a43eeb2de0c36a1b722013f1d4dd9702f54bd0c4527a8c80d6c0849"
 dependencies = [
  "async-trait",
  "clap",
@@ -4959,9 +4959,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-edge"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "246c3bd70aba5da7e61dc7a7fbab4a70452c750a485620b73197ef82272cb65a"
+checksum = "4f94ed6544ec7dc8f101a952d8767d3059562d9db02e472acb8746970c7a0335"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5010,9 +5010,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-engine"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db24dc04d06ce7dfdb2479feb20e2ddacfc69c8158e58efdd454a6ddfe9e0ce6"
+checksum = "650fc28276bcf026d643ea6ed97f1af5ccab8cf929e32d78cafb1b71c8feb39d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5065,9 +5065,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-kernel"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a42148b69d82c3d045feef132706b28ad3263ed20af5e30f95c1559297dc1b3"
+checksum = "f5eca4bab9880a9d80fc7713aad86328785fbf94abe93f5c59067d178d38a363"
 dependencies = [
  "serde",
  "serde_json",
@@ -5080,9 +5080,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-managed-dsql"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fe568847d3b82f406578b7f021429a8a071821af552a544c1aa20d2e2381256"
+checksum = "3bb6cc5ad1c21cdb6d2a80c98c88c4a8e5762ec172b7cc9e8a8e3d299e77b8e0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -5098,9 +5098,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-observability"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e49453c1510b5c75f4ec2cec6b400b71d0c909fea4045d94c254d16d8c44c72"
+checksum = "090df61786ef2eb5f877e8e8931c78cc6bb9c4099d45403a843df7742eee9391"
 dependencies = [
  "async-trait",
  "http-body-util",
@@ -5125,9 +5125,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-projection"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63da6ad29790c7d67d6db99103fb17215e88bcf561b8b6c7c7f2765130276dfc"
+checksum = "81581d9bc9969608bcc71bfcf3d4eb178a9255a4f96fb5d74a2281f97eb05595"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -5151,9 +5151,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-proto"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99ec82c976c0ebfb2de6fddb56f3a50031f0312a49b4c52b2126cddce90c89d8"
+checksum = "4e413cda5acef3677fe8b9634d9318705494d38652980c39fae3d917cbdd72d4"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -5172,9 +5172,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-runtime"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e7a22e850a453f5eecb163993c656b2324baff66f712ff9c65c143ba4ebcbda"
+checksum = "4888bd487e234e709304c3e662e5c6bee015f90af1979275f18c78b068f39813"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5217,9 +5217,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-storage"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f444042ad874ed1eb729107b9c425594f590dfcbc5ca3b29934f454802098c6"
+checksum = "8956252ec5e57f9882df6c41254864a01ac50425c93812d1fdb31d66dca83fe5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5249,9 +5249,9 @@ dependencies = [
 
 [[package]]
 name = "tokeira-types"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0940176bd6de7ce5e139658feb1e415ac8c9871304b86faafbb0319f1cbd9954"
+checksum = "e11399179cbd8218c0f7f126e1d138267a156351af8b7dd8920206ed607846c2"
 dependencies = [
  "blake3",
  "serde",

@@ -127,6 +127,32 @@ pub enum Action {
     RequestCancelActivityExecution,
     TerminateActivityExecution,
     DeleteActivityExecution,
+    // Schedules, Worker Deployments and task-queue configuration act on the
+    // namespace store directly from the gRPC adapter. Custom authorizers and
+    // metrics need the original method even when handlers share a store
+    // (`common/authorization/interceptor.go:160-171 @ v1.32.0`).
+    CreateSchedule,
+    DescribeSchedule,
+    UpdateSchedule,
+    PatchSchedule,
+    ListScheduleMatchingTimes,
+    DeleteSchedule,
+    ListSchedules,
+    CountSchedules,
+    DescribeWorkerDeploymentVersion,
+    SetWorkerDeploymentCurrentVersion,
+    DescribeWorkerDeployment,
+    DeleteWorkerDeployment,
+    DeleteWorkerDeploymentVersion,
+    SetWorkerDeploymentRampingVersion,
+    ListWorkerDeployments,
+    CreateWorkerDeployment,
+    CreateWorkerDeploymentVersion,
+    UpdateWorkerDeploymentVersionComputeConfig,
+    ValidateWorkerDeploymentVersionComputeConfig,
+    UpdateWorkerDeploymentVersionMetadata,
+    SetWorkerDeploymentManager,
+    UpdateTaskQueueConfig,
     DescribeMutableState,
     HealthRead,
 }
@@ -214,6 +240,28 @@ impl Action {
         Self::RequestCancelActivityExecution,
         Self::TerminateActivityExecution,
         Self::DeleteActivityExecution,
+        Self::CreateSchedule,
+        Self::DescribeSchedule,
+        Self::UpdateSchedule,
+        Self::PatchSchedule,
+        Self::ListScheduleMatchingTimes,
+        Self::DeleteSchedule,
+        Self::ListSchedules,
+        Self::CountSchedules,
+        Self::DescribeWorkerDeploymentVersion,
+        Self::SetWorkerDeploymentCurrentVersion,
+        Self::DescribeWorkerDeployment,
+        Self::DeleteWorkerDeployment,
+        Self::DeleteWorkerDeploymentVersion,
+        Self::SetWorkerDeploymentRampingVersion,
+        Self::ListWorkerDeployments,
+        Self::CreateWorkerDeployment,
+        Self::CreateWorkerDeploymentVersion,
+        Self::UpdateWorkerDeploymentVersionComputeConfig,
+        Self::ValidateWorkerDeploymentVersionComputeConfig,
+        Self::UpdateWorkerDeploymentVersionMetadata,
+        Self::SetWorkerDeploymentManager,
+        Self::UpdateTaskQueueConfig,
         Self::DescribeMutableState,
         Self::HealthRead,
     ];
@@ -301,6 +349,34 @@ impl Action {
             Action::RequestCancelActivityExecution => "request_cancel_activity_execution",
             Action::TerminateActivityExecution => "terminate_activity_execution",
             Action::DeleteActivityExecution => "delete_activity_execution",
+            Action::CreateSchedule => "create_schedule",
+            Action::DescribeSchedule => "describe_schedule",
+            Action::UpdateSchedule => "update_schedule",
+            Action::PatchSchedule => "patch_schedule",
+            Action::ListScheduleMatchingTimes => "list_schedule_matching_times",
+            Action::DeleteSchedule => "delete_schedule",
+            Action::ListSchedules => "list_schedules",
+            Action::CountSchedules => "count_schedules",
+            Action::DescribeWorkerDeploymentVersion => "describe_worker_deployment_version",
+            Action::SetWorkerDeploymentCurrentVersion => "set_worker_deployment_current_version",
+            Action::DescribeWorkerDeployment => "describe_worker_deployment",
+            Action::DeleteWorkerDeployment => "delete_worker_deployment",
+            Action::DeleteWorkerDeploymentVersion => "delete_worker_deployment_version",
+            Action::SetWorkerDeploymentRampingVersion => "set_worker_deployment_ramping_version",
+            Action::ListWorkerDeployments => "list_worker_deployments",
+            Action::CreateWorkerDeployment => "create_worker_deployment",
+            Action::CreateWorkerDeploymentVersion => "create_worker_deployment_version",
+            Action::UpdateWorkerDeploymentVersionComputeConfig => {
+                "update_worker_deployment_version_compute_config"
+            }
+            Action::ValidateWorkerDeploymentVersionComputeConfig => {
+                "validate_worker_deployment_version_compute_config"
+            }
+            Action::UpdateWorkerDeploymentVersionMetadata => {
+                "update_worker_deployment_version_metadata"
+            }
+            Action::SetWorkerDeploymentManager => "set_worker_deployment_manager",
+            Action::UpdateTaskQueueConfig => "update_task_queue_config",
             Action::DescribeMutableState => "describe_mutable_state",
             Action::HealthRead => "health_read",
         }
@@ -393,6 +469,34 @@ impl Action {
             Action::RequestCancelActivityExecution => "RequestCancelActivityExecution",
             Action::TerminateActivityExecution => "TerminateActivityExecution",
             Action::DeleteActivityExecution => "DeleteActivityExecution",
+            Action::CreateSchedule => "CreateSchedule",
+            Action::DescribeSchedule => "DescribeSchedule",
+            Action::UpdateSchedule => "UpdateSchedule",
+            Action::PatchSchedule => "PatchSchedule",
+            Action::ListScheduleMatchingTimes => "ListScheduleMatchingTimes",
+            Action::DeleteSchedule => "DeleteSchedule",
+            Action::ListSchedules => "ListSchedules",
+            Action::CountSchedules => "CountSchedules",
+            Action::DescribeWorkerDeploymentVersion => "DescribeWorkerDeploymentVersion",
+            Action::SetWorkerDeploymentCurrentVersion => "SetWorkerDeploymentCurrentVersion",
+            Action::DescribeWorkerDeployment => "DescribeWorkerDeployment",
+            Action::DeleteWorkerDeployment => "DeleteWorkerDeployment",
+            Action::DeleteWorkerDeploymentVersion => "DeleteWorkerDeploymentVersion",
+            Action::SetWorkerDeploymentRampingVersion => "SetWorkerDeploymentRampingVersion",
+            Action::ListWorkerDeployments => "ListWorkerDeployments",
+            Action::CreateWorkerDeployment => "CreateWorkerDeployment",
+            Action::CreateWorkerDeploymentVersion => "CreateWorkerDeploymentVersion",
+            Action::UpdateWorkerDeploymentVersionComputeConfig => {
+                "UpdateWorkerDeploymentVersionComputeConfig"
+            }
+            Action::ValidateWorkerDeploymentVersionComputeConfig => {
+                "ValidateWorkerDeploymentVersionComputeConfig"
+            }
+            Action::UpdateWorkerDeploymentVersionMetadata => {
+                "UpdateWorkerDeploymentVersionMetadata"
+            }
+            Action::SetWorkerDeploymentManager => "SetWorkerDeploymentManager",
+            Action::UpdateTaskQueueConfig => "UpdateTaskQueueConfig",
         };
         let service = if matches!(
             self,
@@ -644,6 +748,68 @@ impl Action {
                 "DeleteActivityExecution" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/DeleteActivityExecution"
                 }
+                "CreateSchedule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CreateSchedule"
+                }
+                "DescribeSchedule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeSchedule"
+                }
+                "UpdateSchedule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateSchedule"
+                }
+                "PatchSchedule" => "/temporal.api.workflowservice.v1.WorkflowService/PatchSchedule",
+                "ListScheduleMatchingTimes" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListScheduleMatchingTimes"
+                }
+                "DeleteSchedule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteSchedule"
+                }
+                "ListSchedules" => "/temporal.api.workflowservice.v1.WorkflowService/ListSchedules",
+                "CountSchedules" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CountSchedules"
+                }
+                "DescribeWorkerDeploymentVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkerDeploymentVersion"
+                }
+                "SetWorkerDeploymentCurrentVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentCurrentVersion"
+                }
+                "DescribeWorkerDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkerDeployment"
+                }
+                "DeleteWorkerDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeployment"
+                }
+                "DeleteWorkerDeploymentVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeploymentVersion"
+                }
+                "SetWorkerDeploymentRampingVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentRampingVersion"
+                }
+                "ListWorkerDeployments" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListWorkerDeployments"
+                }
+                "CreateWorkerDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CreateWorkerDeployment"
+                }
+                "CreateWorkerDeploymentVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CreateWorkerDeploymentVersion"
+                }
+                "UpdateWorkerDeploymentVersionComputeConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerDeploymentVersionComputeConfig"
+                }
+                "ValidateWorkerDeploymentVersionComputeConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ValidateWorkerDeploymentVersionComputeConfig"
+                }
+                "UpdateWorkerDeploymentVersionMetadata" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerDeploymentVersionMetadata"
+                }
+                "SetWorkerDeploymentManager" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentManager"
+                }
+                "UpdateTaskQueueConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateTaskQueueConfig"
+                }
                 _ => unreachable!("workflow action must have a workflow method"),
             },
         }
@@ -701,7 +867,15 @@ impl Action {
             | Action::ListWorkers
             | Action::CountWorkers
             | Action::DescribeActivityExecution
-            | Action::PollActivityExecution => (Scope::Namespace, Access::ReadOnly),
+            | Action::PollActivityExecution
+            | Action::DescribeSchedule
+            | Action::ListScheduleMatchingTimes
+            | Action::ListSchedules
+            | Action::CountSchedules
+            | Action::DescribeWorkerDeploymentVersion
+            | Action::DescribeWorkerDeployment
+            | Action::ValidateWorkerDeploymentVersionComputeConfig
+            | Action::ListWorkerDeployments => (Scope::Namespace, Access::ReadOnly),
             Action::RegisterNamespace
             | Action::UpdateNamespace
             | Action::DeprecateNamespace
@@ -748,7 +922,21 @@ impl Action {
             | Action::StartActivityExecution
             | Action::RequestCancelActivityExecution
             | Action::TerminateActivityExecution
-            | Action::DeleteActivityExecution => (Scope::Namespace, Access::Write),
+            | Action::DeleteActivityExecution
+            | Action::CreateSchedule
+            | Action::UpdateSchedule
+            | Action::PatchSchedule
+            | Action::DeleteSchedule
+            | Action::SetWorkerDeploymentCurrentVersion
+            | Action::SetWorkerDeploymentRampingVersion
+            | Action::SetWorkerDeploymentManager
+            | Action::CreateWorkerDeployment
+            | Action::DeleteWorkerDeployment
+            | Action::CreateWorkerDeploymentVersion
+            | Action::UpdateWorkerDeploymentVersionComputeConfig
+            | Action::DeleteWorkerDeploymentVersion
+            | Action::UpdateWorkerDeploymentVersionMetadata
+            | Action::UpdateTaskQueueConfig => (Scope::Namespace, Access::Write),
         };
         CallClassification { scope, access }
     }
@@ -847,6 +1035,28 @@ impl Action {
             | Self::RequestCancelActivityExecution
             | Self::TerminateActivityExecution
             | Self::DeleteActivityExecution
+            | Self::CreateSchedule
+            | Self::DescribeSchedule
+            | Self::UpdateSchedule
+            | Self::PatchSchedule
+            | Self::ListScheduleMatchingTimes
+            | Self::DeleteSchedule
+            | Self::ListSchedules
+            | Self::CountSchedules
+            | Self::DescribeWorkerDeploymentVersion
+            | Self::SetWorkerDeploymentCurrentVersion
+            | Self::DescribeWorkerDeployment
+            | Self::DeleteWorkerDeployment
+            | Self::DeleteWorkerDeploymentVersion
+            | Self::SetWorkerDeploymentRampingVersion
+            | Self::ListWorkerDeployments
+            | Self::CreateWorkerDeployment
+            | Self::CreateWorkerDeploymentVersion
+            | Self::UpdateWorkerDeploymentVersionComputeConfig
+            | Self::ValidateWorkerDeploymentVersionComputeConfig
+            | Self::UpdateWorkerDeploymentVersionMetadata
+            | Self::SetWorkerDeploymentManager
+            | Self::UpdateTaskQueueConfig
             | Self::DescribeMutableState
             | Self::HealthRead => None,
         }
@@ -1980,6 +2190,121 @@ mod tests {
                 access: Access::Admin,
             }
         );
+    }
+
+    /// `common/api/metadata.go:133-140,167-179,189 @ v1.32.0`.
+    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 22] = [
+        (Action::CreateSchedule, "CreateSchedule", Access::Write),
+        (
+            Action::DescribeSchedule,
+            "DescribeSchedule",
+            Access::ReadOnly,
+        ),
+        (Action::UpdateSchedule, "UpdateSchedule", Access::Write),
+        (Action::PatchSchedule, "PatchSchedule", Access::Write),
+        (
+            Action::ListScheduleMatchingTimes,
+            "ListScheduleMatchingTimes",
+            Access::ReadOnly,
+        ),
+        (Action::DeleteSchedule, "DeleteSchedule", Access::Write),
+        (Action::ListSchedules, "ListSchedules", Access::ReadOnly),
+        (Action::CountSchedules, "CountSchedules", Access::ReadOnly),
+        (
+            Action::DescribeWorkerDeploymentVersion,
+            "DescribeWorkerDeploymentVersion",
+            Access::ReadOnly,
+        ),
+        (
+            Action::SetWorkerDeploymentCurrentVersion,
+            "SetWorkerDeploymentCurrentVersion",
+            Access::Write,
+        ),
+        (
+            Action::DescribeWorkerDeployment,
+            "DescribeWorkerDeployment",
+            Access::ReadOnly,
+        ),
+        (
+            Action::DeleteWorkerDeployment,
+            "DeleteWorkerDeployment",
+            Access::Write,
+        ),
+        (
+            Action::DeleteWorkerDeploymentVersion,
+            "DeleteWorkerDeploymentVersion",
+            Access::Write,
+        ),
+        (
+            Action::SetWorkerDeploymentRampingVersion,
+            "SetWorkerDeploymentRampingVersion",
+            Access::Write,
+        ),
+        (
+            Action::ListWorkerDeployments,
+            "ListWorkerDeployments",
+            Access::ReadOnly,
+        ),
+        (
+            Action::CreateWorkerDeployment,
+            "CreateWorkerDeployment",
+            Access::Write,
+        ),
+        (
+            Action::CreateWorkerDeploymentVersion,
+            "CreateWorkerDeploymentVersion",
+            Access::Write,
+        ),
+        (
+            Action::UpdateWorkerDeploymentVersionComputeConfig,
+            "UpdateWorkerDeploymentVersionComputeConfig",
+            Access::Write,
+        ),
+        (
+            Action::ValidateWorkerDeploymentVersionComputeConfig,
+            "ValidateWorkerDeploymentVersionComputeConfig",
+            Access::ReadOnly,
+        ),
+        (
+            Action::UpdateWorkerDeploymentVersionMetadata,
+            "UpdateWorkerDeploymentVersionMetadata",
+            Access::Write,
+        ),
+        (
+            Action::SetWorkerDeploymentManager,
+            "SetWorkerDeploymentManager",
+            Access::Write,
+        ),
+        (
+            Action::UpdateTaskQueueConfig,
+            "UpdateTaskQueueConfig",
+            Access::Write,
+        ),
+    ];
+
+    #[test]
+    fn namespace_store_actions_carry_their_own_upstream_names() {
+        for (action, method, access) in NAMESPACE_STORE_ACTIONS {
+            assert_eq!(
+                action.api_name(),
+                format!("/temporal.api.workflowservice.v1.WorkflowService/{method}"),
+                "{action:?}"
+            );
+            assert_eq!(
+                action.classification(),
+                CallClassification {
+                    scope: Scope::Namespace,
+                    access,
+                },
+                "{action:?}"
+            );
+            assert_eq!(action.worker_operation(), None, "{action:?}");
+            assert_eq!(
+                action.allowed_namespace_states(),
+                NAMESPACE_STATES_DEFAULT,
+                "{action:?}"
+            );
+        }
     }
 
     #[test]

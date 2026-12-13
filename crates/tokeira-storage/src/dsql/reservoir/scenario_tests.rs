@@ -3,8 +3,9 @@
 //! Each test opens real `PgConnection`s against a fake server that speaks only
 //! PostgreSQL's startup handshake, then pauses the clock. From then on a
 //! scripted factory hands out those connections, refuses, or hangs, with
-//! latency in virtual time, so refill timing, timeouts and backoff are exact
-//! and nothing waits on the wall clock.
+//! latency in virtual time, so refill timing, timeouts, pauses and probes are
+//! exact and nothing waits on the wall clock. Each reservoir books from a
+//! ledger of its own in memory, as the only node of its cluster.
 
 use std::{
     collections::VecDeque,
@@ -35,7 +36,9 @@ use crate::{
     ConnectionDirector, DbClass,
     dsql::{
         ConnectionBudget, ConnectionFactoryError, DsqlConnectionDirector, DsqlPoolConfig,
-        connection_factory::CONNECT_TIMEOUT, in_operation,
+        connection_factory::{CONNECT_TIMEOUT, SQLSTATE_CONNECTION_RATE_EXCEEDED},
+        in_operation,
+        ledger::policy::rate::{PAUSE_LONGEST_US, Pace},
     },
 };
 
@@ -103,8 +106,8 @@ async fn serve_startup(mut socket: TcpStream) {
 #[derive(Clone, Copy, Debug)]
 enum Attempt {
     Connect,
-    /// DSQL refusing a connection, as it does past its connection count
-    /// (SQLSTATE 53300) or connection rate (53400).
+    /// DSQL refusing a connection past its connection rate (SQLSTATE
+    /// 53400).
     Refuse,
     Hang,
 }
@@ -116,7 +119,6 @@ struct ScriptedFactory {
     otherwise: Mutex<Attempt>,
     attempts: AtomicUsize,
     running: Arc<AtomicUsize>,
-    peak: AtomicUsize,
 }
 
 impl ScriptedFactory {
@@ -131,7 +133,6 @@ impl ScriptedFactory {
             otherwise: Mutex::new(otherwise),
             attempts: AtomicUsize::new(0),
             running: Arc::new(AtomicUsize::new(0)),
-            peak: AtomicUsize::new(0),
         })
     }
 
@@ -166,8 +167,7 @@ impl PhysicalConnectionFactory for ScriptedFactory {
             .unwrap()
             .pop_front()
             .unwrap_or(*self.otherwise.lock().unwrap());
-        let running = self.running.fetch_add(1, Ordering::AcqRel) + 1;
-        self.peak.fetch_max(running, Ordering::AcqRel);
+        self.running.fetch_add(1, Ordering::AcqRel);
         let _running = Running(Arc::clone(&self.running));
         match attempt {
             Attempt::Connect => {
@@ -180,31 +180,35 @@ impl PhysicalConnectionFactory for ScriptedFactory {
             }
             Attempt::Refuse => {
                 tokio::time::sleep(CONNECT_LATENCY).await;
-                Err(ConnectionFactoryError::Refused(
-                    "too many connections (SQLSTATE 53300)".to_owned(),
-                ))
+                Err(ConnectionFactoryError::Refused {
+                    sqlstate: SQLSTATE_CONNECTION_RATE_EXCEEDED,
+                    detail: "connection rate exceeded".to_owned(),
+                })
             }
             Attempt::Hang => std::future::pending().await,
         }
     }
 }
 
-fn reservoir_config(target_ready: usize, inflight_limit: usize) -> ReservoirConfig {
+fn reservoir_config(target_ready: usize) -> ReservoirConfig {
     ReservoirConfig {
         target_ready,
-        inflight_limit,
         ..ReservoirConfig::default()
     }
 }
 
 async fn start(factory: &Arc<ScriptedFactory>, config: ReservoirConfig) -> Reservoir {
-    Reservoir::start(
+    Reservoir::start_alone_for_tests(
         config,
         Arc::clone(factory) as Arc<dyn PhysicalConnectionFactory>,
-        Arc::new(DistributedTokenBucket::local_for_tests(1_000.0, 1_000)),
     )
     .await
     .unwrap()
+}
+
+/// The time one connection costs at the ledger's first level, 90 a second.
+fn interval() -> Duration {
+    Duration::from_micros(u64::try_from(Pace::learned(0).interval_us).unwrap())
 }
 
 fn director(config: ReservoirConfig, reservoir: Reservoir) -> DsqlConnectionDirector {
@@ -235,20 +239,24 @@ async fn until(mut condition: impl FnMut() -> bool) -> Duration {
 async fn a_mass_retirement_refills_in_parallel_without_overshoot() {
     let factory = ScriptedFactory::new(fake_connections(40).await, [], Attempt::Connect);
     tokio::time::pause();
-    let reservoir = start(&factory, reservoir_config(16, 8)).await;
+    let reservoir = start(&factory, reservoir_config(16)).await;
     assert_eq!(factory.attempts(), 16);
 
     assert_eq!(reservoir.retire_ready_for_tests(1), 15);
     let refill = until(|| reservoir.ready_count() == 16).await;
 
-    // Eight connects at a time take two rounds; one at a time would take
-    // fifteen. The refiller notices the gap within its idle interval.
+    // The refiller notices the gap within its idle interval. The ledger's
+    // open step lets ten connects go at once, and the other five follow one
+    // interval apart; one at a time would take fifteen connect latencies.
     assert!(
-        refill <= REFILLER_IDLE_INTERVAL + 2 * CONNECT_LATENCY + Duration::from_millis(10),
+        refill
+            <= REFILLER_IDLE_INTERVAL
+                + 5 * interval()
+                + CONNECT_LATENCY
+                + Duration::from_millis(10),
         "{refill:?}"
     );
     assert_eq!(factory.attempts(), 31, "exactly the missing connections");
-    assert!(factory.peak.load(Ordering::Acquire) <= 8);
     assert_eq!(reservoir.live_count(), 16);
 }
 
@@ -261,7 +269,7 @@ async fn a_class_permit_comes_back_only_with_its_connection() {
         Attempt::Hang,
     );
     tokio::time::pause();
-    let config = reservoir_config(5, 2);
+    let config = reservoir_config(5);
     let reservoir = start(&factory, config.clone()).await;
     let director = director(config, reservoir);
     // At this target every class has one permit: take every connection.
@@ -284,7 +292,7 @@ async fn a_burst_within_the_class_budgets_never_finds_the_reservoir_empty() {
     let target = 10;
     let factory = ScriptedFactory::new(fake_connections(target + 4).await, [], Attempt::Connect);
     tokio::time::pause();
-    let config = reservoir_config(target, 4);
+    let config = reservoir_config(target);
     let reservoir = start(&factory, config.clone()).await;
     let director = Arc::new(director(config, reservoir));
 
@@ -317,10 +325,10 @@ async fn a_hung_connect_times_out_and_gives_its_place_back() {
         Attempt::Connect,
     );
     tokio::time::pause();
-    let reservoir = start(&factory, reservoir_config(5, 2)).await;
+    let reservoir = start(&factory, reservoir_config(5)).await;
     assert_eq!(reservoir.retire_ready_for_tests(1), 4);
 
-    // One lane hangs; the other keeps filling. The hung attempt still counts
+    // One connect hangs; the other three fill. The hung attempt still counts
     // toward the target, so the reservoir stops one short of it.
     until(|| reservoir.ready_count() == 4).await;
     assert_eq!(factory.running(), 1);
@@ -332,22 +340,22 @@ async fn a_hung_connect_times_out_and_gives_its_place_back() {
 }
 
 #[tokio::test]
-async fn refused_connects_back_off_and_recover_on_the_first_success() {
+async fn refused_connects_pause_until_a_probe_connects() {
     let factory = ScriptedFactory::new(fake_connections(12).await, [], Attempt::Connect);
     tokio::time::pause();
-    let reservoir = start(&factory, reservoir_config(5, 8)).await;
+    let reservoir = start(&factory, reservoir_config(5)).await;
     factory.set_otherwise(Attempt::Refuse);
     assert_eq!(reservoir.retire_ready_for_tests(1), 4);
 
     let before = factory.attempts();
     tokio::time::sleep(Duration::from_secs(60)).await;
-    let refused = factory.attempts() - before;
-    // A fixed 250 ms retry would make about two hundred attempts in a minute;
-    // doubling delays capped at ten seconds make a few dozen at most.
-    assert!(
-        (6..=24).contains(&refused),
-        "{refused} attempts in a minute"
-    );
+    // The four free places are each refused once, and the first refusal
+    // pauses new connects. From then on only the probe at the end of each
+    // pause connects; each refused probe doubles the next pause. The pauses
+    // of 1, 2, 4, 8 and 16 seconds end within the minute; the one of 30 that
+    // follows does not. A fixed retry every 250 ms would have made about two
+    // hundred attempts.
+    assert_eq!(factory.attempts() - before, 4 + 5);
     assert_eq!(
         reservoir.live_count(),
         reservoir.ready_count() + factory.running(),
@@ -355,10 +363,19 @@ async fn refused_connects_back_off_and_recover_on_the_first_success() {
     );
 
     factory.set_otherwise(Attempt::Connect);
+    let before = factory.attempts();
     let recovered = until(|| reservoir.ready_count() == 5).await;
+    // The pause under way ends, its probe connects, and the other three
+    // follow at the level the refusals lowered the rate to.
     assert!(
-        recovered <= REFILLER_MAX_BACKOFF + 3 * CONNECT_LATENCY + REFILLER_IDLE_INTERVAL,
+        recovered
+            <= Duration::from_micros(PAUSE_LONGEST_US.unsigned_abs()) + Duration::from_secs(5),
         "{recovered:?}"
+    );
+    assert_eq!(
+        factory.attempts() - before,
+        4,
+        "nothing is refused once the probe has connected"
     );
 }
 
@@ -366,7 +383,7 @@ async fn refused_connects_back_off_and_recover_on_the_first_success() {
 async fn a_connection_an_operation_broke_is_retired_and_replaced() {
     let factory = ScriptedFactory::new(fake_connections(8).await, [], Attempt::Connect);
     tokio::time::pause();
-    let config = reservoir_config(5, 2);
+    let config = reservoir_config(5);
     let reservoir = start(&factory, config.clone()).await;
     let director = director(config, reservoir);
 
@@ -389,7 +406,7 @@ async fn a_connection_an_operation_broke_is_retired_and_replaced() {
 async fn checkout_skips_a_connection_flagged_after_its_return() {
     let factory = ScriptedFactory::new(fake_connections(8).await, [], Attempt::Connect);
     tokio::time::pause();
-    let reservoir = start(&factory, reservoir_config(5, 2)).await;
+    let reservoir = start(&factory, reservoir_config(5)).await;
     let entry = reservoir.checkout().await.unwrap();
     let flag = entry.broken.clone();
     reservoir
@@ -420,7 +437,7 @@ async fn checkout_skips_a_connection_flagged_after_its_return() {
 async fn a_checkout_that_finds_the_reservoir_empty_takes_the_connection_the_refiller_creates() {
     let factory = ScriptedFactory::new(fake_connections(6).await, [], Attempt::Connect);
     tokio::time::pause();
-    let reservoir = start(&factory, reservoir_config(5, 2)).await;
+    let reservoir = start(&factory, reservoir_config(5)).await;
     let mut held = Vec::new();
     for _ in 0..5 {
         held.push(reservoir.checkout().await.unwrap());
@@ -453,7 +470,7 @@ async fn a_checkout_that_finds_the_reservoir_empty_takes_the_connection_the_refi
 async fn a_lowered_target_retires_idle_connections_now_and_the_rest_as_they_return() {
     let factory = ScriptedFactory::new(fake_connections(12).await, [], Attempt::Connect);
     tokio::time::pause();
-    let config = reservoir_config(10, 4);
+    let config = reservoir_config(10);
     let reservoir = start(&factory, config.clone()).await;
     let director = director(config, reservoir);
     // At a target of ten: control 1, commit 3, read 2, projection 1 and
@@ -542,7 +559,7 @@ proptest! {
             let mut connections = fake_connections(ready + arrivals.len()).await;
             tokio::time::pause();
             let (reservoir, ready_tx) =
-                Reservoir::idle_with_ready_sender(reservoir_config(MIN_TARGET, 1));
+                Reservoir::idle_with_ready_sender(reservoir_config(MIN_TARGET));
             for index in 0..ready {
                 let entry = ready_entry(connections.pop().unwrap(), &reservoir);
                 if index == 0 && broken_first {

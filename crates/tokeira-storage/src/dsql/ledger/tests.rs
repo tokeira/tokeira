@@ -1,0 +1,452 @@
+//! `Ledger` over `InProcessLedgerStore`, on paused time.
+
+use std::{
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use tokio::time::{Instant, sleep};
+use tracing::{
+    Event, Level, Subscriber,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+use super::{
+    Ledger, LimitSource, NodeUse, Priority, Refusal, Withheld,
+    clock::{VirtualWallClock, WallClock},
+    item::{Effect, Update},
+    policy::{
+        count::{CountField, EntryUpdate, Sweep},
+        rate::{RateField, RateItem},
+    },
+    store::{InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot, Written},
+};
+use crate::dsql::quota::{QuotaReadError, QuotaReader};
+
+const T0: i64 = 1_800_000_000_000_000;
+const ENDPOINT: &str = "cluster.dsql.example.on.aws";
+/// One connection's cost at level 0, 90 a second.
+const INTERVAL_US: i64 = 11_111;
+
+/// Past the next `count` refreshes of a small fleet, which come once a
+/// second: a millisecond past, so a refresh due at the same instant has run.
+async fn after_refreshes(count: u64) {
+    sleep(Duration::from_secs(count) + Duration::from_millis(1)).await;
+}
+
+#[derive(Debug)]
+struct FixedQuota(Option<(u32, LimitSource)>);
+
+#[async_trait]
+impl QuotaReader for FixedQuota {
+    async fn read(&self, _: &str) -> Result<(u32, LimitSource), QuotaReadError> {
+        self.0.ok_or_else(|| QuotaReadError::Call {
+            scope: "account",
+            reason: "access denied".to_owned(),
+        })
+    }
+}
+
+fn clock() -> Arc<dyn WallClock> {
+    Arc::new(VirtualWallClock::at(T0))
+}
+
+async fn start(store: Arc<dyn LedgerStore>, clock: Arc<dyn WallClock>) -> Ledger {
+    Ledger::start(
+        ENDPOINT,
+        store,
+        clock,
+        Arc::new(FixedQuota(Some((10_000, LimitSource::Account)))),
+    )
+    .await
+}
+
+fn usage(held: u32, in_use: u32) -> NodeUse {
+    NodeUse {
+        held,
+        in_use,
+        waiting: 0,
+        peak: in_use,
+    }
+}
+
+/// A store whose rate item another node changes just before each of this
+/// node's first `races` rate updates: alternately one busy and one idle
+/// arrival time, so every condition this node planned from the last answer
+/// fails.
+#[derive(Debug)]
+struct Racing {
+    inner: InProcessLedgerStore,
+    clock: Arc<dyn WallClock>,
+    races: usize,
+    updates: AtomicUsize,
+}
+
+impl Racing {
+    fn new(clock: &Arc<dyn WallClock>, races: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: InProcessLedgerStore::default(),
+            clock: Arc::clone(clock),
+            races,
+            updates: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl LedgerStore for Racing {
+    fn location(&self) -> &str {
+        self.inner.location()
+    }
+
+    async fn read(&self) -> Result<Snapshot, LedgerStoreError> {
+        self.inner.read().await
+    }
+
+    async fn read_rate(&self) -> Result<RateItem, LedgerStoreError> {
+        self.inner.read_rate().await
+    }
+
+    async fn update_rate(
+        &self,
+        update: &Update<RateField>,
+    ) -> Result<Written<RateField>, LedgerStoreError> {
+        let made = self.updates.fetch_add(1, Ordering::AcqRel);
+        if made < self.races {
+            let now = self.clock.now_us();
+            let arrival = if made.is_multiple_of(2) {
+                now + 50_000
+            } else {
+                now - 1_000_000
+            };
+            let other = Update::new()
+                .effect(Effect::Set(RateField::Arrival, arrival))
+                .effect(Effect::Set(RateField::LastAdmit, now));
+            self.inner.update_rate(&other).await?;
+        }
+        self.inner.update_rate(update).await
+    }
+
+    async fn update_count(
+        &self,
+        update: &Update<CountField>,
+    ) -> Result<Written<CountField>, LedgerStoreError> {
+        self.inner.update_count(update).await
+    }
+
+    async fn update_entry(&self, change: EntryUpdate) -> Result<bool, LedgerStoreError> {
+        self.inner.update_entry(change).await
+    }
+
+    async fn sweep(&self, sweep: &Sweep) -> Result<bool, LedgerStoreError> {
+        self.inner.sweep(sweep).await
+    }
+}
+
+/// The messages of the warnings logged while it is the default subscriber.
+#[derive(Clone, Debug, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    fn messages(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Warnings {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        if *event.metadata().level() == Level::WARN {
+            let mut message = String::new();
+            event.record(&mut Message(&mut message));
+            self.0.lock().unwrap().push(message);
+        }
+    }
+}
+
+struct Message<'a>(&'a mut String);
+
+impl Visit for Message<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_admission_waits_at_most_its_lead_and_one_booking_per_priority() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    let ledger = start(store.clone(), clock()).await;
+    // Another node has booked the bucket 600 ms ahead.
+    let spent = Update::new()
+        .effect(Effect::Set(RateField::Arrival, T0 + 600_000))
+        .effect(Effect::Set(RateField::LastAdmit, T0))
+        .effect(Effect::Set(RateField::StepAdmitted, 1))
+        .effect(Effect::Set(RateField::StepAt, T0));
+    assert!(store.update_rate(&spent).await.unwrap().applied);
+
+    let started = Instant::now();
+    let (first, second, refill) = tokio::join!(
+        ledger.admit(Priority::Needed),
+        ledger.admit(Priority::Needed),
+        ledger.admit(Priority::Refill)
+    );
+    // A need may book ahead by the whole open burst of 10, nine intervals,
+    // and waits for the rest, within its lead of a second.
+    let waited = started.elapsed();
+    let booked = Duration::from_micros(600_000 - 9 * INTERVAL_US as u64);
+    assert!(
+        waited >= booked && waited <= booked + Duration::from_millis(1),
+        "waited {waited:?} for a booking at {booked:?}"
+    );
+    assert!(waited <= Duration::from_secs(1), "within the lead");
+    first.unwrap().succeeded().await;
+    // The second need waited for the first's booking, then is told to ask
+    // one interval after the booked time, less the timer's rounding.
+    let second = second.unwrap_err();
+    assert_eq!(second.reason, Withheld::Turn);
+    let turn = Duration::from_micros(INTERVAL_US as u64);
+    assert!(second.retry_in <= turn && second.retry_in + Duration::from_millis(1) >= turn);
+    // A refill may book ahead only eight intervals, and waits at most 100 ms,
+    // so it books nothing.
+    let refill = refill.unwrap_err();
+    assert_eq!(refill.reason, Withheld::Spent);
+    assert_eq!(
+        refill.retry_in,
+        Duration::from_micros((600_000 + INTERVAL_US - 8 * INTERVAL_US - 100_000) as u64)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_condition_corrects_the_view_and_is_retried_up_to_four_times() {
+    let clock = clock();
+    let once = Racing::new(&clock, 1);
+    let ledger = start(once.clone(), Arc::clone(&clock)).await;
+    ledger
+        .admit(Priority::Refill)
+        .await
+        .unwrap()
+        .succeeded()
+        .await;
+    assert_eq!(
+        once.updates.load(Ordering::Acquire),
+        2,
+        "the failed condition's item is the next attempt's view"
+    );
+
+    let always = Racing::new(&clock, usize::MAX);
+    let ledger = start(always.clone(), Arc::clone(&clock)).await;
+    let contended = ledger.admit(Priority::Refill).await.unwrap_err();
+    assert_eq!(contended.reason, Withheld::Contended);
+    assert_eq!(always.updates.load(Ordering::Acquire), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probes_result_reaches_the_ledger_through_its_admission() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    let ledger = start(store.clone(), clock()).await;
+    let other = start(store.clone(), clock()).await;
+    let mut view = ledger.view();
+
+    ledger
+        .admit(Priority::Needed)
+        .await
+        .unwrap()
+        .refused(Refusal::Rate, 0)
+        .await;
+    assert!(
+        view.borrow_and_update().paused_until.is_some(),
+        "a change is published at once"
+    );
+    let paused = ledger.admit(Priority::Needed).await.unwrap_err();
+    assert_eq!(paused.reason, Withheld::Paused);
+    assert_eq!(paused.retry_in, Duration::from_secs(1));
+
+    // The pause ends: the next connect is the probe, and no one else books
+    // while it is in flight.
+    sleep(paused.retry_in).await;
+    let probe = ledger.admit(Priority::Needed).await.unwrap();
+    assert!(probe.is_probe());
+    assert_eq!(
+        other.admit(Priority::Needed).await.unwrap_err().reason,
+        Withheld::Probing
+    );
+
+    // Refused: the next pause is twice as long.
+    probe.refused(Refusal::Rate, 0).await;
+    let paused = other.admit(Priority::Needed).await.unwrap_err();
+    assert_eq!(paused.reason, Withheld::Paused);
+    assert_eq!(paused.retry_in, Duration::from_secs(2));
+
+    // Dropped unanswered: freed at once, without doubling.
+    sleep(paused.retry_in).await;
+    drop(other.admit(Priority::Needed).await.unwrap());
+    sleep(Duration::from_millis(1)).await;
+    let probe = ledger.admit(Priority::Needed).await.unwrap();
+    assert!(
+        probe.is_probe(),
+        "the dropped probe passed to the next node that asked"
+    );
+
+    // Connected: the pause ends, and connects book again.
+    probe.succeeded().await;
+    assert!(view.borrow_and_update().paused_until.is_none());
+    let booked = other.admit(Priority::Needed).await.unwrap();
+    assert!(!booked.is_probe());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_waiting_on_a_probe_asks_again_by_its_next_refresh() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    let ledger = start(store.clone(), clock()).await;
+    let other = start(store.clone(), clock()).await;
+    ledger
+        .admit(Priority::Needed)
+        .await
+        .unwrap()
+        .refused(Refusal::Rate, 0)
+        .await;
+    sleep(Duration::from_secs(1)).await;
+    let probe = ledger.admit(Priority::Needed).await.unwrap();
+    assert!(probe.is_probe());
+
+    // The probe may hold everyone for five seconds, but two nodes refresh
+    // once a second, and so ask again within one.
+    for node in [&ledger, &other] {
+        let waiting = node.admit(Priority::Needed).await.unwrap_err();
+        assert_eq!(waiting.reason, Withheld::Probing);
+        assert_eq!(waiting.retry_in, Duration::from_secs(1));
+    }
+
+    probe.succeeded().await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        !other.admit(Priority::Needed).await.unwrap().is_probe(),
+        "the next ask after the probe connected books"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn out_of_reach_a_node_keeps_to_its_share_and_charges_the_fleet_on_return() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    let ledger = start(store.clone(), clock()).await;
+    let mut view = ledger.view();
+    let allocation = view.borrow().allocation;
+    assert_eq!(
+        allocation, 9_000,
+        "a lone node is allocated the whole ceiling"
+    );
+
+    store.set_failing(true);
+    let opened = 3;
+    for _ in 0..opened {
+        ledger
+            .admit(Priority::Refill)
+            .await
+            .unwrap()
+            .succeeded()
+            .await;
+    }
+    assert!(!view.borrow_and_update().reachable);
+    ledger.report_use(usage(allocation, 1));
+    assert_eq!(
+        ledger.admit(Priority::Needed).await.unwrap_err().reason,
+        Withheld::Full,
+        "out of reach, a node holds at most its last allocation"
+    );
+
+    store.set_failing(false);
+    after_refreshes(1).await;
+    assert!(
+        view.borrow_and_update().reachable,
+        "the store's return ends it"
+    );
+    let charged = store.read_rate().await.unwrap();
+    assert!(
+        charged.get(RateField::Arrival) >= T0 + 1_000_000 + opened * INTERVAL_US - INTERVAL_US,
+        "the fleet's pace counts what the node opened meanwhile"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_never_read_the_store_opens_nothing_and_warns_once() {
+    let warnings = Warnings::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let store = Arc::new(InProcessLedgerStore::default());
+    store.set_failing(true);
+    let ledger = start(store.clone(), clock()).await;
+    for _ in 0..3 {
+        let refused = ledger.admit(Priority::Needed).await.unwrap_err();
+        assert_eq!(refused.reason, Withheld::Unread);
+        sleep(refused.retry_in).await;
+    }
+    let messages = warnings.messages();
+    let unread: Vec<_> = messages
+        .iter()
+        .filter(|message| message.contains("has not answered this node yet"))
+        .collect();
+    assert_eq!(unread.len(), 1, "{messages:?}");
+    assert!(
+        unread[0].contains("this process"),
+        "names where the ledger is"
+    );
+    assert_eq!(ledger.view().borrow().allocation, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_view_follows_every_refresh_and_allocation_moves_to_a_new_nodes_fair_share() {
+    let store = Arc::new(InProcessLedgerStore::default());
+    let first = start(store.clone(), clock()).await;
+    let mut view = first.view();
+    {
+        let seen = view.borrow_and_update();
+        assert_eq!(
+            (seen.limit, seen.limit_source),
+            (10_000, LimitSource::Account)
+        );
+        assert_eq!(
+            (seen.ceiling, seen.nodes, seen.fair_share),
+            (9_000, 1, 9_000)
+        );
+        assert_eq!(seen.allocation, 9_000);
+        assert_eq!((seen.learned_rate, seen.learned_burst), (90.0, 900));
+        assert!(seen.reachable);
+    }
+    first.report_use(usage(20, 5));
+
+    // A second node finds nothing unallocated, and says so on the count item.
+    let second = start(store.clone(), clock()).await;
+    assert_eq!(second.view().borrow().allocation, 0);
+
+    // The first node's next refresh sees it and offers back what it does not
+    // use above its new fair share; the one after releases it, and the second
+    // node allocates its fair share.
+    after_refreshes(3).await;
+    assert_eq!(view.borrow().nodes, 2);
+    assert_eq!(view.borrow().fair_share, 4_500);
+    assert_eq!(view.borrow().allocation, 4_500);
+    assert_eq!(second.view().borrow().allocation, 4_500);
+    let count = store.read().await.unwrap().count;
+    assert_eq!(count.get(CountField::Unallocated), 0);
+
+    // Leaving releases the second node's allocation at once.
+    second.leave().await;
+    assert_eq!(
+        store
+            .read()
+            .await
+            .unwrap()
+            .count
+            .get(CountField::Unallocated),
+        4_500
+    );
+    after_refreshes(1).await;
+    assert_eq!(view.borrow().nodes, 1);
+}

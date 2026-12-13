@@ -2,6 +2,12 @@
 
 All notable user-facing changes to this project are documented here.
 
+## 0.9.1 on 2026-12-13
+
+### Fixed
+
+* Schedule, Worker Deployment and task-queue configuration calls are now authorized against their namespace before they act, over gRPC and the HTTP API, as in v1.31.0.
+
 ## 0.9.0 on 2026-12-06
 
 ### Added

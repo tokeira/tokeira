@@ -428,13 +428,14 @@ cargo nextest run -p tokeira-storage --features dsql-integration --locked --prof
   --test-threads 1 --no-capture --test dsql_reservoir_live
 ```
 
-The arrival-time bucket's DynamoDB tests run against the same table when
-`TOKEIRA_DSQL_TEST_RATE_LIMITER_TABLE` and `TOKEIRA_DSQL_TEST_REGION` are set, or against
-DynamoDB Local when `TOKEIRA_DYNAMODB_LOCAL_ENDPOINT` names one, and return early otherwise:
+The connection ledger's store cases run against DynamoDB under `dsql-integration`: against
+the same table when `TOKEIRA_DSQL_TEST_RATE_LIMITER_TABLE` and `TOKEIRA_DSQL_TEST_REGION`
+are set, or against DynamoDB Local when `TOKEIRA_DYNAMODB_LOCAL_ENDPOINT` names one, and
+they return early otherwise. Each case writes items of its own:
 
 ```bash
-cargo nextest run -p tokeira-storage --features dsql --locked \
-  -E 'test(/distributed_bucket::tests::dynamodb::/)'
+cargo nextest run -p tokeira-storage --features dsql-integration --locked \
+  -E 'test(/ledger::store_tests::dynamodb::/)'
 ```
 
 ## Schema-bootstrap recovery

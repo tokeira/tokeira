@@ -1,0 +1,5 @@
+kind: changed
+body: The DSQL rate limiter table now also needs dynamodb:GetItem and dynamodb:BatchGetItem, and a node that has never read it starts, opens no connections and warns.
+time: 2026-12-11T18:42:42.000000+00:00
+custom:
+    Slice: ccf80880-c385-4721-984d-082bf730b18d

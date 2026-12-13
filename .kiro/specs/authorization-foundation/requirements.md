@@ -376,7 +376,24 @@ client error handling and retry classification behave identically.
      delegate to the begin-guarded domain layer) — calling `begin` with their per-RPC actions
      (classification per `metadata.go:91-98 @ v1.31.0`);
    - AdminService `DescribeMutableState` (`crates/tokeira-edge/src/grpc/admin_service.rs:39-77`)
-     calling `begin` under the cluster/Admin blanket.
+     calling `begin` under the cluster/Admin blanket;
+   - the twenty-two WorkflowService calls that act on a namespace's schedules, Worker
+     Deployments or task-queue configuration straight from the gRPC adapter
+     (`crates/tokeira-edge/src/grpc/workflow_service.rs`), reached over both gRPC and the HTTP
+     API: the eight Schedule calls (`CreateSchedule`, `DescribeSchedule`, `UpdateSchedule`,
+     `PatchSchedule`, `ListScheduleMatchingTimes`, `DeleteSchedule`, `ListSchedules`,
+     `CountSchedules`), the thirteen Worker Deployment calls (`CreateWorkerDeployment`,
+     `DescribeWorkerDeployment`, `ListWorkerDeployments`, `DeleteWorkerDeployment`,
+     `SetWorkerDeploymentCurrentVersion`, `SetWorkerDeploymentRampingVersion`,
+     `SetWorkerDeploymentManager`, `CreateWorkerDeploymentVersion`,
+     `DescribeWorkerDeploymentVersion`, `DeleteWorkerDeploymentVersion`,
+     `UpdateWorkerDeploymentVersionMetadata`, `UpdateWorkerDeploymentVersionComputeConfig`,
+     `ValidateWorkerDeploymentVersionComputeConfig`) and `UpdateTaskQueueConfig`. Each SHALL call
+     `begin` with its own per-RPC action, so the authorizer sees the call's own API name, before
+     the call validates its request or reads or writes anything (classification per
+     `metadata.go:125-175 @ v1.31.0`). An empty namespace on these calls is refused only after
+     authorization, with `INVALID_ARGUMENT` `Namespace not set on request.`
+     (`common/rpc/interceptor/namespace_validator.go:306-311 @ v1.31.0`).
    The Nexus completion callback listener keeps its token-based auth (out of scope here; owned
    by the Nexus specs).
 5. THE authorization metrics SHALL be emitted: an authorization latency timer on every call, a

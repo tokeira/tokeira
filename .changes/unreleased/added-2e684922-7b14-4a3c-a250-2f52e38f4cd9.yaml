@@ -1,0 +1,5 @@
+kind: added
+body: The engine reads the cluster's DSQL connection quota from Service Quotas, which needs servicequotas:GetServiceQuota, and assumes 10,000 until a read succeeds.
+time: 2026-12-11T18:42:42.000000+00:00
+custom:
+    Slice: 2e684922-7b14-4a3c-a250-2f52e38f4cd9

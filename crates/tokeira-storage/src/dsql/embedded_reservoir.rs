@@ -2,20 +2,22 @@
 //!
 //! This reservoir is intentionally separate from the established distributed
 //! `tokeirad` reservoir. It owns a deliberately small set of physical
-//! `PgConnection`s, bounds parallel creation through process-local admission,
-//! and provides deadline-aware warmup and shutdown without DynamoDB.
+//! `PgConnection`s within a process-local slot budget, books every connect
+//! from a ledger of its own in memory (the engine owns its cluster), and
+//! provides deadline-aware warmup and shutdown without DynamoDB.
 
 use std::{
     error::Error as StdError,
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration as StdDuration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use async_trait::async_trait;
 use sqlx::PgConnection;
 use tokeira_observability::OutcomeLabel;
 use tokio::{
@@ -30,13 +32,133 @@ use crate::metrics;
 // token, which DSQL checks only when a connection opens.
 pub(crate) use super::reservoir::{GUARD_WINDOW, assign_lifetime};
 use super::{
-    PhysicalConnectionFactory, ReservoirConfig,
-    connection_coordinator::EmbeddedConnectionCoordinator,
-    connection_factory::create_within_timeout, operation::BrokenFlag,
+    MIN_TARGET, PhysicalConnectionFactory, ReservoirConfig,
+    connection_factory::create_within_timeout,
+    ledger::{Ledger, PROBE_TIMEOUT, Priority},
+    operation::BrokenFlag,
 };
 pub(crate) const SCAN_INTERVAL: StdDuration = StdDuration::from_secs(1);
 pub(crate) const REFILLER_IDLE_INTERVAL: StdDuration = StdDuration::from_millis(100);
-pub(crate) const REFILLER_ERROR_BACKOFF: StdDuration = StdDuration::from_millis(250);
+/// The shortest wait before a refiller asks the ledger again after it booked
+/// nothing.
+const LEAST_RETRY: StdDuration = StdDuration::from_millis(1);
+
+/// The embedded pool's slot budget: the physical connections it may hold.
+///
+/// Callers must acquire a slot before booking a connect, and must release
+/// exactly one slot on every path that discards or fails to create the
+/// corresponding connection.
+#[async_trait]
+pub(crate) trait EmbeddedSlots: fmt::Debug + Send + Sync {
+    /// Validate the slot budget before reservoir warmup.
+    async fn validate(&self) -> Result<()>;
+
+    /// Reserve capacity for one physical connection.
+    async fn acquire_slot(&self) -> Result<()>;
+
+    /// Release capacity for exactly one retired or failed connection.
+    fn release_slot(&self);
+
+    /// Number of physical slots currently charged.
+    fn used_slots(&self) -> usize;
+
+    /// Stop new reservations and verify that every slot was released.
+    async fn shutdown(&self) -> Result<()>;
+}
+
+/// The slot budget of one exclusive embedded engine process.
+#[derive(Debug)]
+pub(crate) struct ProcessLocalSlots {
+    max_slots: usize,
+    used_slots: AtomicUsize,
+    slot_changed: Notify,
+    closed: AtomicBool,
+}
+
+impl ProcessLocalSlots {
+    pub(crate) fn new(max_slots: usize) -> Result<Self> {
+        if max_slots == 0 {
+            bail!("process-local DSQL max_slots must be greater than zero");
+        }
+        Ok(Self {
+            max_slots,
+            used_slots: AtomicUsize::new(0),
+            slot_changed: Notify::new(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn try_acquire_slot(&self) -> Result<bool> {
+        if self.closed.load(Ordering::Acquire) {
+            bail!("process-local DSQL slot budget is closed");
+        }
+        let mut used = self.used_slots.load(Ordering::Acquire);
+        while used < self.max_slots {
+            match self.used_slots.compare_exchange(
+                used,
+                used + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(true),
+                Err(actual) => used = actual,
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl EmbeddedSlots for ProcessLocalSlots {
+    async fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn acquire_slot(&self) -> Result<()> {
+        loop {
+            let notified = self.slot_changed.notified();
+            if self.try_acquire_slot()? {
+                return Ok(());
+            }
+            notified.await;
+        }
+    }
+
+    fn release_slot(&self) {
+        let mut used = self.used_slots.load(Ordering::Acquire);
+        while used > 0 {
+            match self.used_slots.compare_exchange(
+                used,
+                used - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.slot_changed.notify_one();
+                    return;
+                }
+                Err(actual) => used = actual,
+            }
+        }
+        tracing::warn!("ignored unmatched process-local DSQL slot release");
+    }
+
+    fn used_slots(&self) -> usize {
+        self.used_slots.load(Ordering::Acquire)
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
+        self.slot_changed.notify_waiters();
+        if self.used_slots() != 0 {
+            bail!(
+                "process-local DSQL slot budget closed with {} physical slots still in use",
+                self.used_slots()
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Caller-owned monotonic deadline for embedded reservoir warmup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,25 +207,23 @@ pub(crate) struct ReturnedConnection {
 
 #[derive(Debug)]
 struct PendingSlotCharge {
-    coordinator: Option<Arc<dyn EmbeddedConnectionCoordinator>>,
+    slots: Option<Arc<dyn EmbeddedSlots>>,
 }
 
 impl PendingSlotCharge {
-    fn new(coordinator: Arc<dyn EmbeddedConnectionCoordinator>) -> Self {
-        Self {
-            coordinator: Some(coordinator),
-        }
+    fn new(slots: Arc<dyn EmbeddedSlots>) -> Self {
+        Self { slots: Some(slots) }
     }
 
     fn transfer_to_connection(mut self) {
-        self.coordinator.take();
+        self.slots.take();
     }
 }
 
 impl Drop for PendingSlotCharge {
     fn drop(&mut self) {
-        if let Some(coordinator) = self.coordinator.take() {
-            coordinator.release_slot();
+        if let Some(slots) = self.slots.take() {
+            slots.release_slot();
         }
     }
 }
@@ -127,7 +247,10 @@ impl StdError for ReservoirError {}
 pub(crate) struct EmbeddedReservoir {
     ready: async_channel::Receiver<ReservoirEntry>,
     return_tx: Mutex<Option<mpsc::UnboundedSender<ReturnedConnection>>>,
-    coordinator: Arc<dyn EmbeddedConnectionCoordinator>,
+    slots: Arc<dyn EmbeddedSlots>,
+    ledger: Ledger,
+    /// Callers waiting in `checkout_wait`, so the refillers book at `Needed`.
+    waiting: Arc<AtomicUsize>,
     ready_changed: Arc<Notify>,
     refiller_handles: Mutex<Vec<JoinHandle<()>>>,
     scanner_handle: Mutex<Option<JoinHandle<()>>>,
@@ -138,21 +261,23 @@ pub(crate) struct EmbeddedReservoir {
 impl EmbeddedReservoir {
     /// Start embedded refillers without exceeding the host startup deadline.
     ///
-    /// Ordering is local in-flight permit, process-local slot, process-local
-    /// rate token, then physical connection. Any failure after slot reservation
+    /// Ordering is local in-flight permit, process-local slot, a booking from
+    /// `ledger`, then physical connection. Any failure after slot reservation
     /// releases that reservation exactly once.
     pub(crate) async fn start_with_deadline(
         config: ReservoirConfig,
         factory: Arc<dyn PhysicalConnectionFactory>,
-        coordinator: Arc<dyn EmbeddedConnectionCoordinator>,
+        slots: Arc<dyn EmbeddedSlots>,
+        ledger: Ledger,
         deadline: Instant,
     ) -> Result<Self> {
         config.validate()?;
-        coordinator.validate().await?;
+        slots.validate().await?;
         let (ready_tx, ready) = async_channel::bounded(config.target_ready);
         let (return_tx, return_rx) = mpsc::unbounded_channel();
         let inflight = Arc::new(Semaphore::new(config.inflight_limit));
         let target_ready = Arc::new(AtomicUsize::new(config.target_ready));
+        let waiting = Arc::new(AtomicUsize::new(0));
         let ready_changed = Arc::new(Notify::new());
         metrics::set_dsql_reservoir_target_connections(config.target_ready);
         metrics::set_dsql_reservoir_ready_connections(0);
@@ -160,7 +285,11 @@ impl EmbeddedReservoir {
             config.clone(),
             Arc::clone(&factory),
             ready_tx.clone(),
-            Arc::clone(&coordinator),
+            Refilling {
+                slots: Arc::clone(&slots),
+                ledger: ledger.clone(),
+                waiting: Arc::clone(&waiting),
+            },
             Arc::clone(&inflight),
             Arc::clone(&target_ready),
             Arc::clone(&ready_changed),
@@ -169,19 +298,17 @@ impl EmbeddedReservoir {
             config.clone(),
             ready_tx.clone(),
             ready.clone(),
-            Arc::clone(&coordinator),
+            Arc::clone(&slots),
             Arc::clone(&target_ready),
         );
-        let return_processor_handle = spawn_return_processor(
-            config.clone(),
-            ready_tx,
-            return_rx,
-            Arc::clone(&coordinator),
-        );
+        let return_processor_handle =
+            spawn_return_processor(config.clone(), ready_tx, return_rx, Arc::clone(&slots));
         let reservoir = Self {
             ready,
             return_tx: Mutex::new(Some(return_tx)),
-            coordinator,
+            slots,
+            ledger,
+            waiting,
             ready_changed,
             refiller_handles: Mutex::new(refiller_handles),
             scanner_handle: Mutex::new(Some(scanner_handle)),
@@ -225,15 +352,12 @@ impl EmbeddedReservoir {
     /// Wait for a warm connection, returning promptly when shutdown closes admission.
     pub(crate) async fn checkout_wait(&self) -> Result<ReservoirEntry, ReservoirError> {
         loop {
+            let _waiting = self.ready.is_empty().then(|| Waiting::start(&self.waiting));
             match self.ready.recv().await {
                 // An operation that failed on this connection flagged it after
                 // returning it; it never reaches another caller.
                 Ok(entry) if entry.broken.is_set() => {
-                    record_retirement(
-                        self.coordinator.as_ref(),
-                        "broken",
-                        entry.created_at.elapsed(),
-                    );
+                    record_retirement(self.slots.as_ref(), "broken", entry.created_at.elapsed());
                 }
                 Ok(entry) => {
                     metrics::record_dsql_pool_connections_total(self.ready.len());
@@ -253,8 +377,8 @@ impl EmbeddedReservoir {
             .cloned()
     }
 
-    pub(crate) fn coordinator(&self) -> Arc<dyn EmbeddedConnectionCoordinator> {
-        Arc::clone(&self.coordinator)
+    pub(crate) fn slots(&self) -> Arc<dyn EmbeddedSlots> {
+        Arc::clone(&self.slots)
     }
 
     pub(crate) fn ready_count(&self) -> usize {
@@ -282,11 +406,7 @@ impl EmbeddedReservoir {
             sender.take();
         }
         while let Ok(entry) = self.ready.try_recv() {
-            record_retirement(
-                self.coordinator.as_ref(),
-                "shutdown",
-                entry.created_at.elapsed(),
-            );
+            record_retirement(self.slots.as_ref(), "shutdown", entry.created_at.elapsed());
         }
         self.ready_changed.notify_waiters();
         metrics::record_dsql_pool_connections_total(0);
@@ -302,7 +422,8 @@ impl EmbeddedReservoir {
         }
     }
 
-    /// Join closed return processing and relinquish coordinator resources.
+    /// Join closed return processing, check every slot came back and leave
+    /// the ledger.
     pub(crate) async fn finish_shutdown(&self) -> Result<()> {
         let refiller_handles = self
             .refiller_handles
@@ -328,7 +449,8 @@ impl EmbeddedReservoir {
         if let Some(handle) = return_processor_handle {
             let _ = handle.await;
         }
-        self.coordinator.shutdown().await
+        self.ledger.leave().await;
+        self.slots.shutdown().await
     }
 }
 
@@ -351,9 +473,34 @@ impl Drop for EmbeddedReservoir {
             handle.abort();
         }
         while let Ok(entry) = self.ready.try_recv() {
-            self.coordinator.release_slot();
+            self.slots.release_slot();
             drop(entry);
         }
+    }
+}
+
+/// What the refillers book through and count against.
+#[derive(Clone, Debug)]
+struct Refilling {
+    slots: Arc<dyn EmbeddedSlots>,
+    ledger: Ledger,
+    waiting: Arc<AtomicUsize>,
+}
+
+/// Counts one caller waiting for a connection while it lives.
+#[derive(Debug)]
+struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    fn start(waiting: &Arc<AtomicUsize>) -> Self {
+        waiting.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(waiting))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -361,110 +508,153 @@ fn spawn_refillers(
     config: ReservoirConfig,
     factory: Arc<dyn PhysicalConnectionFactory>,
     ready_tx: async_channel::Sender<ReservoirEntry>,
-    coordinator: Arc<dyn EmbeddedConnectionCoordinator>,
+    refilling: Refilling,
     inflight: Arc<Semaphore>,
     target_ready: Arc<AtomicUsize>,
     ready_changed: Arc<Notify>,
 ) -> Vec<JoinHandle<()>> {
     (0..config.inflight_limit)
         .map(|_| {
-            let config = config.clone();
-            let factory = Arc::clone(&factory);
-            let ready_tx = ready_tx.clone();
-            let coordinator = Arc::clone(&coordinator);
-            let inflight = Arc::clone(&inflight);
-            let target_ready = Arc::clone(&target_ready);
-            let ready_changed = Arc::clone(&ready_changed);
-            tokio::spawn(async move {
-        loop {
-            while ready_tx.len() >= target_ready.load(Ordering::Acquire) {
-                tokio::time::sleep(REFILLER_IDLE_INTERVAL).await;
-            }
-            let Ok(_inflight_guard) = inflight.clone().acquire_owned().await else {
-                return;
-            };
-            let Ok(()) = coordinator.acquire_slot().await else {
-                metrics::record_dsql_reservoir_refill_error("slot_unavailable");
-                tokio::time::sleep(StdDuration::from_secs(1)).await;
+            tokio::spawn(refill_one_lane(
+                config.clone(),
+                Arc::clone(&factory),
+                ready_tx.clone(),
+                refilling.clone(),
+                Arc::clone(&inflight),
+                Arc::clone(&target_ready),
+                Arc::clone(&ready_changed),
+            ))
+        })
+        .collect()
+}
+
+/// One refiller lane: one connect at a time, each booked from the ledger.
+///
+/// It books at `Needed` while callers wait or while the pool holds fewer than
+/// its starting connections, one per class, and at `Refill` otherwise. A
+/// refusal from DSQL goes to the ledger, which pauses every connect until one
+/// probe connects; any other failure frees the slot, and the next booking
+/// tries again.
+async fn refill_one_lane(
+    config: ReservoirConfig,
+    factory: Arc<dyn PhysicalConnectionFactory>,
+    ready_tx: async_channel::Sender<ReservoirEntry>,
+    refilling: Refilling,
+    inflight: Arc<Semaphore>,
+    target_ready: Arc<AtomicUsize>,
+    ready_changed: Arc<Notify>,
+) {
+    let Refilling {
+        slots,
+        ledger,
+        waiting,
+    } = refilling;
+    loop {
+        while ready_tx.len() >= target_ready.load(Ordering::Acquire) {
+            tokio::time::sleep(REFILLER_IDLE_INTERVAL).await;
+        }
+        let Ok(_inflight_guard) = Arc::clone(&inflight).acquire_owned().await else {
+            return;
+        };
+        let Ok(()) = slots.acquire_slot().await else {
+            metrics::record_dsql_reservoir_refill_error("slot_unavailable");
+            tokio::time::sleep(StdDuration::from_secs(1)).await;
+            continue;
+        };
+        // Cancellation can land while waiting for a booking, IAM, TCP, or the
+        // ready channel. The pending RAII charge makes every such path release
+        // exactly once; success explicitly transfers the charge to the
+        // physical connection's reservoir entry.
+        let slot_charge = PendingSlotCharge::new(Arc::clone(&slots));
+        let refill_started = Instant::now();
+        // The slot is used before the booking, so it never waits for
+        // a slot while holding a booking of the cluster's rate.
+        let priority = if waiting.load(Ordering::Acquire) > 0 || slots.used_slots() <= MIN_TARGET {
+            Priority::Needed
+        } else {
+            Priority::Refill
+        };
+        let admission = match ledger.admit(priority).await {
+            Ok(admission) => admission,
+            Err(withheld) => {
+                drop(slot_charge);
+                tokio::time::sleep(withheld.retry_in.max(LEAST_RETRY)).await;
                 continue;
-            };
-            // Cancellation can land while waiting for a token, IAM, TCP, or
-            // the ready channel. The pending RAII charge makes every such path
-            // release exactly once; success explicitly transfers the charge
-            // to the physical connection's reservoir entry.
-            let slot_charge = PendingSlotCharge::new(Arc::clone(&coordinator));
-            let refill_started = Instant::now();
-            if let Err(error) = coordinator.acquire_creation_token().await {
-                // A slot is reserved before the global rate token so local
-                // refillers cannot collectively overshoot capacity while
-                // waiting for token-bucket admission.
-                metrics::record_dsql_reservoir_refill_error("rate_limiter");
-                metrics::record_dsql_reservoir_refill_duration(
-                    OutcomeLabel::Failure,
-                    refill_started.elapsed(),
-                );
-                tracing::warn!(error = %error, "failed to acquire embedded DSQL creation token");
-                tokio::time::sleep(REFILLER_ERROR_BACKOFF).await;
-                continue;
             }
-            let create_started = Instant::now();
-            match create_within_timeout(factory.as_ref()).await {
-                Ok(connection) => {
-                    metrics::record_dsql_reservoir_connection_create_duration(
-                        create_started.elapsed(),
-                    );
-                    metrics::record_dsql_pool_connection_created();
-                    let entry = ReservoirEntry {
-                        connection,
-                        created_at: Instant::now(),
-                        max_lifetime: assign_lifetime(&config),
-                        broken: BrokenFlag::default(),
-                    };
-                    if ready_tx.send(entry).await.is_err() {
-                        // Channel closure means shutdown won the race after the
-                        // physical connection was created. Dropping the
-                        // connection must also release its reserved slot.
-                        metrics::record_dsql_reservoir_refill_error("ready_channel_closed");
-                        metrics::record_dsql_reservoir_refill_duration(
-                            OutcomeLabel::Failure,
-                            refill_started.elapsed(),
-                        );
-                        return;
-                    }
-                    slot_charge.transfer_to_connection();
-                    metrics::record_dsql_pool_connections_total(ready_tx.len());
-                    metrics::set_dsql_reservoir_ready_connections(ready_tx.len());
-                    metrics::record_dsql_reservoir_refill_duration(
-                        OutcomeLabel::Success,
-                        refill_started.elapsed(),
-                    );
-                    ready_changed.notify_waiters();
-                }
-                Err(error) => {
-                    metrics::record_dsql_reservoir_connection_create_duration(
-                        create_started.elapsed(),
-                    );
-                    metrics::record_dsql_reservoir_refill_error("factory");
+        };
+        let create_started = Instant::now();
+        let created = if admission.is_probe() {
+            // One hung probe must not hold the pool's connects.
+            tokio::time::timeout(PROBE_TIMEOUT, create_within_timeout(factory.as_ref())).await
+        } else {
+            Ok(create_within_timeout(factory.as_ref()).await)
+        };
+        match created {
+            Ok(Ok(connection)) => {
+                admission.succeeded().await;
+                metrics::record_dsql_reservoir_connection_create_duration(create_started.elapsed());
+                metrics::record_dsql_pool_connection_created();
+                let entry = ReservoirEntry {
+                    connection,
+                    created_at: Instant::now(),
+                    max_lifetime: assign_lifetime(&config),
+                    broken: BrokenFlag::default(),
+                };
+                if ready_tx.send(entry).await.is_err() {
+                    // Channel closure means shutdown won the race after the
+                    // physical connection was created. Dropping the
+                    // connection must also release its reserved slot.
+                    metrics::record_dsql_reservoir_refill_error("ready_channel_closed");
                     metrics::record_dsql_reservoir_refill_duration(
                         OutcomeLabel::Failure,
                         refill_started.elapsed(),
                     );
-                    metrics::record_dsql_connection_error(error.kind());
-                    tracing::warn!(error = %error, "failed to create DSQL connection");
-                    tokio::time::sleep(REFILLER_ERROR_BACKOFF).await;
+                    return;
+                }
+                slot_charge.transfer_to_connection();
+                metrics::record_dsql_pool_connections_total(ready_tx.len());
+                metrics::set_dsql_reservoir_ready_connections(ready_tx.len());
+                metrics::record_dsql_reservoir_refill_duration(
+                    OutcomeLabel::Success,
+                    refill_started.elapsed(),
+                );
+                ready_changed.notify_waiters();
+            }
+            Ok(Err(error)) => {
+                metrics::record_dsql_reservoir_connection_create_duration(create_started.elapsed());
+                metrics::record_dsql_reservoir_refill_error("factory");
+                metrics::record_dsql_reservoir_refill_duration(
+                    OutcomeLabel::Failure,
+                    refill_started.elapsed(),
+                );
+                metrics::record_dsql_connection_error(error.kind());
+                tracing::warn!(error = %error, "failed to create DSQL connection");
+                drop(slot_charge);
+                match error.refusal() {
+                    Some(refusal) => {
+                        let held = slots.used_slots().saturating_sub(1);
+                        admission
+                            .refused(refusal, u32::try_from(held).unwrap_or(u32::MAX))
+                            .await;
+                    }
+                    // A probe dropped unanswered frees the probe.
+                    None => drop(admission),
                 }
             }
+            Err(_elapsed) => {
+                metrics::record_dsql_reservoir_refill_error("probe_timeout");
+                drop(slot_charge);
+                drop(admission);
+            }
         }
-            })
-        })
-        .collect()
+    }
 }
 
 fn spawn_scanner(
     config: ReservoirConfig,
     ready_tx: async_channel::Sender<ReservoirEntry>,
     ready_rx: async_channel::Receiver<ReservoirEntry>,
-    coordinator: Arc<dyn EmbeddedConnectionCoordinator>,
+    slots: Arc<dyn EmbeddedSlots>,
     target_ready: Arc<AtomicUsize>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -480,14 +670,10 @@ fn spawn_scanner(
                     Ok(entry) => {
                         scanned += 1;
                         if entry.broken.is_set() {
-                            record_retirement(
-                                coordinator.as_ref(),
-                                "broken",
-                                entry.created_at.elapsed(),
-                            );
+                            record_retirement(slots.as_ref(), "broken", entry.created_at.elapsed());
                         } else if entry.should_retire(guard_window) {
                             record_retirement(
-                                coordinator.as_ref(),
+                                slots.as_ref(),
                                 "guard_window",
                                 entry.created_at.elapsed(),
                             );
@@ -495,7 +681,7 @@ fn spawn_scanner(
                             // The scanner took a healthy connection out of the
                             // ready queue. If it cannot put it back, it becomes
                             // the owner of the discard and must release the slot.
-                            coordinator.release_slot();
+                            slots.release_slot();
                             metrics::record_dsql_pool_connection_retired("ready_channel_full");
                             metrics::set_dsql_reservoir_ready_connections(ready_tx.len());
                             break;
@@ -514,7 +700,7 @@ fn spawn_return_processor(
     config: ReservoirConfig,
     ready_tx: async_channel::Sender<ReservoirEntry>,
     mut return_rx: mpsc::UnboundedReceiver<ReturnedConnection>,
-    coordinator: Arc<dyn EmbeddedConnectionCoordinator>,
+    slots: Arc<dyn EmbeddedSlots>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let guard_window = duration_or_default(config.guard_window, GUARD_WINDOW);
@@ -529,7 +715,7 @@ fn spawn_return_processor(
                 metrics::record_dsql_reservoir_connection_validate_duration(
                     validate_started.elapsed(),
                 );
-                record_retirement(coordinator.as_ref(), reason, entry.created_at.elapsed());
+                record_retirement(slots.as_ref(), reason, entry.created_at.elapsed());
                 continue;
             }
             metrics::record_dsql_reservoir_connection_validate_duration(validate_started.elapsed());
@@ -537,7 +723,7 @@ fn spawn_return_processor(
             if ready_tx.send(entry).await.is_err() {
                 // The return processor is the last owner when the ready channel
                 // is closed. Retire the connection instead of leaking capacity.
-                coordinator.release_slot();
+                slots.release_slot();
                 metrics::record_dsql_pool_connection_retired("return_channel_closed");
                 continue;
             }
@@ -563,14 +749,10 @@ fn return_retirement_reason(
     }
 }
 
-fn record_retirement(
-    coordinator: &dyn EmbeddedConnectionCoordinator,
-    reason: &'static str,
-    age: StdDuration,
-) {
+fn record_retirement(slots: &dyn EmbeddedSlots, reason: &'static str, age: StdDuration) {
     metrics::record_dsql_reservoir_connection_age(reason, age);
     metrics::record_dsql_pool_connection_retired(reason);
-    coordinator.release_slot();
+    slots.release_slot();
 }
 
 pub(crate) fn within_guard_window(
@@ -619,49 +801,35 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
-    struct RecordingCoordinator {
+    struct RecordingSlots {
         events: Mutex<Vec<&'static str>>,
         used: AtomicUsize,
     }
 
-    impl RecordingCoordinator {
+    impl RecordingSlots {
         fn events(&self) -> Vec<&'static str> {
-            self.events.lock().expect("recording coordinator").clone()
+            self.events.lock().expect("recording slots").clone()
         }
     }
 
     #[async_trait::async_trait]
-    impl EmbeddedConnectionCoordinator for RecordingCoordinator {
+    impl EmbeddedSlots for RecordingSlots {
         async fn validate(&self) -> Result<()> {
             self.events
                 .lock()
-                .expect("recording coordinator")
+                .expect("recording slots")
                 .push("validate");
             Ok(())
         }
 
         async fn acquire_slot(&self) -> Result<()> {
-            self.events
-                .lock()
-                .expect("recording coordinator")
-                .push("slot");
+            self.events.lock().expect("recording slots").push("slot");
             self.used.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
 
-        async fn acquire_creation_token(&self) -> Result<()> {
-            self.events
-                .lock()
-                .expect("recording coordinator")
-                .push("token");
-            Ok(())
-        }
-
         fn release_slot(&self) {
-            self.events
-                .lock()
-                .expect("recording coordinator")
-                .push("release");
+            self.events.lock().expect("recording slots").push("release");
             self.used.fetch_sub(1, Ordering::AcqRel);
         }
 
@@ -672,7 +840,7 @@ mod tests {
         async fn shutdown(&self) -> Result<()> {
             self.events
                 .lock()
-                .expect("recording coordinator")
+                .expect("recording slots")
                 .push("shutdown");
             anyhow::ensure!(self.used_slots() == 0, "slot leak");
             Ok(())
@@ -770,8 +938,8 @@ mod tests {
     #[tokio::test]
     async fn warmup_obeys_expired_caller_deadline_without_retry_sleep() {
         let factory = Arc::new(FailingFactory::default());
-        let coordinator = Arc::new(RecordingCoordinator::default());
-        let coordinator_trait: Arc<dyn EmbeddedConnectionCoordinator> = coordinator.clone();
+        let slots = Arc::new(RecordingSlots::default());
+        let slots_trait: Arc<dyn EmbeddedSlots> = slots.clone();
         let result = EmbeddedReservoir::start_with_deadline(
             ReservoirConfig {
                 target_ready: 1,
@@ -779,15 +947,16 @@ mod tests {
                 ..ReservoirConfig::default()
             },
             factory.clone(),
-            coordinator_trait,
+            slots_trait,
+            Ledger::alone_for_tests("embedded.dsql.test").await,
             Instant::now(),
         )
         .await;
 
         assert!(result.is_err());
         assert_eq!(factory.attempts.load(Ordering::Acquire), 0);
-        assert_eq!(coordinator.used_slots(), 0);
-        assert_eq!(coordinator.events(), vec!["validate", "shutdown"]);
+        assert_eq!(slots.used_slots(), 0);
+        assert_eq!(slots.events(), vec!["validate", "shutdown"]);
     }
 
     // Warm-up checks the deadline on the real clock but waits for it on Tokio's.
@@ -795,26 +964,30 @@ mod tests {
     // that no scheduling stall can reach still ends warm-up promptly, and always
     // after the refiller's first attempt.
     #[tokio::test(start_paused = true)]
-    async fn failed_creation_releases_one_slot_after_rate_admission() {
+    async fn failed_creation_releases_one_slot_after_its_booking() {
         let factory = Arc::new(FailingFactory::default());
-        let coordinator = Arc::new(RecordingCoordinator::default());
-        let coordinator_trait: Arc<dyn EmbeddedConnectionCoordinator> = coordinator.clone();
+        let slots = Arc::new(RecordingSlots::default());
+        let slots_trait: Arc<dyn EmbeddedSlots> = slots.clone();
         let result = EmbeddedReservoir::start_with_deadline(
             ReservoirConfig {
                 target_ready: 1,
                 inflight_limit: 1,
                 ..ReservoirConfig::default()
             },
-            factory,
-            coordinator_trait,
+            factory.clone(),
+            slots_trait,
+            Ledger::alone_for_tests("embedded.dsql.test").await,
             Instant::now() + StdDuration::from_secs(10),
         )
         .await;
 
         assert!(result.is_err());
-        assert_eq!(coordinator.used_slots(), 0);
-        let events = coordinator.events();
-        assert!(events.starts_with(&["validate", "slot", "token", "release"]));
+        assert_eq!(slots.used_slots(), 0);
+        let events = slots.events();
+        assert!(events.starts_with(&["validate", "slot", "release"]));
         assert_eq!(events.last(), Some(&"shutdown"));
+        // A failure that is not a refusal costs the ledger nothing: the lane
+        // books its next connect at the fleet's pace, not after a backoff.
+        assert!(factory.attempts.load(Ordering::Acquire) > 1);
     }
 }

@@ -1,5 +1,6 @@
-//! Real SQLx startup cancellation on a one-slot reservoir. The coordinator
-//! observes retirement without replacing the production return processor.
+//! Real SQLx startup cancellation on a one-slot reservoir. The slots and the
+//! factory observe retirement and creation without replacing the production
+//! return processor.
 
 use std::{
     future::Future,
@@ -22,32 +23,39 @@ use crate::{
     dsql::{
         DatabaseUrlConnectionFactory, DsqlConnectionDirector, DsqlPermit, MigrationRunner,
         ReservoirConfig,
-        connection_coordinator::{
-            EmbeddedConnectionCoordinator, ProcessLocalConnectionCoordinator,
-        },
-        embedded_reservoir::EmbeddedReservoir,
+        connection_factory::{ConnectionFactoryError, PhysicalConnectionFactory},
+        embedded_reservoir::{EmbeddedReservoir, EmbeddedSlots, ProcessLocalSlots},
+        ledger::Ledger,
     },
 };
 
 #[derive(Debug)]
-struct CountedCoordinator {
-    inner: ProcessLocalConnectionCoordinator,
-    creations: AtomicUsize,
+struct CountedFactory {
+    inner: DatabaseUrlConnectionFactory,
+    creations: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl PhysicalConnectionFactory for CountedFactory {
+    async fn create_connection(&self) -> Result<PgConnection, ConnectionFactoryError> {
+        self.creations.fetch_add(1, Ordering::SeqCst);
+        self.inner.create_connection().await
+    }
+}
+
+#[derive(Debug)]
+struct CountedSlots {
+    inner: ProcessLocalSlots,
     releases: AtomicUsize,
 }
 
 #[async_trait]
-impl EmbeddedConnectionCoordinator for CountedCoordinator {
+impl EmbeddedSlots for CountedSlots {
     async fn validate(&self) -> Result<()> {
         self.inner.validate().await
     }
     async fn acquire_slot(&self) -> Result<()> {
         self.inner.acquire_slot().await
-    }
-    async fn acquire_creation_token(&self) -> Result<()> {
-        self.inner.acquire_creation_token().await?;
-        self.creations.fetch_add(1, Ordering::SeqCst);
-        Ok(())
     }
     fn release_slot(&self) {
         self.releases.fetch_add(1, Ordering::SeqCst);
@@ -139,15 +147,19 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
         inflight_limit: 1,
         ..Default::default()
     };
-    let coordinator = Arc::new(CountedCoordinator {
-        inner: ProcessLocalConnectionCoordinator::new(1, 10.0, 1)?,
-        creations: AtomicUsize::new(0),
+    let creations = Arc::new(AtomicUsize::new(0));
+    let coordinator = Arc::new(CountedSlots {
+        inner: ProcessLocalSlots::new(1)?,
         releases: AtomicUsize::new(0),
     });
     let reservoir = EmbeddedReservoir::start_with_deadline(
         config.clone(),
-        Arc::new(DatabaseUrlConnectionFactory::new(url)),
+        Arc::new(CountedFactory {
+            inner: DatabaseUrlConnectionFactory::new(url),
+            creations: Arc::clone(&creations),
+        }),
         coordinator.clone(),
+        Ledger::alone_for_tests("transaction-start-contract").await,
         Instant::now() + Duration::from_secs(30),
     )
     .await?;
@@ -180,7 +192,7 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
             // With one physical slot, this awaited checkout cannot complete
             // until the return processor retires and the refiller replaces it.
             permit = director.acquire(DbClass::Commit).await?;
-            ensure!(coordinator.creations.load(Ordering::SeqCst) == index + 2);
+            ensure!(creations.load(Ordering::SeqCst) == index + 2);
             ensure!(coordinator.releases.load(Ordering::SeqCst) == index + 1);
             ensure!(coordinator.used_slots() == 1);
             let mut write = permit.begin().await?;
@@ -197,7 +209,7 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
         drop(permit);
         let mut permit = director.acquire(DbClass::Read).await?;
         ensure!(
-            coordinator.creations.load(Ordering::SeqCst) == 3,
+            creations.load(Ordering::SeqCst) == 3,
             "healthy return replaced its connection"
         );
         ensure!(coordinator.releases.load(Ordering::SeqCst) == 2);
@@ -210,7 +222,7 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
         );
         drop(permit);
         let permit = director.acquire(DbClass::Read).await?;
-        ensure!(coordinator.creations.load(Ordering::SeqCst) == 4);
+        ensure!(creations.load(Ordering::SeqCst) == 4);
         ensure!(coordinator.releases.load(Ordering::SeqCst) == 3);
         drop(permit);
         Ok::<(), anyhow::Error>(())
@@ -246,7 +258,7 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
     });
     result?;
     ensure!(coordinator.used_slots() == 0);
-    ensure!(coordinator.creations.load(Ordering::SeqCst) == 4);
+    ensure!(creations.load(Ordering::SeqCst) == 4);
     ensure!(
         coordinator.releases.load(Ordering::SeqCst) == 4,
         "physical slots were not released exactly once"

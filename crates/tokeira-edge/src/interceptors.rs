@@ -5,10 +5,8 @@
 //! `None` for cluster-global resources), the [`Action`] it intends, and whether it
 //! is a long poll. `begin` runs the configured interceptor chain (authn → authz),
 //! resolves the namespace, threads a request id, and returns an [`EdgeContext`] the
-//! handler holds for the duration of the call. A handler that does not call `begin`
-//! is unauthorized by construction — this is the single chokepoint, so the
-//! authorization decision is made once, consistently, for the *kind* of user intent
-//! rather than per low-level code path.
+//! handler holds for the duration of the call. Keeping that context through
+//! translation and dispatch binds both to the same caller and namespace.
 //!
 //! [`Action`] names that intent at the API level (e.g. `StartWorkflowExecution`,
 //! `OperatorWrite`), deliberately decoupled from internal implementation detail so
@@ -47,6 +45,10 @@ use crate::{
 pub enum Action {
     GetWorkflowExecutionHistory,
     StartWorkflowExecution,
+    /// Update-with-Start has its own write permission even though its first
+    /// operation supplies the routing key (`common/api/metadata.go:126` and
+    /// `common/rpc/interceptor/routing_key_extractor.go:122-149 @ v1.32.0`).
+    ExecuteMultiOperation,
     SignalWorkflowExecution,
     PollWorkflowTaskQueue,
     RespondWorkflowTaskCompleted,
@@ -89,6 +91,9 @@ pub enum Action {
     QueryWorkflow,
     UpdateWorkflowExecution,
     PollWorkflowExecutionUpdate,
+    /// A client read, including when time skipping is disabled
+    /// (common/api/metadata.go:148 @ v1.32.0).
+    PollWorkflowExecutionTimeSkipping,
     UpdateWorkflowExecutionOptions,
     DescribeNamespace,
     ListNamespaces,
@@ -162,6 +167,7 @@ impl Action {
     pub const ALL: &'static [Self] = &[
         Self::GetWorkflowExecutionHistory,
         Self::StartWorkflowExecution,
+        Self::ExecuteMultiOperation,
         Self::SignalWorkflowExecution,
         Self::PollWorkflowTaskQueue,
         Self::RespondWorkflowTaskCompleted,
@@ -202,6 +208,7 @@ impl Action {
         Self::QueryWorkflow,
         Self::UpdateWorkflowExecution,
         Self::PollWorkflowExecutionUpdate,
+        Self::PollWorkflowExecutionTimeSkipping,
         Self::UpdateWorkflowExecutionOptions,
         Self::DescribeNamespace,
         Self::ListNamespaces,
@@ -271,6 +278,7 @@ impl Action {
         match self {
             Action::GetWorkflowExecutionHistory => "get_workflow_execution_history",
             Action::StartWorkflowExecution => "start_workflow_execution",
+            Action::ExecuteMultiOperation => "execute_multi_operation",
             Action::SignalWorkflowExecution => "signal_workflow_execution",
             Action::PollWorkflowTaskQueue => "poll_workflow_task_queue",
             Action::RespondWorkflowTaskCompleted => "respond_workflow_task_completed",
@@ -311,6 +319,7 @@ impl Action {
             Action::QueryWorkflow => "query_workflow",
             Action::UpdateWorkflowExecution => "update_workflow_execution",
             Action::PollWorkflowExecutionUpdate => "poll_workflow_execution_update",
+            Action::PollWorkflowExecutionTimeSkipping => "poll_workflow_execution_time_skipping",
             Action::UpdateWorkflowExecutionOptions => "update_workflow_execution_options",
             Action::DescribeNamespace => "describe_namespace",
             Action::ListNamespaces => "list_namespaces",
@@ -403,6 +412,7 @@ impl Action {
             }
             Action::GetWorkflowExecutionHistory => "GetWorkflowExecutionHistory",
             Action::StartWorkflowExecution => "StartWorkflowExecution",
+            Action::ExecuteMultiOperation => "ExecuteMultiOperation",
             Action::SignalWorkflowExecution => "SignalWorkflowExecution",
             Action::PollWorkflowTaskQueue => "PollWorkflowTaskQueue",
             Action::RespondWorkflowTaskCompleted => "RespondWorkflowTaskCompleted",
@@ -443,6 +453,7 @@ impl Action {
             Action::QueryWorkflow => "QueryWorkflow",
             Action::UpdateWorkflowExecution => "UpdateWorkflowExecution",
             Action::PollWorkflowExecutionUpdate => "PollWorkflowExecutionUpdate",
+            Action::PollWorkflowExecutionTimeSkipping => "PollWorkflowExecutionTimeSkipping",
             Action::UpdateWorkflowExecutionOptions => "UpdateWorkflowExecutionOptions",
             Action::DescribeNamespace => "DescribeNamespace",
             Action::ListNamespaces => "ListNamespaces",
@@ -562,6 +573,9 @@ impl Action {
                 "StartWorkflowExecution" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution"
                 }
+                "ExecuteMultiOperation" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation"
+                }
                 "SignalWorkflowExecution" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution"
                 }
@@ -671,6 +685,9 @@ impl Action {
                 }
                 "PollWorkflowExecutionUpdate" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionUpdate"
+                }
+                "PollWorkflowExecutionTimeSkipping" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionTimeSkipping"
                 }
                 "UpdateWorkflowExecutionOptions" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecutionOptions"
@@ -815,10 +832,9 @@ impl Action {
         }
     }
 
-    /// The namespace states that accept this call. A call that starts new work
-    /// needs a registered namespace; every other call that reaches the state
-    /// check also accepts a deprecated one, `UpdateNamespace` included
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 359-379 @ v1.31.0`).
+    /// Only the two explicit start methods require a registered namespace.
+    /// `ExecuteMultiOperation` accepts a deprecated one even when it starts a run
+    /// (`common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
     /// The Nexus HTTP dispatch checks the state itself, after it authorizes.
     #[must_use]
     pub const fn allowed_namespace_states(self) -> &'static [NamespaceState] {
@@ -830,7 +846,8 @@ impl Action {
         }
     }
 
-    /// Authorization metadata verified against `common/api/metadata.go @ v1.31.0`.
+    /// Authorization metadata from `common/api/metadata.go:126,148-149 @ v1.32.0`
+    /// for Update-with-Start, the time-skipping poll and batch start.
     pub const fn classification(self) -> CallClassification {
         let (scope, access) = match self {
             Action::HealthRead
@@ -856,6 +873,7 @@ impl Action {
             | Action::CountActivityExecutions
             | Action::QueryWorkflow
             | Action::PollWorkflowExecutionUpdate
+            | Action::PollWorkflowExecutionTimeSkipping
             | Action::DescribeNamespace
             | Action::DescribeTaskQueue
             | Action::ListTaskQueuePartitions
@@ -883,6 +901,7 @@ impl Action {
             | Action::RemoveSearchAttributes
             | Action::DeleteNamespace => (Scope::Namespace, Access::Admin),
             Action::StartWorkflowExecution
+            | Action::ExecuteMultiOperation
             | Action::SignalWorkflowExecution
             | Action::PollWorkflowTaskQueue
             | Action::RespondWorkflowTaskCompleted
@@ -973,6 +992,7 @@ impl Action {
             Self::DescribeNamespace => Some(WorkerOperation::DescribeNamespace),
             Self::GetWorkflowExecutionHistory
             | Self::StartWorkflowExecution
+            | Self::ExecuteMultiOperation
             | Self::SignalWorkflowExecution
             | Self::DescribeWorkflowExecution
             | Self::ListWorkflowExecutions
@@ -999,6 +1019,7 @@ impl Action {
             | Self::QueryWorkflow
             | Self::UpdateWorkflowExecution
             | Self::PollWorkflowExecutionUpdate
+            | Self::PollWorkflowExecutionTimeSkipping
             | Self::UpdateWorkflowExecutionOptions
             | Self::ListNamespaces
             | Self::RegisterNamespace
@@ -1528,11 +1549,8 @@ impl EdgeInterceptors {
         .await
     }
 
-    /// [`Self::begin`] for a call that is authorized as `action` but whose own
-    /// API accepts `allowed` namespace states. `ExecuteMultiOperation` is
-    /// authorized as its start leg, yet v1.31.0 names only the two start calls
-    /// as registered-only, so the composition accepts a deprecated namespace
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
+    /// Like [`Self::begin`] with an explicit set of allowed namespace states.
+    /// Prefer the method's own states when admitting a public RPC.
     pub async fn begin_accepting_states(
         &self,
         headers: &HeaderMap,
@@ -1595,7 +1613,8 @@ impl EdgeInterceptors {
         };
 
         // Authorization deliberately precedes existence resolution so an
-        // unprivileged caller cannot probe namespace names (`interceptor.go @ v1.31.0`).
+        // unprivileged caller cannot probe namespace names
+        // (`common/authorization/interceptor.go:160-184,322-329 @ v1.32.0`).
         let authorization = match worker {
             Some(worker) => {
                 self.authenticator
@@ -1631,7 +1650,6 @@ impl EdgeInterceptors {
         // limit before the name is looked up
         // (`common/rpc/interceptor/namespace_validator.go:110-129`;
         // `service/frontend/workflow_handler.go:451, 6676-6685 @ v1.31.0`).
-        // Tokeira authorizes first, so a denied caller learns nothing here.
         if namespace_name
             .is_some_and(|name| name.len() > crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH)
         {
@@ -2192,8 +2210,23 @@ mod tests {
         );
     }
 
-    /// `common/api/metadata.go:133-140,167-179,189 @ v1.32.0`.
-    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 22] = [
+    /// `common/api/metadata.go:126,133-140,148-149,167-179,189 @ v1.32.0`.
+    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 25] = [
+        (
+            Action::ExecuteMultiOperation,
+            "ExecuteMultiOperation",
+            Access::Write,
+        ),
+        (
+            Action::StartBatchOperation,
+            "StartBatchOperation",
+            Access::Write,
+        ),
+        (
+            Action::PollWorkflowExecutionTimeSkipping,
+            "PollWorkflowExecutionTimeSkipping",
+            Access::ReadOnly,
+        ),
         (Action::CreateSchedule, "CreateSchedule", Access::Write),
         (
             Action::DescribeSchedule,
@@ -2877,12 +2910,11 @@ mod tests {
             "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
         );
 
-        // A call authorized as a start may carry its own API's states.
-        edge.begin_accepting_states(
+        edge.begin(
             &HeaderMap::new(),
             Some("deprecated"),
-            Action::StartWorkflowExecution,
-            NAMESPACE_STATES_DEFAULT,
+            Action::ExecuteMultiOperation,
+            false,
         )
         .await
         .expect("the composition accepts a deprecated namespace");

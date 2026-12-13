@@ -254,6 +254,13 @@ request shape works against Tokeira and the targeted release.
     work only on its own load signals (`.kiro/specs/load-driven-admission/requirements.md`,
     introduction). Example: two terminate batches started one after the other in one
     namespace both start on Tokeira; while the first runs, `1.32.0` refuses the second.
+11. WHEN `StartBatchOperation` is called, THE edge SHALL authorize the method
+    and request namespace, then resolve the namespace and check its state before
+    any batch request check (`service/frontend/fx.go:294-305`,
+    `common/authorization/interceptor.go:160-184`,
+    `common/rpc/interceptor/namespace_validator.go:202-217,315-320 @ v1.32.0`).
+    For example, a batch without a job ID in an unknown namespace yields
+    `PERMISSION_DENIED` for a denied caller and `NOT_FOUND` for an allowed caller.
 
 ### Requirement 3: Describe echoes the selector
 

@@ -7,7 +7,6 @@
 //! orchestration.
 
 use tokeira_kernel::deadline_after;
-use tokeira_proto::workflowservice::execute_multi_operation_request::operation::Operation as MultiOperation;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -37,7 +36,7 @@ use tokeira_chasm_activity::ActivityStatus;
 use tokeira_proto::public::temporal::api::{activity::v1 as activity_v1, worker::v1 as worker_v1};
 
 use crate::{
-    Action, RouteTarget,
+    Action, EdgeContext, RouteTarget,
     chasm_activity::{defaulted_retry_policy, retry_policy_fields},
     grpc::{
         errors::{
@@ -312,19 +311,7 @@ impl WorkflowServiceGrpc {
         Ok(())
     }
 
-    /// Admit a call whose handler acts on the namespace's stores directly, and
-    /// return the admitted namespace's ID.
-    ///
-    /// Call this before handler validation or store access. Temporal authorizes
-    /// the method and namespace before the namespace state check and handler
-    /// (`service/frontend/fx.go:285-305`, `common/authorization/interceptor.go:160-184
-    /// @ v1.32.0`). A denied caller must learn nothing about namespace existence
-    /// or the validity of the schedule, deployment or task queue.
-    ///
-    /// No namespace can be registered without a name, so `begin` reports an
-    /// empty name as unknown. After authorization it must instead yield
-    /// `Namespace not set on request.` for these methods
-    /// (`common/rpc/interceptor/namespace_validator.go:315-320 @ v1.32.0`).
+    /// Handlers that access namespace stores directly need only the admitted ID.
     async fn admit_namespace_call(
         &self,
         headers: &http::HeaderMap,
@@ -332,16 +319,37 @@ impl WorkflowServiceGrpc {
         action: Action,
     ) -> Result<NamespaceId, Status> {
         let context = self
-            .inner
-            .admit_request(headers, Some(namespace), action, false)
+            .admit_namespace_request(headers, namespace, action, false)
+            .await?;
+        Ok(context.namespace_id()?)
+    }
+
+    /// A denial must hide namespace existence, and a namespace error must
+    /// precede even a malformed request. Both interceptors run before the
+    /// handler (`service/frontend/fx.go:294-305`,
+    /// `common/authorization/interceptor.go:160-184`,
+    /// `common/rpc/interceptor/namespace_validator.go:202-217 @ v1.32.0`).
+    ///
+    /// No namespace can be registered without a name, so `begin` reports an
+    /// empty name as unknown. After authorization it must instead yield
+    /// `Namespace not set on request.` for these methods
+    /// (`common/rpc/interceptor/namespace_validator.go:35,315-320 @ v1.32.0`).
+    async fn admit_namespace_request(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        action: Action,
+        is_long_poll: bool,
+    ) -> Result<EdgeContext, Status> {
+        self.inner
+            .admit_request(headers, Some(namespace), action, is_long_poll)
             .await
             .map_err(|error| match error {
                 crate::errors::EdgeError::NamespaceNotFound(name) if name.is_empty() => {
                     Status::invalid_argument("Namespace not set on request.")
                 }
                 other => Status::from(other),
-            })?;
-        Ok(context.namespace_id()?)
+            })
     }
 
     async fn resolve_namespace_id(&self, namespace: &str) -> Result<NamespaceId, Status> {
@@ -579,9 +587,7 @@ pub(super) fn batch_translate_error_status(error: batch::BatchTranslateError) ->
         | batch::BatchTranslateError::InvalidArgument(_) => {
             Status::invalid_argument(error.to_string())
         }
-        batch::BatchTranslateError::AfterNamespace { source, .. } => {
-            proto_conversion_status(source)
-        }
+        batch::BatchTranslateError::Frontend(source) => proto_conversion_status(source),
         batch::BatchTranslateError::Unsupported(_) => Status::invalid_argument(error.to_string()),
     }
 }
@@ -1881,30 +1887,26 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ExecuteMultiOperationRequest>,
     ) -> Result<Response<workflowservice::ExecuteMultiOperationResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        // The outer namespace is checked before either leg. A config can
-        // fail translation before ordinary admission gets to resolve it
-        // (service/frontend/workflow_handler.go:764-783,862-864 @ v1.32.0).
-        let req = request.get_ref();
-        if let Some(MultiOperation::StartWorkflow(start)) =
-            req.operations.first().and_then(|op| op.operation.as_ref())
-            && start.time_skipping_config.is_some()
-        {
-            self.resolve_namespace_id(&req.namespace).await?;
-        }
-        // Validate the whole composition BEFORE any runtime call (Req 1 /
-        // Property 1): the `[Start, Update]` shape gate returns a plain
-        // INVALID_ARGUMENT, per-operation failures return the structured
-        // `MultiOperationExecutionFailure` (workflow_handler.go:718-726,
-        // 766-785 @ v1.31.0).
+        let req = request.into_inner();
+        // Policy names the outer call even when a start fails translation.
+        // Its namespace must resolve before either operation can supply a fault
+        // (common/authorization/interceptor.go:160-184 and
+        // service/frontend/workflow_handler.go:764-783,817-839,857-864 @ v1.32.0).
+        let context = self
+            .admit_namespace_request(
+                &headers,
+                &req.namespace,
+                Action::ExecuteMultiOperation,
+                false,
+            )
+            .await?;
         let edge_req = match translate::multi_operation_request_to_edge_with_identities(
-            request.into_inner(),
+            req,
             self.inner.identities().as_ref(),
         ) {
             Ok(edge_req) => edge_req,
-            // The update operation is refused and the start sent search
-            // attributes: v1.31.0 reports both operations' faults, so the
-            // start's attributes are checked before the answer is built
-            // (workflow_handler.go:754-791 @ v1.31.0).
+            // A refused update still needs the start's own fault in the detail
+            // (service/frontend/workflow_handler.go:817-839 @ v1.32.0).
             Err(translate::MultiOperationRequestError::StartUnsettled {
                 namespace,
                 admission,
@@ -1912,7 +1914,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             }) => {
                 let start_fault = self
                     .inner
-                    .multi_operation_start_refusal(&headers, &namespace, (*admission).clone())
+                    .multi_operation_start_refusal_admitted(
+                        &headers,
+                        &namespace,
+                        (*admission).clone(),
+                        context,
+                    )
                     .await?;
                 return Err(translate::multi_operation_request_error_to_status(
                     translate::MultiOperationRequestError::StartUnsettled {
@@ -1935,7 +1942,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let request_id = edge_req.update.request_id.clone();
         match self
             .inner
-            .execute_multi_operation(&headers, edge_req)
+            .execute_multi_operation_admitted(&headers, edge_req, context)
             .await?
         {
             crate::translate::ExecuteMultiOperationOutcome::Completed(edge_resp) => {
@@ -3120,14 +3127,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::StartBatchOperationRequest>,
     ) -> Result<Response<workflowservice::StartBatchOperationResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let translated = batch::start_batch_request_to_edge(request.into_inner());
-        // An unknown namespace wins over the time-skipping gate, but not
-        // over batch validation (service/frontend/workflow_handler.go:5761-5797,5828-5849 @ v1.32.0).
-        if let Err(batch::BatchTranslateError::AfterNamespace { namespace, .. }) = &translated {
-            self.resolve_namespace_id(namespace).await?;
-        }
-        let edge_req = translated.map_err(batch_translate_error_status)?;
-        self.inner.start_batch_operation(&headers, edge_req).await?;
+        let req = request.into_inner();
+        let context = self
+            .admit_namespace_request(&headers, &req.namespace, Action::StartBatchOperation, false)
+            .await?;
+        let edge_req =
+            batch::start_batch_request_to_edge(req).map_err(batch_translate_error_status)?;
+        self.inner
+            .start_batch_operation_admitted(&headers, edge_req, context)
+            .await?;
         Ok(Response::new(
             workflowservice::StartBatchOperationResponse::default(),
         ))
@@ -3886,12 +3894,20 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::PollWorkflowExecutionTimeSkippingRequest>,
     ) -> Result<Response<workflowservice::PollWorkflowExecutionTimeSkippingResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        // The stock gate precedes fast_forward_id validation and any run
-        // lookup (service/frontend/workflow_handler.go:7608-7625 @ v1.32.0).
+        self.admit_namespace_request(
+            &headers,
+            &req.namespace,
+            Action::PollWorkflowExecutionTimeSkipping,
+            true,
+        )
+        .await?;
+        // Once admitted, only execution validation can precede the disabled
+        // response. The handler never reaches fast_forward_id or a run lookup
+        // (service/frontend/workflow_handler.go:7608-7625 @ v1.32.0).
         translate::execution_to_edge(req.workflow_execution.as_ref())
             .map_err(proto_conversion_status)?;
-        self.resolve_namespace_id(&req.namespace).await?;
         Err(Status::unimplemented(translate::TIME_SKIPPING_NOT_ENABLED))
     }
 

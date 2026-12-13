@@ -1,7 +1,6 @@
-//! The schedule, Worker Deployment and task-queue configuration calls are
-//! authorized before namespace lookup and handler validation
+//! Check authorization before namespace lookup and handler validation
 //! (`service/frontend/fx.go:285-305`, `common/authorization/interceptor.go:160-184`,
-//! `common/api/metadata.go:133-140,167-179,189 @ v1.32.0`).
+//! `common/api/metadata.go:126,133-140,148-149,167-179,189 @ v1.32.0`).
 
 use std::sync::{
     Mutex,
@@ -101,6 +100,19 @@ async fn authorized_grpc(
     store: Arc<InMemoryStore>,
     authenticator: Arc<dyn Authenticator>,
 ) -> (WorkflowServiceGrpc, WorkflowService) {
+    let namespaces = Arc::new(InMemoryNamespaceCache::new());
+    namespaces
+        .insert(ResolvedNamespace::default())
+        .await
+        .unwrap();
+    authorized_grpc_with_cache(store, authenticator, namespaces)
+}
+
+fn authorized_grpc_with_cache(
+    store: Arc<InMemoryStore>,
+    authenticator: Arc<dyn Authenticator>,
+    namespaces: Arc<dyn NamespaceCache>,
+) -> (WorkflowServiceGrpc, WorkflowService) {
     let worker_deployments: Arc<dyn WorkerDeploymentRepository> = store.clone();
     let runtime = Arc::new(
         TokeiraRuntime::new(
@@ -112,11 +124,6 @@ async fn authorized_grpc(
         )
         .with_worker_deployment_repository(worker_deployments),
     );
-    let namespaces = Arc::new(InMemoryNamespaceCache::new());
-    namespaces
-        .insert(ResolvedNamespace::default())
-        .await
-        .unwrap();
     let workflow_broker = runtime.broker();
     let runtime_adapter = Arc::new(RuntimeAdapter::new(runtime));
     let service = WorkflowService::new(
@@ -142,6 +149,69 @@ async fn authorized_grpc(
     )
     .with_worker_deployment_runtime(runtime_adapter);
     (WorkflowServiceGrpc::new(service.clone()), service)
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AdmissionProbe {
+    policy: Arc<RecordingAuthorizer>,
+    reads: Mutex<Vec<String>>,
+}
+
+impl AdmissionProbe {
+    pub(super) fn service(self: &Arc<Self>, allow: bool) -> WorkflowServiceGrpc {
+        self.policy
+            .set(if allow { Mode::Allow } else { Mode::Deny });
+        authorized_grpc_with_cache(
+            Arc::new(InMemoryStore::default()),
+            Arc::new(PolicyAuthenticator::new(
+                configured_jwt_issuer(),
+                self.policy.clone(),
+                false,
+            )),
+            self.clone(),
+        )
+        .0
+    }
+
+    pub(super) fn assert_call(&self, method: &str, namespace: &str, allowed: bool) {
+        let api = format!("/temporal.api.workflowservice.v1.WorkflowService/{method}");
+        assert_eq!(self.policy.take(), [(api, Some(namespace.to_owned()))]);
+        let reads = std::mem::take(&mut *self.reads.lock().unwrap());
+        assert_eq!(
+            reads,
+            Vec::from_iter(allowed.then_some(namespace)),
+            "{method}"
+        );
+    }
+}
+
+#[async_trait]
+impl NamespaceCache for AdmissionProbe {
+    async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        assert_eq!(
+            self.policy.calls.lock().unwrap().len(),
+            1,
+            "lookup before authorization"
+        );
+        self.reads.lock().unwrap().push(name.to_owned());
+        Ok(match name {
+            NAMESPACE => Some(ResolvedNamespace::default()),
+            "deleted" => Some(ResolvedNamespace {
+                name: name.into(),
+                state: tokeira_storage::NamespaceState::Deleted,
+                ..ResolvedNamespace::default()
+            }),
+            _ => None,
+        })
+    }
+
+    async fn list_all(&self) -> Result<Vec<ResolvedNamespace>> {
+        panic!("admission must look up the requested name")
+    }
+
+    async fn insert(&self, _: ResolvedNamespace) -> Result<()> {
+        panic!("admission must leave the namespace unchanged")
+    }
 }
 
 /// Everything the 22 calls can write, read back past the gRPC surface.

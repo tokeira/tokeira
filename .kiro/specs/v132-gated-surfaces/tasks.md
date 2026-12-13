@@ -1,8 +1,8 @@
 # Implementation Plan
 
-Groups A–C land as three PRs on `compat/temporal-1.32` after this spec is approved,
-in order. Every task cites the requirement it implements, and every design property
-has a required property-based test task. Corpus checkpoints run the named suites on
+Admission depends only on the time-skipping handlers. Every task cites the
+requirement it implements, and every design property has a required property-based
+test task. Corpus checkpoints run the named suites on
 `tokeira/conformance-v1.32.0` three times against `tokeirad` built with
 `--features conformance`.
 
@@ -50,12 +50,11 @@ has a required property-based test task. Corpus checkpoints run the named suites
       `a_resets_options_operation_is_checked_as_history_checks_it` and
       `a_batchs_options_operation_reads_the_mask_as_the_call_does` cover the callers.
   - [x] 1.6 `PollWorkflowExecutionTimeSkipping`
-    - Replace the deferred stub: execution checks, namespace resolution, then the
-      refusal. Update `FEATURE_MATRIX`, `grpc_deferred_handlers.rs` and the
-      behaviour-harness RPC table if it asserts the stub text.
+    - Admit the poll before checking the execution and returning the refusal.
+      Record the stock rejection in `FEATURE_MATRIX`.
     - _Requirements: 2.1, 2.2, 2.3, 2.4_
-    - DONE. The poll checks execution and namespace before the stock refusal.
-      `time_skipping_poll_checks_execution_then_namespace_then_gate` checks the RPC.
+    - DONE. The poll checks namespace state before the execution.
+      `time_skipping_poll_checks_namespace_then_execution_then_gate` checks the RPC.
       `time_skipping_poll_records_the_stock_rejection` checks the catalog.
   - [x] 1.7 Propagation stays empty
     - A serializer test that a started, child-initiated and options-updated event
@@ -71,11 +70,11 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - _Requirements: 1.1–1.5, 3.1–3.4_
     - DONE. `time_skipping_refusal_respects_request_order` generates all six calls,
       including both options and reset batches.
-  - [x] 1.9 Property test: Property 2 — the poll answers in three steps
-    - Tag: `// Feature: v132-gated-surfaces, Property 2: the poll answers in three steps`
+  - [x] 1.9 Property test: Property 2 — admission precedes execution and the gate
+    - Tag: `// Feature: v132-gated-surfaces, Property 2: admission precedes execution and the gate`
     - _Requirements: 2.1–2.3_
-    - DONE. `time_skipping_poll_checks_execution_then_namespace_then_gate` varies
-      the execution, namespace and fast-forward ID independently.
+    - DONE. `time_skipping_poll_checks_namespace_then_execution_then_gate` varies
+      the execution, namespace and fast-forward ID under both policy decisions.
   - [x] 1.10 Property test: Property 3 — partial time-skipping masks are refused after versioning faults
     - Tag: `// Feature: v132-gated-surfaces, Property 3: partial time-skipping masks are refused after versioning faults`
     - _Requirements: 4.1–4.4_
@@ -174,3 +173,29 @@ has a required property-based test task. Corpus checkpoints run the named suites
     `TestDispatchCancelToWorkerWithEagerActivity` stay at their Group A and Group B
     outcomes; Ledger rows confirmed.
     - _Requirements: 11.5_
+
+- [x] 4. Admit the poll, batch start and Update-with-Start
+  - [x] 4.1 Authorize each method and check namespace state before handler validation.
+    - _Requirements: 1.2, 2.1–2.3, 3.3_
+    - DONE. Each handler uses the admitted namespace and caller. The composition
+      keeps its own permission and namespace states when routed by the start.
+  - [x] 4.2 Test the admission order for Properties 1 and 2. Exercise existing
+    and unknown namespaces with denied and allowed callers.
+    - _Requirements: 1.2, 1.4, 2.1–2.3, 3.3, 3.4_
+    - DONE. `namespace_admission_precedes_malformed_requests` checks that a
+      denial causes no namespace read and that allowed callers see namespace
+      errors before request errors for all three calls and both batch variants.
+  - [x] 4.3 Checkpoint. Check the edge build with `test-support` and verify the
+    method table, admission tests and behavioural ledger.
+    - _Requirements: 1.2, 2.1–2.3, 3.3_
+    - DONE. The edge build, Clippy, documentation, method table tests,
+      admission tests and `behavioural_ledger_matches_evidence` pass.
+
+## Task Dependency Graph
+
+```mermaid
+graph TD
+    A["1. Time skipping"] --> B["2. Completion pagination, capabilities, worker config"]
+    B --> C["3. Event markers and reported causes"]
+    A --> D["4. Admit the poll, batch start and Update-with-Start"]
+```

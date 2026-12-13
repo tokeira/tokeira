@@ -31,15 +31,11 @@ pub enum BatchTranslateError {
     /// `StartBatchOperation`, the text v1.32.0 answers with.
     #[error("{0}")]
     InvalidArgument(String),
-    /// The frontend resolves the namespace before reporting a disabled
-    /// feature. Carry the name only on that error path.
-    #[error("{source}")]
-    AfterNamespace {
-        /// The namespace to resolve before returning the refusal.
-        namespace: String,
-        /// The frontend status, distinct from per-target faults.
-        source: ProtoConversionError,
-    },
+    /// Preserve the frontend status for a fault that prevents the batch
+    /// from starting, distinct from a fault reported for each target
+    /// (service/frontend/workflow_handler.go:5828-5849 @ v1.32.0).
+    #[error(transparent)]
+    Frontend(#[from] ProtoConversionError),
     #[error("unsupported batch operation field: {0}")]
     Unsupported(&'static str),
 }
@@ -333,10 +329,6 @@ pub fn start_batch_request_to_edge(
         None
     };
 
-    let after_namespace = |source| BatchTranslateError::AfterNamespace {
-        namespace: req.namespace.clone(),
-        source,
-    };
     let (operation_type, operation_params) = match req
         .operation
         .ok_or_else(|| refuse(MISSING_PARAMETERS))?
@@ -390,8 +382,7 @@ pub fn start_batch_request_to_edge(
             let target = reset_target_from_proto(&op)?;
             // Unlike a target's merge fault, a disabled feature prevents
             // the batch itself from starting (service/frontend/workflow_handler.go:5828-5849 @ v1.32.0).
-            refuse_time_skipping(post_reset_time_skipping(&op.post_reset_operations))
-                .map_err(after_namespace)?;
+            refuse_time_skipping(post_reset_time_skipping(&op.post_reset_operations))?;
             // The batcher sends these operations with every workflow's reset,
             // which checks them as a direct reset does, so an operation a
             // reset refuses still starts the batch and fails each workflow's
@@ -449,8 +440,7 @@ pub fn start_batch_request_to_edge(
         ) => {
             let config = op.workflow_execution_options.as_ref()
                 .and_then(|options| options.time_skipping_config.as_ref());
-            refuse_time_skipping(config)
-                .map_err(after_namespace)?;
+            refuse_time_skipping(config)?;
             // The batch validator requires both the options and the mask
             // (service/worker/batcher/workflow.go:246-252 @ v1.32.0).
             // Each item then calls the options update with them

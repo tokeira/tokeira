@@ -3683,10 +3683,30 @@ impl WorkflowService {
         .await
     }
 
+    /// Admit an already translated batch under the same policy as a wire request.
     pub async fn start_batch_operation(
         &self,
         headers: &HeaderMap,
         req: crate::translate::batch::StartBatchOperationRequest,
+    ) -> EdgeResult<()> {
+        let ctx = self
+            .admit_request(
+                headers,
+                Some(&req.namespace),
+                Action::StartBatchOperation,
+                false,
+            )
+            .await?;
+        self.start_batch_operation_admitted(headers, req, ctx).await
+    }
+
+    /// Use the caller admitted before batch translation for attribution and
+    /// dispatch, so policy cannot change between validation and the write.
+    pub(crate) async fn start_batch_operation_admitted(
+        &self,
+        headers: &HeaderMap,
+        req: crate::translate::batch::StartBatchOperationRequest,
+        ctx: EdgeContext,
     ) -> EdgeResult<()> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -3695,15 +3715,6 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let ctx = self
-                    .interceptors
-                    .begin(
-                        headers,
-                        Some(&req.namespace),
-                        Action::StartBatchOperation,
-                        false,
-                    )
-                    .await?;
                 let namespace_id = ctx.namespace_id()?;
                 let identity = if req.operation_params.identity().trim().is_empty() {
                     ctx.claims
@@ -7488,29 +7499,35 @@ impl WorkflowService {
         .map_err(public_start_error)
     }
 
-    /// Execute the composed Update-with-Start: exactly `[Start, Update]`
-    /// against one workflow id (`ExecuteMultiOperation` @ v1.31.0).
-    ///
-    /// Shape and per-operation field validation already happened at the gRPC
-    /// boundary (validate before mutate, Req 1 / Property 1); this mirrors
-    /// [`signal_with_start_workflow_execution`](Self::signal_with_start_workflow_execution)'s
-    /// structure — interceptor begin, local-route check, start translation —
-    /// then delegates path selection to the runtime composition. A
-    /// post-validation leg failure surfaces as
-    /// [`ExecuteMultiOperationOutcome::Failed`] rather than an `EdgeError`
-    /// because the wire shape needs the failing leg's own status *plus* the
-    /// aborted sibling (`MultiOperationExecutionFailure`, Req 4).
-    /// The start operation's own fault in a composition whose update operation
-    /// is already refused: its search attribute fault, or else the fault
-    /// translation found among the checks that follow them. The request is
-    /// admitted as [`Self::execute_multi_operation`] admits it, and nothing is
-    /// written (`convertToHistoryMultiOperationRequest`,
-    /// service/frontend/workflow_handler.go:704-791 @ v1.31.0).
+    /// Check the start's search attributes even if the update failed. The
+    /// caller receives both operations' faults without starting a workflow
+    /// (`service/frontend/workflow_handler.go:817-839 @ v1.32.0`).
     pub async fn multi_operation_start_refusal(
         &self,
         headers: &HeaderMap,
         namespace: &str,
         admission: crate::translate::SearchAttributeAdmission,
+    ) -> EdgeResult<Option<ProtoConversionError>> {
+        let ctx = self
+            .admit_request(
+                headers,
+                Some(namespace),
+                Action::ExecuteMultiOperation,
+                false,
+            )
+            .await?;
+        self.multi_operation_start_refusal_admitted(headers, namespace, admission, ctx)
+            .await
+    }
+
+    /// Settle the start under the outer call's policy even when only the
+    /// start still needs a namespace-scoped check.
+    pub(crate) async fn multi_operation_start_refusal_admitted(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        admission: crate::translate::SearchAttributeAdmission,
+        ctx: EdgeContext,
     ) -> EdgeResult<Option<ProtoConversionError>> {
         self.observe_edge_call(
             headers,
@@ -7518,15 +7535,6 @@ impl WorkflowService {
             Some(namespace),
             None,
             async move {
-                let ctx = self
-                    .interceptors
-                    .begin_accepting_states(
-                        headers,
-                        Some(namespace),
-                        Action::StartWorkflowExecution,
-                        NAMESPACE_STATES_DEFAULT,
-                    )
-                    .await?;
                 match self
                     .admit_start_search_attributes(ctx.namespace_id()?, namespace, Some(admission))
                     .await
@@ -7545,10 +7553,34 @@ impl WorkflowService {
         .await
     }
 
+    /// Admit an already translated Update-with-Start. The start supplies the
+    /// routing key, but the full RPC name determines both permission and
+    /// namespace states (`common/authorization/interceptor.go:160-174`,
+    /// `common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
     pub async fn execute_multi_operation(
         &self,
         headers: &HeaderMap,
         req: ExecuteMultiOperationRequest,
+    ) -> EdgeResult<ExecuteMultiOperationOutcome> {
+        let ctx = self
+            .admit_request(
+                headers,
+                Some(&req.namespace),
+                Action::ExecuteMultiOperation,
+                false,
+            )
+            .await?;
+        self.execute_multi_operation_admitted(headers, req, ctx)
+            .await
+    }
+
+    /// Route both operations in the admitted namespace. A leg failure carries
+    /// its sibling's status too, even when the runtime rejects the start.
+    pub(crate) async fn execute_multi_operation_admitted(
+        &self,
+        headers: &HeaderMap,
+        req: ExecuteMultiOperationRequest,
+        ctx: EdgeContext,
     ) -> EdgeResult<ExecuteMultiOperationOutcome> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -7557,22 +7589,6 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                // No dedicated multi-operation Action exists: the composition
-                // is authorized as its opening start leg, matching how the
-                // request routes by `operations[0].workflow_id`. Its namespace
-                // state check is its own call's, which accepts a deprecated
-                // namespace (`common/rpc/interceptor/namespace_validator.go:41-56
-                // @ v1.31.0`).
-                let ctx = self
-                    .interceptors
-                    .begin_accepting_states(
-                        headers,
-                        Some(&req.namespace),
-                        Action::StartWorkflowExecution,
-                        NAMESPACE_STATES_DEFAULT,
-                    )
-                    .await?;
-
                 ensure_local(
                     self.router
                         .route_workflow(ctx.namespace_id()?, &req.start.workflow_id)

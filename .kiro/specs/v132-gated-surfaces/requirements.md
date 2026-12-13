@@ -83,10 +83,15 @@ both as stored-format changes under the umbrella's shared rule for stored histor
 Under Empty_Configuration, every call in this spec answers what `1.32.0` answers under
 its default dynamic configuration:
 
-- A start, signal-with-start, update-with-start, options update, reset or batch that
+- `ExecuteMultiOperation`, `PollWorkflowExecutionTimeSkipping` and `StartBatchOperation`
+  authorize the full method and request namespace, then check namespace state
+  before the handler checks the request. For a malformed request in an unknown
+  namespace, a denied caller gets `PERMISSION_DENIED` and an allowed caller gets
+  `NOT_FOUND`.
+- An authorized start, signal-with-start, update-with-start, options update, reset or batch that
   carries a Present_Config is refused with Time_Skipping_Refusal at the point where
-  `1.32.0` checks it. A call without one behaves as today.
-- `PollWorkflowExecutionTimeSkipping` checks the execution and the namespace, then
+  the `1.32.0` handler checks it. An absent config passes the gate.
+- An admitted `PollWorkflowExecutionTimeSkipping` checks the execution, then
   answers Time_Skipping_Refusal.
 - A Paginated_Completion is refused with `FAILED_PRECONDITION`
   `workflow task completion pagination is disabled for this namespace <namespace>`.
@@ -104,26 +109,16 @@ its default dynamic configuration:
 
 ## Evidence From Current Code
 
-- **Time-skipping configs.** `time_skipping_requests_behavior` and
-  `reject_behavioral_time_skipping` (`crates/tokeira-edge/src/grpc/translate.rs:395-414`)
-  refuse a config only when it sets `enabled`, `disable_propagation`,
-  `fast_forward_config` or a nonzero `max_session_skip_count`, with `INVALID_ARGUMENT`
-  `missing required field: StartWorkflowExecutionRequest.time_skipping_config`. An
-  empty config is accepted. The start call checks it among its own checks
-  (`translate.rs:1943-1946`). Signal-with-start defers the refusal to the runtime and
-  makes it only when a run is about to start (`translate.rs:5903-5912`). Options
-  updates, reset post-operations and options batches never read the config
-  (`translate.rs:1578-1667, 5746-5781`; `crates/tokeira-edge/src/translate/batch.rs:155-185`).
-  The findings record the corpus answer: the fast-forward suite's first start fails
-  with that `missing required field` text.
+- **Time-skipping configs.** `refuse_time_skipping` in
+  `crates/tokeira-edge/src/grpc/translate.rs` rejects any present config, even
+  `{}`. The batch translator in `crates/tokeira-edge/src/translate/batch.rs`
+  applies this check after batch validation and before per-target checks.
 - **Options mask.** Every `time_skipping_config` path passes the mask check and changes
   nothing (`crates/tokeira-edge/src/grpc/request_validation_tests.rs:1822-1870`). The
   test names the partial-path refusal as a known difference.
-- **Poll RPC.** `poll_workflow_execution_time_skipping` is a deferred stub naming this
-  spec (`crates/tokeira-edge/src/grpc/workflow_service.rs:3715-3722`), pinned by
-  `crates/tokeira-edge/tests/grpc_deferred_handlers.rs:113-119`. The
-  `validate_execution` helper (`translate.rs:2885-2905`) already makes `1.32.0`'s
-  execution checks.
+- **Admission.** The three handlers in `crates/tokeira-edge/src/grpc/workflow_service.rs`
+  use `EdgeInterceptors::begin` in `crates/tokeira-edge/src/interceptors.rs`
+  before translating the request. Dispatch uses the admitted caller and namespace.
 - **Completion pagination.** `page_number` and `intermediate_page` are dropped
   (`crates/tokeira-edge/UNSUPPORTED_FIELDS.md:111-112`). A Paginated_Completion
   completes the task as if it were whole.
@@ -176,6 +171,13 @@ its default dynamic configuration:
 
 ## Requirements
 
+For the poll, batch start and Update-with-Start, policy receives the full method
+name and the request namespace. Denial ends the call without a namespace read.
+For an allowed caller, the edge resolves the name and checks namespace state
+before the handler runs, whether or not the request asks for time skipping
+(`service/frontend/fx.go:294-305`, `common/authorization/interceptor.go:160-184,322-329`,
+`common/rpc/interceptor/namespace_validator.go:42-55,202-217,315-320,366-385 @ v1.32.0`).
+
 ### Requirement 1: Time skipping refused on start paths
 
 **User Story:** As an SDK user on stock configuration, I want a start that asks for time
@@ -191,12 +193,20 @@ Tokeira and on Temporal.
    with `time_skipping_config: {}` and a valid request answers `UNIMPLEMENTED`
    `The Time-Skipping feature is not enabled for namespace.`; the same start with
    an empty workflow ID answers the workflow-ID refusal instead.
-2. WHEN `ExecuteMultiOperation` carries a start operation with a Present_Config, THE
+2. WHEN `ExecuteMultiOperation` is called, THE edge SHALL authorize one namespace
+   write under `ExecuteMultiOperation` on the outer namespace before checking either
+   operation or reading that namespace (`common/api/metadata.go:126 @ v1.32.0`).
+   IF denied, THEN THE edge SHALL return `PERMISSION_DENIED` without a namespace read.
+   WHEN allowed, THE edge SHALL resolve the outer namespace and check its state
+   before checking for exactly `[Start, Update]` and validating each operation
+   (`service/frontend/workflow_handler.go:764-783,817-839 @ v1.32.0`). For example,
+   an empty operation list in `missing` yields `NOT_FOUND`.
+   WHEN the start carries a Present_Config and both operations otherwise pass, THE
    edge SHALL return a `MultiOperationExecutionFailure` whose status code is
    `UNIMPLEMENTED` and whose message is `Update-with-Start could not be executed.`,
    with the start's status set to Time_Skipping_Refusal and the update's status set to
    `ABORTED` `Operation was aborted.`
-   (`workflow_handler.go:817-839, 862-864 @ v1.32.0`;
+   (`service/frontend/workflow_handler.go:699-715,817-839,857-864 @ v1.32.0`,
    `go.temporal.io/api@v1.63.5/serviceerror/multi_op.go:38-70`).
 3. WHEN `SignalWithStartWorkflowExecution` carries a Present_Config, THE edge SHALL
    return Time_Skipping_Refusal after the request validator and the link check have
@@ -204,34 +214,40 @@ Tokeira and on Temporal.
    (`workflow_handler.go:2355-2366 @ v1.32.0`;
    `chasm/lib/workflow/validator.go:148-221 @ v1.32.0`). The cron-schedule,
    search-attribute, priority and link checks come first.
-4. WHEN a start path carries no `time_skipping_config`, THE edge SHALL behave as it
-   does today.
-5. THE interim `INVALID_ARGUMENT` refusal `missing required field:
-   <Message>.time_skipping_config` SHALL no longer be returned on any path.
+4. WHEN a start path carries no `time_skipping_config`, THE edge SHALL apply its
+   normal checks without a time-skipping refusal.
+5. THE edge SHALL NOT return `INVALID_ARGUMENT` with `missing required field:
+   <Message>.time_skipping_config` on any path.
 
 ### Requirement 2: `PollWorkflowExecutionTimeSkipping`
 
-**User Story:** As an SDK user, I want the time-skipping poll answered as `1.32.0`
-answers it, so that the stub's text does not leak.
+**User Story:** As an SDK user, I want the poll to check my access before it
+reports any request or namespace fault, so that a denial reveals no namespace state.
 
 #### Acceptance Criteria
 
-1. WHEN `PollWorkflowExecutionTimeSkipping` is called, THE edge SHALL check the
-   execution first: no execution answers `INVALID_ARGUMENT`
-   `Execution is not set on request.`; an empty workflow ID answers
-   `WorkflowId is not set on request.`; a run ID that is set and is not a UUID answers
-   `Invalid RunId.` (`workflow_handler.go:7608-7614`;
-   `service/frontend/validators.go:15-28`; `errors.go:10-15 @ v1.32.0`).
-2. WHEN the execution passes, THE edge SHALL resolve the namespace and return the
-   answer every call gives for an unknown namespace
-   (`workflow_handler.go:7615-7618 @ v1.32.0`).
-3. WHEN the namespace resolves, THE edge SHALL return Time_Skipping_Refusal without
-   reading `fast_forward_id` (`workflow_handler.go:7620-7625 @ v1.32.0`). Example:
+1. WHEN `PollWorkflowExecutionTimeSkipping` is called, THE edge SHALL authorize
+   one namespace read under that method before checking the execution or reading
+   the namespace (`common/api/metadata.go:148 @ v1.32.0`). IF denied, THEN THE edge
+   SHALL return `PERMISSION_DENIED` without a namespace read.
+   WHEN allowed, THE edge SHALL resolve the namespace and check its state before
+   checking the execution. For example, a poll without an execution in `missing`
+   yields `NOT_FOUND` with `Namespace missing is not found.` An empty namespace
+   yields `INVALID_ARGUMENT` with `Namespace not set on request.`
+   (`common/rpc/interceptor/namespace_validator.go:35,202-217,315-320 @ v1.32.0`).
+2. WHEN the namespace passes admission, THE edge SHALL check the execution.
+   A missing execution yields `INVALID_ARGUMENT` with `Execution is not set on request.`
+   An empty workflow ID yields `WorkflowId is not set on request.` A nonempty run
+   ID that is not a UUID yields `Invalid RunId.`
+   (`service/frontend/workflow_handler.go:7608-7614`,
+   `service/frontend/validators.go:15-28`, `service/frontend/errors.go:10-15 @ v1.32.0`).
+3. WHEN the execution passes, THE edge SHALL return Time_Skipping_Refusal without
+   reading `fast_forward_id` (`service/frontend/workflow_handler.go:7620-7625 @ v1.32.0`).
+   For example,
    `{namespace: "default", workflow_execution: {workflow_id: "w"}, fast_forward_id: ""}`
-   answers `UNIMPLEMENTED` `The Time-Skipping feature is not enabled for namespace.`,
-   not the `fast_forward_id must be set` refusal.
+   answers `UNIMPLEMENTED` `The Time-Skipping feature is not enabled for namespace.`.
 4. THE `FEATURE_MATRIX` entry for the RPC SHALL record the stock rejection and its
-   citation in place of the deferred state.
+   citation.
 
 ### Requirement 3: Time skipping refused on options, reset and batch paths
 
@@ -249,13 +265,22 @@ refused the same way, so that no path accepts a config the stock server refuses.
    Time_Skipping_Refusal after the request-ID, execution and reapply-type checks and
    before any post-reset operation's override, mask or merge check
    (`workflow_handler.go:2392-2433 @ v1.32.0`).
-3. WHEN `StartBatchOperation` carries an `update_workflow_options_operation` whose
+3. WHEN `StartBatchOperation` is called, THE edge SHALL authorize one namespace
+   write under that method before validating the batch or reading the namespace
+   (`common/api/metadata.go:149 @ v1.32.0`). IF denied, THEN THE edge SHALL return
+   `PERMISSION_DENIED` without a namespace read.
+   WHEN allowed, THE edge SHALL resolve the namespace and check its state before
+   validating the batch. For example, a batch without a job ID in `missing`
+   yields `NOT_FOUND` even when it carries no config.
+   WHEN an admitted batch carries an `update_workflow_options_operation` whose
    options hold a Present_Config, or a `reset_operation` with a post-reset
    `update_workflow_options` operation that holds one, THE edge SHALL return
-   Time_Skipping_Refusal after the batch's own validation, the open-batch limit and
-   namespace resolution, and before the per-target checks that Tokeira makes when the
-   batch starts (`workflow_handler.go:5731-5797, 5806-5850 @ v1.32.0`).
-4. WHEN none of these carries a Present_Config, THE edge SHALL behave as it does today.
+   Time_Skipping_Refusal after the batch's own validation and before per-target
+   checks (`service/frontend/workflow_handler.go:5745-5798,5828-5849 @ v1.32.0`).
+   The batch start checks are defined in
+   `.kiro/specs/v132-batch-operations-and-workers/requirements.md`.
+4. WHEN none of these carries a Present_Config, THE edge SHALL apply the call's
+   normal checks without a time-skipping refusal.
 
 ### Requirement 4: Options mask paths under `time_skipping_config`
 

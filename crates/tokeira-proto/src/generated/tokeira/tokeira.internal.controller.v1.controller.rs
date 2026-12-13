@@ -1791,6 +1791,12 @@ pub const __DRAIN_DIRECTIVE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::b
     from_json: ::buffa::type_registry::any_from_json::<DrainDirective>,
     is_wkt: false,
 };
+/// No longer sent. The engine manages its DSQL connections itself: a
+/// fleet-wide connection ledger and each process's own limits decide how many
+/// connections a node holds, so a controller of this version never sends this
+/// directive, and a node ignores one it receives. The message and its
+/// `connection_budget` arm stay so mixed versions still decode each other;
+/// their field numbers are never reused.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]

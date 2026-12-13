@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use tokeira_storage::BundleLease;
 use tokeira_types::{
     BundleOwner, GenerationCounter, IncarnationId, NodeEndpoint, PlacementConfig, RoutingDelta,
@@ -17,15 +17,6 @@ use crate::membership::LiveMembership;
 pub struct DesiredPlacementDirective {
     pub(crate) acquire_bundles: Vec<ShardId>,
     pub(crate) relinquish_bundles: Vec<ShardId>,
-}
-
-/// Per-node DSQL connection budget share.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConnectionBudgetDirective {
-    pub(crate) rate_per_second: f64,
-    pub(crate) capacity: u64,
-    pub(crate) max_reservoir_size: u32,
-    pub(crate) valid_until: OffsetDateTime,
 }
 
 /// Compute actual routing state from DSQL lease rows alone.
@@ -161,40 +152,6 @@ pub(crate) fn compute_desired_placement(
     directives
 }
 
-/// Split cluster connection budget across active nodes deterministically.
-pub(crate) fn compute_connection_budget(
-    cluster_rate: f64,
-    cluster_capacity: u64,
-    active_nodes_sorted: &[IncarnationId],
-    valid_duration: Duration,
-    max_reservoir_size: u32,
-) -> Vec<(IncarnationId, ConnectionBudgetDirective)> {
-    if active_nodes_sorted.is_empty() {
-        return Vec::new();
-    }
-    let valid_until = OffsetDateTime::now_utc() + valid_duration;
-    let node_count = active_nodes_sorted.len() as u64;
-    let base_capacity = cluster_capacity / node_count;
-    let remainder = cluster_capacity % node_count;
-    let per_node_rate = cluster_rate / active_nodes_sorted.len() as f64;
-    active_nodes_sorted
-        .iter()
-        .enumerate()
-        .map(|(index, node_id)| {
-            let extra = u64::from((index as u64) < remainder);
-            (
-                *node_id,
-                ConnectionBudgetDirective {
-                    rate_per_second: per_node_rate,
-                    capacity: base_capacity + extra,
-                    max_reservoir_size,
-                    valid_until,
-                },
-            )
-        })
-        .collect()
-}
-
 pub(crate) fn empty_previous_snapshot(placement_config: PlacementConfig) -> RoutingSnapshot {
     RoutingSnapshot {
         execution_bundle_owners: HashMap::new(),
@@ -289,14 +246,5 @@ mod tests {
             directives.get(&node_id).map(|d| d.acquire_bundles.clone()),
             Some(vec![ShardId(0), ShardId(1)])
         );
-    }
-
-    #[test]
-    fn budget_distribution_handles_remainder_deterministically() {
-        let mut nodes = vec![IncarnationId::new(), IncarnationId::new()];
-        nodes.sort_by_key(|id| id.0);
-        let directives = compute_connection_budget(10.0, 11, &nodes, Duration::seconds(30), 5);
-        assert_eq!(directives[0].1.capacity, 6);
-        assert_eq!(directives[1].1.capacity, 5);
     }
 }

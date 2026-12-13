@@ -58,7 +58,7 @@ use crate::{
     heartbeat::{InMemoryHeartbeatStore, spawn_heartbeat_maintenance},
     lane::{LaneConfig, LaneHandle, SubmitReservation},
     membership::{
-        ConnectionBudgetApplier, HeartbeatInputs, MembershipClient, MembershipConfig,
+        ConnectionHeadroom, HeartbeatInputs, MembershipClient, MembershipConfig,
         MembershipShardLifecycle,
     },
     metrics as runtime_metrics,

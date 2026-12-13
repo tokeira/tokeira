@@ -104,8 +104,9 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
 - **Sole owner**: an engine process that holds its cluster's owner claim. That is the `tokeirad-owner` claim
   of a `tokeirad` running without a placement controller, or the `embedded-owner` claim of the embedded engine.
   The claim makes it the only engine using the cluster.
-- **Fair share**: the fleet ceiling divided by the number of nodes in the ledger's count. A sole owner's fair
-  share is the whole fleet ceiling: about 9,000 connections.
+- **Fair share**: the fleet ceiling divided evenly among the nodes in the ledger's count, except that a node
+  whose process limits allow fewer counts for only what they allow, and the rest is shared among the others.
+  A sole owner's fair share is the whole fleet ceiling: about 9,000 connections.
 - **Recent peak use**: the most connections a node, or one class on a node, has had in use at once over a
   recent window fixed in code.
 - **Process limits**: the engine process's open-file limit and memory limit.

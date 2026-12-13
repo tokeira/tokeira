@@ -227,10 +227,7 @@ async fn dsql_namespace_contract() -> Result<()> {
         &url,
         crate::dsql::DsqlPoolConfig {
             reservoir: crate::dsql::ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 1,
                 base_lifetime: time::Duration::minutes(5),
-                lifetime_jitter: time::Duration::ZERO,
                 guard_window: time::Duration::seconds(45),
                 scan_interval: time::Duration::seconds(60),
             },

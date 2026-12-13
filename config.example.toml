@@ -7,9 +7,6 @@
 # Optional JWT/AWS identity sources are shown commented and are not enabled by this file.
 
 # Complete accepted-field inventory. These generated markers occur once per strict schema leaf.
-# @field capacity.dsql.burst_capacity | capacity | default=1000 | DSQL connection-rate burst allowance.
-# @field capacity.dsql.connection_rate_per_second | capacity | default=100 | Fleet-wide DSQL connection establishment rate.
-# @field capacity.dsql.max_connections | capacity | default=10000 | Fleet-wide DSQL connection ceiling.
 # @field capacity.performance.target_p99_wft_latency_ms | capacity | default=50 | Capacity-planning workflow-task p99 latency target.
 # @field capacity.performance.target_workflow_starts_per_second | capacity | default=1000 | Capacity-planning workflow-start target.
 # @field emergency.cap_poll_admission | emergency | default=<unset> | Emergency-only cap on concurrent poll admission.
@@ -21,7 +18,7 @@
 # @field infrastructure.dsql.conn_lease_table | infrastructure | default=<unset> | No longer used; still accepted so existing configurations load, ignored with a warning at startup.
 # @field infrastructure.dsql.endpoint | infrastructure | default=<unset> | Required when storage is dsql; normally written by the provisioner.
 # @field infrastructure.dsql.migration_policy | infrastructure | default=<unset> | Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused.
-# @field infrastructure.dsql.rate_limiter_table | infrastructure | default=<unset> | DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections.
+# @field infrastructure.dsql.rate_limiter_table | infrastructure | default=<unset> | DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections. It also needs servicequotas:GetServiceQuota on the DSQL connection quota, and a hard open-file limit of at least 65,536 to hold its fair share of the cluster's connections; see What the Engine Needs Where It Runs in docs/architecture/060-connection-management.md.
 # @field infrastructure.dsql.readonly_role_arn | infrastructure | default=<unset> | Read-only identity for inspection tooling.
 # @field infrastructure.dsql.region | infrastructure | default=<unset> | Optional DSQL signing region; defaults to infrastructure.region.
 # @field infrastructure.dsql.runtime_role_arn | infrastructure | default=<unset> | Runtime identity for authoritative DSQL reads and writes.
@@ -194,11 +191,6 @@ additional_forwarded_headers = []
 [capacity.performance]
 target_workflow_starts_per_second = 1000
 target_p99_wft_latency_ms = 50
-
-[capacity.dsql]
-max_connections = 10000
-connection_rate_per_second = 100
-burst_capacity = 1000
 
 [emergency]
 disable_stickiness = false

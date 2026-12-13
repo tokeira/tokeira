@@ -15,15 +15,13 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use uuid::Uuid;
 
 use crate::{
-    BudgetAllocationResult, ControlRepository, GenerationAdvanceResult,
-    dsql::{DsqlPoolConfig, DsqlStore, MIN_TARGET, ReservoirConfig},
+    ConnectionDirector, ControlRepository, DbClass, GenerationAdvanceResult,
+    dsql::{DsqlPermit, DsqlPoolConfig, DsqlStore, MIN_TARGET},
 };
 
 const CURRENT_GENERATION: i64 = 7;
-const CURRENT_BUDGET_VERSION: i64 = 3;
 
 /// PostgreSQL's type id for `int8`.
 const INT8: i32 = 20;
@@ -32,7 +30,11 @@ const INT8: i32 = 20;
 /// itself.
 const HANG: Duration = Duration::from_secs(30);
 
-async fn store_with_one_control_permit() -> DsqlStore {
+/// A store holding one connection for each operation class, with every
+/// connection but the two the control and commit reserves keep taken by
+/// reads: a control operation finds one connection, and one that asked for a
+/// second while holding the first would wait on itself.
+async fn store_with_one_control_permit() -> (DsqlStore, Vec<DsqlPermit>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -40,23 +42,27 @@ async fn store_with_one_control_permit() -> DsqlStore {
             tokio::spawn(serve(socket));
         }
     });
-    DsqlStore::from_database_url_for_tests(
+    let store = DsqlStore::from_database_url_holding_for_tests(
         format!("postgres://tokeira@127.0.0.1:{port}/postgres?sslmode=disable"),
-        DsqlPoolConfig {
-            reservoir: ReservoirConfig {
-                target_ready: MIN_TARGET,
-                ..ReservoirConfig::default()
-            },
-            ..DsqlPoolConfig::default()
-        },
+        DsqlPoolConfig::default(),
+        MIN_TARGET,
     )
     .await
-    .unwrap()
+    .unwrap();
+    let mut reads = Vec::new();
+    for _ in 0..MIN_TARGET - 2 {
+        reads.push(
+            ConnectionDirector::acquire(store.connection_director(), DbClass::Read)
+                .await
+                .unwrap(),
+        );
+    }
+    (store, reads)
 }
 
 #[tokio::test]
 async fn a_lost_generation_advance_reads_the_current_generation_on_its_own_connection() {
-    let store = store_with_one_control_permit().await;
+    let (store, _reads) = store_with_one_control_permit().await;
     let outcome = tokio::time::timeout(
         HANG,
         store
@@ -71,27 +77,6 @@ async fn a_lost_generation_advance_reads_the_current_generation_on_its_own_conne
         GenerationAdvanceResult::Conflict(GenerationCounter(
             u64::try_from(CURRENT_GENERATION).unwrap()
         ))
-    );
-    store.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_lost_budget_allocation_reads_the_current_version_on_its_own_connection() {
-    let store = store_with_one_control_permit().await;
-    let outcome = tokio::time::timeout(
-        HANG,
-        store
-            .run_repository()
-            .allocate_budget(1, Uuid::new_v4(), 10.0, 100),
-    )
-    .await
-    .expect("a lost allocation must not wait for a second control connection")
-    .unwrap();
-    assert_eq!(
-        outcome,
-        BudgetAllocationResult::Conflict {
-            current_version: u64::try_from(CURRENT_BUDGET_VERSION).unwrap()
-        }
     );
     store.shutdown().await.unwrap();
 }
@@ -155,7 +140,7 @@ async fn serve(mut socket: TcpStream) {
                 let (name, _) = cstring(&body[1..]);
                 let statement = &statements[name];
                 message(&mut reply, b't', &statement.parameter_types);
-                message(&mut reply, b'T', &row_description(column(&statement.query)));
+                message(&mut reply, b'T', &row_description("generation"));
             }
             // Bind the unnamed portal to a statement.
             b'B' => {
@@ -166,7 +151,7 @@ async fn serve(mut socket: TcpStream) {
             }
             b'E' => {
                 if portal.trim_start().starts_with("SELECT") {
-                    message(&mut reply, b'D', &data_row(current_value(&portal)));
+                    message(&mut reply, b'D', &data_row(CURRENT_GENERATION));
                     message(&mut reply, b'C', b"SELECT 1\0");
                 } else {
                     message(&mut reply, b'C', b"UPDATE 0\0");
@@ -179,22 +164,6 @@ async fn serve(mut socket: TcpStream) {
         if socket.write_all(&reply).await.is_err() {
             return;
         }
-    }
-}
-
-fn column(query: &str) -> &'static str {
-    if query.contains("routing_generation") {
-        "generation"
-    } else {
-        "version"
-    }
-}
-
-fn current_value(query: &str) -> i64 {
-    if query.contains("routing_generation") {
-        CURRENT_GENERATION
-    } else {
-        CURRENT_BUDGET_VERSION
     }
 }
 

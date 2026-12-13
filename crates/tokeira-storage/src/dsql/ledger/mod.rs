@@ -81,7 +81,7 @@ use self::{
     store::{DynamoDbLedgerStore, InProcessLedgerStore, LedgerStore, LedgerStoreError, Snapshot},
 };
 #[cfg(any(test, feature = "dsql-integration"))]
-use super::quota::PublishedQuota;
+use super::quota::TestQuota;
 use super::quota::{QUOTA_CODE, QuotaReader, ServiceQuotasReader, next_read_in};
 use crate::metrics;
 
@@ -105,7 +105,13 @@ pub(crate) struct LedgerView {
     pub(crate) fleet_held: u32,
     /// Live entries, this node's included.
     pub(crate) nodes: u32,
+    /// The fair share: the ceiling shared evenly, after each node whose
+    /// process allows less is counted at what it allows. A node whose own
+    /// process allows less holds less, and says so.
     pub(crate) fair_share: u32,
+    /// Live entries held below the fair share by their process, this node's
+    /// included.
+    pub(crate) capped: u32,
     /// What this node may hold now.
     pub(crate) allocation: u32,
     /// New connections a second, fleet-wide.
@@ -241,7 +247,13 @@ impl State {
     }
 
     fn fleet(&self) -> Fleet {
-        Fleet::from_item(&self.count, self.nodes())
+        let maxima: Vec<u32> = self
+            .others
+            .iter()
+            .map(|entry| entry.usage.most)
+            .chain([self.usage.most])
+            .collect();
+        Fleet::from_item(&self.count, &maxima)
     }
 
     fn offered(&self) -> u32 {
@@ -427,6 +439,12 @@ impl Ledger {
         self.shared.view.subscribe()
     }
 
+    /// The DSQL endpoint whose connections this ledger books, which labels
+    /// every metric about them.
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.shared.endpoint
+    }
+
     /// Book one new connection, waiting at most the priority's lead (1 s for
     /// `Needed`, 100 ms otherwise) for its time to come.
     pub(crate) async fn admit(&self, priority: Priority) -> Result<Admission, NotAdmitted> {
@@ -476,15 +494,16 @@ impl Ledger {
         Self::start(endpoint, store, Arc::new(SystemWallClock), quota).await
     }
 
-    /// A ledger of its own in memory, reading DSQL's published limit, on a
-    /// clock that follows Tokio's, so tests on paused time advance it.
+    /// A ledger of its own in memory, reading the small limit every test
+    /// process reads ([`super::quota::TEST_CONNECTION_LIMIT`]), on a clock that
+    /// follows Tokio's, so tests on paused time advance it.
     #[cfg(any(test, feature = "dsql-integration"))]
     pub(crate) async fn alone_for_tests(endpoint: &str) -> Self {
         Self::start(
             endpoint,
             Arc::new(InProcessLedgerStore::default()),
             Arc::new(VirtualWallClock::at(SystemWallClock.now_us())),
-            Arc::new(PublishedQuota),
+            Arc::new(TestQuota),
         )
         .await
     }
@@ -544,13 +563,15 @@ impl Shared {
             ceiling_target(limit)
         };
         let pace = Pace::learned(level_of(&state.rate));
+        let fleet = state.fleet();
         LedgerView {
             limit,
             limit_source,
             ceiling: u32::try_from(ceiling.max(0)).unwrap_or(u32::MAX),
             fleet_held: state.fleet_held(state.usage.held),
             nodes: state.nodes(),
-            fair_share: state.fleet().fair_share(),
+            fair_share: fleet.fair_share,
+            capped: fleet.capped,
             allocation: if state.read_once { state.offered() } else { 0 },
             learned_rate: pace.rate,
             learned_burst: pace.burst,
@@ -572,12 +593,14 @@ impl Shared {
                     endpoint = %self.endpoint,
                     fair_share = view.fair_share,
                     nodes = view.nodes,
+                    capped = view.capped,
                     ceiling = view.ceiling,
                     "this node's fair share of DSQL connections is now {}: the fleet ceiling of {} \
-                     over {} nodes",
+                     over {} nodes, {} of them held below it by their process limits",
                     view.fair_share,
                     view.ceiling,
-                    view.nodes
+                    view.nodes,
+                    view.capped
                 );
             }
             view
@@ -1418,7 +1441,7 @@ impl Shared {
                 return 0;
             }
             let fleet = state.fleet();
-            let fair = fleet.fair_share();
+            let fair = fleet.share_for(state.usage.most);
             let (want, mark) = if state.allocation < fair {
                 (wanted.min(fair - state.allocation), Mark::Short)
             } else if waiting {

@@ -1038,11 +1038,7 @@ async fn dsql_statement_budget_of_a_workflow_lifecycle() -> Result<()> {
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: ReservoirConfig {
-                target_ready: 8,
-                inflight_limit: 2,
-                ..ReservoirConfig::default()
-            },
+            reservoir: ReservoirConfig::default(),
             shard_count: SHARD_COUNT,
             ..DsqlPoolConfig::default()
         },

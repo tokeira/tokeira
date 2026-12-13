@@ -323,18 +323,6 @@ fn encode_controller_directive(directive: ControllerDirective) -> WireController
             }
             .into(),
         ),
-        ControllerDirective::ConnectionBudget(budget) => {
-            let mut encoded = pb::ConnectionBudgetDirective {
-                rate_per_second: budget.rate_per_second,
-                capacity: budget.capacity,
-                max_reservoir_size: budget.max_reservoir_size,
-                ..Default::default()
-            };
-            let valid_until = encoded.valid_until.get_or_insert_default();
-            valid_until.seconds = budget.valid_until.unix_timestamp();
-            valid_until.nanos = budget.valid_until.nanosecond() as i32;
-            Directive::ConnectionBudget(encoded.into())
-        }
         ControllerDirective::Drain => Directive::Drain(pb::DrainDirective::default().into()),
     };
     WireControllerDirective {
@@ -472,8 +460,6 @@ mod tests {
             ControllerConfig {
                 bundle_count: 1,
                 shard_count: 1,
-                dsql_connection_rate_budget: 10.0,
-                dsql_connection_capacity_budget: 10,
                 ..ControllerConfig::default()
             },
             Arc::clone(&store) as Arc<dyn LeaseRepository>,
@@ -605,27 +591,13 @@ mod tests {
             panic!("first directive must be desired placement");
         };
         assert_eq!(desired.acquire_bundles, vec![0]);
-        assert!(matches!(
-            directives.next().await.unwrap().unwrap().directive,
-            Some(controller_directive::Directive::ConnectionBudget(_))
-        ));
 
+        // No connection budget follows the baseline: the next directive on the
+        // stream is the placement loop's.
         assert_eq!(service.state.publish_desired_placements().await.unwrap(), 1);
         assert!(matches!(
             directives.next().await.unwrap().unwrap().directive,
             Some(controller_directive::Directive::DesiredPlacement(_))
-        ));
-        assert_eq!(
-            service
-                .state
-                .allocate_and_publish_connection_budgets(node_id)
-                .await
-                .unwrap(),
-            1
-        );
-        assert!(matches!(
-            directives.next().await.unwrap().unwrap().directive,
-            Some(controller_directive::Directive::ConnectionBudget(_))
         ));
     }
 
@@ -643,10 +615,6 @@ mod tests {
         assert!(matches!(
             directives.next().await.unwrap().unwrap().directive,
             Some(controller_directive::Directive::DesiredPlacement(_))
-        ));
-        assert!(matches!(
-            directives.next().await.unwrap().unwrap().directive,
-            Some(controller_directive::Directive::ConnectionBudget(_))
         ));
         // The runtime enacted its placement: it holds the durable lease.
         let epoch = match store
@@ -726,7 +694,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .directive,
-            Some(controller_directive::Directive::ConnectionBudget(_))
+            Some(controller_directive::Directive::DesiredPlacement(_))
         ));
     }
 
@@ -740,7 +708,6 @@ mod tests {
             .await
             .unwrap()
             .body;
-        first.next().await.unwrap().unwrap();
         first.next().await.unwrap().unwrap();
         assert!(service.state.mark_node_draining(node_id).await);
         assert!(matches!(
@@ -762,14 +729,6 @@ mod tests {
             Some(controller_directive::Directive::Drain(_))
         ));
         assert_eq!(service.state.publish_desired_placements().await.unwrap(), 0);
-        assert_eq!(
-            service
-                .state
-                .allocate_and_publish_connection_budgets(node_id)
-                .await
-                .unwrap(),
-            0
-        );
     }
 
     #[tokio::test]

@@ -2394,6 +2394,12 @@ impl ::serde::Serialize for DrainDirectiveOwnedView {
         ::serde::Serialize::serialize(&self.0, __s)
     }
 }
+/// No longer sent. The engine manages its DSQL connections itself: a
+/// fleet-wide connection ledger and each process's own limits decide how many
+/// connections a node holds, so a controller of this version never sends this
+/// directive, and a node ignores one it receives. The message and its
+/// `connection_budget` arm stay so mixed versions still decode each other;
+/// their field numbers are never reused.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionBudgetDirectiveView<'a> {
     /// Field 1: `rate_per_second`

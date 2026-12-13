@@ -16,11 +16,11 @@ use super::{
             refresh_interval_us,
         },
         rate::{
-            ADMISSION_ATTEMPTS, AdmissionPlan, Booking, FIRST_STEP, FLOOR_BURST, FLOOR_RATE, Hold,
-            LEVEL_MAX, LEVEL_RAISE_SPACING_US, LEVEL_RECOVERY_US, Line, NodeId, PAUSE_FIRST_US,
-            PAUSE_LONGEST_US, Pace, Priority, ProbeOutcome, ProbeResult, QUIET_US, RateField,
-            RateItem, Refusal, Request, SECOND_US, STEP_SETTLE_US, level_of, next_ask_us,
-            open_burst, pause_length_us, paused_until, plan_admission, plan_charge,
+            ADMISSION_ATTEMPTS, AdmissionPlan, Booking, FIRST_STEP, FLOOR_BURST, FLOOR_RATE,
+            FRONT_GRACE_US, Hold, LEVEL_MAX, LEVEL_RAISE_SPACING_US, LEVEL_RECOVERY_US, Line,
+            NodeId, PAUSE_FIRST_US, PAUSE_LONGEST_US, Pace, Priority, ProbeOutcome, ProbeResult,
+            QUIET_US, RateField, RateItem, Refusal, Request, SECOND_US, STEP_SETTLE_US, level_of,
+            next_ask_us, open_burst, pause_length_us, paused_until, plan_admission, plan_charge,
             plan_level_recovery, plan_probe_result, plan_refusal, step_size, tolerance_us,
         },
     },
@@ -1167,11 +1167,12 @@ struct RefreshNode {
     usage: NodeUse,
 }
 
-/// One node's refresh, applied to the count item as `Ledger` applies it.
-fn refresh(model: &mut RefreshNode, item: &mut CountItem, nodes: u32, now: i64) -> Decision {
-    let fleet = Fleet::from_item(item, nodes);
+/// One node's refresh, applied to the count item as `Ledger` applies it,
+/// in a fleet whose live nodes' process maxima are `maxima`.
+fn refresh(model: &mut RefreshNode, item: &mut CountItem, maxima: &[u32], now: i64) -> Decision {
+    let fleet = Fleet::from_item(item, maxima);
     let decision = decide(model.allocation, model.usage, &fleet, now);
-    let mark_until = mark_until_us(now, nodes);
+    let mark_until = mark_until_us(now, fleet.nodes);
     match decision {
         Decision::Keep => {}
         Decision::Allocate { count, short } => {
@@ -1203,23 +1204,27 @@ proptest! {
     #[test]
     fn every_node_reaches_its_fair_share(
         ceiling_limit in 100_u32..5_000,
-        shapes in vec((0_u32..=200, 0_u32..=100), 2..10),
+        shapes in vec((0_u32..=200, 0_u32..=100, prop::option::of(5_u32..400)), 2..10),
         phases in vec(0_i64..1_000, 10),
         orders in vec(any::<u64>(), 3),
     ) {
         let nodes = shapes.len() as u32;
         let ceiling = ceiling_target(ceiling_limit);
-        let fair = fair_share(ceiling, nodes);
+        let maxima: Vec<u32> = shapes.iter().map(|(_, _, most)| most.unwrap_or(u32::MAX)).collect();
+        let fair_share = fair_share(ceiling, &maxima);
         // Allocations as generated, scaled down until they fit under the
-        // ceiling; every node uses at most its fair share.
+        // ceiling; every node uses at most its fair share, and no more than
+        // its process allows. A capped node may start above its maximum.
         let mut models: Vec<RefreshNode> = shapes
             .iter()
-            .map(|(percent, in_use_percent)| {
+            .map(|(percent, in_use_percent, most)| {
+                let most = most.unwrap_or(u32::MAX);
+                let fair = fair_share.min(most);
                 let allocation = (u64::from(fair) * u64::from(*percent) / 100) as u32;
-                let in_use = (u64::from(fair) * u64::from(*in_use_percent) / 100) as u32;
+                let in_use = ((u64::from(fair) * u64::from(*in_use_percent) / 100) as u32).min(allocation);
                 RefreshNode {
                     allocation,
-                    usage: NodeUse { held: allocation, in_use: in_use.min(allocation), waiting: 0, peak: in_use.min(allocation) },
+                    usage: NodeUse { held: allocation, in_use, waiting: 0, peak: in_use, most },
                 }
             })
             .collect();
@@ -1243,12 +1248,46 @@ proptest! {
             schedule.sort_by_key(|(phase, index)| (*phase, (*index as u64).wrapping_mul(*order) % 97));
             for (phase, index) in schedule {
                 let now = T0 + round as i64 * interval + phase;
-                refresh(&mut models[index], &mut item, nodes, now);
+                refresh(&mut models[index], &mut item, &maxima, now);
             }
         }
         for model in &models {
+            let fair = fair_share.min(model.usage.most);
             prop_assert!(model.allocation >= fair, "a node holds {} of a fair share of {fair}", model.allocation);
+            prop_assert!(
+                model.allocation <= model.usage.most.max(model.usage.in_use),
+                "a node holds {} above the {} its process allows", model.allocation, model.usage.most
+            );
         }
+    }
+
+    // Feature: dsql-healthy-connections, Property 10: Every node reaches its fair share
+    #[test]
+    fn a_capped_node_counts_only_for_its_maximum(
+        ceiling in 0_i64..20_000,
+        maxima in vec(prop_oneof![Just(u32::MAX), 0_u32..2_000], 1..40),
+    ) {
+        // The fair share is the largest that fits: what each node is given
+        // fits under the ceiling, and what is left could not give every node
+        // that wants more one more each.
+        let fair = fair_share(ceiling, &maxima);
+        let given: i64 = maxima.iter().map(|most| i64::from(fair.min(*most))).sum();
+        prop_assert!(given <= ceiling.max(0), "shares of {given} over a ceiling of {ceiling}");
+        let wanting = maxima.iter().filter(|most| **most > fair).count() as i64;
+        if wanting > 0 {
+            prop_assert!(
+                ceiling.max(0) - given < wanting,
+                "{} left over with {wanting} nodes wanting more", ceiling.max(0) - given
+            );
+        } else {
+            prop_assert_eq!(fair, u32::MAX);
+        }
+        // With no process bounding any node, the share is the even split.
+        let unbounded = vec![u32::MAX; maxima.len()];
+        prop_assert_eq!(
+            i64::from(fair_share(ceiling, &unbounded)),
+            ceiling.max(0) / maxima.len() as i64
+        );
     }
 
     // Feature: dsql-healthy-connections, Property 11: Demand moves only spare connections
@@ -1264,39 +1303,53 @@ proptest! {
         nodes in 1_u32..20,
         short_ms in -2_000_i64..2_000,
         want_ms in -2_000_i64..2_000,
+        most in prop_oneof![Just(u32::MAX), 0_u32..400],
     ) {
         let held = allocation * held_percent / 100;
         let in_use = held * in_use_percent / 100;
         let peak = (held * peak_percent / 100).max(in_use);
-        let usage = NodeUse { held, in_use, waiting, peak };
-        let fleet = Fleet {
-            ceiling,
-            unallocated,
-            nodes,
-            short_until_us: T0 + short_ms * MS,
-            want_until_us: T0 + want_ms * MS,
-        };
-        let fair = fleet.fair_share();
+        let usage = NodeUse { held, in_use, waiting, peak, most };
+        let mut item = CountItem::default();
+        item.set(CountField::Ceiling, ceiling);
+        item.set(CountField::Unallocated, unallocated);
+        item.set(CountField::ShortUntil, T0 + short_ms * MS);
+        item.set(CountField::WantUntil, T0 + want_ms * MS);
+        let mut maxima = vec![u32::MAX; nodes as usize - 1];
+        maxima.push(most);
+        let fleet = Fleet::from_item(&item, &maxima);
+        let fair = fleet.share_for(most);
+        let above_most = allocation > most;
         let decision = decide(allocation, usage, &fleet, T0);
         let short = fleet.short_until_us > T0;
         let want = fleet.want_until_us > T0;
         match decision {
             Decision::Release(count) => {
-                prop_assert!(short || want || unallocated < 0, "released for no reason");
+                prop_assert!(short || want || unallocated < 0 || above_most, "released for no reason");
                 prop_assert!(count <= allocation.saturating_sub(fair.max(in_use)), "released used or fair connections");
-                if !short && unallocated >= 0 {
+                if !short && unallocated >= 0 && !above_most {
                     prop_assert!(allocation - count >= peak, "released below its own recent peak");
                 }
             }
             Decision::Mark(Mark::Want) => {
                 prop_assert!(unallocated <= 0, "marked wanting with connections unallocated");
+                prop_assert!(allocation < most, "marked wanting beyond what its process allows");
             }
             Decision::Allocate { count, .. } => {
                 prop_assert!(i64::from(count) <= unallocated.max(0));
+                prop_assert!(
+                    u64::from(allocation) + u64::from(count) <= u64::from(most),
+                    "allocated beyond what its process allows"
+                );
             }
             Decision::Keep | Decision::Mark(Mark::Short) => {}
         }
-        if waiting > 0 && in_use >= held && allocation >= fair && unallocated > 0 {
+        if above_most && in_use < allocation {
+            prop_assert!(
+                matches!(decision, Decision::Release(_)),
+                "kept {allocation} with a process maximum of {most}: {decision:?}"
+            );
+        }
+        if waiting > 0 && in_use >= held && allocation >= fair && allocation < most && unallocated > 0 {
             let releases = matches!(decision, Decision::Release(_));
             prop_assert!(
                 releases || matches!(decision, Decision::Allocate { .. }),
@@ -1462,4 +1515,90 @@ fn an_unused_update_is_not_a_policy() {
     let mut item = CountItem::default();
     assert!(Update::<CountField>::new().apply(&mut item));
     assert_eq!(item, CountItem::default());
+}
+
+/// A rate item at level 5 (an interval of 355,556 µs and a learned burst of
+/// 28) in its first step, whose whole step was admitted a second or more
+/// ago, with one node at the front of `priority`'s line and one behind it.
+fn line_at_level_five(priority: Priority, now: i64, arrival: i64, front_until: i64) -> RateItem {
+    let mut item = RateItem::default();
+    item.set(RateField::Level, 5);
+    item.set(RateField::Step, 0);
+    item.set(RateField::StepAdmitted, i64::from(FIRST_STEP));
+    item.set(RateField::StepAt, now - 7 * SECOND_US);
+    item.set(RateField::LastAdmit, now - 100 * MS);
+    item.set(RateField::Arrival, arrival);
+    item.set(RateField::LineEnd(priority), 2);
+    item.set(RateField::FrontUntil(priority), front_until);
+    item
+}
+
+fn in_line(priority: Priority, index: usize, now: i64, place: i64) -> Request {
+    Request {
+        place: Some(place),
+        ..request(priority, index, now)
+    }
+}
+
+#[test]
+fn a_front_waiting_on_a_spent_burst_asks_again_within_half_a_grace() {
+    // Its step is still filling and its slot is 1.4 s away; a step that
+    // opens meanwhile could bring its lapse sooner than that.
+    let now = T0 + 5 * SECOND_US;
+    let mut item = line_at_level_five(Priority::Rotation, now, now + 2_822_224, now + SECOND_US);
+    item.set(RateField::StepAdmitted, 5);
+    match plan_admission(&item, in_line(Priority::Rotation, 0, now, 1)) {
+        AdmissionPlan::Wait {
+            until_us,
+            hold: Hold::Spent,
+        } => assert_eq!(until_us, now + FRONT_GRACE_US / 2),
+        other => panic!("the front should wait for its slot: {other:?}"),
+    }
+}
+
+#[test]
+fn a_step_that_only_a_booking_would_open_does_not_lapse_the_front() {
+    // At the step the item holds the front's slot is out of reach; the next
+    // step, which the front would open by booking, has had it within reach
+    // for seconds. The front's deadline has passed.
+    let now = T0 + 7 * SECOND_US;
+    let item = line_at_level_five(Priority::Refill, now, now + 3_400_000, now - 100 * MS);
+    let plan = plan_admission(&item, in_line(Priority::Refill, 1, now, 2));
+    assert!(
+        matches!(
+            plan,
+            AdmissionPlan::Wait {
+                hold: Hold::Behind,
+                ..
+            }
+        ),
+        "{plan:?}"
+    );
+    // The front books by the step it opens.
+    let front = plan_admission(&item, in_line(Priority::Refill, 0, now, 1));
+    assert!(matches!(front, AdmissionPlan::Book(_)), "{front:?}");
+}
+
+#[test]
+fn a_level_that_has_just_fallen_does_not_lapse_the_front() {
+    // The level fell back 200 ms ago; by the faster pace the front's slot
+    // has been within reach for seconds, but not by the pace before it.
+    let now = T0 + 7 * SECOND_US;
+    let mut item = line_at_level_five(Priority::Refill, now, now, now - 100 * MS);
+    item.set(RateField::LevelAt, now - 200 * MS);
+    let plan = plan_admission(&item, in_line(Priority::Refill, 1, now, 2));
+    assert!(
+        matches!(
+            plan,
+            AdmissionPlan::Wait {
+                hold: Hold::Behind,
+                ..
+            }
+        ),
+        "{plan:?}"
+    );
+    // A grace after the fall, a front that stopped asking lapses.
+    let later = now + 800 * MS;
+    let plan = plan_admission(&item, in_line(Priority::Refill, 1, later, 2));
+    assert!(matches!(plan, AdmissionPlan::Skip(_)), "{plan:?}");
 }

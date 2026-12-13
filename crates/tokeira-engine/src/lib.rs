@@ -287,7 +287,7 @@ use tokeira_projection::{
 };
 use tokeira_runtime::{
     ChannelDemandObservationSink, ChannelWorkerComputeReconcileSink,
-    CompletionCallbackScannerConfig, CompletionDeliveryOutcome, ConnectionBudgetApplier,
+    CompletionCallbackScannerConfig, CompletionDeliveryOutcome, ConnectionHeadroom,
     HttpNexusClient, HttpNexusCompletionClient, InMemoryNexusEndpointStore, MembershipConfig,
     NEXUS_CALLBACK_PATH, NEXUS_OPERATION_STATE_HEADER, NEXUS_OPERATION_TOKEN_HEADER,
     NexusCompletion, NexusCompletionClient, NexusCompletionDeps, NexusCompletionRuntimeConfig,
@@ -305,12 +305,11 @@ use tokeira_storage::{
     LeaseRepository, ProjectionLog, RunRepository, TaskQueueConfigRepository,
     WorkerComputeRepository, WorkerDeploymentRepository, WorkerTaskProvenanceStore,
     dsql::{
-        ConnectionBudget, ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome,
-        ControlLeaseAcquireRequest, ControlLeaseClusterIdentity, ControlLeaseError, DsqlAuthConfig,
-        DsqlConnectionDirector, DsqlCoordinationConfig, DsqlPoolConfig, DsqlStore,
-        EXPIRED_TAKEOVER_QUIESCENCE, EmbeddedDsqlPoolConfig, MigrationRunner,
-        OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION, OwnershipAdmissionGate,
-        SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
+        ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome, ControlLeaseAcquireRequest,
+        ControlLeaseClusterIdentity, ControlLeaseError, DsqlAuthConfig, DsqlConnectionDirector,
+        DsqlCoordinationConfig, DsqlPoolConfig, DsqlStore, EXPIRED_TAKEOVER_QUIESCENCE,
+        EmbeddedDsqlPoolConfig, MigrationRunner, OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION,
+        OwnershipAdmissionGate, SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
         SchemaCompatibilityError, SchemaDecision, SchemaMigrationPolicy, WarmupDeadline,
     },
 };
@@ -1143,6 +1142,7 @@ impl Engine {
             ));
         }
         config.validate()?;
+        config.warn_retired_settings();
         if matches!(config.storage, EmbeddedStorageConfig::InMemory) {
             return Self::start_in_memory_with_extensions(config.server, extensions)
                 .await
@@ -1606,19 +1606,13 @@ where
         .validate()
         .map_err(|error| startup_phase_failure(EmbeddedStartupPhase::Configuration, error))?;
 
-    let limits = match &config.storage {
-        EmbeddedStorageConfig::ManagedDsql(managed) => &managed.limits,
-        EmbeddedStorageConfig::ExistingDsql(existing) => &existing.limits,
-        EmbeddedStorageConfig::InMemory => unreachable!("in-memory handled by caller"),
+    // How many connections the engine holds is not configured: its
+    // connection ledger and its process's limits decide it.
+    let pool_config = EmbeddedDsqlPoolConfig {
+        shard_count: server.infrastructure.placement.shard_count,
+        projection_partition_count: server.infrastructure.placement.partition_count,
+        ..EmbeddedDsqlPoolConfig::default()
     };
-    let mut pool_config = EmbeddedDsqlPoolConfig::with_limits(
-        limits.max_connections,
-        limits.concurrent_connection_creations,
-        limits.connection_rate_per_second,
-        limits.connection_burst,
-    );
-    pool_config.shard_count = server.infrastructure.placement.shard_count;
-    pool_config.projection_partition_count = server.infrastructure.placement.partition_count;
     let auth = DsqlAuthConfig {
         endpoint: connection_endpoint.clone(),
         region: Some(cluster.identity.region.clone()),
@@ -2848,6 +2842,9 @@ async fn serve_from_cli(
     for warning in effective_config.emergency_warnings() {
         tracing::warn!("{warning}");
     }
+    // The configuration loaded before tracing was installed, so the keys it
+    // accepts and ignores are reported here, once.
+    effective_config.warn_retired_settings();
 
     let addr: SocketAddr = effective_config
         .infrastructure
@@ -3483,7 +3480,7 @@ async fn build_dsql_stack(
     // Every repository and visibility surface shares this exact director. The
     // embedded caller retains another Arc solely for ordered pool shutdown;
     // no second pool or DynamoDB coordinator is constructed here.
-    let budget_applier: Arc<dyn ConnectionBudgetApplier> = Arc::new(DsqlConnectionBudgetApplier {
+    let headroom: Arc<dyn ConnectionHeadroom> = Arc::new(DsqlConnectionHeadroom {
         director: director.clone(),
     });
     let chasm_node_repo = Arc::new(tokeira_storage::dsql::DsqlChasmNodeRepository::new(
@@ -3536,7 +3533,7 @@ async fn build_dsql_stack(
         Some(endpoint),
         chasm_node_repo,
         false,
-        budget_applier,
+        headroom,
         storage_signals,
         extensions,
         peer,
@@ -3643,8 +3640,8 @@ async fn build_in_memory_stack_with_construction(
                 None,
                 $chasm,
                 recover_self_assigned_shard,
-                // The in-memory store has no connection reservoir to budget.
-                Arc::new(NoopConnectionBudgetApplier),
+                // The in-memory store holds no connections.
+                Arc::new(NoConnectionHeadroom),
                 // It records no commit or permit measurements either: its
                 // engine judges load from its scheduling delay alone.
                 None,
@@ -3908,7 +3905,7 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     dsql_endpoint: Option<String>,
     chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository>,
     recover_self_assigned_shard: bool,
-    budget_applier: Arc<dyn ConnectionBudgetApplier>,
+    headroom: Arc<dyn ConnectionHeadroom>,
     storage_signals: Option<Arc<tokeira_storage::StorageSignals>>,
     extensions: ChasmExtensions,
     peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
@@ -4443,7 +4440,7 @@ where
                     node_endpoint.clone(),
                     controller_endpoint,
                 ),
-                budget_applier,
+                headroom,
                 controller_connection.clone(),
                 background_cancel.clone(),
             )
@@ -5688,58 +5685,22 @@ fn membership_config(
     }
 }
 
-/// Budget applier for stacks without a connection reservoir (the in-memory
-/// store): directives are accepted and discarded, and no headroom is reported.
 #[derive(Debug)]
-struct NoopConnectionBudgetApplier;
+struct NoConnectionHeadroom;
 
-#[async_trait]
-impl ConnectionBudgetApplier for NoopConnectionBudgetApplier {
-    async fn apply_budget(
-        &self,
-        _rate_per_second: f64,
-        _capacity: u64,
-        _max_reservoir_size: u32,
-    ) -> Result<()> {
-        Ok(())
-    }
-
+impl ConnectionHeadroom for NoConnectionHeadroom {
     fn available_connections(&self) -> u32 {
         0
     }
 }
 
-/// Applies controller connection budgets to the DSQL connection director the
-/// whole stack shares, and reports its warm headroom in heartbeats.
-///
-/// The whole directive is applied: `capacity` and `max_reservoir_size` cap the
-/// reservoir's target and the class budgets follow it, and `rate_per_second`
-/// becomes the rate the node's fallback limiter admits at while the shared
-/// DynamoDB rate limiter is unreachable. The share is never written into the
-/// shared limiter itself, which holds the whole cluster's rate.
+/// Reports the shared DSQL director's ready connections in heartbeats.
 #[derive(Debug)]
-struct DsqlConnectionBudgetApplier {
+struct DsqlConnectionHeadroom {
     director: Arc<DsqlConnectionDirector>,
 }
 
-#[async_trait]
-impl ConnectionBudgetApplier for DsqlConnectionBudgetApplier {
-    async fn apply_budget(
-        &self,
-        rate_per_second: f64,
-        capacity: u64,
-        max_reservoir_size: u32,
-    ) -> Result<()> {
-        self.director
-            .apply_connection_budget(ConnectionBudget {
-                rate_per_second,
-                capacity,
-                max_reservoir_size,
-            })
-            .await?;
-        Ok(())
-    }
-
+impl ConnectionHeadroom for DsqlConnectionHeadroom {
     fn available_connections(&self) -> u32 {
         u32::try_from(self.director.ready_connections()).unwrap_or(u32::MAX)
     }

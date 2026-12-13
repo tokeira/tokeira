@@ -348,17 +348,17 @@ the engine's `WallClock` and run on Tokio's paused time.
     the table's new `GetItem` and `BatchGetItem` permissions, and the quota read. Task 1 stays open until a
     `53300` refusal's cost and memory per connection are measured.
 
-- [ ] 10. Process limits
-  - [ ] 10.1 Property test: Property 21 — process limits are respected
+- [x] 10. Process limits
+  - [x] 10.1 Property test: Property 21 — process limits are respected
     - Generate open-file limits, memory limits, other use, per-connection costs and held counts. Assert the
       property's three clauses.
     - Tag: `// Feature: dsql-healthy-connections, Property 21: Process limits are respected`
     - _Requirements: 4.1, 4.2, 4.4, 4.6, 4.7_
-  - [ ] 10.2 Add `rustix`'s `process` feature to `tokeira-storage`
+  - [x] 10.2 Add `rustix`'s `process` feature to `tokeira-storage`
     - `rustix` 1 is already in the lockfile, but check `git status` and a `--locked` build before
       committing. This waits on approval of the design's new dependencies.
     - _Requirements: 4.1_
-  - [ ] 10.3 Implement `ProcessLimits` in `crates/tokeira-storage/src/dsql/process_limits.rs`
+  - [x] 10.3 Implement `ProcessLimits` in `crates/tokeira-storage/src/dsql/process_limits.rs`
     - At startup, raise the soft `RLIMIT_NOFILE` to the hard limit. Count the files in use from
       `/proc/self/fd`.
     - The memory limit is cgroup v2 `memory.max` where it is set, and `MemTotal` otherwise. Use is the
@@ -369,36 +369,41 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Below five connections, refuse to start, with an error naming the limit, its value and how to raise it.
       Warn once each time a limit holds the node below its fair share.
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7_
+    - DONE — Use is the resident set read from `VmRSS` in `/proc/self/status`, which counts what the process
+      touched as `statm` does, in kibibytes. A connection's cost is the largest slope over the last ten
+      connections opened, so one allocation spike does not halve the bound. Open files allow
+      `limit − 2 × other`, and memory `(limit − 2 × other) / cost`. `rustix` 1 takes its `process` feature
+      under `dsql`; the lockfile gains one line.
 
-- [ ] 11. One reservoir
-  - [ ] 11.1 Property test: Property 17 — replacement runs at an even pace, replacement first
+- [x] 11. One reservoir
+  - [x] 11.1 Property test: Property 17 — replacement runs at an even pace, replacement first
     - With a fake connection factory, generate held counts and admission outcomes. Assert that turns are
       `LIFETIME / H` apart, that each replacement is in the ready stack before the old connection is retired,
       and that a refused turn retires nothing.
     - Tag: `// Feature: dsql-healthy-connections, Property 17: Replacement runs at an even pace, replacement first`
     - _Requirements: 9.1, 9.2, 9.3_
-  - [ ] 11.2 Property test: Property 18 — no connection is handed out too old
+  - [x] 11.2 Property test: Property 18 — no connection is handed out too old
     - Generate connection histories. Assert that no checkout returns a connection older than 54 min 15 s,
       and that every connection is retired by then, whether or not a replacement was admitted.
     - Tag: `// Feature: dsql-healthy-connections, Property 18: No connection is handed out too old`
     - _Requirements: 9.4, 9.5_
-  - [ ] 11.3 Property test: Property 19 — dead idle connections leave
+  - [x] 11.3 Property test: Property 19 — dead idle connections leave
     - With a fake factory whose server can close connections, generate ready sets and checkouts. Assert the
       property's four clauses.
     - Tag: `// Feature: dsql-healthy-connections, Property 19: Dead idle connections leave`
     - _Requirements: 10.1, 10.2, 10.5_
-  - [ ] 11.4 Property test: Property 20 — a caller giving up never costs a connection
+  - [x] 11.4 Property test: Property 20 — a caller giving up never costs a connection
     - Drop the operation's future at every point of an exchange: during `BEGIN`, a statement and a commit.
       Generate settles that succeed, fail, or pass `SETTLE_TIMEOUT`. Assert that the connection returns to
       service, or is retired only because settling failed or timed out.
     - Tag: `// Feature: dsql-healthy-connections, Property 20: A caller giving up never costs a connection`
     - _Requirements: 10.3, 10.4_
-  - [ ] 11.5 Property test: Property 22 — serving starts with one connection per class
+  - [x] 11.5 Property test: Property 22 — serving starts with one connection per class
     - Generate connect timings. Assert that serving begins at the earlier of five connections held and 30 s,
       and that the refiller keeps filling afterwards.
     - Tag: `// Feature: dsql-healthy-connections, Property 22: Serving starts with one connection per class`
     - _Requirements: 11.1, 11.2, 11.3_
-  - [ ] 11.6 Implement the one reservoir
+  - [x] 11.6 Implement the one reservoir
     - `EmbeddedReservoir` retires. The embedded director keeps its startup deadline, its shutdown drain and
       its owner gate, over the one `Reservoir` (Decision 5).
     - The ready stack: checkout takes the connection returned most recently, waiters wait on a `Notify`, the
@@ -423,9 +428,18 @@ the engine's `WallClock` and run on Tokio's paused time.
       documentation of `operation.rs` to the liveness checks.
     - _Requirements: 3.5, 3.6, 4.2, 4.4, 7.7, 9.1, 9.2, 9.3, 9.4, 9.5, 10.1, 10.2, 10.3, 10.4, 10.5, 11.1,
       11.2, 11.3_
+    - DONE — `EmbeddedReservoir` is gone; the embedded director runs the one `Reservoir` over an
+      `InProcessLedgerStore`. A fake DSQL server drives Properties 17–20, and a scenario test Property 22.
+      The refiller fills to one below the limit, keeping a place for rotation. Rotation turns are timed
+      from when each was due, so a connect does not stretch the interval, and the held count is read
+      again every second. A rotation told to wait its turn in the line waits, as the refiller does, and
+      one that takes the probe connects within `PROBE_TIMEOUT`. A turn that finds every place taken while
+      no caller waits retires the old connection without a replacement, which returns the node to the
+      fill level. The settler also takes a cancelled transaction start, a failed operation with its
+      `ROLLBACK` queued, and a failed checkout ping.
 
-- [ ] 12. Demand moves connections
-  - [ ] 12.1 Fleet simulations
+- [x] 12. Demand moves connections
+  - [x] 12.1 Fleet simulations
     - At ten and at a hundred nodes, some of them held below their fair share by process limits, assert
       Properties 9, 10, 11, 17 and 22, one test each:
       - Tag: `// Feature: dsql-healthy-connections, Property 9: The fleet stays within the ceiling`
@@ -434,7 +448,12 @@ the engine's `WallClock` and run on Tokio's paused time.
       - Tag: `// Feature: dsql-healthy-connections, Property 17: Replacement runs at an even pace, replacement first`
       - Tag: `// Feature: dsql-healthy-connections, Property 22: Serving starts with one connection per class`
     - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 5.6, 5.7, 9.1, 11.1_
-  - [ ] 12.2 Wire demand into the reservoir
+    - DONE — The simulations run the production refiller, follower, rotation pace and rotation booking
+      over `InProcessLedgerStore`, with a simulated scanner and rotation turn. Every fourth node's process
+      allows half an even share for Property 9, and every fifth a third for Property 10. Property 9 also
+      has a fifth of the fleet leave or lapse and rejoin. Property 17 holds every node's count from below
+      and checks every turn against the pace over one lifetime.
+  - [x] 12.2 Wire demand into the reservoir
     - The reservoir reports its use to the ledger: held, in use, callers waiting at each priority, and the
       recent peak over `PEAK_WINDOW`.
     - The refresh loop's decisions reach the sizer as the node's allocation.
@@ -448,14 +467,20 @@ the engine's `WallClock` and run on Tokio's paused time.
       `tokeira_dsql_connections_held` with label `limited_by`, and `tokeira_dsql_connections_in_use`. One log
       line for each change of the fair share.
     - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 13.1, 13.2, 13.6_
+    - DONE — The gauges are `tokeira_dsql_node_connection_fair_share`,
+      `tokeira_dsql_node_connection_allocation`, `tokeira_dsql_node_connections_held` with label
+      `limited_by`, and `tokeira_dsql_node_connections_in_use`: Tokeira's metric names take at least four
+      segments after `tokeira_`. The node reports one count of callers waiting, since every caller waits at
+      `needed`. The fair share is water-filled: a node capped below an even share counts for its maximum,
+      and the rest is shared among the others. An entry without a process maximum counts as unbounded.
 
-- [ ] 13. Class admission
-  - [ ] 13.1 Property test: Property 23 — classes never wait beside a free connection
+- [x] 13. Class admission
+  - [x] 13.1 Property test: Property 23 — classes never wait beside a free connection
     - Generate interleavings of acquires and releases across classes, with changing peaks and held counts.
       Assert the property's three clauses.
     - Tag: `// Feature: dsql-healthy-connections, Property 23: Classes never wait beside a free connection`
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5_
-  - [ ] 13.2 Implement `ClassAdmission` in `crates/tokeira-storage/src/dsql/connection.rs`
+  - [x] 13.2 Implement `ClassAdmission` in `crates/tokeira-storage/src/dsql/connection.rs`
     - It replaces `ClassBudgets` and `default_allocations`. Reserves are `max(1, recent peak)` for `commit`
       and `control`, and waiters wake in arrival order, control first, then commit, then the rest.
     - An operation holds at most one admission. Find every caller that acquires a second admission while it
@@ -463,32 +488,38 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Report each class's reserve, connections in use and wait on the existing class metrics. Load-driven
       admission keeps reading the wait.
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5, 12.6_
-  - [ ] 13.3 Size `commit_concurrency_ceiling` from the process limits
+    - DONE — The one caller that took a second admission while it held one, the generation advance,
+      reads on the connection it holds. The class metrics keep their names; the total gauge carries the
+      reserve.
+  - [x] 13.3 Size `commit_concurrency_ceiling` from the process limits
     - It becomes the process limits' maximum at startup, capped by the fleet ceiling, and stays fixed for
       the director's life (Decision 3). `tokeira-runtime`'s `lane.rs` reads it once. Update
       `tests/dsql_lane_concurrency.rs`.
     - _Requirements: 12.2_
+    - DONE — `commit_concurrency_ceiling` is the reservoir's concurrency ceiling at startup.
 
-- [ ] 14. The director and the engine
+- [x] 14. The director and the engine
   - Remove `apply_connection_budget` and `ConnectionBudget`. `reservoir_target()` reports the sizer's
     target, and `ready_connections()` is unchanged.
   - In `crates/tokeira-engine/src/lib.rs`, build `ProcessLimits` and the `Ledger` for `tokeirad` and the
     embedded engine, and pass them to `Reservoir::start`. A process too small to start fails with the error
     from `ProcessLimits`.
   - _Requirements: 1.5, 4.7, 5.2, 5.3, 11.1_
+  - DONE — The engine logs one warning for each retired setting at startup, and builds the pool
+    without them.
 
-- [ ] 15. Settings and directives lose their effect
-  - [ ] 15.1 Property test: Property 1 — settings have no effect
+- [x] 15. Settings and directives lose their effect
+  - [x] 15.1 Property test: Property 1 — settings have no effect
     - In `tokeira-config`, generate configurations that set any of the retired keys to any values. Assert
       that each loads, builds the same pool as with the keys absent, and logs one warning per key set.
     - Tag: `// Feature: dsql-healthy-connections, Property 1: Settings have no effect`
     - _Requirements: 1.1, 1.2, 1.3, 1.4_
-  - [ ] 15.2 Property test: Property 2 — directives have no effect
+  - [x] 15.2 Property test: Property 2 — directives have no effect
     - In `tokeira-runtime`'s membership, generate sequences of connection budget directives. Assert that the
       node's allocation, target and class admission are what they would be with none.
     - Tag: `// Feature: dsql-healthy-connections, Property 2: Directives have no effect`
     - _Requirements: 1.5_
-  - [ ] 15.3 Retire the settings
+  - [x] 15.3 Retire the settings
     - Each key below becomes an `Option`, defaulting to `None`. At load, each one set logs one warning naming
       it, then is dropped:
       - `capacity.dsql`: `max_connections`, `connection_rate_per_second`, `burst_capacity`;
@@ -498,7 +529,7 @@ the engine's `WallClock` and run on Tokio's paused time.
     - `DsqlPoolConfig` loses `connection_rate_per_second` and `burst_capacity`. Update every test that sets
       a removed field.
     - _Requirements: 1.1, 1.2, 1.3, 1.4_
-  - [ ] 15.4 Retire the directive
+  - [x] 15.4 Retire the directive
     - Remove the controller's budget loop and `compute_connection_budget`. The controller no longer sends
       `ConnectionBudgetDirective`.
     - In `controller.proto`, document the message as no longer sent, and keep it so mixed versions still
@@ -506,18 +537,22 @@ the engine's `WallClock` and run on Tokio's paused time.
     - `tokeira-runtime`'s `membership.rs` drops its `apply_connection_budget` calls, and logs a directive it
       receives at debug level.
     - _Requirements: 1.5_
+    - DONE — The controller's four budget settings, and the embedded engine's `limits`, load and are
+      ignored with one warning each.
 
-- [ ] 16. Checkpoint: second PR's code green
+- [x] 16. Checkpoint: second PR's code green
   - Run the §10.4 bar.
+  - DONE — The full bar is green: 5,464 tests passed and 11 skipped. The live tests compile and pass
+    clippy under `dsql-integration`, and the turmoil simulator builds.
 
-- [ ] 17. Documentation and the sibling specs
-  - [ ] 17.1 The configuration documents
+- [x] 17. Documentation and the sibling specs
+  - [x] 17.1 The configuration documents
     - `config.example.toml`, [015-configuration](../../../docs/architecture/015-configuration.md) and
       `crates/tokeira-config/src/documentation.rs` drop `[capacity.dsql]`.
     - Regenerate the configuration reference with `cargo run -p compatibility-docs -- write`, and check it
       with `-- check`.
     - _Requirements: 1.2, 1.3, 1.4_
-  - [ ] 17.2 Connection management
+  - [x] 17.2 Connection management
     - Rewrite [060-connection-management](../../../docs/architecture/060-connection-management.md) to the
       delivered design: the ledger in place of the rate limiter, fleet capacity, the admission path,
       startup, the embedded engine, lifetimes, liveness, settling, demand, process limits and metrics.
@@ -525,7 +560,9 @@ the engine's `WallClock` and run on Tokio's paused time.
     - IN THE LEDGER PR: the ledger in place of the rate limiter, fleet capacity, startup, the embedded engine,
       lifetimes, shutdown and the ledger's metrics, as delivered there. Liveness, settling, demand, process
       limits and the second PR's gauges remain.
-  - [ ] 17.3 The sibling specs' texts
+    - DONE — 060 now also covers process limits, liveness and settling, demand, the rotator's pace, class
+      admission, and the node and class gauges.
+  - [x] 17.3 The sibling specs' texts
     - Take a §6 snapshot first. Each amended clause names the requirement of this spec that replaces it.
     - Amend every clause the requirements' Contract Policy lists, in
       [dsql-reservoir-redesign](../dsql-reservoir-redesign/requirements.md),
@@ -533,7 +570,12 @@ the engine's `WallClock` and run on Tokio's paused time.
       [managed-embedded-dsql](../managed-embedded-dsql/requirements.md).
     - In dsql-reservoir-redesign, also extend 13.3's retirement reasons with `dead_idle` and `unsettled`.
     - _Requirements: 1.3, 1.4, 1.5, 5.10, 6.2_
-  - [ ] 17.4 What the engine needs where it runs
+    - DONE — shard-placement-membership's requirements and design, managed-embedded-dsql's Requirement 6,
+      Properties 1, 9 and 10 and their tasks, and dsql-reservoir-redesign's clauses now point here. The
+      controller's budget loop, allocation row, settings and directive expiry are gone from the
+      shard-placement-membership design, and dsql-observability-metrics no longer lists the two budget
+      operations.
+  - [x] 17.4 What the engine needs where it runs
     - In 060-connection-management, and in the configuration guide's entry for
       `infrastructure.dsql.rate_limiter_table`, state what the operator provides, as the design lists it:
       - the ledger's table: its key, on-demand billing, time to live on `ttl_epoch`, the cluster's Region,
@@ -547,6 +589,9 @@ the engine's `WallClock` and run on Tokio's paused time.
     - IN THE LEDGER PR: the table, its three permissions and the quota permission, in 060's "What the Engine
       Needs Where It Runs" and the configuration entry. The open-file limit and the warnings' pointers to the
       section remain.
+    - DONE — The open-file and memory needs are in 060, and the configuration entry names the quota
+      permission and the open-file limit. The warnings for the table, the quota read and a process limit
+      point to the section.
 
 - [ ] 18. Live tests of the new code
   - Under `dsql-integration`, on an ephemeral cluster and a scratch table:
@@ -569,7 +614,7 @@ the engine's `WallClock` and run on Tokio's paused time.
       it for a separate defect, as the requirements' notes say.
     - _Requirements: 11.1_
 
-- [ ] 20. Deferral sweep
+- [x] 20. Deferral sweep
   - Search code comments for `dsql-healthy-connections`, this plan's task numbers, `distributed_bucket`,
     `DistributedTokenBucket`, `ConnectionCoordinator`, `EmbeddedReservoir`, `ClassBudgets`,
     `default_allocations`, `apply_connection_budget`, `target_ready`, `inflight_limit`, `lifetime_jitter`,
@@ -578,12 +623,17 @@ the engine's `WallClock` and run on Tokio's paused time.
     deferral accurate, naming the work it waits on.
   - List gaps this spec does not close in `## Notes` for a decision.
   - _Requirements: 1.1, 5.5_
+  - DONE — No code comment names this spec, a task number, a retired type or setting, or a deferral. The
+    class metric's recorder and one projection comment no longer speak of class budgets.
 
-- [ ] 21. Checkpoint: second PR ready
+- [x] 21. Checkpoint: second PR ready
   - If tasks 17–20 changed code, run the §10.4 bar again.
   - Add hand-written changie fragments: `changed` for a node that holds its fair share of the cluster's
     connections, and `deprecated` for the connection settings that are now ignored with a warning.
   - Tick tasks 10–21 with DONE records in this PR.
+  - DONE — Tasks 17–20 changed only comments, docs and one recorder's name, and the bar ran after them.
+    Two fragments: a node holds its fair share, and the connection settings are ignored with a warning.
+    Tasks 18 and 19 run on a live cluster and stay open, as does task 1.
 
 ## Task Dependency Graph
 

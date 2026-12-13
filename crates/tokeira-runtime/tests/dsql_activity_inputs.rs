@@ -53,11 +53,7 @@ async fn dsql_runtime()
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 2,
-                ..ReservoirConfig::default()
-            },
+            reservoir: ReservoirConfig::default(),
             shard_count: SHARD_COUNT,
             ..DsqlPoolConfig::default()
         },

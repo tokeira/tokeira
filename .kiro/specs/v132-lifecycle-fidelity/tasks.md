@@ -333,6 +333,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       own skips and the fork's registry exclusions; the four single-test suites
       1 / 0 / 0 each. Ledger rows under "Schedules checkpoint" in
       `docs/readiness/conformance.md`.
+    - The [query converter checkpoint](../../../docs/readiness/conformance.md#query-converter-after-the-merge-of-main)
+      ran `TestScheduleCountsVisibility` and `TestScheduleNextActionTimeVisibility`
+      once each on `52a5b45e` with fork `af21f04b`. Each gave 1 / 0 / 0.
 
 - [x] 4. Phase D — reset
   - [x] 4.1 `reset_run_id` on extended info; deprecated override fields on describe

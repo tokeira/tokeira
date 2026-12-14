@@ -381,6 +381,13 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       `TestCallbacksDisabled` cases passed. Ledger row 13.73 credits
       `TestScheduleActivityOnPerNSTQ_Blocked` to the reserved-queue change in
       `v132-lifecycle-fidelity`. The batch start failure is classified above.
+    - The cancel, delete and terminate suites ran again on `52a5b45e` with
+      fork `af21f04b`. All three suites passed. The registry excludes their
+      `…_Success/VisibilityQuery` cases with the parent success tests
+      (`tests/testcore/tokeira_conformance_skip.go:313-317` in the fork).
+      Those cases contribute no outcomes. The default configuration disables
+      these three operations (`common/dynamicconfig/constants.go:1140-1144`
+      and `service/frontend/workflow_handler.go:5749-5756 @ v1.32.0`).
 
 - [x] 4. Remaining standalone surface
   - DONE. All 36 named cases passed in each of three runs.

@@ -22,18 +22,19 @@ Tokeira answers every public visibility query as that default converter does.
 The compatibility authority is Temporal server at tag `v1.32.0` in the reference fork
 (`AGENTS.md` §8) and the API module `go.temporal.io/api@v1.63.5`. Behavioural claims
 cite `path:line @ v1.32.0`. Corpus assertions cite `tests/<file>.go:line @ v1.32.0`.
-Tokeira anchors cite the campaign branch `compat/temporal-1.32` at `2e28fe4d`.
+The [query converter checkpoint](../../../docs/readiness/conformance.md#query-converter-after-the-merge-of-main)
+records the server and fork revisions for the visibility runs.
 
 Tokeira's visibility store is SQL-shaped (one DSQL index, `crates/tokeira-projection`),
-and the conformance harness runs the corpus with SQL visibility: the two
-Elasticsearch-only leaves of `TestAdvancedVisibilitySuite` skip themselves
-(`tests/advanced_visibility_test.go:641-643 @ v1.32.0`; `docs/readiness/conformance.md`
-row 4.24). Where the SQL and Elasticsearch stores answer differently, Tokeira answers as
+and the conformance harness runs the corpus with SQL visibility.
+Each advanced visibility entrypoint skips just `TestListWorkflow_OrderBy`,
+which requires Elasticsearch (`tests/advanced_visibility_test.go:639-643 @ v1.32.0`).
+Where the SQL and Elasticsearch stores answer differently, Tokeira answers as
 the SQL store does. Two places show it: grouping by the division (Requirement 6.6) and
 `ORDER BY` (Requirement 7).
 
-Baseline evidence: `../temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md`
-("Visibility" paragraph and the per-suite table). This spec owns these suites:
+The [baseline](../temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md#per-suite-comparison)
+includes suite parents. The checkpoint counts terminal tests only.
 
 | Suite | Baseline (pass / fail / skip / unknown) | Class | This spec |
 |---|---|---|---|
@@ -46,11 +47,11 @@ The three failures in each advanced-visibility entrypoint are the suite parent a
 two leaves: `TestCountGroupByNamespaceDivision` and `TestCountGroupByWorkflow`
 (`outcomes-v1.32.0.json`).
 
-Other suites send visibility queries but their failures belong to other delta specs:
-the batch `…/VisibilityQuery` leaves to `v132-batch-operations-and-workers` and
-`v132-standalone-activities`, and `TestScheduleCountsVisibility` and
-`TestScheduleNextActionTimeVisibility` to `v132-lifecycle-fidelity`. Those specs
-consume the converter this spec defines.
+The public batch `…/VisibilityQuery` cases belong to `v132-batch-operations-and-workers`
+and `v132-standalone-activities`. The [functional test order](../../../docs/readiness/functional-test-order.md#out-of-public-scope--do-not-run)
+classifies `TestAdminBatchRefreshWorkflowTasksTestSuite` as internal.
+`TestScheduleCountsVisibility` and `TestScheduleNextActionTimeVisibility` belong
+to `v132-lifecycle-fidelity`.
 
 ### Sibling work this spec depends on or defers to
 
@@ -74,7 +75,7 @@ consume the converter this spec defines.
 - `.kiro/specs/bounded-visibility-apply/` owns how projection rows are written; this
   spec writes nothing.
 - `v132-lifecycle-fidelity` owns the schedule list filter
-  (`crates/tokeira-projection/src/filter.rs:178`, `compile_schedule_filter`), a
+  (`crates/tokeira-projection/src/filter.rs:378`, `compile_schedule_filter`), a
   separate parser, and the `ScheduleId` rewrite inside it
   (`service/worker/scheduler/schedule_id_query_rewriter.go @ v1.32.0`).
 - `v132-standalone-activities` owns the activity endpoints' other behaviour; the
@@ -109,47 +110,25 @@ consume the converter this spec defines.
 - **Named_Division**: a Public_Query names the Division_Field when the field appears
   anywhere in its `WHERE`, `GROUP BY` or `ORDER BY` clause, under any accepted alias.
 
-## Current Tokeira behaviour
+## Public query path
 
-The Public_Query path today:
+The edge passes the whole count query to the projection
+(`crates/tokeira-edge/src/grpc/translate.rs:4236-4243,4261-4268`).
+For example, `WorkflowType = 'GROUP BY'` tests a workflow type. The quoted
+words do not introduce a grouping clause.
 
-- The edge splits `GROUP BY` off a count query with a substring search and accepts
-  only `ExecutionStatus`, refusing everything else with texts that lack the
-  `invalid query:` prefix (`crates/tokeira-edge/src/grpc/translate.rs:4149-4180`).
-- The projection compiles the rest with a hand-written splitter over ` AND `, ` OR `,
-  ` BETWEEN `, ` IN `, ` STARTS_WITH `, ` NOT STARTS_WITH `, ` IS NULL ` and the six
-  comparison operators (`crates/tokeira-projection/src/filter.rs:255-331`). It has no
-  general `NOT`, `NOT IN`, `NOT BETWEEN`, `IS NOT NULL`, `<>`, unary sign, backquoted
-  name, `LIMIT` or `ORDER BY` handling, and an unquoted word becomes a string value
-  (`filter.rs:442-466`).
-- Value typing is exact-type only: an integer for a `Double` field, a number for
-  `ExecutionStatus`, or a duration string for `ExecutionDuration` is refused, while an
-  unknown status name is accepted (`filter.rs:662-705`). `STARTS_WITH` is accepted on
-  `KeywordList` and `Text` (`filter.rs:707-723`).
-- Refusal texts are Tokeira's own (`unknown search attribute: X`,
-  `type mismatch for filter field`, `unsupported filter expression: …`), surfaced as
-  `INVALID_ARGUMENT` without the `invalid query:` prefix
-  (`crates/tokeira-projection/src/query_service.rs:25-30`,
-  `crates/tokeira-edge/src/errors.rs:598-602`).
-- `TemporalNamespaceDivision` and the name `archetype` resolve to the archetype-id
-  column, and the activity names `ActivityId` and `ActivityType` resolve on every
-  endpoint (`filter.rs:352-436`). A division set on a start request is stored but no
-  query can reach it, and no default division filter exists.
-- `ScheduleId` is not resolved on the Workflow_Endpoints.
-- An absent value is not treated as SQL `NULL` everywhere. Both stores already exclude
-  a run with no value from a scalar `!=` (`compile_scalar_custom_compare`,
-  `crates/tokeira-projection/src/dsql_store.rs:1595-1614`; `compare`,
-  `crates/tokeira-projection/src/memory.rs:811-814`). But both stores include it in
-  `NOT STARTS_WITH` and in any other `NOT`, because they negate a two-valued match
-  (`dsql_store.rs:1455`, `memory.rs:570`), and in `!=` on a `KeywordList` or `Text`
-  field (`dsql_store.rs:1579-1587`, `memory.rs:601-607`).
-  - Example: run `a` has no `CustomKeywordField`; `CustomKeywordField NOT STARTS_WITH
-    'x'` returns `a` today, and `1.32.0` does not return it.
-
-What already matches `1.32.0`: the custom-then-predefined resolution order with the
-`Temporal` prefix fallback (`filter.rs:404-434`), RFC 3339 and integer-nanosecond
-datetimes, quoted literals keeping their text, the endpoint-forced archetype scope,
-`GROUP BY ExecutionStatus` results, and the stored match semantics.
+- `crates/tokeira-projection/src/query_parser.rs` parses the expression and
+  clauses together. In `filter/query.rs`, `compile_query` resolves fields for
+  the endpoint, checks values and operators, and returns the filter and any
+  validated grouping field. The public query service prefixes a refusal with
+  `invalid query: ` (`query_service.rs:30-52`).
+- Workflow queries select runs with no division by default. Naming
+  `TemporalNamespaceDivision` in `GROUP BY` includes both named and missing
+  divisions (`filter/query.rs:79-121`). The endpoint still restricts the result
+  to workflows (`query_service.rs:71-93,137-149`).
+- Both stores apply SQL's three-valued logic (`memory.rs`, `eval_expr`, and
+  `dsql_store.rs`, `compile_polar`). For example, `CustomKeywordField NOT
+  STARTS_WITH 'x'` excludes a run with no value for that field.
 
 ## Requirements
 

@@ -1255,6 +1255,20 @@ struct NexusBrokerState {
     denied_workers: HashSet<(NamespaceId, TaskQueueName, WorkerIdentity)>,
     rate_origin: tokio::time::Instant,
     rate_limits: DispatchRateLimits,
+    /// Each queue's poller-scaling limiter and add/dispatch rates.
+    scaling: crate::poller_scaling::ScalingBook<NexusQueueKey>,
+}
+
+/// Count a Nexus task as added to queue `key`, as v1.31.0 counts every task
+/// matching dispatches (`DispatchNexusTask`,
+/// `physical_task_queue_manager.go:591` @ v1.31.0). Nexus tasks carry no
+/// priority, so they count under the default key.
+fn count_nexus_added(inner: &mut NexusBrokerState, key: &NexusQueueKey) {
+    let now = tokio::time::Instant::now();
+    inner
+        .scaling
+        .queue(key, now)
+        .added(crate::task_ordering::DEFAULT_PRIORITY_KEY, now);
 }
 
 impl Default for NexusBrokerState {
@@ -1266,6 +1280,7 @@ impl Default for NexusBrokerState {
             denied_workers: HashSet::new(),
             rate_origin: tokio::time::Instant::now(),
             rate_limits: DispatchRateLimits::default(),
+            scaling: crate::poller_scaling::ScalingBook::default(),
         }
     }
 }
@@ -1384,6 +1399,7 @@ impl NexusTaskBroker {
         let key = NexusQueueKey::unversioned(namespace_id, task_queue);
         task.origin = key.worker_task_origin();
         let mut inner = self.inner.lock().await;
+        count_nexus_added(&mut inner, &key);
         inner.ready.entry(key.clone()).or_default().push_back(task);
         let wake = inner.wakes.entry(key.clone()).or_default().clone();
         drop(inner);
@@ -1540,6 +1556,7 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
+        count_nexus_added(&mut inner, &key);
         inner
             .ready
             .entry(key.clone())
@@ -1619,6 +1636,7 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
+        count_nexus_added(&mut inner, &key);
         inner
             .ready
             .entry(key.clone())
@@ -1686,6 +1704,7 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
+        count_nexus_added(&mut inner, &key);
         inner
             .ready
             .entry(key.clone())
@@ -1829,11 +1848,17 @@ impl NexusTaskBroker {
         worker: &WorkerIdentity,
         wait_for: tokio::time::Duration,
     ) -> Option<NexusTask> {
+        // This poll began here. A Nexus task is never backlog in v1.31.0's
+        // matching, so a match records no taken backlog age.
+        let began = tokio::time::Instant::now();
         if self.is_denied(&key, worker).await {
             return None;
         }
         match self.try_take(&key).await {
-            NexusTakeOutcome::Ready(task) => return Some(task),
+            NexusTakeOutcome::Ready(task) => {
+                crate::poller_scaling::record_poll_match(began, tokio::time::Instant::now(), None);
+                return Some(task);
+            }
             NexusTakeOutcome::WaitUntil(_)
             | NexusTakeOutcome::Blocked
             | NexusTakeOutcome::Empty => {}
@@ -1871,7 +1896,14 @@ impl NexusTaskBroker {
                 return None;
             }
             let rate_wait = match self.try_take(&key).await {
-                NexusTakeOutcome::Ready(task) => return Some(task),
+                NexusTakeOutcome::Ready(task) => {
+                    crate::poller_scaling::record_poll_match(
+                        began,
+                        tokio::time::Instant::now(),
+                        None,
+                    );
+                    return Some(task);
+                }
                 NexusTakeOutcome::WaitUntil(eligible_at) => {
                     eligible_at.saturating_duration_since(tokio::time::Instant::now())
                 }
@@ -1916,11 +1948,35 @@ impl NexusTaskBroker {
             ))
     }
 
-    /// Whether a Nexus poll that just claimed one task left runnable work on
-    /// the same queue. Nexus tasks have no durable matching backlog in
-    /// v1.31.0, so its poller scaler uses add/dispatch pressure instead
-    /// (`physical_task_queue_manager.go:878-883 @ v1.31.0`); remaining ready
-    /// tasks are Tokeira's direct equivalent signal.
+    /// The poller-scaling decision for a Nexus poll on `key` that matched as
+    /// `matched` says, made now; see
+    /// [`crate::InMemoryBroker::poller_scaling_decision`]. A Nexus task is
+    /// never backlog in v1.31.0's matching, which only ever sync-matches one
+    /// (`DispatchNexusTask`, `physical_task_queue_manager.go:586-592` @
+    /// v1.31.0), so a Nexus queue scales up on its add and dispatch rates
+    /// alone (`physical_task_queue_manager.go:882-885` @ v1.31.0). A Nexus
+    /// queue is always normal, so it takes the root's rate rule.
+    pub async fn poller_scaling_decision(
+        &self,
+        key: &NexusQueueKey,
+        matched: &crate::PollMatch,
+        poll_started: tokio::time::Instant,
+        recent_pollers: usize,
+    ) -> Option<i32> {
+        if let Some(decision) = crate::poller_scaling::decide_by_wait(matched.waited(poll_started))
+        {
+            return Some(decision);
+        }
+        let now = tokio::time::Instant::now();
+        self.inner
+            .lock()
+            .await
+            .scaling
+            .queue(key, now)
+            .decide(now, recent_pollers, true, || false)
+    }
+
+    /// Whether a Nexus queue holds tasks no poll has taken yet.
     pub async fn has_runnable_backlog(
         &self,
         namespace_id: NamespaceId,
@@ -2038,6 +2094,11 @@ impl NexusTaskBroker {
             inner
                 .rate_limits
                 .consume(&config_key, &effective, config.as_ref(), now);
+            let taken_at = tokio::time::Instant::now();
+            inner
+                .scaling
+                .queue(key, taken_at)
+                .dispatched(crate::task_ordering::DEFAULT_PRIORITY_KEY, taken_at);
         }
         let outcome = task.map_or(NexusTakeOutcome::Empty, NexusTakeOutcome::Ready);
         drop(inner);
@@ -2973,6 +3034,64 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
+    }
+
+    // Nexus tasks added faster than they are dispatched add a poller; a poll
+    // that waited a second or more drops one.
+    #[tokio::test(start_paused = true)]
+    async fn nexus_poller_scaling_follows_rates_and_waits() {
+        let namespace_id = NamespaceId::new();
+        let task_queue = TaskQueueName("nexus-scaling".to_owned());
+        let key = NexusQueueKey::unversioned(namespace_id, task_queue.clone());
+        let broker = NexusTaskBroker::default();
+        for n in 0..3 {
+            broker
+                .publish(
+                    namespace_id,
+                    task_queue.clone(),
+                    NexusTask {
+                        token: NexusTaskToken {
+                            namespace_id: namespace_id.0.to_string(),
+                            task_queue: task_queue.0.clone(),
+                            task_id: format!("task-{n}"),
+                        },
+                        request: cancel_request(&format!("operation-{n}")),
+                        origin: key.worker_task_origin(),
+                    },
+                )
+                .await;
+        }
+        tokio::time::advance(tokio::time::Duration::from_millis(10)).await;
+        let poll_started = tokio::time::Instant::now();
+        let (task, matched) = crate::scope_poll_match(
+            None,
+            broker.poll_versioned_for_worker(
+                key.clone(),
+                &WorkerIdentity(String::new()),
+                tokio::time::Duration::ZERO,
+            ),
+        )
+        .await;
+        assert!(task.is_some());
+        let matched = matched.expect("the take records its match");
+        assert_eq!(matched.taken_age, None);
+        assert_eq!(
+            broker
+                .poller_scaling_decision(&key, &matched, poll_started, 1)
+                .await,
+            Some(1)
+        );
+        assert_eq!(
+            broker
+                .poller_scaling_decision(
+                    &key,
+                    &matched,
+                    poll_started - crate::poller_scaling::SCALING_WAIT_TIME,
+                    1,
+                )
+                .await,
+            Some(-1)
+        );
     }
 
     #[tokio::test]

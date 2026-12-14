@@ -54,6 +54,7 @@ pub use outbound::delivery::{
     DeliveryPhase, OutboundDeliveryOutcome, OutboundDeliveryReference, OutboundDeliveryTransport,
     OutboundTerminalCause,
 };
+pub mod poller_scaling;
 pub mod publisher;
 mod purge;
 pub mod query;
@@ -119,6 +120,7 @@ pub use membership::*;
 pub use metrics::*;
 pub use nexus::*;
 pub use nexus_http::*;
+pub use poller_scaling::{PollMatch, TaskRates, scope_poll_match};
 pub use publisher::*;
 pub use query::*;
 pub use recovery::*;

@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeTaskQueue and DescribeWorkerDeploymentVersion report task add and dispatch rates per priority key, as v1.31.0 does, instead of zero.
+time: 2026-12-14T16:55:15Z
+custom:
+    Slice: 7a30d475-0c02-4a3c-8413-9efccb4adcf3

@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow, activity and Nexus polls return v1.31.0's poller-scaling decision, which can now drop a poller and adds one only when backlog ages or tasks outpace dispatch.
+time: 2026-12-14T16:55:15Z
+custom:
+    Slice: 321280c5-d2cf-429b-9d87-181ab63600a4

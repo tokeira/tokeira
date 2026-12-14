@@ -98,7 +98,7 @@ are durable and must survive process restart.
 - **Version membership cache:** A runtime-scoped TTL cache of both positive and negative
   answers to whether a Deployment Version has polled a workflow task queue.
 - **Version reactivation:** A best-effort, post-commit transition of a pinned target
-  Version from `INACTIVE`/`DRAINED` back to `DRAINING`, gated and TTL-deduplicated.
+  Version from `INACTIVE` or `DRAINED` to `DRAINING` under a conditional write.
 - **Version target observation:** A tri-state per-run value that distinguishes no
   observed target, the unversioned target, and a concrete Deployment Version. The
   distinction is required because an absent notification is not equivalent to a
@@ -137,9 +137,10 @@ are durable and must survive process restart.
   **out of scope**; they remain under their existing handlers per the tracker.
 - Pinned start, signal-with-start, update-options, batch update, and post-reset paths
   validate explicit Version membership through one runtime-scoped cache. Successful
-  pinned operations may reactivate their target through one runtime-scoped,
-  TTL-deduplicated cache. Dispatch derives physical Deployment-Version routing from the
-  durable registry and authoritative run state before broker publication.
+  pinned operations share one pending reactivation per version. The registry
+  checks durable status again on every attempt. Dispatch derives physical
+  Deployment-Version routing from the durable registry and authoritative run
+  state before broker publication.
 - Pinned workflow tasks receive the v1.31.0 target-change notification exactly once per
   non-declined target, including the distinct unversioned target, and Continue-as-New
   successors inherit the target-decline lineage needed to suppress notification loops.
@@ -843,7 +844,7 @@ their version and AutoUpgrade workflows follow the Current Version.
     physical Deployment-Version queue from the authoritative run state and durable
     routing config. The broker queue SHALL remain a disposable derived effect.
 11. THE runtime SHALL use one shared `DeploymentRegistry` instance for edge adapters,
-    poll admission, membership/reactivation caches, and dispatch publication; it SHALL
+    poll admission, membership checks, reactivation and dispatch publication. It SHALL
     NOT construct a fresh cache-bearing registry per request.
 12. WHEN a workflow task is published before the first versioned poll has registered
     the task queue's Deployment-Version membership, THEN admission of a versioned poll
@@ -966,31 +967,57 @@ so that pinned routing is safe without adding latency or partial side effects.
    with no run mutation.
 2. THE runtime SHALL cache both positive and negative membership answers by namespace,
    workflow task-queue family, deployment name, and build id. Entries SHALL expire after
-   `history.versionMembershipCacheTTL` (v1.31.0 default one second, clamped to at least
-   one second), so creating a Version does not invalidate an earlier negative answer
-   before its TTL (`common/worker_versioning/worker_versioning.go` and
-   `service/history/fx.go @ v1.31.0`).
-3. WHEN `history.enableVersionReactivationSignals` is true AND a successful start,
-   signal-with-start, update-options, batch update, or post-reset operation concretely
-   pins a workflow, THE runtime SHALL best-effort reactivate an `INACTIVE` or `DRAINED`
-   target Version to `DRAINING` after the run mutation commits. Reactivation failure
-   SHALL NOT fail or roll back the already committed workflow operation. A start, a
-   signal-with-start and the start of ExecuteMultiOperation SHALL reactivate only where
-   the call starts a run, not where it uses or signals a running workflow or repeats a
-   request ID; the start of ExecuteMultiOperation SHALL do so also when its update then
-   fails (`service/history/api/startworkflow/api.go:212-217, 224`;
-   `service/history/api/signalwithstartworkflow/api.go:92-94 @ v1.31.0`).
-4. THE runtime SHALL TTL-deduplicate reactivation by namespace, deployment name, and
-   build id using `history.versionReactivationSignalCacheTTL` (v1.31.0 default ten
-   seconds, clamped to at least one second). Concurrent or repeated operations inside
-   the TTL SHALL cause at most one logical reactivation.
-5. IF reactivation is disabled, the operation is unsuccessful, the override is absent,
-   auto-upgrade, or cleared, or the target Version is already Current/Ramping/Draining,
-   THEN the runtime SHALL make no reactivation state change.
-6. Tokeira SHALL apply the observable reactivation directly to its durable Deployment
-   registry rather than creating Temporal's internal Version workflow; this is an
-   architecture-preserving implementation of
-   `service/history/api/worker_versioning_util.go @ v1.31.0`.
+   `history.versionMembershipCacheTTL` (default and minimum one second).
+   THE registry SHALL keep at most 10,000 entries, evicting only completed
+   answers and choosing expired answers first. WHEN a shared read fails,
+   THE registry SHALL return the error to all waiters and remove only that
+   read so the next admission can retry. For example, creating a Version
+   leaves a negative answer in effect until expiry or eviction
+   (`common/worker_versioning/worker_versioning.go:711-748`,
+   `common/dynamicconfig/constants.go:3240-3250` and
+   `service/history/fx.go:504-518 @ v1.32.0`).
+3. WHEN reactivation is enabled (stock on) AND a start, signal-with-start, start
+   of ExecuteMultiOperation or child start creates a run, or a reset commits
+   post-reset options, THE runtime SHALL attempt to move each eligible
+   Override_Target from `INACTIVE` or `DRAINED` to `DRAINING`.
+   WHEN a direct or batch options change commits with reactivation enabled,
+   THE runtime SHALL attempt the same move for the merged Override_Target
+   unless the requested override's eligibility check says to skip it.
+   For example, changing only priority on a pinned run reactivates its drained
+   version. A concurrent clear that commits first leaves no target. An
+   unchanged priority alone makes no write and triggers no reactivation
+   (`service/history/api/updateworkflowoptions/api.go:85-125,174-188`,
+   `common/worker_versioning/worker_versioning.go:814-829 @ v1.32.0`).
+   A pinned or one-time override supplies an Override_Target as defined in
+   [v132-worker-deployments](../v132-worker-deployments/requirements.md).
+   Reactivation SHALL run asynchronously after commit. A slow or failed
+   attempt SHALL NOT delay the reply, the child's first task or shard release
+   during shutdown, or undo the committed write.
+   A start SHALL reactivate only when it creates a run, including when the update
+   in ExecuteMultiOperation then fails. A retry of the start request or a call that
+   uses or signals a running workflow starts no run
+   (`service/history/api/startworkflow/api.go:206-224`,
+   `service/history/api/signalwithstartworkflow/api.go:73-94`,
+   `service/history/api/worker_versioning_util.go:41-61 @ v1.32.0`).
+4. THE runtime SHALL move the version at most once each time it is found `INACTIVE`
+   or `DRAINED`, even under concurrent writes. For example, two starts
+   targeting a drained version move it once.
+   WHEN an attempt moves the version or finds it already active or draining,
+   THE registry SHALL suppress reactivation only for membership observations
+   at or below the deployment generation it stored or read. THE runtime
+   SHALL use each start's own observation even if the queue entry expires
+   or is replaced before commit. A start that observes a newer drain SHALL get another
+   attempt even if it commits while the earlier attempt is running
+   (`service/worker/workerdeployment/version_workflow.go:161-182,1200-1212,1343-1350`,
+   `service/worker/workerdeployment/client.go:2075-2082,2114-2122 @ v1.32.0`).
+5. IF reactivation is disabled, the operation fails, the resulting override is absent,
+   cleared, `AutoUpgrade` or `PinnedUnrecognised`, or the target is `CURRENT`,
+   `RAMPING`, `DRAINING` or deleted, THEN the runtime SHALL make no reactivation
+   state change.
+6. THE runtime SHALL apply reactivation directly to its durable Deployment
+   registry. The conditional write enforces the status check performed by
+   Temporal's Version workflow
+   (`service/worker/workerdeployment/version_workflow.go:161-182 @ v1.32.0`).
 
 ### Requirement 15: Target-Change Notification and Continue-as-New Versioning
 

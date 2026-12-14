@@ -7032,7 +7032,15 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
             // workflow_task_completed_handler.go:1055 @ v1.31.0`).
             let child_namespace =
                 non_empty(attrs.namespace).unwrap_or_else(|| default_namespace.to_string());
+            // Keep the child intact for target namespace resolution and
+            // search attribute validation, even on a malformed override
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1161-1206 @ v1.32.0).
+            let versioning_override = versioning_override_to_edge(attrs.versioning_override)
+                .map(|value| value.as_ref().map(versioning_override_to_kernel))
+                .map_err(|error| error.to_string())
+                .transpose();
             Ok(WorkflowCommand::StartChildWorkflow {
+                versioning_override,
                 child_workflow_id: WorkflowId(attrs.workflow_id),
                 namespace_id: NamespaceId(Uuid::nil()),
                 namespace: non_empty(child_namespace),
@@ -7396,6 +7404,7 @@ pub fn workflow_command_to_proto(
             parent_close_policy,
             reuse_policy: _,
             priority,
+            versioning_override,
         } => Some(Attributes::StartChildWorkflowExecutionCommandAttributes(
             command::StartChildWorkflowExecutionCommandAttributes {
                 namespace: namespace
@@ -7417,6 +7426,12 @@ pub fn workflow_command_to_proto(
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 retry_policy: retry_policy.as_ref().map(retry_policy_from_domain),
                 cron_schedule: cron_schedule.clone().unwrap_or_default(),
+                versioning_override: versioning_override
+                    .as_ref()
+                    .map(Result::as_ref)
+                    .transpose()
+                    .map_err(|message| invalid_argument(message))?
+                    .map(versioning_override_from_edge),
                 parent_close_policy: parent_close_policy_from_domain(*parent_close_policy),
                 priority: priority.as_ref().map(priority_from_kernel),
                 ..Default::default()

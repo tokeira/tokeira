@@ -959,6 +959,9 @@ pub enum HistoryEventKind {
         priority: Option<Priority>,
         /// Accepted reuse policy; legacy initiation events did not persist it.
         reuse_policy: crate::WorkflowIdReusePolicy,
+        /// The accepted override survives retries independently of parent routing.
+        #[serde(default)]
+        versioning_override: Option<VersioningOverride>,
     },
     /// Resolution retaining the accepted control value and completion identity.
     ExternalWorkflowExecutionSignaledV2 {
@@ -1131,6 +1134,20 @@ impl HistoryEventKind {
             _ => None,
         }
     }
+
+    /// Returns the explicit override recorded at child initiation. Legacy
+    /// initiations, omitted overrides and unrelated events return `None`.
+    #[must_use]
+    pub fn child_versioning_override(&self) -> Option<&VersioningOverride> {
+        match self {
+            Self::StartChildWorkflowExecutionInitiatedV2 {
+                versioning_override,
+                ..
+            } => versioning_override.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Accepted child reuse policy, or `None` when this event carries no policy.
     /// Legacy child initiations must not be recovered by guessing a default.
     #[must_use]

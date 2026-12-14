@@ -45,6 +45,8 @@ use tokeira_types::{
     TaskQueueName,
 };
 
+use tokio::sync::OnceCell;
+
 use crate::{DisabledWorkerComputeSink, WorkerComputeReconcileSink, WorkerRegistry};
 
 const MAX_CAS_ATTEMPTS: usize = 32;
@@ -55,7 +57,12 @@ const ACTIVE_POLLER_WINDOW: Duration = Duration::minutes(5);
 const DRAINAGE_VISIBILITY_GRACE_PERIOD: Duration = Duration::minutes(3);
 const DRAINAGE_REFRESH_INTERVAL: Duration = Duration::minutes(3);
 const VERSION_MEMBERSHIP_CACHE_TTL: Duration = Duration::seconds(1);
-const VERSION_REACTIVATION_CACHE_TTL: Duration = Duration::seconds(10);
+// Negative answers can name arbitrary versions or queues. Count both kinds of
+// answer against the history cache's default, not the number of stored builds
+// (service/history/fx.go:504-518, common/dynamicconfig/constants.go:3240-3250 @ v1.32.0).
+const VERSION_MEMBERSHIP_CACHE_MAX_SIZE: usize = 10_000;
+// Independent of the demotion transport (common/dynamicconfig/constants.go:1508-1512,3260-3266 @ v1.32.0).
+const VERSION_REACTIVATION_ENABLED: bool = true;
 const TASK_ADD_RATE_WINDOW: Duration = Duration::seconds(30);
 /// Reserved version string for unversioned workers; a `version` field carrying this
 /// (or empty) resolves to a nil Version rather than a real `(deployment, build_id)`
@@ -143,50 +150,263 @@ fn version_membership_cache_ttl() -> Duration {
 }
 
 #[cfg(not(feature = "conformance"))]
-fn version_reactivation_cache_ttl() -> Duration {
-    VERSION_REACTIVATION_CACHE_TTL
-}
-
-#[cfg(feature = "conformance")]
-fn version_reactivation_cache_ttl() -> Duration {
-    crate::conformance::reads()
-        .get_duration("history.versionReactivationSignalCacheTTL")
-        .and_then(|value| Duration::try_from(value).ok())
-        .unwrap_or(VERSION_REACTIVATION_CACHE_TTL)
-        .max(Duration::seconds(1))
-}
-
-#[cfg(not(feature = "conformance"))]
 fn version_reactivation_enabled() -> bool {
-    false
+    VERSION_REACTIVATION_ENABLED
 }
 
 #[cfg(feature = "conformance")]
 fn version_reactivation_enabled() -> bool {
     crate::conformance::reads()
         .get_bool("history.enableVersionReactivationSignals")
-        .unwrap_or(false)
+        .unwrap_or(VERSION_REACTIVATION_ENABLED)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct VersionMembershipCacheKey {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct VersionKey {
     namespace_id: NamespaceId,
-    task_queue: String,
     deployment_name: String,
     build_id: String,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CachedMembership {
-    present: bool,
+#[derive(Default)]
+struct MembershipCache {
+    versions: HashMap<VersionKey, VersionMembership>,
+    // A permit owns this entry even if eviction removes its last queue.
+    // Only live tasks need reservations, never negative cache entries.
+    in_flight: HashMap<VersionKey, WaitingStarts>,
+    // Pending reads count towards capacity, but only completed answers
+    // enter the eviction index. Evicting a slow read would duplicate it.
+    entries: usize,
+    expirations: BTreeSet<(OffsetDateTime, VersionKey, String)>,
+}
+
+#[derive(Default)]
+struct VersionMembership {
+    queues: HashMap<String, QueueMembership>,
+    reactivated: u64,
+}
+
+#[derive(Default)]
+struct WaitingStarts {
+    newest_generation: u64,
+    unchecked: bool,
+}
+
+type MembershipCell = OnceCell<Result<CachedMembership, RegistryError>>;
+
+enum MembershipLookup {
+    Cached(CachedMembership),
+    Read(Arc<MembershipCell>),
+}
+
+struct QueueMembership {
     expires_at: OffsetDateTime,
+    result: Arc<MembershipCell>,
+    readers: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct VersionReactivationCacheKey {
-    namespace_id: NamespaceId,
-    deployment_name: String,
-    build_id: String,
+impl MembershipCache {
+    fn observe(
+        &mut self,
+        key: &VersionKey,
+        queue: &str,
+        now: OffsetDateTime,
+        ttl: Duration,
+    ) -> MembershipLookup {
+        if let Some(version) = self.versions.get_mut(key)
+            && let Some(entry) = version.queues.get_mut(queue)
+        {
+            // A slow read can outlast the TTL. Its waiters still need the same
+            // result, especially if the store is timing out.
+            if let Some(Ok(answer)) = entry.result.get() {
+                if entry.expires_at > now {
+                    return MembershipLookup::Cached(
+                        answer.after_reactivation(version.reactivated),
+                    );
+                }
+                self.remove_queue(key, queue);
+            } else {
+                entry.readers += 1;
+                return MembershipLookup::Read(entry.result.clone());
+            }
+        }
+        let result = Arc::new(OnceCell::new());
+        if self.entries == VERSION_MEMBERSHIP_CACHE_MAX_SIZE {
+            let Some((_, oldest, family)) = self.expirations.first().cloned() else {
+                // All slots are reading distinct queues. Leave this miss
+                // uncached to preserve the bound without blocking admission.
+                return MembershipLookup::Read(result);
+            };
+            self.remove_queue(&oldest, &family);
+        }
+        self.entries += 1;
+        self.versions.entry(key.clone()).or_default().queues.insert(
+            queue.to_owned(),
+            QueueMembership {
+                expires_at: now + ttl,
+                result: result.clone(),
+                readers: 1,
+            },
+        );
+        MembershipLookup::Read(result)
+    }
+
+    fn remove_queue(&mut self, key: &VersionKey, queue: &str) {
+        let version = self.versions.get_mut(key).expect("indexed version");
+        let entry = version.queues.remove(queue).expect("indexed queue");
+        self.entries -= 1;
+        self.expirations
+            .remove(&(entry.expires_at, key.clone(), queue.to_owned()));
+        if version.queues.is_empty() {
+            self.versions.remove(key);
+        }
+    }
+}
+
+struct MembershipRead<'a> {
+    cache: &'a Mutex<MembershipCache>,
+    key: &'a VersionKey,
+    queue: &'a str,
+    cell: Arc<MembershipCell>,
+}
+
+impl MembershipRead<'_> {
+    fn finish(&self, answer: CachedMembership) -> CachedMembership {
+        let mut cache = self.cache.lock().expect("membership cache lock poisoned");
+        let Some(version) = cache.versions.get_mut(self.key) else {
+            return answer;
+        };
+        let answer = answer.after_reactivation(version.reactivated);
+        // Only the first waiter to return indexes the answer. A detached
+        // read still serves its waiters but must never index its replacement.
+        if let Some(entry) = version.queues.get_mut(self.queue)
+            && Arc::ptr_eq(&entry.result, &self.cell)
+            && entry.readers != 0
+        {
+            entry.readers = 0;
+            let expires_at = entry.expires_at;
+            cache
+                .expirations
+                .insert((expires_at, self.key.clone(), self.queue.to_owned()));
+        }
+        answer
+    }
+}
+
+impl Drop for MembershipRead<'_> {
+    fn drop(&mut self) {
+        if self.cell.initialized() {
+            return;
+        }
+        let mut cache = self.cache.lock().expect("membership cache lock poisoned");
+        let Some(entry) = cache
+            .versions
+            .get_mut(self.key)
+            .and_then(|version| version.queues.get_mut(self.queue))
+            .filter(|entry| Arc::ptr_eq(&entry.result, &self.cell) && !self.cell.initialized())
+        else {
+            return;
+        };
+        // If the initializer is cancelled, another waiter can finish the
+        // read. The last cancellation must free the unindexed slot.
+        entry.readers -= 1;
+        if entry.readers == 0 {
+            cache.remove_queue(self.key, self.queue);
+        }
+    }
+}
+
+struct ReactivationPermit {
+    cache: Arc<Mutex<MembershipCache>>,
+    key: VersionKey,
+    released: bool,
+}
+
+impl ReactivationPermit {
+    fn needs_another_attempt(&mut self, generation: Option<u64>) -> bool {
+        let mut cache = self.cache.lock().expect("membership cache lock poisoned");
+        if let Some(generation) = generation
+            && let Some(version) = cache.versions.get_mut(&self.key)
+        {
+            version.reactivated = version.reactivated.max(generation);
+        }
+        // A no-op can read DRAINING before a waiting start sees a newer
+        // DRAINED generation. Keep the reservation for one further check
+        // in the same task if the attempt did not cover all waiting starts.
+        // Deciding and releasing under this lock closes the race with a
+        // start committing just as the task finishes. A failed attempt
+        // covers nothing and retries only for a separate waiting request
+        // (service/worker/workerdeployment/version_workflow.go:1200-1212,1343-1350
+        // and service/worker/workerdeployment/client.go:2075-2082,2114-2122 @ v1.32.0).
+        let waiting = cache
+            .in_flight
+            .get_mut(&self.key)
+            .expect("owned reservation");
+        if waiting.unchecked || waiting.newest_generation > generation.unwrap_or_default() {
+            *waiting = WaitingStarts::default();
+            return true;
+        }
+        cache.in_flight.remove(&self.key);
+        self.released = true;
+        false
+    }
+}
+
+impl Drop for ReactivationPermit {
+    fn drop(&mut self) {
+        // Cancellation abandons the attempt without consuming eligibility.
+        // After normal release a different task may already own this version.
+        if !self.released {
+            self.cache
+                .lock()
+                .expect("membership cache lock poisoned")
+                .in_flight
+                .remove(&self.key);
+        }
+    }
+}
+
+/// The admission decision travels with the request until commit. A generation
+/// belongs only to the deployment that supplied the membership observation
+/// (common/worker_versioning/worker_versioning.go:711-748 @ v1.32.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionReactivation {
+    /// Admission saw an active, draining or already covered version.
+    Skip,
+    /// No membership check supplied a generation for the committed pin.
+    Unchecked,
+    /// The target was idle at this deployment generation.
+    Observed(u64),
+}
+
+/// Membership and eligibility come from one snapshot even when the queue
+/// entry expires before the start commits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CachedMembership {
+    /// A negative observation refuses the start even if the deployment exists.
+    pub(crate) present: bool,
+    /// Only an idle version permits a post-commit attempt.
+    pub(crate) reactivation: VersionReactivation,
+}
+
+impl CachedMembership {
+    fn after_reactivation(mut self, covered: u64) -> Self {
+        if let VersionReactivation::Observed(generation) = self.reactivation
+            && generation <= covered
+        {
+            self.reactivation = VersionReactivation::Skip;
+        }
+        self
+    }
+}
+
+/// Only inactive and drained versions can enter draining on a new pin
+/// (service/worker/workerdeployment/version_workflow.go:161-182 @ v1.32.0).
+fn can_reactivate(status: WorkerDeploymentVersionStatus) -> bool {
+    matches!(
+        status,
+        WorkerDeploymentVersionStatus::Drained | WorkerDeploymentVersionStatus::Inactive
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,13 +426,13 @@ fn drainage_refresh_interval() -> Duration {
 /// Runtime owner for Worker Deployment registry state.
 #[derive(Clone)]
 pub struct DeploymentRegistry {
+    shutdown: Option<crate::RuntimeShutdownHandle>,
     identities: Arc<dyn tokeira_types::IdentitySource>,
     repository: Arc<dyn WorkerDeploymentRepository>,
     run_repository: Option<Arc<dyn RunRepository>>,
     worker_registry: WorkerRegistry,
     clock: Arc<dyn Clock>,
-    membership_cache: Arc<Mutex<HashMap<VersionMembershipCacheKey, CachedMembership>>>,
-    reactivation_cache: Arc<Mutex<HashMap<VersionReactivationCacheKey, OffsetDateTime>>>,
+    membership_cache: Arc<Mutex<MembershipCache>>,
     worker_compute_reconcile_sink: Arc<Mutex<Arc<dyn WorkerComputeReconcileSink>>>,
 }
 
@@ -239,13 +459,13 @@ impl DeploymentRegistry {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
+            shutdown: None,
             identities: Arc::new(tokeira_types::RandomIdentities),
             repository,
             run_repository: None,
             worker_registry,
             clock,
-            membership_cache: Arc::new(Mutex::new(HashMap::new())),
-            reactivation_cache: Arc::new(Mutex::new(HashMap::new())),
+            membership_cache: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
@@ -272,13 +492,13 @@ impl DeploymentRegistry {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
+            shutdown: None,
             identities: Arc::new(tokeira_types::RandomIdentities),
             repository,
             run_repository: Some(run_repository),
             worker_registry,
             clock,
-            membership_cache: Arc::new(Mutex::new(HashMap::new())),
-            reactivation_cache: Arc::new(Mutex::new(HashMap::new())),
+            membership_cache: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
@@ -350,21 +570,37 @@ impl DeploymentRegistry {
             ))
     }
 
-    /// Validate that a pinned version has polled the workflow task-queue family.
-    ///
-    /// Both positive and negative results are cached. That staleness is part of
-    /// the v1.31.0 public behavior: a poll that creates a missing version does
-    /// not invalidate an earlier negative membership result
-    /// (`common/worker_versioning/version_membership_cache.go @ v1.31.0`).
+    /// Child admission must distinguish an absent queue from a failed lookup.
+    /// Only the former can produce a terminal failure on the parent.
+    pub(crate) async fn child_membership(
+        &self,
+        namespace_id: NamespaceId,
+        queue: &TaskQueueName,
+        version: &tokeira_kernel::WorkerDeploymentVersionRef,
+    ) -> Result<CachedMembership, RegistryError> {
+        self.version_membership_with_ttl(
+            namespace_id,
+            &queue.0,
+            &version.deployment_name,
+            &version.build_id,
+            version_membership_cache_ttl(),
+        )
+        .await
+    }
+
+    /// Reject a missing workflow queue and retain the observed generation
+    /// for reactivation after commit. Positive and negative answers share
+    /// the membership TTL, including the skip decision
+    /// (common/worker_versioning/worker_versioning.go:711-748 @ v1.32.0).
     pub async fn validate_pinned_workflow_version(
         &self,
         namespace_id: NamespaceId,
         task_queue: &str,
         deployment_name: &str,
         build_id: &str,
-    ) -> Result<(), RegistryError> {
-        let present = self
-            .version_has_workflow_task_queue_with_ttl(
+    ) -> Result<VersionReactivation, RegistryError> {
+        let membership = self
+            .version_membership_with_ttl(
                 namespace_id,
                 task_queue,
                 deployment_name,
@@ -373,11 +609,12 @@ impl DeploymentRegistry {
             )
             .await?;
         membership_result(
-            present,
+            membership.present,
             deployment_name,
             build_id,
             task_queue_family_name(task_queue),
-        )
+        )?;
+        Ok(membership.reactivation)
     }
 
     /// Return whether a Version owns a workflow task-queue family.
@@ -393,7 +630,7 @@ impl DeploymentRegistry {
         deployment_name: &str,
         build_id: &str,
     ) -> Result<bool, RegistryError> {
-        self.version_has_workflow_task_queue_with_ttl(
+        self.version_membership_with_ttl(
             namespace_id,
             task_queue,
             deployment_name,
@@ -401,67 +638,91 @@ impl DeploymentRegistry {
             version_membership_cache_ttl(),
         )
         .await
+        .map(|membership| membership.present)
     }
 
-    async fn version_has_workflow_task_queue_with_ttl(
+    async fn version_membership_with_ttl(
         &self,
         namespace_id: NamespaceId,
         task_queue: &str,
         deployment_name: &str,
         build_id: &str,
         cache_ttl: Duration,
-    ) -> Result<bool, RegistryError> {
-        let task_queue = task_queue_family_name(task_queue).to_string();
-        let key = VersionMembershipCacheKey {
+    ) -> Result<CachedMembership, RegistryError> {
+        let task_queue = task_queue_family_name(task_queue);
+        let key = VersionKey {
             namespace_id,
-            task_queue: task_queue.clone(),
-            deployment_name: deployment_name.to_string(),
-            build_id: build_id.to_string(),
+            deployment_name: deployment_name.to_owned(),
+            build_id: build_id.to_owned(),
         };
         let now = self.clock.now();
-        if let Some(cached) = self
+        let lookup = self
             .membership_cache
             .lock()
             .expect("membership cache lock poisoned")
-            .get(&key)
-            .copied()
-            .filter(|cached| cached.expires_at > now)
-        {
-            return Ok(cached.present);
-        }
-
-        let deployment_key = DeploymentKey {
-            namespace_id,
-            deployment_name: DeploymentName(deployment_name.to_string()),
+            .observe(&key, task_queue, now, cache_ttl);
+        let cell = match lookup {
+            MembershipLookup::Cached(answer) => return Ok(answer),
+            MembershipLookup::Read(cell) => cell,
         };
-        let present = self
-            .repository
-            .load_deployment(&deployment_key)
-            .await
-            .map_err(RegistryError::from_storage_error)?
-            .and_then(|deployment| {
-                deployment
-                    .versions
-                    .get(&BuildId(build_id.to_string()))
-                    .cloned()
-            })
-            .is_some_and(|version| {
-                version.polled_task_queues.iter().any(|polled| {
-                    polled.name == task_queue
-                        && polled.task_queue_type == DeploymentTaskQueueType::Workflow
+        let read = MembershipRead {
+            cache: &self.membership_cache,
+            key: &key,
+            queue: task_queue,
+            cell,
+        };
+        let membership = read
+            .cell
+            .get_or_init(|| async {
+                let deployment_key = DeploymentKey {
+                    namespace_id,
+                    deployment_name: DeploymentName(deployment_name.to_owned()),
+                };
+                let record = match self.repository.load_deployment(&deployment_key).await {
+                    Ok(record) => record,
+                    Err(error) => {
+                        // Detach the failed cell before publishing its error. Existing
+                        // waiters own the cell and all receive that error, while a
+                        // new admission can retry. A late failure must leave
+                        // any replacement for the same key intact.
+                        let mut cache = self
+                            .membership_cache
+                            .lock()
+                            .expect("membership cache lock poisoned");
+                        if cache
+                            .versions
+                            .get(&key)
+                            .and_then(|version| version.queues.get(task_queue))
+                            .is_some_and(|entry| Arc::ptr_eq(&entry.result, &read.cell))
+                        {
+                            cache.remove_queue(&key, task_queue);
+                        }
+                        return Err(RegistryError::from_storage_error(error));
+                    }
+                };
+                let version = record
+                    .as_ref()
+                    .and_then(|deployment| deployment.versions.get(&BuildId(build_id.to_owned())));
+                // One observation supplies both decisions. A later status read could
+                // reactivate a version that was still current when the write was admitted.
+                Ok(CachedMembership {
+                    present: version.is_some_and(|version| {
+                        version.polled_task_queues.iter().any(|polled| {
+                            polled.name == task_queue
+                                && polled.task_queue_type == DeploymentTaskQueueType::Workflow
+                        })
+                    }),
+                    reactivation: match (record.as_ref(), version) {
+                        (Some(record), Some(version)) if can_reactivate(version.status) => {
+                            VersionReactivation::Observed(record.conflict_token.generation())
+                        }
+                        _ => VersionReactivation::Skip,
+                    },
                 })
-            });
-        self.membership_cache
-            .lock()
-            .expect("membership cache lock poisoned")
-            .insert(
-                key,
-                CachedMembership {
-                    present,
-                    expires_at: now + cache_ttl,
-                },
-            );
-        Ok(present)
+            })
+            .await
+            .clone()?;
+        Ok(read.finish(membership))
     }
 
     #[cfg(test)]
@@ -473,8 +734,8 @@ impl DeploymentRegistry {
         build_id: &str,
         cache_ttl: Duration,
     ) -> Result<(), RegistryError> {
-        let present = self
-            .version_has_workflow_task_queue_with_ttl(
+        let membership = self
+            .version_membership_with_ttl(
                 namespace_id,
                 task_queue,
                 deployment_name,
@@ -483,33 +744,140 @@ impl DeploymentRegistry {
             )
             .await?;
         membership_result(
-            present,
+            membership.present,
             deployment_name,
             build_id,
             task_queue_family_name(task_queue),
         )
     }
 
-    /// Best-effort reactivation of a version targeted by a successful pinned operation.
-    ///
-    /// The cache check and insertion are atomic, so concurrent starts emit one
-    /// logical reactivation within the configured TTL. Tokeira applies that
-    /// signal's observable state change directly to its durable deployment
-    /// registry rather than introducing Temporal's entity-workflow mechanism.
-    pub async fn reactivate_pinned_version(
+    /// Attach background writes to the owning runtime's cancellation and join boundary.
+    pub(crate) fn with_shutdown(mut self, shutdown: crate::RuntimeShutdownHandle) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Schedule best-effort reactivation after commit from within a Tokio runtime.
+    /// Pass this request's admission decision for the committed target.
+    /// Another queue read can finish first, even for the same queue.
+    /// Each process runs at most one attempt at a time per version across queues
+    /// (service/history/api/worker_versioning_util.go:41-61 @ v1.32.0).
+    pub fn spawn_reactivation(
         &self,
         namespace_id: NamespaceId,
-        deployment_name: &str,
-        build_id: &str,
-    ) -> Result<(), RegistryError> {
-        self.reactivate_pinned_version_with_policy(
+        deployment_name: String,
+        build_id: String,
+        reactivation: VersionReactivation,
+    ) {
+        if reactivation == VersionReactivation::Skip || !version_reactivation_enabled() {
+            return;
+        }
+        let key = VersionKey {
             namespace_id,
             deployment_name,
             build_id,
-            version_reactivation_enabled(),
-            version_reactivation_cache_ttl(),
-        )
-        .await
+        };
+        {
+            let mut cache = self
+                .membership_cache
+                .lock()
+                .expect("membership cache lock poisoned");
+            // A sibling may have covered this start before it committed.
+            // Compare only the caller's observation. The current queue cell
+            // can hold an older snapshot from a different admission
+            // (service/worker/workerdeployment/client.go:2075-2082,2114-2122 @ v1.32.0).
+            if let VersionReactivation::Observed(generation) = reactivation
+                && cache
+                    .versions
+                    .get(&key)
+                    .is_some_and(|version| generation <= version.reactivated)
+            {
+                return;
+            }
+            if let Some(waiting) = cache.in_flight.get_mut(&key) {
+                if let VersionReactivation::Observed(generation) = reactivation {
+                    waiting.newest_generation = waiting.newest_generation.max(generation);
+                } else {
+                    waiting.unchecked = true;
+                }
+                return;
+            }
+            cache
+                .in_flight
+                .insert(key.clone(), WaitingStarts::default());
+        }
+        let mut permit = ReactivationPermit {
+            cache: self.membership_cache.clone(),
+            key,
+            released: false,
+        };
+        // Bound a stalled store by the same deadline as the history signal
+        // this write represents (service/worker/workerdeployment/client.go:2114,
+        // client/history/client_gen.go:1290-1302, client/client_bean.go:60 and
+        // client/history/client.go:33-34,287-289 @ v1.32.0).
+        let deadline = std::time::Duration::from_secs(30);
+        let registry = self.clone();
+        let task = async move {
+            loop {
+                let VersionKey {
+                    namespace_id,
+                    deployment_name,
+                    build_id,
+                } = &permit.key;
+                let write = registry.reactivate_pinned_version_with_policy(
+                    *namespace_id,
+                    deployment_name,
+                    build_id,
+                    true,
+                );
+                let generation = match tokio::time::timeout(deadline, write).await {
+                    Ok(Ok(generation)) => Some(generation),
+                    Ok(Err(error)) => {
+                        tracing::warn!(?namespace_id, %deployment_name, %build_id, %error, "version reactivation failed after commit");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!(?namespace_id, %deployment_name, %build_id, "version reactivation timed out after commit");
+                        None
+                    }
+                };
+                if !permit.needs_another_attempt(generation) {
+                    break;
+                }
+            }
+        };
+        if let Some(shutdown) = &self.shutdown {
+            let cancel = shutdown.cancellation_token();
+            let _task = shutdown.spawn(async move {
+                // Like the detached signal, an unfinished attempt is lost on
+                // shutdown. Waiting out its deadline could leave no time to
+                // release shards (service/history/api/worker_versioning_util.go:56-61 @ v1.32.0).
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    () = task => {}
+                }
+            });
+        } else {
+            tokio::spawn(task);
+        }
+    }
+
+    /// Apply the admission decision to the target selected by the committed image.
+    pub(crate) fn reactivate_override(
+        &self,
+        namespace_id: NamespaceId,
+        value: Option<&tokeira_kernel::VersioningOverride>,
+        reactivation: VersionReactivation,
+    ) {
+        if let Some(target) = value.and_then(tokeira_kernel::VersioningOverride::target) {
+            self.spawn_reactivation(
+                namespace_id,
+                target.deployment_name.clone(),
+                target.build_id.clone(),
+                reactivation,
+            );
+        }
     }
 
     async fn reactivate_pinned_version_with_policy(
@@ -518,31 +886,15 @@ impl DeploymentRegistry {
         deployment_name: &str,
         build_id: &str,
         enabled: bool,
-        cache_ttl: Duration,
-    ) -> Result<(), RegistryError> {
+    ) -> Result<u64, RegistryError> {
         if !enabled {
-            return Ok(());
+            return Ok(0);
         }
-        let now = self.clock.now();
-        let cache_key = VersionReactivationCacheKey {
-            namespace_id,
-            deployment_name: deployment_name.to_string(),
-            build_id: build_id.to_string(),
-        };
-        {
-            let mut cache = self
-                .reactivation_cache
-                .lock()
-                .expect("reactivation cache lock poisoned");
-            if cache
-                .get(&cache_key)
-                .is_some_and(|expires_at| *expires_at > now)
-            {
-                return Ok(());
-            }
-            cache.insert(cache_key, now + cache_ttl);
-        }
-
+        // The durable status is the deduplication boundary. On a CAS loss
+        // mutate_deployment reloads it, so another winner or deletion stops
+        // this move, while a subsequent drain can be reactivated immediately
+        // (service/worker/workerdeployment/version_workflow.go:161-182 and
+        // service/worker/workerdeployment/client.go:2075-2098 @ v1.32.0).
         let deployment_key = DeploymentKey {
             namespace_id,
             deployment_name: DeploymentName(deployment_name.to_string()),
@@ -555,10 +907,7 @@ impl DeploymentRegistry {
             let Some(version) = record.versions.get(&build_id) else {
                 return Ok(RegistryMutation::Unchanged(()));
             };
-            if !matches!(
-                version.status,
-                WorkerDeploymentVersionStatus::Drained | WorkerDeploymentVersionStatus::Inactive
-            ) {
+            if !can_reactivate(version.status) {
                 return Ok(RegistryMutation::Unchanged(()));
             }
             let mut next = record.clone();
@@ -575,7 +924,9 @@ impl DeploymentRegistry {
             Ok(RegistryMutation::Put(next, ()))
         })
         .await
-        .map(|_| ())
+        // Unchanged returns the read token, Put the committed one. Generations
+        // start at one and survive deletion, so absence covers no observation.
+        .map(|commit| commit.conflict_token.map_or(0, ConflictToken::generation))
     }
 
     pub async fn create_deployment(
@@ -3357,11 +3708,15 @@ fn decode_page_token(token: &str) -> Option<DeploymentName> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        task::Poll,
+        time::{Duration as StdDuration, Instant},
+    };
     use tokeira_storage::WriteFence;
-
-    #[cfg(feature = "conformance")]
-    use std::time::Duration as StdDuration;
 
     use proptest::prelude::*;
     use time::OffsetDateTime;
@@ -3379,12 +3734,12 @@ mod tests {
         Memo, NamespaceId, Payloads, RequestContext, RequestId, RunId, RunKey, SearchAttributes,
         TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
     };
-    use tokio::task::JoinSet;
+    use tokio::{sync::Notify, task::JoinSet};
 
     #[cfg(feature = "conformance")]
     use tokeira_conformance::OverrideValue;
 
-    use crate::{WorkerRegistrationKey, WorkerVersionMetadata};
+    use crate::{RuntimeShutdownHandle, WorkerRegistrationKey, WorkerVersionMetadata};
 
     use super::*;
 
@@ -5565,125 +5920,59 @@ mod tests {
             })?;
         }
 
-        // Feature: worker-deployments, Property 21
+        // Feature: v132-worker-deployments, Property 5: reactivation once per drained period
+        // Concurrent writes advance the durable generation once per eligible period.
         #[test]
-        fn property_post_commit_reactivation_deduplication(
-            operation_committed in any::<bool>(),
-            concrete_pin in any::<bool>(),
-            enabled in any::<bool>(),
-            status_index in 0u8..6,
+        fn reactivation_once_per_drained_period(
+            periods in proptest::collection::vec((0u8..7, 0usize..6, any::<bool>()), 1..12),
         ) {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
-                let store = Arc::new(InMemoryStore::default());
-                let clock = Arc::new(AdjustableClock(Mutex::new(OffsetDateTime::UNIX_EPOCH)));
-                let repository: Arc<dyn WorkerDeploymentRepository> = store.clone();
-                let run_repository: Arc<dyn RunRepository> = store.clone();
-                let registry = DeploymentRegistry::with_clock_and_repositories(
-                    repository,
-                    run_repository,
-                    WorkerRegistry::default(),
-                    clock.clone(),
-                );
+                let (registry, store) = registry_with_store();
                 let namespace_id = NamespaceId::new();
-                let key = deployment_key(namespace_id, "deployment-a");
-                let build_id = BuildId("build-a".to_string());
-                let ttl = Duration::seconds(1);
-                registry
-                    .register_polled_deployment(register_polled_cmd(
-                        namespace_id,
-                        "deployment-a",
-                        "build-a",
-                        "queue-a",
-                        DeploymentTaskQueueType::Workflow,
-                    ))
-                    .await
-                    .unwrap();
-
-                let initial_status = match status_index {
-                    0 => WorkerDeploymentVersionStatus::Inactive,
-                    1 => WorkerDeploymentVersionStatus::Drained,
-                    2 => WorkerDeploymentVersionStatus::Current,
-                    3 => WorkerDeploymentVersionStatus::Ramping,
-                    4 => WorkerDeploymentVersionStatus::Draining,
-                    _ => WorkerDeploymentVersionStatus::Created,
-                };
-                let mut record = store.load_deployment(&key).await.unwrap().unwrap();
-                let expected = record.conflict_token;
-                record.versions.get_mut(&build_id).unwrap().status = initial_status;
-                store.put_deployment(record, Some(expected)).await.unwrap();
-
-                let reactivation_requested = operation_committed && concrete_pin;
-                if reactivation_requested {
-                    registry
-                        .reactivate_pinned_version_with_policy(
-                            namespace_id,
-                            "deployment-a",
-                            "build-a",
-                            enabled,
-                            ttl,
-                        )
-                        .await
-                        .unwrap();
-                }
-                let after = store.load_deployment(&key).await.unwrap().unwrap();
-                let expected_status = if reactivation_requested
-                    && enabled
-                    && matches!(
-                        initial_status,
-                        WorkerDeploymentVersionStatus::Inactive
-                            | WorkerDeploymentVersionStatus::Drained
-                    )
-                {
-                    WorkerDeploymentVersionStatus::Draining
-                } else {
-                    initial_status
-                };
-                prop_assert_eq!(after.versions.get(&build_id).unwrap().status, expected_status);
-
-                if reactivation_requested && enabled {
-                    let mut reset = after;
-                    let expected = reset.conflict_token;
-                    reset.versions.get_mut(&build_id).unwrap().status =
-                        WorkerDeploymentVersionStatus::Drained;
-                    store.put_deployment(reset, Some(expected)).await.unwrap();
-
-                    registry
-                        .reactivate_pinned_version_with_policy(
-                            namespace_id,
-                            "deployment-a",
-                            "build-a",
-                            true,
-                            ttl,
-                        )
-                        .await
-                        .unwrap();
-                    let deduplicated = store.load_deployment(&key).await.unwrap().unwrap();
-                    prop_assert_eq!(
-                        deduplicated.versions.get(&build_id).unwrap().status,
-                        WorkerDeploymentVersionStatus::Drained
-                    );
-
-                    clock.advance(ttl);
-                    registry
-                        .reactivate_pinned_version_with_policy(
-                            namespace_id,
-                            "deployment-a",
-                            "build-a",
-                            true,
-                            ttl,
-                        )
-                        .await
-                        .unwrap();
-                    let expired = store.load_deployment(&key).await.unwrap().unwrap();
-                    prop_assert_eq!(
-                        expired.versions.get(&build_id).unwrap().status,
-                        WorkerDeploymentVersionStatus::Draining
-                    );
+                let key = deployment_key(namespace_id, "d");
+                let build = BuildId("b".into());
+                registry.register_polled_deployment(register_polled_cmd(
+                    namespace_id, "d", "b", "q", DeploymentTaskQueueType::Workflow,
+                )).await.unwrap();
+                let original = store.load_deployment(&key).await.unwrap().unwrap().versions[&build].clone();
+                for (choice, count, enabled) in periods {
+                    let mut record = store.load_deployment(&key).await.unwrap().unwrap();
+                    let expected = record.conflict_token;
+                    let status = match choice {
+                        0 => Some(WorkerDeploymentVersionStatus::Inactive),
+                        1 => Some(WorkerDeploymentVersionStatus::Drained),
+                        2 => Some(WorkerDeploymentVersionStatus::Current),
+                        3 => Some(WorkerDeploymentVersionStatus::Ramping),
+                        4 => Some(WorkerDeploymentVersionStatus::Draining),
+                        5 => Some(WorkerDeploymentVersionStatus::Created),
+                        _ => None,
+                    };
+                    if let Some(status) = status {
+                        record.versions.insert(build.clone(), StoredVersion { status, ..original.clone() });
+                    } else {
+                        record.versions.remove(&build);
+                    }
+                    store.put_deployment(record, Some(expected)).await.unwrap();
+                    let before = store.load_deployment(&key).await.unwrap().unwrap();
+                    let mut calls = JoinSet::new();
+                    for _ in 0..count {
+                        let registry = registry.clone();
+                        calls.spawn(async move {
+                            registry.reactivate_pinned_version_with_policy(namespace_id, "d", "b", enabled).await
+                        });
+                    }
+                    while let Some(result) = calls.join_next().await {
+                        result.unwrap().unwrap();
+                    }
+                    let after = store.load_deployment(&key).await.unwrap().unwrap();
+                    let moved = enabled && count > 0 && choice < 2;
+                    if moved {
+                        prop_assert_eq!(after.conflict_token.generation(), before.conflict_token.generation() + 1);
+                        prop_assert_eq!(after.versions[&build].status, WorkerDeploymentVersionStatus::Draining);
+                    } else {
+                        prop_assert_eq!(after, before);
+                    }
                 }
                 Ok::<(), proptest::test_runner::TestCaseError>(())
             })?;
@@ -6640,14 +6929,8 @@ mod tests {
             .unwrap();
         overrides
             .set(
-                "history.versionReactivationSignalCacheTTL",
-                OverrideValue::Duration(StdDuration::from_secs(6)),
-            )
-            .unwrap();
-        overrides
-            .set(
                 "history.enableVersionReactivationSignals",
-                OverrideValue::Bool(true),
+                OverrideValue::Bool(false),
             )
             .unwrap();
 
@@ -6657,9 +6940,9 @@ mod tests {
         assert_eq!(drainage_visibility_grace_period(), Duration::seconds(3));
         assert_eq!(drainage_refresh_interval(), Duration::seconds(4));
         assert_eq!(version_membership_cache_ttl(), Duration::seconds(5));
-        assert_eq!(version_reactivation_cache_ttl(), Duration::seconds(6));
-        assert!(version_reactivation_enabled());
+        assert!(!version_reactivation_enabled());
         overrides.reset();
+        assert!(version_reactivation_enabled());
     }
 
     #[tokio::test]
@@ -7080,133 +7363,792 @@ mod tests {
             .expect("the durable membership is observed at the TTL boundary");
     }
 
-    #[tokio::test]
-    async fn pinned_reactivation_is_gated_deduplicated_and_ttl_bounded() {
-        let store = Arc::new(InMemoryStore::default());
+    #[derive(Default)]
+    struct ReactivationStore {
+        inner: Arc<InMemoryStore>,
+        reads: AtomicUsize,
+        pause_before_read: AtomicBool,
+        pause_next_read: AtomicBool,
+        fail_next_read: AtomicBool,
+        captured: Notify,
+        resume: Notify,
+        writes: AtomicUsize,
+        writing: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkerDeploymentRepository for ReactivationStore {
+        async fn load_deployment(
+            &self,
+            key: &DeploymentKey,
+        ) -> anyhow::Result<Option<StoredWorkerDeployment>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.pause_before_read.swap(false, Ordering::Relaxed) {
+                self.captured.notify_one();
+                self.resume.notified().await;
+            }
+            let snapshot = self.inner.load_deployment(key).await?;
+            if self.pause_next_read.swap(false, Ordering::Relaxed) {
+                self.captured.notify_one();
+                self.resume.notified().await;
+            }
+            if self.fail_next_read.swap(false, Ordering::Relaxed) {
+                anyhow::bail!("membership read failed");
+            }
+            Ok(snapshot)
+        }
+
+        async fn put_deployment(
+            &self,
+            record: StoredWorkerDeployment,
+            expected: Option<ConflictToken>,
+        ) -> anyhow::Result<DeploymentCasResult> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.writing.notify_one();
+            self.release.notified().await;
+            self.inner.put_deployment(record, expected).await
+        }
+
+        async fn delete_deployment(
+            &self,
+            key: &DeploymentKey,
+            expected: ConflictToken,
+        ) -> anyhow::Result<DeploymentCasResult> {
+            self.inner.delete_deployment(key, expected).await
+        }
+
+        async fn list_deployments(
+            &self,
+            namespace_id: NamespaceId,
+            after: Option<&DeploymentName>,
+            limit: usize,
+        ) -> anyhow::Result<Vec<StoredWorkerDeployment>> {
+            self.inner
+                .list_deployments(namespace_id, after, limit)
+                .await
+        }
+
+        async fn list_all_for_namespace(
+            &self,
+            namespace_id: NamespaceId,
+        ) -> anyhow::Result<Vec<StoredWorkerDeployment>> {
+            self.inner.list_all_for_namespace(namespace_id).await
+        }
+    }
+
+    async fn reactivation_fixture(
+        namespace: NamespaceId,
+    ) -> (
+        DeploymentRegistry,
+        Arc<ReactivationStore>,
+        Arc<AdjustableClock>,
+        RuntimeShutdownHandle,
+    ) {
+        let store = Arc::new(ReactivationStore::default());
         let clock = Arc::new(AdjustableClock(Mutex::new(OffsetDateTime::UNIX_EPOCH)));
-        let repository: Arc<dyn WorkerDeploymentRepository> = store.clone();
-        let run_repository: Arc<dyn RunRepository> = store.clone();
-        let registry = DeploymentRegistry::with_clock_and_repositories(
-            repository,
-            run_repository,
-            WorkerRegistry::default(),
-            clock.clone(),
+        let shutdown = RuntimeShutdownHandle::new();
+        let registry =
+            DeploymentRegistry::with_clock(store.clone(), WorkerRegistry::default(), clock.clone())
+                .with_shutdown(shutdown.clone());
+        let setup = registry_for_store_at(store.inner.clone(), registry.now());
+        for queue in ["q", "other"] {
+            setup
+                .register_polled_deployment(register_polled_cmd(
+                    namespace,
+                    "d",
+                    "b",
+                    queue,
+                    DeploymentTaskQueueType::Workflow,
+                ))
+                .await
+                .unwrap();
+        }
+        (registry, store, clock, shutdown)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_stalled_version_reactivation() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, shutdown) = reactivation_fixture(namespace).await;
+        registry.spawn_reactivation(
+            namespace,
+            "d".into(),
+            "b".into(),
+            VersionReactivation::Unchecked,
         );
-        let namespace_id = NamespaceId::new();
-        registry
-            .register_polled_deployment(register_polled_cmd(
-                namespace_id,
-                "deployment-a",
-                "build-a",
-                "queue-a",
-                DeploymentTaskQueueType::Workflow,
-            ))
+        store.writing.notified().await;
+        assert_eq!(shutdown.remaining_tasks(), 1);
+        let start = tokio::time::Instant::now();
+        shutdown.begin_shutdown();
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
             .await
             .unwrap();
-        let key = deployment_key(namespace_id, "deployment-a");
+        assert_eq!(shutdown.remaining_tasks(), 0);
+        assert!(start.elapsed() < StdDuration::from_secs(1));
+    }
 
-        registry
-            .reactivate_pinned_version_with_policy(
-                namespace_id,
-                "deployment-a",
-                "build-a",
-                false,
-                Duration::seconds(10),
+    #[tokio::test(start_paused = true)]
+    async fn pinned_start_burst_shares_one_reactivation_across_queues() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, shutdown) = reactivation_fixture(namespace).await;
+        let setup = registry_for_store_at(store.inner.clone(), registry.now());
+        setup
+            .apply_version_drainage(
+                namespace,
+                DeploymentName("d".into()),
+                BuildId("b".into()),
+                VersionDrainageStatus::Drained,
             )
             .await
             .unwrap();
-        let inactive = store.load_deployment(&key).await.unwrap().unwrap();
+        let admitted = registry
+            .validate_pinned_workflow_version(namespace, "q", "d", "b")
+            .await
+            .unwrap();
+        assert!(matches!(admitted, VersionReactivation::Observed(_)));
+        let mut starts = JoinSet::new();
+        for i in 0..64 {
+            let registry = registry.clone();
+            starts.spawn(async move {
+                let queue = if i % 2 == 0 { "q" } else { "other" };
+                let admitted = registry
+                    .validate_pinned_workflow_version(namespace, queue, "d", "b")
+                    .await
+                    .unwrap();
+                assert!(matches!(admitted, VersionReactivation::Observed(_)));
+                registry.spawn_reactivation(namespace, "d".into(), "b".into(), admitted);
+            });
+        }
+        while let Some(result) = starts.join_next().await {
+            result.unwrap();
+        }
+        store.writing.notified().await;
+        assert_eq!(shutdown.remaining_tasks(), 1);
+        store.release.notify_one();
+        shutdown.close_registration();
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+        for queue in ["q", "other"] {
+            assert_eq!(
+                registry
+                    .validate_pinned_workflow_version(namespace, queue, "d", "b")
+                    .await
+                    .unwrap(),
+                VersionReactivation::Skip
+            );
+            // A start admitted before the shared write can commit after it.
+            registry.spawn_reactivation(namespace, "d".into(), "b".into(), admitted);
+        }
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
         assert_eq!(
-            inactive
-                .versions
-                .get(&BuildId("build-a".to_string()))
-                .unwrap()
-                .status,
-            WorkerDeploymentVersionStatus::Inactive
+            store.reads.load(Ordering::Relaxed),
+            3,
+            "two queue observations and one conditional write"
         );
-
-        registry
-            .reactivate_pinned_version_with_policy(
-                namespace_id,
-                "deployment-a",
-                "build-a",
-                true,
-                Duration::seconds(10),
-            )
-            .await
-            .unwrap();
-        let draining = store.load_deployment(&key).await.unwrap().unwrap();
-        assert_eq!(
-            draining
-                .versions
-                .get(&BuildId("build-a".to_string()))
-                .unwrap()
-                .status,
-            WorkerDeploymentVersionStatus::Draining
-        );
-
-        let mut reset_to_drained = draining;
-        let expected = reset_to_drained.conflict_token;
-        reset_to_drained
-            .versions
-            .get_mut(&BuildId("build-a".to_string()))
-            .unwrap()
-            .status = WorkerDeploymentVersionStatus::Drained;
-        store
-            .put_deployment(reset_to_drained, Some(expected))
-            .await
-            .unwrap();
-        registry
-            .reactivate_pinned_version_with_policy(
-                namespace_id,
-                "deployment-a",
-                "build-a",
-                true,
-                Duration::seconds(10),
-            )
-            .await
-            .unwrap();
+        assert_eq!(store.writes.load(Ordering::Relaxed), 1);
         assert_eq!(
             store
-                .load_deployment(&key)
+                .inner
+                .load_deployment(&deployment_key(namespace, "d"))
                 .await
                 .unwrap()
                 .unwrap()
-                .versions
-                .get(&BuildId("build-a".to_string()))
-                .unwrap()
-                .status,
-            WorkerDeploymentVersionStatus::Drained,
-            "a duplicate signal inside the cache TTL has no observable effect"
-        );
-
-        clock.advance(Duration::seconds(10));
-        registry
-            .reactivate_pinned_version_with_policy(
-                namespace_id,
-                "deployment-a",
-                "build-a",
-                true,
-                Duration::seconds(10),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .load_deployment(&key)
-                .await
-                .unwrap()
-                .unwrap()
-                .versions
-                .get(&BuildId("build-a".to_string()))
-                .unwrap()
+                .versions[&BuildId("b".into())]
                 .status,
             WorkerDeploymentVersionStatus::Draining
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn reactivation_timeout_leaves_the_same_observation_eligible_for_retry() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, shutdown) = reactivation_fixture(namespace).await;
+        shutdown.close_registration();
+        let admitted = registry
+            .validate_pinned_workflow_version(namespace, "q", "d", "b")
+            .await
+            .unwrap();
+        assert!(matches!(admitted, VersionReactivation::Observed(_)));
+        registry.spawn_reactivation(namespace, "d".into(), "b".into(), admitted);
+        store.writing.notified().await;
+        tokio::time::advance(StdDuration::from_secs(30)).await;
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+        let admitted = registry
+            .validate_pinned_workflow_version(namespace, "q", "d", "b")
+            .await
+            .unwrap();
+        assert!(matches!(admitted, VersionReactivation::Observed(_)));
+        store.release.notify_one();
+        registry.spawn_reactivation(namespace, "d".into(), "b".into(), admitted);
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+        assert_eq!(store.writes.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            registry
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+                .unwrap(),
+            VersionReactivation::Skip
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reactivation_rechecks_a_newer_drain_during_a_priority_only_attempt() {
+        let namespace = NamespaceId::new();
+        let (registry, store, clock, shutdown) = reactivation_fixture(namespace).await;
+        let setup = registry_for_store_at(store.inner.clone(), registry.now());
+        setup
+            .reactivate_pinned_version_with_policy(namespace, "d", "b", true)
+            .await
+            .unwrap();
+        clock.advance(DRAINAGE_VISIBILITY_GRACE_PERIOD + Duration::seconds(1));
+        let key = deployment_key(namespace, "d");
+        let build = BuildId("b".into());
+        let before = store.inner.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(
+            before.versions[&build].status,
+            WorkerDeploymentVersionStatus::Draining
+        );
+
+        store.pause_next_read.store(true, Ordering::Relaxed);
+        registry.spawn_reactivation(
+            namespace,
+            "d".into(),
+            "b".into(),
+            VersionReactivation::Unchecked,
+        );
+        store.captured.notified().await;
+        registry_for_store_at(store.inner.clone(), registry.now())
+            .apply_version_drainage(
+                namespace,
+                key.deployment_name.clone(),
+                build.clone(),
+                VersionDrainageStatus::Drained,
+            )
+            .await
+            .unwrap();
+        let admitted = registry
+            .validate_pinned_workflow_version(namespace, "q", "d", "b")
+            .await
+            .unwrap();
+        assert!(matches!(admitted, VersionReactivation::Observed(_)));
+        registry.spawn_reactivation(namespace, "d".into(), "b".into(), admitted);
+        assert_eq!(shutdown.remaining_tasks(), 1);
+        store.release.notify_one();
+        store.resume.notify_one();
+        shutdown.close_registration();
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+
+        let after = store.inner.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(
+            after.versions[&build].status,
+            WorkerDeploymentVersionStatus::Draining
+        );
+        assert_eq!(
+            after.conflict_token.generation(),
+            before.conflict_token.generation() + 2
+        );
+        assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+        assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            registry
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+                .unwrap(),
+            VersionReactivation::Skip
+        );
+    }
+
+    fn detach_pending_queue(registry: &DeploymentRegistry, namespace_id: NamespaceId) {
+        let key = VersionKey {
+            namespace_id,
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        };
+        let mut cache = registry.membership_cache.lock().unwrap();
+        assert!(!cache.versions[&key].queues["q"].result.initialized());
+        cache.remove_queue(&key, "q");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reactivation_uses_the_admitted_generation_when_a_replacement_read_finishes_first() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, shutdown) = reactivation_fixture(namespace).await;
+        let setup = registry_for_store_at(store.inner.clone(), registry.now());
+        let key = deployment_key(namespace, "d");
+        let build = BuildId("b".into());
+        setup
+            .apply_version_drainage(
+                namespace,
+                key.deployment_name.clone(),
+                build.clone(),
+                VersionDrainageStatus::Drained,
+            )
+            .await
+            .unwrap();
+        let before = store.inner.load_deployment(&key).await.unwrap().unwrap();
+        store.pause_before_read.store(true, Ordering::Relaxed);
+        let observer = registry.clone();
+        let first = tokio::spawn(async move {
+            observer
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+        });
+        store.captured.notified().await;
+        detach_pending_queue(&registry, namespace);
+        let second = registry
+            .validate_pinned_workflow_version(namespace, "q", "d", "b")
+            .await
+            .unwrap();
+        assert_eq!(
+            second,
+            VersionReactivation::Observed(before.conflict_token.generation())
+        );
+        store.release.notify_one();
+        registry.spawn_reactivation(namespace, "d".into(), "b".into(), second);
+        shutdown.close_registration();
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+        let moved = store.inner.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(
+            moved.versions[&build].status,
+            WorkerDeploymentVersionStatus::Draining
+        );
+        setup
+            .apply_version_drainage(
+                namespace,
+                key.deployment_name.clone(),
+                build.clone(),
+                VersionDrainageStatus::Drained,
+            )
+            .await
+            .unwrap();
+        store.resume.notify_one();
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(
+            first,
+            VersionReactivation::Observed(before.conflict_token.generation() + 2)
+        );
+        store.release.notify_one();
+        registry.spawn_reactivation(namespace, "d".into(), "b".into(), first);
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+        let after = store.inner.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(
+            after.versions[&build].status,
+            WorkerDeploymentVersionStatus::Draining
+        );
+        assert_eq!(
+            after.conflict_token.generation(),
+            before.conflict_token.generation() + 3
+        );
+        assert_eq!(store.writes.load(Ordering::Relaxed), 2);
+    }
+
     #[tokio::test]
-    async fn concurrent_pinned_reactivation_commits_once_per_cache_window() {
+    async fn pinned_membership_keeps_a_pending_read_under_cache_pressure() {
+        let namespace = NamespaceId::new();
+        let (registry, store, clock, _) = reactivation_fixture(namespace).await;
+        store.pause_before_read.store(true, Ordering::Relaxed);
+        let observer = registry.clone();
+        let first = tokio::spawn(async move {
+            observer
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+        });
+        store.captured.notified().await;
+        clock.advance(version_membership_cache_ttl());
+        for i in 0..VERSION_MEMBERSHIP_CACHE_MAX_SIZE {
+            assert!(
+                !registry
+                    .version_has_workflow_task_queue(namespace, "q", "d", &format!("bad-{i}"))
+                    .await
+                    .unwrap()
+            );
+        }
+        let mut second =
+            Box::pin(registry.validate_pinned_workflow_version(namespace, "q", "d", "b"));
+        std::future::poll_fn(|cx| {
+            assert!(second.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        store.resume.notify_one();
+        assert_eq!(first.await.unwrap().unwrap(), second.await.unwrap());
+        assert_eq!(
+            store.reads.load(Ordering::Relaxed),
+            VERSION_MEMBERSHIP_CACHE_MAX_SIZE + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_membership_cancellation_releases_only_the_last_pending_reader() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, _) = reactivation_fixture(namespace).await;
+        for keep_waiter in [false, true] {
+            store.pause_before_read.store(true, Ordering::Relaxed);
+            let mut first =
+                Box::pin(registry.validate_pinned_workflow_version(namespace, "q", "d", "b"));
+            let mut second =
+                Box::pin(registry.validate_pinned_workflow_version(namespace, "q", "d", "b"));
+            std::future::poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                assert!(second.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(first);
+            assert_eq!(registry.membership_cache.lock().unwrap().entries, 1);
+            if keep_waiter {
+                assert!(matches!(
+                    second.await.unwrap(),
+                    VersionReactivation::Observed(_)
+                ));
+                assert_eq!(
+                    registry.membership_cache.lock().unwrap().expirations.len(),
+                    1
+                );
+            } else {
+                drop(second);
+                assert_eq!(registry.membership_cache.lock().unwrap().entries, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_membership_reads_without_caching_when_every_slot_is_pending() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, _) = reactivation_fixture(namespace).await;
+        let key = VersionKey {
+            namespace_id: namespace,
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        };
+        {
+            let mut cache = registry.membership_cache.lock().unwrap();
+            for i in 0..VERSION_MEMBERSHIP_CACHE_MAX_SIZE {
+                let lookup = cache.observe(
+                    &key,
+                    &format!("pending-{i}"),
+                    registry.now(),
+                    version_membership_cache_ttl(),
+                );
+                assert!(matches!(lookup, MembershipLookup::Read(_)));
+            }
+        }
+        for _ in 0..2 {
+            let admitted = registry
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+                .unwrap();
+            assert!(matches!(admitted, VersionReactivation::Observed(_)));
+        }
+        let cache = registry.membership_cache.lock().unwrap();
+        assert_eq!(cache.entries, VERSION_MEMBERSHIP_CACHE_MAX_SIZE);
+        assert_eq!(
+            cache.versions[&key].queues.len(),
+            VERSION_MEMBERSHIP_CACHE_MAX_SIZE
+        );
+        assert!(cache.expirations.is_empty());
+        assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn pinned_membership_late_failure_preserves_the_replacement() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, _) = reactivation_fixture(namespace).await;
+        store.pause_next_read.store(true, Ordering::Relaxed);
+        let observer = registry.clone();
+        let first = tokio::spawn(async move {
+            observer
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+        });
+        store.captured.notified().await;
+        detach_pending_queue(&registry, namespace);
+        let replacement = registry
+            .validate_pinned_workflow_version(namespace, "q", "d", "b")
+            .await
+            .unwrap();
+        store.fail_next_read.store(true, Ordering::Relaxed);
+        store.resume.notify_one();
+        assert!(first.await.unwrap().is_err());
+        assert_eq!(
+            registry
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+                .unwrap(),
+            replacement
+        );
+        assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reactivation_checks_again_for_an_unchecked_waiter() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, shutdown) = reactivation_fixture(namespace).await;
+        let setup = registry_for_store_at(store.inner.clone(), registry.now());
+        setup
+            .reactivate_pinned_version_with_policy(namespace, "d", "b", true)
+            .await
+            .unwrap();
+        store.pause_next_read.store(true, Ordering::Relaxed);
+        registry.spawn_reactivation(
+            namespace,
+            "d".into(),
+            "b".into(),
+            VersionReactivation::Unchecked,
+        );
+        store.captured.notified().await;
+        let key = deployment_key(namespace, "d");
+        let build = BuildId("b".into());
+        setup
+            .apply_version_drainage(
+                namespace,
+                key.deployment_name.clone(),
+                build.clone(),
+                VersionDrainageStatus::Drained,
+            )
+            .await
+            .unwrap();
+        registry.spawn_reactivation(
+            namespace,
+            "d".into(),
+            "b".into(),
+            VersionReactivation::Unchecked,
+        );
+        assert_eq!(shutdown.remaining_tasks(), 1);
+        store.release.notify_one();
+        store.resume.notify_one();
+        shutdown.close_registration();
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+        let after = store.inner.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(
+            after.versions[&build].status,
+            WorkerDeploymentVersionStatus::Draining
+        );
+        assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_membership_skips_a_snapshot_covered_while_the_reply_is_pending() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, shutdown) = reactivation_fixture(namespace).await;
+        store.pause_next_read.store(true, Ordering::Relaxed);
+        let observer = registry.clone();
+        let read = tokio::spawn(async move {
+            observer
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+        });
+        store.captured.notified().await;
+        registry.spawn_reactivation(
+            namespace,
+            "d".into(),
+            "b".into(),
+            VersionReactivation::Unchecked,
+        );
+        store.writing.notified().await;
+        store.release.notify_one();
+        shutdown.close_registration();
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+        store.resume.notify_one();
+        assert_eq!(read.await.unwrap().unwrap(), VersionReactivation::Skip);
+        assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn pinned_membership_shares_one_slow_failure_then_retries_on_new_admission() {
+        let namespace = NamespaceId::new();
+        let (registry, store, _, _) = reactivation_fixture(namespace).await;
+        store.pause_next_read.store(true, Ordering::Relaxed);
+        store.fail_next_read.store(true, Ordering::Relaxed);
+        let mut starts: Vec<_> = (0..8)
+            .map(|_| Box::pin(registry.validate_pinned_workflow_version(namespace, "q", "d", "b")))
+            .collect();
+        std::future::poll_fn(|cx| {
+            for start in &mut starts {
+                assert!(start.as_mut().poll(cx).is_pending());
+            }
+            Poll::Ready(())
+        })
+        .await;
+        store.captured.notified().await;
+        assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+        store.resume.notify_one();
+        for start in starts {
+            assert_eq!(
+                start.await,
+                Err(RegistryError::FailedPrecondition(
+                    "registry storage operation failed: membership read failed".into()
+                ))
+            );
+        }
+        assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+        let admitted = registry
+            .validate_pinned_workflow_version(namespace, "q", "d", "b")
+            .await
+            .unwrap();
+        assert!(matches!(admitted, VersionReactivation::Observed(_)));
+        assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_membership_evicts_expired_queues_first_and_preserves_the_writer() {
+        let namespace = NamespaceId::new();
+        let (registry, store, clock, shutdown) = reactivation_fixture(namespace).await;
+        let admitted = registry
+            .validate_pinned_workflow_version(namespace, "q", "d", "b")
+            .await
+            .unwrap();
+        assert!(matches!(admitted, VersionReactivation::Observed(_)));
+        registry.spawn_reactivation(namespace, "d".into(), "b".into(), admitted);
+        store.writing.notified().await;
+        assert!(
+            !registry
+                .version_has_workflow_task_queue(namespace, "q", "d", "missing")
+                .await
+                .unwrap()
+        );
+        clock.advance(version_membership_cache_ttl());
+        for i in 0..10_000 {
+            assert!(
+                !registry
+                    .version_has_workflow_task_queue(namespace, "q", "d", &format!("bad-{i}"))
+                    .await
+                    .unwrap()
+            );
+        }
+        {
+            let cache = registry.membership_cache.lock().unwrap();
+            assert_eq!(cache.expirations.len(), 10_000);
+            assert_eq!(
+                cache
+                    .versions
+                    .values()
+                    .map(|version| version.queues.len())
+                    .sum::<usize>(),
+                10_000
+            );
+            assert_eq!(cache.versions.len(), 10_000);
+            assert_eq!(cache.in_flight.len(), 1);
+            assert!(cache.versions.keys().all(|key| key.build_id != "missing"));
+            assert!(
+                cache
+                    .expirations
+                    .iter()
+                    .all(|(expiry, _, _)| *expiry > registry.now())
+            );
+        }
+        clock.advance(Duration::milliseconds(1));
+        for queue in ["q", "other"] {
+            let admitted = registry
+                .validate_pinned_workflow_version(namespace, queue, "d", "b")
+                .await
+                .unwrap();
+            assert!(matches!(admitted, VersionReactivation::Observed(_)));
+            registry.spawn_reactivation(namespace, "d".into(), "b".into(), admitted);
+        }
+        assert_eq!(shutdown.remaining_tasks(), 1);
+        store.release.notify_one();
+        shutdown.close_registration();
+        shutdown
+            .wait(Instant::now() + StdDuration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+        let cache = registry.membership_cache.lock().unwrap();
+        assert_eq!(cache.expirations.len(), 10_000);
+        assert_eq!(cache.versions.len(), 9_999);
+        assert!(cache.in_flight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reactivation_defaults_on_and_follows_a_second_drain_without_delay() {
+        let namespace = NamespaceId::new();
+        let (registry, store, clock, shutdown) = reactivation_fixture(namespace).await;
+        shutdown.close_registration();
+        let key = deployment_key(namespace, "d");
+        let build = BuildId("b".into());
+        for status in [
+            WorkerDeploymentVersionStatus::Inactive,
+            WorkerDeploymentVersionStatus::Drained,
+        ] {
+            let mut record = store.inner.load_deployment(&key).await.unwrap().unwrap();
+            let expected = record.conflict_token;
+            record.versions.get_mut(&build).unwrap().status = status;
+            store
+                .inner
+                .put_deployment(record, Some(expected))
+                .await
+                .unwrap();
+            let before = store.reads.load(Ordering::Relaxed);
+            let admitted = registry
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+                .unwrap();
+            assert!(matches!(admitted, VersionReactivation::Observed(_)));
+            assert_eq!(store.reads.load(Ordering::Relaxed), before + 1);
+            store.release.notify_one();
+            registry.spawn_reactivation(namespace, "d".into(), "b".into(), admitted);
+            shutdown
+                .wait(Instant::now() + StdDuration::from_secs(1))
+                .await
+                .unwrap();
+            let draining = store.inner.load_deployment(&key).await.unwrap().unwrap();
+            assert_eq!(
+                draining.versions[&build].status,
+                WorkerDeploymentVersionStatus::Draining
+            );
+            assert_eq!(
+                registry
+                    .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                    .await
+                    .unwrap(),
+                VersionReactivation::Skip
+            );
+            let other = registry_for_store_at(store.inner.clone(), registry.now());
+            assert_eq!(
+                other
+                    .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                    .await
+                    .unwrap(),
+                VersionReactivation::Skip
+            );
+            clock.advance(version_membership_cache_ttl());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_pinned_reactivation_commits_once_per_drain() {
         let store = Arc::new(InMemoryStore::default());
         let clock = Arc::new(AdjustableClock(Mutex::new(OffsetDateTime::UNIX_EPOCH)));
         let repository: Arc<dyn WorkerDeploymentRepository> = store.clone();
@@ -7247,7 +8189,6 @@ mod tests {
                         "deployment-a",
                         "build-a",
                         true,
-                        Duration::seconds(10),
                     )
                     .await
             });

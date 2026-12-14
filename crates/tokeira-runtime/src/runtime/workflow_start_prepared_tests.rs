@@ -361,6 +361,7 @@ async fn implied_pin_membership_wait_leaves_the_lane_available() {
             behavior: 1,
             merge_fault: None,
         }),
+        crate::VersionReactivation::Unchecked,
     );
     let other = async {
         gated.entered.notified().await;

@@ -69,9 +69,14 @@ fn standard_attribute(name: &str) -> Option<&'static StandardSearchAttr> {
 /// and never reach the namespace's mapper
 /// (`common/searchattribute/sadefs/constants.go:298-306 @ v1.31.0`).
 pub(crate) fn registry_keys(attributes: &proto_common::SearchAttributes) -> Vec<String> {
-    attributes
-        .indexed_fields
-        .keys()
+    mappable_keys(attributes.indexed_fields.keys())
+}
+
+/// Only user-defined names need a namespace mapping, including on child
+/// starts (common/searchattribute/mapper.go:200-210 and
+/// common/searchattribute/sadefs/constants.go:314-322 @ v1.32.0).
+pub(crate) fn mappable_keys<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+    names
         .filter(|name| standard_attribute(name).is_none())
         .cloned()
         .collect()

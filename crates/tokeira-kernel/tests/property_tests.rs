@@ -299,6 +299,7 @@ fn bounded_workflow_command(
 ) -> WorkflowCommand {
     match resource {
         0 => WorkflowCommand::StartChildWorkflow {
+            versioning_override: None,
             child_workflow_id: WorkflowId(format!("child-{index}")),
             namespace_id,
             namespace: None,
@@ -1742,6 +1743,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 .prop_map(
                     |(child_workflow_id, workflow_type, task_queue, input, parent_close_policy)| {
                         vec![WorkflowCommand::StartChildWorkflow {
+                            versioning_override: None,
                             child_workflow_id: WorkflowId(child_workflow_id),
                             namespace_id: NamespaceId::new(),
                             namespace: None,
@@ -4963,6 +4965,7 @@ proptest! {
         let child_request = completion_request(
             &initial,
             vec![WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
                 child_workflow_id: WorkflowId("priority-child".into()),
                 namespace_id: initial.namespace_id,
                 namespace: None,
@@ -5521,6 +5524,7 @@ proptest! {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::StartChildWorkflow {
+                    versioning_override: None,
                     child_workflow_id: WorkflowId(child_workflow_id.clone()),
                     namespace_id: NamespaceId::new(),
                     namespace: None,

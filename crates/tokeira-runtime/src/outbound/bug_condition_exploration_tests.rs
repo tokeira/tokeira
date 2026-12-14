@@ -322,6 +322,7 @@ impl Fixture {
 
     fn child_command(&self, bytes: Vec<u8>) -> WorkflowCommand {
         WorkflowCommand::StartChildWorkflow {
+            versioning_override: None,
             child_workflow_id: self.target.workflow_id.clone(),
             namespace_id: self.target.namespace_id,
             namespace: None,
@@ -694,6 +695,101 @@ fn sibling_transition(source: &WorkflowState) -> tokeira_kernel::Transition {
             }),
         )
         .unwrap()
+}
+
+#[tokio::test]
+async fn child_membership_retries_startup_and_rechecks_a_reserved_seed() {
+    for lose_seed_reply in [false, true] {
+        let fixture = Fixture::new(0).await;
+        let mut command = fixture.child_command(Vec::new());
+        let WorkflowCommand::StartChildWorkflow {
+            versioning_override,
+            ..
+        } = &mut command
+        else {
+            unreachable!()
+        };
+        *versioning_override = Some(Ok(tokeira_kernel::VersioningOverride::OneTime {
+            target: tokeira_kernel::WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: "b".into(),
+            },
+        }));
+        let before = fixture.complete(&fixture.source, vec![command]).await;
+        let row = tokeira_storage::derive_operations(&before, ShardId(0))
+            .unwrap()
+            .remove(0);
+        let slot = Arc::new(RwLock::new(None));
+        let publisher = fixture
+            .publisher()
+            .with_worker_deployment_registry(slot.clone());
+        let drive = || {
+            publisher.drive_outbound_operation(
+                row.clone(),
+                super::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap(),
+                &fixture.owner,
+            )
+        };
+        let error = drive().await.unwrap_err();
+        assert!(
+            error.to_string().contains("registry installation"),
+            "{error}"
+        );
+        assert_eq!(state(&fixture.repo, before.run_key).await, before);
+
+        if lose_seed_reply {
+            let registry = crate::DeploymentRegistry::new(
+                Arc::new(InMemoryStore::default()),
+                Default::default(),
+            );
+            registry
+                .register_polled_deployment(crate::RegisterPolledDeployment {
+                    namespace_id: fixture.target.namespace_id,
+                    deployment_name: tokeira_storage::DeploymentName("d".into()),
+                    build_id: tokeira_storage::BuildId("b".into()),
+                    task_queue: fixture.target.task_queue.0.clone(),
+                    task_queue_type: tokeira_storage::DeploymentTaskQueueType::Workflow,
+                    identity: "worker".into(),
+                })
+                .await
+                .unwrap();
+            *slot.write().unwrap() = Some(registry);
+            fixture
+                .repo
+                .lose_child_seed_reply
+                .store(true, Ordering::SeqCst);
+            assert!(
+                drive()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lost child seed")
+            );
+            let seeded = state(&fixture.repo, before.run_key).await;
+            assert!(
+                seeded
+                    .outbound
+                    .unwrap()
+                    .child_seeds
+                    .contains_key(&row.incarnation.key.initiating_event)
+            );
+        }
+        *slot.write().unwrap() = Some(crate::DeploymentRegistry::new(
+            Arc::new(InMemoryStore::default()),
+            Default::default(),
+        ));
+        drive().await.unwrap();
+        let after = state(&fixture.repo, before.run_key).await;
+        assert!(after.children.is_empty());
+        assert!(
+            tokeira_storage::derive_operations(&after, ShardId(0))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(fixture.repo.read_history(before.run_key, before.last_event_id, 10).await.unwrap().iter().any(|event|
+            matches!(&event.kind, HistoryEventKind::StartChildWorkflowExecutionFailed {cause, ..} if cause == "INVALID_VERSIONING_OVERRIDE")
+        ));
+    }
 }
 
 async fn metadata_fixture(release: bool, retries: u32) -> Fixture {

@@ -92,36 +92,62 @@ built with `--features conformance`.
     - Tag: `// Feature: v132-worker-deployments, Property 9: poll deployment options`
     - _Requirements: 8.1, 8.2_
 
-- [ ] 2. Explicit child override and reactivation on by default
-  - [ ] 2.1 Child command and initiated event carry the override
+- [x] 2. Explicit child override and reactivation on by default
+  - DONE. Explicit child starts and status-based reactivation are covered.
+  - [x] 2.1 Child command and initiated event carry the override
+    - DONE. The kernel reports override errors after child attribute checks.
+      History records the canonical oneof. An independently encoded TKH2 batch
+      and a TKH3 batch pin decoding and the rollback limit.
     - Optional field on the kernel command and event; edge translation with the
       bad-attributes failure; serialiser writes the `v0.32` form.
     - _Requirements: 5.1, 5.2_
-  - [ ] 2.2 Runtime child start honours the override
+  - [x] 2.2 Runtime child start honours the override
+    - DONE. Child admission checks the child queue and skips inheritance for
+      explicit choices. Startup retries and reserved seeds check membership.
+      Only a miss records the invalid-override cause.
     - Skip inheritance when present; membership check on the child queue; record the
       invalid-override cause on a miss.
     - _Requirements: 5.3, 5.4, 5.5_
-  - [ ] 2.3 Reactivation once per drained period
+  - [x] 2.3 Reactivation once per drained period
+    - DONE. Reactivation defaults on and runs asynchronously after commit.
+      Options use the committed target. Tests cover a concurrent clear,
+      priority-only updates, no-ops and first-task delivery during a stalled
+      write. Concurrent starts share one attempt per version. Tests count
+      reads and writes across queues. Each start carries its own generation
+      through commit. Tests cover a newer drain during a priority change,
+      out-of-order reads, waiting requests without a generation, shared
+      failures, replacement reads, eviction, timeout and cancellation.
     - Constant `true` default; remove the TTL cache, its map and the retired key;
-      attempt the move only when the membership read finds the target `INACTIVE` or
-      `DRAINED`; widen callers to every Override_Target, including child starts.
-    - _Requirements: 5.6, 6.1, 6.2, 6.3, 6.4, 6.5, 6.6_
-  - [ ] 2.4 Denominator amendments
+      use the request's eligibility and check for `INACTIVE` or `DRAINED` at
+      the write for every Override_Target, including child starts.
+    - _Requirements: 5.6, 6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7_
+  - [x] 2.4 Denominator amendments
+    - DONE. The classification and generated configuration reference pin
+      `history.versionMembershipCacheMaxSize` at 10,000 queue entries and
+      record the reactivation default and retired timer.
     - `history.enableVersionReactivationSignals` default `true`;
       `history.versionReactivationSignalCacheTTL` removed;
       `worker.reactivationSignalDedupCacheMaxSize` and
       `matching.enableWorkerDeploymentVersionDemotionSignal` classified as not
       adopted with this spec as owner; `check-temporal` clean.
-    - _Requirements: 6.1, 6.6, 9.1_
-  - [ ] 2.5 Property test: Property 5 — reactivation once per drained period
+    - _Requirements: 6.1, 6.6, 6.7, 9.1_
+  - [x] 2.5 Property test: Property 5 — reactivation once per drained period
+    - DONE. Concurrent writes check the committed generation across repeated
+      drains, ineligible statuses and deletion.
     - Tag: `// Feature: v132-worker-deployments, Property 5: reactivation once per drained period`
     - _Requirements: 6.2, 6.3, 6.4_
-  - [ ] 2.6 Property test: Property 7 — child override outcome
+  - [x] 2.6 Property test: Property 7 — child override outcome
+    - DONE. Generated gRPC commands check both failure paths, the initiated
+      event, inheritance, the child start and reactivation. Status assertions
+      wait for the in-memory executor to finish all runnable writes.
     - Tag: `// Feature: v132-worker-deployments, Property 7: child override outcome`
     - _Requirements: 5.1, 5.2, 5.3, 5.4_
-  - [ ] 2.7 Amend `.kiro/specs/worker-deployments/requirements.md` Requirement 14 per
+  - [x] 2.7 Amend `.kiro/specs/worker-deployments/requirements.md` Requirement 14 per
     the design table.
-    - _Requirements: 6.1–6.6_
+    - DONE. The membership and reactivation contract states the enabled
+      default, qualifying targets, generation checks across drains, the
+      queue cache bound, read failures and exclusions.
+    - _Requirements: 6.1–6.7_
 
 - [ ] 3. Revision-based target-change notification
   - [ ] 3.1 Lineage revisions and the start request

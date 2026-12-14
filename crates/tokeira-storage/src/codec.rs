@@ -13,9 +13,9 @@
 //! # History batches
 //!
 //! TKHB and TKH2 use the frozen event layout in `history_v2`. TKH3 uses the
-//! kernel envelope with markers and metadata appended. A cancellation with
-//! an explicit failure also requires TKH3. One event needing TKH3
-//! promotes the entire batch. All other batches keep TKH2 bytes and History Size.
+//! kernel layout with command markers, metadata, child overrides and explicit
+//! Nexus cancellation failures. One event needing TKH3 promotes the entire
+//! batch. All other batches keep TKH2 bytes and History Size.
 //! Older readers reject TKH3 before reading an event.
 //!
 //! Append event variants to both kind definitions in the same order. New
@@ -132,7 +132,7 @@ pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 /// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// History with command markers, metadata or a recorded Nexus cancellation failure (`"TKH3"`).
+/// History with command markers, metadata, a child override or a Nexus cancellation failure (`"TKH3"`).
 pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
 
 /// Default envelope for batches that fit the frozen event layout (`"TKH2"`).
@@ -915,6 +915,7 @@ pub fn encode_history_events(events: &[HistoryEvent]) -> Result<Vec<u8>> {
 fn requires_v3(event: &HistoryEvent) -> bool {
     !event.event_group_markers.is_empty()
         || event.user_metadata.is_some()
+        || event.kind.child_versioning_override().is_some()
         || matches!(
             event.kind,
             tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
@@ -943,8 +944,8 @@ pub fn decode_history_events(run_key: RunKey, bytes: &[u8]) -> Result<Vec<Histor
     }
 }
 
-// A late marker or cancellation failure promotes the whole prefix. Keep
-// both sizes so a split can demote the next batch without rescanning it.
+// A late annotation, cancellation failure or child override promotes the
+// whole prefix. Keep both sizes so splitting needs no rescan.
 #[derive(Clone, Copy)]
 struct EventBytes {
     v2: Option<usize>,
@@ -1503,6 +1504,111 @@ mod tests {
                 .downcast::<BlobFormatError>()
                 .is_ok_and(|error| error.observed == 0)
         );
+    }
+
+    #[test]
+    fn child_override_selects_the_shared_history_envelope() {
+        // Hand-encoded from the three-field Event and Kind definition in
+        // codec/history_v2.rs at c948b21499e8, independent of today's encoder.
+        // Signed fields are zigzag varints. The nonzero final policy and the
+        // following event ID make an inserted option tag unambiguous.
+        const ORIGINAL: &[u8] = b"\xb2\x90\xad\xa2\x05\x02\
+            \x02\xe4\x1e\x01\0\0\0\0\0\0\0\
+            \x3b\x02\x01c\x01w\x01q\0\
+            \x10\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
+            \0\0\0\0\0\0\x14\0\0\0\0\0\x02\
+            \x04\xe4\x1e\x01\0\0\0\0\0\0\0\
+            \x07\x02\x07queue-2\x14\0\x01";
+        const OVERRIDDEN: &[u8] = &[
+            179, 144, 173, 162, 5, 2, 2, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 59, 2, 1, 99, 1, 119, 1,
+            113, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0,
+            0, 0, 0, 2, 1, 2, 1, 100, 1, 98, 0, 0, 4, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 7, 2, 7,
+            113, 117, 101, 117, 101, 45, 50, 20, 0, 1, 0, 0,
+        ];
+        let mut batch = events(2);
+        batch[0].kind = HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
+            workflow_task_completed_event_id: 1,
+            child_workflow_id: WorkflowId("c".into()),
+            workflow_type: WorkflowType("w".into()),
+            task_queue: TaskQueueName("q".into()),
+            input: Payloads::default(),
+            namespace_id: NamespaceId(Uuid::nil()),
+            namespace: None,
+            header: None,
+            memo: Memo::default(),
+            search_attributes: SearchAttributes::default(),
+            workflow_execution_timeout: None,
+            workflow_run_timeout: None,
+            workflow_task_timeout: Duration::seconds(10),
+            retry_policy: None,
+            cron_schedule: None,
+            parent_close_policy: tokeira_kernel::ParentClosePolicy::Terminate,
+            priority: None,
+            reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::RejectDuplicate,
+            versioning_override: None,
+        };
+        let old = encode_history_events(&batch).unwrap();
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            ORIGINAL.len() as i64
+        );
+        let mut new = batch.clone();
+        let HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
+            versioning_override,
+            ..
+        } = &mut new[0].kind
+        else {
+            unreachable!()
+        };
+        *versioning_override = Some(tokeira_kernel::VersioningOverride::OneTime {
+            target: tokeira_kernel::WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: "b".into(),
+            },
+        });
+        let bytes = encode_history_events(&new).unwrap();
+        assert_eq!(old, ORIGINAL);
+        assert_eq!(bytes, OVERRIDDEN);
+        assert_eq!(decode_history_events(run_key(), ORIGINAL).unwrap(), batch);
+        assert_eq!(decode_history_events(run_key(), OVERRIDDEN).unwrap(), new);
+        assert_eq!(
+            history_batch_encoded_len(&new).unwrap(),
+            OVERRIDDEN.len() as i64
+        );
+        let previous = [
+            HISTORY_BATCH_ENVELOPE_VERSION,
+            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
+        ];
+        let err = envelope_payload(
+            "history_batch.events_data",
+            &previous,
+            run_key(),
+            OVERRIDDEN,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast::<BlobFormatError>().unwrap().observed,
+            HISTORY_BATCH_V3
+        );
+
+        // Both sides of a reset split still require TKH3 independently.
+        new[1].kind = HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id: "op".into(),
+            scheduled_event_id: 7,
+            failure: Payload::new(vec![1, 2, 3]),
+        };
+        let mixed = encode_history_events(&new).unwrap();
+        assert_eq!(decode_history_events(run_key(), &mixed).unwrap(), new);
+        let cuts = reset_history_batches(&new, &[None, None], mixed.len() - 1).unwrap();
+        assert_eq!(cuts, [0..1, 1..2]);
+        for cut in cuts {
+            let bytes = encode_history_events(&new[cut.clone()]).unwrap();
+            assert_eq!(
+                postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+                HISTORY_BATCH_V3
+            );
+            assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), new[cut]);
+        }
     }
 
     #[test]

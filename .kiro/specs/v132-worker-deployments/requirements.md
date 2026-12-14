@@ -121,14 +121,11 @@ under its name (§ "Request-check differences for the delta specs").
   fields. The runtime resolves omitted pin versions per run before the merge.
   `WorkflowState::apply_wft_versioning` consumes a matching one-time target on
   both completion and replay.
-- **Child override**: the kernel command and the initiated event have no override
-  (`crates/tokeira-kernel/src/command.rs:2389-2413`;
-  `crates/tokeira-kernel/src/event.rs:405-425`); child versioning comes only from
-  inheritance (`crates/tokeira-runtime/src/runtime/workflow_task.rs:507-560`;
-  `crates/tokeira-runtime/src/publisher.rs:552-618`).
-- **Reactivation is off** outside a conformance override, uses a ten-second TTL cache
-  keyed by version, and skips versions other than `INACTIVE`/`DRAINED`
-  (`crates/tokeira-runtime/src/deployment_registry.rs:58, 145-168, 493-571`).
+- **Child override.** The kernel command and the initiated event carry the override.
+  The runtime checks the child's own queue on each start attempt, including
+  a retry with a reserved child identity (`crates/tokeira-runtime/src/publisher/outbound/child.rs`).
+- **Reactivation.** The registry checks eligibility at admission and checks status
+  again on each conditional write (`crates/tokeira-runtime/src/deployment_registry.rs`).
 - **Target-change lineage has no revision**: `VersionTarget` is a version or
   unversioned (`state.rs:1430-1444`); `apply_target_version_observation` compares
   versions only (`state.rs:537-582`); the inline task start passes
@@ -157,7 +154,8 @@ under its name (§ "Request-check differences for the delta specs").
 |-----|------------------|---------|
 | `history.enableVersionReactivationSignals` | `true` (`common/dynamicconfig/constants.go:3252-3266 @ v1.32.0`) | Constant `true`; conformance-only override stays wired |
 | `history.versionReactivationSignalCacheTTL` | removed at `v1.32.0` | Retired from the denominator and the code |
-| `worker.reactivationSignalDedupCacheMaxSize` | `10000`, LRU size only | Not adopted: Tokeira keeps no reactivation cache (design § Reactivation) |
+| `history.versionMembershipCacheMaxSize` | `10000` (`common/dynamicconfig/constants.go:3246-3250 @ v1.32.0`) | Fixed at 10,000 queue entries, including negative answers |
+| `worker.reactivationSignalDedupCacheMaxSize` | `10000`, LRU size only | The registry reuses queue membership observations and needs no separate signal cache (design § Reactivation) |
 | `matching.enableWorkerDeploymentVersionDemotionSignal` | `false` (`constants.go:1508-1512 @ v1.32.0`) | Not adopted: internal mechanism, no observable change (Requirement 9) |
 | `system.enableSendTargetVersionChanged` | `true`, unchanged | Unchanged |
 | `workercontroller.periodic_validation_interval_s` | `21600` (`auto-scaled-workers wci/client/config.go:86-90`) | Not adopted: a six-hour constant (Requirement 11) |
@@ -364,12 +362,15 @@ start, so that a child can run on another version than the parent it would inher
 
 #### Acceptance Criteria
 
-1. WHEN a `StartChildWorkflowExecution` command carries a `versioning_override` that
-   fails the shape check of Requirement 1.1 or the existing pinned checks, THE kernel
-   SHALL fail the workflow task with
-   `WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES` and that text,
-   before the initiated event is written
-   (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1204-1207 @ v1.32.0`).
+1. WHEN a child command carries a malformed override, THE kernel SHALL report
+   `WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES` with the
+   validation text after namespace resolution, search attribute checks and other
+   child attribute checks, before size checks or initiation. For example, an
+   unknown namespace and an empty one-time override return namespace not found
+   and leave the task open. An unknown search attribute with that override fails
+   the task with `BAD_SEARCH_ATTRIBUTES`
+   (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1156-1222`,
+   `service/history/api/command_attr_validator.go:458-546 @ v1.32.0`).
 2. WHEN the command's override passes the shape check, THE initiated event SHALL
    record it in the `v0.32` form, with deprecated fields converted to the `override`
    oneof (`service/history/historybuilder/event_factory.go:876`;
@@ -378,10 +379,17 @@ start, so that a child can run on another version than the parent it would inher
    and SHALL inherit no pinned version, auto-upgrade source, build ID or parent
    override (`transfer_queue_active_task_executor.go:946-1020, 1689-1716 @ v1.32.0`;
    `tests/versioning_3_test.go:2072`).
-4. WHEN the child's override target is not in the child's task queue, THE parent SHALL
+4. WHEN the child's pin or one-time version is missing from the child's task queue,
+   including a pin with an unrecognised behavior, THE parent SHALL
    record `StartChildWorkflowExecutionFailed` with cause
    `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE`
-   (`transfer_queue_active_task_executor.go:1112-1121 @ v1.32.0`).
+   (`common/worker_versioning/worker_versioning.go:821-829`,
+   `service/history/transfer_queue_active_task_executor.go:1113-1123 @ v1.32.0`).
+   For example, a pin with behavior 42 and a missing version fails the child start.
+   A present version passes membership but supplies no reactivation target.
+   IF the registry is unavailable, THEN the runtime SHALL retry the start.
+   A reserved child identity SHALL NOT bypass membership on a start attempt
+   (`service/history/api/startworkflow/api.go:138-142 @ v1.32.0`).
 5. WHEN a child start carries no override, THE inheritance rules of
    `.kiro/specs/worker-deployments/` SHALL apply unchanged, extended by Requirement 2.8.
 6. WHEN a child starts with an override whose target is `INACTIVE` or `DRAINED`, THE
@@ -396,32 +404,62 @@ version is not deleted under the work.
 #### Acceptance Criteria
 
 1. THE Empty_Configuration SHALL enable Reactivation
-   (`constants.go:3252-3266 @ v1.32.0`; `tests/worker_deployment_version_test.go:2136-2703`).
-2. WHEN a successful start, signal-with-start, start of `ExecuteMultiOperation`, options
-   update, batch options update, post-reset options, or child start commits an
-   override with an Override_Target, THE runtime SHALL apply Reactivation to that
-   target if the target is `INACTIVE` or `DRAINED`
-   (`service/history/api/worker_versioning_util.go:32-62`;
-   `startworkflow/api.go:205-226`; `signalwithstartworkflow/api.go:92`;
-   `resetworkflow/api.go:208`; `updateworkflowoptions/api.go:125 @ v1.32.0`).
+   (`common/dynamicconfig/constants.go:3260-3266 @ v1.32.0`).
+2. WHEN a start, signal-with-start, start of `ExecuteMultiOperation` or child start
+   creates a run, or a reset commits post-reset options, THE runtime SHALL attempt
+   Reactivation for each eligible Override_Target
+   (`service/history/api/startworkflow/api.go:206-224`,
+   `service/history/api/signalwithstartworkflow/api.go:73-94`,
+   `service/history/api/resetworkflow/api.go:205-211 @ v1.32.0`).
+   WHEN a direct or batch options change commits, THE runtime SHALL use the
+   merged Override_Target unless validation of the requested override says to
+   skip Reactivation. A request without an override permits Reactivation.
+   For example, changing priority alone on a run pinned to a drained version
+   moves it to `DRAINING`. Repeating the same priority makes no change and
+   SHALL NOT trigger Reactivation
+   (`common/worker_versioning/worker_versioning.go:814-829`,
+   `service/history/api/updateworkflowoptions/api.go:85-125,174-188`,
+   `service/worker/batcher/activities.go:780-791 @ v1.32.0`).
 3. THE runtime SHALL NOT apply Reactivation when the target is `CURRENT`, `RAMPING` or
-   `DRAINING` (`ShouldSkipReactivation`, `worker_versioning.go:422-460 @ v1.32.0`), or
-   is deleted (the version workflow drops the signal,
-   `version_workflow.go:161-167 @ v1.32.0`). A target unknown to the task queue never
-   reaches Reactivation, because the write is refused with a Membership_Refusal
-   (Requirement 1.2).
+   `DRAINING` or is deleted. A failed membership check refuses the write and
+   prevents Reactivation (`common/worker_versioning/worker_versioning.go:435-460`,
+   `service/worker/workerdeployment/version_workflow.go:161-182 @ v1.32.0`).
 4. THE runtime SHALL move a version at most once for each time it is found `INACTIVE`
-   or `DRAINED`, so that concurrent or repeated writes against one status cause one
-   move, and SHALL move it again once it has returned to `DRAINED`. `1.32.0` gets this
-   by keying its deduplication on the version's own data revision, which changes with
-   every status change and is not the routing config's revision
-   (`service/worker/workerdeployment/client.go:2054-2123`;
+   or `DRAINED`. WHEN a fresh observation finds another drain, THE runtime
+   SHALL permit a new attempt. Temporal uses the version's data revision
+   to identify repeated signals across routing changes
+   (`service/worker/workerdeployment/client.go:2054-2123`,
    `proto/internal/temporal/server/api/deployment/v1/message.proto:52-59 @ v1.32.0`).
-   Example: two pinned starts to a drained v1 move v1 to `DRAINING` once; after v1
-   drains again, with no routing change, the next pinned start moves it again.
-5. A Reactivation failure SHALL NOT fail or roll back the committed write.
-6. THE ten-second time-to-live deduplication and the
-   `history.versionReactivationSignalCacheTTL` key SHALL be retired.
+   For example, two pinned starts to a drained v1 move v1 to `DRAINING` once.
+   When a fresh membership check finds v1 drained again, the next eligible
+   start moves it again without a routing change.
+5. THE runtime SHALL attempt Reactivation asynchronously after commit. A slow or
+   failed attempt SHALL NOT delay child confirmation, first-task delivery,
+   an update wait or the reply, or roll back the committed write.
+   WHEN shutdown begins, THE runtime SHALL abandon pending attempts so
+   they cannot delay shard release
+   (`service/history/api/worker_versioning_util.go:56-61 @ v1.32.0`).
+6. THE runtime SHALL run at most one attempt at a time per namespace, deployment
+   and build per process. WHEN a start commits after a membership check,
+   THE runtime SHALL use the generation that admission read for that start,
+   even if another read replaces the queue entry
+   (`service/history/api/startworkflow/api.go:138-142,206-224 @ v1.32.0`).
+   WHEN an attempt moves the version or finds
+   it active or draining, THE registry SHALL suppress only observations at or
+   below the generation it stored or read. WHEN a committed start observes a
+   newer drain during that attempt, THE runtime SHALL try again for that start.
+   A failed attempt SHALL leave eligibility intact. THE runtime SHALL use no
+   separate reactivation timer or `history.versionReactivationSignalCacheTTL`
+   setting (`common/worker_versioning/worker_versioning.go:711-748`,
+   `service/worker/workerdeployment/version_workflow.go:1200-1212,1343-1350`,
+   `service/worker/workerdeployment/client.go:2075-2082,2114-2122 @ v1.32.0`).
+7. THE registry SHALL cache at most 10,000 queue membership answers, including
+   negative answers, and SHALL evict expired answers before live ones
+   (`common/dynamicconfig/constants.go:3240-3250`,
+   `service/history/fx.go:504-518 @ v1.32.0`). WHILE a cached membership read is
+   pending, THE registry SHALL share it with other admissions for that
+   version and queue. WHEN a shared read fails, THE registry SHALL return its
+   error to every waiter and remove only that read so a new admission can retry.
 
 ### Requirement 7: Revision-based target-change notification
 

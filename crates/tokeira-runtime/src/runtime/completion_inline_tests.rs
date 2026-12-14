@@ -302,6 +302,7 @@ async fn options_update_fences_an_activity_offer_already_in_matching() {
             FieldChange::Unchanged,
             RequestContext::unattributed(OffsetDateTime::now_utc()),
             None,
+            crate::VersionReactivation::Unchecked,
         )
         .await
         .unwrap();

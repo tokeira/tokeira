@@ -6846,6 +6846,7 @@ fn apply_workflow_command(
             parent_close_policy,
             reuse_policy,
             priority,
+            versioning_override,
         } => {
             if builder.state.children.contains_key(&child_workflow_id) {
                 return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
@@ -6888,10 +6889,6 @@ fn apply_workflow_command(
                     )),
                 });
             }
-            // The key count ends attribute validation; then the input, memo
-            // and search attribute sizes, before the pending count
-            // (command_attr_validator.go:524-526;
-            // workflow_task_completed_handler.go:1106-1134 @ v1.31.0).
             reject_if_too_many_search_attributes(
                 sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
                 limits,
@@ -6905,6 +6902,15 @@ fn apply_workflow_command(
                     )
                 },
             )?;
+            // The override follows child attribute validation but precedes
+            // payload and pending limits (service/history/api/command_attr_validator.go:458-546
+            // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1188-1222 @ v1.32.0).
+            let versioning_override = versioning_override.transpose().map_err(|message| {
+                Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                    message: Some(message),
+                }
+            })?;
             reject_if_start_payloads_too_large(
                 sizes,
                 limits,
@@ -6954,6 +6960,7 @@ fn apply_workflow_command(
                     parent_close_policy,
                     priority,
                     reuse_policy,
+                    versioning_override,
                 });
             builder.state.children.insert(
                 child_workflow_id.clone(),

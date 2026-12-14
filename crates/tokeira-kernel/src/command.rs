@@ -2553,6 +2553,11 @@ pub enum WorkflowCommand {
         /// Raw child-level Priority override.
         #[serde(default)]
         priority: Option<Priority>,
+        /// Keep a shape error with its child so namespace, search attribute
+        /// and other child validation can take precedence. Only a valid
+        /// override reaches history and suppresses parent version inheritance.
+        #[serde(default)]
+        versioning_override: Option<Result<VersioningOverride, String>>,
     },
     /// Send a signal to an external workflow.
     SignalExternalWorkflowExecution {
@@ -2625,7 +2630,8 @@ pub enum WorkflowCommand {
     /// the compatibility edge; this sentinel lets the pure kernel author the
     /// durable v1.31.0 failure event atomically with WFT rescheduling.
     InvalidSearchAttributes { message: String },
-    /// Preserve proto-only duration errors until the kernel can atomically fail
+    /// Preserve wire validation errors (durations and child override shape)
+    /// that the typed command cannot represent until the kernel can atomically fail
     /// and reschedule the workflow task. Continue-as-new context is resolved
     /// against the authoritative run, because omitted names inherit its values.
     /// An activity schedule carries its task queue too, because `1.32.0` checks

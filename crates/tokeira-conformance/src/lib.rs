@@ -360,18 +360,10 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Duration,
         disposition: Disposition::Wired,
     },
-    // Pinned-override admission caches both membership outcomes, and successful
-    // pinned operations deduplicate version reactivation. These are runtime
-    // registry policies in Tokeira rather than Temporal history/matching service
-    // objects (`version_membership_cache.go` and
-    // `version_reactivation_signal_cache.go @ v1.31.0`).
+    // Both membership answers expire. The separate reactivation switch controls
+    // the post-commit move to draining (common/dynamicconfig/constants.go:3260-3266 @ v1.32.0).
     KeySpec {
         key: "history.versionMembershipCacheTTL",
-        value_type: ValueType::Duration,
-        disposition: Disposition::Wired,
-    },
-    KeySpec {
-        key: "history.versionReactivationSignalCacheTTL",
         value_type: ValueType::Duration,
         disposition: Disposition::Wired,
     },
@@ -807,10 +799,6 @@ mod tests {
             ValueType::Duration,
         ),
         ("history.versionMembershipCacheTTL", ValueType::Duration),
-        (
-            "history.versionReactivationSignalCacheTTL",
-            ValueType::Duration,
-        ),
         ("history.enableVersionReactivationSignals", ValueType::Bool),
     ];
     const PENDING_COMMAND_LIMIT_KEYS: &[&str] = &[

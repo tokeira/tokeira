@@ -326,8 +326,26 @@ async fn build_service_with_deployments(
         Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
     ) -> Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
 ) -> WorkflowService {
+    build_service_with_repository(
+        store.clone(),
+        store,
+        namespaces_to_seed,
+        visibility,
+        deployments,
+    )
+    .await
+}
+
+async fn build_service_with_repository(
+    store: Arc<InMemoryStore>,
+    worker_deployments: Arc<dyn WorkerDeploymentRepository>,
+    namespaces_to_seed: Vec<ResolvedNamespace>,
+    visibility: Arc<dyn tokeira_edge::workflow_service::VisibilityApi>,
+    deployments: impl FnOnce(
+        Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
+    ) -> Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
+) -> WorkflowService {
     let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
-    let worker_deployments: Arc<dyn WorkerDeploymentRepository> = store.clone();
     let runtime = Arc::new(
         TokeiraRuntime::new(
             store.clone(),

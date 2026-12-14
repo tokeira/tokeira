@@ -739,8 +739,17 @@ pub(crate) enum WorkflowCheck {
     Completion(crate::CompletionDeployment),
     /// A late refusal must never clear a successor's sticky cache.
     ResetSpeculativeSticky(tokeira_types::WorkflowTaskToken),
-    /// Bind the registry answer to the run image used for inference.
-    ImpliedPin(tokeira_types::TransitionSeq),
+    /// Only inferred pins depend on a particular pre-merge run image.
+    /// An eligible request can reactivate the committed target even if the
+    /// mask selects only priority.
+    Options {
+        /// Sequence that supplied an inferred pin. A mismatch requires
+        /// fresh inference and queue validation before another attempt.
+        inferred_at: Option<tokeira_types::TransitionSeq>,
+        /// Present only when admission permits reactivation and the registry
+        /// is installed. The committed merge determines which version to use.
+        reactivation: Option<Box<(crate::DeploymentRegistry, crate::VersionReactivation)>>,
+    },
 }
 
 /// Retry outside the lane so the new run image gets its own membership check.
@@ -774,7 +783,13 @@ impl WorkflowCheck {
                 }
                 Ok(())
             }
-            Self::ImpliedPin(seq) => {
+            Self::Options {
+                inferred_at: None, ..
+            } => Ok(()),
+            Self::Options {
+                inferred_at: Some(seq),
+                ..
+            } => {
                 // Every attempt, including a reload after an OCC conflict,
                 // must still name the image that supplied the checked pin.
                 // The commit fences a writer racing this comparison.
@@ -2957,7 +2972,15 @@ where
         if transition.is_noop() && outbound.is_none() && observed.is_none() {
             // A no-op has no commit fence. Verify an inferred version on a
             // fresh image before returning success for an unchanged pin.
-            if cached && matches!(workflow_check, Some(WorkflowCheck::ImpliedPin(_))) {
+            if cached
+                && matches!(
+                    workflow_check,
+                    Some(WorkflowCheck::Options {
+                        inferred_at: Some(_),
+                        ..
+                    })
+                )
+            {
                 cache.evict(run_key);
                 continue;
             }
@@ -3112,6 +3135,22 @@ where
                 runtime_metrics::record_commands_processed(command_type_name(command));
                 for event in &effects.history_events {
                     runtime_metrics::record_events_emitted(history_event_type_name(event), 1);
+                }
+                // Only this branch persisted a change. The no-op path also
+                // returns Applied, and an edge reload can see another writer.
+                // Eligibility belongs to the request, the target to the merge
+                // (service/history/api/updateworkflowoptions/api.go:85-107,123-125 @ v1.32.0).
+                if let Some(WorkflowCheck::Options {
+                    reactivation: Some(attempt),
+                    ..
+                }) = workflow_check
+                {
+                    let (registry, reactivation) = attempt.as_ref();
+                    registry.reactivate_override(
+                        new_state.namespace_id,
+                        new_state.versioning_override(),
+                        *reactivation,
+                    );
                 }
                 return Ok(LaneOutcome {
                     result: CommitResult::Applied { new_state },

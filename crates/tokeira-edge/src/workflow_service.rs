@@ -54,10 +54,11 @@ use tokeira_runtime::{
     TaskQueueConfigKind, TaskQueueConfigStore, TaskQueueConfigStoreError, TaskQueueVersioningView,
     UpdateActivitiesOptionsRequest, UpdateComputeConfig, UpdateLifecycleError,
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
-    ValidateComputeConfig, VersionMetadataView, VersionView, WorkerRegistrationKey, WorkerRegistry,
-    WorkerVersionMetadata, WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound,
-    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, schedule_backfill_times,
-    schedule_workflow_id, scheduled_workflow_search_attributes,
+    ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView,
+    WorkerRegistrationKey, WorkerRegistry, WorkerVersionMetadata, WorkflowActivation,
+    WorkflowDeletion, WorkflowDeletionNotFound, WorkflowExecution, WorkflowExecutionStatus,
+    decide_overlap, schedule_backfill_times, schedule_workflow_id,
+    scheduled_workflow_search_attributes,
 };
 use tokeira_storage::{
     AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
@@ -1113,9 +1114,8 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         Err(anyhow!("delete_workflow is not implemented"))
     }
 
-    /// Apply an `UpdateWorkflowExecutionOptions` change (currently the
-    /// `versioning_override`) to a running execution. Defaults to unimplemented so test
-    /// doubles need no change; the runtime adapter overrides it.
+    /// Apply the selected fields. An eligible request permits the runtime
+    /// to reactivate the merged target only after a durable change.
     async fn update_workflow_execution_options(
         &self,
         run_key: RunKey,
@@ -1123,8 +1123,16 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         priority: FieldChange<tokeira_kernel::Priority>,
         request: RequestContext,
         implied_pin: Option<tokeira_runtime::ImpliedPin>,
+        reactivation: VersionReactivation,
     ) -> Result<WorkflowMutationOutcome> {
-        let _ = (run_key, versioning_override, priority, request, implied_pin);
+        let _ = (
+            run_key,
+            versioning_override,
+            priority,
+            request,
+            implied_pin,
+            reactivation,
+        );
         Err(anyhow!(
             "update_workflow_execution_options is not implemented"
         ))
@@ -1370,29 +1378,31 @@ pub trait WorkerDeploymentRuntimeApi: Send + Sync + 'static {
         task_queue: String,
     ) -> EdgeResult<Option<TaskQueueVersioningView>>;
 
-    /// Validate one pinned version against workflow-task-queue membership.
+    /// Refuse a missing workflow queue and carry the membership observation
+    /// through commit so a later read cannot change this start's decision.
     async fn validate_pinned_workflow_version(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: String,
         deployment_name: String,
         build_id: String,
-    ) -> EdgeResult<()> {
+    ) -> EdgeResult<VersionReactivation> {
         let _ = (namespace_id, task_queue, deployment_name, build_id);
         Err(EdgeError::Unimplemented(
             "pinned version membership validation is not configured".to_string(),
         ))
     }
 
-    /// Best-effort reactivation after a successful operation pins a workflow.
-    async fn reactivate_pinned_version(
+    /// Schedule reactivation after commit without waiting for registry I/O.
+    /// Pass the decision returned for this start's version.
+    fn reactivate_pinned_version(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         deployment_name: String,
         build_id: String,
-    ) -> EdgeResult<()> {
-        let _ = (namespace_id, deployment_name, build_id);
-        Ok(())
+        reactivation: VersionReactivation,
+    ) {
+        let _ = (namespace_id, deployment_name, build_id, reactivation);
     }
 }
 
@@ -2247,15 +2257,25 @@ impl WorkflowService {
         task_queue: &str,
         override_: Option<&tokeira_kernel::VersioningOverride>,
         membership: bool,
-    ) -> EdgeResult<Option<(String, String)>> {
-        if membership
+    ) -> EdgeResult<Option<PinnedReactivation>> {
+        let reactivation = if membership
             && let Some(version) =
                 override_.and_then(tokeira_kernel::VersioningOverride::membership_version)
         {
             self.validate_version_membership(namespace_id, task_queue, version)
-                .await?;
+                .await?
+        } else {
+            VersionReactivation::Unchecked
+        };
+        if reactivation == VersionReactivation::Skip {
+            return Ok(None);
         }
-        Ok(pinned_override_ref(override_))
+        Ok(override_
+            .and_then(tokeira_kernel::VersioningOverride::target)
+            .map(|version| PinnedReactivation {
+                version: version.clone(),
+                reactivation,
+            }))
     }
 
     async fn validate_version_membership(
@@ -2263,38 +2283,41 @@ impl WorkflowService {
         namespace_id: tokeira_types::NamespaceId,
         task_queue: &str,
         version: &tokeira_kernel::WorkerDeploymentVersionRef,
-    ) -> EdgeResult<()> {
+    ) -> EdgeResult<VersionReactivation> {
         if let Some(worker_deployments) = self.worker_deployments.as_ref() {
-            worker_deployments
+            return worker_deployments
                 .validate_pinned_workflow_version(
                     namespace_id,
                     task_queue.to_owned(),
                     version.deployment_name.clone(),
                     version.build_id.clone(),
                 )
-                .await?;
+                .await;
         }
-        Ok(())
+        // Without a deployment adapter this service dispatches unversioned.
+        // A direct request can skip membership and reactivation. Child recovery
+        // must retry an empty registry slot because lanes can recover before
+        // the engine installs the registry and starts serving requests.
+        Ok(VersionReactivation::Skip)
     }
 
-    async fn reactivate_pinned_override(
+    fn reactivate_pinned_override(
         &self,
         namespace_id: tokeira_types::NamespaceId,
-        pinned: Option<(String, String)>,
+        pinned: Option<PinnedReactivation>,
     ) {
-        let (Some(worker_deployments), Some((deployment_name, build_id))) =
-            (self.worker_deployments.as_ref(), pinned)
+        let (Some(worker_deployments), Some(pinned)) = (self.worker_deployments.as_ref(), pinned)
         else {
             return;
         };
-        // v1.31.0 deliberately makes reactivation fire-and-forget: the workflow
-        // operation has already committed and a control-plane signal failure must
-        // not turn that success into an API error (`worker_versioning_util.go @
-        // v1.31.0`). Tokeira awaits its direct registry equivalent for ordering but
-        // preserves the same error isolation.
-        let _ = worker_deployments
-            .reactivate_pinned_version(namespace_id, deployment_name, build_id)
-            .await;
+        // The run is committed. Registry failure cannot change the reply
+        // (service/history/api/worker_versioning_util.go:56-61 @ v1.32.0).
+        worker_deployments.reactivate_pinned_version(
+            namespace_id,
+            pinned.version.deployment_name,
+            pinned.version.build_id,
+            pinned.reactivation,
+        );
     }
 
     pub fn worker_registry(&self) -> WorkerRegistry {
@@ -4308,7 +4331,7 @@ impl WorkflowService {
         changes: Vec<(tokeira_kernel::VersioningOverrideChange, bool)>,
     ) -> EdgeResult<(
         Vec<tokeira_kernel::VersioningOverrideChange>,
-        Vec<(String, String)>,
+        Vec<PinnedReactivation>,
     )> {
         let mut resolved_post_reset = Vec::new();
         let mut pinned_versions = Vec::new();
@@ -4422,8 +4445,7 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?;
         for pinned in pinned_versions {
-            self.reactivate_pinned_override(base_state.namespace_id, Some(pinned))
-                .await;
+            self.reactivate_pinned_override(base_state.namespace_id, Some(pinned));
         }
         self.notify_history_run_key(result.successor_run_key, 0)
             .await;
@@ -4538,18 +4560,14 @@ impl WorkflowService {
         if let Some(fault) = faults.versioning_override.clone() {
             return Err(EdgeError::BadRequest(fault));
         }
-        if let Some(version) = &faults.membership {
+        let reactivation = if let Some(version) = &faults.membership {
             self.validate_version_membership(state.namespace_id, &state.task_queue.0, version)
-                .await?;
-        }
+                .await?
+        } else {
+            VersionReactivation::Unchecked
+        };
         let implied_pin = options_pin_check(faults.implied_pinned, faults.merge.as_deref())?;
         let priority = resolve_batch_priority_change(state.priority.as_ref(), priority);
-        let pinned = match &versioning_override {
-            tokeira_kernel::VersioningOverrideChange::Set(value) => {
-                pinned_override_ref(Some(value))
-            }
-            _ => None,
-        };
         let outcome = self
             .runtime
             .update_workflow_execution_options(
@@ -4558,21 +4576,10 @@ impl WorkflowService {
                 priority,
                 batch_request_context(ctx),
                 implied_pin,
+                reactivation,
             )
             .await
             .map_err(EdgeError::from)?;
-        let post_state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
-            LoadedRun::Existing(post_state) => post_state,
-            LoadedRun::Absent => state.clone(),
-        };
-        let changed = state.versioning_override() != post_state.versioning_override();
-        let pinned = if changed {
-            pinned.or_else(|| pinned_override_ref(post_state.versioning_override()))
-        } else {
-            None
-        };
-        self.reactivate_pinned_override(state.namespace_id, pinned)
-            .await;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -5421,8 +5428,7 @@ impl WorkflowService {
                 // (service/history/api/startworkflow/api.go:212-217, 224
                 // @ v1.31.0).
                 if matches!(&outcome, StartWorkflowResult::Started { .. }) {
-                    self.reactivate_pinned_override(internal.namespace_id, pinned)
-                        .await;
+                    self.reactivate_pinned_override(internal.namespace_id, pinned);
                 }
                 match outcome {
                     StartWorkflowResult::Started {
@@ -6240,33 +6246,45 @@ impl WorkflowService {
                 // Search-attribute registration is namespace-scoped edge state,
                 // so validate here and turn only the offending command into a
                 // kernel sentinel. The completion must still enter the
-                // authoritative transition: v1.31.0 records WorkflowTaskFailed
-                // with BAD_SEARCH_ATTRIBUTES and schedules the replacement WFT
-                // before returning InvalidArgument
-                // (`workflow_task_completed_handler.go @ v1.31.0`).
+                // authoritative transition so BAD_SEARCH_ATTRIBUTES is
+                // recorded before returning InvalidArgument
+                // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
                 for command_index in 0..req.commands.len() {
-                    let keys = match &req.commands[command_index] {
-                        tokeira_kernel::WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
-                            patch.0.keys().cloned().collect::<Vec<_>>()
+                    let (namespace_id, namespace, keys) = match &req.commands[command_index] {
+                        WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
+                            // Upserts check the key count before registration
+                            // (common/searchattribute/validator.go:79-96 @ v1.32.0).
+                            let limit = crate::grpc::payload_limits::search_attributes_number_of_keys_limit();
+                            let count = patch.0.len();
+                            if count > limit {
+                                req.commands[command_index] = WorkflowCommand::InvalidSearchAttributes {
+                                    message: format!("number of search attributes {count} exceeds limit {limit}"),
+                                };
+                                break;
+                            }
+                            (namespace_id, namespace.as_str(), patch.0.keys().cloned().collect())
+                        }
+                        WorkflowCommand::StartChildWorkflow {
+                            namespace_id: target, namespace: name, search_attributes, ..
+                        } => {
+                            // Resolve the child's original keys before validation,
+                            // including keys with nil values filtered from history.
+                            // Wire sizes retain those names. Internal callers can
+                            // omit the sizes (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1206
+                            // and service/history/historybuilder/event_factory.go:873 @ v1.32.0).
+                            let keys = match req.command_sizes.get(command_index)
+                                .and_then(|sizes| sizes.search_attributes.as_ref())
+                            {
+                                Some(sizes) => crate::search_attribute_admission::mappable_keys(sizes.value_sizes.keys()),
+                                None => crate::search_attribute_admission::mappable_keys(search_attributes.0.keys()),
+                            };
+                            if keys.is_empty() {
+                                continue;
+                            }
+                            (*target, name.as_deref().unwrap_or(&namespace), keys)
                         }
                         _ => continue,
                     };
-                    // The key count comes before the registered-key check, as
-                    // in v1.31.0's `Validate` (`common/searchattribute/
-                    // validator.go:60-75 @ v1.31.0`;
-                    // `workflow-task-command-limits` criterion 2.5).
-                    let keys_limit =
-                        crate::grpc::payload_limits::search_attributes_number_of_keys_limit();
-                    if keys.len() > keys_limit {
-                        req.commands[command_index] =
-                            tokeira_kernel::WorkflowCommand::InvalidSearchAttributes {
-                                message: format!(
-                                    "number of search attributes {} exceeds limit {keys_limit}",
-                                    keys.len()
-                                ),
-                            };
-                        break;
-                    }
                     if let tokeira_projection::SearchAttributeLookup::Unknown(unknown) = self
                         .visibility
                         .search_attribute_types(namespace_id, &keys)
@@ -7474,29 +7492,33 @@ impl WorkflowService {
                     .checked_override
                     .as_ref()
                     .map(to_internal::versioning_override_to_kernel);
-                let checked_pinned = self
-                    .validate_pinned_override(
+                // No requested override means "do not skip". A priority
+                // change can still reactivate the merged pin
+                // (common/worker_versioning/worker_versioning.go:814-829 and
+                // service/history/api/updateworkflowoptions/api.go:85-107 @ v1.32.0).
+                let reactivation = if req
+                    .checked_override
+                    .as_ref()
+                    .is_some_and(VersioningOverride::checks_membership)
+                    && let Some(version) = checked_override
+                        .as_ref()
+                        .and_then(tokeira_kernel::VersioningOverride::membership_version)
+                {
+                    self.validate_version_membership(
                         state.namespace_id,
                         &state.task_queue.0,
-                        checked_override.as_ref(),
-                        req.checked_override
-                            .as_ref()
-                            .is_some_and(VersioningOverride::checks_membership),
+                        version,
                     )
-                    .await?;
+                    .await?
+                } else {
+                    VersionReactivation::Unchecked
+                };
                 let implied_pin =
                     options_pin_check(req.implied_pinned, req.merge_fault.as_deref())?;
 
                 let versioning_override =
                     resolve_versioning_override_change(&req.versioning_override);
                 let priority = resolve_priority_change(state.priority.as_ref(), &req.priority);
-                // The version to reactivate is the one this call sets.
-                let pinned = match &versioning_override {
-                    tokeira_kernel::VersioningOverrideChange::Set(_) => checked_pinned,
-                    tokeira_kernel::VersioningOverrideChange::Clear
-                    | tokeira_kernel::VersioningOverrideChange::Unchanged
-                    | tokeira_kernel::VersioningOverrideChange::SetImpliedPinned => None,
-                };
                 if matches!(
                     versioning_override,
                     tokeira_kernel::VersioningOverrideChange::Unchanged
@@ -7524,6 +7546,7 @@ impl WorkflowService {
                         priority,
                         request,
                         implied_pin,
+                        reactivation,
                     )
                     .await
                     .map_err(EdgeError::from)?;
@@ -7536,15 +7559,6 @@ impl WorkflowService {
                         });
                     }
                 };
-                let changed = state.versioning_override() != post_state.versioning_override();
-                let pinned = if changed {
-                    pinned.or_else(|| pinned_override_ref(post_state.versioning_override()))
-                } else {
-                    None
-                };
-                self.reactivate_pinned_override(state.namespace_id, pinned)
-                    .await;
-
                 Ok(UpdateWorkflowExecutionOptionsResponse {
                     versioning_override: post_state
                         .versioning_override()
@@ -7743,8 +7757,7 @@ impl WorkflowService {
                     .await
                     .map_err(EdgeError::from)?;
                 for pinned in pinned_versions {
-                    self.reactivate_pinned_override(base_state.namespace_id, Some(pinned))
-                        .await;
+                    self.reactivate_pinned_override(base_state.namespace_id, Some(pinned));
                 }
 
                 let last_event_id =
@@ -7808,7 +7821,7 @@ impl WorkflowService {
         &self,
         ctx: &EdgeContext,
         req: &mut SignalWithStartWorkflowExecutionRequest,
-    ) -> EdgeResult<(SignalWithStartRequest, Option<(String, String)>)> {
+    ) -> EdgeResult<(SignalWithStartRequest, Option<PinnedReactivation>)> {
         if let Some(attributes) = self
             .admit_start_search_attributes(
                 ctx.namespace_id()?,
@@ -7825,10 +7838,9 @@ impl WorkflowService {
             self.clock().now(),
             self.identities().as_ref(),
         )?;
-        // History's order: the override's pinned version against the
-        // task queue, then the signal's size
-        // (service/history/api/signalwithstartworkflow/api.go:74;
-        // signal_with_start_workflow.go:36-43, 85-94 @ v1.31.0).
+        // Membership errors take precedence over signal size errors on both paths
+        // (service/history/api/signalwithstartworkflow/api.go:72-85,
+        // service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:106-113,319-326 @ v1.32.0).
         let pinned = self
             .validate_pinned_override(
                 internal.namespace_id,
@@ -7849,17 +7861,15 @@ impl WorkflowService {
         &self,
         ctx: &EdgeContext,
         req: &SignalWithStartWorkflowExecutionRequest,
-        pinned: Option<(String, String)>,
+        pinned: Option<PinnedReactivation>,
         signal_request_id: String,
         outcome: SignalWithStartResult,
     ) -> EdgeResult<SignalWithStartWorkflowExecutionResponse> {
-        // Only a run this call started reactivates its pinned
-        // version, not a running workflow it signalled
-        // (service/history/api/signalwithstartworkflow/api.go:92-94
-        // @ v1.31.0).
+        // Only a new run uses the generation observed at admission. Signalling
+        // an existing run leaves its routing unchanged
+        // (service/history/api/signalwithstartworkflow/api.go:72-93 @ v1.32.0).
         if matches!(&outcome, SignalWithStartResult::Started { .. }) {
-            self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
-                .await;
+            self.reactivate_pinned_override(ctx.namespace_id()?, pinned);
         }
         match outcome {
             SignalWithStartResult::Started {
@@ -8034,8 +8044,6 @@ impl WorkflowService {
                     self.clock().now(),
                     self.identities().as_ref(),
                 )?;
-                let namespace_id = internal.namespace_id;
-                let pinned = pinned_override_ref(internal.versioning_override.as_ref());
 
                 // Wait-policy defaulting matches standalone update
                 // (`update_workflow_execution` above): Unspecified waits for
@@ -8095,13 +8103,6 @@ impl WorkflowService {
                     .await
                 {
                     Ok(result) => {
-                        if result.started {
-                            // As after a start on its own: only a run this
-                            // call started reactivates its pinned version
-                            // (service/history/api/startworkflow/api.go:212-217,
-                            // 224 @ v1.31.0).
-                            self.reactivate_pinned_override(namespace_id, pinned).await;
-                        }
                         let last_event_id =
                             read_last_event_id(self.repo.as_ref(), result.run_key).await?;
                         self.notify_history_run_key(result.run_key, last_event_id)
@@ -8182,26 +8183,16 @@ impl WorkflowService {
                         // typed aborts (NotFound closing-abort,
                         // ResourceExhausted WorkflowClosing) keep their codes
                         // and details (Req 4.6).
-                        Ok(MultiOperationError::UpdateFailed { started, source }) => {
-                            if started {
-                                // The start reactivates its pinned version as
-                                // soon as the run is made, whatever becomes of
-                                // the update
-                                // (service/history/api/startworkflow/api.go:212-217,
-                                // 224 @ v1.31.0).
-                                self.reactivate_pinned_override(namespace_id, pinned).await;
-                            }
-                            Ok(ExecuteMultiOperationOutcome::Failed(
-                                MultiOperationFailure::Update {
-                                    started,
-                                    error: public_start_error(map_update_lifecycle_error(
-                                        source,
-                                        &req.namespace,
-                                        &workflow_id,
-                                    )),
-                                },
-                            ))
-                        }
+                        Ok(MultiOperationError::UpdateFailed { started, source }) => Ok(
+                            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Update {
+                                started,
+                                error: public_start_error(map_update_lifecycle_error(
+                                    source,
+                                    &req.namespace,
+                                    &workflow_id,
+                                )),
+                            }),
+                        ),
                         // Anything else is a plain edge failure with no
                         // structured multi-operation detail, matching the
                         // frontend, which only wraps per-operation errors.
@@ -11419,11 +11410,9 @@ fn update_admitted_wait_not_supported() -> EdgeError {
     }
 }
 
-fn pinned_override_ref(
-    override_: Option<&tokeira_kernel::VersioningOverride>,
-) -> Option<(String, String)> {
-    let version = override_?.target()?;
-    Some((version.deployment_name.clone(), version.build_id.clone()))
+struct PinnedReactivation {
+    version: tokeira_kernel::WorkerDeploymentVersionRef,
+    reactivation: VersionReactivation,
 }
 
 // Backend diagnostics can contain storage identities. The hash correlates the
@@ -12153,6 +12142,7 @@ mod tests {
             control: String::new(),
         };
         let child = WorkflowCommand::StartChildWorkflow {
+            versioning_override: None,
             child_workflow_id: WorkflowId("child".into()),
             namespace_id: target_namespace_id,
             namespace: Some("target".into()),
@@ -12761,6 +12751,7 @@ mod tests {
                 FieldChange::Unchanged,
                 RequestContext::unattributed(OffsetDateTime::now_utc()),
                 None,
+                tokeira_runtime::VersionReactivation::Unchecked,
             )
             .await?;
         let error = tonic::Status::from(apply(Some(partial.into())).await.unwrap_err());
@@ -13101,6 +13092,7 @@ mod tests {
         let mut request = scoped_workflow_completion(
             token,
             vec![WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
                 child_workflow_id: WorkflowId("child".into()),
                 namespace_id,
                 namespace: Some("missing".into()),
@@ -14838,6 +14830,7 @@ mod tests {
         };
 
         let cross_namespace = WorkflowCommand::StartChildWorkflow {
+            versioning_override: None,
             child_workflow_id: WorkflowId("cross-namespace-child".to_owned()),
             namespace_id: ResolvedNamespace::active("other").namespace_id,
             namespace: Some("other".to_owned()),

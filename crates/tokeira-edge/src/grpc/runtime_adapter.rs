@@ -14,7 +14,7 @@ use tokeira_runtime::{
     SetRampingOutcome, SignalWithStartResult, StartWorkflowResult, StartedActivityTask,
     TaskQueueVersioningView, TokeiraRuntime, UpdateActivitiesOptionsRequest, UpdateComputeConfig,
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
-    ValidateComputeConfig, VersionMetadataView, VersionView, WorkflowDeletion,
+    ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView, WorkflowDeletion,
 };
 use tokeira_storage::{
     CommitResult, ConflictToken, DeploymentKey, DeploymentTaskQueueType, RunRepository,
@@ -753,6 +753,7 @@ where
         priority: tokeira_kernel::FieldChange<tokeira_kernel::Priority>,
         request: tokeira_types::RequestContext,
         implied_pin: Option<tokeira_runtime::ImpliedPin>,
+        reactivation: VersionReactivation,
     ) -> Result<WorkflowMutationOutcome> {
         let execution = execution_for_run(self.runtime.as_ref(), run_key).await?;
         let result = self
@@ -763,6 +764,7 @@ where
                 priority,
                 request,
                 implied_pin,
+                reactivation,
             )
             .await?;
         commit_result_to_outcome(result)
@@ -1172,7 +1174,7 @@ where
         task_queue: String,
         deployment_name: String,
         build_id: String,
-    ) -> EdgeResult<()> {
+    ) -> EdgeResult<VersionReactivation> {
         self.worker_deployment_registry()?
             .validate_pinned_workflow_version(
                 namespace_id,
@@ -1184,16 +1186,21 @@ where
             .map_err(registry_error_to_edge)
     }
 
-    async fn reactivate_pinned_version(
+    fn reactivate_pinned_version(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         deployment_name: String,
         build_id: String,
-    ) -> EdgeResult<()> {
-        self.worker_deployment_registry()?
-            .reactivate_pinned_version(namespace_id, &deployment_name, &build_id)
-            .await
-            .map_err(registry_error_to_edge)
+        reactivation: VersionReactivation,
+    ) {
+        match self.worker_deployment_registry() {
+            Ok(registry) => {
+                registry.spawn_reactivation(namespace_id, deployment_name, build_id, reactivation)
+            }
+            Err(error) => {
+                tracing::warn!(?namespace_id, %deployment_name, %build_id, %error, "version reactivation unavailable after commit")
+            }
+        }
     }
 }
 

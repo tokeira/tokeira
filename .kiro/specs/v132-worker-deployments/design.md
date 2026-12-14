@@ -21,10 +21,10 @@ stated so it is not mistaken for an oversight.
    (`service/worker/workerdeployment/version_workflow.go`, `workflow.go @ v1.32.0`).
    Tokeira keeps one CAS-guarded document per deployment
    (`crates/tokeira-storage/src/dsql/worker_deployment_repository.rs:1-6`). So:
-   - Reactivation is a registry mutation, not a signal. Its deduplication is the
-     mutation's status check, not a per-process cache plus a request ID. The answer is
-     the same: one move to `DRAINING` each time the version is found `INACTIVE` or
-     `DRAINED`.
+   - The registry checks status on each conditional write. This ensures one
+     move to `DRAINING` per eligible period across processes. Each process
+     suppresses repeated work only through the deployment generation
+     that a successful attempt read or stored.
    - Demotion is part of the set-current or set-ramping transition. Both `1.32.0` paths
      (update-based by default, signal-based behind a key that is off) end in the same
      routing config and `DRAINING` status, which Tokeira commits at once.
@@ -234,14 +234,20 @@ pub enum VersioningOverride {
   deployment and has no deprecated behavior to project
   (`service/history/workflow/mutable_state_impl.go:9665-9702 @ v1.32.0`).
 
-The child command `StartChildWorkflow` (`crates/tokeira-kernel/src/command.rs:2389`)
-and the event `StartChildWorkflowExecutionInitiated`
-(`crates/tokeira-kernel/src/event.rs:405`) each gain
-`versioning_override: Option<VersioningOverride>` (stored as § Data models states). The edge converts
-the command's override with the same translation and records the deprecated forms in
-the `v0.32` oneof when it serialises the event (`ConvertOverrideToV32`). A translation
-error fails the workflow task with `BAD_START_CHILD_EXECUTION_ATTRIBUTES` through the
-existing bad-attributes path.
+The edge carries either the translated override or its shape error on
+`StartChildWorkflow`. Namespace resolution and search attribute lookup use the
+child's target namespace. A lookup failure for the namespace leaves the workflow
+task open. The kernel reports a shape error after child attribute checks and before
+size limits (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1156-1222`,
+`service/history/api/command_attr_validator.go:458-546 @ v1.32.0`).
+Only an accepted override reaches `StartChildWorkflowExecutionInitiatedV2` as
+`Option<VersioningOverride>`. Legacy initiations have no override. For example, the
+deprecated pin `d.b` becomes a pin to deployment `d`, build `b`. A missing one-time
+target fails the workflow task with
+`BadStartChildExecutionAttributes: must provide target deployment version if override is one-time.`
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1203-1206,1614-1621`,
+`service/history/historybuilder/event_factory.go:876`,
+`common/worker_versioning/worker_versioning.go:751-805,1150-1183 @ v1.32.0`).
 
 ### Target-change notification
 
@@ -264,42 +270,129 @@ run reads revision `0`, which is what `1.31.0` stored.
 
 ### Child start in the runtime
 
-`resolve_child_versioning` (`crates/tokeira-runtime/src/runtime/workflow_task.rs:507`),
-called from `child_versioning_from_state` (`crates/tokeira-runtime/src/publisher.rs:552`),
-first looks at the initiated event's override:
+The runtime chooses inheritance when it commits the child start seed. A conflict
+reloads the parent and repeats the decision or uses the winning seed. The child start
+reads the explicit override from the immutable initiated event
+(`crates/tokeira-runtime/src/publisher/outbound/child.rs`).
 
-- Present: skip inheritance. If it has an Override_Target, check the target's
-  membership in the child's workflow task queue; on a miss, record
+A seed reserves the child's identity. Every attempt to create the child checks
+membership, including a retry with a seed. An unavailable registry leaves the
+operation pending because both storage backends install it after starting the lanes.
+A bare runtime without a registry also keeps the child pending. Recovery cannot
+distinguish that case from a production engine still starting up. A direct
+request to a service built without a deployment adapter skips membership and
+reactivation because that service dispatches unversioned. Both production
+backends install the registry before serving requests.
+Only a membership miss fails the start
+(`service/history/api/startworkflow/api.go:138-142`,
+`service/history/transfer_queue_active_task_executor.go:1113-1123 @ v1.32.0`).
+If the chosen run already exists and its identity and parent match, Tokeira
+confirms that creation and releases its first task. Repeating admission after
+creation could strand an existing child when a successful reply is lost.
+
+- With an explicit override the child inherits no versioning information. Every
+  pin, including an unrecognised pin and a converted deprecated pin, and every
+  one-time target needs membership in the child's workflow queue. For example,
+  a pin with behavior 42 and a missing version produces
   `StartChildWorkflowExecutionFailed` with cause
-  `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE`
-  (`transfer_queue_active_task_executor.go:1112-1121 @ v1.32.0`). Otherwise start the
-  child with the override and no inherited version.
-- Absent: the existing inheritance, extended so a parent's `OneTime` override is
-  inherited under the same queue rule as `Pinned`
-  (`transfer_queue_active_task_executor.go:1003-1012 @ v1.32.0`).
+  `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE`.
+  A present version starts the child with behavior 42 but supplies no Override_Target
+  (`service/history/transfer_queue_active_task_executor.go:949-966,1113-1123,1692-1717`,
+  `common/worker_versioning/worker_versioning.go:654-689,821-829 @ v1.32.0`).
+- With no explicit override, `child_versioning_from_state` and
+  `resolve_child_versioning` apply the inheritance table above
+  (`service/history/transfer_queue_active_task_executor.go:966-1023 @ v1.32.0`).
 
 ### Reactivation
 
-`reactivate_pinned_version_with_policy`
-(`crates/tokeira-runtime/src/deployment_registry.rs:515-571`) keeps its CAS mutation
-and changes three things:
+Reactivation defaults to enabled. Only the conformance override can disable it.
+The queue membership observation includes the status check, so an active or
+draining target skips reactivation. A deprecated deployment pin skips membership
+on a direct start. Its status is checked in the registry mutation
+(`common/worker_versioning/worker_versioning.go:435-460,711-748,821-839 @ v1.32.0`).
 
-1. The enabled flag is the constant `true` outside the conformance override.
-2. The ten-second `reactivation_cache` and its key are removed. The runtime attempts
-   the CAS mutation only when the registry record it already reads for the membership
-   check shows the target `INACTIVE` or `DRAINED`; the mutation re-checks the status
-   and moves the version only then.
-3. Callers pass any override with an Override_Target, so one-time, deprecated pinned
-   forms and child starts reactivate; `PinnedUnrecognised` and auto-upgrade do not.
+The lane uses the committed options for both direct and batch updates. The
+requested override supplies the eligibility check, even when the mask omits
+it. An absent requested override permits reactivation. For example, changing
+only priority on a run pinned to a drained version reactivates it. If another
+writer clears the override first, the merge has no target. An unchanged
+request does not commit and triggers no reactivation
+(`service/history/api/updateworkflowoptions/api.go:85-125,174-188`,
+`common/worker_versioning/worker_versioning.go:814-829 @ v1.32.0`).
 
-`1.32.0` deduplicates with a per-process cache keyed on the version's own data
-revision and a request ID derived from it (`client.go:2054-2123 @ v1.32.0`). That
-revision changes with every status change of the version
-(`proto/internal/temporal/server/api/deployment/v1/message.proto:52-59 @ v1.32.0`), so
-the cache only suppresses signals that would find the version already `DRAINING`. The
-CAS status check gives the same answer with no cache: a second write against the same
-status finds the version `DRAINING` and changes nothing, and a version that has drained
-again is moved again. No stored field is added.
+A committed pin or one-time override can reactivate its target, including on a
+child start. Auto-upgrade and an unrecognised pin have no target. After commit,
+the runtime schedules a separate write. Child confirmation precedes that work.
+A stalled write cannot delay the child's first task, an update wait or the
+reply. The runtime logs failures and limits the write to the history signal's
+30-second deadline. Shutdown cancels outstanding writes so shard release can
+use the remaining shutdown budget. An abandoned attempt is lost, as a detached
+signal can be lost when the process exits
+(`service/history/api/worker_versioning_util.go:41-61`,
+`service/worker/workerdeployment/client.go:2114`, `client/client_bean.go:60`,
+`client/history/client_gen.go:1290-1302`, `client/history/client.go:33-34,287-289 @ v1.32.0`).
+
+Shutdown cancels runtime tasks before draining RPCs, so a start that commits
+during the drain abandons its attempt before the first read just like other
+pending attempts, even though Temporal's detached signal would usually run
+(`crates/tokeira-engine/src/lib.rs:1199-1205,1230-1242`,
+`service/history/api/worker_versioning_util.go:56-61 @ v1.32.0`).
+
+Temporal increments the version revision on status changes. After a successful
+signal it suppresses repeats at that revision or below in the same process
+and uses a deterministic request ID across processes
+(`service/worker/workerdeployment/version_workflow.go:1200-1212,1343-1350`,
+`service/worker/workerdeployment/client.go:2054-2123 @ v1.32.0`). Tokeira keeps
+the status in one durable deployment document. A conditional write moves the
+version to `DRAINING` only from `INACTIVE` or `DRAINED`. On conflict the registry
+reloads and checks status again. This rule prevents duplicate moves across
+processes (`service/worker/workerdeployment/version_workflow.go:161-182 @ v1.32.0`).
+
+A start carries the generation from the deployment's conflict token through
+commit. Expiry or replacement of a queue entry cannot change that observation.
+For example, a cached answer can describe a drain at generation 7. If a
+delayed read of the same queue observes another drain at generation 9,
+reactivation at generation 8 covers only the first drain
+(`service/history/api/startworkflow/api.go:138-142,206-224`,
+`service/history/api/signalwithstartworkflow/api.go:73-94`,
+`service/history/api/resetworkflow/api.go:205-211,278-289 @ v1.32.0`).
+
+A successful attempt covers observations only through the generation
+it stored, or the one it read if the status required no change. A failure or
+timeout leaves eligibility intact. The registry shares one running attempt per
+namespace, deployment and build in each process to avoid repeated reads during
+a burst. A start that commits during the attempt can request a further check.
+The same task checks again if the highest requested generation is newer than
+the one it covered. A waiting request without a generation for the committed
+target also gets a further check. For example, a priority-only update can
+leave a pin in place without checking it. When the mask excludes a requested
+override, Temporal passes the requested revision with the merged target
+(`service/history/api/updateworkflowoptions/api.go:85-107,123-125 @ v1.32.0`).
+Tokeira keeps the eligibility decision and checks the merged target again
+because the requested generation can belong to another deployment. The
+reservation outlives eviction and ends when the task finishes or is cancelled.
+
+For example, a priority change reads `DRAINING` at generation 7. The deployment
+then reaches `DRAINED` at generation 8 and a pinned start observes it. Even if
+that start commits before the first attempt returns, the registry checks again
+and moves the version to `DRAINING`. A separate timer could hide this drain.
+
+Membership and eligibility share one read per queue so a burst of starts
+does not multiply the load on the store. The cache holds up to 10,000 entries,
+including negative answers and pending reads. Only completed answers enter
+the expiry index. This keeps a slow read available to its waiters even after
+the default one-second expiry. For example, 10,000 misses on different builds
+cannot displace a pending read. If every slot is pending, a miss for another
+queue reads the store without caching the result. This keeps the bound without
+making admission wait for an unrelated queue. The last cancellation frees a
+pending slot. On failure all waiters receive the same error and the next
+admission can retry. A late failure cannot discard a replacement read.
+
+The registry evicts the earliest expiry first, so expired answers go before
+live ones and a single ordered index suffices even when all keys are distinct.
+Temporal uses recency for capacity eviction
+(`common/cache/lru.go:202-214,399-413`, `common/dynamicconfig/constants.go:3240-3258`,
+`service/history/fx.go:504-518`, `common/worker_versioning/worker_versioning.go:711-748 @ v1.32.0`).
 
 ### Compute status
 
@@ -455,8 +548,9 @@ unchanged: the records come from the same `list_all_for_namespace` call.
 
 | Spec and criterion | New wording |
 |--------------------|-------------|
-| `worker-deployments` Req 14.3 | "WHEN reactivation is enabled (stock on) AND a successful … commits an override with an Override_Target …"; adds child starts and one-time overrides. |
-| `worker-deployments` Req 14.4 | Replaced by Requirement 6.4 of this spec: one move each time the version is found `INACTIVE` or `DRAINED`; the TTL cache and key are retired. |
+| `worker-deployments` Req 14.2 | The membership cache holds 10,000 entries. Waiters share a failed read and a new admission retries. |
+| `worker-deployments` Req 14.3 | Reactivation defaults on for eligible starts, child starts, post-reset overrides and committed options changes. Options use the merged target and the request's eligibility. |
+| `worker-deployments` Req 14.4 | One move per drain. A successful attempt covers observations only through the deployment generation it read or stored. |
 | `worker-deployments` Req 14.5 | Adds `PinnedUnrecognised` and a deleted target to the no-change list. |
 | `worker-deployments` Req 15.10 | Replaced by Requirement 7.3 of this spec: the declined check compares revisions, not versions. |
 | `worker-deployments` Req 15.11 | The lineage also records the Routing_Revision of each target. |
@@ -511,8 +605,9 @@ both faults apply, the pair rule's text is the answer.
 
 *For any* interleaving of status changes and concurrent writes targeting one version,
 the number of moves to `DRAINING` equals the number of distinct periods in which the
-version was `INACTIVE` or `DRAINED` and some write targeted it; no write targeting a
-`CURRENT`, `RAMPING`, `DRAINING` or deleted version moves it.
+version was `INACTIVE` or `DRAINED` and an eligible reactivation reached the
+registry and succeeded. No write targeting a `CURRENT`, `RAMPING`, `DRAINING`
+or deleted version moves it.
 
 **Validates: Requirements 6.2, 6.3, 6.4**
 
@@ -584,9 +679,15 @@ is empty when there is none.
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | unchanged: no old blob holds them | fails loudly on a run that holds one; reads every other run |
 | `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
 | Notification revisions | one new state-extension section | section absent: both revisions `0` | ignores the section, as the codec allows |
-| `StartChildWorkflowExecutionInitiated` | `versioning_override` field | the shared new history-batch envelope version of the umbrella's stored-history rule; batches in today's layout decode through a frozen copy of the whole pre-change event enum, as `None` (today one type decodes both accepted versions, `codec.rs:694-704`), with frozen-bytes fixture tests. That frozen copy is a sizeable storage change, introduced once for every delta spec. A batch is written in the new version only when one of its initiated events carries an override; every other batch keeps today's layout | refuses a batch in the new version with `BlobFormatError`; reads every batch written in today's layout |
-| `StartChildWorkflow` command | `versioning_override` field | only if the command is persisted: same rule as the event | same |
+| `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in the shared TKH3 envelope | TKHB and TKH2 decode the frozen event layout with no override. A batch needs TKH3 for a child override, command metadata, markers or a Nexus cancellation with a recorded failure. Every other batch keeps its TKH2 bytes and History Size. | A release without TKH3 rejects the batch with `BlobFormatError`. |
+| `StartChildWorkflow` command | Optional override or validation error | Only the event is stored. | The event's rollback rule applies. |
 | `WorkerComputeControllerRecord` | `provider_check` written after the record; `format_version` `2` | version `1`: no result, so the check is due at once | reads the record and ignores the trailing result; drops it on rewrite |
+
+The unreleased TKH3 layout includes an option tag for every V2 child initiation,
+even when the override is absent. Databases containing TKH3 child initiations
+written by a build without this field are incompatible. For example, a TKH3
+child initiation carrying only command metadata in that layout cannot be decoded
+by this build. TKHB and TKH2 child initiations use their frozen layouts.
 
 Reactivation adds no stored data (§ Reactivation). The provider check result is
 controller state, not run state or history, so the umbrella's rule for stored history

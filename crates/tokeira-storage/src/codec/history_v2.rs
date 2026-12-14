@@ -641,6 +641,10 @@ enum Kind {
         #[serde(default)]
         priority: Option<Priority>,
         reuse_policy: tokeira_kernel::WorkflowIdReusePolicy,
+        // TKH2 has no option tag here. Reading even a zero byte would consume
+        // the next event or run past the end of the batch.
+        #[serde(skip)]
+        versioning_override: Option<VersioningOverride>,
     },
     ExternalWorkflowExecutionSignaledV2 {
         initiated_event_id: i64,

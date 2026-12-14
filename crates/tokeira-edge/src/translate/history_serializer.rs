@@ -1430,6 +1430,10 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 workflow_task_completed_event_id: *workflow_task_completed_event_id,
                 parent_close_policy: parent_close_policy_i32(parent_close_policy),
                 priority: priority.as_ref().map(priority_to_proto),
+                // Even legacy inputs are recorded as the v0.32 oneof
+                // (service/history/historybuilder/event_factory.go:876 and
+                // common/worker_versioning/worker_versioning.go:1150-1183 @ v1.32.0).
+                versioning_override: event.kind.child_versioning_override().map(versioning_override_from_kernel),
                 workflow_id_reuse_policy: match event.kind.child_reuse_policy() {
                     Some(tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate) => enums::WorkflowIdReusePolicy::AllowDuplicate as i32,
                     Some(tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicateFailedOnly) => enums::WorkflowIdReusePolicy::AllowDuplicateFailedOnly as i32,
@@ -2450,6 +2454,7 @@ fn nexus_timeout_type_i32(timeout_type: &tokeira_kernel::NexusTimeoutType) -> i3
 fn start_child_workflow_failed_cause_i32(cause: &str) -> i32 {
     use tokeira_proto::enums::StartChildWorkflowExecutionFailedCause as C;
     match cause {
+        "INVALID_VERSIONING_OVERRIDE" => C::InvalidVersioningOverride as i32,
         "WORKFLOW_ALREADY_EXISTS" | "WorkflowAlreadyExists" => C::WorkflowAlreadyExists as i32,
         "NAMESPACE_NOT_FOUND" | "NamespaceNotFound" => C::NamespaceNotFound as i32,
         _ => C::Unspecified as i32,

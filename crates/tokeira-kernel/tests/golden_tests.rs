@@ -6789,6 +6789,7 @@ fn start_child_workflow_happy_path() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::StartChildWorkflow {
+                    versioning_override: None,
                     child_workflow_id: child_workflow_id.clone(),
                     namespace_id: NamespaceId::new(),
                     namespace: None,

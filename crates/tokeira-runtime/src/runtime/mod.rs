@@ -411,13 +411,8 @@ pub struct TokeiraRuntime<R> {
     fairness_state: FairnessState,
     /// Optional durable Worker Deployment registry used for v2 routing decisions.
     worker_deployment_repository: Option<Arc<dyn WorkerDeploymentRepository>>,
-    /// Runtime-scoped Worker Deployment registry, including its membership and
-    /// reactivation caches.
-    ///
-    /// This must be constructed once rather than per adapter call: both caches
-    /// deliberately retain positive and negative observations across public RPCs
-    /// (`version_membership_cache.go` and `version_reactivation_signal_cache.go @
-    /// v1.31.0`).
+    /// Share positive and negative membership observations across RPCs
+    /// (common/worker_versioning/worker_versioning.go:711-743 @ v1.32.0).
     worker_deployment_registry: Arc<RwLock<Option<DeploymentRegistry>>>,
     /// Background Nexus-timeout scanner task.
     nexus_timeout_scanner_handle: Option<tokio::task::JoinHandle<()>>,
@@ -1640,6 +1635,7 @@ where
                 self.worker_registry.clone(),
                 self.clock.clone(),
             )
+            .with_shutdown(self.runtime_shutdown.clone())
             .with_identity_source(self.identities.clone()),
         );
         self.worker_deployment_repository = Some(repository);

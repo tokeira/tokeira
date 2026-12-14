@@ -290,6 +290,96 @@ impl WorkerDeploymentRepository for GatedDeployments {
 }
 
 #[tokio::test]
+async fn completion_version_refusal_precedes_continue_as_new_registry_read() {
+    let repo = Arc::new(InMemoryStore::with_shard_count(8));
+    let gated = Arc::new(GatedDeployments {
+        repo: repo.clone(),
+        closed: AtomicBool::new(false),
+        blocked_reads: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let f = fixture(0, false, repo, gated.clone()).await;
+    let (target, check) = prepare(&f).await;
+    let started = start(&f, target, check).await.unwrap();
+    let mut reply = completion_inline_tests::completion(&started, false);
+    reply.versioning_behavior = VersioningBehavior::Pinned;
+    reply.deployment_version = Some(version("v1"));
+    let mut successor = super::super::tests::sample_start_request(None, None);
+    successor.task_queue = TaskQueueName("another-queue".into());
+    reply.commands = vec![successor_semantics_tests::continue_command(&successor)];
+    gated.closed.store(true, Ordering::SeqCst);
+    tokio::select! {
+        result = f.runtime.complete_workflow_task_with_deployment(reply, CompletionDeployment::None) => {
+            assert_eq!(result.unwrap_err().downcast_ref::<crate::WorkflowTaskPageError>(),
+                Some(&crate::WorkflowTaskPageError::MissingDeployment));
+        }
+        _ = gated.entered.notified() => panic!("registry read before deployment refusal"),
+    }
+    assert_eq!(gated.blocked_reads.load(Ordering::SeqCst), 0);
+    super::super::discovery_tests::stop(&f.runtime).await;
+}
+
+#[tokio::test]
+async fn implied_pin_membership_wait_leaves_the_lane_available() {
+    let repo = Arc::new(InMemoryStore::with_shard_count(8));
+    let gated = Arc::new(GatedDeployments {
+        repo: repo.clone(),
+        closed: AtomicBool::new(false),
+        blocked_reads: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let f = fixture(0, false, repo, gated.clone()).await;
+    let queue = QueueKey {
+        deployment: None,
+        build_id: None,
+        ..f.offered.queue.clone()
+    };
+    let mut pinned = crate::discovery::tests::transition(&queue, 1);
+    pinned
+        .next_state
+        .set_versioning_override(Some(VersioningOverride::Pinned {
+            version: version("v2"),
+        }));
+    let execution = ExecutionRef {
+        namespace_id: queue.namespace_id,
+        workflow_id: pinned.next_state.workflow_id.clone(),
+        run_id: Some(pinned.next_state.run_id),
+    };
+    f.repo
+        .commit_transition(pinned.next_state.run_key, pinned, WriteFence::Unfenced)
+        .await
+        .unwrap();
+    gated.closed.store(true, Ordering::SeqCst);
+    let update = f.runtime.update_workflow_execution_options(
+        execution,
+        VersioningOverrideChange::SetImpliedPinned,
+        FieldChange::Unchanged,
+        RequestContext::unattributed(OffsetDateTime::now_utc()),
+        Some(ImpliedPin {
+            behavior: 1,
+            merge_fault: None,
+        }),
+    );
+    let other = async {
+        gated.entered.notified().await;
+        let result = f.runtime.submit(f.offered.run_key, signal()).await.unwrap();
+        assert!(matches!(result, CommitResult::Applied { .. }));
+        gated.closed.store(false, Ordering::SeqCst);
+        gated.release.notify_one();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (result, ()) = tokio::join!(update, other);
+        result.unwrap();
+    })
+    .await
+    .expect("another run on this lane can commit during membership lookup");
+    assert_eq!(gated.blocked_reads.load(Ordering::SeqCst), 1);
+    super::super::discovery_tests::stop(&f.runtime).await;
+}
+
+#[tokio::test]
 async fn prepared_start_does_not_read_deployments_in_lane() {
     for sticky in [false, true] {
         let repo = Arc::new(InMemoryStore::with_shard_count(8));

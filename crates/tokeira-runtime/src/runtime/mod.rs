@@ -2199,6 +2199,17 @@ fn mutation_metadata(state: &WorkflowState) -> MutationMetadata {
     }
 }
 
+/// A pin whose version must be filled for each options update attempt,
+/// including when the mask selects only priority. The change itself
+/// determines whether to install the resolved override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImpliedPin {
+    /// Wire behavior, including numeric values unknown to this release.
+    pub behavior: i32,
+    /// A merge error can be raised only after checking the filled version.
+    pub merge_fault: Option<String>,
+}
+
 /// The two versioning checks before completion pagination distinguish the
 /// deprecated deployment's presence from versioned options even if both
 /// resolve to the same version (service/history/api/respondworkflowtaskcompleted/api.go:221-229,261-272 @ v1.32.0).
@@ -2207,6 +2218,9 @@ pub enum CompletionDeployment {
     /// No deployment and no versioned options.
     #[default]
     None,
+    /// A nonzero behavior outside the kernel enum with no deployment.
+    /// Refuse after matching the task, just like a recognised behavior.
+    UnknownBehaviorWithoutDeployment,
     /// A deprecated deployment allows an explicit behavior only.
     Legacy,
     /// Versioned options also let a worker retire its legacy version stamp.

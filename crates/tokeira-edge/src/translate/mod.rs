@@ -46,36 +46,51 @@ pub enum VersioningOverride {
         deployment_series: String,
         build_id: String,
     },
-    /// The same pin, asked for with the deprecated `behavior` and
-    /// `deployment` fields. v1.31.0 checks that form's names and does not
-    /// check that the version is present in the task queue
-    /// (`common/worker_versioning/worker_versioning.go:697-699 @ v1.31.0`).
+    /// The deprecated deployment form checks names and bypasses membership
+    /// (common/worker_versioning/worker_versioning.go:779-801,821-839 @ v1.32.0).
     PinnedDeployment {
         deployment_series: String,
         build_id: String,
     },
     AutoUpgrade,
+    /// Routes like a pin until the target completes a workflow task.
+    OneTime {
+        /// Both fields identify the worker that consumes the override.
+        target: tokeira_kernel::WorkerDeploymentVersionRef,
+    },
+    /// Stored and validated like a pin, with no explicit routing target.
+    PinnedUnrecognised {
+        /// Version to check against the queue.
+        version: tokeira_kernel::WorkerDeploymentVersionRef,
+        /// Raw nonzero behavior for round trips.
+        behavior: i32,
+    },
 }
 
 impl VersioningOverride {
-    /// Whether v1.31.0 checks that this override's version is present in the
-    /// task queue: it does for a pin, except one asked for with the
-    /// deprecated deployment form.
+    /// Modern pins and moves require membership. Only the deprecated
+    /// deployment form of a pin bypasses it
+    /// (common/worker_versioning/worker_versioning.go:821-839 @ v1.32.0).
     pub fn checks_membership(&self) -> bool {
-        matches!(self, Self::Pinned { .. })
+        matches!(
+            self,
+            Self::Pinned { .. } | Self::OneTime { .. } | Self::PinnedUnrecognised { .. }
+        )
     }
 }
 
-/// The `versioning_override` change an `UpdateWorkflowExecutionOptions` request applies,
-/// derived from the request's `update_mask` + `workflow_execution_options`. The mask must
-/// may leave all fields unchanged when the mask is empty, set/clear the concrete
-/// override, or request the v0.32 implied-pinned form that resolves from the
-/// workflow's existing effective deployment.
+/// Only the selected change can mutate the run. An unselected override
+/// still has to pass validation before merge
+/// (service/history/api/updateworkflowoptions/api.go:66-89,202-235 @ v1.32.0).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VersioningOverrideChange {
+    /// No override path selected.
     Unchanged,
+    /// The request supplies a concrete value.
     Set(VersioningOverride),
+    /// The runtime resolves the selected pin on each transition attempt.
     SetImpliedPinned,
+    /// An absent value on a selected path removes the override.
     Clear,
 }
 
@@ -114,6 +129,9 @@ pub struct UpdateWorkflowExecutionOptionsRequest {
     /// The requested override when it is sound and complete, whatever the
     /// mask names: a pinned version is checked against the task queue.
     pub checked_override: Option<VersioningOverride>,
+    /// Raw pin behavior requiring run-dependent validation even if the
+    /// update mask does not select the override.
+    pub implied_pinned: Option<i32>,
     /// The merge's own fault, reported after the override's checks
     /// (`api.go:87-90, 189-203 @ v1.31.0`).
     pub merge_fault: Option<String>,

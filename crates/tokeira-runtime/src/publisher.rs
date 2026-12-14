@@ -589,12 +589,10 @@ where
 
         let cross_task_queue = *child_task_queue != parent.task_queue;
         let source_version = parent.effective_deployment().cloned();
-        let pinned_override_version = parent.versioning_override().and_then(|override_| {
-            let tokeira_kernel::VersioningOverride::Pinned { version } = override_ else {
-                return None;
-            };
-            Some(version.clone())
-        });
+        let pinned_override_version = parent
+            .versioning_override()
+            .and_then(tokeira_kernel::VersioningOverride::target)
+            .cloned();
         let registry = self.worker_deployment_registry.as_ref().and_then(|slot| {
             slot.read()
                 .expect("worker deployment registry lock poisoned")

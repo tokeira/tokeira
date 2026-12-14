@@ -238,11 +238,9 @@ pub enum FieldChange<T> {
 
 /// Versioning-override mutation carried into the serialized run transition.
 ///
-/// Unlike a generic optional-field patch, the v0.32 pinned form may omit its
-/// version. Temporal resolves that form while holding the workflow lease
-/// (`service/history/api/updateworkflowoptions/api.go @ v1.31.0`). Tokeira
-/// carries the unresolved intent to the pure kernel so resolution observes
-/// authoritative lane order without adding I/O to the state machine.
+/// A pin can omit its version. The runtime checks membership on each
+/// attempt and supplies a concrete change to the kernel
+/// (service/history/api/updateworkflowoptions/api.go:55-94 @ v1.32.0).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum VersioningOverrideChange {
     /// Keep the current override.

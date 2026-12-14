@@ -299,6 +299,16 @@ where
         self.runtime.broker().is_worker_denied(queue, worker).await
     }
 
+    async fn preflight_workflow_task_completion(
+        &self,
+        req: &WorkflowTaskCompletedRequest,
+        deployment: tokeira_runtime::CompletionDeployment,
+    ) -> Result<()> {
+        self.runtime
+            .preflight_workflow_task_completion(req, deployment)
+            .await
+    }
+
     async fn reject_paginated_workflow_task(
         &self,
         req: WorkflowTaskCompletedRequest,
@@ -314,13 +324,30 @@ where
         &self,
         req: WorkflowTaskCompletedRequest,
     ) -> Result<WorkflowMutationOutcome> {
+        let deployment = if req.deployment_version.is_some() {
+            tokeira_runtime::CompletionDeployment::VersionedOptions
+        } else {
+            tokeira_runtime::CompletionDeployment::None
+        };
+        self.complete_workflow_task_with_deployment(req, deployment)
+            .await
+    }
+
+    async fn complete_workflow_task_with_deployment(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: tokeira_runtime::CompletionDeployment,
+    ) -> Result<WorkflowMutationOutcome> {
         #[cfg(test)]
         let req = WorkflowTaskCompletedRequest {
             now: self.completion_now.unwrap_or(req.now),
             ..req
         };
         let started_event_id = req.token.started_event_id;
-        let completed = self.runtime.complete_workflow_task_with_result(req).await?;
+        let completed = self
+            .runtime
+            .complete_workflow_task_with_deployment(req, deployment)
+            .await?;
         let result = completed.commit;
         let details = match &result {
             CommitResult::Applied { new_state } => Some(Box::new(
@@ -725,11 +752,18 @@ where
         versioning_override: tokeira_kernel::VersioningOverrideChange,
         priority: tokeira_kernel::FieldChange<tokeira_kernel::Priority>,
         request: tokeira_types::RequestContext,
+        implied_pin: Option<tokeira_runtime::ImpliedPin>,
     ) -> Result<WorkflowMutationOutcome> {
         let execution = execution_for_run(self.runtime.as_ref(), run_key).await?;
         let result = self
             .runtime
-            .update_workflow_execution_options(execution, versioning_override, priority, request)
+            .update_workflow_execution_options(
+                execution,
+                versioning_override,
+                priority,
+                request,
+                implied_pin,
+            )
             .await?;
         commit_result_to_outcome(result)
     }

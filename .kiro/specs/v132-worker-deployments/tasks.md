@@ -6,49 +6,89 @@ every design property has a property-test task carrying its tag. Corpus checkpoi
 run the named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad`
 built with `--features conformance`.
 
-- [ ] 1. Overrides: one-time, unrecognised pinned behavior, partial masks, poll text
-  - [ ] 1.1 Kernel override forms
+- [x] 1. Overrides: one-time, unrecognised pinned behavior, partial masks, poll text
+  - DONE. Override admission, routing, replay and worker checks are covered.
+  - [x] 1.1 Kernel override forms
+    - DONE. The kernel consumes a one-time target on an exact completion match.
     - Add `OneTime { target }` and `PinnedUnrecognised { version, behavior }` to the
       kernel `VersioningOverride`; extend `effective_deployment`, `effective_behavior`
       and `set_versioning_override` per the design table; clear a matching `OneTime`
       in `apply_wft_versioning` before the reported state is applied.
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 3.2_
-  - [ ] 1.2 Edge override translation
+  - [x] 1.2 Edge override translation
+    - DONE. Describe and history preserve the oneof and unknown behavior number.
     - Replace `one_time_legacy_fallback` with the `OneTime` arm and its refusal text;
       add the `PinnedUnrecognised` arm; extend `checks_membership`; serialise both
       forms on describe and on history events.
     - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 3.1, 3.3_
-  - [ ] 1.3 Partial override masks
-    - Add the prefix fault to `workflow_execution_options_change`, after the
-      deprecated-pair check (`updateworkflowoptions/api.go:210-235 @ v1.32.0`); a batch
-      options update meets it per workflow, not at batch start.
-    - _Requirements: 4.1, 4.2, 4.3_
-  - [ ] 1.4 Successor inheritance
+  - [x] 1.3 Partial override masks
+    - DONE. Both update paths defer mask errors until the merge.
+    - Carry the partial-path fault to the merge. Check the deprecated pair first,
+      after run, inference, structure and membership checks. Apply the same order
+      per workflow in a batch (service/history/api/updateworkflowoptions/api.go:55-94,202-235 @ v1.32.0).
+    - _Requirements: 4.1, 4.2, 4.3, 4.4_
+  - [x] 1.4 Successor inheritance
+    - DONE. Only pins cross runs. Eligible children can also inherit a pending move.
     - Continue-as-new, retry and cron inherit `Pinned` only; child inheritance adds
       `OneTime` under the same queue rule; `PinnedUnrecognised` is never inherited.
     - _Requirements: 2.7, 2.8, 3.3_
-  - [ ] 1.5 Close commands after an options update
+  - [x] 1.5 Close commands after an options update
+    - DONE. Complete, fail and continue-as-new already refuse a stale close. The test checks history and the pending move.
     - Confirm a close command from a task started before a
       `WorkflowExecutionOptionsUpdated` event is refused "UnhandledCommand" and leaves
       the override Pending; fix if not.
     - _Requirements: 2.6, 2.9_
-  - [ ] 1.6 Poll deployment-options text
+  - [x] 1.6 Poll deployment-options text
+    - DONE. All three worker polls share the VERSIONED options check.
     - _Requirements: 8.1, 8.2_
-  - [ ] 1.7 Property test: Property 1 — one-time override lifecycle
+  - [x] 1.6a Implied versions on direct and batch options updates
+    - DONE. Membership runs outside the lane. Tests cover both pin forms, mask
+      order, another run's progress during a registry read and a conflicting commit.
+    - Check every nonzero behavior against the loaded run on each commit attempt.
+      Cover all five outcomes and masks that select only priority.
+    - _Requirements: 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 4.4_
+  - [x] 1.6b Version refusals on ordinary and paginated completions
+    - DONE. Both completion paths use the same ordered checks and error texts.
+    - Share the three checks after task and pause checks and before commands.
+    - _Requirements: 15.1, 15.2, 15.3, 15.4_
+  - [x] 1.6c Example tests for refused completions
+    - DONE. Tests cover stored snapshots, query and update waiters, task metrics,
+      the started build, command lookups and a late speculative sticky reset.
+      The update acceptance test counts run reads.
+    - Compare stored state, history, the pending task and effects on each refusal.
+    - _Requirements: 15.1, 15.2, 15.3, 15.4, 15.5, 15.6, 15.7_
+  - [x] 1.6d Stored override compatibility
+    - DONE. Fixed bytes cover all four stored variants and the implied pin marker.
+    - Decode pinned, auto-upgrade and implied-pin values using fixed earlier bytes.
+    - _Requirements: 2.1, 3.2_
+  - [x] 1.6e Route starts and pending tasks through the effective override
+    - DONE. A move releases even a same-build start pin. Workflow task, activity
+      and continue-as-new polls verify the current build after completion.
+    - _Requirements: 2.11, 2.12_
+  - [x] 1.6f Redirect waiting activities on options and completion changes
+    - DONE. Stamps fence old offers. Tests cover changed and unchanged options,
+      move consumption, backoff, paused attempts and started activities.
+    - _Requirements: 2.13_
+  - [x] 1.7 Property test: Property 1 — one-time override lifecycle
+    - DONE. Completion and replay agree on when the move clears.
     - Tag: `// Feature: v132-worker-deployments, Property 1: one-time override lifecycle`
     - _Requirements: 2.1, 2.3, 2.4, 2.5_
-  - [ ] 1.8 Property test: Property 2 — override inheritance table
+  - [x] 1.8 Property test: Property 2 — override inheritance table
+    - DONE. Generated cases cover successor kinds and child eligibility.
     - Tag: `// Feature: v132-worker-deployments, Property 2: override inheritance table`
     - _Requirements: 2.7, 2.8, 3.3_
-  - [ ] 1.9 Property test: Property 3 — override admission
+  - [x] 1.9 Property test: Property 3 — override admission
+    - DONE. Generated wire forms check admission, targets and round trips.
     - Reference model: `ValidateVersioningOverrideStructure` and
       `GetOverrideTargetDeploymentVersion` @ v1.32.0.
     - Tag: `// Feature: v132-worker-deployments, Property 3: override admission`
     - _Requirements: 1.1, 1.3, 3.1, 3.2_
-  - [ ] 1.10 Property test: Property 4 — partial mask refusal
+  - [x] 1.10 Property test: Property 4 — partial mask refusal
+    - DONE. Generated paths check partial updates and deprecated-pair precedence.
     - Tag: `// Feature: v132-worker-deployments, Property 4: partial mask refusal`
-    - _Requirements: 4.1, 4.2, 4.3_
-  - [ ] 1.11 Property test: Property 9 — poll deployment options
+    - _Requirements: 4.1, 4.2, 4.3, 4.4_
+  - [x] 1.11 Property test: Property 9 — poll deployment options
+    - DONE. Generated poll options check mode, fields and exact text.
     - Tag: `// Feature: v132-worker-deployments, Property 9: poll deployment options`
     - _Requirements: 8.1, 8.2_
 
@@ -130,6 +170,12 @@ built with `--features conformance`.
       rolled-back-partition hook; keep `TestVersioningFunctionalSuite` skipped with the
       umbrella's reason.
     - _Requirements: 12.2, 13.3_
+  - [ ] 4.6a Refresh pending activities when a deployment transition finishes
+    - Use the same stamp and delivery path even if the effective deployment
+      and behavior stay unchanged. Test a transition whose target returns to
+      the original build and a completion that misses the target
+      (`service/history/workflow/workflow_task_state_machine.go:1341-1355,1391-1405 @ v1.32.0`).
+    - _Requirements: 2.14_
   - [ ] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
     and `TestWorkerDeploymentSuite` clean or classified three times; Ledger rows
@@ -205,13 +251,15 @@ built with `--features conformance`.
 ```json
 {
   "1.1": [], "1.2": ["1.1"], "1.3": [], "1.4": ["1.1"], "1.5": ["1.2"], "1.6": [],
-  "1.7": ["1.1"], "1.8": ["1.4"], "1.9": ["1.2"], "1.10": ["1.3"], "1.11": ["1.6"],
+  "1.6a": ["1.2", "1.3"], "1.6b": ["1.6"], "1.6c": ["1.6b"], "1.6d": ["1.1"],
+  "1.6e": ["1.1", "1.2"], "1.6f": ["1.6e"],
+  "1.7": ["1.1"], "1.8": ["1.4"], "1.9": ["1.2"], "1.10": ["1.3", "1.6a"], "1.11": ["1.6"],
   "2.1": ["1.2"], "2.2": ["2.1"], "2.3": ["1.2"], "2.4": ["2.3"], "2.5": ["2.3"],
   "2.6": ["2.2"], "2.7": ["2.3"],
   "3.1": ["1.1"], "3.2": ["3.1"], "3.3": ["3.1"], "3.4": ["3.2"], "3.5": ["3.2"],
   "4.1": [], "4.2": [], "4.3": ["3.2"], "4.4": [], "4.5": ["4.4"],
-  "4.6": ["4.3"],
-  "4.7": ["1.11", "2.7", "3.5", "4.1", "4.2", "4.5", "4.6"],
+  "4.6": ["4.3"], "4.6a": ["1.6f", "4.4"],
+  "4.7": ["1.11", "2.7", "3.5", "4.1", "4.2", "4.5", "4.6", "4.6a"],
   "5.1": [], "5.2": ["5.1"], "5.3": [], "5.4": ["5.2", "5.3"], "5.5": ["5.4"],
   "5.6": ["5.2"], "5.7": ["5.4", "5.5", "5.6"], "5.8": ["5.4"],
   "5.9": ["4.7", "5.7", "5.8"]
@@ -220,9 +268,10 @@ built with `--features conformance`.
 
 ## Notes
 
-- The kernel changes in groups 1 to 3 only as the design states: two override forms,
-  one optional field on the child command and event, two lineage revisions and one
-  request field. No transition kind is added.
+- The kernel derives replacement deliveries from the existing options and
+  completion transitions. It uses the existing activity stamp. The two override
+  forms, the optional child override, the two lineage revisions and the start
+  request field follow the design. No transition kind is added.
 - Stored data changes only as design § Data models states: appended override variants, one state-extension section, and the child override in the shared history-batch envelope version of the umbrella's § Stored history across the delta specs, written only for batches that need it. Whichever of this spec and `v132-gated-surfaces` lands first introduces that version and its frozen decoder; the other adds its field to it. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. There is no DDL and no registry layout change.
 - The release note states the runs a rollback can no longer read (design § Data models).
 - Group 5 touches no kernel code and no history: the provider check result is advisory

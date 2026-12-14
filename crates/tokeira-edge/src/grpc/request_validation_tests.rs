@@ -15,6 +15,8 @@ use workflowservice::start_batch_operation_request::Operation as BatchOperation;
 type Start = workflowservice::StartWorkflowExecutionRequest;
 type SignalWithStart = workflowservice::SignalWithStartWorkflowExecutionRequest;
 
+const PARTIAL_OVERRIDE: &str =
+    "error applying update_options: versioning_override doesn't support partial updates";
 const PARTIAL_TIME_SKIPPING: &str =
     "error applying update_options: time_skipping_config doesn't support partial update";
 const OVER_LIMIT: usize = MAX_ID_LENGTH_LIMIT + 1;
@@ -1974,6 +1976,12 @@ proptest! {
         let has = |name| paths.iter().any(|path| path == name);
         let expected = if has("versioning_override.behavior") != has("versioning_override.deployment") {
             Some("error applying update_options: versioning_override fields must be updated together")
+        } else if paths.iter().any(|path| {
+            path.starts_with("versioning_override.")
+                && path != "versioning_override.behavior"
+                && path != "versioning_override.deployment"
+        }) {
+            Some(PARTIAL_OVERRIDE)
         } else if paths.iter().any(|path| path.starts_with("time_skipping_config.")) {
             Some(PARTIAL_TIME_SKIPPING)
         } else {
@@ -2081,10 +2089,7 @@ fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
         );
     }
 
-    // A whole time_skipping_config with no value clears an already absent
-    // config. Nested versioning overrides still await the partial-update
-    // check (service/history/api/updateworkflowoptions/api.go:226-235,275-287 @ v1.32.0).
-    let unused = [
+    let nested = [
         "versioning_override.pinned",
         "versioning_override.pinned.behavior",
         "versioning_override.pinned.version",
@@ -2094,8 +2099,22 @@ fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
         "versioning_override.pinned_version",
         "versioning_override.deployment.series_name",
         "versioning_override.deployment.build_id",
-        "time_skipping_config",
+        "versioning_override.one_time",
+        "versioning_override.one_time.target_deployment_version.build_id",
     ];
+    let unused = ["time_skipping_config"];
+    for path in nested {
+        let translated = update_workflow_execution_options_request_to_edge(options_request(
+            Default::default(),
+            &[path],
+        ))
+        .unwrap();
+        assert_eq!(
+            translated.merge_fault.as_deref(),
+            Some(PARTIAL_OVERRIDE),
+            "{path}"
+        );
+    }
     let options = || workflow::WorkflowExecutionOptions {
         versioning_override: Some(workflow::VersioningOverride {
             r#override: Some(workflow::versioning_override::Override::AutoUpgrade(true)),
@@ -2414,13 +2433,12 @@ fn a_resets_options_operation_is_checked_as_history_checks_it() {
         )),
         PARTIAL_TIME_SKIPPING
     );
-    // A path the merge does not use is accepted.
-    assert!(
-        reset(
+    assert_eq!(
+        refusal(reset(
             Some(Default::default()),
             Some(&["versioning_override.pinned"])
-        )
-        .is_ok()
+        )),
+        PARTIAL_OVERRIDE
     );
 }
 
@@ -2549,26 +2567,37 @@ fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
         }
     );
     assert!(carried(start(Some(Default::default()), Some(&[]))).is_empty());
-    assert!(
+    assert_eq!(
         carried(start(
             Some(Default::default()),
             Some(&["versioning_override.pinned", "priority.priority_key"])
         ))
-        .is_empty()
+        .merge
+        .as_deref(),
+        Some(PARTIAL_OVERRIDE)
     );
+    for behavior in [1, 42] {
+        let options = workflow::WorkflowExecutionOptions {
+            versioning_override: Some(workflow::VersioningOverride {
+                r#override: Some(workflow::versioning_override::Override::Pinned(
+                    workflow::versioning_override::PinnedOverride {
+                        behavior,
+                        version: None,
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let checks = carried(start(Some(options), Some(&["priority"])));
+        assert_eq!(checks.implied_pinned, Some(behavior));
+        assert!(!checks.is_empty());
+    }
 }
 
-/// A versioning override is read as `ValidateVersioningOverride` reads it,
-/// the deprecated fields included
-/// (common/worker_versioning/worker_versioning.go:514-530, 587-596, 672-725,
-/// 1103-1128 @ v1.31.0), except for two forms: `auto_upgrade = false` is
-/// refused, as v1.32.0 refuses it
-/// (common/worker_versioning/worker_versioning.go:757-761 @ v1.32.0), and a
-/// one-time override is accepted with the deprecated fields beside it read
-/// leniently, until its own meaning is built.
 #[test]
 #[allow(deprecated)]
-fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
+fn a_versioning_override_is_read_as_v1_32_0_validates_it() {
     use workflow::versioning_override::{
         OneTimeOverride, Override, PinnedOverride, PinnedOverrideBehavior,
     };
@@ -2672,7 +2701,13 @@ fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
         (
             "pinned with an unknown behavior",
             modern(7, Some(("d", "b"))),
-            pin("d", "b"),
+            Ok(Some(VersioningOverride::PinnedUnrecognised {
+                version: WorkerDeploymentVersionRef {
+                    deployment_name: "d".into(),
+                    build_id: "b".into(),
+                },
+                behavior: 7,
+            })),
         ),
         // The version's names are left to the task queue check.
         (
@@ -2706,31 +2741,39 @@ fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
             },
             fault("auto-upgrade override must be true"),
         ),
-        // A one-time override is accepted and its target not used; the
-        // deprecated fields beside it decide, leniently.
         (
             "one_time alone",
             workflow::VersioningOverride {
                 r#override: Some(one_time()),
                 ..Default::default()
             },
-            Ok(None),
+            Ok(Some(VersioningOverride::OneTime {
+                target: WorkerDeploymentVersionRef {
+                    deployment_name: "d".into(),
+                    build_id: "target".into(),
+                },
+            })),
         ),
         (
-            "one_time beside AUTO_UPGRADE and a pinned version",
-            workflow::VersioningOverride {
-                r#override: Some(one_time()),
-                ..deprecated(AUTO_UPGRADE, None, "d.b")
-            },
-            Ok(Some(VersioningOverride::AutoUpgrade)),
-        ),
-        (
-            "one_time with a deprecated deployment",
+            "one_time with deprecated fields",
             workflow::VersioningOverride {
                 r#override: Some(one_time()),
                 ..deprecated(PINNED, Some(("d", "b")), "")
             },
-            unchecked_pin("d", "b"),
+            Ok(Some(VersioningOverride::OneTime {
+                target: WorkerDeploymentVersionRef {
+                    deployment_name: "d".into(),
+                    build_id: "target".into(),
+                },
+            })),
+        ),
+        (
+            "one_time without a target",
+            workflow::VersioningOverride {
+                r#override: Some(Override::OneTime(Default::default())),
+                ..deprecated(AUTO_UPGRADE, None, "")
+            },
+            fault("must provide target deployment version if override is one-time."),
         ),
         // The deprecated fields.
         (
@@ -2887,7 +2930,7 @@ fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
         );
         // An options change fills in a pinned override's missing version
         // from the workflow, so that form is not a fault there.
-        if !change.implied_pinned {
+        if change.implied_pinned.is_none() {
             assert_eq!(
                 change
                     .override_fault
@@ -3203,4 +3246,169 @@ fn a_starts_retry_policy_is_defaulted_and_validated() {
         non_retryable_error_types: vec!["TemporalTimeout:Bogus".into()],
     }));
     assert_eq!(one_attempt.unwrap().unwrap().maximum_attempts, 1);
+}
+
+proptest! {
+    // Feature: v132-worker-deployments, Property 3: override admission
+    // A present oneof decides structure and target independently of legacy fields.
+    #[test]
+    // Deprecated fields can coexist with the modern oneof on the wire.
+    #[allow(deprecated)]
+    fn override_admission(
+        form in 0..5u8, behavior in prop_oneof![Just(0), Just(1), any::<i32>()],
+        present in any::<bool>(), legacy in 0..4i32, legacy_deployment in any::<bool>(),
+        legacy_pin in any::<bool>(), name in "[a-z]{0,8}", build in "[a-z]{0,8}"
+    ) {
+        let wire_version = present.then(|| deployment_proto::WorkerDeploymentVersion {
+            deployment_name: name.clone(),
+            build_id: build.clone(),
+        });
+        let modern = match form {
+            0 => Some(workflow::versioning_override::Override::Pinned(
+                workflow::versioning_override::PinnedOverride { behavior, version: wire_version },
+            )),
+            1 => Some(workflow::versioning_override::Override::OneTime(
+                workflow::versioning_override::OneTimeOverride { target_deployment_version: wire_version },
+            )),
+            2 | 3 => Some(workflow::versioning_override::Override::AutoUpgrade(form == 2)),
+            _ => None,
+        };
+        let sent = workflow::VersioningOverride {
+            r#override: modern.clone(),
+            behavior: legacy,
+            deployment: legacy_deployment.then(|| deployment_proto::Deployment {
+                series_name: "legacy".into(),
+                build_id: "b".into(),
+            }),
+            pinned_version: if legacy_pin { "legacy.b".into() } else { String::new() },
+        };
+        let expected_error = match form {
+            0 if !present => Some("must provide version if override is pinned."),
+            0 if behavior == 0 => Some("must specify pinned override behavior if override is pinned."),
+            1 if !present => Some("must provide target deployment version if override is one-time."),
+            3 => Some("auto-upgrade override must be true"),
+            4 => match legacy {
+                0 => Some("override behavior is required"),
+                1 if !legacy_deployment && !legacy_pin => Some("must provide deployment (deprecated) or pinned version if behavior is 'PINNED'"),
+                2 if legacy_deployment => Some("only provide deployment if behavior is 'PINNED'"),
+                2 if legacy_pin => Some("only provide pinned version if behavior is 'PINNED'"),
+                3 => Some("override behavior 3 not recognized"),
+                _ => None,
+            },
+            _ => None,
+        };
+        let actual = versioning_override_to_edge(Some(sent));
+        if let Some(text) = expected_error {
+            let status = proto_conversion_status(actual.unwrap_err());
+            prop_assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            prop_assert_eq!(status.message(), text);
+        } else {
+            let value = actual.unwrap().unwrap();
+            let stored = versioning_override_to_kernel(&value);
+            let expected_target = match form {
+                0 if behavior == 1 => Some(WorkerDeploymentVersionRef { deployment_name: name, build_id: build }),
+                1 => Some(WorkerDeploymentVersionRef { deployment_name: name, build_id: build }),
+                4 if legacy == 1 => Some(WorkerDeploymentVersionRef {
+                    deployment_name: "legacy".into(),
+                    build_id: "b".into(),
+                }),
+                _ => None,
+            };
+            prop_assert_eq!(stored.target(), expected_target.as_ref());
+            prop_assert_eq!(value.checks_membership(), form <= 1 || (form == 4 && legacy == 1 && !legacy_deployment));
+            if modern.is_some() {
+                let described = described_versioning_override(&stored);
+                prop_assert_eq!(&described.r#override, &modern);
+                prop_assert_eq!(versioning_override_from_edge(&stored).r#override, modern);
+                if form == 0 {
+                    prop_assert_eq!(described.behavior, enums::VersioningBehavior::Pinned as i32);
+                } else if form == 1 {
+                    prop_assert_eq!(described.behavior, 0);
+                    prop_assert!(described.pinned_version.is_empty());
+                }
+            }
+        }
+    }
+
+    // Feature: v132-worker-deployments, Property 4: partial mask refusal
+    // Order and repeated paths cannot make a nested update outrank a broken pair.
+    #[test]
+    fn partial_override_masks(paths in prop::collection::vec(0..10usize, 0..13)) {
+        let choices = [
+            "priority",
+            "versioning_override",
+            "versioning_override.behavior",
+            "versioning_override.deployment",
+            "versioning_override.pinned",
+            "versioning_override.auto_upgrade",
+            "versioning_override.pinned_version",
+            "versioning_override.deployment.build_id",
+            "versioning_override.one_time.target_deployment_version",
+            "time_skipping_config.enabled",
+        ];
+        let expected = if paths.contains(&2) != paths.contains(&3) {
+            Some("error applying update_options: versioning_override fields must be updated together")
+        } else if paths.iter().any(|index| (4..=8).contains(index)) {
+            Some(PARTIAL_OVERRIDE)
+        } else if paths.contains(&9) {
+            Some(PARTIAL_TIME_SKIPPING)
+        } else {
+            None
+        };
+        let paths: Vec<_> = paths.iter().map(|i| choices[*i]).collect();
+        let update = update_workflow_execution_options_request_to_edge(options_request(Default::default(), &paths))
+            .unwrap();
+        prop_assert_eq!(update.merge_fault.as_deref(), expected);
+    }
+
+    // Feature: v132-worker-deployments, Property 9: poll deployment options
+    // Every poll and completion requires both identifiers only in VERSIONED mode.
+    #[test]
+    fn poll_deployment_options(
+        mode in prop_oneof![Just(enums::WorkerVersioningMode::Versioned as i32), Just(0), Just(1), any::<i32>()],
+        deployment_name in "[a-z]{0,4}", build_id in "[a-z]{0,4}"
+    ) {
+        let versioned = mode == enums::WorkerVersioningMode::Versioned as i32;
+        let refused = versioned && (deployment_name.is_empty() || build_id.is_empty());
+        let options = deployment_proto::WorkerDeploymentOptions {
+            worker_versioning_mode: mode,
+            deployment_name,
+            build_id,
+        };
+        let wf = poll_request_to_edge(workflowservice::PollWorkflowTaskQueueRequest {
+            deployment_options: Some(options.clone()),
+            ..Default::default()
+        }).unwrap();
+        let act = poll_activity_request_to_edge(workflowservice::PollActivityTaskQueueRequest {
+            deployment_options: Some(options.clone()),
+            ..Default::default()
+        }).unwrap();
+        let nexus = crate::translate::nexus::poll_request_to_edge(workflowservice::PollNexusTaskQueueRequest {
+            namespace: "default".into(),
+            deployment_options: Some(options.clone()),
+            ..Default::default()
+        }).unwrap();
+        for (scope, name, build) in [
+            (wf.scoped_versioned, wf.deployment.as_ref().map(|n| n.0.as_str()), wf.build_id.as_ref().map(|b| b.0.as_str())),
+            (act.scoped_versioned, act.deployment.as_ref().map(|n| n.0.as_str()), act.build_id.as_ref().map(|b| b.0.as_str())),
+            (nexus.scoped_versioned, nexus.deployment.as_ref().map(|v| v.deployment_name.as_str()), nexus.deployment.as_ref().map(|v| v.build_id.as_str())),
+        ] {
+            let error = crate::workflow_service::validate_complete_modern_poll_version(scope, name, build)
+                .err()
+                .map(tonic::Status::from);
+            prop_assert_eq!(error.is_some(), refused);
+            if let Some(error) = error {
+                prop_assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                prop_assert_eq!(error.message(), "Deployment name and build id must be set together.");
+            }
+        }
+        let result = respond_completed_request_to_edge(workflowservice::RespondWorkflowTaskCompletedRequest {
+            deployment_options: Some(options),
+            ..Default::default()
+        });
+        prop_assert_eq!(result.is_err(), refused);
+        if let Err(error) = result {
+            prop_assert_eq!(proto_conversion_status(error).message().to_owned(), "Deployment name and build id must be set together.");
+        }
+    }
 }

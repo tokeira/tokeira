@@ -117,18 +117,10 @@ under its name (§ "Request-check differences for the delta specs").
 
 ## Evidence From Current Code
 
-- **One-time override is read by the deprecated fields.** `one_time_legacy_fallback`
-  ignores the target and lets the deprecated `behavior` and `deployment` decide
-  (`crates/tokeira-edge/src/grpc/translate.rs:1289-1290, 1356-1400`). The edge enum
-  has no one-time form (`crates/tokeira-edge/src/translate/mod.rs:44-58`), nor does the
-  stored kernel enum (`crates/tokeira-kernel/src/state.rs:1477-1483`).
-- **Auto-upgrade false is already refused** with "auto-upgrade override must be true"
-  (`translate.rs:1286-1288`), matching `worker_versioning.go:757-761 @ v1.32.0`. This
-  spec does not change it.
-- **Pinned override with an unrecognised behavior** is stored as an ordinary pin and
-  routes to its version (`translate.rs:1272-1284`; `state.rs:470-481`).
-- **Partial override masks** are accepted and change nothing
-  (`translate.rs:1578-1631`).
+- **Overrides.** `versioning_override_to_edge` checks the oneof before deprecated
+  fields. The runtime resolves omitted pin versions per run before the merge.
+  `WorkflowState::apply_wft_versioning` consumes a matching one-time target on
+  both completion and replay.
 - **Child override**: the kernel command and the initiated event have no override
   (`crates/tokeira-kernel/src/command.rs:2389-2413`;
   `crates/tokeira-kernel/src/event.rs:405-425`); child versioning comes only from
@@ -143,8 +135,8 @@ under its name (§ "Request-check differences for the delta specs").
   `target_version_changed_enabled: false` (`crates/tokeira-kernel/src/kernel.rs:9140-9153`);
   `DeclinedTargetVersionUpgrade.revision_number` is always `0`
   (`crates/tokeira-edge/src/translate/history_serializer.rs:2190-2202`).
-- **Poll deployment options** missing a name or build ID answer a missing-field text
-  (`translate.rs:2159-2178`).
+- **Poll and completion checks.** The edge checks VERSIONED options and the
+  runtime checks the worker against the started task before applying commands.
 - **Compute status** is always unset (`translate.rs:3327`). No provider check exists:
   `ValidateWorkerDeploymentVersionComputeConfig` checks the configuration's shape only
   (`crates/tokeira-runtime/src/deployment_registry.rs:1740-1751`), and the controller
@@ -176,6 +168,8 @@ under its name (§ "Request-check differences for the delta specs").
 | Field | Requirement |
 |-------|-------------|
 | `VersioningOverride.one_time` on every override-bearing request and response | 1, 2 |
+| `VersioningOverride.pinned.behavior` and `version` | 3, 4 |
+| Completion behavior, deployment, deployment options and worker stamp | 8, 15 |
 | `StartChildWorkflowExecutionCommandAttributes.versioning_override` (19) | 5 |
 | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | 5 |
 | `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE` (3) | 5 |
@@ -265,6 +259,32 @@ by the behavior its new worker reports.
    (`tests/versioning_3_one_time_override_test.go:438-501`).
 10. WHILE a One_Time_Override is Pending, target-change notification SHALL treat the
     run as having an override (Requirement 7.4).
+11. WHEN a run starts with a One_Time_Override or replaces its start pin with one,
+    THE runtime SHALL use the target only while the move is pending. For example,
+    with current build b2, a pin to b1 can become a one-time move to b1. If b1
+    reports AUTO_UPGRADE, the next workflow task, the next activity and a
+    continue-as-new run on that queue go to b2
+    (`service/history/workflow/workflow_task_state_machine.go:1382-1390,1438-1447 @ v1.32.0`).
+12. WHEN an options update changes the effective deployment or behavior, THE
+    kernel SHALL clear stickiness and the version transition and replace delivery
+    of a pending, unstarted, non-speculative workflow task in the same transition.
+    For example, a task waiting on a sticky queue moves to the normal queue on
+    the selected version with the same scheduled event. A started task can finish
+    (`service/history/workflow/mutable_state_impl.go:6038-6075,9861-9892 @ v1.32.0`).
+13. WHEN an options update changes the merged options or a workflow task
+    completion changes the effective deployment or behavior, THE kernel SHALL
+    replace delivery of every unstarted activity in the same fenced transition.
+    For example, a waiting activity on b1 goes to current build b2 when a
+    one-time move to b1 clears with AUTO_UPGRADE. A started activity finishes
+    on its original worker. An unchanged options request leaves delivery intact
+    (`service/history/api/updateworkflowoptions/api.go:158-167`,
+    `service/history/workflow/mutable_state_impl.go:5885-5892,6086,9825-9856` and
+    `service/history/workflow/workflow_task_state_machine.go:1382-1405 @ v1.32.0`).
+14. WHEN a workflow task completes a deployment transition, THE kernel SHALL
+    replace delivery of unstarted activities even if both effective values stay
+    the same. For example, routing can return to b1 during a transition from b1,
+    leaving a waiting activity without a delivery
+    (`service/history/workflow/workflow_task_state_machine.go:1341-1355,1391-1405 @ v1.32.0`).
 
 ### Requirement 3: Pinned override with an unrecognised behavior value
 
@@ -283,6 +303,32 @@ store and route it as `1.32.0` does, so that the same request behaves the same o
 3. THE Unrecognised_Pinned_Override SHALL send no Reactivation, SHALL NOT be inherited
    by a child, continue-as-new, retry or cron run, and SHALL be returned by
    `DescribeWorkflowExecution` with its behavior value as sent.
+4. WHEN a direct options update or one workflow of a batch options update carries
+   a nonzero pinned behavior without a version, THE runtime SHALL fill the version
+   from that run's effective deployment before structural validation, even when
+   the mask names only priority. For example, behavior 42 on a run pinned to
+   `d:b` supplies `d:b` for the membership check
+   (`service/history/api/updateworkflowoptions/api.go:55-94` and
+   `service/worker/batcher/activities.go:780-791 @ v1.32.0`).
+5. IF that run's effective behavior is AutoUpgrade or Unspecified, THEN THE
+   runtime SHALL return `FAILED_PRECONDITION` "must specify a specific pinned
+   override version because workflow with id w has behavior AutoUpgrade and is
+   not yet pinned to any version", substituting the workflow ID and effective
+   behavior. For example, an unversioned run reports "Unspecified".
+6. IF the run is pinned without an effective deployment, THEN THE options update
+   SHALL fail structural validation with `INVALID_ARGUMENT` "must provide version
+   if override is pinned." (`common/worker_versioning/worker_versioning.go:762-769 @ v1.32.0`).
+7. IF the filled version is absent from the queue, THEN THE runtime SHALL answer
+   a Membership_Refusal for both recognised and unrecognised pins. For example,
+   the text for `d:b` and queue `q` is "Pinned version 'd:b' is not present in
+   task queue 'q' of type 'Workflow'".
+8. WHEN membership succeeds and the merge selects the override, THE runtime SHALL
+   store `Pinned` for PINNED or `PinnedUnrecognised` with the original number for
+   every other nonzero behavior, each with the filled version.
+9. WHEN a pin omits its version outside these options updates, THE structural
+   check SHALL refuse it with "must provide version if override is pinned."
+   This includes start, signal-with-start, update-with-start, post-reset options
+   and child commands (`common/worker_versioning/worker_versioning.go:762-769 @ v1.32.0`).
 
 ### Requirement 4: Partial override masks
 
@@ -291,20 +337,25 @@ refused, so that nobody believes a nested field was updated on its own.
 
 #### Acceptance Criteria
 
-1. WHEN an `UpdateWorkflowExecutionOptions` mask names a path that starts with
+1. WHEN the merge reaches an `UpdateWorkflowExecutionOptions` mask path starting with
    `versioning_override.` other than `versioning_override.behavior` and
-   `versioning_override.deployment`, THE edge SHALL refuse it with `INVALID_ARGUMENT`
+   `versioning_override.deployment`, THE merge SHALL refuse it with `INVALID_ARGUMENT`
    "error applying update_options: versioning_override doesn't support partial
    updates" (`updateworkflowoptions/api.go:153-157, 226-235 @ v1.32.0`). Example:
    mask `versioning_override.pinned` answers that text.
-2. THE deprecated pair SHALL keep its `1.31.0` rule: naming one without the other
-   answers "error applying update_options: versioning_override fields must be updated
+2. WHEN the mask names only one field of the deprecated pair, THE merge SHALL
+   answer "error applying update_options: versioning_override fields must be updated
    together", and this fault is reported before the partial-update fault of 4.1
    (`api.go:210-235 @ v1.32.0`).
-3. THE refusal SHALL apply to each workflow of a batch options update, which merges
-   with the same function per workflow: the batch starts and each workflow's update
-   fails, as `v132-batch-operations-and-workers` Requirement 16 states
+3. WHEN a batch options update names a partial path, THE batch SHALL start and
+   evaluate the merge for each workflow that passes the preceding checks
    (`service/worker/batcher/activities.go:780-791 @ v1.32.0`).
+4. WHEN frontend validation succeeds, THE options update SHALL check that the run is
+   running, the implied-version precondition, override structure, membership,
+   the deprecated pair and then partial override paths, in that order
+   (`service/history/api/updateworkflowoptions/api.go:55-94,149-156,202-235 @ v1.32.0`).
+   For example, a failed implied-version precondition wins over an invalid
+   partial mask such as `versioning_override.pinned`.
 
 ### Requirement 5: Explicit child versioning override
 
@@ -618,3 +669,44 @@ deployment names.
    serve one task queue. Example: deployment `a` has current version `a.v1` set at
    10:00 and deployment `b` has current version `b.v1` set at 11:00, and both versions
    serve queue `q`. `1.32.0` routes `q` to `b.v1`; Tokeira today routes it to `a.v1`.
+
+### Requirement 15: Workflow task completion version checks
+
+**User Story:** As a worker author, I want a refusal before my commands take
+effect when I complete a task with incompatible version information.
+
+#### Acceptance Criteria
+
+1. WHEN a worker completes a workflow task, THE runtime SHALL check the running
+   execution and started task, then the paused-run forced-task restriction, then
+   the following three refusals in order, before pagination, command namespace
+   resolution or continue-as-new queue membership checks
+   (`service/history/api/respondworkflowtaskcompleted/api.go:202-283 @ v1.32.0`).
+2. IF the behavior is nonzero with neither a deprecated deployment nor VERSIONED
+   options, THEN THE runtime SHALL return `INVALID_ARGUMENT` "versioning behavior
+   cannot be specified without deployment options being set with versioned mode".
+3. IF a run has an assigned build ID, no sticky queue and a completion stamp
+   whose build differs from the started task's build, THEN THE runtime SHALL
+   return `NOT_FOUND` with both builds in order, using an empty string for an
+   absent stamp. For example, builds old and new give "this workflow task was
+   dispatched to Build ID old, not new".
+4. IF the previous stamp used versioning, the completion stamp does not, the
+   options are not VERSIONED and the effective behavior is UNSPECIFIED, THEN THE
+   runtime SHALL return `INVALID_ARGUMENT` "Workflow using versioning must
+   continue to use versioning."
+5. WHEN any of these refusals applies, THE runtime SHALL preserve the task,
+   history, buffered queries and update waiters and record no workflow task
+   completion outcome. The run and its derived effects stay unchanged except
+   for the speculative sticky reset below. For example, the worker can retry a
+   normal task with the same token
+   (`service/history/api/respondworkflowtaskcompleted/api.go:221-272,348-355,487-501 @ v1.32.0`).
+6. WHEN a version refusal occurs on a speculative task with a sticky queue,
+   THE runtime SHALL attempt to clear sticky affinity without changing the
+   refusal. IF a successor has replaced the speculative task, THEN THE runtime
+   SHALL preserve the successor's affinity. For example, a delayed reset for a
+   task on queue a leaves its successor on queue b
+   (`service/history/api/respondworkflowtaskcompleted/api.go:166-197,1159-1173 @ v1.32.0`).
+7. WHEN a completion commits a workflow task failure, THE edge SHALL deliver
+   supplied query results before returning the error. For example, a worker can
+   answer a query even when one of its commands fails validation
+   (`service/history/api/respondworkflowtaskcompleted/api.go:510-513,768-780 @ v1.32.0`).

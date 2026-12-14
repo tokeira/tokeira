@@ -7978,6 +7978,192 @@ fn update_execution_options_clear_versioning() {
 }
 
 #[test]
+fn routing_refresh_fences_only_waiting_activities_and_preserves_backoff() {
+    let mut state = make_open_state_with_started_wft();
+    let mut waiting = make_open_state_with_activity("waiting")
+        .activities
+        .remove("waiting")
+        .unwrap();
+    let retry_at = now() + Duration::seconds(20);
+    waiting.attempt = 2;
+    waiting.stamp = 4;
+    waiting.scheduled_at = now() - Duration::seconds(10);
+    waiting.current_attempt_scheduled_at = Some(retry_at);
+    let mut started = waiting.clone();
+    started.activity_id = "running".into();
+    started.schedule_event_id = 6;
+    started.started_at = Some(now());
+    started.current_attempt_scheduled_at = Some(now());
+    let mut paused = waiting.clone();
+    paused.activity_id = "paused".into();
+    paused.schedule_event_id = 5;
+    paused.pause_info = Some(ActivityPauseInfo {
+        pause_time: now(),
+        identity: "operator".into(),
+        reason: "maintenance".into(),
+        rule_id: None,
+    });
+    for activity in [waiting.clone(), started.clone(), paused] {
+        state
+            .activities
+            .insert(activity.activity_id.clone(), activity);
+    }
+    let target = WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: "b1".into(),
+    };
+    state.set_versioning_override(Some(VersioningOverride::Pinned {
+        version: target.clone(),
+    }));
+    let update = UpdateExecutionOptionsRequest {
+        versioning_override: VersioningOverrideChange::Set(VersioningOverride::OneTime {
+            target: target.clone(),
+        }),
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: vec![],
+        attached_links: vec![],
+        attached_request_id: None,
+        request: request_context("move"),
+        now: now(),
+        priority: FieldChange::Unchanged,
+        completion_callback_limit: None,
+    };
+    let options = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::UpdateExecutionOptions(update.clone()),
+        )
+        .unwrap();
+    let check = |transition: &Transition, stamp, eligible| {
+        let activities = &transition.next_state.activities;
+        assert_eq!(activities["running"], started);
+        assert_eq!(activities["paused"].stamp, stamp);
+        assert_eq!(activities["waiting"].stamp, stamp);
+        assert_eq!(activities["waiting"].scheduled_at, waiting.scheduled_at);
+        assert_eq!(
+            activities["waiting"].current_attempt_scheduled_at,
+            Some(eligible)
+        );
+        assert_eq!(transition.activity_ops.len(), 2);
+        let mut offers = transition.dispatch_ops.iter().filter_map(|op| match op {
+            DispatchOp::EnqueueActivityTask {
+                activity_id,
+                stamp,
+                attempt,
+                dispatch_at,
+                ..
+            } => Some((activity_id.as_str(), *stamp, *attempt, *dispatch_at)),
+            _ => None,
+        });
+        assert_eq!(offers.next(), Some(("waiting", stamp, 2, eligible)));
+        assert_eq!(offers.next(), None);
+    };
+    check(&options, 5, retry_at);
+    let noop = kernel()
+        .apply(
+            LoadedRun::Existing(options.next_state.clone()),
+            Command::UpdateExecutionOptions(update.clone()),
+        )
+        .unwrap();
+    assert!(noop.is_noop());
+    let mut priority = update;
+    priority.versioning_override = VersioningOverrideChange::Unchanged;
+    priority.priority = FieldChange::Set(tokeira_kernel::Priority {
+        priority_key: 1,
+        fairness_key: String::new(),
+        fairness_weight: 0.0,
+    });
+    let updated = kernel()
+        .apply(
+            LoadedRun::Existing(options.next_state),
+            Command::UpdateExecutionOptions(priority),
+        )
+        .unwrap();
+    check(&updated, 6, retry_at);
+    let mut request = speculative_completion_request(&updated.next_state, vec![]);
+    request.deployment_version = Some(target);
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    request.now += Duration::seconds(3);
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(updated.next_state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    check(&completed, 7, retry_at + Duration::seconds(3));
+}
+
+#[test]
+fn override_reschedules_only_an_unstarted_task_on_an_effective_change() {
+    for started in [false, true] {
+        for transitioning in [false, true] {
+            let mut state = if started {
+                make_open_state_with_started_wft()
+            } else {
+                make_open_state_with_pending_wft()
+            };
+            let version = |build: &str| WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: build.into(),
+            };
+            state.versioning_info = Some(WorkflowVersioningInfo {
+                version_transition: transitioning.then(|| version("b2")),
+                ..Default::default()
+            });
+            state.sticky = Some(StickyAffinity {
+                sticky_queue: tokeira_types::TaskQueueName("cache".into()),
+                schedule_to_start_timeout: time::Duration::seconds(10),
+                worker_identity: WorkerIdentity("worker".into()),
+            });
+            let pending = state.pending_workflow_task.as_mut().unwrap();
+            pending.schedule_to_start_deadline = Some(now() + time::Duration::seconds(10));
+            let pending = pending.clone();
+            let transition = kernel()
+                .apply(
+                    LoadedRun::Existing(state.clone()),
+                    Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+                        versioning_override: VersioningOverrideChange::Set(
+                            VersioningOverride::OneTime {
+                                target: version("b1"),
+                            },
+                        ),
+                        completion_callbacks: FieldChange::Unchanged,
+                        attached_completion_callbacks: vec![],
+                        attached_links: vec![],
+                        attached_request_id: None,
+                        request: request_context("move"),
+                        now: now(),
+                        priority: FieldChange::Unchanged,
+                        completion_callback_limit: None,
+                    }),
+                )
+                .unwrap();
+            let next = &transition.next_state;
+            assert_eq!(next.sticky.is_some(), transitioning);
+            assert_eq!(
+                next.effective_deployment(),
+                Some(&version(if transitioning { "b2" } else { "b1" }))
+            );
+            let task = next.pending_workflow_task.as_ref().unwrap();
+            if started || transitioning {
+                assert_eq!(task, &pending);
+                assert!(transition.dispatch_ops.is_empty());
+            } else {
+                assert_ne!(task.logical_seq, pending.logical_seq);
+                assert_eq!(task.scheduled_event_id, pending.scheduled_event_id);
+                assert_eq!(task.schedule_to_start_deadline, None);
+                assert_eq!(next.wft_stamp, state.wft_stamp + 1);
+                assert!(
+                    matches!(transition.dispatch_ops.as_slice(), [DispatchOp::EnqueueWorkflowTask {
+                    logical_seq, queue, sticky_preferred: None, ..
+                }] if *logical_seq == task.logical_seq && queue.task_queue == state.task_queue)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn update_execution_options_resolves_implied_pin_in_authoritative_state() {
     let version = WorkerDeploymentVersionRef {
         deployment_name: "deployment".into(),
@@ -8029,21 +8215,19 @@ fn update_execution_options_rejects_implied_pin_before_run_is_pinned() {
     });
     let before = state.clone();
 
+    let command = Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+        versioning_override: VersioningOverrideChange::SetImpliedPinned,
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: Vec::new(),
+        attached_links: Vec::new(),
+        attached_request_id: None,
+        request: request_context("options-implied-error"),
+        now: now(),
+        priority: FieldChange::Unchanged,
+        completion_callback_limit: None,
+    });
     let reject = kernel()
-        .apply(
-            LoadedRun::Existing(state),
-            Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
-                versioning_override: VersioningOverrideChange::SetImpliedPinned,
-                completion_callbacks: FieldChange::Unchanged,
-                attached_completion_callbacks: Vec::new(),
-                attached_links: Vec::new(),
-                attached_request_id: None,
-                request: request_context("options-implied-error"),
-                now: now(),
-                priority: FieldChange::Unchanged,
-                completion_callback_limit: None,
-            }),
-        )
+        .apply(LoadedRun::Existing(state), command.clone())
         .unwrap_err();
 
     assert_eq!(
@@ -8052,6 +8236,16 @@ fn update_execution_options_rejects_implied_pin_before_run_is_pinned() {
             "must specify a specific pinned override version because workflow with id {} has behavior AutoUpgrade and is not yet pinned to any version",
             before.workflow_id.0
         ))
+    );
+    let mut pinned = before;
+    pinned.versioning_info.as_mut().unwrap().behavior = VersioningBehavior::Pinned;
+    let error = kernel()
+        .apply(LoadedRun::Existing(pinned), command)
+        .unwrap_err();
+    assert_eq!(error, Reject::MissingPinnedVersion);
+    assert_eq!(
+        error.to_string(),
+        "must provide version if override is pinned."
     );
 }
 

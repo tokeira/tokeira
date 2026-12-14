@@ -169,7 +169,13 @@ pub enum ActivityTokenResolutionError {
     Runtime(String),
 }
 
-/// A page refused before the workflow task or any of its commands can commit.
+/// A malformed override or mask after resolving the current pin
+/// (service/history/api/updateworkflowoptions/api.go:81-91,154-156 @ v1.32.0).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("{0}")]
+pub struct InvalidWorkflowOptions(pub String);
+
+/// A refusal before the workflow task or any of its commands can commit.
 /// Versioning errors precede the disabled gate even on a final page
 /// (service/history/api/respondworkflowtaskcompleted/api.go:221-283,833-840 @ v1.32.0).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -203,6 +209,8 @@ pub enum WorkflowTaskPageError {
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct InvalidWorkflowCommand {
+    /// Buffered query answers are deliverable only after the task failure commits.
+    pub task_failed: bool,
     /// The v1.31.0 `wtFailedCause.Message()` — e.g. "UnhandledCommand".
     pub message: String,
 }
@@ -347,6 +355,8 @@ pub struct UpdateWithStartRetryExhausted;
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct UpdateMessageNotFound {
+    /// A repeated transient failure can be dropped without committing the task.
+    pub task_failed: bool,
     /// The v1.31.0 causeErr rendering, returned verbatim on the wire.
     pub message: String,
 }

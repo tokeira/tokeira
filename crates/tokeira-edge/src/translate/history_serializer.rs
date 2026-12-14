@@ -2192,23 +2192,38 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
     }
 }
 
-/// Project a kernel `VersioningOverride` onto the proto `VersioningOverride`, mirroring the
-/// gRPC start/describe projection but using this module's deployment-version helper to keep
-/// the serializer self-contained.
-fn versioning_override_from_kernel(
+/// History and options responses carry only the stored oneof. Describe
+/// backfills legacy fields separately (common/worker_versioning/worker_versioning.go:1131-1156 @ v1.32.0).
+pub(crate) fn versioning_override_from_kernel(
     value: &VersioningOverride,
 ) -> workflow_proto::VersioningOverride {
     match value {
-        VersioningOverride::Pinned { version } => workflow_proto::VersioningOverride {
-            r#override: Some(workflow_proto::versioning_override::Override::Pinned(
-                workflow_proto::versioning_override::PinnedOverride {
-                    behavior: workflow_proto::versioning_override::PinnedOverrideBehavior::Pinned
-                        as i32,
-                    version: Some(deployment_version_to_proto(version)),
+        VersioningOverride::OneTime { target } => workflow_proto::VersioningOverride {
+            r#override: Some(workflow_proto::versioning_override::Override::OneTime(
+                workflow_proto::versioning_override::OneTimeOverride {
+                    target_deployment_version: Some(deployment_version_to_proto(target)),
                 },
             )),
             ..Default::default()
         },
+        VersioningOverride::Pinned { version }
+        | VersioningOverride::PinnedUnrecognised { version, .. } => {
+            workflow_proto::VersioningOverride {
+                r#override: Some(workflow_proto::versioning_override::Override::Pinned(
+                    workflow_proto::versioning_override::PinnedOverride {
+                        behavior: match value {
+                            VersioningOverride::PinnedUnrecognised { behavior, .. } => *behavior,
+                            _ => {
+                                workflow_proto::versioning_override::PinnedOverrideBehavior::Pinned
+                                    as i32
+                            }
+                        },
+                        version: Some(deployment_version_to_proto(version)),
+                    },
+                )),
+                ..Default::default()
+            }
+        }
         VersioningOverride::AutoUpgrade => workflow_proto::VersioningOverride {
             r#override: Some(workflow_proto::versioning_override::Override::AutoUpgrade(
                 true,

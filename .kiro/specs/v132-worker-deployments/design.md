@@ -80,37 +80,123 @@ stated so it is not mistaken for an oversight.
 
 ### Overrides at the edge
 
-`versioning_override_to_edge` (`crates/tokeira-edge/src/grpc/translate.rs:1262-1354`)
-gains two arms and loses `one_time_legacy_fallback`:
+`versioning_override_to_edge` in `crates/tokeira-edge/src/grpc/translate.rs`
+reads the oneof first (`common/worker_versioning/worker_versioning.go:751-805 @ v1.32.0`).
 
 ```text
 one_time { target: None }            -> INVALID_ARGUMENT "must provide target deployment
                                         version if override is one-time."
-one_time { target: Some(v) }         -> VersioningOverride::OneTime { v }
-pinned { behavior: PINNED, version } -> VersioningOverride::Pinned { v }        (unchanged)
+one_time { target: Some(v) }         -> VersioningOverride::OneTime { target: v }
+pinned { behavior: PINNED, version: Some(v) } -> VersioningOverride::Pinned { version: v }
 pinned { behavior: other ≠ 0, version: Some(v) }
-                                     -> VersioningOverride::PinnedUnrecognised { v, behavior }
+                                     -> VersioningOverride::PinnedUnrecognised { version: v, behavior }
 ```
 
-`checks_membership` (`crates/tokeira-edge/src/translate/mod.rs:61-66`) becomes true for
-`Pinned`, `PinnedUnrecognised` and `OneTime`. The membership check and its cache are
-unchanged; the Membership_Refusal text is the one Tokeira already builds for a pin.
+Membership applies to pins other than the deprecated deployment form, including
+unrecognised pins, and to one-time targets. Only an Override_Target can trigger
+reactivation (`common/worker_versioning/worker_versioning.go:654-689,807-840 @ v1.32.0`).
 
-`workflow_execution_options_change` (`translate.rs:1578-1631`) adds one fault after
-the deprecated-pair check: any path with prefix `versioning_override.` other than the
-pair answers "error applying update_options: versioning_override doesn't support
-partial updates". The implied-pinned form is still detected only for
-`behavior = PINNED`, so an Unrecognised_Pinned_Override with no version is refused by
-the existing "must provide version if override is pinned." check, as `1.32.0` refuses
-it (`worker_versioning.go:762-768 @ v1.32.0`).
+### Direct and batch options updates
 
-`worker_deployment_version_from_options` (`translate.rs:2159-2178`) answers
-"Deployment name and build id must be set together." and accepts every mode other
-than `VERSIONED`, including unknown values.
+Only an options update can fill an omitted version. Each workflow in a batch
+receives that same update. For example, behavior 42 without a version can refer to
+different versions on two runs. Starts, signal-with-start, update-with-start,
+post-reset options and child commands use structural validation without inference.
+
+The frontend validates mask paths, priority and time skipping. For every nonzero
+pinned behavior without a version the edge preserves the number independently of
+the mask. The runtime checks that the execution is running, then the implied-version
+precondition, structural validity, membership and finally the merge, even for a
+priority-only mask. The merge reports "error applying update_options: versioning_override
+fields must be updated together" before "error applying update_options: versioning_override
+doesn't support partial updates". A failed precondition wins over either merge fault.
+For example, the mask `versioning_override.pinned` cannot hide an absent version
+in the queue (`service/frontend/workflow_handler.go:7070-7115`,
+`service/history/api/updateworkflowoptions/api.go:55-94,149-156,202-235`,
+`service/worker/batcher/activities.go:780-791 @ v1.32.0`).
+
+| Effective state for workflow w | Result for an omitted version |
+|---|---|
+| AutoUpgrade | FAILED_PRECONDITION "must specify a specific pinned override version because workflow with id w has behavior AutoUpgrade and is not yet pinned to any version" |
+| Unspecified | The same refusal with "Unspecified" in place of "AutoUpgrade" |
+| Pinned to d:b, present on q | The merge can set Pinned for PINNED or PinnedUnrecognised for any other nonzero behavior, retaining d:b and the supplied number |
+| Pinned to d:b, absent from q | FAILED_PRECONDITION "Pinned version 'd:b' is not present in task queue 'q' of type 'Workflow'" |
+| Pinned without an effective deployment | INVALID_ARGUMENT "must provide version if override is pinned." |
+
+The runtime resolves an implied pin and checks membership before entering the
+lane so a registry read cannot delay another run. The lane checks the run's
+transition sequence on each attempt. A different sequence sends the original
+request back for fresh inference and membership checks, bounded by the lane's
+conflict retry limit. The commit fences a concurrent write after that check.
+History records a concrete override including the original behavior number for
+an unrecognised pin.
+
+An override update compares the effective deployment and behavior before and
+after the merge. A transition that still determines both values stays in place.
+Replacing a start pin releases its exact start route even if both values stay
+the same. For example, a one-time move to the same build must let the next
+completion restore the worker's behavior. When either effective value changes,
+the kernel clears the transition and sticky affinity. For a waiting normal task
+it advances the delivery sequence once, even if priority also changes. The
+replacement keeps its scheduled event and drops the sticky deadline. Publication and recovery use the committed
+route. A started task can finish and a speculative task keeps its own timeout
+(`service/history/workflow/util.go:180-225` and
+`service/history/workflow/mutable_state_impl.go:5963-5965,6038-6075,9861-9892 @ v1.32.0`).
+
+A change to merged workflow options refreshes every unstarted activity, even
+when only priority changes. An unchanged request writes no event. A workflow
+task completion refreshes the same activities when the effective deployment or
+behavior changes or a deployment transition finishes. The kernel increments
+each activity's stamp before applying any new schedule commands. A stale offer
+cannot start. Publication and recovery derive the replacement from the committed
+run, preserving the attempt and scheduled event. Paused activities wait for
+unpause. Started activities keep their stamp and worker
+(`service/history/api/updateworkflowoptions/api.go:158-167`,
+`service/history/workflow/mutable_state_impl.go:5885-5892,6086,9825-9856`,
+`service/history/workflow/workflow_task_state_machine.go:1382-1405`,
+`service/history/transfer_queue_active_task_executor.go:254-263` and
+`service/history/api/recordactivitytaskstarted/api.go:178-184 @ v1.32.0`).
+
+A live completion shifts the current attempt's schedule by the workflow task's
+schedule-to-close duration. For example, three seconds spent waiting for the
+workflow task add three seconds to the schedule-to-start deadline. The original
+schedule-to-close deadline stays fixed. Replay and options updates use zero
+elapsed time (`service/history/workflow/workflow_task_state_machine.go:251-253,850-851`,
+`service/history/workflow/mutable_state_impl.go:6086,9841-9843` and
+`service/history/workflow/timer_sequence.go:317,351-354 @ v1.32.0`).
+
+### Polls and completions
+
+Only VERSIONED options require both a name and build ID. All three polls and a
+completion report "Deployment name and build id must be set together." for either
+empty field (`service/frontend/errors.go:57` and
+`service/frontend/workflow_handler.go:6621-6635 @ v1.32.0`).
+
+The runtime shares the completion version checks across ordinary replies and
+pages. Task matching and the paused forced-task check take precedence. Missing
+deployment, a wrong non-sticky legacy build and dropped versioning follow in
+order, before pagination or command lookups. The run's assignment enables the
+legacy check. The pending task records the build that received that attempt,
+so a redirect from build a to build b requires b. A legacy target uses its build
+and an empty deployment name. The edge asks the runtime to check before resolving
+external command targets. An update acceptance alone needs no early run read
+because looking up the admitted request cannot refuse the completion.
+Continue-as-new checks the same image it uses for
+registry lookups and the lane repeats the check on each attempt
+(`service/history/workflow/workflow_task_state_machine.go:224-243` and
+`service/history/api/respondworkflowtaskcompleted/api.go:202-283 @ v1.32.0`).
+
+A version refusal preserves query and update waiters and records no workflow
+task outcome. On a speculative task, a worker that drops its cache needs full
+history. A best-effort fenced reset checks that the same speculative task is
+still pending before clearing sticky affinity. It preserves the original error.
+The edge delivers query results on a committed task failure, including a
+heartbeat timeout. A dropped transient failure leaves the results pending
+(`service/history/api/respondworkflowtaskcompleted/api.go:166-197,487-513,768-780,1159-1173 @ v1.32.0`).
 
 ### Per-run state in the kernel
 
-`VersioningOverride` (`crates/tokeira-kernel/src/state.rs:1477-1483`) becomes:
+The kernel stores the override in `crates/tokeira-kernel/src/state.rs`.
 
 ```rust
 pub enum VersioningOverride {
@@ -130,17 +216,23 @@ pub enum VersioningOverride {
 | `PinnedUnrecognised` | PINNED | none | never | never |
 | `AutoUpgrade` | AUTO_UPGRADE | none | never | never |
 
-- `effective_deployment` (`state.rs:470-481`) returns the Override_Target when there
-  is one; otherwise, for a versioned behavior, the worker-reported version.
-- `effective_behavior` (`state.rs:489-501`) maps the table above.
-- `apply_wft_versioning` (`state.rs:589-615`) clears a `OneTime` override whose target
-  equals the completed task's version **before** it records the reported behavior and
-  version. Because the input is the completed event's own deployment, live
-  application and replay agree.
-- `set_versioning_override` (`state.rs:714-733`) sets `worker_deployment_name` from
-  the Override_Target, so a one-time move updates it at once, as a pin does.
-- Search attributes read through `effective_deployment` and `effective_behavior`, so
-  they follow without a separate change.
+- `effective_deployment` uses an in-flight transition first, then an override
+  target and finally the worker-reported version for a versioned run.
+- `effective_behavior` gives an in-flight transition AutoUpgrade behavior.
+  Otherwise the table applies (`service/history/workflow/util.go:180-225 @ v1.32.0`).
+- `apply_wft_versioning` clears a matching `OneTime` before recording the
+  reported behavior and version. Both execution and replay use the completion
+  event's deployment name and build ID.
+- A one-time target lives only in the override. Both a parked poll and normal
+  delivery use it while pending. The start deployment and build fields stay as
+  for an unoverridden start so the target cannot leak into later tasks or runs
+  (`service/history/workflow/workflow_task_state_machine.go:1382-1390,1438-1447 @ v1.32.0`).
+- `set_versioning_override` updates `worker_deployment_name` immediately
+  for an override target (`service/history/workflow/mutable_state_impl.go:6027-6035 @ v1.32.0`).
+- The visibility projection and its test oracle use the target for deployment,
+  version and pinned behavior. A pin with no known target uses the reported
+  deployment and has no deprecated behavior to project
+  (`service/history/workflow/mutable_state_impl.go:9665-9702 @ v1.32.0`).
 
 The child command `StartChildWorkflow` (`crates/tokeira-kernel/src/command.rs:2389`)
 and the event `StartChildWorkflowExecutionInitiated`
@@ -397,7 +489,8 @@ inherit `Pinned` only; an explicit child override replaces every inherited field
 ### Property 3: Override admission
 
 *For any* `VersioningOverride` message (oneof form, behavior value, version presence,
-deprecated fields), the edge's answer equals the reference model of
+deprecated fields), after any implied version is filled, the structural answer
+equals the reference model of
 `ValidateVersioningOverrideStructure` (`worker_versioning.go:751-805 @ v1.32.0`): the
 same accept/refuse decision, the same text, and a stored form whose Override_Target
 matches `GetOverrideTargetDeploymentVersion`.
@@ -406,12 +499,13 @@ matches `GetOverrideTargetDeploymentVersion`.
 
 ### Property 4: Partial mask refusal
 
-*For any* mask over `WorkflowExecutionOptions` paths, the options update is refused
+*For any* valid mask over `WorkflowExecutionOptions` paths that reaches the
+merge, the options update is refused
 with the partial-update text iff some path has prefix `versioning_override.` and is
 not one of the deprecated pair, and the deprecated pair rule is not violated; when
 both faults apply, the pair rule's text is the answer.
 
-**Validates: Requirements 4.1, 4.2, 4.3**
+**Validates: Requirements 4.1, 4.2, 4.3, 4.4**
 
 ### Property 5: Reactivation once per drained period
 
@@ -488,6 +582,7 @@ is empty when there is none.
 | Stored data | Change | How existing blobs read | How an older release reads new blobs |
 |-------------|--------|-------------------------|--------------------------------------|
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | unchanged: no old blob holds them | fails loudly on a run that holds one; reads every other run |
+| `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
 | Notification revisions | one new state-extension section | section absent: both revisions `0` | ignores the section, as the codec allows |
 | `StartChildWorkflowExecutionInitiated` | `versioning_override` field | the shared new history-batch envelope version of the umbrella's stored-history rule; batches in today's layout decode through a frozen copy of the whole pre-change event enum, as `None` (today one type decodes both accepted versions, `codec.rs:694-704`), with frozen-bytes fixture tests. That frozen copy is a sizeable storage change, introduced once for every delta spec. A batch is written in the new version only when one of its initiated events carries an override; every other batch keeps today's layout | refuses a batch in the new version with `BlobFormatError`; reads every batch written in today's layout |
 | `StartChildWorkflow` command | `versioning_override` field | only if the command is persisted: same rule as the event | same |

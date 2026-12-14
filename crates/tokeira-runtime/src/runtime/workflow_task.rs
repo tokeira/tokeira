@@ -254,13 +254,14 @@ fn command_limit(key: &str, default: usize) -> usize {
 // Capture the fault from the same pre-completion image the kernel will
 // validate. A completion would replace the worker stamp and sticky queue
 // (service/history/api/respondworkflowtaskcompleted/api.go:221-243,261-272 @ v1.32.0).
-fn page_version_error(
+fn completion_version_error(
     state: &WorkflowState,
     req: &WorkflowTaskCompletedRequest,
     deployment: CompletionDeployment,
 ) -> Option<crate::WorkflowTaskPageError> {
-    if req.versioning_behavior != VersioningBehavior::Unspecified
-        && deployment == CompletionDeployment::None
+    if deployment == CompletionDeployment::UnknownBehaviorWithoutDeployment
+        || (req.versioning_behavior != VersioningBehavior::Unspecified
+            && deployment == CompletionDeployment::None)
     {
         return Some(crate::WorkflowTaskPageError::MissingDeployment);
     }
@@ -269,12 +270,23 @@ fn page_version_error(
         .as_ref()
         .and_then(|worker| worker.stamp.as_ref());
     let build = stamp.map_or("", |stamp| stamp.build_id.as_str());
-    if let Some(assigned) = state.assigned_build_id()
-        && state.sticky.is_none()
-        && build != assigned.0
+    // Assignment enables the check. A redirect can put this attempt on
+    // another build (service/history/workflow/workflow_task_state_machine.go:224-243
+    // and service/history/api/respondworkflowtaskcompleted/api.go:231-242 @ v1.32.0).
+    let started_build = state
+        .pending_workflow_task
+        .as_ref()
+        .and_then(|task| task.target_deployment_version.as_ref())
+        .map_or("", |version| version.build_id.as_str());
+    if state.assigned_build_id().is_some()
+        && state
+            .sticky
+            .as_ref()
+            .is_none_or(|sticky| sticky.sticky_queue.0.is_empty())
+        && build != started_build
     {
         return Some(crate::WorkflowTaskPageError::WrongBuild {
-            expected: assigned.0.clone(),
+            expected: started_build.to_owned(),
             actual: build.to_owned(),
         });
     }
@@ -288,6 +300,55 @@ fn page_version_error(
         && deployment != CompletionDeployment::VersionedOptions
         && state.effective_behavior() == VersioningBehavior::Unspecified)
         .then_some(crate::WorkflowTaskPageError::VersioningRequired)
+}
+
+/// Only a refusal needs a dry run. Let the kernel's task match and pause
+/// checks take precedence over a version fault without running commands
+/// (service/history/api/respondworkflowtaskcompleted/api.go:202-283 @ v1.32.0).
+pub(crate) fn validate_completion_version(
+    loaded: &LoadedRun,
+    req: &WorkflowTaskCompletedRequest,
+    deployment: CompletionDeployment,
+) -> Result<()> {
+    if let LoadedRun::Existing(state) = loaded
+        && let Some(error) = completion_version_error(state, req, deployment)
+    {
+        validate_completion_task(loaded.clone(), req.clone())?;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Guard the reset on every attempt so a late refusal cannot clear a
+/// successor's sticky affinity.
+pub(crate) fn speculative_sticky_matches(loaded: &LoadedRun, token: &WorkflowTaskToken) -> bool {
+    matches!(loaded, LoadedRun::Existing(state)
+        if state.sticky.as_ref().is_some_and(|sticky| !sticky.sticky_queue.0.is_empty())
+        && state.pending_workflow_task.as_ref().is_some_and(|task|
+            task.task_type == tokeira_kernel::WorkflowTaskType::Speculative
+            && task.logical_seq == token.logical_seq
+            && task.started_event_id == Some(token.started_event_id)
+            && task.attempt == token.attempt))
+}
+
+fn validate_completion_task(
+    loaded: LoadedRun,
+    mut req: WorkflowTaskCompletedRequest,
+) -> Result<()> {
+    req.commands.clear();
+    req.command_sizes.clear();
+    req.command_annotations.clear();
+    req.inline_workflow_task = None;
+    tokeira_kernel::Kernel::apply(&BasicKernel, loaded, Command::WorkflowTaskCompleted(req))
+        .map_err(|reject| {
+            crate::KernelRejected(match reject {
+                tokeira_kernel::Reject::RunClosed(_) => {
+                    tokeira_kernel::Reject::NoPendingWorkflowTask
+                }
+                other => other,
+            })
+        })?;
+    Ok(())
 }
 
 fn workflow_task_completion_limits() -> WorkflowTaskCompletionLimits {
@@ -329,15 +390,9 @@ fn workflow_task_completion_limits() -> WorkflowTaskCompletionLimits {
 
 /// Resolve the deployment version a polled workflow task should target.
 ///
-/// Precedence mirrors v1.31.0 `GetEffectiveDeployment`
-/// (`service/history/workflow/util.go @ v1.31.0`):
-/// version_transition > pinned override > auto-upgrade override > pinned
-/// behavior > SDK behavior + routing config. A pinned target (override or
-/// behavior) carries `pinned: true` so the caller never starts a transition
-/// for it. AUTO_UPGRADE / unversioned runs follow the deployment's routing
-/// config (current/ramping), so they pick up the deployment's revision number;
-/// pinned/transition targets carry the run's own revision number because their
-/// routing decision was already made and recorded on the run.
+/// A transition wins over an override. Pinned runs use their effective
+/// version and retain their own revision. Other runs follow current or
+/// ramping traffic (service/history/workflow/util.go:180-225 @ v1.32.0).
 pub(crate) fn resolve_workflow_task_target_version(
     routing_config: &StoredRoutingConfig,
     state: &WorkflowState,
@@ -366,35 +421,22 @@ pub(crate) fn resolve_workflow_task_target_version(
         return initial_target;
     }
 
-    match &info.versioning_override {
-        Some(VersioningOverride::Pinned { version }) => ResolvedWorkflowTaskTarget {
-            deployment_version: Some(version.clone()),
+    // An unknown pin has pinned behavior but no override target. In that
+    // case dispatch stays on the reported version, when present
+    // (service/history/workflow/util.go:191-206,216-225 @ v1.32.0).
+    if state.effective_behavior() == VersioningBehavior::Pinned {
+        return ResolvedWorkflowTaskTarget {
+            deployment_version: state.effective_deployment().cloned(),
             revision_number: info.revision_number,
             pinned: true,
-        },
-        Some(VersioningOverride::AutoUpgrade) => {
-            let (deployment_version, revision_number) =
-                routing_config_target_with_revision(routing_config, &state.workflow_id);
-            ResolvedWorkflowTaskTarget {
-                deployment_version,
-                revision_number,
-                pinned: false,
-            }
-        }
-        None if info.behavior == VersioningBehavior::Pinned => ResolvedWorkflowTaskTarget {
-            deployment_version: info.deployment_version.clone(),
-            revision_number: info.revision_number,
-            pinned: true,
-        },
-        None => {
-            let (deployment_version, revision_number) =
-                routing_config_target_with_revision(routing_config, &state.workflow_id);
-            ResolvedWorkflowTaskTarget {
-                deployment_version,
-                revision_number,
-                pinned: false,
-            }
-        }
+        };
+    }
+    let (deployment_version, revision_number) =
+        routing_config_target_with_revision(routing_config, &state.workflow_id);
+    ResolvedWorkflowTaskTarget {
+        deployment_version,
+        revision_number,
+        pinned: false,
     }
 }
 
@@ -499,7 +541,7 @@ pub(crate) fn resolve_continue_as_new_versioning(
         .versioning_override()
         .and_then(|override_| match override_ {
             VersioningOverride::Pinned { .. } if override_compatible => Some(override_.clone()),
-            VersioningOverride::Pinned { .. } | VersioningOverride::AutoUpgrade => None,
+            _ => None,
         });
 
     let inherited_pinned = (effective_behavior == VersioningBehavior::Pinned
@@ -572,12 +614,12 @@ pub(crate) fn resolve_child_versioning(
         .as_ref()
         .map(|info| info.revision_number)
         .unwrap_or_default();
+    // Children inherit a compatible target, including a pending one-time
+    // move (service/history/transfer_queue_active_task_executor.go:1003-1011 @ v1.32.0).
     let pinned_override = parent
         .versioning_override()
-        .and_then(|override_| match override_ {
-            VersioningOverride::Pinned { .. } if override_compatible => Some(override_.clone()),
-            VersioningOverride::Pinned { .. } | VersioningOverride::AutoUpgrade => None,
-        });
+        .filter(|value| override_compatible && value.target().is_some())
+        .cloned();
     let inherited_pinned = (effective_behavior == VersioningBehavior::Pinned && source_compatible)
         .then_some(effective_version.clone())
         .flatten();
@@ -1193,7 +1235,7 @@ where
 
     async fn prepare_continue_as_new_versioning(
         &self,
-        run_key: RunKey,
+        predecessor: &WorkflowState,
         completion_behavior: VersioningBehavior,
         completion_deployment_version: Option<WorkerDeploymentVersionRef>,
         completion_worker_deployment_name: Option<String>,
@@ -1214,17 +1256,12 @@ where
         else {
             return Ok(());
         };
-        let LoadedRun::Existing(predecessor) = self.repo.load_run(run_key).await? else {
-            return Err(anyhow!(
-                "predecessor run not found while preparing continue-as-new"
-            ));
-        };
         // The kernel applies these same concrete fields before processing the
         // command batch. Use an ephemeral clone for runtime-only membership
         // resolution so the pre-resolved successor decision observes that exact
         // ordering without giving this clone any authoritative role.
         let predecessor = state_after_wft_completion_versioning(
-            &predecessor,
+            predecessor,
             completion_behavior,
             completion_deployment_version,
             completion_worker_deployment_name,
@@ -1293,45 +1330,77 @@ where
         Ok(())
     }
 
+    /// Check version refusals before the edge resolves command targets. The
+    /// lane repeats this check because the read cannot fence a later commit.
+    pub async fn preflight_workflow_task_completion(
+        &self,
+        req: &WorkflowTaskCompletedRequest,
+        deployment: CompletionDeployment,
+    ) -> Result<()> {
+        self.validate_workflow_task_token(&req.token).await?;
+        self.load_completion_for_commands(req, deployment).await?;
+        Ok(())
+    }
+
+    async fn load_completion_for_commands(
+        &self,
+        req: &WorkflowTaskCompletedRequest,
+        deployment: CompletionDeployment,
+    ) -> Result<LoadedRun> {
+        let loaded = self.repo.load_run(req.token.run_key).await?;
+        if let Err(error) = validate_completion_version(&loaded, req, deployment) {
+            if speculative_sticky_matches(&loaded, &req.token) {
+                self.clear_speculative_sticky(&req.token).await;
+            }
+            return Err(error);
+        }
+        Ok(loaded)
+    }
+
+    /// A worker discards its cache on error. A speculative task's virtual
+    /// events are absent from full history, so drop affinity even on refusal
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:166-197,1159-1173
+    /// @ v1.32.0). The reset is best effort and cannot replace the refusal.
+    pub(super) async fn clear_speculative_sticky(&self, token: &WorkflowTaskToken) {
+        if let Err(error) = self
+            .submit_admitted(
+                token.run_key,
+                Command::ResetSticky(tokeira_kernel::ResetStickyRequest {
+                    now: self.clock.now(),
+                }),
+                false,
+                None,
+                Some(crate::lane::WorkflowCheck::ResetSpeculativeSticky(
+                    token.clone(),
+                )),
+                None,
+                None,
+            )
+            .await
+        {
+            tracing::warn!(?error, run_key = ?token.run_key, "failed to clear speculative task stickiness");
+        }
+    }
+
     /// Validate a completion page against the stored started task. A valid page
     /// always returns [`crate::WorkflowTaskPageError::Disabled`], leaving the
     /// token usable for a complete, unpaginated reply.
     pub async fn reject_paginated_workflow_task(
         &self,
-        mut req: WorkflowTaskCompletedRequest,
+        req: WorkflowTaskCompletedRequest,
         namespace: &str,
         deployment: CompletionDeployment,
     ) -> Result<std::convert::Infallible> {
-        runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
         self.validate_workflow_task_token(&req.token).await?;
         // This refusal has no commit fence. Read the authoritative image once
         // so a cached task cannot mask a concurrent completion or timeout.
-        let loaded = self.repo.load_run(req.token.run_key).await?;
-        let version_error = match &loaded {
-            LoadedRun::Existing(state) => page_version_error(state, &req, deployment),
-            LoadedRun::Absent => None,
-        };
-        // Only the task match and pause check precede versioning. A page is
-        // incomplete, so none of its commands can be validated in isolation.
-        // Discard the pure transition before claiming update waiters, preparing
-        // successors or submitting anything for commit
-        // (service/history/api/respondworkflowtaskcompleted/api.go:202-283,833-840 @ v1.32.0).
-        req.commands.clear();
-        req.command_sizes.clear();
-        req.command_annotations.clear();
-        req.inline_workflow_task = None;
-        tokeira_kernel::Kernel::apply(&BasicKernel, loaded, Command::WorkflowTaskCompleted(req))
-            .map_err(|reject| {
-                crate::KernelRejected(match reject {
-                    tokeira_kernel::Reject::RunClosed(_) => {
-                        tokeira_kernel::Reject::NoPendingWorkflowTask
-                    }
-                    other => other,
-                })
-            })?;
-        Err(version_error
-            .unwrap_or_else(|| crate::WorkflowTaskPageError::Disabled(namespace.to_owned()))
-            .into())
+        let loaded = self.load_completion_for_commands(&req, deployment).await?;
+        runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
+        if speculative_sticky_matches(&loaded, &req.token) {
+            self.clear_speculative_sticky(&req.token).await;
+        }
+        validate_completion_task(loaded, req)?;
+        Err(crate::WorkflowTaskPageError::Disabled(namespace.to_owned()).into())
     }
 
     /// Record the completion of a workflow task and
@@ -1354,6 +1423,22 @@ where
     pub async fn complete_workflow_task_with_result(
         &self,
         req: WorkflowTaskCompletedRequest,
+    ) -> Result<WorkflowTaskCompletionOutcome> {
+        let deployment = if req.deployment_version.is_some() {
+            CompletionDeployment::VersionedOptions
+        } else {
+            CompletionDeployment::None
+        };
+        self.complete_workflow_task_with_deployment(req, deployment)
+            .await
+    }
+
+    /// Preserve the wire distinction between legacy deployment presence
+    /// and versioned options through the same fenced completion.
+    pub async fn complete_workflow_task_with_deployment(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: CompletionDeployment,
     ) -> Result<WorkflowTaskCompletionOutcome> {
         let inline_requested = req.inline_workflow_task.is_some();
         let inline_identity = req.identity.clone();
@@ -1410,22 +1495,11 @@ where
             })
             .collect();
 
-        // Registry membership is mutable runtime state, so resolve it before
-        // invoking the pure transition. The resulting decision is committed on
-        // the predecessor close event and becomes the sole successor-start
-        // source after crashes (`mutable_state_impl.go:2485-2630 @ v1.31.0`).
-        self.prepare_continue_as_new_versioning(
-            run_key,
-            req.versioning_behavior,
-            req.deployment_version.clone(),
-            req.worker_deployment_name.clone(),
-            &mut req.commands,
-        )
-        .await?;
         // Preparation can fail on storage reads. Leave update waiters registered
         // until every required successor input is ready, so a retry can resolve them.
-        let (retry_continuation, cron_continuation, successor_plan) =
-            self.prepare_completion_successor(run_key, &req).await?;
+        let (retry_continuation, cron_continuation, successor_plan) = self
+            .prepare_completion_successor(run_key, &mut req, deployment)
+            .await?;
         if let Some(inline) = &mut req.inline_workflow_task {
             // Like a poll start, read advice before submission and reuse it on
             // OCC retries. Scope still uses the lane's authoritative run image.
@@ -1456,8 +1530,34 @@ where
             (None, None) => Command::WorkflowTaskCompleted(req),
         };
         let result = self
-            .submit_for_owned_shard_with_successor(run_key, command, successor_plan)
+            .submit_for_owned_shard_with_successor(
+                run_key,
+                command,
+                successor_plan,
+                Some(deployment),
+            )
             .await;
+        // Version refusals precede the task outcome counters and failed-task
+        // handling (service/history/api/respondworkflowtaskcompleted/api.go:221-272,348-355,487-501 @ v1.32.0).
+        let result = match result {
+            Err(error) if error.is::<crate::WorkflowTaskPageError>() => {
+                if let Ok(loaded) = self.repo.load_run(run_key).await
+                    && speculative_sticky_matches(&loaded, &completion_token)
+                {
+                    self.clear_speculative_sticky(&completion_token).await;
+                }
+                return Err(error);
+            }
+            result => result,
+        };
+        // A repeated failure may commit only the release of held callbacks
+        // or return an applied no-op. In both cases the task stays started
+        // and buffered queries must wait for a later reply
+        // (service/history/api/respondworkflowtaskcompleted/api.go:486-515,768-780 @ v1.32.0).
+        let committed_task_failure = |result| {
+            matches!(result, CommitResult::Applied { new_state }
+                if new_state.pending_workflow_task.as_ref().and_then(|task| task.started_event_id).is_none())
+        };
         // v1.31.0's invalid-command contract: the completion is discarded, the
         // WORKFLOW TASK is failed with the command's cause (persisted — unless
         // a transient attempt keeps failing on a non-UnhandledCommand cause,
@@ -1492,7 +1592,7 @@ where
                 None => cause.as_str().to_string(),
             };
             runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
-            if let Err(error) = self
+            let task_failed = self
                 .submit_for_owned_shard(
                     run_key,
                     Command::WorkflowTaskCompletionFailed(
@@ -1514,14 +1614,16 @@ where
                     ),
                 )
                 .await
-            {
-                tracing::warn!(
-                    ?error,
-                    run_key = ?run_key,
-                    "failed to persist WFT failure for invalid command"
-                );
-            }
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        ?error,
+                        ?run_key,
+                        "failed to persist WFT failure for invalid command"
+                    )
+                })
+                .is_ok_and(committed_task_failure);
             return Err(crate::errors::InvalidWorkflowCommand {
+                task_failed,
                 message: wire_message,
             }
             .into());
@@ -1551,7 +1653,7 @@ where
             // workflow_task_completed_handler.go:1502-1510 @ v1.31.0).
             let persisted_message = format!("{}: {}", cause.as_str(), message);
             runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
-            if let Err(error) = self
+            let task_failed = self
                 .submit_for_owned_shard(
                     run_key,
                     Command::WorkflowTaskCompletionFailed(
@@ -1573,17 +1675,26 @@ where
                     ),
                 )
                 .await
-            {
-                tracing::warn!(
-                    ?error,
-                    run_key = ?run_key,
-                    "failed to persist WFT failure for bad update message"
-                );
-            }
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        ?error,
+                        ?run_key,
+                        "failed to persist WFT failure for bad update message"
+                    )
+                })
+                .is_ok_and(committed_task_failure);
             if not_found {
-                return Err(crate::errors::UpdateMessageNotFound { message }.into());
+                return Err(crate::errors::UpdateMessageNotFound {
+                    message,
+                    task_failed,
+                }
+                .into());
             }
-            return Err(crate::errors::InvalidWorkflowCommand { message }.into());
+            return Err(crate::errors::InvalidWorkflowCommand {
+                message,
+                task_failed,
+            }
+            .into());
         }
         match &result {
             Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => {
@@ -1729,7 +1840,8 @@ where
     async fn prepare_completion_successor(
         &self,
         run_key: RunKey,
-        req: &WorkflowTaskCompletedRequest,
+        req: &mut WorkflowTaskCompletedRequest,
+        deployment: CompletionDeployment,
     ) -> Result<(
         Option<RetryContinuation>,
         Option<CronContinuation>,
@@ -1758,11 +1870,22 @@ where
         ) {
             return Ok((None, None, None));
         }
-        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
+        // A failed registry or history read for a command cannot mask a
+        // version refusal (service/history/api/respondworkflowtaskcompleted/api.go:221-286 @ v1.32.0).
+        let LoadedRun::Existing(state) = self.load_completion_for_commands(req, deployment).await?
+        else {
             return Ok((None, None, None));
         };
         let started = Box::new(load_started_event_inputs(&*self.repo, run_key).await?);
         if matches!(close, Some(WorkflowCommand::ContinueAsNew { .. })) {
+            self.prepare_continue_as_new_versioning(
+                &state,
+                req.versioning_behavior,
+                req.deployment_version.clone(),
+                req.worker_deployment_name.clone(),
+                &mut req.commands,
+            )
+            .await?;
             return Ok((
                 None,
                 None,
@@ -2264,7 +2387,25 @@ fn resolve_start_target(
         }
     }
     let resolved = resolve_workflow_task_target_version(&routing.stored, state);
-    let routing_target = routing_config_target(&routing.stored, &state.workflow_id);
+    // A legacy build has no deployment name. Its start target is the
+    // matched queue's build, independent of the registry's current
+    // version (service/history/workflow/workflow_task_state_machine.go:224-243 @ v1.32.0).
+    let routing_target = if state.assigned_build_id().is_some() {
+        offered
+            .queue
+            .build_id
+            .as_ref()
+            .map(|build| WorkerDeploymentVersionRef {
+                deployment_name: offered
+                    .queue
+                    .deployment
+                    .as_ref()
+                    .map_or_else(String::new, |d| d.0.clone()),
+                build_id: build.0.clone(),
+            })
+    } else {
+        routing_config_target(&routing.stored, &state.workflow_id)
+    };
     let speculative = state.pending_workflow_task.as_ref().is_some_and(|pending| {
         pending.logical_seq == offered.logical_seq
             && pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
@@ -2328,13 +2469,17 @@ pub(crate) fn started_workflow_task(
         attempt: pending.attempt,
         shard_epoch,
     };
-    let queue = QueueKey {
+    let mut queue = QueueKey {
         namespace_id: state.namespace_id,
         task_queue: state.task_queue.clone(),
         task_kind: TaskKind::Workflow,
         deployment: state.deployment.clone(),
         build_id: state.build_id.clone(),
     };
+    if let Some(version) = state.effective_deployment() {
+        queue.deployment = Some(DeploymentId(version.deployment_name.clone()));
+        queue.build_id = Some(BuildId(version.build_id.clone()));
+    }
     Ok(StartedWorkflowTask {
         scheduled_task_queue: state.current_workflow_task_queue().clone(),
         advice: pending.advice.clone(),
@@ -3282,9 +3427,14 @@ pub(crate) mod tests {
         let info = predecessor.versioning_info.as_ref();
         let (effective_behavior, effective_version) =
             match info.and_then(|info| info.versioning_override.as_ref()) {
-                Some(VersioningOverride::Pinned { version }) => {
-                    (VersioningBehavior::Pinned, Some(version.clone()))
-                }
+                Some(VersioningOverride::PinnedUnrecognised { .. }) => (
+                    VersioningBehavior::Pinned,
+                    info.and_then(|info| info.deployment_version.clone()),
+                ),
+                Some(
+                    VersioningOverride::Pinned { version }
+                    | VersioningOverride::OneTime { target: version },
+                ) => (VersioningBehavior::Pinned, Some(version.clone())),
                 Some(VersioningOverride::AutoUpgrade) => (
                     VersioningBehavior::AutoUpgrade,
                     info.and_then(|info| info.deployment_version.clone()),
@@ -3303,7 +3453,7 @@ pub(crate) mod tests {
                         version: version.clone(),
                     })
                 }
-                VersioningOverride::Pinned { .. } | VersioningOverride::AutoUpgrade => None,
+                _ => None,
             });
         let inherited_pinned = (effective_behavior == VersioningBehavior::Pinned
             && initial_behavior == ContinueAsNewVersioningBehavior::Unspecified
@@ -3379,6 +3529,46 @@ pub(crate) mod tests {
             successor.continue_as_new_initial_versioning_behavior,
             ContinueAsNewVersioningBehavior::Unspecified
         );
+    }
+
+    proptest! {
+        // Feature: v132-worker-deployments, Property 2: override inheritance table
+        // Only children can inherit a pending move. No successor inherits an unknown pin.
+        #[test]
+        fn override_inheritance_table(
+            same_queue in any::<bool>(), same_namespace in any::<bool>(), member in any::<bool>(),
+            behavior in 2..i32::MAX,
+        ) {
+            let version = version_ref("d", "b");
+            for value in [
+                VersioningOverride::Pinned { version: version.clone() },
+                VersioningOverride::OneTime { target: version.clone() },
+                VersioningOverride::PinnedUnrecognised { version: version.clone(), behavior },
+                VersioningOverride::AutoUpgrade,
+            ] {
+                let mut parent = open_state("parent".into(), None);
+                parent.set_versioning_override(Some(value.clone()));
+                let queue = if same_queue {
+                    parent.task_queue.clone()
+                } else {
+                    TaskQueueName("other".into())
+                };
+                let compatible = same_queue || member;
+                let pin = matches!(value, VersioningOverride::Pinned { .. });
+                let movement = matches!(value, VersioningOverride::OneTime { .. });
+                let inherited = |info: Option<WorkflowVersioningInfo>| info.and_then(|i| i.versioning_override);
+                let child = resolve_child_versioning(&parent, &queue, same_namespace, member, member);
+                prop_assert_eq!(
+                    inherited(child),
+                    (same_namespace && compatible && (pin || movement)).then(|| value.clone())
+                );
+                let next = resolve_continue_as_new_versioning(
+                    &parent, &queue, ContinueAsNewVersioningBehavior::Unspecified, member, member,
+                );
+                prop_assert_eq!(inherited(next), (pin && compatible).then(|| value.clone()));
+                prop_assert_eq!(inherited(retry_successor_versioning_info(&parent, None)), pin.then_some(value));
+            }
+        }
     }
 
     #[test]

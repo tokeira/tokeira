@@ -374,7 +374,7 @@ impl SubmitReservation {
         command: Command,
         reserve_poller: bool,
     ) -> Result<CommitResult> {
-        self.submit_checked_start(command, reserve_poller, None, None)
+        self.submit_checked(command, reserve_poller, None, None)
             .await
     }
 
@@ -400,18 +400,18 @@ impl SubmitReservation {
         Ok((result, replacement_rx.await?))
     }
 
-    /// Carry owner validation with a start while preserving ordinary lane admission.
-    pub(crate) async fn submit_checked_start(
+    /// Keep run-dependent checks inside the retry loop under ordinary lane admission.
+    pub(crate) async fn submit_checked(
         self,
         command: Command,
         reserve_poller: bool,
-        check: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+        check: Option<WorkflowCheck>,
         outbound: Option<OutboundSubmission>,
     ) -> Result<CommitResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, self.run_key, command, reply_tx);
         message.reserve_poller = reserve_poller;
-        message.workflow_start = check;
+        message.workflow_check = check;
         message.outbound = outbound;
         self.enqueue(LaneItem::Command(message));
         reply_rx.await?
@@ -573,8 +573,22 @@ impl LaneHandle {
         command: Command,
         successor_plan: Option<SuccessorPlan>,
     ) -> Result<CommitResult> {
+        self.submit_with_completion_check(run_key, command, successor_plan, None)
+            .await
+    }
+
+    /// Retain the original wire deployment form across retries. A legacy
+    /// deployment and versioned options can translate to the same version.
+    pub(crate) async fn submit_with_completion_check(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        successor_plan: Option<SuccessorPlan>,
+        deployment: Option<crate::CompletionDeployment>,
+    ) -> Result<CommitResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, run_key, command, reply_tx);
+        message.workflow_check = deployment.map(WorkflowCheck::Completion);
         message.successor_plan = successor_plan;
         self.send(message, reply_rx).await
     }
@@ -713,7 +727,64 @@ struct LaneMessage {
     outbound: Option<OutboundSubmission>,
     observed: Option<ObservedSubmission>,
     activity_check: Option<ActivityCheck>,
-    workflow_start: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+    workflow_check: Option<WorkflowCheck>,
+}
+
+/// Per-attempt workflow inputs that depend on the loaded run and never
+/// belong in a stored command or event.
+pub(crate) enum WorkflowCheck {
+    /// Recheck the prepared worker routing decision.
+    Start(Box<crate::runtime::workflow_task::WorkflowStartCheck>),
+    /// Recheck the worker before applying its commands or publishing any effects.
+    Completion(crate::CompletionDeployment),
+    /// A late refusal must never clear a successor's sticky cache.
+    ResetSpeculativeSticky(tokeira_types::WorkflowTaskToken),
+    /// Bind the registry answer to the run image used for inference.
+    ImpliedPin(tokeira_types::TransitionSeq),
+}
+
+/// Retry outside the lane so the new run image gets its own membership check.
+#[derive(Debug, thiserror::Error)]
+#[error("workflow changed during implied pin validation")]
+pub(crate) struct StaleImpliedPin;
+
+fn completion_request(command: &Command) -> Option<&tokeira_kernel::WorkflowTaskCompletedRequest> {
+    match command {
+        Command::WorkflowTaskCompleted(request)
+        | Command::WorkflowTaskCompletedWithRetry { request, .. }
+        | Command::WorkflowTaskCompletedWithCron { request, .. } => Some(request),
+        _ => None,
+    }
+}
+
+impl WorkflowCheck {
+    fn validate(&self, loaded: &LoadedRun, command: &Command) -> Result<()> {
+        match self {
+            Self::Start(check) => check.validate(loaded),
+            Self::Completion(deployment) => {
+                let req = completion_request(command)
+                    .expect("a completion check accompanies a completion");
+                crate::runtime::workflow_task::validate_completion_version(loaded, req, *deployment)
+            }
+            Self::ResetSpeculativeSticky(token) => {
+                if !crate::runtime::workflow_task::speculative_sticky_matches(loaded, token) {
+                    return Err(
+                        KernelRejected(tokeira_kernel::Reject::WorkflowTaskTokenMismatch).into(),
+                    );
+                }
+                Ok(())
+            }
+            Self::ImpliedPin(seq) => {
+                // Every attempt, including a reload after an OCC conflict,
+                // must still name the image that supplied the checked pin.
+                // The commit fences a writer racing this comparison.
+                if !matches!(loaded, LoadedRun::Existing(state) if state.transition_seq == *seq) {
+                    return Err(StaleImpliedPin.into());
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// What an activity resolution claims about its activity. The lane checks the
@@ -753,7 +824,7 @@ impl LaneMessage {
             outbound: None,
             observed: None,
             activity_check: None,
-            workflow_start: None,
+            workflow_check: None,
         }
     }
 }
@@ -1640,7 +1711,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                 message.outbound.as_ref(),
                 message.observed.as_ref(),
                 message.activity_check.as_ref(),
-                message.workflow_start.as_ref(),
+                message.workflow_check.as_ref(),
                 &mut successor_effect,
                 config.max_occ_retries,
                 cache,
@@ -1981,10 +2052,10 @@ async fn run_activation_with_cache<K, R, P, C>(
                         update_registry.commit_workflow_task(
                             new_state,
                             &committed_command,
-                            message
-                                .workflow_start
-                                .as_ref()
-                                .map(|check| check.updates.as_slice()),
+                            match &message.workflow_check {
+                                Some(WorkflowCheck::Start(check)) => Some(check.updates.as_slice()),
+                                _ => None,
+                            },
                             heartbeat_timed_out,
                         );
                         if new_state.closed_at.is_some() {
@@ -2348,7 +2419,7 @@ async fn handle_message_with_successor<K, R, C>(
     outbound: Option<&OutboundSubmission>,
     observed: Option<&ObservedSubmission>,
     activity_check: Option<&ActivityCheck>,
-    workflow_start: Option<&crate::runtime::workflow_task::WorkflowStartCheck>,
+    workflow_check: Option<&WorkflowCheck>,
     successor_effect: &mut Option<SuccessorEffect>,
     max_retries: u32,
     cache: &mut C,
@@ -2378,7 +2449,7 @@ where
         outbound,
         observed,
         activity_check,
-        workflow_start,
+        workflow_check,
         successor_effect,
         max_retries,
         cache,
@@ -2650,7 +2721,7 @@ async fn handle_message_with_replacement<K, R, C>(
     outbound: Option<&OutboundSubmission>,
     observed: Option<&ObservedSubmission>,
     activity_check: Option<&ActivityCheck>,
-    workflow_start: Option<&crate::runtime::workflow_task::WorkflowStartCheck>,
+    workflow_check: Option<&WorkflowCheck>,
     successor_effect: &mut Option<SuccessorEffect>,
     max_retries: u32,
     cache: &mut C,
@@ -2822,13 +2893,15 @@ where
             cache.insert(run_key, loaded.clone());
             check.validate(&loaded)?;
         }
-        if let Some(check) = workflow_start {
-            // Re-derive decisions synchronously from this image, including after
-            // an OCC reload. Preparation never overwrites fresher lane state.
-            if let Err(error) = check.validate(&loaded) {
-                cache.evict(run_key);
-                return Err(error);
+        let command = &command;
+        if let Some(check) = workflow_check
+            && let Err(error) = check.validate(&loaded, command)
+        {
+            cache.evict(run_key);
+            if cached && !matches!(check, WorkflowCheck::Start(_)) {
+                continue;
             }
+            return Err(error);
         }
         let processing_span = tracing::Span::current();
         processing_span.record("tokeira.shard_id", execution_home_bundle.0);
@@ -2840,11 +2913,11 @@ where
         let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
         let had_nexus =
             matches!(&loaded, LoadedRun::Existing(run) if !run.pending_nexus_operations.is_empty());
-        let nexus_metric = runtime_metrics::NexusOperationMetric::for_attempt(&loaded, &command);
+        let nexus_metric = runtime_metrics::NexusOperationMetric::for_attempt(&loaded, command);
         let mut transition = match apply_attempt(
             kernel,
             loaded,
-            &command,
+            command,
             update_registry,
             run_key,
             &transition_span,
@@ -2863,13 +2936,8 @@ where
         };
         // The backlinks join the transition before its fenced commit: they are
         // part of the run's image, never a side map.
-        crate::signal_backlinks::record(
-            repo,
-            backlink_previous.as_ref(),
-            &command,
-            &mut transition,
-        )
-        .await?;
+        crate::signal_backlinks::record(repo, backlink_previous.as_ref(), command, &mut transition)
+            .await?;
         // The store checks the commit's growth against these limits and writes
         // nothing of a commit over one (`run-growth-limits`).
         transition.growth_limits = Some(crate::run_growth::run_growth_limits());
@@ -2887,6 +2955,12 @@ where
             transition.next_state.transition_seq.0 as i64,
         );
         if transition.is_noop() && outbound.is_none() && observed.is_none() {
+            // A no-op has no commit fence. Verify an inferred version on a
+            // fresh image before returning success for an unchanged pin.
+            if cached && matches!(workflow_check, Some(WorkflowCheck::ImpliedPin(_))) {
+                cache.evict(run_key);
+                continue;
+            }
             // A state-equivalent options update is linearized by this lane
             // load/apply turn but has no durable write set. Temporal returns
             // `Noop=true` without persisting mutable state in the equivalent
@@ -2897,7 +2971,7 @@ where
                 new_state: transition.next_state,
             }));
         }
-        let effects = commit_effects(&transition, &command, nexus_metric, had_nexus);
+        let effects = commit_effects(&transition, command, nexus_metric, had_nexus);
 
         let successor_start = if replacement.is_none() && outbound.is_none() {
             boxed_successor_start(&transition, successor_plan, successor_now)?
@@ -3033,9 +3107,9 @@ where
                 }
                 runtime_metrics::record_transition_committed(
                     &new_state.namespace_id.0.to_string(),
-                    command_type_name(&command),
+                    command_type_name(command),
                 );
-                runtime_metrics::record_commands_processed(command_type_name(&command));
+                runtime_metrics::record_commands_processed(command_type_name(command));
                 for event in &effects.history_events {
                     runtime_metrics::record_events_emitted(history_event_type_name(event), 1);
                 }
@@ -3221,13 +3295,24 @@ where
     if request.reserved_poller_identity.is_some() {
         return None;
     }
-    let queue = QueueKey {
+    let mut queue = QueueKey {
         namespace_id: request.namespace_id,
         task_queue: request.task_queue.clone(),
         task_kind: TaskKind::Workflow,
         deployment: request.deployment.clone(),
         build_id: request.build_id.clone(),
     };
+    // A parked poll bypasses publication. Give it the same pending target
+    // without making that target a permanent start coordinate
+    // (service/history/workflow/util.go:191-193 @ v1.32.0).
+    if let Some(target) = request
+        .versioning_override
+        .as_ref()
+        .and_then(|value| value.target())
+    {
+        queue.deployment = Some(tokeira_types::DeploymentId(target.deployment_name.clone()));
+        queue.build_id = Some(tokeira_types::BuildId(target.build_id.clone()));
+    }
     let reserved = publisher.reserve_start_poller(&queue).await?;
     request.reserved_poller_identity = Some(reserved.worker_identity().clone());
     Some(reserved)
@@ -6733,6 +6818,44 @@ mod tests {
         assert!(!publishes_workflow_task(
             &publisher.snapshot().await.publishes
         ));
+    }
+
+    #[tokio::test]
+    async fn one_time_start_reserves_only_the_target_poll() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let mut request = crate::runtime::tests::sample_start_request(None, None);
+        request.versioning_override = Some(tokeira_kernel::VersioningOverride::OneTime {
+            target: tokeira_kernel::WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: "b1".into(),
+            },
+        });
+        let queue = QueueKey {
+            deployment: Some(tokeira_types::DeploymentId("d".into())),
+            build_id: Some(tokeira_types::BuildId("b1".into())),
+            ..start_queue(&request)
+        };
+        let poll = parked_workflow_poll(&broker, &queue, &WorkerIdentity("worker".into())).await;
+        let publisher = MockPublisher::new().with_broker(broker);
+        let (message, reply) = reserving_start_message(&request);
+        let repo = MockRepo::new(LoadedRun::Absent, vec![CommitBehavior::Applied]);
+        run_start_activation(&publisher, &repo, &test_shard_owner(), message).await;
+        let Ok(CommitResult::Applied { new_state }) = reply.await.unwrap() else {
+            panic!("start")
+        };
+        assert!(
+            new_state
+                .pending_workflow_task
+                .unwrap()
+                .started_event_id
+                .is_some()
+        );
+        assert_eq!((new_state.deployment, new_state.build_id), (None, None));
+        let Some(crate::broker::WorkflowPollResult::Started(task)) = poll.await.unwrap().unwrap()
+        else {
+            panic!("missing task")
+        };
+        assert_eq!(task.origin.build_id.0, "b1");
     }
 
     // Feature: reserved-poll-handoff, Property 3. The lane hands the task over

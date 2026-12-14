@@ -5004,6 +5004,38 @@ mod tests {
     }
 
     #[test]
+    fn pending_move_projects_like_a_pin_until_consumed() {
+        let mut state = sample_state(RunKey::new());
+        let target = WorkerDeploymentVersionRef {
+            deployment_name: "next".into(),
+            build_id: "v2".into(),
+        };
+        state.set_versioning_override(Some(VersioningOverride::Pinned {
+            version: target.clone(),
+        }));
+        let pinned = prepare_workflow_projection(&state, 0).unwrap();
+        state.set_versioning_override(Some(VersioningOverride::OneTime {
+            target: target.clone(),
+        }));
+        let pending = prepare_workflow_projection(&state, 0).unwrap();
+        assert_eq!(pending.search_attributes, pinned.search_attributes);
+        state.apply_wft_versioning(
+            tokeira_kernel::VersioningBehavior::AutoUpgrade,
+            Some(target),
+            Some("next".into()),
+        );
+        let consumed = prepare_workflow_projection(&state, 0).unwrap();
+        assert_eq!(
+            consumed
+                .search_attributes
+                .0
+                .get("TemporalWorkflowVersioningBehavior"),
+            Some(&SearchAttrValue::Keyword("AutoUpgrade".into()))
+        );
+        assert!(!consumed.search_attributes.0.contains_key("BuildIds"));
+    }
+
+    #[test]
     fn projection_derives_pinned_worker_deployment_search_attributes() {
         let run_key = RunKey::new();
         let mut state = sample_state(run_key);

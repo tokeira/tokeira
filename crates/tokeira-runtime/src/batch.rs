@@ -144,9 +144,9 @@ pub struct BatchPostResetOverride {
     pub checks_membership: bool,
 }
 
-/// The faults one workflow's options update raises for a batch's options and
-/// mask, each kept where that update checks it. Every field holds the whole
-/// text the update answers with `INVALID_ARGUMENT`.
+/// Checks held until each batch item runs. The queue and implied version
+/// can differ between workflows even when the mask selects only priority
+/// (service/worker/batcher/activities.go:780-791 @ v1.32.0).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchOptionsFaults {
     /// A fault the frontend raises before it looks up the workflow: a mask
@@ -156,15 +156,23 @@ pub struct BatchOptionsFaults {
     /// The requested override's own fault, which history raises once it has
     /// found the workflow open.
     pub versioning_override: Option<String>,
-    /// The merge's fault, raised last: the two deprecated override fields
-    /// named apart.
+    /// The version checked even if the mask leaves the override alone.
+    pub membership: Option<tokeira_kernel::WorkerDeploymentVersionRef>,
+    /// A missing pin version depends on the individual run, even when
+    /// the mask names only priority.
+    pub implied_pinned: Option<i32>,
+    /// The merge fault follows the run-dependent checks.
     pub merge: Option<String>,
 }
 
 impl BatchOptionsFaults {
-    /// Whether the update can apply these options at all.
+    /// An empty check set permits a no-op without further validation.
     pub fn is_empty(&self) -> bool {
-        self.request.is_none() && self.versioning_override.is_none() && self.merge.is_none()
+        self.request.is_none()
+            && self.versioning_override.is_none()
+            && self.merge.is_none()
+            && self.implied_pinned.is_none()
+            && self.membership.is_none()
     }
 }
 

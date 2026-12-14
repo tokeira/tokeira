@@ -90,7 +90,10 @@ test task. Corpus checkpoints run the named suites on
       empty (0 / 0 / 0 each). The registry excludes 13, 10 and 12 tests
       respectively (Ledger rows 11.52, 12.58 and 13.59).
 
-- [ ] 2. Group B — completion pagination, capabilities, worker config
+- [x] 2. Group B — completion pagination, capabilities, worker config
+  - DONE. The completion, namespace capability and worker config tests passed.
+    Each of three corpus runs had two passes, no failures and six skips
+    across the three suites.
   - [x] 2.1 Carry `paginated` from the edge to the runtime
     - Set it from `intermediate_page || page_number > 0` on the edge request.
     - _Requirements: 6.1, 6.4_
@@ -134,13 +137,22 @@ test task. Corpus checkpoints run the named suites on
     - DONE. The classification ledger pins every key without an override.
       The field list covers the checks before the poll refusal, the start and
       options refusals and external references. It omits the three handled fields.
-  - [ ] 2.7 Checkpoint: bar green; `TestWorkflowCompletionPaginationTestSuite/TestPaginationDisabledRejected`
+  - [x] 2.7 Checkpoint: bar green; `TestWorkflowCompletionPaginationTestSuite/TestPaginationDisabledRejected`
     passes; the pagination and worker-command Registry_Skips are recorded; three clean
     runs each of `TestWorkflowCompletionPaginationTestSuite`, `TestWorkerCommandsTaskSuite`
     and `TestDispatchCancelToWorkerWithEagerActivity`; Ledger rows added.
     - _Requirements: 11.1, 11.2, 11.5_
+    - DONE. The bar passed. In all three runs, `TestPaginationDisabledRejected`
+      and `TestBufferLimits` passed (2 / 0 / 6). The fork registry cites a reason
+      for each of nine pagination entries. Six tests skipped and three
+      `TestBufferLimits` subtests never started. Seven worker command entries
+      and one eager activity entry cite the disabled cancellation command.
+      Neither suite ran a test (0 / 0 / 0 each). See Ledger rows 11.49–11.51.
 
-- [ ] 3. Group C — event-group markers and the external-storage cause
+- [x] 3. Group C — event-group markers and the external-storage cause
+  - DONE. History reads returned the timer's markers and metadata and both
+    reported failure causes (38 and 7). The storage tests passed for all
+    three history formats.
   - [x] 3.1 Kernel marker type and envelope fields
     - `EventGroupMarker`, `HistoryEvent.event_group_markers` and
       `HistoryEvent.user_metadata` (appended last), and
@@ -200,12 +212,17 @@ test task. Corpus checkpoints run the named suites on
     - DONE. `grpc_roundtrip_command_annotations_and_failure_causes` covers the
       timer and both causes. `command_history_reaches_every_reader` also covers
       reverse history, worker polls, unknown causes and termination.
-  - [ ] 3.9 Checkpoint: bar green; three clean runs each of `TestTimeSkippingTestSuite`,
+  - [x] 3.9 Checkpoint: bar green; three clean runs each of `TestTimeSkippingTestSuite`,
     `TestTimeSkippingFastForwardFunctionalSuite`, `TestTimeSkippingPropagationTestSuite`,
     `TestWorkflowCompletionPaginationTestSuite`, `TestWorkerCommandsTaskSuite` and
     `TestDispatchCancelToWorkerWithEagerActivity` stay at their Group A and Group B
     outcomes; Ledger rows confirmed.
     - _Requirements: 11.5_
+    - DONE. Formatting, Clippy, `cargo check`, doctests and rustdoc passed.
+      Nextest passed 5,914 tests and skipped 11. All six Ledger rows matched
+      in three runs apiece. The time-skipping suites gave 1 / 0 / 0, 0 / 0 / 0
+      and 0 / 0 / 0. Pagination gave 2 / 0 / 6 and neither worker command
+      suite ran a test (0 / 0 / 0 each).
 
 - [x] 4. Admit the poll, batch start and Update-with-Start
   - [x] 4.1 Authorize each method and check namespace state before handler validation.

@@ -247,6 +247,37 @@ impl DsqlStore {
         Self::from_director(director, StoreFoundationConfig::from(config)).await
     }
 
+    /// [`Self::from_database_url_holding_for_tests`] on the ledger an
+    /// embedded engine uses: its items in memory, and the cluster's own
+    /// connection limit read through Service Quotas in `region` with the
+    /// default credentials. `most` may then reach past the small limit every
+    /// other test store reads, for a test of a large node.
+    #[cfg(feature = "dsql-integration")]
+    pub async fn from_database_url_with_quota_for_tests(
+        url: impl Into<String>,
+        config: config::DsqlPoolConfig,
+        most: usize,
+        region: &str,
+    ) -> anyhow::Result<Self> {
+        config.validate()?;
+        let url = url.into();
+        let endpoint = url
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .get_host()
+            .to_owned();
+        let factory = Arc::new(connection_factory::DatabaseUrlConnectionFactory::new(url));
+        let ledger = ledger::Ledger::in_memory(&endpoint, region).await;
+        let reservoir = reservoir::Reservoir::start_on_ledger_for_tests(
+            config.reservoir.clone(),
+            factory,
+            ledger,
+            most,
+        )
+        .await?;
+        let director = connection::DsqlConnectionDirector::start(reservoir)?;
+        Self::from_director(director, StoreFoundationConfig::from(config)).await
+    }
+
     /// Construct an embedded DSQL foundation from a database URL for tests.
     ///
     /// The embedded counterpart of [`Self::from_database_url_for_tests`]: no

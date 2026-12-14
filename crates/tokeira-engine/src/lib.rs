@@ -26,7 +26,7 @@ use std::{
     convert::Infallible,
     future::Future,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -5473,82 +5473,46 @@ where
         }
     }
 
+    let owner = node_id.to_string();
+    let outcomes = tokeira_runtime::bounded::run_bounded(
+        0..shard_count,
+        SHARDS_RECOVERED_AT_ONCE,
+        |shard_index| {
+            self_assign_dsql_shard(
+                runtime,
+                lease_repository,
+                shard_index,
+                &owner,
+                node_endpoint,
+                require_all,
+            )
+        },
+    )
+    .await;
     let mut acquired = Vec::new();
     let mut recovered = SweepResult::default();
-    let owner = node_id.to_string();
-    for shard_index in 0..shard_count {
-        let shard_id = ShardId(shard_index);
-        match lease_repository
-            .try_acquire_bundle(shard_id, owner.clone(), node_endpoint.as_authority())
-            .await
-        {
-            Ok(LeaseOutcome::Acquired { epoch } | LeaseOutcome::Renewed { epoch }) => {
-                // Being the only owner removes the need for a lease renewer,
-                // not for recovery: the previous process's offered workflow
-                // tasks and timeout tracking ended with it, so the shard is
-                // swept before it admits anything (runtime-sweeper-recovery
-                // Requirement 11.6).
-                match runtime.recover_self_assigned_shard(shard_id, epoch).await {
-                    Ok(swept) => {
-                        recovered.workflow_tasks_republished += swept.workflow_tasks_republished;
-                        recovered.activity_tasks_republished += swept.activity_tasks_republished;
-                        recovered.due_timers_injected += swept.due_timers_injected;
-                        recovered.activity_tracking_entries_reconstructed +=
-                            swept.activity_tracking_entries_reconstructed;
-                        acquired.push(SelfAssignedShardLease {
-                            shard_id,
-                            owner: owner.clone(),
-                            epoch,
-                        });
-                    }
-                    Err(error) => {
-                        // The runtime has dropped the shard; release its lease.
-                        let _ = lease_repository
-                            .relinquish_bundle(shard_id, owner.clone(), epoch)
-                            .await;
-                        if require_all {
-                            rollback_self_assigned_shards(runtime, lease_repository, &acquired)
-                                .await;
-                            return Err(error).context(format!(
-                                "failed to recover embedded DSQL shard {shard_index}"
-                            ));
-                        }
-                        tracing::warn!(
-                            shard_index,
-                            ?error,
-                            "failed to recover self-assigned shard; leaving it unowned"
-                        );
-                    }
-                }
+    let mut failure = None;
+    for outcome in outcomes {
+        match outcome {
+            Ok(Some((lease, swept))) => {
+                recovered.workflow_tasks_republished += swept.workflow_tasks_republished;
+                recovered.activity_tasks_republished += swept.activity_tasks_republished;
+                recovered.due_timers_injected += swept.due_timers_injected;
+                recovered.activity_tracking_entries_reconstructed +=
+                    swept.activity_tracking_entries_reconstructed;
+                acquired.push(lease);
             }
-            Ok(LeaseOutcome::Rejected {
-                current_owner,
-                current_epoch,
-            }) => {
-                if require_all {
-                    rollback_self_assigned_shards(runtime, lease_repository, &acquired).await;
-                    return Err(anyhow!(
-                        "embedded DSQL shard {shard_index} is held by owner {current_owner} at epoch {}",
-                        current_epoch.0
-                    ));
-                }
-                tracing::warn!(
-                    shard_index,
-                    %current_owner,
-                    current_epoch = current_epoch.0,
-                    "failed to self-assign shard: lease is held by another owner"
-                );
-            }
+            Ok(None) => {}
             Err(error) => {
-                if require_all {
-                    rollback_self_assigned_shards(runtime, lease_repository, &acquired).await;
-                    return Err(error).context(format!(
-                        "failed to self-assign embedded DSQL shard {shard_index}"
-                    ));
-                }
-                tracing::warn!(shard_index, ?error, "failed to self-assign shard");
+                failure.get_or_insert(error);
             }
         }
+    }
+    // Only `require_all` fails a shard. The shards still recovering when one
+    // failed finished first, so every lease taken is in `acquired`.
+    if let Some(error) = failure {
+        rollback_self_assigned_shards(runtime, lease_repository, &acquired).await;
+        return Err(error);
     }
     info!(
         acquired = acquired.len(),
@@ -5560,6 +5524,102 @@ where
         "self-assigned and recovered DSQL shards (no controller)"
     );
     Ok(acquired)
+}
+
+/// Shards a node without a placement controller recovers at once at boot.
+///
+/// A Temporal history host likewise acquires its shards several at a time,
+/// ten by default (`acquireShards`, `service/history/shard/controller_impl.go`,
+/// and `history.acquireShardConcurrency` in `common/dynamicconfig/constants.go`,
+/// both @ v1.31.0). Each shard's lease, writer barrier and sweep are its own,
+/// so the order shards recover in changes nothing. The bound keeps what a boot
+/// holds at once to ten shards' pages of decoded runs and the repairs they
+/// start; class admission then paces those repairs to the node's connections.
+const SHARDS_RECOVERED_AT_ONCE: NonZeroUsize =
+    NonZeroUsize::new(10).expect("a boot recovers shards");
+
+/// Take one shard's lease and recover it, returning its lease and what its
+/// sweep rebuilt, or `None` when the shard is left unowned. With
+/// `require_all`, a shard that cannot be taken and recovered is an error
+/// instead; the caller then rolls back every shard taken.
+async fn self_assign_dsql_shard<R>(
+    runtime: &TokeiraRuntime<R>,
+    lease_repository: &R,
+    shard_index: u32,
+    owner: &str,
+    node_endpoint: &NodeEndpoint,
+    require_all: bool,
+) -> Result<Option<(SelfAssignedShardLease, SweepResult)>>
+where
+    R: LeaseRepository + RunRepository + 'static,
+{
+    let shard_id = ShardId(shard_index);
+    match lease_repository
+        .try_acquire_bundle(shard_id, owner.to_owned(), node_endpoint.as_authority())
+        .await
+    {
+        Ok(LeaseOutcome::Acquired { epoch } | LeaseOutcome::Renewed { epoch }) => {
+            // Being the only owner removes the need for a lease renewer,
+            // not for recovery: the previous process's offered workflow
+            // tasks and timeout tracking ended with it, so the shard is
+            // swept before it admits anything (runtime-sweeper-recovery
+            // Requirement 11.6).
+            match runtime.recover_self_assigned_shard(shard_id, epoch).await {
+                Ok(swept) => Ok(Some((
+                    SelfAssignedShardLease {
+                        shard_id,
+                        owner: owner.to_owned(),
+                        epoch,
+                    },
+                    swept,
+                ))),
+                Err(error) => {
+                    // The runtime has dropped the shard; release its lease.
+                    let _ = lease_repository
+                        .relinquish_bundle(shard_id, owner.to_owned(), epoch)
+                        .await;
+                    if require_all {
+                        return Err(error).context(format!(
+                            "failed to recover embedded DSQL shard {shard_index}"
+                        ));
+                    }
+                    tracing::warn!(
+                        shard_index,
+                        ?error,
+                        "failed to recover self-assigned shard; leaving it unowned"
+                    );
+                    Ok(None)
+                }
+            }
+        }
+        Ok(LeaseOutcome::Rejected {
+            current_owner,
+            current_epoch,
+        }) => {
+            if require_all {
+                return Err(anyhow!(
+                    "embedded DSQL shard {shard_index} is held by owner {current_owner} at epoch {}",
+                    current_epoch.0
+                ));
+            }
+            tracing::warn!(
+                shard_index,
+                %current_owner,
+                current_epoch = current_epoch.0,
+                "failed to self-assign shard: lease is held by another owner"
+            );
+            Ok(None)
+        }
+        Err(error) => {
+            if require_all {
+                return Err(error).context(format!(
+                    "failed to self-assign embedded DSQL shard {shard_index}"
+                ));
+            }
+            tracing::warn!(shard_index, ?error, "failed to self-assign shard");
+            Ok(None)
+        }
+    }
 }
 
 async fn rollback_self_assigned_shards<R>(
@@ -7489,6 +7549,33 @@ mod tests {
         offered.sort();
         started.sort();
         assert_eq!(offered, started);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn self_assigned_boot_recovers_more_shards_than_it_runs_at_once() -> Result<()> {
+        let shard_count = u32::try_from(SHARDS_RECOVERED_AT_ONCE.get() * 2 + 3)?;
+        let store = Arc::new(InMemoryStore::with_shard_count(shard_count));
+        let runtime = self_assigning_runtime(Arc::clone(&store), shard_count);
+        let leases = self_assign_dsql_shards(
+            runtime.as_ref(),
+            store.as_ref(),
+            shard_count,
+            &IncarnationId::new(),
+            &NodeEndpoint {
+                host: "127.0.0.1".to_owned(),
+                port: 7233,
+            },
+            true,
+        )
+        .await?;
+        let mut leased: Vec<_> = leases.iter().map(|lease| lease.shard_id).collect();
+        leased.sort();
+        let mut active = runtime.active_shards();
+        active.sort();
+        let every: Vec<_> = (0..shard_count).map(ShardId).collect();
+        assert_eq!(leased, every);
+        assert_eq!(active, every);
         Ok(())
     }
 

@@ -28,7 +28,7 @@
 //! not establish a durable fence: every repair transaction separately validates
 //! the original acquisition's owner and epoch, including across OCC retries.
 
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use anyhow::{Context, Result, anyhow};
 #[cfg(test)]
@@ -78,9 +78,48 @@ pub struct SweepResult {
     pub expired_sticky_claims_cleared: usize,
 }
 
+impl SweepResult {
+    /// Add another part of the sweep's counts to these. Every field is named,
+    /// so a new counter cannot be left out of the sum.
+    fn absorb(&mut self, other: Self) {
+        let Self {
+            workflow_tasks_republished,
+            activity_tasks_republished,
+            due_timers_injected,
+            stale_timer_rows_deleted,
+            workflow_timeout_entries_reconstructed,
+            wft_timeout_entries_reconstructed,
+            activity_tracking_entries_reconstructed,
+            nexus_timeout_entries_reconstructed,
+            completion_callback_entries_reconstructed,
+            expired_sticky_claims_cleared,
+        } = other;
+        self.workflow_tasks_republished += workflow_tasks_republished;
+        self.activity_tasks_republished += activity_tasks_republished;
+        self.due_timers_injected += due_timers_injected;
+        self.stale_timer_rows_deleted += stale_timer_rows_deleted;
+        self.workflow_timeout_entries_reconstructed += workflow_timeout_entries_reconstructed;
+        self.wft_timeout_entries_reconstructed += wft_timeout_entries_reconstructed;
+        self.activity_tracking_entries_reconstructed += activity_tracking_entries_reconstructed;
+        self.nexus_timeout_entries_reconstructed += nexus_timeout_entries_reconstructed;
+        self.completion_callback_entries_reconstructed += completion_callback_entries_reconstructed;
+        self.expired_sticky_claims_cleared += expired_sticky_claims_cleared;
+    }
+}
+
 /// Runs the sweep decodes per page of recovery candidates; it holds one page
 /// of states at a time.
 pub(crate) const RECOVERY_PAGE: usize = 100;
+
+/// Runs the sweep repairs at once: a whole page of candidates, or a whole page
+/// of either home walk, which is smaller. The page is already read and held,
+/// so repairing all of it together holds nothing more. Each repair is its own
+/// one-run transaction on rows no other run's repair writes, and its fence
+/// read takes the lease row `FOR KEY SHARE`, which concurrent readers share,
+/// so the repairs do not conflict with one another. Their connections come
+/// through class admission's `maintenance` class, which waits behind commits
+/// whenever the node's connections run short.
+const REPAIRS_AT_ONCE: NonZeroUsize = NonZeroUsize::new(RECOVERY_PAGE).expect("a page holds runs");
 
 /// Rows the sweep reads per page of due timers. A timer row is a few dozen
 /// bytes.
@@ -277,126 +316,136 @@ where
             .list_recovery_candidates_for_shard(shard_id, cursor.as_ref(), RECOVERY_PAGE)
             .await?;
         repair.validate()?;
-        for state in &page.states {
-            repair.repair(repo, state.run_key).await?;
-            let entries = recovery_entries(state);
-            if let Some(task) = entries.dispatchable_workflow_task {
-                // Recovery republishes the same derived envelope as the hot
-                // path. The fresh broker has no poller observations, so it
-                // safely selects the supplied normal fallback without mutating
-                // durable affinity.
-                if state.pending_workflow_task.as_ref().is_some_and(|pending| {
-                    pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
-                }) {
-                    broker.publish_speculative_workflow_task(task, None).await;
-                    result.workflow_tasks_republished += 1;
+        // The page's runs are repaired and tracked together: each run's repair
+        // and tracking depend on that run alone, and every tracking set takes
+        // its entries in any order.
+        let recovered =
+            crate::bounded::run_bounded(&page.states, REPAIRS_AT_ONCE, |state| async move {
+                let mut result = SweepResult::default();
+                repair.repair(repo, state.run_key).await?;
+                let entries = recovery_entries(state);
+                if let Some(task) = entries.dispatchable_workflow_task {
+                    // Recovery republishes the same derived envelope as the hot
+                    // path. The fresh broker has no poller observations, so it
+                    // safely selects the supplied normal fallback without mutating
+                    // durable affinity.
+                    if state.pending_workflow_task.as_ref().is_some_and(|pending| {
+                        pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
+                    }) {
+                        broker.publish_speculative_workflow_task(task, None).await;
+                        result.workflow_tasks_republished += 1;
+                    }
                 }
-            }
-            if let Some(entry) = entries.workflow_timeout {
-                workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
-                    run_key: entry.run_key,
-                    shard_id,
-                    workflow_execution_timeout: entry.workflow_execution_timeout,
-                    workflow_run_timeout: entry.workflow_run_timeout,
-                    started_at: entry.started_at,
-                    workflow_start_delay: entry.workflow_start_delay,
-                    first_run_started_at: entry.first_run_started_at,
-                    has_retry_policy: entry.has_retry_policy,
-                });
-                result.workflow_timeout_entries_reconstructed += 1;
-            }
-            if let Some(entry) = entries.started_workflow_task {
-                wft_timeout_tracking.insert(WftTimeoutEntry {
-                    kind: WftTimeoutKind::StartToClose,
-                    run_key: entry.run_key,
-                    shard_id,
-                    logical_seq: entry.logical_seq,
-                    started_event_id: entry.started_event_id,
-                    started_at: entry.started_at,
-                    workflow_task_timeout: entry.workflow_task_timeout,
-                });
-                result.wft_timeout_entries_reconstructed += 1;
-            }
-            if let Some(entry) = entries.sticky_deadline {
-                // Durable sticky timers survive affinity reset and restart
-                // (workflow/task_generator.go:GenerateScheduleWorkflowTaskTasks
-                // @ v1.31.0). Anchor directly at the stored deadline, including
-                // overdue entries; reconstruction never grants another window.
-                wft_timeout_tracking.insert(WftTimeoutEntry {
-                    kind: WftTimeoutKind::ScheduleToStart,
-                    run_key: entry.run_key,
-                    shard_id,
-                    logical_seq: entry.logical_seq,
-                    started_event_id: 0,
-                    started_at: entry.deadline,
-                    workflow_task_timeout: time::Duration::ZERO,
-                });
-                result.wft_timeout_entries_reconstructed += 1;
-            }
-            #[cfg(test)]
-            wft_timeout_tracking.pause_recovery().await?;
-            repair.validate()?;
-            for entry in entries.activities {
-                // The last heartbeat time comes from the run's state, so the
-                // heartbeat deadline is the one the previous owner would have
-                // evaluated (runtime-sweeper-recovery Requirement 8.6;
-                // timer_sequence.go:341-351 @ v1.31.0). Schedule-to-start
-                // re-anchors at the CURRENT attempt's durable dispatch time: a
-                // retry's s2s clock runs from its own dispatch, not from the
-                // original schedule, which stays the schedule-to-close anchor
-                // spanning the whole retry chain (retry.go:108-110 @ v1.31.0).
-                activity_tracking.insert(ActivityTrackingEntry {
-                    timeouts: state
-                        .activities
-                        .get(&entry.activity_id)
-                        .map(crate::activity_timeout::ActivityTimeouts::from),
-                    run_key: entry.run_key,
-                    shard_id,
-                    activity_id: entry.activity_id,
-                    original_scheduled_at: entry.original_scheduled_at,
-                    last_dispatched_at: entry
-                        .current_attempt_scheduled_at
-                        .unwrap_or(entry.original_scheduled_at),
-                    started_at: entry.started_at,
-                    last_heartbeat_at: entry.last_heartbeat_at,
-                    cancel_requested: false,
-                });
-                result.activity_tracking_entries_reconstructed += 1;
-            }
-            let mut recovered = activity_tracking.clone();
-            recovered.eligibility = recovered.eligibility.recovery();
-            recovered.refresh_eligibility(state, shard_id, clock.now());
-            for entry in entries.nexus_timeouts {
-                nexus_timeout_tracking.insert(NexusTimeoutEntry {
-                    timeouts: state
-                        .pending_nexus_operations
-                        .get(&entry.operation_id)
-                        .map(crate::nexus::NexusTimeouts::from),
-                    run_key: entry.run_key,
-                    shard_id,
-                    operation_id: entry.operation_id,
-                    scheduled_event_id: entry.scheduled_event_id,
-                    scheduled_at: entry.scheduled_at,
-                });
-                result.nexus_timeout_entries_reconstructed += 1;
-            }
-            for entry in entries.completion_callbacks {
-                completion_callback_tracking.insert(CompletionCallbackTrackingEntry {
-                    timing: state
-                        .completion_callbacks
-                        .get(entry.callback_index)
-                        // Recovery may have lost the Scheduled invocation. Unknown
-                        // timing requests an immediate authoritative reload.
-                        .filter(|callback| {
-                            callback.state != tokeira_kernel::CallbackState::Scheduled
-                        })
-                        .map(crate::nexus::CompletionCallbackTiming::from),
-                    run_key: entry.run_key,
-                    shard_id,
-                    callback_index: entry.callback_index,
-                });
-                result.completion_callback_entries_reconstructed += 1;
-            }
+                if let Some(entry) = entries.workflow_timeout {
+                    workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
+                        run_key: entry.run_key,
+                        shard_id,
+                        workflow_execution_timeout: entry.workflow_execution_timeout,
+                        workflow_run_timeout: entry.workflow_run_timeout,
+                        started_at: entry.started_at,
+                        workflow_start_delay: entry.workflow_start_delay,
+                        first_run_started_at: entry.first_run_started_at,
+                        has_retry_policy: entry.has_retry_policy,
+                    });
+                    result.workflow_timeout_entries_reconstructed += 1;
+                }
+                if let Some(entry) = entries.started_workflow_task {
+                    wft_timeout_tracking.insert(WftTimeoutEntry {
+                        kind: WftTimeoutKind::StartToClose,
+                        run_key: entry.run_key,
+                        shard_id,
+                        logical_seq: entry.logical_seq,
+                        started_event_id: entry.started_event_id,
+                        started_at: entry.started_at,
+                        workflow_task_timeout: entry.workflow_task_timeout,
+                    });
+                    result.wft_timeout_entries_reconstructed += 1;
+                }
+                if let Some(entry) = entries.sticky_deadline {
+                    // Durable sticky timers survive affinity reset and restart
+                    // (workflow/task_generator.go:GenerateScheduleWorkflowTaskTasks
+                    // @ v1.31.0). Anchor directly at the stored deadline, including
+                    // overdue entries; reconstruction never grants another window.
+                    wft_timeout_tracking.insert(WftTimeoutEntry {
+                        kind: WftTimeoutKind::ScheduleToStart,
+                        run_key: entry.run_key,
+                        shard_id,
+                        logical_seq: entry.logical_seq,
+                        started_event_id: 0,
+                        started_at: entry.deadline,
+                        workflow_task_timeout: time::Duration::ZERO,
+                    });
+                    result.wft_timeout_entries_reconstructed += 1;
+                }
+                #[cfg(test)]
+                wft_timeout_tracking.pause_recovery().await?;
+                repair.validate()?;
+                for entry in entries.activities {
+                    // The last heartbeat time comes from the run's state, so the
+                    // heartbeat deadline is the one the previous owner would have
+                    // evaluated (runtime-sweeper-recovery Requirement 8.6;
+                    // timer_sequence.go:341-351 @ v1.31.0). Schedule-to-start
+                    // re-anchors at the CURRENT attempt's durable dispatch time: a
+                    // retry's s2s clock runs from its own dispatch, not from the
+                    // original schedule, which stays the schedule-to-close anchor
+                    // spanning the whole retry chain (retry.go:108-110 @ v1.31.0).
+                    activity_tracking.insert(ActivityTrackingEntry {
+                        timeouts: state
+                            .activities
+                            .get(&entry.activity_id)
+                            .map(crate::activity_timeout::ActivityTimeouts::from),
+                        run_key: entry.run_key,
+                        shard_id,
+                        activity_id: entry.activity_id,
+                        original_scheduled_at: entry.original_scheduled_at,
+                        last_dispatched_at: entry
+                            .current_attempt_scheduled_at
+                            .unwrap_or(entry.original_scheduled_at),
+                        started_at: entry.started_at,
+                        last_heartbeat_at: entry.last_heartbeat_at,
+                        cancel_requested: false,
+                    });
+                    result.activity_tracking_entries_reconstructed += 1;
+                }
+                let mut recovered = activity_tracking.clone();
+                recovered.eligibility = recovered.eligibility.recovery();
+                recovered.refresh_eligibility(state, shard_id, clock.now());
+                for entry in entries.nexus_timeouts {
+                    nexus_timeout_tracking.insert(NexusTimeoutEntry {
+                        timeouts: state
+                            .pending_nexus_operations
+                            .get(&entry.operation_id)
+                            .map(crate::nexus::NexusTimeouts::from),
+                        run_key: entry.run_key,
+                        shard_id,
+                        operation_id: entry.operation_id,
+                        scheduled_event_id: entry.scheduled_event_id,
+                        scheduled_at: entry.scheduled_at,
+                    });
+                    result.nexus_timeout_entries_reconstructed += 1;
+                }
+                for entry in entries.completion_callbacks {
+                    completion_callback_tracking.insert(CompletionCallbackTrackingEntry {
+                        timing: state
+                            .completion_callbacks
+                            .get(entry.callback_index)
+                            // Recovery may have lost the Scheduled invocation. Unknown
+                            // timing requests an immediate authoritative reload.
+                            .filter(|callback| {
+                                callback.state != tokeira_kernel::CallbackState::Scheduled
+                            })
+                            .map(crate::nexus::CompletionCallbackTiming::from),
+                        run_key: entry.run_key,
+                        shard_id,
+                        callback_index: entry.callback_index,
+                    });
+                    result.completion_callback_entries_reconstructed += 1;
+                }
+                Ok::<_, anyhow::Error>(result)
+            })
+            .await;
+        for part in recovered {
+            result.absorb(part?);
         }
         match page.next {
             Some(next) => cursor = Some(next),
@@ -418,8 +467,11 @@ where
             repair.validate()?;
             let exhausted = keys.len() < limit.get() as usize;
             after = keys.last().copied();
-            for key in keys {
-                repair.repair(repo, key).await?;
+            let repaired =
+                crate::bounded::run_bounded(keys, REPAIRS_AT_ONCE, |key| repair.repair(repo, key))
+                    .await;
+            for result in repaired {
+                result?;
             }
             if exhausted {
                 break;
@@ -440,11 +492,21 @@ where
                 .list_activity_dispatch_home_page(shard_id, after, limit)
                 .await?;
             repair.validate()?;
+            // Positions come in run order, so a run's positions are adjacent
+            // and each run is repaired once, never twice at the same time.
+            let mut runs = Vec::new();
             for position in page.candidates {
                 if last_run != Some(position.run_key) {
-                    repair.repair_activity(repo, position.run_key).await?;
+                    runs.push(position.run_key);
                     last_run = Some(position.run_key);
                 }
+            }
+            let repaired = crate::bounded::run_bounded(runs, REPAIRS_AT_ONCE, |run| {
+                repair.repair_activity(repo, run)
+            })
+            .await;
+            for result in repaired {
+                result?;
             }
             after = page.last_examined.or(after);
             if page.exhausted {
@@ -996,6 +1058,79 @@ mod tests {
         assert_eq!(entry.started_event_id, 9);
         assert_eq!(entry.started_at, fixed_now() + Duration::seconds(2));
         assert_eq!(entry.workflow_task_timeout, Duration::seconds(15));
+    }
+
+    #[tokio::test]
+    async fn a_held_run_does_not_hold_back_the_rest_of_its_page() {
+        let shard_count = 1u32;
+        let store = InMemoryStore::with_shard_count(shard_count);
+        let runs = [RunKey::new(), RunKey::new(), RunKey::new()];
+        for run_key in runs {
+            let mut transition = start_transition(run_key);
+            transition.next_state.pending_workflow_task = Some(PendingWorkflowTask {
+                original_scheduled_at: None,
+                advice: Default::default(),
+                task_type: tokeira_kernel::WorkflowTaskType::Normal,
+                schedule_to_start_deadline: None,
+                target_worker_deployment_version_changed: false,
+                target_version_changed_enabled: false,
+                target_deployment_version: None,
+                logical_seq: LogicalTaskSeq(1),
+                scheduled_event_id: 1,
+                scheduled_at: fixed_now(),
+                started_event_id: Some(2),
+                started_at: Some(fixed_now()),
+                attempt: 1,
+            });
+            store
+                .commit_transition(run_key, transition, WriteFence::Unfenced)
+                .await
+                .unwrap();
+        }
+        let broker = InMemoryBroker::default();
+        let activity_broker = InMemoryActivityBroker::default();
+        let (lanes, lane_count) = make_lanes(&store);
+        let wts = WorkflowTimeoutTrackingState::default();
+        let wfts = WftTimeoutTrackingState::default();
+        let ats = ActivityTrackingState::default();
+        let nts = NexusTimeoutTrackingState::default();
+        let callbacks = CompletionCallbackTrackingState::default();
+        let deps = sweep_retry_deps(&store, &activity_broker, shard_count);
+        let (held, release) = wfts.pause_next_recovery();
+        let sweep = recover_fixture(
+            ShardId(0),
+            &store,
+            &broker,
+            &lanes,
+            lane_count,
+            &wts,
+            &wfts,
+            &ats,
+            &nts,
+            &callbacks,
+            &deps,
+        );
+        // One run stays held at the pause. The others of its page must still
+        // recover: a sweep that repaired its runs one at a time would never
+        // reach them, and this check would give up.
+        let check = async {
+            held.await.unwrap();
+            let mut turns = 0;
+            while wfts.snapshot().len() < runs.len() {
+                turns += 1;
+                assert!(
+                    turns < 10_000,
+                    "the page's other runs waited on the held one"
+                );
+                tokio::task::yield_now().await;
+            }
+            release.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(sweep, check);
+        assert_eq!(
+            result.unwrap().wft_timeout_entries_reconstructed,
+            runs.len()
+        );
     }
 
     // ── Property 5: Workflow task sweep completeness ─

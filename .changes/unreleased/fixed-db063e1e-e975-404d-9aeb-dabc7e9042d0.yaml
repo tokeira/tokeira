@@ -1,0 +1,5 @@
+kind: fixed
+body: A restarted node recovers its shards ten at a time and repairs each page of runs together, instead of one run after another, so it listens far sooner.
+time: 2026-12-14T00:13:50.000000+00:00
+custom:
+    Slice: db063e1e-e975-404d-9aeb-dabc7e9042d0

@@ -200,6 +200,19 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         .await
     }
 
+    async fn start_workflow_refusing_new_run(
+        &self,
+        req: StartRequest,
+        completion_callback_limit: usize,
+        own_refusal: Option<String>,
+    ) -> Result<StartWorkflowResult> {
+        self.detached(move |fast| async move {
+            fast.start_refusing_new_run(req, completion_callback_limit, own_refusal)
+                .await
+        })
+        .await
+    }
+
     async fn signal_with_start_workflow(
         &self,
         _req: SignalWithStartRequest,
@@ -687,6 +700,7 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        refusals: tokeira_runtime::NewRunRefusals,
     ) -> Result<MultiOperationResult> {
         self.detached(move |fast| async move {
             fast.start_and_update(
@@ -698,6 +712,7 @@ impl WorkflowRuntimeApi for FastPathRuntime {
                 timeout,
                 wait_policy,
                 update_request_bytes,
+                refusals,
             )
             .await
         })
@@ -852,6 +867,26 @@ impl WorkflowRuntimeApi for RoutedRuntime {
         }
     }
 
+    // Forwarded rather than left to the trait's default, which refuses on
+    // every path: the existing runtime refuses only where a run is about to
+    // be started, and the fast path does the same.
+    async fn start_workflow_refusing_new_run(
+        &self,
+        req: StartRequest,
+        completion_callback_limit: usize,
+        own_refusal: Option<String>,
+    ) -> Result<StartWorkflowResult> {
+        if self.namespace(req.namespace_id) {
+            self.fast
+                .start_workflow_refusing_new_run(req, completion_callback_limit, own_refusal)
+                .await
+        } else {
+            self.existing
+                .start_workflow_refusing_new_run(req, completion_callback_limit, own_refusal)
+                .await
+        }
+    }
+
     async fn signal_with_start_workflow(
         &self,
         req: SignalWithStartRequest,
@@ -860,6 +895,22 @@ impl WorkflowRuntimeApi for RoutedRuntime {
             self.fast.signal_with_start_workflow(req).await
         } else {
             self.existing.signal_with_start_workflow(req).await
+        }
+    }
+
+    async fn signal_with_start_workflow_refusing_new_run(
+        &self,
+        req: SignalWithStartRequest,
+        own_refusal: Option<String>,
+    ) -> Result<SignalWithStartResult> {
+        if self.namespace(req.namespace_id) {
+            self.fast
+                .signal_with_start_workflow_refusing_new_run(req, own_refusal)
+                .await
+        } else {
+            self.existing
+                .signal_with_start_workflow_refusing_new_run(req, own_refusal)
+                .await
         }
     }
 
@@ -1657,6 +1708,7 @@ impl WorkflowRuntimeApi for RoutedRuntime {
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        refusals: tokeira_runtime::NewRunRefusals,
     ) -> Result<MultiOperationResult> {
         if self.namespace(start.namespace_id) {
             self.fast
@@ -1669,6 +1721,7 @@ impl WorkflowRuntimeApi for RoutedRuntime {
                     timeout,
                     wait_policy,
                     update_request_bytes,
+                    refusals,
                 )
                 .await
         } else {
@@ -1682,6 +1735,7 @@ impl WorkflowRuntimeApi for RoutedRuntime {
                     timeout,
                     wait_policy,
                     update_request_bytes,
+                    refusals,
                 )
                 .await
         }

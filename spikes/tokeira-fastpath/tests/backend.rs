@@ -41,12 +41,12 @@ use tokeira_projection::{
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError,
     BufferedQueryRegistry, CompletionDeliveryOutcome, InMemoryNexusEndpointStore,
-    InvalidWorkflowCommand, KernelRejected, NexusCompletion, NexusCompletionClient,
-    NexusCompletionRuntimeConfig, NexusEndpointRegistry, NexusEndpointSpec,
-    NexusEndpointSpecTarget, NexusEndpointStore, NexusNamespaceResolver, NexusTaskBroker,
-    NexusTaskRequest, QueryResult, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
+    InvalidWorkflowCommand, KernelRejected, MultiOperationError, NewRunRefusals, NewRunRefused,
+    NexusCompletion, NexusCompletionClient, NexusCompletionRuntimeConfig, NexusEndpointRegistry,
+    NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore, NexusNamespaceResolver,
+    NexusTaskBroker, NexusTaskRequest, QueryResult, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
     SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, SPECULATIVE_WFT_COMMITS_TOTAL,
-    SPECULATIVE_WFT_ROLLBACKS_TOTAL, StartWorkflowResult, StartedWorkflowTask,
+    SPECULATIVE_WFT_ROLLBACKS_TOTAL, StartRejectReason, StartWorkflowResult, StartedWorkflowTask,
     UpdateAbortedByClosingWorkflow, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome,
     UpdateWaitPolicy, WorkflowActivation, WorkflowClosing, WorkflowNotReady,
 };
@@ -1027,6 +1027,85 @@ async fn a_start_that_backs_off_does_not_run_eagerly() {
     assert!(!started_event(&fast).await.eager_execution_accepted());
 }
 
+// Tokeira's own refusal of a start applies only where a run is about to be
+// started, after the ID policies, as the existing runtime applies it: a start
+// that would create a run is refused with nothing written, while a retry of a
+// start and a start the conflict policy rejects get their usual answers.
+#[tokio::test]
+async fn an_own_refusal_refuses_only_a_start_that_would_create_a_run() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let now = OffsetDateTime::now_utc();
+    let refusal = || Some("time skipping is not served".to_owned());
+
+    let error = fast
+        .start_refusing_new_run(start_request(now), 32, refusal())
+        .await
+        .unwrap_err();
+    let refused = error.downcast_ref::<NewRunRefused>().expect("{error:?}");
+    assert_eq!(refused.message, "time skipping is not served");
+    assert!(fast.load_run(ids().3).await.unwrap().is_none());
+    assert!(!fast.owns_run(ids().3));
+
+    assert!(matches!(
+        fast.start(start_request(now)).await.unwrap(),
+        StartWorkflowResult::Started { .. }
+    ));
+    assert!(matches!(
+        fast.start_refusing_new_run(start_request(now), 32, refusal())
+            .await
+            .unwrap(),
+        StartWorkflowResult::Deduped { .. }
+    ));
+    let mut another = start_request(now);
+    another.request = request("another-start", now);
+    assert!(matches!(
+        fast.start_refusing_new_run(another, 32, refusal())
+            .await
+            .unwrap(),
+        StartWorkflowResult::Rejected {
+            reason: StartRejectReason::ConflictPolicyFail,
+            ..
+        }
+    ));
+}
+
+// History's checks of an update-with-start's start come before the ID
+// policies, so their fault answers the call even where the conflict policy
+// would reject the start (`multioperation/api.go:186-236` @ v1.31.0).
+#[tokio::test]
+async fn an_update_with_start_answers_history_checks_before_the_id_policies() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let now = OffsetDateTime::now_utc();
+    fast.start(start_request(now)).await.unwrap();
+    let mut another = start_request(now);
+    another.request = request("another-start", now);
+
+    let error = fast
+        .start_and_update(
+            another,
+            "update".into(),
+            "update".into(),
+            payloads("input"),
+            request("update-with-start", now),
+            StdDuration::from_secs(2),
+            UpdateWaitPolicy::Admitted,
+            0,
+            NewRunRefusals {
+                history: Some("memo is too large".into()),
+                ..NewRunRefusals::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<MultiOperationError>(),
+            Some(MultiOperationError::StartRefused { message }) if message == "memo is too large"
+        ),
+        "{error:?}"
+    );
+}
+
 // A retry of an eager start answers with the same task while it is still the
 // first attempt, started and live; a retry that does not ask for it, or one
 // that comes after the task's deadline or its completion, gets the run alone
@@ -1079,6 +1158,7 @@ async fn an_update_with_start_does_not_run_eagerly() {
                 StdDuration::from_secs(5),
                 UpdateWaitPolicy::Completed,
                 64,
+                NewRunRefusals::default(),
             )
             .await
     });
@@ -1434,6 +1514,7 @@ async fn update_with_start_admits_the_update_in_the_start() {
                 StdDuration::from_secs(5),
                 UpdateWaitPolicy::Completed,
                 64,
+                NewRunRefusals::default(),
             )
             .await
     });
@@ -1787,6 +1868,7 @@ async fn worker_versioning_is_refused_before_anything_commits() {
             StdDuration::from_secs(2),
             UpdateWaitPolicy::Admitted,
             0,
+            NewRunRefusals::default(),
         )
         .await
         .unwrap_err();

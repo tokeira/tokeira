@@ -75,9 +75,9 @@ use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTaskNotFoundCause,
     ActivityTokenResolutionError, BufferedQuery, BufferedQueryRegistry,
     ConsistentQueryBufferExceeded, DEFAULT_PRIORITY_KEY, InvalidWorkflowCommand, KernelRejected,
-    MultiOperationError, MultiOperationResult, MutationMetadata, NexusNamespaceResolver,
-    QueryResult, QueryTask, QueryTimedOut, StartRejectReason, StartWorkflowResult,
-    StartedActivityTask, StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING,
+    MultiOperationError, MultiOperationResult, MutationMetadata, NewRunRefusals, NewRunRefused,
+    NexusNamespaceResolver, QueryResult, QueryTask, QueryTimedOut, StartRejectReason,
+    StartWorkflowResult, StartedActivityTask, StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING,
     UpdateAbortedByClosingWorkflow, UpdateLifecycleError, UpdateLifecycleSnapshot,
     UpdateLifecycleStage, UpdateMessageNotFound, UpdateOutcome, UpdatePaused, UpdateWaitPolicy,
     WorkflowActivation, WorkflowClosing, WorkflowNotReady,
@@ -1518,7 +1518,8 @@ impl FastPath {
     /// retry of a start answers with that task again only while it is still the
     /// first attempt, started and live (`retried_eager_task`).
     pub async fn start(&self, req: StartRequest) -> Result<StartWorkflowResult> {
-        self.start_command(req, None, None).await
+        self.start_command(req, None, None, &NewRunRefusals::default())
+            .await
     }
 
     /// [`Self::start`], with the limit on how many completion callbacks the
@@ -1529,17 +1530,64 @@ impl FastPath {
         req: StartRequest,
         callback_limit: usize,
     ) -> Result<StartWorkflowResult> {
-        self.start_command(req, None, Some(callback_limit)).await
+        self.start_command(req, None, Some(callback_limit), &NewRunRefusals::default())
+            .await
+    }
+
+    /// [`Self::start_with_callback_limit`] with a refusal of the edge's own
+    /// that applies only where the call is about to start a run: it is
+    /// answered there, after the ID policies and before any write, as
+    /// [`NewRunRefused`], as the existing runtime answers it
+    /// (`runtime/lifecycle.rs`, `start_workflow_with_policy_at_callback_limit_refusing`).
+    /// A start that dedups or uses the running run is not refused.
+    pub async fn start_refusing_new_run(
+        &self,
+        req: StartRequest,
+        callback_limit: usize,
+        own_refusal: Option<String>,
+    ) -> Result<StartWorkflowResult> {
+        let refusals = NewRunRefusals {
+            own: own_refusal,
+            ..NewRunRefusals::default()
+        };
+        self.start_command(req, None, Some(callback_limit), &refusals)
+            .await
     }
 
     /// [`Self::start`], admitting the update `update_id` in the start's own
     /// transition when one is given (`Command::StartAndUpdate`).
+    ///
+    /// `refusals` are answered where the existing runtime answers them
+    /// (`runtime/lifecycle.rs`, `execute_multi_operation_body`): history's
+    /// checks of the start (`refusals.history`) before the ID policies, so
+    /// also before a policy's rejection, and Tokeira's own refusal
+    /// (`refusals.own`) only where a run is about to be started, after the
+    /// policies and before any write. A start that dedups on its request ID
+    /// or uses the running run answers neither. An update-with-start answers
+    /// them as [`MultiOperationError::StartRefused`], a start on its own as
+    /// [`NewRunRefused`]. The pinned-version check is not made: the fast path
+    /// refuses a versioned start before it (`refuse_versioned_start`).
     async fn start_command(
         &self,
         mut req: StartRequest,
         update_id: Option<String>,
         callback_limit: Option<usize>,
+        refusals: &NewRunRefusals,
     ) -> Result<StartWorkflowResult> {
+        let multi_operation = update_id.is_some();
+        let refuse = |refusal: &Option<String>| -> Result<()> {
+            match refusal {
+                Some(message) if multi_operation => Err(MultiOperationError::StartRefused {
+                    message: message.clone(),
+                }
+                .into()),
+                Some(message) => Err(NewRunRefused {
+                    message: message.clone(),
+                }
+                .into()),
+                None => Ok(()),
+            }
+        };
         refuse_versioned_start(&req)?;
         dedup_callback_links(&mut req);
         apply_client_cron(&mut req)?;
@@ -1552,6 +1600,9 @@ impl FastPath {
             && let Some(mut result) =
                 resolve_conflict(&state, &request_id, req.conflict_policy, req.reuse_policy)?
         {
+            if matches!(result, StartWorkflowResult::Rejected { .. }) {
+                refuse(&refusals.history)?;
+            }
             // An update-with-start attaches nothing: the existing runtime
             // applies the options on a plain start only. A request id the run
             // already knows was answered by `resolve_conflict` as a repeat.
@@ -1570,6 +1621,8 @@ impl FastPath {
             }
             return Ok(result);
         }
+        refuse(&refusals.history)?;
+        refuse(&refusals.own)?;
         self.start_indexed(req, update_id).await
     }
 
@@ -2661,6 +2714,7 @@ impl FastPath {
         timeout: Duration,
         policy: UpdateWaitPolicy,
         request_bytes: u64,
+        refusals: NewRunRefusals,
     ) -> Result<MultiOperationResult> {
         refuse_versioned_start(&start)?;
         // An update the current run already knows: attach, start nothing.
@@ -2708,7 +2762,7 @@ impl FastPath {
             tx,
         );
         let started = self
-            .start_command(start, Some(update_id.clone()), None)
+            .start_command(start, Some(update_id.clone()), None, &refusals)
             .await;
         let existing = match started {
             Ok(StartWorkflowResult::Started { run_id, .. }) => {

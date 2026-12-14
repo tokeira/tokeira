@@ -704,4 +704,7 @@ enum Kind {
         accepted_event_id: i64,
         outcome: UpdateEventOutcome,
     },
+    WorkflowUpdateCallbacksAttached {
+        workflow_update_options: Vec<tokeira_kernel::WorkflowUpdateOptionsUpdate>,
+    },
 }

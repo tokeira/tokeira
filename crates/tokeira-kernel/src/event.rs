@@ -1078,6 +1078,26 @@ pub enum HistoryEventKind {
         /// Success result or post-acceptance handler failure.
         outcome: UpdateEventOutcome,
     },
+    /// A second caller attached callbacks to an accepted update. Keep this
+    /// last so postcard retains every existing event index and the positional
+    /// layout of WorkflowExecutionOptionsUpdated stays readable.
+    WorkflowUpdateCallbacksAttached {
+        /// Field 8 of WorkflowExecutionOptionsUpdatedEventAttributes.
+        workflow_update_options: Vec<WorkflowUpdateOptionsUpdate>,
+    },
+}
+
+/// One caller's contribution to an update, separate from the original request
+/// the worker received (temporal/api/history/v1/message.proto:898-905).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowUpdateOptionsUpdate {
+    /// The update that must be accepted before this request enters history.
+    pub update_id: String,
+    /// Deduplicated across the run once the attachment is recorded.
+    pub attached_request_id: String,
+    /// Encoded Callback messages in request order. As with the original
+    /// update, arbitrary callback variants and links must survive a reload.
+    pub attached_completion_callbacks: Vec<Vec<u8>>,
 }
 
 impl HistoryEventKind {

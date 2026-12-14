@@ -46,7 +46,7 @@ use crate::{
     },
     event::{
         ActivityResolution, AdmittedUpdateRequest, HistoryEvent, HistoryEventKind,
-        UpdateEventOutcome,
+        UpdateEventOutcome, WorkflowUpdateOptionsUpdate,
     },
     integrity::{PriorRun, check_transition},
     limits,
@@ -337,6 +337,50 @@ impl BasicKernel {
             Command::SignalWithStart(req) => self.apply_signal_with_start(loaded, req),
             Command::StartAndUpdate(req) => self.apply_start_and_update(loaded, req),
             Command::Update(req) => self.apply_update(loaded, req),
+            Command::AttachUpdateCallbacks {
+                options,
+                sent,
+                now,
+                principal,
+            } => {
+                let LoadedRun::Existing(state) = loaded else {
+                    return Err(Reject::MissingRun);
+                };
+                let mut builder = TransitionBuilder::new(state, now, principal);
+                let id = &options.update_id;
+                // Completion may have won since the runtime looked up this id.
+                // Recheck under the same fence as the write. The initial request
+                // already travels with acceptance and is never replaced here
+                // (service/history/workflow/update/update.go:384-447 @ v1.32.0).
+                if !builder.state.is_open() || options.attached_completion_callbacks.is_empty() {
+                    return Ok(builder.finish_noop());
+                }
+                check_update_state(&builder.state)?;
+                if options.attached_request_id.is_empty() {
+                    return Err(Reject::UpdateCallbacksWithoutRequestId);
+                }
+                if builder.state.pending_updates.contains_key(id) {
+                    if !builder.attach_update_callbacks(options, true) {
+                        return Ok(builder.finish_noop());
+                    }
+                } else if sent && builder.state.admitted_updates.contains(id) {
+                    let held = builder
+                        .state
+                        .held_update_callbacks
+                        .entry(id.clone())
+                        .or_default();
+                    if held
+                        .iter()
+                        .any(|r| r.attached_request_id == options.attached_request_id)
+                    {
+                        return Ok(builder.finish_noop());
+                    }
+                    held.push(options);
+                } else {
+                    return Ok(builder.finish_noop());
+                }
+                builder.finish()
+            }
             Command::Signal(req) => self.apply_signal(loaded, req),
             Command::Cancel(req) => self.apply_cancel(loaded, req),
             Command::Terminate(req) => self.apply_terminate(loaded, req),
@@ -370,7 +414,12 @@ impl BasicKernel {
             } => {
                 self.apply_workflow_task_completed(loaded, request, None, Some(retry_continuation))
             }
-            Command::WorkflowTaskFailed(req) => self.apply_workflow_task_failed(loaded, req),
+            Command::WorkflowTaskFailed(req) => {
+                self.apply_workflow_task_failure(loaded, req, None, false)
+            }
+            Command::WorkflowTaskCompletionFailed(req) => {
+                self.apply_workflow_task_failure(loaded, req, None, true)
+            }
             Command::TerminateOnWorkflowTaskFailed(req) => {
                 self.apply_terminate_on_workflow_task_failed(loaded, req)
             }
@@ -559,6 +608,7 @@ impl BasicKernel {
             pending_updates: BTreeMap::new(),
             admitted_updates: std::collections::HashSet::new(),
             history_admitted_updates: std::collections::BTreeSet::new(),
+            held_update_callbacks: Default::default(),
             completed_updates: std::collections::BTreeSet::new(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: completion_callbacks.clone(),
@@ -701,6 +751,7 @@ impl BasicKernel {
             pending_updates: BTreeMap::new(),
             admitted_updates: std::collections::HashSet::new(),
             history_admitted_updates: std::collections::BTreeSet::new(),
+            held_update_callbacks: Default::default(),
             completed_updates: std::collections::BTreeSet::new(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: completion_callbacks.clone(),
@@ -893,6 +944,7 @@ impl BasicKernel {
             pending_updates: BTreeMap::new(),
             admitted_updates: std::collections::HashSet::new(),
             history_admitted_updates: std::collections::BTreeSet::new(),
+            held_update_callbacks: Default::default(),
             completed_updates: std::collections::BTreeSet::new(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),
@@ -1087,17 +1139,7 @@ impl BasicKernel {
     /// validate the update before it becomes durable.
     fn apply_update(&self, loaded: LoadedRun, req: UpdateRequest) -> Result<Transition, Reject> {
         let state = expect_open(loaded)?;
-        // A running workflow refuses an update when it is paused, then when its
-        // workflow task keeps failing, before anything looks the update's id up
-        // (`updateworkflow/api.go:118-143 @ v1.31.0`). The runtime refuses both
-        // before the lane; the kernel checks them again because the run can
-        // change between the runtime's read and this command.
-        if state.status == ExecutionStatus::Paused {
-            return Err(Reject::WorkflowPaused);
-        }
-        if state.workflow_task_attempt >= crate::limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT {
-            return Err(Reject::UpdateWorkflowTaskFailing);
-        }
+        check_update_state(&state)?;
         // Reject duplicate update IDs — check both pending_updates
         // (already accepted) and admitted_updates (awaiting worker acceptance).
         if state.pending_updates.contains_key(&req.update_id) {
@@ -1899,15 +1941,7 @@ impl BasicKernel {
                 priority: priority.clone(),
             });
         if let Some(attached_request_id) = attached_request_id_for_map {
-            let buffered = options_event_id == BUFFERED_EVENT_ID;
-            builder.state.request_id_infos.insert(
-                attached_request_id,
-                RequestIdInfo {
-                    event_id: if buffered { 0 } else { options_event_id },
-                    event_type: EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
-                    buffered,
-                },
-            );
+            record_attachment_id(&mut builder.state, attached_request_id, options_event_id);
         }
 
         match versioning_override {
@@ -3667,19 +3701,12 @@ impl BasicKernel {
 
     /// Record a WFT failure and prepare its retry. A paused run keeps only
     /// the retry attempt; unpause schedules the replacement task.
-    fn apply_workflow_task_failed(
-        &self,
-        loaded: LoadedRun,
-        req: WorkflowTaskFailedRequest,
-    ) -> Result<Transition, Reject> {
-        self.apply_workflow_task_failed_for_reset(loaded, req, None)
-    }
-
-    fn apply_workflow_task_failed_for_reset(
+    fn apply_workflow_task_failure(
         &self,
         loaded: LoadedRun,
         req: WorkflowTaskFailedRequest,
         reset: Option<&ResetFork>,
+        server_failure: bool,
     ) -> Result<Transition, Reject> {
         let state = expect_open(loaded)?;
         let pending = state
@@ -3715,6 +3742,22 @@ impl BasicKernel {
 
         let reported_cause = req.failure_cause.clone();
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
+        if server_failure {
+            // Every hold belongs to a sent update. Abort precedes the transient
+            // drop decision, so even a task left to time out must lose its holds
+            // (service/history/api/respondworkflowtaskcompleted/api.go:486-515,
+            // service/history/workflow/update/update.go:258-271 @ v1.32.0).
+            // The original durable admissions remain available for redelivery.
+            let had_holds = !builder.state.held_update_callbacks.is_empty();
+            builder.state.held_update_callbacks.clear();
+            if pending.attempt > 1 && reported_cause != WorkflowTaskFailedCause::UnhandledCommand {
+                return if had_holds {
+                    builder.finish()
+                } else {
+                    Ok(builder.finish_noop())
+                };
+            }
+        }
         // v1.31.0's sticky rule in `failWorkflowTask`: a failure while the
         // run's REAL sticky queue is set (raise S1 — the poll-side hint's
         // empty queue name does not qualify) clears the affinity and retries
@@ -4028,6 +4071,21 @@ impl BasicKernel {
                         builder.state.links.extend(attached_links.clone());
                     }
                     _ => {}
+                }
+                // Reset copies the nested options unchanged, even when the
+                // original update is excluded (service/history/ndc/workflow_resetter.go:1038-1065 @ v1.32.0).
+                if let HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                    workflow_update_options,
+                } = &kind
+                {
+                    let event_id = builder.state.last_event_id + 1;
+                    for options in workflow_update_options {
+                        record_attachment_id(
+                            &mut builder.state,
+                            options.attached_request_id.clone(),
+                            event_id,
+                        );
+                    }
                 }
                 let attached_request_id = match &kind {
                     HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -5241,6 +5299,17 @@ impl BasicKernel {
             HistoryEventKind::WorkflowExecutionUpdateRejected { update_id, .. } => {
                 state.pending_updates.remove(update_id);
                 state.admitted_updates.remove(update_id);
+            }
+            HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options,
+            } => {
+                for options in workflow_update_options {
+                    record_attachment_id(
+                        state,
+                        options.attached_request_id.clone(),
+                        event.event_id,
+                    );
+                }
             }
             HistoryEventKind::WorkflowExecutionOptionsUpdated {
                 identity: _,
@@ -7346,6 +7415,15 @@ fn apply_workflow_command(
                             EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
                         );
                     }
+                    // Acceptance owns the original request id before any
+                    // held request can claim it. A response in this same task
+                    // must follow all attachments
+                    // (service/history/workflow/update/update.go:646-657 @ v1.32.0).
+                    if let Some(held) = builder.state.held_update_callbacks.remove(&update_id) {
+                        for options in held {
+                            builder.attach_update_callbacks(options, false);
+                        }
+                    }
                     builder.state.pending_updates.insert(
                         update_id.clone(),
                         PendingUpdate {
@@ -7469,6 +7547,31 @@ fn apply_workflow_command(
             Ok(false)
         }
     }
+}
+
+// The run may change between the runtime's read and the lane attempt.
+// Admission and attachment share these refusals before looking up the id
+// (service/history/api/updateworkflow/api.go:118-143 @ v1.32.0).
+fn check_update_state(state: &WorkflowState) -> Result<(), Reject> {
+    if state.status == ExecutionStatus::Paused {
+        return Err(Reject::WorkflowPaused);
+    }
+    if state.workflow_task_attempt >= crate::limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT {
+        return Err(Reject::UpdateWorkflowTaskFailing);
+    }
+    Ok(())
+}
+
+fn record_attachment_id(state: &mut WorkflowState, id: String, event_id: i64) {
+    let buffered = event_id == BUFFERED_EVENT_ID;
+    state.request_id_infos.insert(
+        id,
+        RequestIdInfo {
+            event_id: if buffered { 0 } else { event_id },
+            event_type: EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+            buffered,
+        },
+    );
 }
 
 /// Record an update's request id against the event that carries the update's
@@ -7830,6 +7933,7 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
         // Drives the TestBufferedEvents RequestIdInfo {Buffered:true} →
         // {Buffered:false, EventId:14} flip on flush.
         | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+        | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
         // Written only when a reset reapplies an update onto the new run, where
         // no task is started; v1.31.0's default branch buffers it.
         | HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. }
@@ -7947,6 +8051,11 @@ pub fn forget_lost_updates(state: &mut WorkflowState, held: impl Fn(&str) -> boo
 /// leaves when the worker accepts or rejects it or the run closes.
 fn keep_history_admitted_within_admitted(state: &mut WorkflowState) {
     let admitted = &state.admitted_updates;
+    // Rejection, ignored delivery and closure all end a hold without
+    // producing an attachment (service/history/workflow/update/update.go:729-745 @ v1.32.0).
+    state
+        .held_update_callbacks
+        .retain(|id, _| admitted.contains(id));
     state
         .history_admitted_updates
         .retain(|update_id| admitted.contains(update_id));
@@ -8038,6 +8147,35 @@ impl TransitionBuilder {
         self.check_resurrection(total_limit)?;
         self.resurrection.in_flight = self.resurrection.in_flight.saturating_add(1);
         Ok(())
+    }
+
+    // Each distinct request gets its own event. An external attachment
+    // buffers during a started task, whereas held requests belong inside
+    // the accepting task, before any subsequent protocol message
+    // (service/history/workflow/update/update.go:466-499,653-657 @ v1.32.0).
+    fn attach_update_callbacks(
+        &mut self,
+        options: WorkflowUpdateOptionsUpdate,
+        external: bool,
+    ) -> bool {
+        if self
+            .state
+            .request_id_infos
+            .contains_key(&options.attached_request_id)
+        {
+            return false;
+        }
+        let id = options.attached_request_id.clone();
+        let kind = HistoryEventKind::WorkflowUpdateCallbacksAttached {
+            workflow_update_options: vec![options],
+        };
+        let event_id = if external {
+            self.append_external(kind)
+        } else {
+            self.emit(kind)
+        };
+        record_attachment_id(&mut self.state, id, event_id);
+        true
     }
 
     /// Track where this transition's finishing events begin. v1.31.0 numbers
@@ -8291,6 +8429,10 @@ impl TransitionBuilder {
                         *started_event_id = *real_started;
                     }
                 }
+                // Only the outer request id is backfilled on flush. An id
+                // nested in workflow_update_options stays known and buffered
+                // (service/history/historybuilder/event_store.go:441-445 and
+                // service/history/workflow/mutable_state_impl.go:8632-8635 @ v1.32.0).
                 HistoryEventKind::WorkflowExecutionOptionsUpdated {
                     attached_request_id: Some(request_id),
                     ..

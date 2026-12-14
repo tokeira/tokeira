@@ -301,6 +301,7 @@ fn event_worker_may_ignore(event: &HistoryEvent) -> bool {
     matches!(
         event.kind,
         HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+            | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
             | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
             | HistoryEventKind::NexusOperationCancelRequestFailed { .. }
     )
@@ -685,7 +686,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => {
             E::WorkflowExecutionUpdateRejected
         }
-        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
+        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+        | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. } => {
             E::WorkflowExecutionOptionsUpdated
         }
     };
@@ -2108,6 +2110,23 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 },
             )
         }
+        // Only field 8 carries these callbacks. Setting the outer fields
+        // would attach them to the workflow itself (service/history/workflow/update/update.go:487-494
+        // and service/history/historybuilder/event_factory.go:413-429 @ v1.32.0).
+        HistoryEventKind::WorkflowUpdateCallbacksAttached { workflow_update_options } => {
+            Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(
+                history::WorkflowExecutionOptionsUpdatedEventAttributes {
+                    workflow_update_options: workflow_update_options.iter().map(|entry|
+                        history::workflow_execution_options_updated_event_attributes::WorkflowUpdateOptionsUpdate {
+                            update_id: entry.update_id.clone(),
+                            attached_request_id: entry.attached_request_id.clone(),
+                            attached_completion_callbacks: decode_each(&entry.update_id, "attached_completion_callbacks", &entry.attached_completion_callbacks),
+                        }
+                    ).collect(),
+                    ..Default::default()
+                }
+            )
+        }
         HistoryEventKind::WorkflowExecutionOptionsUpdated {
             identity,
             versioning_override,
@@ -3252,6 +3271,45 @@ mod tests {
             }
             other => panic!("unexpected attributes: {other:?}"),
         }
+    }
+
+    #[test]
+    fn update_attachment_sets_only_nested_options_and_is_ignorable() {
+        let callback = proto_common::Callback {
+            variant: Some(proto_common::callback::Variant::Nexus(
+                proto_common::callback::Nexus {
+                    url: "https://callback.test".into(),
+                    header: Default::default(),
+                },
+            )),
+            links: vec![proto_common::Link::default()],
+        };
+        let event = history_event_to_proto(&HistoryEvent {
+            kind: HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options: vec![tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                    update_id: "update".into(),
+                    attached_request_id: "second".into(),
+                    attached_completion_callbacks: vec![callback.encode_to_vec(), Vec::new()],
+                }],
+            },
+            ..options_updated_event()
+        });
+        assert!(event.worker_may_ignore);
+        assert!(event.links.is_empty());
+        assert_eq!(
+            event.event_type,
+            enums::EventType::WorkflowExecutionOptionsUpdated as i32
+        );
+        assert_eq!(event.attributes, Some(Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(
+            history::WorkflowExecutionOptionsUpdatedEventAttributes {
+                workflow_update_options: vec![history::workflow_execution_options_updated_event_attributes::WorkflowUpdateOptionsUpdate {
+                    update_id: "update".into(),
+                    attached_request_id: "second".into(),
+                    attached_completion_callbacks: vec![callback, proto_common::Callback::default()],
+                }],
+                ..Default::default()
+            }
+        )));
     }
 
     fn options_updated_event() -> HistoryEvent {

@@ -241,6 +241,11 @@ pub struct WorkflowState {
     /// section. A state stored before the set existed reads it as empty.
     #[serde(skip)]
     pub history_admitted_updates: BTreeSet<String>,
+    /// Requests in arrival order per sent update. PendingUpdate exists only
+    /// after acceptance, when these have already entered history. The storage
+    /// extension keeps them out of the positional state layout.
+    #[serde(skip)]
+    pub held_update_callbacks: BTreeMap<String, Vec<crate::WorkflowUpdateOptionsUpdate>>,
     /// The id of each update that has completed in this run: the updates whose
     /// WorkflowExecutionUpdateCompleted event, in either form, is in its
     /// history. v1.31.0's mutable state keeps every completed update's record,
@@ -301,8 +306,9 @@ pub struct WorkflowState {
     /// the `WorkflowExecutionOptionsUpdated` event it authored; and an update's
     /// request id maps to the `WorkflowExecutionUpdateAdmitted` or
     /// `WorkflowExecutionUpdateAccepted` event that carries the update's
-    /// request (`mutable_state_impl.go:5640-5643, 5717-5721 @ v1.32.0`). A
-    /// start that reuses any of these ids is answered from the run instead of
+    /// request. A repeat caller's id belongs to its options event
+    /// (`service/history/workflow/mutable_state_impl.go:5640-5643,5717-5721,5912-5917 @ v1.32.0`).
+    /// A start that reuses any of these ids is answered from the run instead of
     /// starting another. Surfaced through `DescribeWorkflowExecution`'s
     /// `WorkflowExtendedInfo.request_id_infos`.
     ///
@@ -1764,6 +1770,7 @@ pub(crate) mod tests {
             pending_updates: BTreeMap::new(),
             admitted_updates: HashSet::new(),
             history_admitted_updates: BTreeSet::new(),
+            held_update_callbacks: Default::default(),
             completed_updates: BTreeSet::new(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),

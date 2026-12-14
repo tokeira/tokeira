@@ -58,6 +58,8 @@ pub const NEXUS_TASK_REQUESTS_TOTAL: &str = "tokeira_edge_nexus_task_requests_to
 pub const SERVICE_REQUESTS_TOTAL: &str = "tokeira_edge_service_requests_total";
 /// Caller-facing Nexus HTTP requests after route resolution (maps to `nexus_requests`).
 pub const NEXUS_REQUESTS_TOTAL: &str = "tokeira_edge_nexus_requests_total";
+/// Failed calls that reached the Nexus handler (maps to `nexus_request_errors`).
+pub const NEXUS_REQUEST_ERRORS_TOTAL: &str = "tokeira_edge_nexus_request_errors_total";
 /// Caller-facing Nexus HTTP request latency (maps to `nexus_latency`).
 pub const NEXUS_LATENCY_SECONDS: &str = "tokeira_edge_nexus_latency_seconds";
 /// Caller-facing Nexus HTTP requests rejected before dispatch (maps to
@@ -89,6 +91,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (NEXUS_TASK_REQUESTS_TOTAL, MetricType::Counter),
     (SERVICE_REQUESTS_TOTAL, MetricType::Counter),
     (NEXUS_REQUESTS_TOTAL, MetricType::Counter),
+    (NEXUS_REQUEST_ERRORS_TOTAL, MetricType::Counter),
     (NEXUS_LATENCY_SECONDS, MetricType::DurationHistogram),
     (NEXUS_REQUEST_PREPROCESS_ERRORS_TOTAL, MetricType::Counter),
 ];
@@ -237,23 +240,42 @@ pub fn record_service_request(namespace: &str, operation: &str) {
     .increment(1);
 }
 
-/// Record one terminal caller-facing Nexus HTTP outcome.
-///
-/// Temporal v1.31.0 attaches the resolved namespace, method and endpoint even
-/// when authorization rejects the call (`service/frontend/nexus_handler.go`).
-pub fn record_nexus_request(namespace: &str, method: &str, outcome: &str, nexus_endpoint: &str) {
-    counter!(
-        NEXUS_REQUESTS_TOTAL,
-        "namespace" => namespace.to_owned(),
-        "method" => method.to_owned(),
-        "outcome" => outcome.to_owned(),
-        "nexus_endpoint" => nexus_endpoint.to_owned(),
-    )
-    .increment(1);
+// Temporal installs service_name on the service handler and adds these
+// dimensions before resolving the namespace (temporal/fx.go:485 and
+// service/frontend/nexus_handler.go:361-374 @ v1.32.0).
+fn nexus_labels(
+    namespace: &str,
+    method: &str,
+    outcome: &str,
+    endpoint: &str,
+) -> Vec<metrics::Label> {
+    vec![
+        metrics::Label::new("namespace", namespace.to_owned()),
+        metrics::Label::new("method", method.to_owned()),
+        metrics::Label::new("outcome", outcome.to_owned()),
+        metrics::Label::new("nexus_endpoint", endpoint.to_owned()),
+        metrics::Label::new("service_name", "frontend"),
+    ]
 }
 
-/// Record caller-facing Nexus HTTP latency with the same dimensions as the
-/// terminal counter so an operator can correlate rate and duration.
+/// Record one Nexus request and, for a handler error, its matching error sample.
+pub fn record_nexus_request(namespace: &str, method: &str, outcome: &str, nexus_endpoint: &str) {
+    let labels = nexus_labels(namespace, method, outcome, nexus_endpoint);
+    // Namespace lookup returns before the deferred error and latency
+    // recorders are installed. All other unsuccessful local outcomes return
+    // an error (service/frontend/nexus_handler.go:106-111,370-400,491-499,634-640,708 @ v1.32.0).
+    if !matches!(
+        (method, outcome),
+        (_, "namespace_not_found")
+            | ("StartNexusOperation", "sync_success" | "async_success")
+            | ("CancelNexusOperation", "success")
+    ) {
+        counter!(NEXUS_REQUEST_ERRORS_TOTAL, labels.clone()).increment(1);
+    }
+    counter!(NEXUS_REQUESTS_TOTAL, labels).increment(1);
+}
+
+/// Handler latency shares the request dimensions for rate and duration queries.
 pub fn record_nexus_latency(
     namespace: &str,
     method: &str,
@@ -263,10 +285,7 @@ pub fn record_nexus_latency(
 ) {
     histogram!(
         NEXUS_LATENCY_SECONDS,
-        "namespace" => namespace.to_owned(),
-        "method" => method.to_owned(),
-        "outcome" => outcome.to_owned(),
-        "nexus_endpoint" => nexus_endpoint.to_owned(),
+        nexus_labels(namespace, method, outcome, nexus_endpoint)
     )
     .record(duration.as_secs_f64());
 }
@@ -533,6 +552,42 @@ mod tests {
             Some(&"StartNexusOperation".to_string())
         );
         assert_eq!(value, &DebugValue::Counter(1));
+    }
+
+    proptest! {
+        // Feature: v132-nexus, Property 10: error counter pairs with request counter
+        // Per label set, errors count exactly the calls returning a handler or operation error.
+        #[test]
+        fn nexus_error_samples_pair_with_requests(calls in prop::collection::vec((any::<bool>(), 0..6usize), 1..48)) {
+            let recorder = DebuggingRecorder::new();
+            let mut expected = HashMap::new();
+            with_local_recorder(&recorder, || {
+                for (start, index) in calls {
+                    let (method, successes) = if start {
+                        ("StartNexusOperation", ["sync_success", "async_success"])
+                    } else {
+                        ("CancelNexusOperation", ["success", "success"])
+                    };
+                    let outcome = [successes[0], successes[1], "namespace_not_found", "unauthorized", "handler_timeout", "handler_error:BAD_REQUEST"][index];
+                    let endpoint = if index == 2 { "_unknown_" } else { "endpoint" };
+                    record_nexus_request("ns", method, outcome, endpoint);
+                    *expected.entry((NEXUS_REQUESTS_TOTAL, method, outcome, endpoint)).or_insert(0u64) += 1;
+                    if index >= 3 {
+                        *expected.entry((NEXUS_REQUEST_ERRORS_TOTAL, method, outcome, endpoint)).or_insert(0) += 1;
+                    }
+                }
+            });
+            let actual = recorder.snapshotter().snapshot().into_vec();
+            prop_assert_eq!(actual.len(), expected.len());
+            for (key, _, _, value) in actual {
+                let labels: HashMap<_,_> = key.key().labels().map(|l| (l.key(),l.value())).collect();
+                prop_assert_eq!(labels.len(), 5);
+                prop_assert_eq!(labels["namespace"], "ns");
+                prop_assert_eq!(labels["service_name"], "frontend");
+                let count = expected[&(key.key().name(), labels["method"], labels["outcome"], labels["nexus_endpoint"])];
+                prop_assert_eq!(value, DebugValue::Counter(count));
+            }
+        }
     }
 
     // Feature: edge-nexus-http-dispatch, Property 7: one terminal caller-facing

@@ -842,6 +842,13 @@ where
             .await
     }
 
+    async fn started_update_transports(
+        &self,
+        token: &tokeira_types::WorkflowTaskToken,
+    ) -> Result<Vec<AdmittedUpdateRequest>> {
+        Ok(self.runtime.update_registry().take_task_updates(token))
+    }
+
     async fn pending_update_transports(
         &self,
         run_key: tokeira_types::RunKey,

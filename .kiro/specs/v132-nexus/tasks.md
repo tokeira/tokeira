@@ -149,29 +149,40 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 10.1, 10.4_
 
 - [ ] 3. Standalone refusals, metrics and update-callback attachment
-  - [ ] 3.1 Refuse the eight standalone RPCs with the Stock_Rejection
-    - Replace the `deferred_unary!` handlers; namespace check first; capability doc
-      and Feature_Matrix rows name `v132-nexus`.
+  - [x] 3.1 Refuse the eight standalone RPCs with the Stock_Rejection
+    - Authorize each method before namespace lookup, validate the namespace,
+      then return the disabled refusal (`service/frontend/fx.go:294-305`,
+      `common/authorization/interceptor.go:160-184`,
+      `common/api/metadata.go:92-106` and
+      `common/rpc/interceptor/namespace_validator.go:202-217,315-320 @ v1.32.0`).
     - _Requirements: 7.1, 7.2, 7.3, 7.4_
-  - [ ] 3.2 `nexus_request_errors`
-    - Edge counter recorded with every non-success `nexus_requests` sample; fix the
-      namespace-not-found label set the replay finds; fork bridge mapping.
+    - DONE. All eight RPCs and all fourteen HTTP bindings enforce this order.
+      The capability and compatibility notes describe the disabled gate.
+  - [x] 3.2 `nexus_request_errors`
+    - Count failures after namespace lookup and preserve the five request labels.
+      Map the error counter in the fork bridge.
     - _Requirements: 6.5, 8.1, 8.3_
-  - [ ] 3.3 Caller-side operation metrics
-    - Four terminal counters and the schedule-to-close latency, labelled with namespace,
-      endpoint and caller workflow type, recorded after the resolving transition commits;
-      fork bridge mapping.
-    - _Requirements: 8.2, 8.3_
-  - [ ] 3.4 Record update-callback attachments
+    - DONE. Generated call sequences check exact counter pairs and the lookup
+      exception. The bridge mapping is specified for the fork.
+  - [x] 3.3 Caller-side operation metrics
+    - Record four terminal counters and all three timers on committed starts
+      and closes. Include the timeout type on timeouts and outcome on close timers.
+    - _Requirements: 8.2–8.7_
+    - DONE. Generated outcomes cover every start kind, label and duration.
+      Lane tests cover failed, duplicate and retried writes.
+  - [x] 3.4 Record update-callback attachments
     - Kernel: `HistoryEventKind::WorkflowUpdateCallbacksAttached`, appended as the last
       variant under the umbrella's § Stored history across the delta specs (no envelope
-      change), and `held_callbacks` on `PendingUpdate`. Storage: a state-extension
+      change), and held callbacks keyed by admitted update id. Storage: a state-extension
       section for the held callbacks; a frozen-bytes test that a batch the current
       release wrote still decodes; round-trip tests. Release note: the runs a rollback
       can no longer read (design § Where the design touches §2, §3 and storage). Attach on an
       accepted update, hold on a sent one, flush after acceptance, dedupe by request
       id; register nothing. Edge: serialize the field.
-    - _Requirements: 9.1–9.5_
+    - _Requirements: 9.1–9.8_
+    - DONE. The lane selects updates at start and clears holds on server abort.
+      Tests pin the event and extension bytes, writer validation, stale ids,
+      redelivery, caller errors and nested wire options.
   - [ ] 3.5 Preserve the handler cause on canceled Nexus completions
     - Store the converted failure on `NexusOperationCanceled` in the shared
       history envelope for new fields on existing events
@@ -180,10 +191,12 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       application failure normalized to cancellation after history reload
       (`components/nexusoperations/completion.go:89-114 @ v1.32.0`).
     - _Requirements: 11.4_
-  - [ ] 3.6 Property tests: Property 9, Property 10, Property 11
-    - Tags: `… Property 9: standalone refusal`, `… Property 10: error counter pairs
-      with request counter`, `… Property 11: update-callback attachment events`
-    - _Requirements: 7.1, 7.3, 8.1, 9.1–9.5_
+  - [x] 3.6 Property tests: Property 9, Property 10, Property 11
+    - Tags: `… Property 9: standalone refusal`, `… Property 10: request errors
+      and operation latency`, `… Property 11: update-callback attachment events`
+    - _Requirements: 7.1, 7.3, 8.1, 8.2, 8.4–8.7, 9.1–9.8_
+    - DONE. Generated requests check each RPC, request and caller metrics,
+      real task starts, retries, rejection, close, buffering and replay.
   - [ ] 3.7 Checkpoint: bar green; corpus `TestNexusApiTestSuiteWithLegacyErrorPaths`,
     `TestNexusApiTestSuiteWithTemporalFailures`, `TestNexusAPIValidationTestSuite` and
     `TestNexusEndpointsOperatorSuite` clean three times; Ledger rows updated.

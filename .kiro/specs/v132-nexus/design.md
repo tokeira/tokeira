@@ -4,7 +4,7 @@
 
 This spec brings Tokeira's completion callbacks and workflow-scheduled Nexus operations to the
 answers Temporal server `1.32.0` gives. Most of the work is at the compatibility edge
-(callback admission, command-time Nexus checks, the standalone refusals, one metric)
+(callback admission, command-time Nexus checks, the standalone refusals, request and operation metrics)
 and in the runtime's outbound Nexus publisher (the callback URL a worker handler
 receives, the reserved endpoint, the not-found failures). The kernel checks command refusals in task order and takes the start metadata for an early
 completion from the completion command. A distinct event kind records an update
@@ -50,7 +50,7 @@ below keeps the observable answer and says how.
 | The history service's command handler looks up the endpoint registry while it handles `ScheduleNexusOperation` (`components/nexusoperations/workflow/commands.go:53-109 @ v1.32.0`) | The edge resolves each command's endpoint before it proposes the workflow-task completion, and replaces a refused command with the sentinel `WorkflowCommand::InvalidNexusOperation`; the kernel checks the sentinel after the task token and earlier commands | The kernel stays pure (§2), and the failure is authored atomically with the workflow-task reschedule, exactly as `InvalidSearchAttributes` and `InvalidDuration` already do (`crates/tokeira-kernel/src/command.rs:2478-2493`) |
 | The system endpoint's operations run in the history service through `StartNexusOperation` (`components/nexusoperations/executors.go:1112`; `service/history/handler.go:2543 @ v1.32.0`) | The runtime's outbound Nexus publisher runs SWS_Operation in-process through the same signal-with-start path the edge's `SignalWithStartWorkflowExecution` uses, then resolves the caller's operation with `Command::NexusOperationResolved` | History is authority (§3): the target's signal-with-start is one transition on the target run, the caller's resolution one transition on the caller run; the operation's request id makes the first idempotent, so a crash between the two retries to the same answer |
 | A CHASM callback component chooses internal or outbound delivery by URL (`chasm/lib/callback/component.go:96-110`; `chasm/lib/callback/request.go:105-118 @ v1.32.0`) | The runtime's callback firing already resolves System_Callback_URL to the local completion listener (`crates/tokeira-runtime/src/publisher.rs:117`) | Delivery is chosen by the URL alone in both |
-| Callbacks for a sent update wait in memory on the update object until acceptance (`service/history/workflow/update/update.go:411-433 @ v1.32.0`) | They wait in the run's durable `PendingUpdate` state | Same events in the same order; Tokeira's hold also survives a reload, which `1.32.0`'s in-memory hold does not promise. No corpus test observes the difference |
+| Callbacks for a sent update wait in memory on the update object until acceptance (`service/history/workflow/update/update.go:411-433 @ v1.32.0`) | They wait in the run's state extension, keyed by admitted update id | Each accepting transition has the same ordered requests after a reload. The extension lets the lane commit these requests under the run's fence without depending on a process-local waiter |
 | HSM and CHASM implementations behind rollout flags | One implementation | The corpus's two modes ask the same public questions; Tokeira gives one answer |
 
 ### Planes touched
@@ -79,7 +79,7 @@ flowchart LR
 ### Where the design touches §2, §3 and storage
 
 - **Kernel purity (§2).** The kernel gains one command variant carrying a refusal
-  reason, one field on an event kind and one list on `PendingUpdate`. The
+  reason, one field on an event kind and a map of held update callbacks. The
   endpoint registry and the SWS gate are read only by the edge and the runtime.
 - **History is authority (§3).** Every new outcome is a kernel transition: the
   workflow-task failure, the caller's `NexusOperationCompleted` or `NexusOperationFailed`,
@@ -95,12 +95,10 @@ flowchart LR
   `WorkflowExecutionOptionsUpdated` variant keeps its layout. The held callbacks are
   not part of `WorkflowState`'s positional layout: they go in a new state-extension
   section (`codec.rs:13-27`), which a release that does not know the tag skips.
-- **Rollback.** The previous release cannot read a run whose history holds the new
-  event: it fails on that batch with a postcard decode error, loudly and without
-  misreading. Only runs that attached completion callbacks to an update the run had
-  accepted or sent hold it. Every other run reads as before. On such a rollback the
-  previous release also drops the held-callback section when it rewrites a run, so a
-  request held for a sent update is forgotten. The release note says both.
+- **Rollback.** An older release cannot read a run holding an update callback
+  attachment event, either in a history batch or buffered in the state during a
+  workflow task. Postcard rejects the unknown variant. A run with only held
+  callbacks is readable, but an older writer drops those requests on rewrite.
 
 ## Components and Interfaces
 
@@ -362,39 +360,110 @@ registry. The registry reads its store on every call
 
 ### Standalone refusals (Requirement 7)
 
-Replace the eight `deferred_unary!` handlers
-(`crates/tokeira-edge/src/grpc/workflow_service.rs:4215-4262`) with handlers that run
-the namespace check every `WorkflowService` call runs, then return `UNIMPLEMENTED`
-`"Standalone Nexus operation is disabled"`. Update the capability field's doc
-(`crates/tokeira-edge/src/translate/mod.rs:742`) to cite the gate, keep its value
-`false`, and point the Feature_Matrix rows at `v132-nexus`.
+The edge authorizes the caller before looking up the namespace. For example, a
+denied poll returns `PERMISSION_DENIED` whether or not the namespace exists.
+`refuse_standalone_nexus` uses `admit_namespace_call` to check the namespace
+length, authorize the full WorkflowService method and requested namespace,
+then validate the namespace (`service/frontend/fx.go:294-305`,
+`common/authorization/interceptor.go:160-184` and
+`common/rpc/interceptor/namespace_validator.go:111-137,202-217 @ v1.32.0`).
+Describe, Poll, List and Count require read access. Start, RequestCancel,
+Terminate and Delete require write access (`common/api/metadata.go:92-106 @ v1.32.0`).
+Both HTTP bindings for each method use the same handler. Delete has only gRPC
+(`proto/upstream/temporal/api/workflowservice/v1/service.proto:1711-1719,1745-1752,1771-1778,1791-1798,1811-1818,1846-1854,2024-2032,2041`).
+
+An authorized caller gets `INVALID_ARGUMENT` `"Namespace not set on request."`
+for an empty name and `NOT_FOUND` for an unknown name. Only registered and
+deprecated namespaces pass the state check
+(`common/rpc/interceptor/namespace_validator.go:35,42-55,315-320,366-385 @ v1.32.0`).
+The handler then returns `UNIMPLEMENTED` `"Standalone Nexus operation is disabled"`
+even for an invalid poll wait stage (`chasm/lib/nexusoperation/frontend.go:34,118-126,319-321`
+and `chasm/lib/nexusoperation/config.go:32-36 @ v1.32.0`). The advertised capability
+stays false. The feature matrix names this spec and the refusal.
 
 ### Metrics (Requirement 8)
 
-- Add `NEXUS_REQUEST_ERRORS_TOTAL` beside `NEXUS_REQUESTS_TOTAL`
-  (`crates/tokeira-edge/src/metrics.rs:59-66`), recorded where `record_nexus_request`
-  is recorded with a non-success outcome, with the same labels.
-- Add the four terminal counters and the schedule-to-close latency in the runtime,
-  recorded after the resolving transition commits, labelled with the namespace, the
-  endpoint name and the caller's workflow type.
-- Map each in the fork's metrics bridge (`tests/testcore/tokeira_metrics_bridge.go` on
-  Conformance_Branch).
+The edge counts one error for each unsuccessful start or cancel after namespace
+lookup. A missing namespace records only the request. Each sample carries
+`namespace`, `method`, `outcome`, `nexus_endpoint` and `service_name = frontend`
+(`service/frontend/nexus_handler.go:106-111,361-400,634-640` and
+`temporal/fx.go:485 @ v1.32.0`).
+
+The runtime reads the endpoint, schedule and any previous start from the
+operation on each write attempt. Only the successful commit emits samples,
+including when a workflow task delays the events. Every sample carries
+`namespace`, `nexus_endpoint`, `workflowType` and `service_name = history`.
+The timeout counter adds `timeout_type`. Both timers ending at close add
+`outcome`, one of `succeeded`, `failed`, `canceled` and `timedout`.
+The fork maps the four counters and three histogram counts to their Temporal
+names (`components/nexusoperations/metrics.go:22-115`,
+`chasm/lib/nexusoperation/metrics.go:15-47`,
+`chasm/lib/nexusoperation/gen/nexusoperationpb/v1/operation.pb.go:99-106`
+and `temporal/fx.go:485 @ v1.32.0`).
+
+| Committed transition | Latencies |
+|---|---|
+| Async start | Schedule to start, with the four base labels alone |
+| Close after start | Schedule to close and start to close |
+| Synchronous close or timeout before start | Schedule to close and an equal schedule to start |
+| Completion providing the missing start | All three, using the supplied start time or the transition time when absent |
+| Retryable attempt failure | None |
+
+For example, a completion without a previous start or supplied time reports
+zero start to close. A callback on a started operation uses the recorded start
+and emits no second schedule to start
+(`components/nexusoperations/executors.go:511-521`,
+`components/nexusoperations/completion.go:138-163,207-213,261-281`,
+`chasm/lib/nexusoperation/operation_statemachine.go:138-140` and
+`chasm/lib/nexusoperation/operation.go:664-678 @ v1.32.0`).
 
 ### Update-callback attachment (Requirement 9)
 
-In the kernel's update admission, after `v132-lifecycle-fidelity`'s `request_id` precondition:
+A repeat request with callbacks passes the `request_id` check before the lane
+applies `AttachUpdateCallbacks`. The lane reads the worker delivery flag on each
+attempt. Only accepted updates have a `PendingUpdate`, so requests awaiting
+acceptance belong to the admitted id. For example, a worker can accept and
+complete an update in one reply. The held requests enter history between those
+two events (`service/history/workflow/update/update.go:646-657 @ v1.32.0`).
 
-- accepted update → append `WorkflowUpdateCallbacksAttached` with
-  `workflow_update_options = [{update_id, attached_request_id, attached_completion_callbacks}]`
-  unless `request_id_infos` already holds the id; record the id;
-- sent, not accepted → push `{request_id, callbacks}` onto the update's
-  `held_callbacks` unless an entry with that id is there;
-- on acceptance → after the accepted event, one such event per held entry, skipping ids
-  the run already holds, then clear the list;
-- completed or earlier → nothing.
+The lane marks the selected updates sent at task-start commit before processing
+another command. The edge can take those payloads once. A forwarded task only
+carries requests that passed envelope sizing. Inline starts follow the same rule
+after resolving the previous task, with heartbeats excluding already sent updates
+(`service/history/api/recordworkflowtaskstarted/api.go:55-101,452-457`,
+`service/history/api/respondworkflowtaskcompleted/api.go:782-792`,
+`service/history/workflow/update/registry.go:327-357` and
+`service/history/workflow/update/update.go:563-591 @ v1.32.0`).
 
-No callback is registered: nothing is added to the run's callback list, so no dispatch
-op is produced.
+| State or transition | Attachment result |
+|---|---|
+| Unsent or completed | No attachment |
+| Sent | Hold each distinct request id in arrival order |
+| Explicit worker failure or task timeout | Keep the update sent and continue taking repeats until redelivery |
+| Server rejects completion | Clear holds and answer sent waiters with `WorkflowNotReady`. A dropped transient failure also clears holds. Tokeira keeps the original durable admission available for redelivery so the same id can be retried without a second admission |
+| Worker rejects update or workflow closes before acceptance | Discard holds |
+| Acceptance | Claim the original request id first, then write one event per unknown held id before a response in the same completion |
+| Accepted | Write one event unless the run already knows the id |
+
+For example, a repeat between a worker failure and the retry still attaches on
+acceptance. A server rejection instead aborts the sent update. The lane commits
+the discarded holds before waking waiters, so redelivery cannot claim an aborted
+request id (`service/history/api/respondworkflowtaskfailed/api.go:110-139`,
+`service/history/timer_queue_active_task_executor.go:428-442`,
+`service/history/api/respondworkflowtaskcompleted/api.go:486-515`,
+`service/history/workflow/update/abort_reason.go:86-103` and
+`service/history/workflow/update/update.go:258-305,384-447,725-731 @ v1.32.0`).
+
+Writers reject holds without an admitted update and malformed requests.
+Readers ignore stale update ids as for the history-admitted section and reject
+malformed payloads. Frozen bytes pin the nested options, event variant 68 and
+state extension section 10.
+
+These events register no callbacks and cause no dispatch. A repeat request
+on an accepted update during a started workflow task buffers the event. The
+flush updates only the outer request id, so the nested id remains marked
+buffered on the running execution (`service/history/historybuilder/event_store.go:97-105,297-359,441-445`
+and `service/history/workflow/mutable_state_impl.go:5912-5917,8632-8635 @ v1.32.0`).
 
 ## Data Models
 
@@ -403,7 +472,7 @@ op is produced.
 | `tokeira_kernel::WorkflowCommand` | `InvalidNexusOperation { refusal: NexusCommandRefusal }` | `WorkflowTaskFailedEventAttributes` with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` |
 | `HistoryEventKind::WorkflowUpdateCallbacksAttached` | new variant, appended last: `{ workflow_update_options: Vec<WorkflowUpdateOptionsUpdate> }`; the envelope version does not change; the serializer writes it as event type `WORKFLOW_EXECUTION_OPTIONS_UPDATED` with only field 8 set | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) |
 | `WorkflowUpdateOptionsUpdate` (kernel) | new: `update_id`, `attached_request_id`, `attached_completion_callbacks` | `WorkflowExecutionOptionsUpdatedEventAttributes.WorkflowUpdateOptionsUpdate` |
-| `PendingUpdate` | `+ held_callbacks: Vec<(String, Vec<CompletionCallback>)>`, `#[serde(skip)]` in the positional layout and stored in a state-extension section | none |
+| `WorkflowState` | `held_update_callbacks: BTreeMap<String, Vec<WorkflowUpdateOptionsUpdate>>` in extension section 10 only. Each callback retains its protobuf bytes and links. | none |
 | edge constants | `MAX_CALLBACKS_PER_EXECUTION = 2000`; keys renamed | `callback.maxPerExecution`, `callback.allowedAddresses` |
 | edge metric | `+ tokeira_edge_nexus_request_errors_total` | `nexus_request_errors` |
 
@@ -515,32 +584,38 @@ run and a caller result equal to the one an uninterrupted run produces.
 
 ### Property 9: Standalone refusal
 
-*For any* of the eight standalone RPCs and any request on an existing namespace, the
-answer is `UNIMPLEMENTED` `"Standalone Nexus operation is disabled"` and no state
-changes.
+*For any* of the eight standalone RPCs within the namespace length limit, denial
+returns `PERMISSION_DENIED` without a namespace lookup. After authorization,
+an empty name returns `INVALID_ARGUMENT` and an unknown name returns `NOT_FOUND`.
+Every admitted request returns `UNIMPLEMENTED` `"Standalone Nexus operation is disabled"`
+regardless of the operation fields. No request changes state.
 
 **Validates: Requirements 7.1, 7.3**
 
-### Property 10: Error counter pairs with request counter
+### Property 10: Request errors and operation latency
 
 *For any* sequence of Nexus HTTP starts and cancels, the `nexus_request_errors` samples
-equal, label for label, the `nexus_requests` samples of the requests that ended with an
-error: every start outcome other than `sync_success` and `async_success`, and every
-cancel outcome other than `success`.
+equal, label for label, the `nexus_requests` samples whose handler returned an
+error. After namespace lookup succeeds this includes every start outcome other
+than `sync_success` and `async_success`, and every cancel outcome other than
+`success`. A namespace lookup failure records only `nexus_requests`.
 
-**Validates: Requirements 8.1**
+*For any* operation outcome and start time, the committed samples match the
+latencies table, with one outcome counter at close and one schedule to start
+across the entire operation.
+
+**Validates: Requirements 8.1, 8.2, 8.4–8.7**
 
 ### Property 11: Update-callback attachment events
 
-*For any* interleaving of update requests carrying callbacks and request ids with the
-update's send, accept and complete steps, the run writes exactly one
-`WorkflowUpdateCallbacksAttached` event (served as `WORKFLOW_EXECUTION_OPTIONS_UPDATED`)
-per distinct request id that arrives while the update
-is sent or accepted and that the run does not already hold, each after the update's
-accepted event; a request arriving before the update is sent, or after it completes,
-writes nothing; and no callback is registered.
+*For any* interleaving of repeat requests, task starts, retries, acceptance,
+response, rejection and close, the run records one options event per distinct
+unknown request id held through acceptance or attached after acceptance and
+before completion. No discarded hold claims its id. The live run deduplicates
+buffered attachments immediately and replay recovers each id with its numbered
+event. No callback is registered.
 
-**Validates: Requirements 9.1–9.5**
+**Validates: Requirements 9.1–9.8**
 
 ### Property 12: Namespace substitution is single-pass
 
@@ -577,7 +652,9 @@ fields, validation succeeds and a TOML round-trip preserves the exact template.
 | Endpoint deleted before start or cancel | `NexusResolution::Failed` | `NOT_FOUND` handler failure "endpoint not registered", non-retryable |
 | Invalid callback expression | Configuration validation error | Startup fails with the field and expression |
 | External start without a template | Retryable delivery error | No request or operation transition |
-| Standalone RPC | edge refusal | `UNIMPLEMENTED` "Standalone Nexus operation is disabled" |
+| Standalone RPC denied by policy | authorization | `PERMISSION_DENIED` |
+| Authorized standalone RPC with empty or unknown namespace | namespace validation | `INVALID_ARGUMENT` "Namespace not set on request." or `NOT_FOUND`, respectively |
+| Admitted standalone RPC | edge refusal | `UNIMPLEMENTED` "Standalone Nexus operation is disabled" |
 
 ## Remaining differences from `1.32.0`
 
@@ -586,7 +663,7 @@ fields, validation succeeds and a TOML round-trip preserves the exact template.
 ## Testing Strategy
 
 - Property tests (`proptest`) for Properties 1–4 and 6–7 in the edge, 8 and 11 against
-  the kernel and runtime with the in-memory store, 9 and 10 in the edge.
+  the kernel and runtime with the in-memory store, 9 in the edge and 10 in the edge and runtime.
 - Property tests for Property 5 in the runtime and edge check the dispatched URL,
   the callback header on the wire and the operation identified by the inbound handler.
 - Property 12 exercises both namespace substitutions in the publisher. Property 13

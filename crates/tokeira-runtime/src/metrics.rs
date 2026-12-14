@@ -1,6 +1,7 @@
 //! Runtime metric definitions and recording helpers.
 
 use metrics::{counter, gauge, histogram};
+use tokeira_kernel::{NexusCompletionOutcome, NexusResolution, NexusTimeoutType};
 use tokeira_observability::{
     NotShardOwnerOperationLabel, OutcomeLabel, QueryBufferOutcomeLabel, QueryDispatchOutcomeLabel,
     QueryDispatchPathLabel, RetryOutcomeLabel,
@@ -187,6 +188,25 @@ pub const WORKER_COMPUTE_METRIC_LABEL_KEYS: &[(&str, &[&str])] = &[
 pub const NEXUS_OUTBOUND_REQUESTS_TOTAL: &str = "tokeira_runtime_nexus_outbound_requests_total";
 pub const NEXUS_OUTBOUND_LATENCY_SECONDS: &str = "tokeira_runtime_nexus_outbound_latency_seconds";
 
+/// Workflow operations that returned a result.
+pub const NEXUS_OPERATION_SUCCESS_TOTAL: &str = "tokeira_runtime_nexus_operation_success_total";
+/// Terminal failures, excluding failures that will be retried.
+pub const NEXUS_OPERATION_FAIL_TOTAL: &str = "tokeira_runtime_nexus_operation_fail_total";
+/// Canceled operations, independent of cancellation delivery attempts.
+pub const NEXUS_OPERATION_CANCEL_TOTAL: &str = "tokeira_runtime_nexus_operation_cancel_total";
+/// Expired operations by the deadline that fired.
+pub const NEXUS_OPERATION_TIMEOUT_TOTAL: &str = "tokeira_runtime_nexus_operation_timeout_total";
+/// Caller latency including all attempts, measured from the original schedule.
+pub const NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS: &str =
+    "tokeira_runtime_nexus_operation_schedule_to_close_latency_seconds";
+
+/// Delay until an async start, or until close if no start was recorded.
+pub const NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS: &str =
+    "tokeira_runtime_nexus_operation_schedule_to_start_latency_seconds";
+/// Time spent running asynchronously, by terminal outcome.
+pub const NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS: &str =
+    "tokeira_runtime_nexus_operation_start_to_close_latency_seconds";
+
 /// Time from the dispatch of this attempt until accepted pickup.
 pub const TASK_SCHEDULE_TO_START_LATENCY_SECONDS: &str =
     "tokeira_runtime_task_schedule_to_start_latency_seconds";
@@ -345,6 +365,22 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (ACTIVITY_TERMINATE_TOTAL, MetricType::Counter),
     (ACTIVITY_HEARTBEAT_COUNT_TOTAL, MetricType::Counter),
     (ACTIVITY_PAYLOAD_SIZE_TOTAL, MetricType::Counter),
+    (NEXUS_OPERATION_SUCCESS_TOTAL, MetricType::Counter),
+    (NEXUS_OPERATION_FAIL_TOTAL, MetricType::Counter),
+    (NEXUS_OPERATION_CANCEL_TOTAL, MetricType::Counter),
+    (NEXUS_OPERATION_TIMEOUT_TOTAL, MetricType::Counter),
+    (
+        NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS,
+        MetricType::Histogram,
+    ),
+    (
+        NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS,
+        MetricType::Histogram,
+    ),
+    (
+        NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS,
+        MetricType::Histogram,
+    ),
     (NEXUS_OUTBOUND_REQUESTS_TOTAL, MetricType::Counter),
     (
         NEXUS_OUTBOUND_LATENCY_SECONDS,
@@ -619,6 +655,149 @@ impl<'a> ActivityMetrics<'a> {
         if terminal_age.is_some() {
             counter!(ACTIVITY_TIMEOUT_TOTAL, labels).increment(1);
         }
+    }
+}
+
+/// The resolving transition removes its operation, so capture the schedule
+/// and endpoint from the exact image being fenced. Nothing is emitted until
+/// the store confirms that attempt committed.
+#[derive(Debug)]
+pub(crate) struct NexusOperationMetric {
+    endpoint: String,
+    schedule_to_start: Option<time::Duration>,
+    close: Option<NexusOperationClose>,
+}
+
+#[derive(Debug)]
+struct NexusOperationClose {
+    schedule_to_close: time::Duration,
+    start_to_close: Option<time::Duration>,
+    counter: &'static str,
+    outcome: &'static str,
+    timeout_type: Option<&'static str>,
+}
+
+impl NexusOperationMetric {
+    pub(crate) fn for_attempt(
+        loaded: &tokeira_kernel::LoadedRun,
+        command: &tokeira_kernel::Command,
+    ) -> Option<Self> {
+        let (
+            tokeira_kernel::LoadedRun::Existing(state),
+            tokeira_kernel::Command::NexusOperationResolved(req),
+        ) = (loaded, command)
+        else {
+            return None;
+        };
+        let op = state.pending_nexus_operations.get(&req.operation_id)?;
+        Self::for_resolution(
+            &req.resolution,
+            &op.endpoint,
+            op.scheduled_at,
+            op.started_at,
+            req.now,
+        )
+    }
+
+    // A callback can supply the missing start and close in one transaction.
+    // With a prior start, its timestamp wins and schedule-to-start was already
+    // counted (components/nexusoperations/completion.go:138-163,207-213,261-281,
+    // components/nexusoperations/executors.go:511-518 @ v1.32.0).
+    fn for_resolution(
+        resolution: &NexusResolution,
+        endpoint: &str,
+        scheduled: time::OffsetDateTime,
+        started: Option<time::OffsetDateTime>,
+        now: time::OffsetDateTime,
+    ) -> Option<Self> {
+        let (counter, outcome, timeout_type) = match resolution {
+            NexusResolution::AttemptFailed { .. } => return None,
+            NexusResolution::Started { .. } => {
+                return Some(Self {
+                    endpoint: endpoint.to_owned(),
+                    schedule_to_start: Some(now - scheduled),
+                    close: None,
+                });
+            }
+            NexusResolution::Completed { .. }
+            | NexusResolution::CompletionReceived {
+                outcome: NexusCompletionOutcome::Succeeded { .. },
+                ..
+            } => (NEXUS_OPERATION_SUCCESS_TOTAL, "succeeded", None),
+            NexusResolution::Failed { .. }
+            | NexusResolution::CompletionReceived {
+                outcome: NexusCompletionOutcome::Failed { .. },
+                ..
+            } => (NEXUS_OPERATION_FAIL_TOTAL, "failed", None),
+            NexusResolution::Canceled
+            | NexusResolution::CompletionReceived {
+                outcome: NexusCompletionOutcome::Canceled,
+                ..
+            } => (NEXUS_OPERATION_CANCEL_TOTAL, "canceled", None),
+            NexusResolution::TimedOut { timeout_type } => (
+                NEXUS_OPERATION_TIMEOUT_TOTAL,
+                "timedout",
+                Some(match timeout_type {
+                    NexusTimeoutType::ScheduleToClose => "ScheduleToClose",
+                    NexusTimeoutType::ScheduleToStart => "ScheduleToStart",
+                    NexusTimeoutType::StartToClose => "StartToClose",
+                }),
+            ),
+        };
+        let async_start = started.or_else(|| match resolution {
+            NexusResolution::CompletionReceived { start_time, .. } => {
+                Some(start_time.unwrap_or(now))
+            }
+            _ => None,
+        });
+        Some(Self {
+            endpoint: endpoint.to_owned(),
+            schedule_to_start: started
+                .is_none()
+                .then(|| async_start.unwrap_or(now) - scheduled),
+            close: Some(NexusOperationClose {
+                schedule_to_close: now - scheduled,
+                start_to_close: async_start.map(|start| now - start),
+                counter,
+                outcome,
+                timeout_type,
+            }),
+        })
+    }
+
+    // Only timers ending at close carry outcome, and only the timeout
+    // counter carries timeout_type (components/nexusoperations/metrics.go:22-39,62-63,80-115,
+    // chasm/lib/nexusoperation/gen/nexusoperationpb/v1/operation.pb.go:99-106 @ v1.32.0).
+    pub(crate) fn record(&self, namespace: &str, workflow_type: &str) {
+        let mut labels = vec![
+            metrics::Label::new("service_name", "history"),
+            metrics::Label::new("namespace", namespace.to_owned()),
+            metrics::Label::new("nexus_endpoint", self.endpoint.clone()),
+            metrics::Label::new("workflowType", workflow_type.to_owned()),
+        ];
+        if let Some(elapsed) = self.schedule_to_start {
+            histogram!(
+                NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS,
+                labels.clone()
+            )
+            .record(elapsed.as_seconds_f64());
+        }
+        let Some(close) = &self.close else { return };
+        let mut counter_labels = labels.clone();
+        if let Some(timeout) = close.timeout_type {
+            counter_labels.push(metrics::Label::new("timeout_type", timeout));
+        }
+        counter!(close.counter, counter_labels).increment(1);
+        labels.push(metrics::Label::new("outcome", close.outcome));
+        if let Some(elapsed) = close.start_to_close {
+            histogram!(
+                NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS,
+                labels.clone()
+            )
+            .record(elapsed.as_seconds_f64());
+        }
+        histogram!(NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS, labels)
+            .record(close.schedule_to_close.as_seconds_f64());
     }
 }
 
@@ -1092,6 +1271,167 @@ mod tests {
         }
         overrides.clear(key);
         assert_eq!(activity_queue_label("queue"), "queue");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+        // Feature: v132-nexus, Property 10: caller latency by start kind and outcome
+        // Each start contributes one untagged delay and only async closes have a running time.
+        #[test]
+        fn nexus_operation_metrics_distinguish_terminal_outcomes(
+            wait in 1i64..20_000, active in 1i64..20_000,
+        ) {
+            check_caller_metrics(wait, active)?;
+        }
+    }
+
+    fn check_caller_metrics(wait: i64, active: i64) -> Result<(), TestCaseError> {
+        let scheduled = time::OffsetDateTime::UNIX_EPOCH;
+        let start = scheduled + time::Duration::milliseconds(wait);
+        let close = start + time::Duration::milliseconds(active);
+        let started = NexusResolution::Started {
+            operation_token: "token".into(),
+            links: vec![],
+        };
+        let retry = NexusResolution::AttemptFailed {
+            failure: tokeira_types::Payload::new(vec![]),
+            next_attempt_at: start,
+        };
+        prop_assert!(
+            NexusOperationMetric::for_resolution(&retry, "payments", scheduled, None, start)
+                .is_none()
+        );
+        let record = |resolution: &NexusResolution, since, now| {
+            let recorder = DebuggingRecorder::new();
+            with_local_recorder(&recorder, || {
+                NexusOperationMetric::for_resolution(resolution, "payments", scheduled, since, now)
+                    .unwrap()
+                    .record("tenant", "Purchase");
+            });
+            snapshot_map(&recorder)
+        };
+        let delayed = NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS;
+        let running = NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS;
+        let total = NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS;
+        let start_samples = record(&started, None, start);
+        prop_assert_eq!(start_samples.len(), 1);
+        assert_nexus_timer(&start_samples[delayed], None, start - scheduled);
+        for (resolution, name, outcome, timeout) in [
+            (
+                NexusResolution::Completed {
+                    result: Default::default(),
+                    links: Vec::new(),
+                },
+                NEXUS_OPERATION_SUCCESS_TOTAL,
+                "succeeded",
+                None,
+            ),
+            (
+                NexusResolution::Failed {
+                    failure: tokeira_types::Payload::new(vec![]),
+                },
+                NEXUS_OPERATION_FAIL_TOTAL,
+                "failed",
+                None,
+            ),
+            (
+                NexusResolution::Canceled,
+                NEXUS_OPERATION_CANCEL_TOTAL,
+                "canceled",
+                None,
+            ),
+            (
+                NexusResolution::TimedOut {
+                    timeout_type: NexusTimeoutType::ScheduleToClose,
+                },
+                NEXUS_OPERATION_TIMEOUT_TOTAL,
+                "timedout",
+                Some("ScheduleToClose"),
+            ),
+            (
+                NexusResolution::TimedOut {
+                    timeout_type: NexusTimeoutType::StartToClose,
+                },
+                NEXUS_OPERATION_TIMEOUT_TOTAL,
+                "timedout",
+                Some("StartToClose"),
+            ),
+            (
+                NexusResolution::TimedOut {
+                    timeout_type: NexusTimeoutType::ScheduleToStart,
+                },
+                NEXUS_OPERATION_TIMEOUT_TOTAL,
+                "timedout",
+                Some("ScheduleToStart"),
+            ),
+        ] {
+            for since in [None, Some(start)] {
+                let samples = record(&resolution, since, close);
+                prop_assert_eq!(samples.len(), 3);
+                let (labels, count) = &samples[name];
+                prop_assert_eq!(count, &DebugValue::Counter(1));
+                prop_assert_eq!(labels.len(), 4 + usize::from(timeout.is_some()));
+                prop_assert_eq!(labels.get("timeout_type").map(String::as_str), timeout);
+                assert_nexus_labels(labels);
+                assert_nexus_timer(&samples[total], Some(outcome), close - scheduled);
+                if since.is_some() {
+                    assert_nexus_timer(&samples[running], Some(outcome), close - start);
+                } else {
+                    assert_nexus_timer(&samples[delayed], None, close - scheduled);
+                }
+            }
+            let callback = match resolution {
+                NexusResolution::Completed { result, .. } => {
+                    NexusCompletionOutcome::Succeeded { result }
+                }
+                NexusResolution::Failed { failure } => NexusCompletionOutcome::Failed { failure },
+                NexusResolution::Canceled => NexusCompletionOutcome::Canceled,
+                _ => continue,
+            };
+            for supplied in [Some(start), None] {
+                let reply = NexusResolution::CompletionReceived {
+                    namespace_id: None,
+                    workflow_id: None,
+                    operation_token: "token".into(),
+                    start_links: vec![],
+                    start_time: supplied,
+                    outcome: callback.clone(),
+                };
+                for since in [None, Some(start)] {
+                    let samples = record(&reply, since, close);
+                    prop_assert_eq!(samples.len(), 3 + usize::from(since.is_none()));
+                    prop_assert_eq!(&samples[name].1, &DebugValue::Counter(1));
+                    assert_nexus_labels(&samples[name].0);
+                    let effective = since.or(supplied).unwrap_or(close);
+                    assert_nexus_timer(&samples[total], Some(outcome), close - scheduled);
+                    assert_nexus_timer(&samples[running], Some(outcome), close - effective);
+                    if since.is_none() {
+                        assert_nexus_timer(&samples[delayed], None, effective - scheduled);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_nexus_labels(tags: &HashMap<String, String>) {
+        assert_eq!(tags["namespace"], "tenant");
+        assert_eq!(tags["service_name"], "history");
+        assert_eq!(tags["nexus_endpoint"], "payments");
+        assert_eq!(tags["workflowType"], "Purchase");
+    }
+
+    fn assert_nexus_timer(
+        (labels, value): &(HashMap<String, String>, DebugValue),
+        outcome: Option<&str>,
+        elapsed: time::Duration,
+    ) {
+        assert_nexus_labels(labels);
+        assert_eq!(labels.len(), 4 + usize::from(outcome.is_some()));
+        assert_eq!(labels.get("outcome").map(String::as_str), outcome);
+        assert!(
+            matches!(value, DebugValue::Histogram(samples) if samples.len() == 1 && samples[0].into_inner() == elapsed.as_seconds_f64())
+        );
     }
 
     #[test]

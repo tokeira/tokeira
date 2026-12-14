@@ -479,10 +479,7 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         // Freeze transport payloads before the commit. New admissions cannot
         // enlarge this response; they remain unsent for a later task. Queries
         // retain their sender and payload until a worker actually answers.
-        let updates = self
-            .runtime
-            .update_registry()
-            .snapshot_pending_updates(run_key);
+        let updates = prepared.updates();
         let queries = self.runtime.buffered_queries().snapshot(run_key);
         // The only variable metadata comes from immutable run coordinates and
         // this request. Six bytes per source byte bounds JSON escaping, with
@@ -577,14 +574,15 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         let barrier = started
             .last_event_id_at_start
             .max(started.token.started_event_id);
-        let delivered = self.runtime.update_registry().mark_prepared_updates_sent(
-            run_key,
-            &updates,
-            started.token.attempt > 1,
-        );
-        decorations
-            .messages
-            .retain(|message| delivered.contains(&message.protocol_instance_id));
+        let delivered = self
+            .runtime
+            .update_registry()
+            .take_task_updates(&started.token);
+        decorations.messages.retain(|message| {
+            delivered
+                .iter()
+                .any(|update| update.update_id == message.protocol_instance_id)
+        });
         for message in &mut decorations.messages {
             message.sequencing_event_id = Some(started.token.started_event_id - 1);
         }

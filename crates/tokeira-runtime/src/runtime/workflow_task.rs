@@ -68,11 +68,18 @@ struct PolledWorkflowTaskTarget {
 /// this image: its own state and the commit fence remain authoritative.
 #[derive(Debug)]
 pub struct PreparedWorkflowStart {
+    updates: Vec<AdmittedUpdateRequest>,
     state: WorkflowState,
     history_size_bytes: i64,
 }
 
 impl PreparedWorkflowStart {
+    /// The largest selection this prepared start may send. An admission
+    /// after envelope sizing must not enlarge the forwarded response.
+    pub fn updates(&self) -> &[AdmittedUpdateRequest] {
+        &self.updates
+    }
+
     /// Authoritative image for namespace, normal/sticky policy and envelope binding.
     pub fn state(&self) -> &WorkflowState {
         &self.state
@@ -92,6 +99,7 @@ struct WorkflowStartRouting {
 /// Unrelated transitions can advance the image without invalidating the start.
 #[derive(Clone)]
 pub(crate) struct WorkflowStartCheck {
+    pub(crate) updates: Vec<AdmittedUpdateRequest>,
     run_id: RunId,
     normal_queue: TaskQueueName,
     offered: DispatchableWorkflowTask,
@@ -1100,8 +1108,11 @@ where
 
     /// Load owner-local authority once; callers must authenticate before preparing.
     pub async fn prepare_workflow_start(&self, run_key: RunKey) -> Result<PreparedWorkflowStart> {
-        self.prepare_workflow_start_scoped(run_key, "execution-owner/preparation")
-            .await
+        let mut prepared = self
+            .prepare_workflow_start_scoped(run_key, "execution-owner/preparation")
+            .await?;
+        prepared.updates = self.update_registry.snapshot_pending_updates(run_key);
+        Ok(prepared)
     }
 
     async fn prepare_workflow_start_scoped(
@@ -1116,6 +1127,7 @@ where
             return Err(crate::lane::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
         };
         Ok(PreparedWorkflowStart {
+            updates: Vec::new(),
             state,
             history_size_bytes: stats.history_size_bytes,
         })
@@ -1353,10 +1365,6 @@ where
         let run_key = req.token.run_key;
         let completion_token = req.token.clone();
         let completion_identity = req.identity.clone();
-        // A heartbeat completion (`ForceCreateNewWorkflowTask`) never re-sent
-        // the already-sent updates, so it must not reject-unprocessed them
-        // (Req 9 guard, workflow_task_completed_handler.go:229-231 @ v1.31.0).
-        let is_heartbeat_completion = req.force_new_workflow_task;
         // Stamp the set of updates DELIVERED on this task (Sent, not yet
         // accepted) so the kernel can reject-unprocessed the ones the worker
         // ignored within the same completion transition, distinguishing them
@@ -1425,41 +1433,6 @@ where
             inline.history_size_bytes = stats.history_size_bytes;
         }
         req.delivered_update_ids = self.update_registry.sent_update_ids(run_key);
-        // Rejections write NO history event (v1.31.0's
-        // RejectWorkflowExecutionUpdate is a documented no-op), so the lane's
-        // post-commit event scan cannot resolve their waiters — capture them
-        // before `req` moves and publish the rejection outcomes once the
-        // completion durably commits.
-        let rejected_updates: Vec<(String, tokeira_types::Payload)> = req
-            .commands
-            .iter()
-            .filter_map(|command| match command {
-                tokeira_kernel::WorkflowCommand::ProtocolMessage {
-                    body: tokeira_kernel::UpdateProtocolBody::Rejected { update_id, failure },
-                    ..
-                }
-                | tokeira_kernel::WorkflowCommand::UpdateRejected { update_id, failure } => {
-                    Some((update_id.clone(), failure.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        // Pre-claim each rejected update's waiters BEFORE the commit, so a close
-        // command in the SAME completion cannot abort them first via the lane's
-        // post-commit `drain_for_run`: v1.31.0 applies the rejection as an effect
-        // and only the close-abort touches still-pending updates, so a
-        // rejected-and-closed update reports its worker rejection, not
-        // `AbortedByClosingWorkflow` (`TestCompleteWorkflow_AbortUpdates/`
-        // `update_rejected_*`). The held waiters are resolved once the
-        // completion durably commits.
-        let held_rejections: Vec<(tokeira_types::Payload, Vec<crate::update::UpdateWaiter>)> =
-            rejected_updates
-                .into_iter()
-                .map(|(update_id, failure)| {
-                    let waiters = self.update_registry.take_entry_waiters(run_key, &update_id);
-                    (failure, waiters)
-                })
-                .collect();
         // A server-decided failure of this completion is authored on behalf of
         // the same authenticated worker call. Preserve its edge-derived
         // principal before moving the request into the first kernel attempt.
@@ -1519,21 +1492,11 @@ where
                 None => cause.as_str().to_string(),
             };
             runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
-            // R.3: a server-decided WFT failure (invalid command) aborts Sent
-            // update waiters too — v1.31.0's `AbortReasonWorkflowTaskFailed`
-            // fires for every `wtFailedCause != nil` completion, not only bad
-            // update messages (respondworkflowtaskcompleted/api.go:454-460 @
-            // v1.31.0). Fired before the WFT-failed persist (see the bad-message
-            // arm) so it reads the still-Sent state.
-            self.update_registry.abort_sent_for_wft_failure(run_key);
-            let is_unhandled_command =
-                cause == tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand;
-            let drop_without_failing = completion_token.attempt > 1 && !is_unhandled_command;
-            if !drop_without_failing
-                && let Err(error) = self
-                    .submit_for_owned_shard(
-                        run_key,
-                        Command::WorkflowTaskFailed(tokeira_kernel::WorkflowTaskFailedRequest {
+            if let Err(error) = self
+                .submit_for_owned_shard(
+                    run_key,
+                    Command::WorkflowTaskCompletionFailed(
+                        tokeira_kernel::WorkflowTaskFailedRequest {
                             logical_seq: completion_token.logical_seq,
                             started_event_id: completion_token.started_event_id,
                             failure_cause: cause,
@@ -1547,9 +1510,10 @@ where
                             history_size_bytes: 0,
                             advice_policy: continue_as_new_advice_policy(),
                             terminate_reason: terminates.then(|| wire_message.clone()),
-                        }),
-                    )
-                    .await
+                        },
+                    ),
+                )
+                .await
             {
                 tracing::warn!(
                     ?error,
@@ -1587,26 +1551,11 @@ where
             // workflow_task_completed_handler.go:1502-1510 @ v1.31.0).
             let persisted_message = format!("{}: {}", cause.as_str(), message);
             runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
-            // R.3 (spec speculative-wft Req 6.3): a SERVER-decided WFT failure
-            // aborts every Sent update waiter with the non-retryable
-            // WorkflowNotReady `workflowTaskFailErr` — distinct from an explicit
-            // RespondWorkflowTaskFailed, which leaves the update admitted for
-            // redelivery (`AbortReasonWorkflowTaskFailed`, abort_reason.go:86-103
-            // @ v1.31.0; `TestValidateWorkerMessages`,
-            // `TestSpeculativeWorkflowTask_Fail`). Fired before the WFT-failed
-            // persist so the abort reads the still-Sent state — the persisted
-            // event's `reset_sent_for_run` would otherwise clear it first.
-            self.update_registry.abort_sent_for_wft_failure(run_key);
-            // Same transient-attempt drop rule as the invalid-command arm:
-            // attempt > 1 on a non-UnhandledCommand cause is dropped to time
-            // out instead of persisting a failure event (api.go:478-481
-            // @ v1.31.0).
-            let drop_without_failing = completion_token.attempt > 1;
-            if !drop_without_failing
-                && let Err(error) = self
-                    .submit_for_owned_shard(
-                        run_key,
-                        Command::WorkflowTaskFailed(tokeira_kernel::WorkflowTaskFailedRequest {
+            if let Err(error) = self
+                .submit_for_owned_shard(
+                    run_key,
+                    Command::WorkflowTaskCompletionFailed(
+                        tokeira_kernel::WorkflowTaskFailedRequest {
                             logical_seq: completion_token.logical_seq,
                             started_event_id: completion_token.started_event_id,
                             failure_cause: cause,
@@ -1620,9 +1569,10 @@ where
                             history_size_bytes: 0,
                             advice_policy: continue_as_new_advice_policy(),
                             terminate_reason: None,
-                        }),
-                    )
-                    .await
+                        },
+                    ),
+                )
+                .await
             {
                 tracing::warn!(
                     ?error,
@@ -1637,37 +1587,6 @@ where
         }
         match &result {
             Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => {
-                // The consecutive-problem count and its derived search
-                // attribute clear inside the kernel's completion transition
-                // (`workflow_task_state_machine.go:838-846 @ v1.31.0`).
-                // Publish rejection outcomes now that the completion is durable:
-                // the rejected update left the kernel's admitted set with no
-                // event, and its waiters were pre-claimed above so the close
-                // drain could not abort them first.
-                for (failure, waiters) in held_rejections {
-                    self.update_registry.resolve_waiters(
-                        waiters,
-                        crate::update::UpdateResolution::Rejected { failure },
-                    );
-                }
-                // R.4 (spec speculative-wft Req 9): after a non-heartbeat
-                // completion that left the run open, updates the worker was
-                // sent but neither accepted nor rejected are auto-rejected with
-                // the server-authored `unprocessedUpdateFailure` and never
-                // redelivered (`rejectUnprocessedUpdates`,
-                // workflow_task_completed_handler.go:213-262 @ v1.31.0). Runs
-                // after the acceptance/rejection notifies above so the
-                // remaining Sent-not-accepted entries are exactly the ignored
-                // set. The kernel pruned the same ids from its admitted set in
-                // the completion transition (via `delivered_update_ids`) so the
-                // follow-up task carries only the mid-task admissions.
-                let run_still_open = match &result {
-                    Ok(CommitResult::Applied { new_state }) => new_state.closed_at.is_none(),
-                    _ => false,
-                };
-                if !is_heartbeat_completion && run_still_open {
-                    self.update_registry.reject_unprocessed(run_key);
-                }
                 runtime_metrics::record_workflow_task_completed(OutcomeLabel::Success);
             }
             Ok(CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. })
@@ -2121,6 +2040,7 @@ where
             .resolve_prepared_start(&prepared, &offered, true)
             .await?;
         let check = WorkflowStartCheck {
+            updates: prepared.updates,
             run_id: prepared.state.run_id,
             normal_queue: prepared.state.task_queue,
             offered: offered.clone(),
@@ -3688,6 +3608,7 @@ pub(crate) mod tests {
             pending_updates: BTreeMap::new(),
             admitted_updates: HashSet::new(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),

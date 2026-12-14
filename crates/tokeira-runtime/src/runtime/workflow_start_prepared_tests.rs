@@ -153,6 +153,7 @@ async fn prepare(f: &Fixture) -> (PolledWorkflowTaskTarget, WorkflowStartCheck) 
         .await
         .unwrap();
     let check = WorkflowStartCheck {
+        updates: prepared.updates,
         run_id: prepared.state.run_id,
         normal_queue: prepared.state.task_queue,
         offered: f.offered.clone(),

@@ -790,12 +790,14 @@ where
                     }
                 }
                 let update = self
-                    .wait_for_update_stage(
+                    .wait_for_repeat_update(
                         run_key,
                         current.clone(),
                         update_id,
                         wait_policy,
                         update_timeout,
+                        Self::update_attachment(&update).filter(|_| !update_already_completed),
+                        &update_request,
                     )
                     .await
                     .map_err(|source| MultiOperationError::UpdateFailed {

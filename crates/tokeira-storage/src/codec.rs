@@ -77,6 +77,11 @@
 //! how every release before the set behaves; this release's stores recover the ids
 //! from history when they load an open run whose state lacks them (`update-refusals`).
 //!
+//! Section [`HELD_UPDATE_CALLBACKS_SECTION`] keeps repeat callers' callbacks
+//! in arrival order while their update awaits acceptance. Older writers
+//! discard the section on rewrite. An older reader cannot decode a buffered
+//! or recorded [`tokeira_kernel::HistoryEventKind::WorkflowUpdateCallbacksAttached`].
+//!
 //! Section [`ACTIVITY_PAUSE_IDS_SECTION`] is a frozen postcard
 //! `Vec<(String, String)>` of (activity id, pause request id) in activity-id
 //! order. Only active pauses with nonempty ids contribute. A missing section
@@ -108,7 +113,7 @@ mod history_v2;
 #[cfg(test)]
 mod outbound_tests;
 
-pub(crate) use activity_receipts::validate_activity_receipts;
+use activity_receipts::validate_activity_receipts;
 
 /// Magic prefix of an enveloped `workflow_hot.state_data` blob that this release
 /// writes (`"TKW4"`). Older writers must not drop required activity-start receipts.
@@ -172,6 +177,10 @@ pub const WORKFLOW_TASK_ORIGINAL_SCHEDULE_SECTION: u32 = 8;
 
 /// Optional pause ownership, separate from the positional activity layout.
 pub const ACTIVITY_PAUSE_IDS_SECTION: u32 = 9;
+
+/// Optional postcard map keyed by update id. Values are ordered lists of
+/// (update id, request id, encoded callbacks). Older readers skip this tag.
+pub const HELD_UPDATE_CALLBACKS_SECTION: u32 = 10;
 
 /// Whether `state` lacks the ids of updates it has completed: an open run with
 /// completions but an empty set. Each completion this release applies adds its id,
@@ -359,7 +368,7 @@ const WORKFLOW_STATE_KIND: &str = "workflow_hot.state_data";
 /// an older writer from accepting the new required contract.
 pub fn encode_workflow_state(state: &WorkflowState) -> Result<Vec<u8>> {
     validate_outbound_state(state)?;
-    validate_activity_receipts(state).map_err(|defect| StateExtensionError {
+    validate_state_extension(state).map_err(|defect| StateExtensionError {
         kind: WORKFLOW_STATE_KIND,
         run_key: state.run_key,
         defect,
@@ -386,7 +395,7 @@ pub(crate) fn encode_workflow_state_as_previous_release(state: &WorkflowState) -
 /// encoding the state.
 pub fn workflow_state_encoded_len(state: &WorkflowState) -> Result<usize> {
     validate_outbound_state(state)?;
-    validate_activity_receipts(state).map_err(|defect| StateExtensionError {
+    validate_state_extension(state).map_err(|defect| StateExtensionError {
         kind: WORKFLOW_STATE_KIND,
         run_key: state.run_key,
         defect,
@@ -480,6 +489,39 @@ fn validate_outbound_state(state: &WorkflowState) -> Result<()> {
     Ok(())
 }
 
+/// Both storage backends must refuse an inconsistent extension before a
+/// transition becomes visible, including when the in-memory store skips encoding.
+pub(crate) fn validate_state_extension(
+    state: &WorkflowState,
+) -> std::result::Result<(), &'static str> {
+    validate_activity_receipts(state)?;
+    for (id, requests) in &state.held_update_callbacks {
+        if !state.admitted_updates.contains(id) {
+            return Err("held callbacks without an admitted update");
+        }
+        validate_held_requests(id, requests)?;
+    }
+    Ok(())
+}
+
+fn validate_held_requests(
+    id: &str,
+    requests: &[tokeira_kernel::WorkflowUpdateOptionsUpdate],
+) -> std::result::Result<(), &'static str> {
+    let mut ids = BTreeSet::new();
+    if requests.is_empty()
+        || requests.iter().any(|r| {
+            r.update_id != id
+                || r.attached_request_id.is_empty()
+                || r.attached_completion_callbacks.is_empty()
+                || !ids.insert(&r.attached_request_id)
+        })
+    {
+        return Err("invalid held update callbacks");
+    }
+    Ok(())
+}
+
 /// The state extension for `state`, or no bytes when no section has data.
 pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<Vec<u8>> {
     // `activities` is a `BTreeMap`, so entries come out in activity-id order.
@@ -566,6 +608,12 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&pauses)?,
         });
     }
+    if !state.held_update_callbacks.is_empty() {
+        sections.push(ExtensionSection {
+            tag: HELD_UPDATE_CALLBACKS_SECTION,
+            payload: postcard::to_allocvec(&state.held_update_callbacks)?,
+        });
+    }
     encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
 }
 
@@ -593,6 +641,26 @@ pub(crate) fn apply_state_extension(
             }
             HISTORY_ADMITTED_UPDATES_SECTION => {
                 apply_history_admitted_updates_section(state, &section.payload)?;
+            }
+            HELD_UPDATE_CALLBACKS_SECTION => {
+                // Decode the ordered map as pairs so duplicate keys cannot
+                // silently replace an earlier list of callers.
+                let holds = decode_exact::<
+                    Vec<(String, Vec<tokeira_kernel::WorkflowUpdateOptionsUpdate>)>,
+                >(&section.payload)
+                .ok_or("undecodable held update callbacks section")?;
+                if !holds.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    return Err("held update ids out of order or listed twice");
+                }
+                for (id, requests) in &holds {
+                    validate_held_requests(id, requests)?;
+                }
+                // As for history-admitted ids, stale metadata cannot revive
+                // an update or prevent loading the rest of the run.
+                state.held_update_callbacks = holds
+                    .into_iter()
+                    .filter(|(id, _)| state.admitted_updates.contains(id))
+                    .collect();
             }
             COMPLETED_UPDATES_SECTION => {
                 let update_ids = decode_exact::<Vec<String>>(&section.payload)
@@ -961,6 +1029,173 @@ mod tests {
     }
 
     #[test]
+    fn frozen_update_completion_batch() {
+        let batch = vec![HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 8,
+            happened_at: OffsetDateTime::UNIX_EPOCH,
+            kind: HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "u".into(),
+                identity: "worker".into(),
+                update_name: "set".into(),
+                accepted_event_id: 7,
+                outcome: tokeira_kernel::UpdateEventOutcome::Success(Payloads::default()),
+            },
+        }];
+        // The last variant before update callback attachment, encoded with TKH2.
+        let frozen = [
+            178, 144, 173, 162, 5, 1, 16, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 67, 1, 117, 6, 119, 111,
+            114, 107, 101, 114, 3, 115, 101, 116, 14, 0, 0,
+        ];
+        assert_eq!(encode_history_events(&batch).unwrap(), frozen);
+        assert_eq!(decode_history_events(run_key(), &frozen).unwrap(), batch);
+    }
+
+    #[test]
+    fn frozen_update_callback_bytes() {
+        const OPTIONS: &str = "01750172020200ff00";
+        const BATCH: &str = "b290ada2050110e41e0100000000000000440101750172020200ff00";
+        const SECTION: &str = "0101750101750172020200ff00";
+        const EXTENSION: &str = "d8aeada205010a0d0101750101750172020200ff00";
+        let options = tokeira_kernel::WorkflowUpdateOptionsUpdate {
+            update_id: "u".into(),
+            attached_request_id: "r".into(),
+            attached_completion_callbacks: vec![vec![0, 255], vec![]],
+        };
+        assert_eq!(hex(&encode(&options).unwrap()), OPTIONS);
+        assert_eq!(decode_exact(&unhex(OPTIONS)), Some(options.clone()));
+        let batch = vec![HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 8,
+            happened_at: OffsetDateTime::UNIX_EPOCH,
+            kind: HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options: vec![options.clone()],
+            },
+        }];
+        assert_eq!(hex(&encode_history_events(&batch).unwrap()), BATCH);
+        assert_eq!(
+            decode_history_events(run_key(), &unhex(BATCH)).unwrap(),
+            batch
+        );
+        let mut state = layout_state();
+        state.outbound = None;
+        state.admitted_updates.insert("u".into());
+        let mut restored = state.clone();
+        state
+            .held_update_callbacks
+            .insert("u".into(), vec![options]);
+        assert_eq!(hex(&encode(&state.held_update_callbacks).unwrap()), SECTION);
+        assert_eq!(hex(&encode_state_extension(&state).unwrap()), EXTENSION);
+        apply_state_extension(&mut restored, &unhex(EXTENSION)).unwrap();
+        assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn held_update_callbacks_validate_writes_and_filter_stale_ids_on_read() {
+        let mut state = layout_state();
+        for id in ["live", "stale"] {
+            state.admitted_updates.insert(id.into());
+            state.held_update_callbacks.insert(
+                id.into(),
+                vec![tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                    update_id: id.into(),
+                    attached_request_id: format!("request-{id}"),
+                    attached_completion_callbacks: vec![vec![1]],
+                }],
+            );
+        }
+        let extension = encode_state_extension(&state).unwrap();
+        state.admitted_updates.remove("stale");
+        assert!(
+            encode_workflow_state(&state)
+                .unwrap_err()
+                .to_string()
+                .contains("without an admitted update")
+        );
+        assert!(workflow_state_encoded_len(&state).is_err());
+        state.held_update_callbacks.clear();
+        apply_state_extension(&mut state, &extension).unwrap();
+        assert_eq!(state.held_update_callbacks.len(), 1);
+        assert_eq!(
+            state.held_update_callbacks["live"][0].attached_request_id,
+            "request-live"
+        );
+        state.held_update_callbacks.get_mut("live").unwrap()[0]
+            .attached_request_id
+            .clear();
+        assert!(encode_workflow_state(&state).is_err());
+    }
+
+    #[test]
+    fn held_update_callbacks_use_only_the_extension_and_round_trip_in_order() {
+        let mut state = layout_state();
+        state.admitted_updates.insert("u".into());
+        let before = encode_workflow_state(&state).unwrap();
+        let entries: Vec<_> = ["second", "first"]
+            .map(|id| tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: id.into(),
+                attached_completion_callbacks: vec![vec![0, 255], vec![]],
+            })
+            .into();
+        state
+            .held_update_callbacks
+            .insert("u".into(), entries.clone());
+        let stored = encode_workflow_state(&state).unwrap();
+        assert_eq!(decode_workflow_state(run_key(), &stored).unwrap(), state);
+        assert!(
+            decode_workflow_state(run_key(), &before)
+                .unwrap()
+                .held_update_callbacks
+                .is_empty()
+        );
+        let mut without = state.clone();
+        without.held_update_callbacks.clear();
+        assert_eq!(encode(&state).unwrap(), encode(&without).unwrap());
+        assert_eq!(encode_workflow_state(&without).unwrap(), before);
+        let events = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, options)| HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
+                event_id: i as i64 + 1,
+                happened_at: OffsetDateTime::UNIX_EPOCH,
+                kind: HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                    workflow_update_options: vec![options],
+                },
+            })
+            .collect::<Vec<_>>();
+        let bytes = encode_history_events(&events).unwrap();
+        assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), events);
+    }
+
+    #[test]
+    fn held_update_callbacks_reject_malformed_or_unrelated_requests() {
+        let options = tokeira_kernel::WorkflowUpdateOptionsUpdate {
+            update_id: "other".into(),
+            attached_request_id: "second".into(),
+            attached_completion_callbacks: vec![vec![]],
+        };
+        let mut state = layout_state();
+        state.admitted_updates.insert("u".into());
+        let unrelated = BTreeMap::from([("u", vec![options])]);
+        for payload in [vec![255], postcard::to_allocvec(&unrelated).unwrap()] {
+            let extension = encode_extension(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: HELD_UPDATE_CALLBACKS_SECTION,
+                    payload,
+                }],
+            )
+            .unwrap();
+            assert!(apply_state_extension(&mut state.clone(), &extension).is_err());
+        }
+    }
+
+    #[test]
     fn pre_envelope_batch_is_rejected_with_its_leading_count() {
         // Feature: continue-as-new-advice, Property 9: envelopes round-trip and
         // reject pre-envelope blobs — the 0.1.2 layout was a bare `Vec<HistoryEvent>`.
@@ -1319,6 +1554,7 @@ mod tests {
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
@@ -2429,7 +2665,7 @@ mod tests {
             state in arb_state(),
             // Unknown optional sections must survive framing checks.
             unknown in proptest::collection::btree_map(
-                (ACTIVITY_PAUSE_IDS_SECTION + 1)..64,
+                (HELD_UPDATE_CALLBACKS_SECTION + 1)..64,
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

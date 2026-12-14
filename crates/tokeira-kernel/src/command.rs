@@ -152,6 +152,22 @@ pub enum Command {
         /// Lineage and terminal attributes verified from the committed child.
         metadata: ChildOutcomeMetadata,
     },
+    /// A repeat update request carrying completion callbacks. Only the
+    /// lane can distinguish an admitted request from one sent to a worker.
+    AttachUpdateCallbacks {
+        /// The caller's callbacks, held apart from the worker's request.
+        options: crate::WorkflowUpdateOptionsUpdate,
+        /// Sampled from the update registry on each fenced attempt.
+        sent: bool,
+        /// Admission time of the repeat request.
+        now: OffsetDateTime,
+        /// Attribution for an immediately recorded event.
+        principal: Option<EventPrincipal>,
+    },
+    /// A completion rejected by the server aborts sent updates, even
+    /// when a transient failure leaves the task running until timeout.
+    /// An explicit worker failure instead preserves them for redelivery.
+    WorkflowTaskCompletionFailed(WorkflowTaskFailedRequest),
 }
 
 /// Source-event fields needed on external resolution history, hydrated by runtime

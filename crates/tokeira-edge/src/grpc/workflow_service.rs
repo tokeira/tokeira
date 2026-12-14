@@ -392,6 +392,23 @@ impl WorkflowServiceGrpc {
             })
     }
 
+    // The disabled gate runs inside each handler, after authorization and
+    // namespace validation but before any operation-specific checks
+    // (service/frontend/fx.go:294-305 and chasm/lib/nexusoperation/frontend.go:34,
+    // 62-68,93-99,118-124,142-148,204-210,234-240,262-268,290-296 @ v1.32.0).
+    async fn refuse_standalone_nexus<T>(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        action: Action,
+    ) -> Result<Response<T>, Status> {
+        self.admit_namespace_call(headers, namespace, action)
+            .await?;
+        Err(Status::unimplemented(
+            "Standalone Nexus operation is disabled",
+        ))
+    }
+
     async fn resolve_namespace_id(&self, namespace: &str) -> Result<NamespaceId, Status> {
         // An empty namespace is rejected InvalidArgument "Namespace is empty." before
         // any lookup, matching v1.31.0's namespace registry
@@ -1236,35 +1253,6 @@ fn chasm_poll_response(
         run_id,
         outcome: chasm_activity_outcome(&description),
     }
-}
-
-macro_rules! deferred_unary {
-    ($name:ident, $request:ident, $response:ident, $spec:literal) => {
-        fn $name<'life0, 'async_trait>(
-            &'life0 self,
-            _request: Request<workflowservice::$request>,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<Response<workflowservice::$response>, Status>,
-                    > + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                debug!(rpc = stringify!($name), spec = $spec, "deferred rpc");
-                Err(Status::unimplemented(format!(
-                    "{} is not implemented; tracked in spec {}",
-                    stringify!($name),
-                    $spec
-                )))
-            })
-        }
-    };
 }
 
 #[tonic::async_trait]
@@ -4623,54 +4611,111 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     }
     // === End Activity Executions block ===
 
-    deferred_unary!(
-        start_nexus_operation_execution,
-        StartNexusOperationExecutionRequest,
-        StartNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        describe_nexus_operation_execution,
-        DescribeNexusOperationExecutionRequest,
-        DescribeNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        poll_nexus_operation_execution,
-        PollNexusOperationExecutionRequest,
-        PollNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        list_nexus_operation_executions,
-        ListNexusOperationExecutionsRequest,
-        ListNexusOperationExecutionsResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        count_nexus_operation_executions,
-        CountNexusOperationExecutionsRequest,
-        CountNexusOperationExecutionsResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        request_cancel_nexus_operation_execution,
-        RequestCancelNexusOperationExecutionRequest,
-        RequestCancelNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        terminate_nexus_operation_execution,
-        TerminateNexusOperationExecutionRequest,
-        TerminateNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        delete_nexus_operation_execution,
-        DeleteNexusOperationExecutionRequest,
-        DeleteNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
+    async fn start_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::StartNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::StartNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::StartNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn describe_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::DescribeNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::DescribeNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::DescribeNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn poll_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::PollNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::PollNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::PollNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn list_nexus_operation_executions(
+        &self,
+        request: Request<workflowservice::ListNexusOperationExecutionsRequest>,
+    ) -> Result<Response<workflowservice::ListNexusOperationExecutionsResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::ListNexusOperationExecutions,
+        )
+        .await
+    }
+
+    async fn count_nexus_operation_executions(
+        &self,
+        request: Request<workflowservice::CountNexusOperationExecutionsRequest>,
+    ) -> Result<Response<workflowservice::CountNexusOperationExecutionsResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::CountNexusOperationExecutions,
+        )
+        .await
+    }
+
+    async fn request_cancel_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::RequestCancelNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::RequestCancelNexusOperationExecutionResponse>, Status>
+    {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::RequestCancelNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn terminate_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::TerminateNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::TerminateNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::TerminateNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn delete_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::DeleteNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::DeleteNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::DeleteNexusOperationExecution,
+        )
+        .await
+    }
+
     async fn update_activity_options(
         &self,
         request: Request<workflowservice::UpdateActivityOptionsRequest>,
@@ -10283,6 +10328,62 @@ mod tests {
     // Feature: edge-nexus-task-transport, Property 5: any invalid JSON failure
     // is rejected before the worker's private delivery correlation is consumed.
     proptest! {
+        // Feature: v132-nexus, Property 9: standalone refusal
+        // After authorization, namespace errors precede the gate even for malformed operations.
+        #[test]
+        fn standalone_nexus_refusal(
+            namespace in prop_oneof![Just("default"), Just("external"), Just(""), Just("unknown")],
+            input in ".{0,64}",
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (grpc, _) = nexus_test_service(Arc::new(NexusRecordingRuntime::new(true)));
+                let errors = [
+                    grpc.start_nexus_operation_execution(Request::new(workflowservice::StartNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.describe_nexus_operation_execution(Request::new(workflowservice::DescribeNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.poll_nexus_operation_execution(Request::new(workflowservice::PollNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.list_nexus_operation_executions(Request::new(workflowservice::ListNexusOperationExecutionsRequest {
+                        namespace: namespace.into(), query: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.count_nexus_operation_executions(Request::new(workflowservice::CountNexusOperationExecutionsRequest {
+                        namespace: namespace.into(), query: input.clone(),
+                    })).await.unwrap_err(),
+                    grpc.request_cancel_nexus_operation_execution(Request::new(workflowservice::RequestCancelNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.terminate_nexus_operation_execution(Request::new(workflowservice::TerminateNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.delete_nexus_operation_execution(Request::new(workflowservice::DeleteNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                ];
+                for error in errors {
+                    match namespace {
+                        "" => {
+                            prop_assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                            prop_assert_eq!(error.message(), "Namespace not set on request.");
+                        }
+                        "unknown" => {
+                            prop_assert_eq!(error.code(), tonic::Code::NotFound);
+                            prop_assert_eq!(error.message(), "Namespace unknown is not found.");
+                        }
+                        _ => {
+                            prop_assert_eq!(error.code(), tonic::Code::Unimplemented);
+                            prop_assert_eq!(error.message(), "Standalone Nexus operation is disabled");
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
         #[test]
         fn property_nexus_validation_precedes_correlation_consumption(
             details in proptest::collection::vec(any::<u8>(), 1..64)

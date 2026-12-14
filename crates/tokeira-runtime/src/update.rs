@@ -18,7 +18,7 @@ use std::{
 
 pub use tokeira_kernel::AdmittedUpdateRequest;
 use tokeira_kernel::limits::{self, UpdateLimits};
-use tokeira_types::{ExecutionRef, Payload, Payloads, RunKey};
+use tokeira_types::{ExecutionRef, LogicalTaskSeq, Payload, Payloads, RunKey, WorkflowTaskToken};
 use tokio::sync::oneshot;
 
 /// An update limit: v1.31.0's value, which only the Temporal functional
@@ -194,13 +194,13 @@ pub(crate) struct UpdateRegistryEntry {
     /// for an update it already holds (`update.go:320-326 @ v1.32.0`).
     pub request: AdmittedUpdateRequest,
     pub waiters: Vec<UpdateWaiter>,
-    /// True once this update has been shipped to a worker on a workflow
-    /// task. A sent update is not re-offered on subsequent tasks — v1.31.0
-    /// sends Admitted-state updates exactly once (`needToSend`/`Send`,
-    /// update.go:404-540 @ v1.31.0), re-including already-sent updates only
-    /// on transient retry attempts. Reset when an attempt-1 WFT fails or
-    /// times out so the replacement task carries the update again.
+    /// A committed send survives worker failures and timeouts. Only a
+    /// server abort returns a durable admission to the unsent state
+    /// (service/history/workflow/update/update.go:563-578 @ v1.32.0).
     pub sent: bool,
+    /// A delayed response must not consume its replacement task's payloads.
+    /// Virtual tasks may reuse event ids, so include sequence and attempt.
+    delivery: Option<(LogicalTaskSeq, i64, u32)>,
     /// True once the worker has accepted this update (the kernel moved it from
     /// `admitted_updates` to `pending_updates`). An accepted update has left the
     /// sendable set: it must not be re-offered as a fresh request message on a
@@ -273,6 +273,7 @@ impl UpdateRegistry {
                     waiters: vec![UpdateWaiter { wait_policy, tx }],
                     accepted: false,
                     sent: false,
+                    delivery: None,
                     request_bytes,
                     admitted_seq,
                 });
@@ -336,25 +337,136 @@ impl UpdateRegistry {
         }
     }
 
-    /// Updates deliverable on a workflow task: never-accepted entries that
-    /// have not been sent yet — or, when `include_sent` is set (transient
-    /// retry attempts), also the already-sent ones. Returned entries are
-    /// marked sent.
+    /// Run after the fenced commit and before releasing the lane. Virtual
+    /// starts and transient failures may have no corresponding history event.
+    /// Worker failures and timeouts keep sent updates and their holds, while
+    /// a rejected completion aborts both (service/history/api/respondworkflowtaskfailed/api.go:110-139,
+    /// service/history/timer_queue_active_task_executor.go:428-442 and
+    /// service/history/api/respondworkflowtaskcompleted/api.go:486-515,782-792 @ v1.32.0).
+    pub(crate) fn commit_workflow_task(
+        &self,
+        state: &tokeira_kernel::WorkflowState,
+        command: &tokeira_kernel::Command,
+        prepared: Option<&[AdmittedUpdateRequest]>,
+        heartbeat_timed_out: bool,
+    ) {
+        let heartbeat = match command {
+            tokeira_kernel::Command::WorkflowTaskCompletionFailed(_) => {
+                self.abort_sent_for_wft_failure(state.run_key);
+                return;
+            }
+            tokeira_kernel::Command::WorkflowTaskStarted(_) => false,
+            tokeira_kernel::Command::WorkflowTaskCompleted(request)
+            | tokeira_kernel::Command::WorkflowTaskCompletedWithRetry { request, .. }
+            | tokeira_kernel::Command::WorkflowTaskCompletedWithCron { request, .. }
+                if !heartbeat_timed_out =>
+            {
+                // Rejections have no history event. Resolve them before the
+                // close drain, but never remove a sent entry before a failed
+                // completion can abort it (service/history/api/respondworkflowtaskcompleted/api.go:445-470,486-492 @ v1.32.0).
+                for command in &request.commands {
+                    if let tokeira_kernel::WorkflowCommand::ProtocolMessage {
+                        body: tokeira_kernel::UpdateProtocolBody::Rejected { update_id, failure },
+                        ..
+                    }
+                    | tokeira_kernel::WorkflowCommand::UpdateRejected { update_id, failure } =
+                        command.semantic_command()
+                    {
+                        let waiters = self.take_entry_waiters(state.run_key, update_id);
+                        self.resolve_waiters(
+                            waiters,
+                            UpdateResolution::Rejected {
+                                failure: failure.clone(),
+                            },
+                        );
+                    }
+                }
+                if state.closed_at.is_some() {
+                    return;
+                }
+                if !request.force_new_workflow_task {
+                    self.reject_unprocessed(state.run_key);
+                }
+                request.force_new_workflow_task
+            }
+            _ => return,
+        };
+        if let Some(task) = &state.pending_workflow_task
+            && let Some(started) = task.started_event_id
+        {
+            self.commit_task_start(
+                state.run_key,
+                (task.logical_seq, started, task.attempt),
+                &state.admitted_updates,
+                prepared,
+                heartbeat,
+            );
+        }
+    }
+
+    /// Freeze the worker's delivery under the run fence. Registration can race
+    /// admission, so only ids in the committed state are eligible. A forwarded
+    /// poll has the additional constraint that its payloads passed preflight.
+    /// Heartbeats alone omit sent requests (service/history/api/recordworkflowtaskstarted/api.go:452-457,
+    /// service/history/workflow/update/registry.go:327-357 @ v1.32.0).
+    fn commit_task_start(
+        &self,
+        run_key: RunKey,
+        task: (LogicalTaskSeq, i64, u32),
+        admitted: &HashSet<String>,
+        prepared: Option<&[AdmittedUpdateRequest]>,
+        heartbeat: bool,
+    ) {
+        let selected = prepared.map(|requests| {
+            requests
+                .iter()
+                .map(|request| (request.update_id.as_str(), request))
+                .collect::<HashMap<_, _>>()
+        });
+        let mut inner = self.inner.lock().expect("inner lock poisoned");
+        for ((run, id), entry) in inner.iter_mut() {
+            if *run != run_key {
+                continue;
+            }
+            let eligible = !entry.accepted
+                && admitted.contains(id)
+                && !(heartbeat && entry.sent)
+                && selected
+                    .as_ref()
+                    .is_none_or(|requests| requests.get(id.as_str()) == Some(&&entry.request));
+            entry.delivery = eligible.then_some(task);
+            entry.sent |= eligible;
+        }
+    }
+
+    /// Take this start's selection once, in admission order. A late response
+    /// whose replacement has already started receives no updates.
+    pub fn take_task_updates(&self, token: &WorkflowTaskToken) -> Vec<AdmittedUpdateRequest> {
+        self.drain_pending_updates(
+            token.run_key,
+            Some((token.logical_seq, token.started_event_id, token.attempt)),
+        )
+    }
+
     pub(crate) fn drain_pending_updates(
         &self,
         run_key: RunKey,
-        include_sent: bool,
+        task: Option<(LogicalTaskSeq, i64, u32)>,
     ) -> Vec<AdmittedUpdateRequest> {
         let mut deliverable: Vec<(u64, AdmittedUpdateRequest)> = self
             .inner
             .lock()
             .expect("inner lock poisoned")
             .iter_mut()
-            .filter(|((entry_run_key, _), entry)| {
-                *entry_run_key == run_key && !entry.accepted && (include_sent || !entry.sent)
+            .filter(|((run, _), entry)| {
+                *run == run_key
+                    && !entry.accepted
+                    && entry
+                        .delivery
+                        .is_some_and(|actual| task.is_none_or(|expected| expected == actual))
             })
             .map(|(_, entry)| {
-                entry.sent = true;
+                entry.delivery = None;
                 (entry.admitted_seq, entry.request.clone())
             })
             .collect();
@@ -380,41 +492,6 @@ impl UpdateRegistry {
             .collect()
     }
 
-    /// Mark only the preflighted selection as sent. Concurrent admissions stay
-    /// unsent for a later task; accepting/closing a selected update can only
-    /// shrink the response. Payloads for an existing update ID are immutable.
-    pub fn mark_prepared_updates_sent(
-        &self,
-        run_key: RunKey,
-        selected: &[AdmittedUpdateRequest],
-        include_sent: bool,
-    ) -> Vec<String> {
-        let mut inner = self.inner.lock().expect("inner lock poisoned");
-        selected
-            .iter()
-            .filter_map(|selected| {
-                let entry = inner.get_mut(&(run_key, selected.update_id.clone()))?;
-                if entry.accepted || (entry.sent && !include_sent) || entry.request != *selected {
-                    return None;
-                }
-                entry.sent = true;
-                Some(selected.update_id.clone())
-            })
-            .collect()
-    }
-
-    /// Re-arm delivery after an attempt-1 workflow task failed or timed out:
-    /// the replacement task must carry the still-unaccepted updates again.
-    pub(crate) fn reset_sent_for_run(&self, run_key: RunKey) {
-        for ((entry_run_key, _), entry) in
-            self.inner.lock().expect("inner lock poisoned").iter_mut()
-        {
-            if *entry_run_key == run_key && !entry.accepted {
-                entry.sent = false;
-            }
-        }
-    }
-
     /// Ids of the updates delivered to a worker on the current workflow task
     /// (sent, not yet accepted) — the "delivered set" the kernel needs to
     /// distinguish updates the completing worker ignored (RejectUnprocessed,
@@ -433,24 +510,12 @@ impl UpdateRegistry {
             .collect()
     }
 
-    /// Abort in-flight waiters when the SERVER fails the workflow task while an
-    /// update was Sent — a bad-message validation failure decided during
-    /// RespondWorkflowTaskCompleted, NOT an explicit RespondWorkflowTaskFailed
-    /// (`AbortReasonWorkflowTaskFailed`, respondworkflowtaskcompleted/api.go:
-    /// 454-460 + abort_reason.go:86-103 @ v1.31.0). Each Sent, not-yet-accepted
-    /// update's waiters resolve with the non-retryable
-    /// [`UpdateResolution::AbortedByWftFailure`] (WorkflowNotReady on the wire).
-    ///
-    /// The registry entry is RETAINED and re-armed for delivery (`sent` reset):
-    /// tokeira records admitted updates durably in the kernel, so the update is
-    /// redelivered on the retry task, and a caller re-sending the same id
-    /// dedupes to this entry instead of re-admitting into a `DuplicateUpdateId`.
-    /// This differs from v1.31.0's non-durable registry (which drops the
-    /// aborted update) but matches its observable behaviour: the original
-    /// caller sees WorkflowNotReady, and a resend rides the redelivery
-    /// (`TestSpeculativeWorkflowTask_Fail`, `TestValidateWorkerMessages`).
-    /// Accepted updates are left untouched — they survive the WFT failure and
-    /// resume on replay.
+    /// A rejected completion aborts the current sent update and all its
+    /// waiters with WorkflowNotReady. Keep the original durable admission for
+    /// redelivery, but no repeat request can cross this abort. The lane calls
+    /// this only after committing the removal of its holds
+    /// (service/history/workflow/update/abort_reason.go:86-103,
+    /// service/history/workflow/update/update.go:258-286 @ v1.32.0).
     pub(crate) fn abort_sent_for_wft_failure(&self, run_key: RunKey) -> usize {
         let mut aborted_waiters = Vec::new();
         {
@@ -459,6 +524,7 @@ impl UpdateRegistry {
                 if *entry_run_key == run_key && entry.sent && !entry.accepted {
                     aborted_waiters.append(&mut entry.waiters);
                     entry.sent = false;
+                    entry.delivery = None;
                 }
             }
         }
@@ -581,14 +647,8 @@ impl UpdateRegistry {
             .remove(&(run_key, update_id.to_string()));
     }
 
-    /// Remove an update's registry entry and return its waiters, WITHOUT
-    /// resolving them. Used to pre-claim a worker-rejected update before its
-    /// completion commits so that a close in the SAME workflow task cannot
-    /// abort it first: v1.31.0 applies the rejection as an effect and only the
-    /// close-abort touches still-pending updates, so a rejected-and-closed
-    /// update reports its rejection, not `AbortedByClosingWorkflow`
-    /// (`TestCompleteWorkflow_AbortUpdates/update_rejected_*`). The caller
-    /// resolves the returned waiters once the completion durably commits.
+    /// Detach all waiters together so resolving a rejection cannot race a
+    /// second caller attaching to the same registry entry.
     pub(crate) fn take_entry_waiters(&self, run_key: RunKey, update_id: &str) -> Vec<UpdateWaiter> {
         self.inner
             .lock()
@@ -747,16 +807,31 @@ mod tests {
         );
         let mut wrong = prepared.clone();
         wrong[0].update_name = "changed".into();
+        let admitted = HashSet::from(["first".into(), "second".into()]);
+        registry.commit_task_start(
+            run,
+            (LogicalTaskSeq(1), 3, 1),
+            &admitted,
+            Some(&wrong),
+            false,
+        );
+        assert!(registry.sent_update_ids(run).is_empty());
+        registry.commit_task_start(
+            run,
+            (LogicalTaskSeq(1), 3, 1),
+            &admitted,
+            Some(&prepared),
+            false,
+        );
+        assert_eq!(registry.sent_update_ids(run), ["first"]);
         assert!(
             registry
-                .mark_prepared_updates_sent(run, &wrong, false)
+                .drain_pending_updates(run, Some((LogicalTaskSeq(1), 3, 2)))
                 .is_empty()
         );
-        assert_eq!(
-            registry.mark_prepared_updates_sent(run, &prepared, false),
-            vec!["first"]
-        );
-        let remaining = registry.drain_pending_updates(run, false);
+        assert_eq!(registry.drain_pending_updates(run, None), prepared);
+        registry.commit_task_start(run, (LogicalTaskSeq(1), 3, 1), &admitted, None, true);
+        let remaining = registry.drain_pending_updates(run, None);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].update_id, "second");
     }
@@ -824,9 +899,10 @@ mod tests {
             tx,
         );
 
-        // While Admitted (not yet accepted), the update must be offered to the worker.
+        let admitted = HashSet::from(["update-1".into()]);
+        registry.commit_task_start(run_key, (LogicalTaskSeq(1), 3, 1), &admitted, None, false);
         assert_eq!(
-            registry.drain_pending_updates(run_key, false).len(),
+            registry.drain_pending_updates(run_key, None).len(),
             1,
             "an admitted update should be offered to the worker"
         );
@@ -842,10 +918,9 @@ mod tests {
             "the Completed waiter must remain registered after acceptance"
         );
 
-        // REGRESSION: an accepted update must not be re-offered on a subsequent WFT.
-        // Today this returns the update, causing a double-accept → DuplicateUpdateId.
+        registry.commit_task_start(run_key, (LogicalTaskSeq(1), 3, 1), &admitted, None, false);
         assert!(
-            registry.drain_pending_updates(run_key, false).is_empty(),
+            registry.drain_pending_updates(run_key, None).is_empty(),
             "an accepted update must not be re-offered as a pending transport"
         );
     }

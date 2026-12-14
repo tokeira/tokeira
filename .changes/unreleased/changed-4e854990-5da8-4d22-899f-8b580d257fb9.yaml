@@ -1,0 +1,5 @@
+kind: changed
+body: Nexus metrics count request errors and report operation outcomes, schedule-to-start, start-to-close and schedule-to-close latency with Temporal v1.32.0 labels.
+time: 2026-12-14T13:22:45+00:00
+custom:
+    Slice: 4e854990-5da8-4d22-899f-8b580d257fb9

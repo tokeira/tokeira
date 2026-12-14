@@ -755,9 +755,10 @@ pub struct SystemInfo {
 pub struct NamespaceCapabilities {
     /// Worker command support; deferred to v132-gated-surfaces.
     pub worker_commands: bool,
-    /// Standalone Nexus support; deferred to v132-nexus.
+    /// False under the stock standalone gate (chasm/lib/nexusoperation/config.go:32-36 @ v1.32.0).
     pub standalone_nexus_operation: bool,
-    /// Update callback support; deferred to v132-lifecycle-fidelity.
+    /// Recording update attachments does not enable callback delivery
+    /// (service/history/workflow/mutable_state_impl.go:3355-3373 @ v1.32.0).
     pub workflow_update_callbacks: bool,
     /// Poller auto-enrollment; deferred to v132-batch-operations-and-workers.
     pub poller_autoscaling_auto_enroll: bool,

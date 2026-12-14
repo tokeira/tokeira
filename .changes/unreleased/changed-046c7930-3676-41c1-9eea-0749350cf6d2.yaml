@@ -1,0 +1,5 @@
+kind: changed
+body: Workflow updates record each callback request once on acceptance and discard held requests when the server aborts a sent update.
+time: 2026-12-14T13:22:45+00:00
+custom:
+    Slice: 046c7930-3676-41c1-9eea-0749350cf6d2

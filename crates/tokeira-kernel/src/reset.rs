@@ -120,10 +120,11 @@ impl BasicKernel {
             advice_policy: fork.advice_policy,
             terminate_reason: None,
         };
-        let mut transition = self.apply_workflow_task_failed_for_reset(
+        let mut transition = self.apply_workflow_task_failure(
             LoadedRun::Existing(state),
             request,
             Some(&fork),
+            false,
         )?;
         for (index, versioning_override) in fork
             .request

@@ -1256,6 +1256,10 @@ where
             .await
     }
 
+    async fn metric_namespace(&self, namespace_id: NamespaceId) -> Option<String> {
+        self.resolve_namespace_name(namespace_id).await
+    }
+
     async fn submit_to_run(&self, run_key: RunKey, command: Command) -> Result<CommitResult> {
         self.pick_lane(run_key).submit(run_key, command).await
     }

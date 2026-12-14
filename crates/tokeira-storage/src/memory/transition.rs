@@ -87,7 +87,7 @@ pub(super) fn prepare_with_intents(
         anyhow::bail!("history/principal sidecar length mismatch");
     }
     let state = transition.next_state.clone();
-    crate::codec::validate_activity_receipts(&state).map_err(|defect| {
+    crate::codec::validate_state_extension(&state).map_err(|defect| {
         crate::codec::StateExtensionError {
             kind: "workflow_hot.state_data",
             run_key,

@@ -343,6 +343,299 @@ async fn a_paused_workflow_refuses_an_update_with_its_answer() -> Result<()> {
     Ok(())
 }
 
+async fn callback_request(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    namespace_id: NamespaceId,
+    id: &str,
+    policy: UpdateWaitPolicy,
+) -> Result<UpdateLifecycleSnapshot> {
+    let mut request =
+        tokeira_kernel::AdmittedUpdateRequest::new(UPDATE_ID, UPDATE_NAME, payloads("other"));
+    request.request_id = id.into();
+    request.completion_callbacks = vec![id.as_bytes().to_vec()];
+    runtime
+        .update_workflow(
+            execution(namespace_id),
+            request,
+            context(id),
+            Duration::seconds(5),
+            policy,
+            0,
+            false,
+        )
+        .await
+}
+
+async fn accept_callback_update(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    task: StartedWorkflowTask,
+    original: tokeira_kernel::AdmittedUpdateRequest,
+) -> Result<()> {
+    runtime
+        .complete_workflow_task(completion(
+            task,
+            vec![WorkflowCommand::ProtocolMessage {
+                message_id: "accept".into(),
+                body: UpdateProtocolBody::Accepted {
+                    accepted_request: Some(original),
+                    update_id: UPDATE_ID.into(),
+                    sequencing_event_id: 1,
+                },
+            }],
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn timeout_task(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    task: StartedWorkflowTask,
+) -> Result<()> {
+    let result = runtime
+        .submit(
+            task.run_key,
+            Command::WorkflowTaskTimedOut(WorkflowTaskTimedOutRequest {
+                logical_seq: task.token.logical_seq,
+                started_event_id: task.token.started_event_id,
+                timeout_type: WorkflowTaskTimeoutType::StartToClose,
+                now: OffsetDateTime::now_utc() + Duration::seconds(11),
+            }),
+        )
+        .await?;
+    assert!(matches!(result, CommitResult::Applied { .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_callback_requests_follow_worker_delivery_and_commit_before_return() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = runtime(store.clone());
+    let namespace_id = NamespaceId::new();
+    let run_key = start(&runtime, namespace_id).await?;
+    request_update(&runtime, namespace_id, "first").await?;
+    let attach =
+        |id: &'static str| callback_request(&runtime, namespace_id, id, UpdateWaitPolicy::Admitted);
+    attach("before").await?;
+    let prepared = runtime.prepare_workflow_start(run_key).await?;
+    let offered = store
+        .list_dispatchable_workflow_tasks(
+            &QueueKey {
+                namespace_id,
+                task_queue: TaskQueueName(QUEUE.into()),
+                task_kind: TaskKind::Workflow,
+                deployment: None,
+                build_id: None,
+            },
+            1,
+        )
+        .await?
+        .remove(0);
+    let task = runtime
+        .start_prepared_workflow_task(prepared, offered, WorkerIdentity("worker".into()))
+        .await?;
+    let registry = runtime.update_registry();
+    let original = registry.snapshot_pending_updates(run_key);
+    assert_eq!(original.len(), 1);
+    assert!(original[0].completion_callbacks.is_empty());
+    attach("held").await?;
+    attach("held").await?;
+    let LoadedRun::Existing(sent) = store.load_run(run_key).await? else {
+        panic!("run missing")
+    };
+    assert_eq!(sent.held_update_callbacks[UPDATE_ID].len(), 1);
+    assert_eq!(registry.take_task_updates(&task.token), original);
+    accept_callback_update(&runtime, task, original[0].clone()).await?;
+    attach("accepted").await?;
+    attach("held").await?;
+    let LoadedRun::Existing(accepted) = store.load_run(run_key).await? else {
+        panic!("run missing")
+    };
+    assert!(accepted.held_update_callbacks.is_empty());
+    assert!(accepted.completion_callbacks.is_empty());
+    let history = store.read_history_to_end(run_key, 0).await?;
+    let ids = history
+        .iter()
+        .filter_map(|event| {
+            let HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options,
+            } = &event.kind
+            else {
+                return None;
+            };
+            let options = &workflow_update_options[0];
+            assert_eq!(
+                accepted.request_id_infos[&options.attached_request_id].event_id,
+                event.event_id
+            );
+            Some(options.attached_request_id.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["held", "accepted"]);
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    // Feature: v132-nexus, Property 11: update-callback attachment events
+    // The lane fixes delivery at start and keeps sent across worker failure and timeout.
+    #[test]
+    fn update_callback_interleavings_on_the_lane(
+        timed_out in any::<bool>(),
+        arrivals in prop::collection::vec((0u8..5,0u8..5),0..15),
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(check_callback_interleaving(timed_out, arrivals));
+    }
+}
+
+async fn check_callback_interleaving(timed_out: bool, arrivals: Vec<(u8, u8)>) {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = runtime(store.clone());
+    let ns = NamespaceId::new();
+    let key = start(&runtime, ns).await.unwrap();
+    request_update(&runtime, ns, "original").await.unwrap();
+    let mut expected = Vec::new();
+    let mut arrivals = arrivals;
+    arrivals.extend([(1, 5), (3, 6)]);
+    let mut task = None;
+    for stage in 0..5 {
+        match stage {
+            1 | 4 => task = Some(poll(&runtime, ns).await.unwrap()),
+            2 => {
+                assert_eq!(runtime.pending_update_transports(key, false).len(), 1);
+            }
+            3 => {
+                let first = task.take().unwrap();
+                if timed_out {
+                    timeout_task(&runtime, first).await.unwrap();
+                } else {
+                    runtime
+                        .fail_workflow_task(
+                            first.token,
+                            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+                            None,
+                            WorkerIdentity("worker".into()),
+                            context("fail"),
+                            OffsetDateTime::now_utc(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            _ => {}
+        }
+        for (_, id) in arrivals.iter().filter(|(when, _)| *when == stage) {
+            let id = format!("repeat-{id}");
+            callback_request(&runtime, ns, &id, UpdateWaitPolicy::Admitted)
+                .await
+                .unwrap();
+            if stage > 0 && !expected.contains(&id) {
+                expected.push(id);
+            }
+        }
+    }
+    let mut updates = runtime.pending_update_transports(key, false);
+    assert_eq!(updates.len(), 1);
+    accept_callback_update(&runtime, task.unwrap(), updates.remove(0))
+        .await
+        .unwrap();
+    let actual: Vec<_> = store
+        .read_history_to_end(key, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                mut workflow_update_options,
+            } => Some(workflow_update_options.remove(0).attached_request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn update_callback_abort_discards_holds_and_answers_the_repeat_caller() -> Result<()> {
+    for transient in [false, true] {
+        let store = Arc::new(InMemoryStore::default());
+        let runtime = runtime(store.clone());
+        let ns = NamespaceId::new();
+        let key = start(&runtime, ns).await?;
+        request_update(&runtime, ns, "original").await?;
+        if transient {
+            fail_tasks(&runtime, ns, 1).await?;
+        }
+        let task = poll(&runtime, ns).await?;
+        let caller = callback_request(&runtime, ns, "aborted", UpdateWaitPolicy::Accepted);
+        let fail = async {
+            loop {
+                if let LoadedRun::Existing(state) = store.load_run(key).await?
+                    && state.held_update_callbacks.contains_key(UPDATE_ID)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let bad = if transient {
+                WorkflowCommand::InvalidSearchAttributes {
+                    message: "bad".into(),
+                }
+            } else {
+                WorkflowCommand::ProtocolMessage {
+                    message_id: "bad".into(),
+                    body: UpdateProtocolBody::UnresolvedMessage {
+                        message_id: "bad".into(),
+                    },
+                }
+            };
+            let error = runtime
+                .complete_workflow_task(completion(task.clone(), vec![bad]))
+                .await
+                .unwrap_err();
+            assert!(error.is::<InvalidWorkflowCommand>(), "{error:#}");
+            Ok::<_, anyhow::Error>(())
+        };
+        let (answer, failure) = tokio::join!(
+            caller,
+            tokio::time::timeout(std::time::Duration::from_secs(5), fail)
+        );
+        failure??;
+        let error = answer.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<WorkflowNotReady>().unwrap().message,
+            "Unable to perform workflow execution update due to unexpected workflow task failure."
+        );
+        let LoadedRun::Existing(state) = store.load_run(key).await? else {
+            panic!("run missing")
+        };
+        assert!(state.held_update_callbacks.is_empty());
+        assert!(state.admitted_updates.contains(UPDATE_ID));
+        if transient {
+            assert!(
+                state
+                    .pending_workflow_task
+                    .unwrap()
+                    .started_event_id
+                    .is_some()
+            );
+            timeout_task(&runtime, task).await?;
+        } else {
+            callback_request(&runtime, ns, "not-sent", UpdateWaitPolicy::Admitted).await?;
+            let retry = poll(&runtime, ns).await?;
+            callback_request(&runtime, ns, "retried", UpdateWaitPolicy::Admitted).await?;
+            let original = runtime.pending_update_transports(key, false).remove(0);
+            accept_callback_update(&runtime, retry, original).await?;
+            let LoadedRun::Existing(state) = store.load_run(key).await? else {
+                panic!("run missing")
+            };
+            assert!(state.request_id_infos.contains_key("retried"));
+            assert!(!state.request_id_infos.contains_key("aborted"));
+            assert!(!state.request_id_infos.contains_key("not-sent"));
+        }
+    }
+    Ok(())
+}
+
 /// An update is admitted, then the workflow is paused. A request repeating the
 /// update's id is refused as paused, as a new id is, rather than attached to
 /// the update.

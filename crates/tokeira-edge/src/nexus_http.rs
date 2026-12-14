@@ -32,7 +32,7 @@ use tokeira_proto::{
 use tokeira_runtime::{
     NexusHttpTaskRequest, NexusHttpTaskRequestVariant, NexusTaskBroker, NexusTaskLink,
     NexusTaskRequest,
-    go_quote::go_quote_bytes,
+    go_quote::{go_quote, go_quote_bytes},
     nexus::{NexusEndpointSpecTarget, NexusEndpointStore, NexusEndpointStoreError},
     parse_media_type,
 };
@@ -641,7 +641,7 @@ impl NexusHttpHandler {
                     Ok(None) => {
                         // getOperationContext records this outcome itself because it
                         // fails before the deferred latency/service metrics are armed
-                        // (`nexus_handler.go:333-379 @ v1.31.0`).
+                        // (service/frontend/nexus_handler.go:361-400 @ v1.32.0).
                         record_nexus_request(
                             &target.namespace,
                             operation.method(),
@@ -649,8 +649,8 @@ impl NexusHttpHandler {
                             UNKNOWN_ENDPOINT,
                         );
                         return HandlerError::not_found(format!(
-                            "namespace not found: {:?}",
-                            target.namespace
+                            "namespace not found: {}",
+                            go_quote(&target.namespace)
                         ))
                         .into_response(false);
                     }

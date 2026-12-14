@@ -3356,6 +3356,7 @@ mod tests {
             pending_updates: BTreeMap::new(),
             admitted_updates: HashSet::new(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),

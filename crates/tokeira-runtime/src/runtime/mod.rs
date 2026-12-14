@@ -1914,13 +1914,14 @@ where
         self.update_registry.clone()
     }
 
+    /// Take the committed start's update payloads once. The lane decides
+    /// redelivery from the start kind, independent of the caller's retry hint.
     pub fn pending_update_transports(
         &self,
         run_key: RunKey,
-        include_sent: bool,
+        _include_sent: bool,
     ) -> Vec<AdmittedUpdateRequest> {
-        self.update_registry
-            .drain_pending_updates(run_key, include_sent)
+        self.update_registry.drain_pending_updates(run_key, None)
     }
 
     pub fn resolve_update_transport(
@@ -2171,6 +2172,7 @@ fn is_externally_routed_command(command: &Command) -> bool {
         Command::Start(_)
             | Command::SignalWithStart(_)
             | Command::Update(_)
+            | Command::AttachUpdateCallbacks { .. }
             | Command::Signal(_)
             | Command::Cancel(_)
             | Command::Terminate(_)

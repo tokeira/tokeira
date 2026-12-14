@@ -1239,6 +1239,16 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         include_sent: bool,
     ) -> Result<Vec<AdmittedUpdateRequest>>;
 
+    /// Owners with a shared registry bind the response to the committed
+    /// start so a slow poll cannot drain a replacement worker's messages.
+    async fn started_update_transports(
+        &self,
+        token: &tokeira_types::WorkflowTaskToken,
+    ) -> Result<Vec<AdmittedUpdateRequest>> {
+        self.pending_update_transports(token.run_key, token.attempt > 1)
+            .await
+    }
+
     async fn resolve_update_transport(
         &self,
         run_key: RunKey,
@@ -5903,12 +5913,11 @@ impl WorkflowService {
         )
         .await;
 
-        // Each update ships to the worker exactly once; already-sent updates
-        // are re-included only on transient retry attempts (`Send` with
-        // includeAlreadySent = attempt > 1, update.go:404-540 @ v1.31.0).
+        // Selection is fixed by the committed start. A slow poll response
+        // cannot consume a later admission (service/history/api/recordworkflowtaskstarted/api.go:452-457 @ v1.32.0).
         for update in self
             .runtime
-            .pending_update_transports(started.run_key, started.token.attempt > 1)
+            .started_update_transports(&started.token)
             .await
             .map_err(EdgeError::from)?
         {
@@ -12933,9 +12942,15 @@ mod tests {
             rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(
+        assert!(
             runtime
                 .pending_update_transports(first.run_key, false)
+                .is_empty()
+        );
+        assert_eq!(
+            runtime
+                .update_registry()
+                .snapshot_pending_updates(first.run_key)
                 .iter()
                 .map(|update| update.update_id.as_str())
                 .collect::<Vec<_>>(),
@@ -13313,14 +13328,6 @@ mod tests {
             deployment: None,
             build_id: None,
         };
-        let first = runtime
-            .poll_workflow_task(
-                queue,
-                WorkerIdentity("worker-a".into()),
-                std::time::Duration::from_secs(1),
-            )
-            .await?
-            .expect("first");
         let execution = ExecutionRef {
             namespace_id,
             workflow_id,
@@ -13344,12 +13351,38 @@ mod tests {
                 false,
             )
             .await?;
+        let first = runtime
+            .poll_workflow_task(
+                queue,
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first");
         assert_eq!(
             runtime
                 .pending_update_transports(first.run_key, false)
                 .len(),
             1
         );
+        runtime
+            .update_workflow(
+                execution.clone(),
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "before-commit".to_string(),
+                    "handler".to_string(),
+                    Payloads::default(),
+                ),
+                RequestContext {
+                    request_id: RequestId("admit-before-commit".into()),
+                    ..RequestContext::unattributed(OffsetDateTime::now_utc())
+                },
+                Duration::seconds(1),
+                UpdateWaitPolicy::Admitted,
+                0,
+                false,
+            )
+            .await?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         service
             .buffered_queries
@@ -13413,7 +13446,14 @@ mod tests {
                 .iter()
                 .map(|message| message.protocol_instance_id.as_str())
                 .collect::<Vec<_>>(),
-            ["new-admission"]
+            ["before-commit"]
+        );
+        assert!(
+            runtime
+                .update_registry()
+                .snapshot_pending_updates(first.run_key)
+                .iter()
+                .any(|update| update.update_id == "new-admission")
         );
         assert!(inline.queries.is_empty());
         assert!(service.buffered_queries.has_buffered(first.run_key));

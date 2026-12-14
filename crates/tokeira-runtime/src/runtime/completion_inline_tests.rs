@@ -352,6 +352,12 @@ async fn update_only_without_return_is_normal_and_pollable() {
 async fn heartbeat_preserves_sent_updates_and_attaches_new_admissions() {
     let (_store, runtime, first, _queue) = fixture().await;
     admit(&runtime, &first, "sent").await;
+    let first = runtime
+        .complete_workflow_task_with_result(completion(&first, true))
+        .await
+        .unwrap()
+        .workflow_task
+        .unwrap();
     assert_eq!(
         runtime
             .pending_update_transports(first.run_key, false)

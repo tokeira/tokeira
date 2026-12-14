@@ -1,0 +1,5 @@
+kind: changed
+body: Older releases cannot read runs with a recorded or buffered update callback attachment event and discard callbacks awaiting acceptance when rewriting a run.
+time: 2026-12-14T13:22:45+00:00
+custom:
+    Slice: af5e2104-10db-448a-aeca-f1c41752f535

@@ -156,6 +156,12 @@ pub trait DispatchPublisher: Send + Sync {
         self.publish(committed.run_key, execution_home, ops).await
     }
 
+    /// Resolve the caller's namespace for metrics after commit. A publisher
+    /// without a namespace registry cannot supply an accurate label.
+    async fn metric_namespace(&self, _namespace_id: NamespaceId) -> Option<String> {
+        None
+    }
+
     /// Submit a command to a specific run, used by
     /// orchestration follow-up paths such as child
     /// resolution delivery.
@@ -1504,8 +1510,20 @@ async fn run_activation_with_cache<K, R, P, C>(
                 clock,
             ))
             .instrument(processing_span.clone())
-            .await
-            .map(LaneOutcome::into_effects);
+            .await;
+            // A terminal event can still be buffered behind a started workflow
+            // task. Count the winning resolution once, independent of when the
+            // event becomes visible or whether dispatch succeeds.
+            if let Ok(LaneOutcome {
+                result: CommitResult::Applied { new_state },
+                effects: Some(effects),
+            }) = &result
+                && let Some(metric) = &effects.nexus_metric
+                && let Some(namespace) = publisher.metric_namespace(new_state.namespace_id).await
+            {
+                metric.record(&namespace, &new_state.workflow_type.0);
+            }
+            let result = result.map(LaneOutcome::into_effects);
             // A commit refused for a limit that terminates the run: terminate the
             // run as stored in this activation, treat the terminate as the
             // committed command so every post-commit step runs for it, and answer
@@ -1571,6 +1589,10 @@ async fn run_activation_with_cache<K, R, P, C>(
                         // (service/history/workflow/workflow_task_state_machine.go:
                         // 923-925, 1094-1108 @ v1.31.0).
                         let closes_started_task = match &committed_command {
+                            Command::WorkflowTaskCompletionFailed(_) => !new_state
+                                .pending_workflow_task
+                                .as_ref()
+                                .is_some_and(|task| task.started_event_id.is_some()),
                             Command::WorkflowTaskFailed(_)
                             | Command::TerminateOnWorkflowTaskFailed(_) => true,
                             Command::WorkflowTaskTimedOut(request) => matches!(
@@ -1587,7 +1609,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                             if new_state.closed_at.is_none()
                                 && matches!(
                                     &committed_command,
-                                    Command::WorkflowTaskFailed(request)
+                                    Command::WorkflowTaskFailed(request) | Command::WorkflowTaskCompletionFailed(request)
                                         if request.failure_cause == tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand
                                 )
                             {
@@ -1692,15 +1714,6 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         event.event_id,
                                     );
                                 }
-                                // An attempt-1 workflow task ending without a
-                                // completion re-arms update delivery: the
-                                // replacement task must carry still-unaccepted
-                                // updates again (transient attempt>1 retries are
-                                // covered by include_sent at the poll edge).
-                                HistoryEventKind::WorkflowTaskFailed { .. }
-                                | HistoryEventKind::WorkflowTaskTimedOut { .. } => {
-                                    update_registry.reset_sent_for_run(message.run_key);
-                                }
                                 HistoryEventKind::WorkflowExecutionUpdateCompleted {
                                     update_id,
                                     result,
@@ -1764,6 +1777,18 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 _ => {}
                             }
                         }
+                        // Resolve the previous task before selecting an inline
+                        // successor. Otherwise its freshly sent updates would
+                        // be rejected as ignored by the previous worker.
+                        update_registry.commit_workflow_task(
+                            new_state,
+                            &committed_command,
+                            message
+                                .workflow_start
+                                .as_ref()
+                                .map(|check| check.updates.as_slice()),
+                            heartbeat_timed_out,
+                        );
                         if new_state.closed_at.is_some() {
                             // The run is durably closed; tear down its in-memory
                             // timeout/update tracking so background scanners can't
@@ -2013,12 +2038,6 @@ where
 /// no update can be admitted, accepted or completed between this look at the
 /// registry and the kernel's transition. A look taken before the command
 /// reached the lane could miss an update admitted in between.
-///
-/// A completion claims each update its worker rejected before it commits, so
-/// the forget finds that update without a request and drops it; the kernel then
-/// takes the rejection as one of an update the run doesn't hold, which the
-/// update's own admission keeps within the total limit, and the outcome is the
-/// same.
 fn reconcile_held_updates(
     mut loaded: LoadedRun,
     mut command: Command,
@@ -2031,6 +2050,13 @@ fn reconcile_held_updates(
     tokeira_kernel::forget_lost_updates(state, |update_id| {
         update_registry.contains_registered_update(run_key, update_id)
     });
+    if let Command::AttachUpdateCallbacks { options, sent, .. } = &mut command {
+        // Admission alone says nothing about worker delivery. Re-sample for
+        // each OCC attempt so acceptance can win the race with this request.
+        *sent = update_registry
+            .sent_update_ids(run_key)
+            .contains(&options.update_id);
+    }
     if let Command::Update(request) = &mut command {
         request.in_flight_request_bytes = update_registry.held_request_bytes(
             run_key,
@@ -2179,6 +2205,7 @@ struct LaneOutcome {
 
 // The committed transition's effects, cloned before its commit takes it.
 struct CommitEffects {
+    nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
     timer_due: Option<time::OffsetDateTime>,
     dispatch_ops: SmallVec<[DispatchOp; 4]>,
     history_events: SmallVec<[HistoryEvent; 8]>,
@@ -2265,8 +2292,10 @@ fn apply_attempt<K: Kernel>(
 fn commit_effects(
     transition: &tokeira_kernel::Transition,
     command: &Command,
+    nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
 ) -> Box<CommitEffects> {
     Box::new(CommitEffects {
+        nexus_metric,
         timer_due: crate::scanner::earliest_timer_write(&transition.timer_ops),
         dispatch_ops: transition.dispatch_ops.clone(),
         history_events: transition.history_events.clone(),
@@ -2590,6 +2619,7 @@ where
         // while the override is on. Keep the image only then, so the usual
         // commit takes no extra state copy.
         let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
+        let nexus_metric = runtime_metrics::NexusOperationMetric::for_attempt(&loaded, &command);
         let mut transition = match apply_attempt(
             kernel,
             loaded,
@@ -2646,7 +2676,7 @@ where
                 new_state: transition.next_state,
             }));
         }
-        let effects = commit_effects(&transition, &command);
+        let effects = commit_effects(&transition, &command, nexus_metric);
 
         let successor_start = if replacement.is_none() && outbound.is_none() {
             boxed_successor_start(&transition, successor_plan, successor_now)?
@@ -2888,6 +2918,7 @@ fn command_type_name(command: &Command) -> &'static str {
         Command::SignalWithStart(_) => "SignalWithStart",
         Command::StartAndUpdate(_) => "StartAndUpdate",
         Command::Update(_) => "Update",
+        Command::AttachUpdateCallbacks { .. } => "AttachUpdateCallbacks",
         Command::Signal(_) => "Signal",
         Command::Cancel(_) => "Cancel",
         Command::Terminate(_) => "Terminate",
@@ -2907,7 +2938,9 @@ fn command_type_name(command: &Command) -> &'static str {
         Command::WorkflowTaskCompleted(_)
         | Command::WorkflowTaskCompletedWithCron { .. }
         | Command::WorkflowTaskCompletedWithRetry { .. } => "WorkflowTaskCompleted",
-        Command::WorkflowTaskFailed(_) => "WorkflowTaskFailed",
+        Command::WorkflowTaskFailed(_) | Command::WorkflowTaskCompletionFailed(_) => {
+            "WorkflowTaskFailed"
+        }
         Command::WorkflowTaskTimedOut(_) => "WorkflowTaskTimedOut",
         Command::ActivityResolved(_) => "ActivityResolved",
         Command::ActivityCompletedById(_) => "ActivityResolved",
@@ -3140,7 +3173,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => {
             "WorkflowExecutionUpdateRejected"
         }
-        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
+        HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+        | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
             "WorkflowExecutionOptionsUpdated"
         }
         HistoryEventKind::WorkflowExecutionCompleted { .. } => "WorkflowExecutionCompleted",
@@ -3196,7 +3230,8 @@ pub(crate) fn collect_reset_reapply(
         .iter()
         .filter(|event| event.event_id > fork_event_id)
         .filter_map(|event| match &event.kind {
-            HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => Some(event.kind.clone()),
+            HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+            | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => Some(event.kind.clone()),
             HistoryEventKind::WorkflowExecutionSignaled { .. } if !exclude_signal => {
                 Some(event.kind.clone())
             }
@@ -4324,6 +4359,10 @@ mod tests {
 
     #[async_trait]
     impl DispatchPublisher for MockPublisher {
+        async fn metric_namespace(&self, _: NamespaceId) -> Option<String> {
+            Some("default".to_string())
+        }
+
         async fn publish(
             &self,
             run_key: RunKey,
@@ -4580,6 +4619,7 @@ mod tests {
             pending_updates: BTreeMap::new(),
             admitted_updates: std::collections::HashSet::new(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             versioning_info: None,
@@ -5711,6 +5751,119 @@ mod tests {
             publisher.snapshot().await.publishes,
             vec![(run_key, dispatch_ops.into_vec())]
         );
+    }
+
+    #[test]
+    fn nexus_operation_metrics_only_count_the_committed_attempt() {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for start in [false, true] {
+            for (results, expected) in [
+                (vec![CommitBehavior::Error], 0),
+                (vec![CommitBehavior::Duplicate], 0),
+                (vec![CommitBehavior::Conflict, CommitBehavior::Applied], 1),
+            ] {
+                let recorder = metrics_util::debugging::DebuggingRecorder::new();
+                metrics::with_local_recorder(&recorder, || {
+                    executor.block_on(async {
+                        let key = RunKey::new();
+                        let mut state = sample_state(key);
+                        state.transition_seq = DurableTransitionSeq::ZERO.next();
+                        state.last_event_id = 3;
+                        let now = OffsetDateTime::UNIX_EPOCH;
+                        state.pending_nexus_operations.insert(
+                            "op".into(),
+                            tokeira_kernel::PendingNexusOperation {
+                                operation_id: "op".into(),
+                                scheduled_event_id: 2,
+                                endpoint: "billing".into(),
+                                service: "service".into(),
+                                operation: "charge".into(),
+                                scheduled_at: now,
+                                schedule_to_close_timeout: None,
+                                schedule_to_start_timeout: None,
+                                start_to_close_timeout: None,
+                                started: false,
+                                started_at: None,
+                                attempt: 1,
+                                last_attempt_failure: None,
+                                next_attempt_at: None,
+                                operation_token: String::new(),
+                                input: Default::default(),
+                                cancellation: None,
+                            },
+                        );
+                        let repo = MockRepo::new(LoadedRun::Existing(state), results);
+                        let (mut message, reply) = lane_message(key, "resolve");
+                        message.command = Command::NexusOperationResolved(
+                            tokeira_kernel::NexusOperationResolvedRequest {
+                                operation_id: "op".into(),
+                                scheduled_event_id: 2,
+                                expected_attempt: None,
+                                resolution: if start {
+                                    tokeira_kernel::NexusResolution::Started {
+                                        operation_token: "token".into(),
+                                        links: vec![],
+                                    }
+                                } else {
+                                    tokeira_kernel::NexusResolution::Completed {
+                                        result: Default::default(),
+                                        links: vec![],
+                                    }
+                                },
+                                now: now + Duration::seconds(3),
+                            },
+                        );
+                        let (_tx, mut rx) = mpsc::channel(1);
+                        run_activation(
+                            &tokeira_kernel::BasicKernel,
+                            &repo,
+                            &MockPublisher::new(),
+                            &test_shard_owner(),
+                            &Default::default(),
+                            &Default::default(),
+                            &Default::default(),
+                            &Default::default(),
+                            &crate::UpdateRegistry::new(),
+                            &mut rx,
+                            message,
+                            &LaneConfig::default(),
+                        )
+                        .await;
+                        let result = reply.await.unwrap();
+                        assert_eq!(
+                            matches!(result, Ok(CommitResult::Applied { .. })),
+                            expected == 1,
+                            "{result:?}"
+                        );
+                    })
+                });
+                let samples = recorder.snapshotter().snapshot().into_vec();
+                let mut found = 0;
+                for (key, _, _, value) in samples {
+                    match key.key().name() {
+                        runtime_metrics::NEXUS_OPERATION_SUCCESS_TOTAL => {
+                            assert_eq!(value, metrics_util::debugging::DebugValue::Counter(1));
+                            found += 1;
+                        }
+                        runtime_metrics::NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS
+                        | runtime_metrics::NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS => {
+                            assert!(
+                                matches!(value, metrics_util::debugging::DebugValue::Histogram(v) if v.len() == 1 && v[0].into_inner() == 3.0)
+                            );
+                            found += 1;
+                        }
+                        runtime_metrics::NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS => {
+                            panic!("unexpected async close")
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(found, if start { expected } else { expected * 3 });
+            }
+        }
     }
 
     #[tokio::test]

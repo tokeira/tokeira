@@ -173,6 +173,7 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
         | HistoryEventKind::WorkflowExecutionPaused { .. }
         | HistoryEventKind::WorkflowExecutionUnpaused { .. }
+        | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
         | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => 0,
         // Kinds that never buffer.
         HistoryEventKind::WorkflowExecutionStarted { .. }

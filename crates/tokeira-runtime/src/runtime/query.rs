@@ -389,6 +389,9 @@ where
             }
             LoadedRun::Absent => UpdateLookup::Unknown,
         };
+        // Preserve the repeat caller's bytes across a registration race. The
+        // registry continues to deliver only the first caller's request.
+        let attachment = Self::update_attachment(&update);
         // Dedupe by update id BEFORE admitting: an update already known
         // durably (accepted/completed events, kernel-admitted state) attaches
         // to the in-flight update or replays its outcome — repeated requests
@@ -397,14 +400,16 @@ where
         // registry.go:398-484 @ v1.31.0). A lost update's retry is admitted
         // anew, taking over the id the run still holds.
         let readmit = match lookup {
-            UpdateLookup::Found(_) => {
+            UpdateLookup::Found(snapshot) => {
                 return self
-                    .wait_for_update_stage(
+                    .wait_for_repeat_update(
                         run_key,
                         execution,
                         update_id,
                         wait_policy,
                         timeout_after,
+                        attachment.filter(|_| snapshot.stage != UpdateLifecycleStage::Completed),
+                        &request,
                     )
                     .await;
             }
@@ -430,6 +435,8 @@ where
             if callbacks_without_request_id {
                 return Err(crate::errors::UpdateCallbacksWithoutRequestId.into());
             }
+            self.attach_update_callbacks(run_key, attachment, &request)
+                .await?;
             return self
                 .wait_for_update_stage_with_receiver(
                     run_key,
@@ -448,7 +455,7 @@ where
             update_id: update_id.clone(),
             update_name,
             input,
-            request,
+            request: request.clone(),
             now: self.clock.now(),
             limits: crate::update::update_limits(),
             request_bytes,
@@ -468,6 +475,8 @@ where
                 if callbacks_without_request_id {
                     return Err(crate::errors::UpdateCallbacksWithoutRequestId.into());
                 }
+                self.attach_update_callbacks(run_key, attachment, &request)
+                    .await?;
                 return self
                     .wait_for_update_stage_with_receiver(
                         run_key,
@@ -525,6 +534,102 @@ where
             wait_rx,
         )
         .await
+    }
+
+    pub(super) fn update_attachment(
+        update: &AdmittedUpdateRequest,
+    ) -> Option<tokeira_kernel::WorkflowUpdateOptionsUpdate> {
+        (!update.completion_callbacks.is_empty()).then(|| {
+            tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: update.update_id.clone(),
+                attached_request_id: update.request_id.clone(),
+                attached_completion_callbacks: update.completion_callbacks.clone(),
+            }
+        })
+    }
+
+    /// Subscribe before the attachment commit. A following lane turn can
+    /// abort the sent update before this caller resumes, and the durable
+    /// admission alone cannot tell it that its hold was discarded
+    /// (service/history/workflow/update/update.go:258-286,411-433 @ v1.32.0).
+    #[allow(clippy::too_many_arguments)] // Same wait inputs plus the repeat request and its attribution.
+    pub(super) async fn wait_for_repeat_update(
+        &self,
+        run_key: RunKey,
+        execution: ExecutionRef,
+        update_id: String,
+        wait_policy: UpdateWaitPolicy,
+        timeout_after: Duration,
+        attachment: Option<tokeira_kernel::WorkflowUpdateOptionsUpdate>,
+        request: &RequestContext,
+    ) -> Result<UpdateLifecycleSnapshot> {
+        let receiver = if attachment.is_some()
+            && matches!(
+                wait_policy,
+                UpdateWaitPolicy::Accepted | UpdateWaitPolicy::Completed
+            ) {
+            let (tx, rx) = oneshot::channel();
+            self.update_registry
+                .attach_waiter(run_key, &update_id, wait_policy.clone(), tx)
+                .then_some(rx)
+        } else {
+            None
+        };
+        if let Err(error) = self
+            .attach_update_callbacks(run_key, attachment, request)
+            .await
+        {
+            drop(receiver);
+            self.update_registry.clear_waiter(run_key, &update_id);
+            return Err(error);
+        }
+        if let Some(rx) = receiver {
+            self.wait_for_update_stage_with_receiver(
+                run_key,
+                execution,
+                update_id,
+                wait_policy,
+                timeout_after,
+                rx,
+            )
+            .await
+        } else {
+            self.wait_for_update_stage(run_key, execution, update_id, wait_policy, timeout_after)
+                .await
+        }
+    }
+
+    // Commit before answering an already satisfied wait policy. In particular
+    // ACCEPTED can return immediately, but the next caller must see this id
+    // (service/history/api/updateworkflow/api.go:161-177 @ v1.32.0).
+    async fn attach_update_callbacks(
+        &self,
+        run_key: RunKey,
+        options: Option<tokeira_kernel::WorkflowUpdateOptionsUpdate>,
+        request: &RequestContext,
+    ) -> Result<()> {
+        let Some(options) = options else {
+            return Ok(());
+        };
+        let command = Command::AttachUpdateCallbacks {
+            options,
+            sent: false,
+            now: self.clock.now(),
+            principal: request.principal.clone(),
+        };
+        match self
+            .submit(run_key, command)
+            .await
+            .map_err(update_refusal)?
+        {
+            CommitResult::Applied { .. } | CommitResult::Duplicate => Ok(()),
+            CommitResult::Conflict { reason } => {
+                Err(anyhow!("update callback commit conflicted: {reason}"))
+            }
+            CommitResult::CurrentExecutionConflict { .. } => Err(anyhow!(
+                "unexpected current execution conflict attaching update callbacks"
+            )),
+        }
     }
 
     pub async fn poll_workflow_update(
@@ -762,13 +867,10 @@ where
     /// @ v1.31.0`). A closed workflow is refused nothing here: its lookup answers
     /// with the update's outcome, and otherwise the kernel refuses the request.
     ///
-    /// The refusals read the state the request is then looked up in, so a
-    /// request that attaches to an update in flight is checked here alone, as
-    /// v1.31.0 checks a request just before the workflow changes. The kernel
-    /// checks the paused and failing refusals again when it admits a new update,
-    /// since the run can change before the lane applies it. The closing record
-    /// is this runtime's volatile one, as v1.31.0's is, so its check runs only
-    /// here, as the signal's does.
+    /// The kernel repeats the pause and task failure checks when it admits
+    /// an update or attaches callbacks, since the run can change before the
+    /// lane applies it. Only the runtime holds the volatile closing record
+    /// (service/history/api/updateworkflow/api.go:118-155 @ v1.32.0).
     pub(super) fn refuse_update(&self, run_key: RunKey, state: &WorkflowState) -> Result<()> {
         let close_attempted = self
             .close_attempt_tracking

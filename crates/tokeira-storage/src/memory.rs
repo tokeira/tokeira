@@ -1124,7 +1124,7 @@ fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
     run_keys.sort_unstable();
     let mut runs = Vec::new();
     for run_key in run_keys {
-        crate::codec::validate_activity_receipts(&state.runs[run_key])
+        crate::codec::validate_state_extension(&state.runs[run_key])
             .map_err(SnapshotError::Extension)?;
         let extension =
             encode_state_extension(&state.runs[run_key]).map_err(SnapshotError::Encode)?;
@@ -4389,6 +4389,7 @@ mod tests {
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,

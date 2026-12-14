@@ -25,6 +25,19 @@
 //! - The two-minute idle limit (`frontend.keepAliveMaxConnectionIdle`): tonic has none.
 //! - The ping-rate policy, which refuses clients pinging more often than every ten
 //!   seconds (`frontend.keepAliveMinTime`): tonic has none.
+//!
+//! One h2 limit has no counterpart in grpc-go, which v1.31.0's servers run on
+//! (`google.golang.org/grpc` v1.79.3, `go.mod @ v1.31.0`). h2 0.4.21 closes a
+//! connection with `GOAWAY` `ENHANCE_YOUR_CALM` once its unread DATA frames shorter
+//! than 256 bytes, each charged 256 bytes less its length, cost more than half the
+//! connection's window. grpc-go has no such budget: a client whose requests wait to
+//! be read is slowed by flow control instead. The listeners keep hyper's 1 MiB
+//! connection window, since tonic sets none, so the budget is 512 KiB and unread
+//! requests of 171 bytes or more fill the window before it runs out. Unread smaller
+//! requests can still exhaust it: past about 2,000 of the smallest, or 6,000 of
+//! 170 bytes, the client loses its connection. hyper offers no setting for the
+//! budget. grpc-go's own windows, 64 KiB grown by bandwidth estimation, are not
+//! copied: under h2 that start would cut the budget to 32 KiB.
 
 use std::time::Duration;
 
@@ -87,13 +100,19 @@ pub(crate) fn apply_client_limits<L>(server: Server<L>, limits: Http2Limits) -> 
 #[cfg(test)]
 mod tests {
     use std::{
+        future::Future,
         io,
         pin::Pin,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         task::{Context, Poll},
         time::Instant,
     };
 
+    use http::Request;
+    use prost::Message as _;
     use socket2::SockRef;
     use tokeira_proto::internal::runtime::{
         OutboundDeliveryRequest, OutboundDeliveryResponse,
@@ -103,10 +122,15 @@ mod tests {
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadBuf},
         net::TcpStream,
-        sync::{Notify, mpsc, oneshot},
+        sync::{Notify, mpsc, oneshot, watch},
+        task::JoinSet,
     };
     use tokio_stream::StreamExt;
-    use tonic::transport::server::{Connected, TcpConnectInfo};
+    use tonic::{
+        body::Body,
+        transport::server::{Connected, TcpConnectInfo},
+    };
+    use tower::{Service, layer::layer_fn};
 
     use super::*;
 
@@ -176,6 +200,166 @@ mod tests {
             self.release.notified().await;
             Ok(tonic::Response::new(OutboundDeliveryResponse::default()))
         }
+    }
+
+    #[derive(Debug)]
+    struct Ack;
+
+    #[tonic::async_trait]
+    impl OutboundDelivery for Ack {
+        async fn deliver(
+            &self,
+            _request: tonic::Request<OutboundDeliveryRequest>,
+        ) -> Result<tonic::Response<OutboundDeliveryResponse>, tonic::Status> {
+            Ok(tonic::Response::new(OutboundDeliveryResponse::default()))
+        }
+    }
+
+    /// Opens once `open_at` requests have arrived, or when the client gives up.
+    #[derive(Debug)]
+    struct Gate {
+        arrived: AtomicUsize,
+        open_at: usize,
+        open: watch::Sender<bool>,
+    }
+
+    impl Gate {
+        fn arrive(&self) {
+            if self.arrived.fetch_add(1, Ordering::SeqCst) + 1 >= self.open_at {
+                self.open.send_replace(true);
+            }
+        }
+
+        async fn opened(&self) {
+            let mut open = self.open.subscribe();
+            let _ = open.wait_for(|open| *open).await;
+        }
+    }
+
+    /// Holds each request at the gate before tonic reads its body, so its DATA
+    /// frame stays in h2's receive buffer, as on a server too busy to read it.
+    #[derive(Clone, Debug)]
+    struct HoldUnread<S> {
+        inner: S,
+        gate: Arc<Gate>,
+    }
+
+    impl<S> Service<Request<Body>> for HoldUnread<S>
+    where
+        S: Service<Request<Body>> + Clone + Send + 'static,
+        S::Future: Send,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: Request<Body>) -> Self::Future {
+            let clone = self.inner.clone();
+            let mut ready = std::mem::replace(&mut self.inner, clone);
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                gate.arrive();
+                gate.opened().await;
+                ready.call(request).await
+            })
+        }
+    }
+
+    /// Sends `calls` concurrent unary requests on one connection, each one DATA
+    /// frame of `frame_len` bytes, to a server that reads none of them until all
+    /// have arrived. Returns the calls that failed.
+    async fn unread_burst(server: Server, calls: usize, frame_len: usize) -> Vec<tonic::Status> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gate = Arc::new(Gate {
+            arrived: AtomicUsize::new(0),
+            open_at: calls,
+            open: watch::channel(false).0,
+        });
+        let held = gate.clone();
+        let (stop, stopping) = oneshot::channel::<()>();
+        let server = tokio::spawn(
+            server
+                .layer(layer_fn(move |inner| HoldUnread {
+                    inner,
+                    gate: held.clone(),
+                }))
+                .add_service(OutboundDeliveryServer::new(Ack))
+                .serve_with_incoming_shutdown(tcp_incoming(listener), async {
+                    let _ = stopping.await;
+                }),
+        );
+        let client = OutboundDeliveryClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+        // A gRPC message's frame is its five-byte length prefix and the message.
+        let request = (0..frame_len)
+            .map(|key_len| OutboundDeliveryRequest {
+                source_run_key: vec![0; key_len],
+                ..OutboundDeliveryRequest::default()
+            })
+            .find(|request| 5 + request.encoded_len() == frame_len)
+            .expect("a key length gives the frame length");
+        let mut sent = JoinSet::new();
+        for _ in 0..calls {
+            let mut client = client.clone();
+            let request = request.clone();
+            sent.spawn(async move { client.deliver(request).await });
+        }
+        let mut failed = Vec::new();
+        while let Some(call) = sent.join_next().await {
+            if let Err(status) = call.unwrap() {
+                // A closed connection never delivers the rest, so stop holding.
+                gate.open.send_replace(true);
+                failed.push(status);
+            }
+        }
+        drop(client);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        failed
+    }
+
+    async fn production_burst(calls: usize, frame_len: usize) -> Vec<tonic::Status> {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            unread_burst(
+                apply_client_limits(Server::builder(), FRONTEND_HTTP2_LIMITS),
+                calls,
+                frame_len,
+            ),
+        )
+        .await
+        .expect("the burst must end within thirty seconds")
+    }
+
+    // 6,000 unread 201-byte requests are more than the 1 MiB window holds.
+    #[tokio::test]
+    async fn unread_requests_past_the_window_wait_for_flow_control() {
+        let failed = production_burst(6_000, 201).await;
+        assert!(
+            failed.is_empty(),
+            "{} calls failed, first: {:?}",
+            failed.len(),
+            failed.first()
+        );
+    }
+
+    // 2,000 unread 64-byte requests charge 384,000 bytes: past h2 0.4.16's fixed
+    // budget and an adaptive window's first one, within half the 1 MiB window.
+    #[tokio::test]
+    async fn the_connection_holds_two_thousand_unread_small_requests() {
+        let failed = production_burst(2_000, 64).await;
+        assert!(
+            failed.is_empty(),
+            "{} calls failed, first: {:?}",
+            failed.len(),
+            failed.first()
+        );
     }
 
     #[tokio::test]

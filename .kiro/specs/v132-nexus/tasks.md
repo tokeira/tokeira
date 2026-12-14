@@ -73,12 +73,17 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 4.2, 4.3, 4.6, 6.1_
     - DONE. Invalid commands reject the tentative completion through the task failure path.
   - [x] 2.3 Command-time checks in the edge
+    - Skip Nexus validation for intermediate pages and positive page numbers.
+      Check the started task, pause restriction and worker versioning before
+      refusing the page (`service/history/api/respondworkflowtaskcompleted/api.go:202-291,833-840 @ v1.32.0`).
     - System_Endpoint: header, static service and operation table, decode, SWS_Gate
       (`UNIMPLEMENTED`, no commit), request fields, request validation. Other
       endpoints: registry lookup, `endpoint "<name>" not found`. Wire
       `history.enableSignalWithStartFromWorkflow` as a conformance-only override.
     - _Requirements: 4.1–4.8, 6.1_
-    - DONE. The edge checks reserved inputs and the live registry in command order.
+    - DONE. The edge checks reserved inputs and the live registry in command order
+      only for complete replies. Tests cover a missing endpoint and a search
+      attribute registry timeout with the same commands on a page and a complete reply.
   - [x] 2.4 Run SWS_Operation in-process
     - New System_Endpoint arm in the outbound publisher: gate re-check, request
       rewrite, the runtime's signal-with-start, fenced resolution with the encoded

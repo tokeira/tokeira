@@ -3825,6 +3825,15 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
     translate_completion(req, identities, None)
 }
 
+/// A negative page number alone is a complete reply. Command validation and
+/// translation must agree on which replies have effective commands
+/// (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
+pub(super) fn is_completion_page(
+    req: &workflowservice::RespondWorkflowTaskCompletedRequest,
+) -> bool {
+    req.intermediate_page || req.page_number > 0
+}
+
 /// Match refusals by wire index before inserting unreferenced protocol
 /// messages, which can change a command's position in history.
 #[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
@@ -3834,11 +3843,9 @@ pub(crate) fn translate_completion(
     refusal: Option<(usize, tokeira_kernel::NexusCommandRefusal)>,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
     let wire_completion_empty = req.commands.is_empty() && req.messages.is_empty();
-    // A negative number alone is an ordinary completion. A disabled page
-    // has no effective commands. Decoding them could reject a partial
-    // protocol message or allocate child IDs before even matching the task
-    // (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
-    let paginated = req.intermediate_page || req.page_number > 0;
+    // Decoding a page could reject a partial protocol message or allocate
+    // child IDs before even matching the task.
+    let paginated = is_completion_page(&req);
     if paginated {
         req.commands.clear();
         req.messages.clear();

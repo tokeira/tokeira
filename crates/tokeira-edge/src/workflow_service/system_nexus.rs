@@ -573,44 +573,9 @@ mod tests {
                 )
                 .unwrap();
         }
-        let (service, runtime, namespace_id, _, _) =
-            update_test_service_with_nexus(NexusEndpointRegistry::new(store))
-                .await
-                .unwrap();
-        let mut task = runtime
-            .poll_workflow_task(
-                QueueKey {
-                    namespace_id,
-                    task_queue: TaskQueueName("queue-a".into()),
-                    task_kind: TaskKind::Workflow,
-                    deployment: None,
-                    build_id: None,
-                },
-                WorkerIdentity("worker".into()),
-                std::time::Duration::from_secs(1),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let before = service
-            .repo
-            .read_history_to_end(task.run_key, 0)
-            .await
-            .unwrap();
-        if stale {
-            task.token.started_event_id += 1;
-        }
-        let mut request = RespondWorkflowTaskCompletedRequest {
-            namespace: "default".into(),
-            identity: "worker".into(),
-            task_token: crate::task_token::encode(task.token, namespace_id).unwrap(),
-            commands: vec![Command {
-                command_type: CommandType::ScheduleNexusOperation as i32,
-                attributes: Some(Attributes::ScheduleNexusOperationCommandAttributes(attrs)),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
+        let (service, run_key, mut request) =
+            started_completion(NexusEndpointRegistry::new(store), attrs, stale).await;
+        let before = service.repo.read_history_to_end(run_key, 0).await.unwrap();
         if invalid_first {
             request.commands.insert(
                 0,
@@ -625,14 +590,10 @@ mod tests {
             .respond_workflow_task_completed(tonic::Request::new(request))
             .await
             .unwrap_err();
-        let mut after = service
-            .repo
-            .read_history_to_end(task.run_key, 0)
-            .await
-            .unwrap();
+        let mut after = service.repo.read_history_to_end(run_key, 0).await.unwrap();
         assert!(after.starts_with(&before));
         let tokeira_kernel::LoadedRun::Existing(state) =
-            service.repo.load_run(task.run_key).await.unwrap()
+            service.repo.load_run(run_key).await.unwrap()
         else {
             panic!("caller run")
         };
@@ -648,6 +609,165 @@ mod tests {
             assert!(pending.started_event_id.is_some());
         }
         (status, after.split_off(before.len()))
+    }
+
+    async fn started_completion(
+        registry: NexusEndpointRegistry,
+        attrs: Schedule,
+        stale: bool,
+    ) -> (
+        WorkflowService,
+        tokeira_types::RunKey,
+        RespondWorkflowTaskCompletedRequest,
+    ) {
+        let (service, runtime, namespace_id, _, _) =
+            update_test_service_with_nexus(registry).await.unwrap();
+        let mut task = runtime
+            .poll_workflow_task(
+                QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        if stale {
+            task.token.started_event_id += 1;
+        }
+        let request = RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            identity: "worker".into(),
+            task_token: crate::task_token::encode(task.token, namespace_id).unwrap(),
+            commands: vec![Command {
+                command_type: CommandType::ScheduleNexusOperation as i32,
+                attributes: Some(Attributes::ScheduleNexusOperationCommandAttributes(attrs)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        (service, task.run_key, request)
+    }
+
+    #[cfg(feature = "test-support")]
+    mod completion_pages {
+        //! Refused pages must leave both registries and the started task untouched.
+
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokeira_projection::{
+            InMemoryVisibilityStore, VisibilityQueryService, test_hooks::HookedVisibility,
+        };
+        use tokeira_runtime::nexus_store_hooks::HookedNexusEndpoints;
+        use tokeira_storage::test_hooks::{
+            StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
+        };
+
+        #[derive(Debug, Default)]
+        struct RegistryReads(AtomicUsize);
+
+        #[async_trait]
+        impl StoreHook for RegistryReads {
+            async fn before(&self, call: &StoreCall) -> StoreDecision {
+                assert_eq!(call.method, "resolve_attr");
+                self.0.fetch_add(1, Ordering::Relaxed);
+                StoreDecision::Fault(StoreFault::TimeoutBeforeApply)
+            }
+
+            fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
+
+            fn synchronous(&self, call: &StoreCall, _: &StoreCompletion) {
+                assert_eq!(call.method, "resolve_by_name");
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        async fn retry_without_pagination(attrs: Schedule, page_number: i32) -> Status {
+            let reads = Arc::new(RegistryReads::default());
+            let endpoints = HookedNexusEndpoints::new(
+                Arc::new(InMemoryNexusEndpointStore::new()),
+                reads.clone(),
+            );
+            let (mut service, key, mut request) = started_completion(
+                NexusEndpointRegistry::new(Arc::new(endpoints)),
+                attrs,
+                false,
+            )
+            .await;
+            service.visibility = Arc::new(VisibilityQueryService::new(HookedVisibility::new(
+                InMemoryVisibilityStore::default(),
+                reads.clone(),
+            )));
+            let before = service.repo.load_run(key).await.unwrap();
+            let history = service.repo.read_history_to_end(key, 0).await.unwrap();
+            let grpc = WorkflowServiceGrpc::new(service.clone());
+            let send = |reply| {
+                in_task(
+                    TaskKey::root("completion"),
+                    grpc.respond_workflow_task_completed(tonic::Request::new(reply)),
+                )
+            };
+            for (number, intermediate) in [(0, true), (1, false)] {
+                request.page_number = number;
+                request.intermediate_page = intermediate;
+                let status = send(request.clone()).await.unwrap_err();
+                assert_eq!(status.code(), Code::FailedPrecondition, "{status}");
+                assert_eq!(
+                    status.message(),
+                    "workflow task completion pagination is disabled for this namespace default"
+                );
+                assert_eq!(reads.0.load(Ordering::Relaxed), 0);
+                assert_eq!(service.repo.load_run(key).await.unwrap(), before);
+                assert_eq!(
+                    service.repo.read_history_to_end(key, 0).await.unwrap(),
+                    history
+                );
+            }
+            request.page_number = page_number;
+            request.intermediate_page = false;
+            let status = send(request).await.unwrap_err();
+            assert_eq!(reads.0.load(Ordering::Relaxed), 1);
+            status
+        }
+
+        #[tokio::test]
+        async fn disabled_page_skips_nexus_endpoint_lookup() {
+            let mut attrs = schedule(&valid());
+            attrs.endpoint = "missing".into();
+            let status = retry_without_pagination(attrs, -1).await;
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(
+                status.message().ends_with("endpoint \"missing\" not found"),
+                "{status}"
+            );
+        }
+
+        #[cfg(feature = "conformance")]
+        #[tokio::test]
+        async fn disabled_page_precedes_nexus_registry_timeout() {
+            crate::conformance::overrides::install_registry_reads();
+            let key = "history.enableSignalWithStartFromWorkflow";
+            let registry = tokeira_conformance::overrides();
+            registry
+                .set(key, tokeira_conformance::OverrideValue::Bool(true))
+                .unwrap();
+            let mut request = valid();
+            request.search_attributes = Some(tokeira_proto::common::SearchAttributes {
+                indexed_fields: [("CustomKeyword".into(), Payload::default())].into(),
+            });
+            let status = retry_without_pagination(schedule(&request), 0).await;
+            registry.clear(key);
+            assert_eq!(status.code(), Code::Internal);
+            assert!(
+                status.message().contains("store operation timed out"),
+                "{status}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -263,8 +263,21 @@ has second precision (`chasm/lib/activity/activity.go:532-543` and
 
 ### Command-time Nexus checks (Requirements 4, 6.1)
 
-In the edge's workflow-task translation, for each `ScheduleNexusOperation` command, in
-order, before the command is handed to the kernel:
+Only a complete workflow-task reply reaches Nexus command validation. For
+`intermediate_page = true` or `page_number > 0`, the runtime checks the started
+task, the restriction on forcing another task while paused and worker versioning,
+in that order. It then refuses the page without changing the run. The edge skips
+both endpoint lookup and validation of system operation inputs on these pages
+(`service/history/api/respondworkflowtaskcompleted/api.go:202-291,833-840 @ v1.32.0`).
+
+For example, page one in `payments` returns `FAILED_PRECONDITION` with
+`workflow task completion pagination is disabled for this namespace payments`
+even if the search attribute registry for a signal-with-start command is
+unavailable. A stale task still returns `NOT_FOUND`. A negative page number
+alone is a complete reply.
+
+For a complete reply, the edge checks each `ScheduleNexusOperation` in command
+order before handing it to the kernel:
 
 1. Endpoint is System_Endpoint:
    - non-empty `nexus_header` → sentinel with the header message;

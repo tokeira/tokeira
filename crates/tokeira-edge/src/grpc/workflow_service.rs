@@ -1354,11 +1354,17 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .map_err(Self::forwarded_workflow_reply_error);
         }
         let mut request = request.into_inner();
-        translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
-        let refusal = self
-            .inner
-            .nexus_command_refusal(&reply, &request.commands)
-            .await?;
+        // A Nexus registry error must not mask the runtime's task, pause,
+        // versioning or pagination refusal. Only complete replies have commands
+        // to process (service/history/api/respondworkflowtaskcompleted/api.go:202-291,833-840 @ v1.32.0).
+        let refusal = if translate::is_completion_page(&request) {
+            None
+        } else {
+            translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
+            self.inner
+                .nexus_command_refusal(&reply, &request.commands)
+                .await?
+        };
         let edge_req =
             translate::translate_completion(request, self.inner.identities().as_ref(), refusal)
                 .map_err(proto_conversion_status)?;

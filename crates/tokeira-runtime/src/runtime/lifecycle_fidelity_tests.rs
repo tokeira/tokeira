@@ -115,6 +115,7 @@ fn completion(state: &WorkflowState, commands: Vec<WorkflowCommand>) -> Command 
         worker_deployment_name: None,
         sticky: None,
         commands,
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
         force_new_workflow_task: true,
         heartbeat: Default::default(),

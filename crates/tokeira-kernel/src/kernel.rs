@@ -26,16 +26,16 @@ use crate::{
     command::{
         ActivityControlTarget, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
         CallbackAttemptOutcome, CancelRequest, ChildResolution, ChildResolvedRequest,
-        ChildStartConfirmedRequest, ChildStartResult, Command, CommandPayloadSizes,
-        CompletionCallbackAttemptedRequest, ContinueAsNewInitiator, CronContinuation,
-        ExternalCancelResolvedRequest, ExternalCancelResult, ExternalSignalResolvedRequest,
-        ExternalSignalResult, FieldChange, MemoPatch, NexusCancellationAttemptOutcome,
-        NexusCancellationAttemptedRequest, NexusCancellationRetryRequest, NexusCompletionOutcome,
-        NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution,
-        PauseActivityRequest, PauseWorkflowRequest, ResetActivityRequest, ResetRequest,
-        ResetStickyRequest, RetryContinuation, RetryState, ScheduleQueryTaskRequest,
-        SearchAttributeSizes, SearchAttributesPatch, SignalRequest, SignalWithStartRequest,
-        StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
+        ChildStartConfirmedRequest, ChildStartResult, Command, CommandAnnotations,
+        CommandPayloadSizes, CompletionCallbackAttemptedRequest, ContinueAsNewInitiator,
+        CronContinuation, ExternalCancelResolvedRequest, ExternalCancelResult,
+        ExternalSignalResolvedRequest, ExternalSignalResult, FieldChange, MemoPatch,
+        NexusCancellationAttemptOutcome, NexusCancellationAttemptedRequest,
+        NexusCancellationRetryRequest, NexusCompletionOutcome, NexusOperationResolvedRequest,
+        NexusOperationRetryRequest, NexusResolution, PauseActivityRequest, PauseWorkflowRequest,
+        ResetActivityRequest, ResetRequest, ResetStickyRequest, RetryContinuation, RetryState,
+        ScheduleQueryTaskRequest, SearchAttributeSizes, SearchAttributesPatch, SignalRequest,
+        SignalWithStartRequest, StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
         TerminateOnWorkflowTaskFailedRequest, TerminateRequest, TimerDueRequest,
         UnpauseActivityRequest, UnpauseWorkflowRequest, UpdateActivityOptionsRequest,
         UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, VersioningOverrideChange,
@@ -2373,6 +2373,7 @@ impl BasicKernel {
 
         let limits = req.limits;
         let command_sizes = req.command_sizes;
+        let mut annotations = req.command_annotations;
         builder.resurrection = UpdateSlots::at_completion(&builder.state);
         let mut eager = Vec::new();
         let mut closed = false;
@@ -2413,6 +2414,33 @@ impl BasicKernel {
                     eager.push((activity_id.clone(), *request_id));
                 }
             }
+            // Only the handler's recording event receives the annotations. Protocol
+            // messages bypass this step and an immediate activity cancellation can
+            // emit a second event
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:290-388,689-761 @ v1.32.0 and
+            // components/nexusoperations/workflow/commands.go:220-238,299-307 @ v1.32.0).
+            builder.command_annotations = annotations.remove(&index).filter(|_| {
+                matches!(
+                    command.semantic_command(),
+                    WorkflowCommand::ScheduleActivity { .. }
+                        | WorkflowCommand::StartTimer { .. }
+                        | WorkflowCommand::StartTimerWithTimeout { .. }
+                        | WorkflowCommand::RequestCancelActivity { .. }
+                        | WorkflowCommand::CancelTimer { .. }
+                        | WorkflowCommand::RecordMarker { .. }
+                        | WorkflowCommand::CompleteWorkflow { .. }
+                        | WorkflowCommand::FailWorkflow { .. }
+                        | WorkflowCommand::CancelWorkflow { .. }
+                        | WorkflowCommand::ContinueAsNew { .. }
+                        | WorkflowCommand::RequestCancelExternalWorkflowExecution { .. }
+                        | WorkflowCommand::SignalExternalWorkflowExecution { .. }
+                        | WorkflowCommand::StartChildWorkflow { .. }
+                        | WorkflowCommand::UpsertSearchAttributesPatch(_)
+                        | WorkflowCommand::UpsertMemoPatch(_)
+                        | WorkflowCommand::ScheduleNexusOperation { .. }
+                        | WorkflowCommand::CancelNexusOperation { .. }
+                )
+            });
             closed = apply_workflow_command(
                 &mut builder,
                 command,
@@ -2424,6 +2452,8 @@ impl BasicKernel {
             )?;
         }
 
+        // A command with no recording event must never annotate an eager start.
+        builder.command_annotations = None;
         for (activity_id, request_id) in eager {
             builder.start_completion_activity(
                 &activity_id,
@@ -7817,6 +7847,7 @@ struct TransitionBuilder {
     /// Wall-clock time for all events in this transition.
     now: OffsetDateTime,
     history_events: SmallVec<[HistoryEvent; 8]>,
+    command_annotations: Option<CommandAnnotations>,
     /// Authenticated caller for events authored by this transaction.
     principal: Option<EventPrincipal>,
     /// Attribution aligned one-for-one with `history_events`.
@@ -7920,6 +7951,7 @@ impl TransitionBuilder {
             state,
             now,
             history_events: SmallVec::new(),
+            command_annotations: None,
             principal,
             event_principals: SmallVec::new(),
             request_dedupe_ops: SmallVec::new(),
@@ -8014,7 +8046,12 @@ impl TransitionBuilder {
         self.track_finishing(&kind);
         let event_id = self.state.last_event_id + 1;
         self.state.last_event_id = event_id;
+        // Consume once, before counting external payloads in the whole event
+        // (service/history/workflow/external_payload_size.go:13-31 @ v1.32.0).
+        let annotations = self.command_annotations.take().unwrap_or_default();
         let event = HistoryEvent {
+            event_group_markers: annotations.event_group_markers,
+            user_metadata: annotations.user_metadata,
             event_id,
             happened_at,
             kind,
@@ -8232,6 +8269,8 @@ impl TransitionBuilder {
             }
             self.track_finishing(&kind);
             self.history_events.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id,
                 happened_at: event.admitted_at,
                 kind,

@@ -84,6 +84,8 @@ async fn legacy_source(repo: &InMemoryStore, index: u8, child: bool) -> Workflow
         }
     };
     transition.history_events.push(HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: event,
         happened_at: state.started_at,
         kind,

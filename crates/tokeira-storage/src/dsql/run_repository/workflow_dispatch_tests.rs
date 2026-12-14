@@ -613,6 +613,8 @@ async fn reset_uses_execution_home(fixture: &Fixture) -> Result<()> {
         },
     ] {
         history.push(HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: history.len() as i64 + 1,
             happened_at: template.started_at,
             kind,

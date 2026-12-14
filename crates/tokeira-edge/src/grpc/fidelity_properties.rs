@@ -302,7 +302,7 @@ proptest! {
         let received = update::Request::decode(body.value.as_slice()).unwrap();
         prop_assert_eq!(&received, &as_sent);
 
-        let event = |kind| tokeira_kernel::HistoryEvent { event_id, happened_at: time::OffsetDateTime::UNIX_EPOCH, kind };
+        let event = |kind| tokeira_kernel::HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id, happened_at: time::OffsetDateTime::UNIX_EPOCH, kind };
         let serialized = |kind| tokeira_proto::history::History::decode(crate::translate::history_serializer::serialize_history(&[event(kind)]).as_slice()).unwrap().events.remove(0);
         let accepted = serialized(tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
             update_id: "update".into(), update_name: "handler".into(),

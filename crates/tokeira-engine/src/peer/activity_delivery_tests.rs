@@ -248,6 +248,7 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
                 heartbeat_timeout: None,
                 priority: None,
             }],
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
             heartbeat: Default::default(),
             force_new_workflow_task: false,

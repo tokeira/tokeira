@@ -3297,6 +3297,7 @@ mod tests {
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(now),
             now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         }
     }

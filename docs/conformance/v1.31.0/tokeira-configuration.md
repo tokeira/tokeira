@@ -46,7 +46,7 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 | `v132-time-skipping-poll` — Workflow time-skipping poll | implemented | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
 | `visibility` — Workflow visibility | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `worker-compute-controller` — Worker Compute Controller | experimental | out-of-surface | experimental | disabled | disabled | toml: `policy.worker_compute.enabled = true` | cluster / startup-static |
-| `worker-config` — Worker configuration | unsupported | in-surface | general-availability | enabled | unavailable | unavailable | not-applicable / not-applicable |
+| `worker-config` — Worker configuration | implemented | in-surface | general-availability | disabled | disabled | unavailable | namespace / immutable |
 | `worker-deployments` — Worker deployments | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `worker-deployments-pre-release` — Worker deployments pre-release additions | experimental | out-of-surface | experimental | conditional | enabled | none | not-applicable / immutable |
 | `worker-heartbeats` — Worker heartbeats and live inventory | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
@@ -298,11 +298,11 @@ The opt-in controller activates only remote Nexus providers with the no-sync sca
 
 ### Worker configuration (`worker-config`)
 
-FetchWorkerConfig and UpdateWorkerConfig remain unsupported; live worker inventory belongs to worker-heartbeats.
+FetchWorkerConfig and UpdateWorkerConfig return UNIMPLEMENTED with the command name before request validation, as Temporal v1.32.0 does with worker commands disabled.
 
-- Guidance: Unavailable in Tokeira; no production enablement mechanism exists.
+- Guidance: Worker commands are disabled in every namespace. There is no setting to enable them.
 - Prerequisites: none
-- Evidence: manual-review `docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md`
+- Evidence: manual-review `.kiro/specs/v132-gated-surfaces/`; manual-review `service/frontend/workflow_handler.go:7491-7503 @ v1.32.0`; manual-review `common/dynamicconfig/constants.go:3622-3626 @ v1.32.0`
 
 ### Worker deployments (`worker-deployments`)
 

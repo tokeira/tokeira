@@ -37,6 +37,8 @@ use tokeira_edge::grpc::runtime_adapter::RuntimeAdapter;
 mod activity_cancel_retry;
 #[path = "grpc_new_endpoints/activity_policy.rs"]
 mod activity_policy;
+#[path = "grpc_new_endpoints/command_history.rs"]
+mod command_history;
 #[path = "grpc_new_endpoints/namespace_call_authorization.rs"]
 mod namespace_call_authorization;
 #[path = "grpc_new_endpoints/request_validation.rs"]

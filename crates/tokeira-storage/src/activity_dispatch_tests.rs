@@ -1399,6 +1399,7 @@ pub(crate) fn eager_completion_cases(backend: &impl Backend, runtime: &tokio::ru
                                 priority: None,
                             })
                             .collect(),
+                        command_annotations: Default::default(),
                         command_sizes: Vec::new(),
                         heartbeat: Default::default(),
                         force_new_workflow_task: false,

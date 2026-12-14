@@ -765,6 +765,17 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         req: WorkflowTaskCompletedRequest,
     ) -> Result<WorkflowMutationOutcome>;
 
+    /// Check the page against the started task without consuming it. A
+    /// runtime without this check must never submit a partial completion.
+    async fn reject_paginated_workflow_task(
+        &self,
+        _req: WorkflowTaskCompletedRequest,
+        _namespace: &str,
+        _deployment: tokeira_runtime::CompletionDeployment,
+    ) -> Result<std::convert::Infallible> {
+        anyhow::bail!("completion page validation unavailable")
+    }
+
     /// `RespondWorkflowTaskFailed`: fail the workflow task identified by
     /// `token`, or — for cause `GrpcMessageTooLarge` — force-close-terminate
     /// the run (`respondworkflowtaskfailed/api.go:88 @ v1.31.0`). Defaulted so
@@ -5957,6 +5968,27 @@ impl WorkflowService {
                             .await?;
                     }
                 }
+                // A page cannot answer a query, even with a stale token.
+                // Check it before resolving command targets, taking waiters or
+                // consuming task provenance (service/history/api/respondworkflowtaskcompleted/api.go:278-284,768 @ v1.32.0).
+                if req.paginated {
+                    let deployment = req.completion_deployment;
+                    let name = match &context.namespace {
+                        Some(namespace) => namespace.name.clone(),
+                        None => {
+                            let id = namespace_id.0.to_string();
+                            self.namespaces.get_by_id(&id).await.map_err(EdgeError::from)?
+                                .ok_or_else(|| EdgeError::NamespaceNotFound(id))?.name
+                        }
+                    };
+                    // Admission took the wire bytes, so match the page against
+                    // the same decoded token as a complete reply.
+                    let internal = to_internal::workflow_task_completed_with_token(
+                        req, task_token, &context, self.clock().now(),
+                    ).map_err(EdgeError::from)?;
+                    return self.runtime.reject_paginated_workflow_task(internal, &name, deployment)
+                        .await.map(|never| match never {}).map_err(EdgeError::from);
+                }
                 // Commands retain their wire namespace name through translation.
                 // Bind their keys only after admission, using the source record for
                 // same-namespace commands. Resolve every explicit target before
@@ -10771,6 +10803,8 @@ async fn append_transient_suffix(
         return Ok(());
     }
     events.push(tokeira_kernel::HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: pending.scheduled_event_id,
         happened_at: pending.scheduled_at,
         kind: tokeira_kernel::HistoryEventKind::WorkflowTaskScheduled {
@@ -10785,6 +10819,8 @@ async fn append_transient_suffix(
         (pending.started_event_id, pending.started_at)
     {
         events.push(tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: started_event_id,
             happened_at: started_at,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
@@ -12453,8 +12489,11 @@ mod tests {
             resource_id: String::new(),
             worker_instance_key: "worker-instance-a".to_owned(),
             worker_control_task_queue: "worker-control-a".to_owned(),
+            paginated: false,
+            completion_deployment: Default::default(),
             wire_completion_empty: commands.is_empty(),
             commands,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
             force_create_new_workflow_task: false,
@@ -12475,6 +12514,117 @@ mod tests {
             "system.enableActivityEagerExecution",
             tokeira_conformance::OverrideValue::Bool(true),
         )?;
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+        // Feature: v132-gated-surfaces, Property 4: paginated completions leave the run unchanged
+        // Only a complete reply may consume the started task and its waiting query.
+        #[test]
+        fn completion_pages_preserve_started_task_and_query(
+            page_number in prop_oneof![Just(0), Just(1), Just(-1), any::<i32>()],
+            intermediate_page in any::<bool>(),
+        ) {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+                .block_on(check_completion_page(page_number, intermediate_page)).unwrap();
+        }
+    }
+
+    async fn check_completion_page(page_number: i32, intermediate_page: bool) -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let first = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .unwrap();
+        let before = service.repo.load_run(first.run_key).await?;
+        let history = service.repo.read_history_to_end(first.run_key, 0).await?;
+        let paginated = intermediate_page || page_number > 0;
+        for stale in [true, false] {
+            if stale && !paginated {
+                continue;
+            }
+            let mut token = first.token.clone();
+            if stale {
+                token.attempt += 1;
+            }
+            let task_token = crate::task_token::encode(token, namespace_id)?;
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            service
+                .pending_queries
+                .insert(&task_token, "q".into(), tx)
+                .await;
+            let mut wire = tokeira_proto::workflowservice::RespondWorkflowTaskCompletedRequest {
+                namespace: "default".into(),
+                task_token,
+                page_number,
+                intermediate_page,
+                commands: vec![crate::grpc::translate::workflow_command_to_proto(
+                    &WorkflowCommand::RecordMarker {
+                        marker_name: "checkpoint".into(),
+                        details: Default::default(),
+                        header: None,
+                        failure: None,
+                    },
+                )?],
+                ..Default::default()
+            };
+            wire.query_results.insert("q".into(), Default::default());
+            let request = crate::grpc::translate::respond_completed_request_to_edge(wire.clone())?;
+            let result = service
+                .respond_workflow_task_completed(&HeaderMap::new(), request)
+                .await;
+            if paginated {
+                let status = tonic::Status::from(result.unwrap_err());
+                if stale {
+                    assert_eq!(status.code(), tonic::Code::NotFound);
+                    assert_eq!(status.message(), "Workflow task not found.");
+                } else {
+                    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                    assert_eq!(
+                        status.message(),
+                        "workflow task completion pagination is disabled for this namespace default"
+                    );
+                }
+                assert_eq!(service.repo.load_run(first.run_key).await?, before);
+                assert_eq!(
+                    service.repo.read_history_to_end(first.run_key, 0).await?,
+                    history
+                );
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                if stale {
+                    continue;
+                }
+                wire.page_number = 0;
+                wire.intermediate_page = false;
+                let retry = crate::grpc::translate::respond_completed_request_to_edge(wire)?;
+                service
+                    .respond_workflow_task_completed(&HeaderMap::new(), retry)
+                    .await?;
+            } else {
+                result?;
+            }
+            assert!(rx.try_recv().is_ok());
+            let events = service.repo.read_history_to_end(first.run_key, 0).await?;
+            assert_eq!(events.len(), history.len() + 2);
+            assert!(matches!(
+                events.last().unwrap().kind,
+                tokeira_kernel::HistoryEventKind::MarkerRecorded { .. }
+            ));
+        }
         Ok(())
     }
 
@@ -13563,6 +13713,7 @@ mod tests {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;
@@ -13732,6 +13883,7 @@ mod tests {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;
@@ -13887,6 +14039,7 @@ mod tests {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;
@@ -15744,6 +15897,7 @@ mod tests {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(now),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;

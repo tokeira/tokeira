@@ -82,7 +82,7 @@ proptest! {
                     eager_activities: Default::default(),
                     inline_workflow_task: None,
                     heartbeat: Default::default(),
-                    force_new_workflow_task: false, limits: Default::default(), delivered_update_ids: Vec::new(), request: RequestContext::unattributed(start.now + Duration::seconds(1)), now: start.now + Duration::seconds(1), command_sizes: Vec::new(),
+                    force_new_workflow_task: false, limits: Default::default(), delivered_update_ids: Vec::new(), request: RequestContext::unattributed(start.now + Duration::seconds(1)), now: start.now + Duration::seconds(1), command_annotations: Default::default(), command_sizes: Vec::new(),
                 }).await.unwrap();
             }
             let history = repo.read_history(start.run_key, 0, 64).await.unwrap();
@@ -176,6 +176,7 @@ async fn continue_as_new_task_ids_increase_across_runs() {
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(now),
             now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await

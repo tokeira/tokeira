@@ -1,0 +1,5 @@
+kind: fixed
+body: FetchWorkerConfig and UpdateWorkerConfig check caller permissions and the namespace before reporting that worker commands are disabled.
+time: 2026-12-14T14:00:30+00:00
+custom:
+    Slice: 8e456a07-bb19-402a-a6a9-b0a60fc9fed8

@@ -25,14 +25,12 @@ which it records as reported. Tokeira serves both.
   dynamic configuration and applies the stock refusal in every namespace.
   For example, an empty time-skipping config on a valid start yields
   `UNIMPLEMENTED`. The classification ledger records the gates as constants.
-- **Pagination refusal after the kernel's task match, before commit.** `1.32.0` checks
-  pagination in history after matching the task token and checking pause and
-  versioning (`service/history/api/respondworkflowtaskcompleted/api.go:200-283
-  @ v1.32.0`). In Tokeira those checks are the kernel's validation of the completion
-  (`crates/tokeira-edge/src/errors.rs:666-688`). The runtime applies the completion
-  through the kernel and refuses a Paginated_Completion before it commits the
-  transition. The kernel is unchanged for this; history stays the authority because
-  nothing is written (AGENTS.md §3).
+- **Pagination refusal before commit.** A completion page cannot change a run.
+  For example, a valid first page leaves the task started and the worker can retry
+  with one complete reply. Temporal checks the task, pause state and versioning
+  before pagination (`service/history/api/respondworkflowtaskcompleted/api.go:202-283,833-840 @ v1.32.0`).
+  Tokeira applies the kernel to a fresh read of the stored run and discards the
+  transition. A cached image could be stale because a refusal has no commit fence.
 - **Markers and command metadata on the event envelope.** `1.32.0` sets
   `EventGroupMarkers` and `UserMetadata` on the history event proto after the command
   handler returns it. Tokeira's kernel authors events, so both become envelope fields of
@@ -147,56 +145,80 @@ stock rejection.
 
 ### Group B — completion pagination, capabilities, worker config
 
-**Pagination.** `EdgeRespondWorkflowTaskCompletedRequest` gains `paginated: bool`, set
-when `intermediate_page || page_number > 0`. The runtime's workflow-task-completion
-path carries it to the point after the kernel has accepted the completion and before
-the transition commits. There it returns a typed refusal that the edge maps to
-`FAILED_PRECONDITION` `workflow task completion pagination is disabled for this
-namespace <namespace>`. The completion's transition is dropped, so the run, its
-history and its started task are unchanged.
+**Pagination.** The edge marks a completion as `paginated` when
+`intermediate_page || page_number > 0`. For example, page zero with
+`intermediate_page = true` and page one with `intermediate_page = false` both
+return `FAILED_PRECONDITION` with
+`workflow task completion pagination is disabled for this namespace payments`
+in the `payments` namespace. A negative page number alone is an ordinary reply
+(`service/history/api/respondworkflowtaskcompleted/api.go:833-840 @ v1.32.0`).
 
-The refusal is checked after the kernel because the kernel makes `1.32.0`'s
-earlier checks (token match, pause, versioning). A kernel `Reject` would also work,
-but it would add a kernel request field for a feature Tokeira does not implement. The
-choice is recorded for the integration seat.
+A page cannot supply executable commands or answer queries. The translator skips
+command and protocol message decoding for pages, so a partial command cannot
+trigger a target namespace lookup or fail the task. The edge admits the task
+token and calls the runtime before handing over query results or consuming task
+provenance (`service/history/api/respondworkflowtaskcompleted/api.go:278-291,768 @ v1.32.0`).
 
-The edge does two things before it calls the runtime that `1.32.0` does only after
-its pagination check: it hands `query_results` to waiting queries
-(`crates/tokeira-edge/src/workflow_service.rs:5604`) and it resolves each command's
-target namespace (`workflow_service.rs:5594-5599`). For a paginated completion the
-edge skips the hand-over, so no query is answered (Requirement 6.5;
-`respondworkflowtaskcompleted/api.go:278, 768 @ v1.32.0`). A paginated completion
-that names an unknown target namespace still answers the namespace refusal first,
-where `1.32.0` would answer the pagination refusal; like the kernel-reject case, this
-ordering gap needs a request that is both paginated and otherwise invalid.
+The runtime checks ownership and reads the stored run once. It uses the kernel's
+completion transition to match the started task and check the pause state. It
+returns any earlier versioning fault from that same run image before the typed
+pagination refusal. For example, a stale token returns `NOT_FOUND` with
+`Workflow task not found.` even when the worker supplied a versioning behavior
+without a deployment. A deprecated deployment satisfies the behavior check, but
+only versioned options can replace a required legacy worker stamp
+(`service/history/api/respondworkflowtaskcompleted/api.go:202-243,261-283 @ v1.32.0`).
+The transition is discarded before any update waiter is claimed or any successor,
+dispatch or history write is submitted.
 
-**Capabilities and limits.** `translate.rs:5181-5194` keeps `worker_commands` and
-`workflow_task_completion_pagination` at `false` and sets
-`workflow_task_completion_size_limit_error` from a named constant:
+**Capabilities and limits.** `DescribeNamespace` advertises the limits a worker
+needs to size a completion. For example, the blob and memo limits are both
+2,097,152 bytes, read from the kernel's `BLOB_SIZE_LIMIT_ERROR` and
+`MEMO_SIZE_LIMIT_ERROR`. The named `WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR`
+is 41,943,040 bytes. It describes the per-task pagination buffer even with
+pagination disabled. No buffer is allocated. Schedules and poller autoscaling
+are available. Worker commands and completion pagination are disabled
+(`service/frontend/namespace_handler.go:912-923` and
+`common/dynamicconfig/constants.go:387-401,983-987,1808-1813,1821-1826,3622-3626 @ v1.32.0`).
+`crates/tokeira-edge/tests/capability_policy.rs` pins these answers.
 
-```rust
-/// The stock per-task completion buffer limit that v1.32.0 advertises whether or
-/// not pagination is on (service/frontend/namespace_handler.go:921;
-/// common/dynamicconfig/constants.go:1821-1826 @ v1.32.0).
-const WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR: i64 = 40 * 1024 * 1024;
-```
+**Worker config.** Both calls pass namespace admission before the disabled
+command check. For example, an update in the unknown namespace `missing`
+returns `PERMISSION_DENIED` to a denied caller and `NOT_FOUND` to an allowed
+caller. The gRPC handlers use `admit_namespace_request` to check the name's
+byte length, authenticate, authorize the method once and check namespace
+state. `FetchWorkerConfig` requires namespace read access and
+`UpdateWorkerConfig` requires write access. Both accept registered and
+deprecated namespaces (`service/frontend/fx.go:294-305`,
+`common/api/metadata.go:190-191`,
+`common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
+Both HTTP POST bindings for each call reach the same handlers
+(`proto/upstream/temporal/api/workflowservice/v1/service.proto:1598-1606,1616-1624`,
+`service/frontend/http_api_server.go:397-399,440-447 @ v1.32.0`).
 
-This copies `1.32.0`'s advertised number. It is not a limit Tokeira enforces: with
-pagination off, `1.32.0` enforces none either. The blob and memo limits read the kernel
-constants Tokeira already enforces (`BLOB_SIZE_LIMIT_ERROR`, `MEMO_SIZE_LIMIT_ERROR`,
-`crates/tokeira-kernel/src/limits.rs:15, 19`), `poller_autoscaling` and
-`supports_schedules` become `true` (`translate.rs:5180-5195`), and
-`capability_policy.rs` pins every value.
+An admitted call returns `UNIMPLEMENTED` with the command's name before any
+worker lookup or command validation. For example, an update that names only a
+registered namespace returns `UpdateWorkerConfig command is not enabled.`
+The check for a missing `worker_config` follows the disabled command check
+(`service/frontend/workflow_handler.go:7491-7517 @ v1.32.0`).
 
-**Worker config.** The two deferred stubs (`workflow_service.rs:3724-3736`) become
-handlers that return the stock texts. The matrix entry moves from
-`worker-config-management` to this spec.
+**Activity control queues.** Tokeira leaves the worker control queue out of
+activity state because the only consumer, worker command dispatch, is disabled.
+For example, an eager activity can be canceled without sending a worker command.
+Temporal records the queue on the activity
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:601-610`
+and `service/history/workflow/mutable_state_impl.go:4384 @ v1.32.0`) and skips
+dispatch with the default setting
+(`common/dynamicconfig/constants.go:208-212` and
+`service/history/workflow/task_generator.go:583-586 @ v1.32.0`).
+Keeping this unused routing value would require a stored-format change with
+no effect on the worker.
 
 ### Group C — event-group markers and the external-storage cause
 
 **Edge in.** The command translator keeps `Command.event_group_markers` for each
-command and hands the kernel a list of markers per command index, next to the
-commands.
+command and hands the kernel its markers and metadata by final command index.
+For example, if a protocol message is inserted before the close command, the close
+command's annotations stay with it at its new index.
 
 **Kernel.** One domain type and two fields:
 
@@ -237,14 +259,17 @@ function of its input.
 **Edge out.** The history serializer writes `event_group_markers` and, where the envelope
 holds it, `user_metadata` for every event (`crates/tokeira-edge/src/translate/history_serializer.rs:240-260`), so the
 history call, the reverse history call and poll responses all carry them.
+A legacy close-only read can replace the recorded event with an unannotated
+continued-as-new event (`service/history/api/get_history_util.go:574-584,588-638 @ v1.32.0`).
 
 **Reported causes.** `WorkflowTaskFailedCause` (`command.rs:252`) gains one variant,
 `Reported(i32)`, appended last, which holds the number of any cause the kernel does not
-name: 38 (`EXTERNAL_STORAGE_FAILURE`), the other unmodelled causes such as 7, 9, 11, 16,
+name: 38 (`EXTERNAL_STORAGE_FAILURE`), the other unmodelled causes such as 7, 9, 12, 13,
 34, 35, 37 and 40, and numbers the API does not define. `wft_failed_cause_from_proto`
-(`translate.rs:1745`) maps every number without a named variant to it, in place of the
-fallback to `WORKFLOW_WORKER_UNHANDLED_FAILURE`, and `wft_failed_cause_i32`
-(`history_serializer.rs:2268`) writes the number back. One variant covers every cause a
+maps every number without a named variant to it and `wft_failed_cause_i32`
+writes the number back. For example, 7 is `Reported(7)` while 11 and 16 use
+`BadContinueAsNewAttributes` and `BadStartChildExecutionAttributes`
+(`proto/upstream/temporal/api/enums/v1/failed_cause.proto`). One variant covers every cause a
 worker can report, so a future API cause needs no kernel change.
 
 ## Data Models
@@ -255,7 +280,7 @@ This spec follows the umbrella's shared rule for stored history (`.kiro/specs/te
 
 | Change | Where | Stored-format effect |
 |---|---|---|
-| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | New fields on every event: the umbrella rule's second point. They go into the one new history-batch envelope version shared with `v132-worker-deployments`; whichever spec lands first introduces it, with a frozen decoder for today's layout (a private copy of today's `HistoryEvent`) that sets both fields empty, and frozen-bytes fixtures of batches the current release wrote. Under the rule's third point, a batch is written in the new version only when some event in it holds a marker or command metadata; every other batch keeps today's layout and magic, byte for byte, so its History Size (`history_batch_encoded_len`) does not change. In a batch that uses the new version, each event costs two more bytes (the empty list's length and the absent option) |
+| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | A batch with any marker or command metadata uses TKH3. Every other batch uses TKH2 with unchanged bytes and History Size. The frozen decoder for TKHB and TKH2 supplies empty markers and absent metadata. In TKH3 each unannotated event costs two additional bytes for the empty list and absent option. Reset measures both layouts because the last event can select TKH3 for the entire batch. |
 | `WorkflowTaskCompletedRequest.command_annotations` | kernel command | None: commands are not persisted |
 | `WorkflowTaskFailedCause::Reported(i32)` | kernel enum, appended as the last variant | Older blobs decode unchanged, because postcard writes a variant's index; no envelope moves. The cause is stored in two places: the `WorkflowTaskFailed` event in a history batch, and `WorkflowTaskProblem::Failed` in the run's hot state (`crates/tokeira-kernel/src/state.rs:26`). The hot-state envelope does not move for it |
 
@@ -339,7 +364,7 @@ marker-bearing command's first recorded event carries exactly its markers in ord
 Every other event carries none, and serializing then deserializing the event keeps
 them byte for byte.
 
-**Validates: Requirements 9.1–9.6**
+**Validates: Requirements 9.1–9.7**
 
 ### Property 6: Each batch is written in the oldest layout that holds it, and every layout reads
 
@@ -349,18 +374,20 @@ exactly the bytes the previous layout would write. *For any* batch encoded in ei
 layout, and *for any* frozen fixture the current release wrote, decoding returns the
 encoded events, with empty markers and no metadata for the previous layout.
 
-**Validates: Requirement 9.5 for batches stored before the change; Data Models**
+**Validates: Requirements 9.5–9.7 and Data Models**
 
 ## Testing Strategy
 
-- Property tests in `tokeira-edge` (Properties 1–3) drive the translators directly,
-  and in `tokeira-runtime` (Property 4) through the in-memory store. Kernel tests cover
-  Property 5. `tokeira-storage` codec tests cover Property 6, with batches encoded
-  in both layouts and the frozen fixtures.
-- Unit tests pin each exact text: Time_Skipping_Refusal, the partial-update text, the
-  pagination text with the namespace name, the two worker-config texts, the multi-op
-  failure shape and the limit constant.
-- `grpc_deferred_handlers.rs` drops the time-skipping and worker-config cases. A gRPC
-  round-trip test in `apps/tokeirad/tests/grpc_roundtrip.rs` sends a start-timer
-  command with markers and reads them back from history.
+- Properties 1–3 drive the edge translators directly. Property 4 exercises the
+  edge and runtime through the in-memory store. Kernel tests cover Property 5.
+  `tokeira-storage` codec tests cover Property 6, with batches encoded in both
+  layouts and the frozen fixtures.
+- Unit tests pin Time_Skipping_Refusal, the partial-update text, the pagination
+  text with the namespace name, the multi-op failure shape and the limit constant.
+- In-process gRPC and HTTP tests in
+  `crates/tokeira-edge/tests/grpc_new_endpoints/namespace_call_authorization.rs`
+  check the method, namespace reads and exact refusal text for both worker config calls.
+- A gRPC round-trip test in `apps/tokeirad/tests/grpc_roundtrip.rs` sends a start-timer
+  command with markers and metadata and reads them back from history. It also
+  reads back failure causes 38 and 7 from separate runs.
 - Corpus: the suites and leaves of Requirement 11.

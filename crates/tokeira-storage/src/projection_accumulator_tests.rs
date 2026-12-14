@@ -129,6 +129,8 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
         priority: None,
     };
     let mut history = vec![HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: 1,
         happened_at: state.started_at,
         kind: start,
@@ -174,6 +176,8 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
         ];
         for kind in kinds {
             history.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: history.len() as i64 + 1,
                 happened_at: state.started_at,
                 kind,

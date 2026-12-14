@@ -2768,6 +2768,8 @@ mod tests {
 
     fn sample_history_event(event_id: i64) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at: fixed_now(),
             kind: HistoryEventKind::WorkflowExecutionSignaled {

@@ -473,6 +473,42 @@ The corpus ran and passed `TestTimeSkipping_FeatureDisabled` each time. The
 those entries to `go test -skip`. The other 13 tests in the first suite and all
 10 and 12 tests in the other two never start, so none contributes a skip outcome.
 
+### Completion pagination and worker commands checkpoint
+
+Measured on 2026-12-14 against `tokeirad` built with `--features conformance`
+at `ed94579a279dd2394fa37fc6252142ec1db3472c` and the v1.32.0 conformance
+fork at `af21f04b`. Each suite produced the same results in three runs.
+
+Counts are terminal Go test outcomes (pass / fail / skip). The
+[v1.32.0 baseline](../../.kiro/specs/temporal-v1.32-compatibility/reference/outcomes-v1.32.0.json)
+also has four unfinished tests in `TestWorkerCommandsTaskSuite`. No test
+was unfinished in the three runs.
+
+| Suite | Before (P / F / S) | Each of final runs 1–3 (P / F / S) | Checkpoint status |
+|---|---:|---:|---|
+| `TestWorkflowCompletionPaginationTestSuite` | 0 / 10 / 0 | 2 / 0 / 6 | Clean, six registry skips and three excluded subtests |
+| `TestWorkerCommandsTaskSuite` | 0 / 3 / 0 | 0 / 0 / 0 | Passes empty, seven registry exclusions |
+| `TestDispatchCancelToWorkerWithEagerActivity` | 0 / 1 / 0 | 0 / 0 / 0 | Excluded by the registry before it starts |
+
+`TestPaginationDisabledRejected` and `TestBufferLimits` passed each time.
+The fork's `tests/testcore/tokeira_conformance_skip.go:226-234` cites nine
+tests that require `history.enableWorkflowTaskCompletionPagination`, off by
+default (`common/dynamicconfig/constants.go:1808-1813 @ v1.32.0`). Six started
+and reported skips. The three subtests of `TestBufferLimits` never started,
+so the log counts one pass for `TestBufferLimits` and no skips for its children.
+
+The seven worker command tests and the eager activity test require
+`system.enableCancelActivityWorkerCommand`. With its default of `false`,
+Temporal sends no cancellation command to the worker
+(`common/dynamicconfig/constants.go:208-212` and
+`service/history/workflow/task_generator.go:583-586 @ v1.32.0`).
+The fork's registry excludes all eight before they start
+(`tests/testcore/tokeira_conformance_skip.go:235-242`).
+
+The three [time-skipping suites](#time-skipping-checkpoint) also matched
+their recorded results in all three runs. Only `TestTimeSkipping_FeatureDisabled`
+ran and passed. The registry excluded the same 35 tests.
+
 ### Standalone activities checkpoint
 
 Each of three runs gave **465 pass / 1 fail / 6 skip / 0 unfinished**. The same
@@ -774,8 +810,8 @@ The additional run on `c4d6602c` confirmed rows 5.30 and 12.54–56.
 | 13.62 | `TestWorkflowAPIBatchResetClientTestSuite` + `TestWorkflowAPIBatchSignalClientTestSuite` + `TestWorkflowAPIBatchUpdateOptionsClientTestSuite` | **11 pass / 0 fail / 0 skip / 0 unfinished** | — | Reset, signal and update options pass three, five and three tests respectively. |
 | 13.61 | `TestWorkflowAPIBatchCancelClientTestSuite` + `TestWorkflowAPIBatchDeleteClientTestSuite` + `TestWorkflowAPIBatchTerminateClientTestSuite` | **10 pass / 0 fail / 0 skip / 0 unfinished** | — | Cancel, delete and terminate pass three, three and four tests respectively. |
 | 13.60 | `TestActivityUpdateExecutionOptionsApi` | **4 pass / 0 fail / 0 skip / 0 unfinished** | — | All four execution options tests pass in each [run](#standalone-activities-checkpoint). |
-| 13.59 | `TestTimeSkippingPropagationTestSuite` | **0 pass / 0 fail / 0 skip** | 2026-12-12 | Three identical v1.32.0 runs. No test starts. The registry excludes 12 tests requiring time skipping enabled ([time-skipping checkpoint](#time-skipping-checkpoint)). |
-| 12.58 | `TestTimeSkippingFastForwardFunctionalSuite` | **0 pass / 0 fail / 0 skip** | 2026-12-12 | Three identical v1.32.0 runs. No test starts. The registry excludes 10 tests requiring time skipping enabled ([time-skipping checkpoint](#time-skipping-checkpoint)). |
+| 13.59 | `TestTimeSkippingPropagationTestSuite` | **0 pass / 0 fail / 0 skip** | 2026-12-14 | Three [repeat runs](#completion-pagination-and-worker-commands-checkpoint) match the [time-skipping checkpoint](#time-skipping-checkpoint). The registry excludes all 12 tests before they start. |
+| 12.58 | `TestTimeSkippingFastForwardFunctionalSuite` | **0 pass / 0 fail / 0 skip** | 2026-12-14 | Three [repeat runs](#completion-pagination-and-worker-commands-checkpoint) match the [time-skipping checkpoint](#time-skipping-checkpoint). The registry excludes all 10 tests before they start. |
 | 12.57 | `TestScheduleCHASMWorkflowPauseInteraction` + `TestScheduleV1WorkflowPauseInteraction` | **0 pass / 0 fail / 0 skip / 0 unfinished** | — | The fork excludes both entrypoints before they start under the [workflow pause policy](../../.kiro/specs/v132-lifecycle-fidelity/requirements.md#requirement-11-pause-behaviour-outside-this-campaign). Neither is among the 43 measured suites. [Checkpoint](#lifecycle-and-batch-checkpoint). |
 | 12.56 | `TestScheduleCountsVisibility` + `TestScheduleNextActionTimeVisibility` | **2 pass / 0 fail / 0 skip / 0 unfinished** | — | Both schedule visibility filters pass. |
 | 12.55 | `TestScheduleFarFutureActionTimes` + `TestScheduleManyCalendars` | **2 pass / 0 fail / 0 skip / 0 unfinished** | — | The distant action and many-calendar cases both pass. |
@@ -784,7 +820,10 @@ The additional run on `c4d6602c` confirmed rows 5.30 and 12.54–56.
 | 11.70 | `TestPauseWorkflowExecutionSuite` | **2 pass / 5 fail / 0 skip / 0 unfinished** | — | Both request validation tests pass. Five tests wait for `TemporalPauseInfo` on the paused path, outside the `v132-lifecycle-fidelity` claim. |
 | 11.69 | `TestPrematureEosTestSuite` + `TestRelayTaskTestSuite` | **2 pass / 0 fail / 0 skip / 0 unfinished** | — | The history pagination and relay retry tests both pass. |
 | 11.68 | `TestNilSearchAttributeSuite` | **6 pass / 0 fail / 0 skip / 0 unfinished** | — | All nil search attribute cases pass. |
-| 11.52 | `TestTimeSkippingTestSuite` | **1 pass / 0 fail / 0 skip** | 2026-12-12 | Three identical v1.32.0 runs. Only `TestTimeSkipping_FeatureDisabled` runs. The registry excludes 13 tests requiring time skipping enabled ([time-skipping checkpoint](#time-skipping-checkpoint)). |
+| 11.52 | `TestTimeSkippingTestSuite` | **1 pass / 0 fail / 0 skip** | 2026-12-14 | Three [repeat runs](#completion-pagination-and-worker-commands-checkpoint) match the [time-skipping checkpoint](#time-skipping-checkpoint). Only `TestTimeSkipping_FeatureDisabled` runs and passes. The registry excludes 13 tests. |
+| 11.51 | `TestDispatchCancelToWorkerWithEagerActivity` | **0 pass / 0 fail / 0 skip** | 2026-12-14 | In all three [runs](#completion-pagination-and-worker-commands-checkpoint), the registry excludes this test before it starts because worker cancellation commands are disabled by default. |
+| 11.50 | `TestWorkerCommandsTaskSuite` | **0 pass / 0 fail / 0 skip** | 2026-12-14 | In all three [runs](#completion-pagination-and-worker-commands-checkpoint), the registry excludes all seven tests before they start. |
+| 11.49 | `TestWorkflowCompletionPaginationTestSuite` | **2 pass / 0 fail / 6 skip** | 2026-12-14 | `TestPaginationDisabledRejected` and `TestBufferLimits` pass in all three [runs](#completion-pagination-and-worker-commands-checkpoint). Six tests report registry skips. Three buffer limit subtests never start. |
 | 11.47 | `TestSignalWorkflowTestSuiteChasm` | **11 pass / 0 fail / 0 skip / 0 unfinished** | — | All CHASM signal delivery cases pass. |
 | 11.46 | `TestWorkflowTypeEncodingSuite` | **16 pass / 0 fail / 0 skip / 0 unfinished** | — | All workflow type encoding cases pass. |
 | 10.45 | `TestPrioritySuite` + `TestFairnessSuite` + `TestFairnessAutoEnableSuite` | **5 pass / 0 fail / 1 skip / 0 unfinished** | — | Priority passes three tests. Each fairness suite passes one. The corpus skips one auto-enable case. |

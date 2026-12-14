@@ -1334,16 +1334,34 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         evidence: WORKER_COMPUTE_CONTROLLER_EVIDENCE,
     },
     FeatureEntry {
-        catalog: TEMPORAL_GA_UNAVAILABLE,
+        catalog: FeatureCatalogMetadata {
+            temporal_maturity: TemporalMaturity::GeneralAvailability,
+            scopes: NAMESPACE_SCOPE,
+            guidance: "Worker commands are disabled in every namespace. There is no setting to enable them.",
+            ..DEFAULT_REJECTION_CATALOG
+        },
         id: "worker-config",
         name: "Worker configuration",
-        state: FeatureState::Unsupported,
+        state: FeatureState::Implemented,
         surfaces: WORKER_CONFIG_SURFACES,
         capability_field: None,
         dynamic_config_key: None,
         rpcs: WORKER_CONFIG_RPCS,
-        notes: "FetchWorkerConfig and UpdateWorkerConfig remain unsupported; live worker inventory belongs to worker-heartbeats.",
-        evidence: MATRIX_AUDIT_EVIDENCE,
+        notes: "FetchWorkerConfig and UpdateWorkerConfig return UNIMPLEMENTED with the command name before request validation, as Temporal v1.32.0 does with worker commands disabled.",
+        evidence: &[
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: ".kiro/specs/v132-gated-surfaces/",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: "service/frontend/workflow_handler.go:7491-7503 @ v1.32.0",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: "common/dynamicconfig/constants.go:3622-3626 @ v1.32.0",
+            },
+        ],
     },
     FeatureEntry {
         catalog: TEMPORAL_GA_ENABLED,
@@ -1624,6 +1642,28 @@ mod tests {
         assert!(entry.notes.contains("UNIMPLEMENTED"));
         assert!(entry.evidence.iter().any(|evidence| evidence.reference
             == "service/frontend/workflow_handler.go:7608-7625 @ v1.32.0"));
+    }
+
+    #[test]
+    fn worker_configuration_records_only_the_disabled_commands() {
+        for rpc in [
+            "WorkflowService.FetchWorkerConfig",
+            "WorkflowService.UpdateWorkerConfig",
+        ] {
+            let entry = FEATURE_MATRIX
+                .iter()
+                .find(|entry| entry.rpcs.contains(&rpc))
+                .unwrap();
+            assert_eq!(entry.state, FeatureState::Implemented);
+            assert_eq!(entry.catalog.temporal_default, DefaultPosture::Disabled);
+            assert_eq!(entry.catalog.tokeira_default, DefaultPosture::Disabled);
+            assert!(
+                entry
+                    .evidence
+                    .iter()
+                    .any(|item| item.reference == ".kiro/specs/v132-gated-surfaces/")
+            );
+        }
     }
 
     #[test]

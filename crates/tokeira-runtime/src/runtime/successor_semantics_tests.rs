@@ -445,6 +445,7 @@ fn completion_request(
         delivered_update_ids: Vec::new(),
         request: RequestContext::unattributed(start.now + Duration::milliseconds(100)),
         now: start.now + Duration::milliseconds(100),
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }

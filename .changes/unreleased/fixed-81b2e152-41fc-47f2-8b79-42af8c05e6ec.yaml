@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeNamespace reports schedule support, 2 MiB limits for blobs and memos, and the 40 MiB workflow task completion limit.
+time: 2026-12-13T15:48:54+00:00
+custom:
+    Slice: 81b2e152-41fc-47f2-8b79-42af8c05e6ec

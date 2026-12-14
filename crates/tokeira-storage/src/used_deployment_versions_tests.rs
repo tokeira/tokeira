@@ -80,6 +80,8 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
     state.next_workflow_task_seq = logical_seq.next();
     let events = [
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: scheduled_event_id,
             happened_at: state.started_at,
             kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -90,6 +92,8 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
             },
         },
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: scheduled_event_id + 1,
             happened_at: state.started_at,
             kind: HistoryEventKind::WorkflowTaskStarted {
@@ -150,6 +154,7 @@ pub(crate) fn completion(
         delivered_update_ids: Vec::new(),
         request: RequestContext::unattributed(state.started_at),
         now: state.started_at,
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }

@@ -30,12 +30,19 @@ use tokeira_projection::{
     InMemoryVisibilityStore, PAGE_SIZE, Projector, VisibilityQueryService, VisibilitySink,
 };
 use tokeira_proto::{
-    common::{Memo, Payloads, SearchAttributes},
+    common::{Memo, Payload, Payloads, SearchAttributes, WorkflowExecution, WorkflowType},
+    enums::CommandType,
+    history::history_event::Attributes as HistoryAttributes,
+    public::temporal::api::{
+        command::v1::{self as proto_command, StartTimerCommandAttributes, command},
+        sdk::v1::{EventGroupMarker, UserMetadata, event_group_marker},
+    },
     taskqueue::TaskQueue,
     workflowservice::{
-        DescribeWorkflowExecutionRequest, ListWorkflowExecutionsRequest,
-        PollWorkflowTaskQueueRequest, QueryWorkflowRequest, ResetWorkflowExecutionRequest,
-        RespondWorkflowTaskCompletedRequest, SignalWithStartWorkflowExecutionRequest,
+        DescribeWorkflowExecutionRequest, GetWorkflowExecutionHistoryRequest,
+        ListWorkflowExecutionsRequest, PollWorkflowTaskQueueRequest, QueryWorkflowRequest,
+        ResetWorkflowExecutionRequest, RespondWorkflowTaskCompletedRequest,
+        RespondWorkflowTaskFailedRequest, SignalWithStartWorkflowExecutionRequest,
         SignalWorkflowExecutionRequest, StartWorkflowExecutionRequest,
         TerminateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest,
         workflow_service_client::WorkflowServiceClient,
@@ -220,6 +227,129 @@ async fn grpc_roundtrip_gzip_compressed_request_is_accepted() -> Result<()> {
     );
 
     shutdown_tx.send(()).ok();
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_roundtrip_command_annotations_and_failure_causes() -> Result<()> {
+    let (addr, shutdown_tx, server) = spawn_test_server().await?;
+    let mut client = WorkflowServiceClient::connect(format!("http://{addr}")).await?;
+    let label = Payload {
+        data: b"payment".to_vec(),
+        metadata: [("custom".into(), vec![0xff, 0])].into(),
+        ..Default::default()
+    };
+    let marker = EventGroupMarker {
+        variant: Some(event_group_marker::Variant::Label(
+            event_group_marker::Label {
+                id: "g1".into(),
+                label: Some(label.clone()),
+            },
+        )),
+    };
+    let metadata = UserMetadata {
+        summary: Some(label),
+        details: Some(Payload::default()),
+    };
+
+    for cause in [None, Some(38), Some(7)] {
+        let id = format!("command-history-{}", cause.unwrap_or_default());
+        let queue = TaskQueue {
+            name: id.clone(),
+            ..Default::default()
+        };
+        let run = client
+            .start_workflow_execution(StartWorkflowExecutionRequest {
+                namespace: "default".into(),
+                workflow_id: id.clone(),
+                request_id: id.clone(),
+                workflow_type: Some(WorkflowType {
+                    name: "history".into(),
+                }),
+                task_queue: Some(queue.clone()),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let task = client
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: Some(queue),
+                identity: "worker".into(),
+                ..Default::default()
+            }))
+            .await?
+            .into_inner();
+        assert!(!task.task_token.is_empty());
+        if let Some(cause) = cause {
+            client
+                .respond_workflow_task_failed(RespondWorkflowTaskFailedRequest {
+                    namespace: "default".into(),
+                    identity: "worker".into(),
+                    task_token: task.task_token,
+                    cause,
+                    ..Default::default()
+                })
+                .await?;
+        } else {
+            client
+                .respond_workflow_task_completed(RespondWorkflowTaskCompletedRequest {
+                    namespace: "default".into(),
+                    identity: "worker".into(),
+                    task_token: task.task_token,
+                    commands: vec![proto_command::Command {
+                        command_type: CommandType::StartTimer as i32,
+                        attributes: Some(command::Attributes::StartTimerCommandAttributes(
+                            StartTimerCommandAttributes {
+                                timer_id: "wait".into(),
+                                start_to_fire_timeout: Some(prost_types::Duration {
+                                    seconds: 60,
+                                    nanos: 0,
+                                }),
+                            },
+                        )),
+                        user_metadata: Some(metadata.clone()),
+                        event_group_markers: vec![marker.clone()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let events = client
+            .get_workflow_execution_history(GetWorkflowExecutionHistoryRequest {
+                namespace: "default".into(),
+                execution: Some(WorkflowExecution {
+                    workflow_id: id,
+                    run_id: run.run_id,
+                }),
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .history
+            .expect("committed history")
+            .events;
+        if let Some(cause) = cause {
+            assert!(events.iter().any(|event| matches!(&event.attributes,
+                Some(HistoryAttributes::WorkflowTaskFailedEventAttributes(failed)) if failed.cause == cause
+            )));
+        } else {
+            let timer = events
+                .iter()
+                .find(|event| {
+                    matches!(
+                        &event.attributes,
+                        Some(HistoryAttributes::TimerStartedEventAttributes(_))
+                    )
+                })
+                .expect("timer event");
+            assert_eq!(timer.event_group_markers, std::slice::from_ref(&marker));
+            assert_eq!(timer.user_metadata.as_ref(), Some(&metadata));
+        }
+    }
+    let _ = shutdown_tx.send(());
     server.await??;
     Ok(())
 }

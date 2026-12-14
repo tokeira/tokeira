@@ -1,0 +1,5 @@
+kind: changed
+body: History keeps command markers, metadata and failure causes. After rollback, the previous build cannot read runs with command annotations or a failure cause it cannot name.
+time: 2026-12-13T22:58:44+00:00
+custom:
+    Slice: 6c8c8ed8-457f-4220-b565-c48c924368c9

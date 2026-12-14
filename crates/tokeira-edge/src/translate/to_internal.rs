@@ -535,6 +535,7 @@ pub(crate) fn workflow_task_completed_with_token(
             received_at: context.received_at,
         },
         now,
+        command_annotations: req.command_annotations,
         command_sizes: req.command_sizes,
     })
 }
@@ -1111,8 +1112,11 @@ mod tests {
             worker_control_task_queue: String::new(),
             client_discards_speculative_with_events: false,
             commands: Vec::new(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
+            paginated: false,
+            completion_deployment: Default::default(),
             wire_completion_empty: false,
             force_create_new_workflow_task: false,
             query_results: std::collections::HashMap::new(),

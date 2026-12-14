@@ -698,6 +698,8 @@ mod attribution_tests {
 
     fn event(event_id: i64) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at: OffsetDateTime::UNIX_EPOCH,
             kind: HistoryEventKind::WorkflowTaskScheduled {

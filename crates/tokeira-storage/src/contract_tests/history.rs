@@ -36,7 +36,9 @@ pub(crate) fn strategy() -> impl Strategy<Value = HistoryCase> {
 // Feature: storage-contract-tests, Property 1: History pages preserve the authored sequence
 pub(crate) async fn case(backend: &impl ContractBackend, case: HistoryCase) -> Result<()> {
     let scope = FixtureScope::new(2);
-    scoped(backend, &scope, async {
+    // The transition holds eight inline event envelopes. Keep the action off
+    // the stack when the boundary runner nests it inside the cleanup future.
+    let action = Box::pin(async {
         let mut state = scope.states[0].clone();
         let mut expected = Vec::new();
         let mut boundaries = vec![0, case.cursor as i64];
@@ -50,6 +52,8 @@ pub(crate) async fn case(backend: &impl ContractBackend, case: HistoryCase) -> R
                 let id = expected.len() as i64 + 1;
                 let kind = signal(id as usize, case.payload_bytes);
                 let event = HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: id,
                     happened_at: now(),
                     kind,
@@ -138,8 +142,8 @@ pub(crate) async fn case(backend: &impl ContractBackend, case: HistoryCase) -> R
             &before,
             "read-only history",
         )
-    })
-    .await
+    });
+    scoped(backend, &scope, action).await
 }
 
 pub(crate) async fn boundaries(backend: &impl ContractBackend) -> Result<()> {

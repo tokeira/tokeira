@@ -467,6 +467,7 @@ fn completion_clears_count_and_recorded_problem() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )

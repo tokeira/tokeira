@@ -414,11 +414,19 @@ pub struct RespondWorkflowTaskCompletedRequest {
     pub worker_instance_key: String,
     pub worker_control_task_queue: String,
     pub commands: Vec<WorkflowCommand>,
+    /// Only annotated commands have an entry, indexed after protocol messages are inserted.
+    pub command_annotations: BTreeMap<usize, tokeira_kernel::CommandAnnotations>,
     /// What was measured on each command's proto, by index
     /// (`workflow-task-command-limits`).
     pub command_sizes: Vec<tokeira_kernel::CommandPayloadSizes>,
     pub return_new_workflow_task: bool,
     pub force_create_new_workflow_task: bool,
+    /// Both intermediate pages and final pages with predecessors need the
+    /// history-side refusal after the started task has been matched.
+    pub paginated: bool,
+    /// Preserve which wire field supplied the deployment for the checks
+    /// preceding pagination, before both forms become a single version.
+    pub completion_deployment: tokeira_runtime::CompletionDeployment,
     /// Original wire emptiness, retained even if translation drops a message.
     pub wire_completion_empty: bool,
     pub query_results: HashMap<String, QueryResultDto>,
@@ -1787,6 +1795,8 @@ mod external_payload_stats_tests {
         ];
         let events = vec![
             tokeira_kernel::HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: time::OffsetDateTime::UNIX_EPOCH,
                 kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionSignaled {
@@ -1799,6 +1809,8 @@ mod external_payload_stats_tests {
                 },
             },
             tokeira_kernel::HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 2,
                 happened_at: time::OffsetDateTime::UNIX_EPOCH,
                 kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionSignaled {

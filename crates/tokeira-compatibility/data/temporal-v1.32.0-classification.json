@@ -552,12 +552,14 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
+      "tokeira_treatment": "FetchWorkerConfig and UpdateWorkerConfig return UNIMPLEMENTED before request validation. DescribeNamespace reports worker_commands as false.",
+      "owner": ".kiro/specs/v132-gated-surfaces",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:3622 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        "service/frontend/workflow_handler.go:7491-7503 @ v1.32.0",
+        "service/frontend/namespace_handler.go:912 @ v1.32.0",
+        ".kiro/specs/v132-gated-surfaces"
       ]
     },
     {
@@ -590,11 +592,12 @@
     {
       "temporal_key": "frontend.WorkflowTimeSkippingEnabled",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default false: time-skipping RPCs must answer the stock rejection. The gated-surfaces delta owns the response contract.",
+      "tokeira_treatment": "A time-skipping configuration, even an empty one, returns UNIMPLEMENTED.",
       "owner": ".kiro/specs/v132-gated-surfaces",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:3639 @ v1.32.0",
+        "service/frontend/workflow_handler.go:705-715 @ v1.32.0",
         ".kiro/specs/v132-gated-surfaces"
       ],
       "added_in": "v1.32.0",
@@ -604,11 +607,12 @@
     {
       "temporal_key": "frontend.WorkflowTimeSkippingMaxSkipPerSession",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default 200 skips per session applies only to the gated time-skipping surface; its delta owns rejection and request-shape handling.",
+      "tokeira_treatment": "The limit of 200 skips per session is unused because time skipping is disabled.",
       "owner": ".kiro/specs/v132-gated-surfaces",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:3644 @ v1.32.0",
+        "service/frontend/workflow_handler.go:709-718 @ v1.32.0",
         ".kiro/specs/v132-gated-surfaces"
       ],
       "added_in": "v1.32.0",
@@ -3305,11 +3309,13 @@
     {
       "temporal_key": "history.enableWorkflowTaskCompletionPagination",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default false: intermediate workflow-task completion pages are rejected. The gated-surfaces delta owns the rejection contract.",
+      "tokeira_treatment": "DescribeNamespace reports pagination as disabled. An intermediate page or a positive page number returns FAILED_PRECONDITION after task validation.",
       "owner": ".kiro/specs/v132-gated-surfaces",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:1808 @ v1.32.0",
+        "service/frontend/namespace_handler.go:916 @ v1.32.0",
+        "service/history/api/respondworkflowtaskcompleted/api.go:833-840 @ v1.32.0",
         ".kiro/specs/v132-gated-surfaces"
       ],
       "added_in": "v1.32.0",
@@ -5213,11 +5219,12 @@
     {
       "temporal_key": "history.workflowTaskCompletionBufferNamespaceRatio",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target namespace buffer fraction 0.5 applies only when completion pagination is enabled. No pagination buffer is introduced by this classification.",
+      "tokeira_treatment": "The namespace share of 0.5 is unused because no completion pages are buffered.",
       "owner": ".kiro/specs/v132-gated-surfaces",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:1827 @ v1.32.0",
+        "service/history/api/respondworkflowtaskcompleted/api.go:833-840 @ v1.32.0",
         ".kiro/specs/v132-gated-surfaces"
       ],
       "added_in": "v1.32.0",
@@ -5227,11 +5234,12 @@
     {
       "temporal_key": "history.workflowTaskCompletionBufferSizeLimit",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target per-workflow-task pagination buffer limit is 40 MiB; the surface stays gated pending its delta spec.",
+      "tokeira_treatment": "DescribeNamespace advertises 40 MiB per workflow task even when pagination is disabled.",
       "owner": ".kiro/specs/v132-gated-surfaces",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:1821 @ v1.32.0",
+        "service/frontend/namespace_handler.go:921 @ v1.32.0",
         ".kiro/specs/v132-gated-surfaces"
       ],
       "added_in": "v1.32.0",
@@ -5241,11 +5249,12 @@
     {
       "temporal_key": "history.workflowTaskCompletionBufferTotalSizeLimit",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target process-wide pagination buffer limit is 1 GiB; the surface stays gated pending its delta spec.",
+      "tokeira_treatment": "The 1 GiB process limit is unused because no completion pages are buffered.",
       "owner": ".kiro/specs/v132-gated-surfaces",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:1814 @ v1.32.0",
+        "service/history/api/respondworkflowtaskcompleted/api.go:833-840 @ v1.32.0",
         ".kiro/specs/v132-gated-surfaces"
       ],
       "added_in": "v1.32.0",
@@ -7524,11 +7533,13 @@
     {
       "temporal_key": "system.enableCancelActivityWorkerCommand",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default false keeps worker-command activity cancellation gated; the gated-surfaces delta owns the stock contract.",
+      "tokeira_treatment": "Activity cancellation sends no command to a worker.",
       "owner": ".kiro/specs/v132-gated-surfaces",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:208 @ v1.32.0",
+        "service/history/workflow/mutable_state_impl.go:4674-4677 @ v1.32.0",
+        "service/history/workflow/task_generator.go:583-586 @ v1.32.0",
         ".kiro/specs/v132-gated-surfaces"
       ],
       "added_in": "v1.32.0",

@@ -29,9 +29,9 @@ use prost::Message as _;
 use serde::Deserialize;
 use time::OffsetDateTime;
 use tokeira_kernel::{
-    CommandPayloadSizes, FieldChange, MemoPatch, PayloadSize, ProtocolMessageSize,
-    SearchAttributeSizes, SearchAttributesPatch, UpsertedFieldSizes, WorkerVersionStamp,
-    WorkflowCommand, WorkflowTaskFailedCause, WorkflowTaskWorkerVersion,
+    CommandAnnotations, CommandPayloadSizes, EventGroupMarker, FieldChange, MemoPatch, PayloadSize,
+    ProtocolMessageSize, SearchAttributeSizes, SearchAttributesPatch, UpsertedFieldSizes,
+    WorkerVersionStamp, WorkflowCommand, WorkflowTaskFailedCause, WorkflowTaskWorkerVersion,
     state::{
         CallbackSpec as KernelCallbackSpec, CallbackState as KernelCallbackState,
         CallbackTrigger as KernelCallbackTrigger, CompletionCallback as KernelCompletionCallback,
@@ -55,12 +55,20 @@ use tokeira_proto::{
         },
     },
     enums,
+    enums::WorkflowTaskFailedCause as ProtoTaskCause,
     public::temporal::api::{
-        activity::v1 as activity_proto, command::v1 as command, common::v1 as proto_common,
-        compute::v1 as compute_proto, deployment::v1 as deployment_proto,
-        errordetails::v1 as errordetails_proto, failure::v1 as failure_proto,
-        namespace::v1 as namespace_proto, replication::v1 as replication_proto,
-        sdk::v1 as sdk_proto, taskqueue::v1 as taskqueue_proto, version::v1 as version_proto,
+        activity::v1 as activity_proto,
+        command::v1 as command,
+        common::v1 as proto_common,
+        compute::v1 as compute_proto,
+        deployment::v1 as deployment_proto,
+        errordetails::v1 as errordetails_proto,
+        failure::v1 as failure_proto,
+        namespace::v1 as namespace_proto,
+        replication::v1 as replication_proto,
+        sdk::{v1 as sdk_proto, v1::event_group_marker::Variant as MarkerVariant},
+        taskqueue::v1 as taskqueue_proto,
+        version::v1 as version_proto,
         workflow::v1 as workflow,
     },
     workflowservice,
@@ -491,6 +499,22 @@ fn validate_client_cron_schedule(cron_schedule: Option<&str>) -> Result<(), Prot
         )?;
     }
     Ok(())
+}
+
+fn marker_to_domain(marker: sdk_proto::EventGroupMarker) -> EventGroupMarker {
+    match marker.variant {
+        None => EventGroupMarker::Unset,
+        Some(MarkerVariant::Label(value)) => EventGroupMarker::Label {
+            id: value.id,
+            label: value.label.as_ref().map(payload_to_domain),
+        },
+        Some(MarkerVariant::InboundEvent(value)) => EventGroupMarker::InboundEvent {
+            inbound_event_id: value.inbound_event_id,
+        },
+        Some(MarkerVariant::InboundUpdate(value)) => EventGroupMarker::InboundUpdate {
+            inbound_update_id: value.inbound_update_id,
+        },
+    }
 }
 
 fn user_metadata_to_edge(
@@ -1785,43 +1809,76 @@ pub fn update_workflow_execution_options_response_to_proto(
     }
 }
 
-/// Translate an inbound `RespondWorkflowTaskFailed` cause
-/// (`temporal.api.enums.v1.WorkflowTaskFailedCause`) to the kernel enum.
-/// v1.31.0 records the reported cause verbatim on the `WorkflowTaskFailed`
-/// event (`respondworkflowtaskfailed/api.go @ v1.31.0`); causes the kernel
-/// does not model yet fall back to `WorkflowWorkerUnhandledFailure`, the
-/// generic worker-reported failure. `GrpcMessageTooLarge` (36) selects the
-/// runtime's force-close-terminate route.
-pub fn wft_failed_cause_from_proto(value: i32) -> tokeira_kernel::WorkflowTaskFailedCause {
-    use tokeira_kernel::WorkflowTaskFailedCause as K;
-    use tokeira_proto::enums::WorkflowTaskFailedCause as P;
-    match P::try_from(value) {
-        Ok(P::UnhandledCommand) => K::UnhandledCommand,
-        Ok(P::BadScheduleActivityAttributes) => K::BadScheduleActivityAttributes,
-        Ok(P::BadRequestCancelActivityAttributes) => K::BadRequestCancelActivityAttributes,
-        Ok(P::BadStartTimerAttributes) => K::BadStartTimerAttributes,
-        Ok(P::BadCancelTimerAttributes) => K::BadCancelTimerAttributes,
-        Ok(P::BadRecordMarkerAttributes) => K::BadRecordMarkerAttributes,
-        Ok(P::BadSignalWorkflowExecutionAttributes) => K::BadSignalWorkflowExecutionAttributes,
-        Ok(P::BadRequestCancelExternalWorkflowExecutionAttributes) => {
-            K::BadRequestCancelExternalWorkflowExecutionAttributes
+/// Keep even unrecognized numbers. Only GrpcMessageTooLarge selects the
+/// termination path (service/history/api/respondworkflowtaskfailed/api.go:88-113 @ v1.32.0).
+pub fn wft_failed_cause_from_proto(value: i32) -> WorkflowTaskFailedCause {
+    match ProtoTaskCause::try_from(value) {
+        Ok(ProtoTaskCause::UnhandledCommand) => WorkflowTaskFailedCause::UnhandledCommand,
+        Ok(ProtoTaskCause::BadScheduleActivityAttributes) => {
+            WorkflowTaskFailedCause::BadScheduleActivityAttributes
         }
-        Ok(P::ResetWorkflow) => K::ResetWorkflow,
-        Ok(P::NonDeterministicError) => K::NonDeterminismError,
-        Ok(P::ForceCloseCommand) => K::ForceCloseCommand,
-        Ok(P::GrpcMessageTooLarge) => K::GrpcMessageTooLarge,
+        Ok(ProtoTaskCause::BadRequestCancelActivityAttributes) => {
+            WorkflowTaskFailedCause::BadRequestCancelActivityAttributes
+        }
+        Ok(ProtoTaskCause::BadStartTimerAttributes) => {
+            WorkflowTaskFailedCause::BadStartTimerAttributes
+        }
+        Ok(ProtoTaskCause::BadCancelTimerAttributes) => {
+            WorkflowTaskFailedCause::BadCancelTimerAttributes
+        }
+        Ok(ProtoTaskCause::BadRecordMarkerAttributes) => {
+            WorkflowTaskFailedCause::BadRecordMarkerAttributes
+        }
+        Ok(ProtoTaskCause::BadSignalWorkflowExecutionAttributes) => {
+            WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes
+        }
+        Ok(ProtoTaskCause::BadRequestCancelExternalWorkflowExecutionAttributes) => {
+            WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes
+        }
+        Ok(ProtoTaskCause::ResetWorkflow) => WorkflowTaskFailedCause::ResetWorkflow,
+        Ok(ProtoTaskCause::NonDeterministicError) => WorkflowTaskFailedCause::NonDeterminismError,
+        Ok(ProtoTaskCause::ForceCloseCommand) => WorkflowTaskFailedCause::ForceCloseCommand,
+        Ok(ProtoTaskCause::GrpcMessageTooLarge) => WorkflowTaskFailedCause::GrpcMessageTooLarge,
         // `WORKFLOW_TASK_FAILED_CAUSE_BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE
         // = 30` (failed_cause.proto; spec speculative-wft K5).
-        Ok(P::BadUpdateWorkflowExecutionMessage) => K::BadUpdateWorkflowExecutionMessage,
-        Ok(P::PendingChildWorkflowsLimitExceeded) => K::PendingChildWorkflowsLimitExceeded,
-        Ok(P::PendingActivitiesLimitExceeded) => K::PendingActivitiesLimitExceeded,
-        Ok(P::PendingSignalsLimitExceeded) => K::PendingSignalsLimitExceeded,
-        Ok(P::PendingRequestCancelLimitExceeded) => K::PendingRequestCancelLimitExceeded,
-        Ok(P::BadFailWorkflowExecutionAttributes) => K::BadFailWorkflowExecutionAttributes,
-        Ok(P::BadModifyWorkflowPropertiesAttributes) => K::BadModifyWorkflowPropertiesAttributes,
-        Ok(P::BadScheduleNexusOperationAttributes) => K::BadScheduleNexusOperationAttributes,
-        Ok(P::PendingNexusOperationsLimitExceeded) => K::PendingNexusOperationsLimitExceeded,
-        _ => K::WorkflowWorkerUnhandledFailure,
+        Ok(ProtoTaskCause::BadUpdateWorkflowExecutionMessage) => {
+            WorkflowTaskFailedCause::BadUpdateWorkflowExecutionMessage
+        }
+        Ok(ProtoTaskCause::PendingChildWorkflowsLimitExceeded) => {
+            WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded
+        }
+        Ok(ProtoTaskCause::PendingActivitiesLimitExceeded) => {
+            WorkflowTaskFailedCause::PendingActivitiesLimitExceeded
+        }
+        Ok(ProtoTaskCause::PendingSignalsLimitExceeded) => {
+            WorkflowTaskFailedCause::PendingSignalsLimitExceeded
+        }
+        Ok(ProtoTaskCause::PendingRequestCancelLimitExceeded) => {
+            WorkflowTaskFailedCause::PendingRequestCancelLimitExceeded
+        }
+        Ok(ProtoTaskCause::BadFailWorkflowExecutionAttributes) => {
+            WorkflowTaskFailedCause::BadFailWorkflowExecutionAttributes
+        }
+        Ok(ProtoTaskCause::BadModifyWorkflowPropertiesAttributes) => {
+            WorkflowTaskFailedCause::BadModifyWorkflowPropertiesAttributes
+        }
+        Ok(ProtoTaskCause::BadScheduleNexusOperationAttributes) => {
+            WorkflowTaskFailedCause::BadScheduleNexusOperationAttributes
+        }
+        Ok(ProtoTaskCause::PendingNexusOperationsLimitExceeded) => {
+            WorkflowTaskFailedCause::PendingNexusOperationsLimitExceeded
+        }
+        Ok(ProtoTaskCause::WorkflowWorkerUnhandledFailure) => {
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+        }
+        Ok(ProtoTaskCause::BadContinueAsNewAttributes) => {
+            WorkflowTaskFailedCause::BadContinueAsNewAttributes
+        }
+        Ok(ProtoTaskCause::BadStartChildExecutionAttributes) => {
+            WorkflowTaskFailedCause::BadStartChildExecutionAttributes
+        }
+        Ok(ProtoTaskCause::BadSearchAttributes) => WorkflowTaskFailedCause::BadSearchAttributes,
+        _ => WorkflowTaskFailedCause::Reported(value),
     }
 }
 
@@ -3646,10 +3703,19 @@ pub fn respond_completed_request_to_edge(
 /// Translate command allocations through the stack source without changing validation order.
 #[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
 pub(crate) fn respond_completed_request_to_edge_with_identities(
-    req: workflowservice::RespondWorkflowTaskCompletedRequest,
+    mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
     identities: &dyn tokeira_types::IdentitySource,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
     let wire_completion_empty = req.commands.is_empty() && req.messages.is_empty();
+    // A negative number alone is an ordinary completion. A disabled page
+    // has no effective commands. Decoding them could reject a partial
+    // protocol message or allocate child IDs before even matching the task
+    // (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
+    let paginated = req.intermediate_page || req.page_number > 0;
+    if paginated {
+        req.commands.clear();
+        req.messages.clear();
+    }
     // Index messages by ID so ProtocolMessage commands can
     // look up their corresponding message body. The original request order
     // is preserved separately: messages NOT referenced by any command are
@@ -3666,10 +3732,26 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
     // namespace inherit it (workflow_task_completed_handler.go @ v1.31.0).
     let request_namespace = req.namespace.clone();
 
-    // Each command keeps what was measured on its proto with it, through the
-    // splice of leftover messages below (`workflow-task-command-limits`).
-    let mut commands: Vec<(WorkflowCommand, CommandPayloadSizes)> = Vec::new();
-    for cmd in req.commands {
+    // Leftover messages can shift a close command. Keep measurements and
+    // annotations beside their command until its final index is known.
+    let mut commands = Vec::new();
+    for mut cmd in req.commands {
+        let annotations = if cmd.event_group_markers.is_empty() && cmd.user_metadata.is_none() {
+            None
+        } else {
+            Some(CommandAnnotations {
+                event_group_markers: std::mem::take(&mut cmd.event_group_markers)
+                    .into_iter()
+                    .map(marker_to_domain)
+                    .collect(),
+                user_metadata: cmd.user_metadata.take().map(|metadata| {
+                    tokeira_kernel::UserMetadata {
+                        summary: metadata.summary.as_ref().map(payload_to_domain),
+                        details: metadata.details.as_ref().map(payload_to_domain),
+                    }
+                }),
+            })
+        };
         let sizes = command_payload_sizes(&cmd);
         match proto_command_to_workflow_command_with_identities(cmd, &request_namespace, identities)
         {
@@ -3697,6 +3779,7 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
                             body: resolve_protocol_message_body(&body, msg.protocol_instance_id)?,
                         },
                         sizes,
+                        annotations,
                     ));
                 } else {
                     commands.push((
@@ -3707,10 +3790,11 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
                             },
                         },
                         CommandPayloadSizes::default(),
+                        annotations,
                     ));
                 }
             }
-            Ok(cmd) => commands.push((cmd, sizes)),
+            Ok(cmd) => commands.push((cmd, sizes, annotations)),
             Err(e) => return Err(e),
         }
     }
@@ -3739,12 +3823,13 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
                     body: resolve_protocol_message_body(&body, msg.protocol_instance_id)?,
                 },
                 sizes,
+                None,
             ));
         }
     }
     let close_at = commands
         .iter()
-        .position(|(command, _)| {
+        .position(|(command, _, _)| {
             matches!(
                 command.semantic_command(),
                 WorkflowCommand::CompleteWorkflow { .. }
@@ -3757,13 +3842,31 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
     for (offset, command) in leftover_commands.into_iter().enumerate() {
         commands.insert(close_at + offset, command);
     }
-    let (commands, command_sizes): (Vec<_>, Vec<_>) = commands.into_iter().unzip();
+    let mut command_annotations = BTreeMap::new();
+    let (commands, command_sizes): (Vec<_>, Vec<_>) = commands
+        .into_iter()
+        .enumerate()
+        .map(|(index, (command, sizes, annotations))| {
+            if let Some(annotations) = annotations {
+                command_annotations.insert(index, annotations);
+            }
+            (command, sizes)
+        })
+        .unzip();
     let remaining_messages: Vec<ProtocolMessageDto> = Vec::new();
-    let deployment_version = worker_deployment_version_from_options(
+    let versioned_options = worker_deployment_version_from_options(
         req.deployment_options.as_ref(),
         "RespondWorkflowTaskCompletedRequest.deployment_options",
-    )?
-    .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
+    )?;
+    let completion_deployment = if versioned_options.is_some() {
+        tokeira_runtime::CompletionDeployment::VersionedOptions
+    } else if req.deployment.is_some() {
+        tokeira_runtime::CompletionDeployment::Legacy
+    } else {
+        tokeira_runtime::CompletionDeployment::None
+    };
+    let deployment_version = versioned_options
+        .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
     let worker_deployment_name = worker_deployment_name_from_options(
         req.deployment_options.as_ref(),
         "RespondWorkflowTaskCompletedRequest.deployment_options",
@@ -3804,7 +3907,10 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
             .capabilities
             .is_some_and(|capabilities| capabilities.discard_speculative_workflow_task_with_events),
         commands,
+        command_annotations,
         command_sizes,
+        paginated,
+        completion_deployment,
         wire_completion_empty,
         force_create_new_workflow_task: req.force_create_new_workflow_task,
         return_new_workflow_task: req.return_new_workflow_task,
@@ -5226,6 +5332,11 @@ pub fn system_info_to_proto(resp: SystemInfo) -> workflowservice::GetSystemInfoR
     }
 }
 
+// DescribeNamespace advertises the per-task buffer size even with pagination
+// disabled (service/frontend/namespace_handler.go:916-922 and
+// common/dynamicconfig/constants.go:1821-1826 @ v1.32.0).
+const WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR: i64 = 40 * 1024 * 1024;
+
 // Both poller group fields stay at their wire defaults, including the deprecated list
 // (service/frontend/namespace_handler.go:339-345,368-374 @ v1.32.0).
 #[allow(deprecated)]
@@ -5282,11 +5393,14 @@ pub fn namespace_to_proto(
                 standalone_activity_operator_commands: false,
             }),
             limits: Some(namespace_proto::namespace_info::Limits {
-                blob_size_limit_error: 0,
-                memo_size_limit_error: 0,
-                workflow_task_completion_size_limit_error: 0,
+                // Advertise the same bounds that the kernel enforces
+                // (service/frontend/namespace_handler.go:918-923 @ v1.32.0).
+                blob_size_limit_error: tokeira_kernel::limits::BLOB_SIZE_LIMIT_ERROR as i64,
+                memo_size_limit_error: tokeira_kernel::limits::MEMO_SIZE_LIMIT_ERROR as i64,
+                workflow_task_completion_size_limit_error:
+                    WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR,
             }),
-            supports_schedules: false,
+            supports_schedules: true,
         }),
         config: Some(namespace_proto::NamespaceConfig {
             // Echo the namespace's stored retention. Always present (a
@@ -5417,10 +5531,9 @@ pub fn get_history_response_to_proto(
 
 /// Build the synthetic `WorkflowExecutionContinuedAsNew` that `FixFollowEvents`
 /// substitutes for a retry/cron-chained close event when serving a legacy
-/// client (`makeFakeContinuedAsNewEvent`, `get_history_util.go:588-640 @
-/// v1.31.0`): only Completed/Failed/TimedOut events with a non-empty
-/// `new_execution_run_id` rewrite; the fake keeps the original event id/time
-/// and copies the result/failure so the outcome stays visible.
+/// client. Only a close that names a successor needs this view. It preserves
+/// the outcome but omits the original command's annotations
+/// (`service/history/api/get_history_util.go:574-584,588-638 @ v1.32.0`).
 fn fake_continued_as_new_event(
     last: &tokeira_proto::history::HistoryEvent,
 ) -> Option<tokeira_proto::history::HistoryEvent> {
@@ -9341,6 +9454,25 @@ mod tests {
     use tokeira_types::RunKey;
 
     #[test]
+    fn synthetic_continued_as_new_omits_the_original_commands_annotations() {
+        let event = tokeira_proto::history::HistoryEvent {
+            event_type: enums::EventType::WorkflowExecutionCompleted as i32,
+            user_metadata: Some(Default::default()),
+            event_group_markers: vec![Default::default()],
+            attributes: Some(tokeira_proto::history::history_event::Attributes::WorkflowExecutionCompletedEventAttributes(
+                tokeira_proto::history::WorkflowExecutionCompletedEventAttributes {
+                    new_execution_run_id: "successor".into(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let view = fake_continued_as_new_event(&event).unwrap();
+        assert!(view.event_group_markers.is_empty());
+        assert!(view.user_metadata.is_none());
+    }
+
+    #[test]
     fn timed_out_continued_as_new_view_carries_server_failure() {
         // Old clients see the same server-origin timeout as successors
         // (service/history/api/get_history_util.go:624-627;
@@ -11303,6 +11435,21 @@ mod tests {
         assert_eq!(edge.resource_id, "workflow-a");
         assert_eq!(edge.worker_instance_key, "worker-instance-a");
         assert_eq!(edge.worker_control_task_queue, "worker-control-a");
+    }
+
+    #[test]
+    fn completion_page_does_not_decode_partial_commands() {
+        let page = respond_completed_request_to_edge(
+            workflowservice::RespondWorkflowTaskCompletedRequest {
+                page_number: 1,
+                commands: vec![command::Command::default()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(page.paginated);
+        assert!(page.commands.is_empty());
+        assert!(!page.wire_completion_empty);
     }
 
     #[test]

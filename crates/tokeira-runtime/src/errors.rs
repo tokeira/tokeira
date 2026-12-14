@@ -163,6 +163,32 @@ pub enum ActivityTokenResolutionError {
     Runtime(String),
 }
 
+/// A page refused before the workflow task or any of its commands can commit.
+/// Versioning errors precede the disabled gate even on a final page
+/// (service/history/api/respondworkflowtaskcompleted/api.go:221-283,833-840 @ v1.32.0).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum WorkflowTaskPageError {
+    /// The worker supplied a behavior without a versioned deployment.
+    #[error(
+        "versioning behavior cannot be specified without deployment options being set with versioned mode"
+    )]
+    MissingDeployment,
+    /// The non-sticky task was dispatched to another legacy build.
+    #[error("this workflow task was dispatched to Build ID {expected}, not {actual}")]
+    WrongBuild {
+        /// Legacy build that received the task.
+        expected: String,
+        /// Build in the completion's worker stamp.
+        actual: String,
+    },
+    /// A legacy versioned run cannot revert to an unversioned worker.
+    #[error("Workflow using versioning must continue to use versioning.")]
+    VersioningRequired,
+    /// The name is the admitted namespace, including when inferred from the token.
+    #[error("workflow task completion pagination is disabled for this namespace {0}")]
+    Disabled(String),
+}
+
 /// A workflow-task completion carried an invalid command: the workflow task
 /// was failed with the command's cause (already persisted) and the completion
 /// call errors with INVALID_ARGUMENT carrying `message`

@@ -1,6 +1,6 @@
 //! Check authorization before namespace lookup and handler validation
 //! (`service/frontend/fx.go:285-305`, `common/authorization/interceptor.go:160-184`,
-//! `common/api/metadata.go:126,133-140,148-149,167-179,189 @ v1.32.0`).
+//! `common/api/metadata.go:126,133-140,148-149,167-179,189-191 @ v1.32.0`).
 
 use std::sync::{
     Mutex,
@@ -8,12 +8,17 @@ use std::sync::{
 };
 
 use super::*;
+use bytes::Bytes;
+use http_body_util::Full;
 use time::OffsetDateTime;
 use tokeira_auth::{
     AuthPrincipal, Authorizer, AuthzDecision, AuthzError, CallTarget, ClaimMapper, Claims,
     DefaultAuthorizer, GrantRules, JwksKeyProvider, JwtAuthenticator, JwtIssuerProfile,
 };
-use tokeira_edge::{Authenticator, PolicyAuthenticator};
+use tokeira_edge::{
+    Authenticator, HttpApiCatalog, HttpApiTranscoder, JsonRepresentation,
+    MAX_NAMESPACE_NAME_LENGTH, PolicyAuthenticator, render_error,
+};
 use tokeira_proto::{
     common::WorkflowType,
     public::temporal::api::{schedule::v1 as schedule, workflow::v1 as workflow},
@@ -22,6 +27,7 @@ use tokeira_proto::{
 use tokeira_runtime::{ScheduleEntry, TaskQueueConfigEntry};
 use tokeira_storage::StoredWorkerDeployment;
 use tokeira_types::DEFAULT_NAMESPACE_ID;
+use tower::ServiceExt as _;
 
 const NAMESPACE: &str = "default";
 const IDENTITY: &str = "operator";
@@ -174,6 +180,11 @@ impl AdmissionProbe {
     }
 
     pub(super) fn assert_call(&self, method: &str, namespace: &str, allowed: bool) {
+        if namespace.len() > MAX_NAMESPACE_NAME_LENGTH {
+            assert!(self.policy.take().is_empty(), "{method}");
+            assert!(self.reads.lock().unwrap().is_empty(), "{method}");
+            return;
+        }
         let api = format!("/temporal.api.workflowservice.v1.WorkflowService/{method}");
         assert_eq!(self.policy.take(), [(api, Some(namespace.to_owned()))]);
         let reads = std::mem::take(&mut *self.reads.lock().unwrap());
@@ -211,6 +222,133 @@ impl NamespaceCache for AdmissionProbe {
 
     async fn insert(&self, _: ResolvedNamespace) -> Result<()> {
         panic!("admission must leave the namespace unchanged")
+    }
+}
+
+#[tokio::test]
+async fn worker_config_requires_namespace_admission_before_the_disabled_command() {
+    let too_long = "n".repeat(MAX_NAMESPACE_NAME_LENGTH + 1);
+    for allow in [false, true] {
+        let probe = Arc::new(AdmissionProbe::default());
+        let grpc = probe.service(allow);
+        for namespace in [NAMESPACE, "missing", "", "deleted", &too_long] {
+            let check = |method, status: tonic::Status, disabled| {
+                probe.assert_call(method, namespace, allow);
+                let expected = match namespace {
+                    _ if namespace == too_long => {
+                        (Code::InvalidArgument, "Namespace length exceeds limit.")
+                    }
+                    _ if !allow => (Code::PermissionDenied, DENIED),
+                    "" => (Code::InvalidArgument, "Namespace not set on request."),
+                    "missing" => (Code::NotFound, "Namespace missing is not found."),
+                    "deleted" => (
+                        Code::FailedPrecondition,
+                        "Namespace has invalid state: Deleted. Must be Registered or Deprecated.",
+                    ),
+                    _ => (Code::Unimplemented, disabled),
+                };
+                assert_eq!(
+                    (status.code(), status.message()),
+                    expected,
+                    "{method} in {namespace}"
+                );
+            };
+            let fetch = grpc
+                .fetch_worker_config(Request::new(workflowservice::FetchWorkerConfigRequest {
+                    namespace: namespace.into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            check(
+                "FetchWorkerConfig",
+                fetch,
+                "FetchWorkerConfig command is not enabled.",
+            );
+            let update = grpc
+                .update_worker_config(Request::new(workflowservice::UpdateWorkerConfigRequest {
+                    namespace: namespace.into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            check(
+                "UpdateWorkerConfig",
+                update,
+                "UpdateWorkerConfig command is not enabled.",
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_config_http_bindings_preserve_admission_and_refusal() {
+    let catalog = HttpApiCatalog::pinned().unwrap();
+    let too_long = "n".repeat(MAX_NAMESPACE_NAME_LENGTH + 1);
+    for (route, method) in [
+        ("fetch-config", "FetchWorkerConfig"),
+        ("update-config", "UpdateWorkerConfig"),
+    ] {
+        let disabled = format!("{method} command is not enabled.");
+        for (namespace, allow, http_code, code, message) in [
+            (
+                too_long.as_str(),
+                false,
+                400,
+                Code::InvalidArgument,
+                "Namespace length exceeds limit.",
+            ),
+            ("missing", false, 403, Code::PermissionDenied, DENIED),
+            (
+                "missing",
+                true,
+                404,
+                Code::NotFound,
+                "Namespace missing is not found.",
+            ),
+            (NAMESPACE, true, 501, Code::Unimplemented, &disabled),
+        ] {
+            let probe = Arc::new(AdmissionProbe::default());
+            let grpc = probe.service(allow).into_service();
+            for prefix in ["", "/api/v1"] {
+                let path = format!("{prefix}/namespaces/{namespace}/workers/{route}");
+                let matched = catalog.recognize("POST", &path).unwrap().unwrap();
+                let dispatch = HttpApiTranscoder::transcode(
+                    &matched,
+                    b"{}",
+                    None,
+                    JsonRepresentation::inbound(None),
+                    JsonRepresentation::outbound(None, None),
+                )
+                .unwrap();
+                let mut frame = vec![0];
+                frame.extend_from_slice(
+                    &u32::try_from(dispatch.protobuf.len())
+                        .unwrap()
+                        .to_be_bytes(),
+                );
+                frame.extend_from_slice(&dispatch.protobuf);
+                let request = http::Request::post(&dispatch.grpc_path)
+                    .header("content-type", "application/grpc")
+                    .body(tonic::body::Body::new(Full::new(Bytes::from(frame))))
+                    .unwrap();
+                let response = grpc.clone().oneshot(request).await.unwrap();
+                let status = tonic::Status::from_header_map(response.headers()).unwrap();
+                probe.assert_call(method, namespace, allow);
+                let rendered = render_error(
+                    &dispatch.output,
+                    dispatch.representation,
+                    status.code() as i32,
+                    status.message(),
+                    Some(status.details()),
+                )
+                .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&rendered.body).unwrap();
+                assert_eq!(rendered.status, http_code, "{path}");
+                assert_eq!(body["code"], code as i32, "{path}");
+                assert_eq!(body["message"], message, "{path}");
+            }
+        }
     }
 }
 

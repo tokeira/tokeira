@@ -713,6 +713,7 @@ mod tests {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await

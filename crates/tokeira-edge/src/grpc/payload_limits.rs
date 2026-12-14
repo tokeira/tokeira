@@ -1000,7 +1000,7 @@ mod tests {
             type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance".to_owned(),
             value: acceptance.encode_to_vec(),
         };
-        let request = workflowservice::RespondWorkflowTaskCompletedRequest {
+        let mut request = workflowservice::RespondWorkflowTaskCompletedRequest {
             commands: vec![
                 sent_command(Attributes::ScheduleActivityTaskCommandAttributes(
                     command::ScheduleActivityTaskCommandAttributes {
@@ -1024,7 +1024,19 @@ mod tests {
             }],
             ..Default::default()
         };
+        request.commands[1].user_metadata = Some(Default::default());
+        request.commands[1]
+            .event_group_markers
+            .push(Default::default());
         let translated = translate::respond_completed_request_to_edge(request).unwrap();
+        assert_eq!(translated.command_annotations.len(), 1);
+        assert_eq!(
+            translated.command_annotations[&2],
+            tokeira_kernel::CommandAnnotations {
+                event_group_markers: vec![tokeira_kernel::EventGroupMarker::Unset],
+                user_metadata: Some(Default::default()),
+            }
+        );
         assert_eq!(translated.commands.len(), 3);
         assert!(matches!(
             translated.commands[1],

@@ -304,6 +304,8 @@ mod tests {
 
     fn event(event_id: i64, kind: HistoryEventKind) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at: OffsetDateTime::UNIX_EPOCH,
             kind,

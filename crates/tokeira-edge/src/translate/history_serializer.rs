@@ -20,7 +20,10 @@ use std::collections::BTreeMap;
 use prost::Message;
 use tokeira_kernel::{
     command::{FieldChange, MemoPatch, SearchAttributesPatch},
-    event::{AdmittedUpdateRequest, HistoryEvent, HistoryEventKind, UpdateAdmittedOrigin},
+    event::{
+        AdmittedUpdateRequest, EventGroupMarker, HistoryEvent, HistoryEventKind,
+        UpdateAdmittedOrigin,
+    },
     state::{
         ContinueAsNewVersioningBehavior, VersionTarget, VersioningBehavior, VersioningOverride,
         WorkerDeploymentVersionRef, WorkflowVersioningInfo,
@@ -35,8 +38,8 @@ use tokeira_proto::{
     },
     enums, history,
     public::temporal::api::{
-        deployment::v1 as deployment_proto, update::v1 as proto_update,
-        workflow::v1 as workflow_proto,
+        deployment::v1 as deployment_proto, sdk::v1::event_group_marker as marker,
+        update::v1 as proto_update, workflow::v1 as workflow_proto,
     },
 };
 use tokeira_types::EventPrincipal;
@@ -252,6 +255,11 @@ pub fn history_event_to_proto_with_principal(
         event_type: event_type_for_kind(&event.kind),
         attributes: Some(attributes_for_kind(event)),
         user_metadata: event_user_metadata(event),
+        event_group_markers: event
+            .event_group_markers
+            .iter()
+            .map(marker_to_proto)
+            .collect(),
         links: event_links(event),
         worker_may_ignore: event_worker_may_ignore(event),
         task_id: event_task_id(event),
@@ -306,7 +314,31 @@ fn opt_string(s: &Option<String>) -> String {
     s.clone().unwrap_or_default()
 }
 
+fn marker_to_proto(value: &EventGroupMarker) -> proto_sdk::EventGroupMarker {
+    let variant = match value {
+        EventGroupMarker::Unset => None,
+        EventGroupMarker::Label { id, label } => Some(marker::Variant::Label(marker::Label {
+            id: id.clone(),
+            label: label.as_ref().map(payload_from_domain),
+        })),
+        EventGroupMarker::InboundEvent { inbound_event_id } => {
+            Some(marker::Variant::InboundEvent(marker::InboundEvent {
+                inbound_event_id: *inbound_event_id,
+            }))
+        }
+        EventGroupMarker::InboundUpdate { inbound_update_id } => {
+            Some(marker::Variant::InboundUpdate(marker::InboundUpdate {
+                inbound_update_id: inbound_update_id.clone(),
+            }))
+        }
+    };
+    proto_sdk::EventGroupMarker { variant }
+}
+
 fn event_user_metadata(event: &HistoryEvent) -> Option<proto_sdk::UserMetadata> {
+    if let Some(metadata) = &event.user_metadata {
+        return Some(user_metadata_to_proto(metadata));
+    }
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted { user_metadata, .. }
         | HistoryEventKind::WorkflowExecutionStartedV2 { user_metadata, .. } => {
@@ -2268,6 +2300,7 @@ fn retry_state_i32(s: &RetryState) -> i32 {
 fn wft_failed_cause_i32(c: &WorkflowTaskFailedCause) -> i32 {
     use tokeira_proto::enums::WorkflowTaskFailedCause as C;
     (match c {
+        WorkflowTaskFailedCause::Reported(value) => return *value,
         WorkflowTaskFailedCause::NonDeterminismError => C::NonDeterministicError,
         WorkflowTaskFailedCause::BadScheduleActivityAttributes => C::BadScheduleActivityAttributes,
         WorkflowTaskFailedCause::BadStartTimerAttributes => C::BadStartTimerAttributes,
@@ -2420,6 +2453,39 @@ mod tests {
         SearchAttributes, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn reported_causes_keep_the_wire_number_and_named_routes() {
+        for value in (0..=41).chain([i32::MIN, -1, i32::MAX]) {
+            let cause = crate::grpc::translate::wft_failed_cause_from_proto(value);
+            assert_eq!(wft_failed_cause_i32(&cause), value);
+            match value {
+                36 => assert_eq!(cause, WorkflowTaskFailedCause::GrpcMessageTooLarge),
+                0
+                | 7
+                | 9
+                | 12
+                | 13
+                | 18
+                | 19
+                | 21
+                | 22
+                | 31
+                | 34
+                | 35
+                | 37..=41
+                | i32::MIN
+                | -1
+                | i32::MAX => assert_eq!(cause, WorkflowTaskFailedCause::Reported(value)),
+                _ => assert!(!matches!(cause, WorkflowTaskFailedCause::Reported(_))),
+            }
+        }
+        assert_eq!(
+            WorkflowTaskFailedCause::Reported(38).as_str(),
+            "ExternalStorageFailure"
+        );
+        assert_eq!(WorkflowTaskFailedCause::Reported(-42).as_str(), "-42");
+    }
 
     fn arb_payloads() -> impl Strategy<Value = Payloads> {
         Just(Payloads::default())
@@ -2870,6 +2936,8 @@ mod tests {
         };
         let render = |kind| {
             let mut history = history_to_proto(&[HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 9,
                 happened_at: OffsetDateTime::UNIX_EPOCH,
                 kind,
@@ -2991,6 +3059,8 @@ mod tests {
     fn arb_history_event() -> impl Strategy<Value = HistoryEvent> {
         (1i64..10000, arb_timestamp(), arb_history_event_kind()).prop_map(|(eid, ts, kind)| {
             HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: eid,
                 happened_at: ts,
                 kind,
@@ -3053,6 +3123,8 @@ mod tests {
             reasons in arb_recorded_reasons(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 3,
                 happened_at: OffsetDateTime::from_unix_timestamp(1_000).unwrap(),
                 kind: HistoryEventKind::WorkflowTaskStarted {
@@ -3108,6 +3180,8 @@ mod tests {
         fn lifecycle_links_project_on_outer_events(links in arb_lifecycle_links()) {
             let timestamp = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
             let cancel = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 2,
                 happened_at: timestamp,
                 kind: HistoryEventKind::WorkflowExecutionCancelRequested {
@@ -3120,6 +3194,8 @@ mod tests {
                 },
             };
             let terminate = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 3,
                 happened_at: timestamp,
                 kind: HistoryEventKind::WorkflowExecutionTerminated {
@@ -3149,6 +3225,8 @@ mod tests {
             nonfirst_local_activity_execution_attempts: 4,
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowTaskCompleted {
@@ -3175,6 +3253,8 @@ mod tests {
 
     fn options_updated_event() -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 4,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -3233,6 +3313,8 @@ mod tests {
             reference: None,
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 3,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -3264,6 +3346,8 @@ mod tests {
 
         // No attach → empty attribute string (workflow_test.go:403 asserts Empty).
         let bare = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 3,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -3294,6 +3378,8 @@ mod tests {
     #[test]
     fn ordinary_event_is_not_worker_ignorable() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 3,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowTaskStarted {
@@ -3317,6 +3403,8 @@ mod tests {
     #[test]
     fn workflow_started_golden_example() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3373,6 +3461,8 @@ mod tests {
         }
 
         let eager = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStartedV2 {
@@ -3427,6 +3517,8 @@ mod tests {
         let mut header = BTreeMap::new();
         header.insert("x-signal".to_string(), Payload::new(b"metadata".to_vec()));
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionSignaled {
@@ -3457,6 +3549,8 @@ mod tests {
         let mut callback_header = BTreeMap::new();
         callback_header.insert("x-callback".to_string(), "value".to_string());
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3556,6 +3650,8 @@ mod tests {
     #[test]
     fn cron_schedule_field_set() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3607,6 +3703,8 @@ mod tests {
     #[test]
     fn non_schedule_start_empty_cron() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3658,6 +3756,8 @@ mod tests {
     #[test]
     fn activity_scheduled_golden_example() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 5,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::ActivityTaskScheduled {
@@ -3694,6 +3794,8 @@ mod tests {
     fn timer_started_golden_example() {
         let fire_at = OffsetDateTime::from_unix_timestamp(5000).unwrap();
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 10,
             happened_at: OffsetDateTime::from_unix_timestamp(4000).unwrap(),
             kind: HistoryEventKind::TimerStarted {
@@ -3717,6 +3819,8 @@ mod tests {
 
     fn child_initiated_event() -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 20,
             happened_at: OffsetDateTime::from_unix_timestamp(3000).unwrap(),
             kind: HistoryEventKind::StartChildWorkflowExecutionInitiated {
@@ -3803,6 +3907,8 @@ mod tests {
         ) {
             let payload = make_failure_payload(&failure);
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind: HistoryEventKind::WorkflowExecutionFailed {
@@ -3834,6 +3940,8 @@ mod tests {
         ) {
             let payload = make_failure_payload(&failure);
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 7,
                 happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
                 kind: HistoryEventKind::ActivityTaskFailed {
@@ -3866,6 +3974,8 @@ mod tests {
         ) {
             let payload = make_failure_payload(&failure);
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 15,
                 happened_at: OffsetDateTime::from_unix_timestamp(3000).unwrap(),
                 kind: HistoryEventKind::ChildWorkflowExecutionFailed {
@@ -3901,6 +4011,8 @@ mod tests {
         ) {
             let payload = make_failure_payload(&failure);
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 8,
                 happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
                 kind: HistoryEventKind::WorkflowTaskFailed {
@@ -3977,6 +4089,8 @@ mod tests {
                 },
             };
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind,
@@ -4022,6 +4136,8 @@ mod tests {
             ..Default::default()
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 5,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionFailed {
@@ -4074,6 +4190,8 @@ mod tests {
             ..Default::default()
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 7,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::ActivityTaskFailed {
@@ -4112,6 +4230,8 @@ mod tests {
             ..Default::default()
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 8,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::WorkflowTaskFailed {
@@ -4152,6 +4272,8 @@ mod tests {
             ..Default::default()
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 9,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::MarkerRecorded {
@@ -4216,6 +4338,8 @@ mod tests {
             let input = proto_common::Payloads { payloads: input };
             let header = proto_common::Header { fields: header };
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 5,
                 happened_at: OffsetDateTime::UNIX_EPOCH,
                 kind: HistoryEventKind::WorkflowExecutionSignaled {
@@ -4298,6 +4422,8 @@ mod tests {
         last_completion_result: Option<Payloads>,
     ) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -4441,6 +4567,8 @@ mod tests {
             last_result in arb_opt_payloads(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
@@ -4497,6 +4625,8 @@ mod tests {
             rid in arb_opt_run_id(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind: HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
@@ -4540,7 +4670,7 @@ mod tests {
                     initiated_event_id: 4, started_event_id: 6,
                 }
             };
-            let wire = history_event_to_proto(&HistoryEvent { event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind });
+            let wire = history_event_to_proto(&HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind });
             let execution = match wire.attributes.unwrap() {
                 Attributes::ChildWorkflowExecutionTerminatedEventAttributes(attributes) => attributes.workflow_execution.unwrap(),
                 Attributes::ChildWorkflowExecutionTimedOutEventAttributes(attributes) => {
@@ -4573,7 +4703,7 @@ mod tests {
                     namespace_id, namespace: Some("destination".into()), target_workflow_id, target_run_id, metadata,
                     cause: "NAMESPACE_NOT_FOUND".into() },
             };
-            let event = HistoryEvent { event_id: 8, happened_at: OffsetDateTime::UNIX_EPOCH, kind };
+            let event = HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 8, happened_at: OffsetDateTime::UNIX_EPOCH, kind };
             let wire = history_event_to_proto(&event);
             match wire.attributes.unwrap() {
                 Attributes::ExternalWorkflowExecutionSignaledEventAttributes(attributes) => {
@@ -4603,6 +4733,8 @@ mod tests {
             rid in arb_opt_run_id(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind: HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
@@ -4642,6 +4774,8 @@ mod tests {
         // projection reproduces the stored principal exactly, including a
         // half-empty authenticated identity (Requirements 7.3, 7.5).
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::UNIX_EPOCH,
             kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -4679,6 +4813,8 @@ mod tests {
             hb in arb_opt_duration(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 5,
                 happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
                 kind: HistoryEventKind::ActivityTaskScheduled {
@@ -4772,6 +4908,8 @@ mod tests {
                 ..WorkflowVersioningInfo::default()
             };
             let start_event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at,
                 kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -4812,6 +4950,8 @@ mod tests {
                 },
             };
             let scheduled_event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 2,
                 happened_at,
                 kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -4911,6 +5051,8 @@ mod tests {
             );
 
             let continued = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 4,
                 happened_at,
                 kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {

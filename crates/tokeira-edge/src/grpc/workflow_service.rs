@@ -4092,20 +4092,44 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         Err(Status::unimplemented(translate::TIME_SKIPPING_NOT_ENABLED))
     }
 
-    // === Worker Config — deferred to worker-config-management spec ===
-    deferred_unary!(
-        fetch_worker_config,
-        FetchWorkerConfigRequest,
-        FetchWorkerConfigResponse,
-        "worker-config-management"
-    );
-    deferred_unary!(
-        update_worker_config,
-        UpdateWorkerConfigRequest,
-        UpdateWorkerConfigResponse,
-        "worker-config-management"
-    );
-    // === End Worker Config block ===
+    // Both commands reach the disabled gate only after namespace admission
+    // (service/frontend/fx.go:294-305, service/frontend/workflow_handler.go:7491-7503
+    // and common/dynamicconfig/constants.go:3622-3626 @ v1.32.0).
+    async fn fetch_worker_config(
+        &self,
+        request: Request<workflowservice::FetchWorkerConfigRequest>,
+    ) -> Result<Response<workflowservice::FetchWorkerConfigResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.admit_namespace_request(
+            &headers,
+            &request.get_ref().namespace,
+            Action::FetchWorkerConfig,
+            false,
+        )
+        .await?;
+        Err(Status::unimplemented(
+            "FetchWorkerConfig command is not enabled.",
+        ))
+    }
+
+    async fn update_worker_config(
+        &self,
+        request: Request<workflowservice::UpdateWorkerConfigRequest>,
+    ) -> Result<Response<workflowservice::UpdateWorkerConfigResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.admit_namespace_request(
+            &headers,
+            &request.get_ref().namespace,
+            Action::UpdateWorkerConfig,
+            false,
+        )
+        .await?;
+        // A missing worker_config matters only when commands are enabled
+        // (service/frontend/workflow_handler.go:7501-7510 @ v1.32.0).
+        Err(Status::unimplemented(
+            "UpdateWorkerConfig command is not enabled.",
+        ))
+    }
 
     // === Pause/Unpause Workflow ===
     async fn pause_workflow_execution(
@@ -6937,26 +6961,8 @@ mod tests {
         );
     }
 
-    macro_rules! assert_deferred_rpc {
-        ($grpc:expr, $method:ident, $request:ident, $spec:literal) => {{
-            let status = $grpc
-                .$method(Request::new(workflowservice::$request::default()))
-                .await
-                .expect_err("deferred rpc should return Unimplemented");
-            assert_eq!(status.code(), tonic::Code::Unimplemented);
-            assert_eq!(
-                status.message(),
-                format!(
-                    "{} is not implemented; tracked in spec {}",
-                    stringify!($method),
-                    $spec
-                )
-            );
-        }};
-    }
-
     #[tokio::test]
-    async fn deferred_handler_blocks_return_tracked_unimplemented_messages() {
+    async fn trigger_workflow_rule_returns_unimplemented() {
         let (grpc, _broker) = versioning_test_service();
 
         let status = grpc
@@ -6967,19 +6973,6 @@ mod tests {
             .expect_err("v1.31.0 leaves TriggerWorkflowRule unimplemented");
         assert_eq!(status.code(), tonic::Code::Unimplemented);
         assert_eq!(status.message(), "method TriggerWorkflowRule not supported");
-
-        assert_deferred_rpc!(
-            grpc,
-            fetch_worker_config,
-            FetchWorkerConfigRequest,
-            "worker-config-management"
-        );
-        assert_deferred_rpc!(
-            grpc,
-            update_worker_config,
-            UpdateWorkerConfigRequest,
-            "worker-config-management"
-        );
     }
 
     fn nexus_test_service(

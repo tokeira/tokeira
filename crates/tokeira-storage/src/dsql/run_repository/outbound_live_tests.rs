@@ -74,6 +74,8 @@ async fn outbound_live_original_fences_and_retained_destination_proof() -> Resul
             },
         );
         initial.history_events.push(HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: initiation,
             happened_at: initial.next_state.started_at,
             kind: HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
@@ -599,6 +601,8 @@ async fn outbound_live_reset_conflict_preserves_all_participants() -> Result<()>
     let mut tx = fixture.pool.begin().await?;
     for event_id in 3..=122 {
         let events = [tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at: source.started_at,
             kind: crate::bulk_write_tests::signal(event_id as usize, 16),
@@ -659,6 +663,8 @@ async fn outbound_live_interrupted_large_legacy_cutover() -> Result<()> {
             },
         );
         events.push(HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at: source.started_at,
             kind: HistoryEventKind::SignalExternalWorkflowExecutionInitiated {

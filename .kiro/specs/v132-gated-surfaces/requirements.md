@@ -33,8 +33,8 @@ assigns this spec these new suites: `TestTimeSkippingTestSuite` (1 / 14 / 0 / 0)
 `TestDispatchCancelToWorkerWithEagerActivity` (0 / 1 / 0 / 0), plus the finding
 "Time skipping refused when present". This spec owns no regression of a `1.31.0` clean tier.
 
-This spec adds no crate, no dependency and no configuration option. It adds one kernel
-event field and one kernel failure cause (Requirements 9 and 10); the design states
+This spec adds no crate, no dependency and no configuration option. It adds two kernel
+event fields and one kernel failure cause (Requirements 9 and 10); the design states
 both as stored-format changes under the umbrella's shared rule for stored history
 (`.kiro/specs/temporal-v1.32-compatibility/design.md` § Stored history across the delta specs).
 
@@ -83,7 +83,8 @@ both as stored-format changes under the umbrella's shared rule for stored histor
 Under Empty_Configuration, every call in this spec answers what `1.32.0` answers under
 its default dynamic configuration:
 
-- `ExecuteMultiOperation`, `PollWorkflowExecutionTimeSkipping` and `StartBatchOperation`
+- `ExecuteMultiOperation`, `PollWorkflowExecutionTimeSkipping`, `StartBatchOperation`,
+  `FetchWorkerConfig` and `UpdateWorkerConfig`
   check the namespace name's byte length before authentication, authorize the
   full method and request namespace, then check namespace state before the
   handler checks the request. For a malformed request in the unknown namespace
@@ -99,7 +100,8 @@ its default dynamic configuration:
 - `DescribeNamespace` advertises `worker_commands = false`,
   `workflow_task_completion_pagination = false` and
   `limits.workflow_task_completion_size_limit_error = 41943040`.
-- `FetchWorkerConfig` and `UpdateWorkerConfig` answer their stock `UNIMPLEMENTED` texts.
+- Admitted `FetchWorkerConfig` and `UpdateWorkerConfig` calls answer their stock
+  `UNIMPLEMENTED` texts even when the request contains only a namespace.
 - Event-group markers on a command reach the event that command records, and every
   history read returns them.
 - Every workflow-task-failed cause a worker reports, including
@@ -117,31 +119,33 @@ its default dynamic configuration:
 - **Options mask.** Every `time_skipping_config` path passes the mask check and changes
   nothing (`crates/tokeira-edge/src/grpc/request_validation_tests.rs:1822-1870`). The
   test names the partial-path refusal as a known difference.
-- **Admission.** The three handlers in `crates/tokeira-edge/src/grpc/workflow_service.rs`
-  use `EdgeInterceptors::begin` in `crates/tokeira-edge/src/interceptors.rs`
-  before translating the request. Dispatch uses the admitted caller and namespace.
-- **Completion pagination.** `page_number` and `intermediate_page` are dropped
-  (`crates/tokeira-edge/UNSUPPORTED_FIELDS.md:111-112`). A Paginated_Completion
-  completes the task as if it were whole.
-- **Capabilities and limits.** `worker_commands` and
-  `workflow_task_completion_pagination` are `false`, matching `1.32.0`;
-  `workflow_task_completion_size_limit_error`, `blob_size_limit_error` and
-  `memo_size_limit_error` are `0`, `poller_autoscaling` is `false` and
-  `supports_schedules` is `false`, which all differ
-  (`translate.rs:5181-5194`; `crates/tokeira-edge/tests/capability_policy.rs:30-58`).
-- **Worker config.** `FetchWorkerConfig` and `UpdateWorkerConfig` are deferred stubs
-  that answer `UNIMPLEMENTED` with Tokeira's own text
-  (`workflow_service.rs:3724-3736`).
-- **Worker commands.** Tokeira dispatches no worker command, which matches the stock
-  Cancel_Command_Gate.
-- **Event-group markers.** `Command.event_group_markers` is dropped
-  (`UNSUPPORTED_FIELDS.md:120`). The kernel `HistoryEvent` has no envelope field for
-  them (`crates/tokeira-kernel/src/event.rs:21-34`). The history serializer writes an
-  empty list.
-- **External storage.** `sdk.v1.ExternalStorageReference` has no carrier in any API
-  message (`UNSUPPORTED_FIELDS.md:128-130`). `wft_failed_cause_from_proto` maps every
-  unmodelled cause, including `EXTERNAL_STORAGE_FAILURE` (38), to
-  `WORKFLOW_WORKER_UNHANDLED_FAILURE` (`translate.rs:1738-1776`).
+- **Admission.** The time-skipping poll, batch start and multi-operation handlers
+  in `crates/tokeira-edge/src/grpc/workflow_service.rs` use `EdgeInterceptors::begin`
+  in `crates/tokeira-edge/src/interceptors.rs` before translating the request.
+  Batch and multi-operation dispatch use the admitted caller and namespace.
+- **Poll RPC.** After admission, `poll_workflow_execution_time_skipping`
+  (`crates/tokeira-edge/src/grpc/workflow_service.rs:4074-4093`) checks the
+  execution through `execution_to_edge` and `validate_execution`
+  (`crates/tokeira-edge/src/grpc/translate.rs:2974-2998`). If the execution
+  passes, the poll returns Time_Skipping_Refusal without checking `fast_forward_id`
+  or looking up the run. The test in
+  `crates/tokeira-edge/tests/grpc_new_endpoints/request_validation.rs:2471-2508`
+  pins this order.
+- **Completion pagination.** `respond_completed_request_to_edge_with_identities`
+  marks a page for `reject_paginated_workflow_task`. A refused page leaves the
+  started task and pending queries available for a complete reply.
+- **Capabilities and limits.** `namespace_to_proto` reports the stock values
+  pinned in `crates/tokeira-edge/tests/capability_policy.rs`.
+- **Worker config.** The handlers in `crates/tokeira-edge/src/grpc/workflow_service.rs`
+  use `admit_namespace_request` before returning the disabled command's name.
+  The runtime dispatches no worker commands.
+- **Event-group markers.** The command translator in
+  `crates/tokeira-edge/src/grpc/translate.rs` keeps markers and metadata beside
+  the command through protocol resolution. The kernel writes them on the
+  recording event and the history serializer returns them.
+- **External storage.** `sdk.v1.ExternalStorageReference` travels inside payload
+  content. `wft_failed_cause_from_proto` keeps the number of every cause without
+  a named kernel variant, including `EXTERNAL_STORAGE_FAILURE` (38).
 - **Propagation.** No run ever holds time-skipping state, and the history serializer
   never writes `time_skipping_config`, `time_skipping_state_propagation` or
   `time_skipping_info`. This already matches `1.32.0` under the stock gate.
@@ -165,17 +169,34 @@ its default dynamic configuration:
 | Field | `1.32.0` stock answer | Source |
 |---|---|---|
 | `NamespaceInfo.Capabilities.worker_commands` (10) | `false` | `service/frontend/namespace_handler.go:912 @ v1.32.0` |
-| `NamespaceInfo.Capabilities.workflow_task_completion_pagination` (14) | `false` | `namespace_handler.go:916` |
-| `NamespaceInfo.Limits.workflow_task_completion_size_limit_error` (3) | `41943040` | `namespace_handler.go:921`; `constants.go:1821-1826` |
+| `NamespaceInfo.Capabilities.poller_autoscaling` (9) | `true` | `service/frontend/namespace_handler.go:914 @ v1.32.0` |
+| `NamespaceInfo.Capabilities.workflow_task_completion_pagination` (14) | `false` | `service/frontend/namespace_handler.go:916 @ v1.32.0` |
+| `NamespaceInfo.Limits.blob_size_limit_error` (1) | `2097152` | `service/frontend/namespace_handler.go:919` and `common/dynamicconfig/constants.go:387-391 @ v1.32.0` |
+| `NamespaceInfo.Limits.memo_size_limit_error` (2) | `2097152` | `service/frontend/namespace_handler.go:920` and `common/dynamicconfig/constants.go:397-401 @ v1.32.0` |
+| `NamespaceInfo.Limits.workflow_task_completion_size_limit_error` (3) | `41943040` | `service/frontend/namespace_handler.go:921` and `common/dynamicconfig/constants.go:1821-1826 @ v1.32.0` |
+| `NamespaceInfo.supports_schedules` (100) | `true` | `service/frontend/namespace_handler.go:923` and `common/dynamicconfig/constants.go:983-987 @ v1.32.0` |
 | `WorkflowExecutionExtendedInfo.time_skipping_info` (9) | absent | `service/history/api/describeworkflow/api.go:382-386 @ v1.32.0` |
 | `HistoryEvent.event_group_markers` (304) | the recording command's markers | `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:385-387 @ v1.32.0` |
 
+### Worker config requests
+
+Only the namespace affects admission. For example, leaving out the update mask
+cannot change a denial. Neither call reads or writes worker configuration
+(`proto/upstream/temporal/api/workflowservice/v1/request_response.proto:3079-3122`,
+`service/frontend/workflow_handler.go:7491-7517 @ v1.32.0`).
+
+| Field | Handling with worker commands disabled |
+|---|---|
+| `namespace` (1) | Check length before authentication and existence and state after authorization. |
+| `identity` (2), `reason` (3), `selector` (6), `resource_id` (7) | No command validation or dispatch. |
+| `worker_config` (4), `update_mask` (5) on update | Refuse the admitted command without checking either field. |
+
 ## Requirements
 
-For the poll, batch start and Update-with-Start, the edge checks the namespace
-name's byte length before authentication. For example, a 1,001-byte name yields
-`INVALID_ARGUMENT` with `Namespace length exceeds limit.` even if policy would
-deny the call (`service/frontend/fx.go:294-305,679-684`,
+For the poll, batch start, Update-with-Start and both worker config calls, the
+edge checks the namespace name's byte length before authentication. For example,
+a 1,001-byte name yields `INVALID_ARGUMENT` with `Namespace length exceeds limit.`
+even if policy would deny the call (`service/frontend/fx.go:294-305,679-684`,
 `common/dynamicconfig/constants.go:494-496`,
 `common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0`).
 
@@ -402,14 +423,32 @@ advertises, so that I size and page completions the same way.
 
 #### Acceptance Criteria
 
-1. `FetchWorkerConfig` SHALL return `UNIMPLEMENTED` `FetchWorkerConfig command is not
-   enabled.` without reading the request (`workflow_handler.go:7491-7497 @ v1.32.0`).
-2. `UpdateWorkerConfig` SHALL return `UNIMPLEMENTED` `UpdateWorkerConfig command is not
-   enabled.` without reading the request (`workflow_handler.go:7499-7503 @ v1.32.0`).
-3. THE runtime SHALL dispatch no worker command, and no activity SHALL record a
-   worker control queue, as with the stock Cancel_Command_Gate
-   (`service/history/workflow/mutable_state_impl.go:4673-4677`;
-   `task_generator.go:584 @ v1.32.0`).
+1. WHEN `FetchWorkerConfig` passes admission, THE edge SHALL return `UNIMPLEMENTED`
+   `FetchWorkerConfig command is not enabled.` even without a worker selector
+   (`service/frontend/workflow_handler.go:7491-7497 @ v1.32.0`).
+2. WHEN `UpdateWorkerConfig` passes admission, THE edge SHALL return `UNIMPLEMENTED`
+   `UpdateWorkerConfig command is not enabled.` even without `worker_config`
+   (`service/frontend/workflow_handler.go:7499-7517 @ v1.32.0`).
+3. THE runtime SHALL dispatch no worker command with the stock Cancel_Command_Gate
+   (`service/history/workflow/mutable_state_impl.go:4674-4677` and
+   `service/history/workflow/task_generator.go:583-586 @ v1.32.0`).
+   Tokeira SHALL omit the unused worker control queue from activity state.
+   Temporal stores it internally
+   (`service/history/workflow/mutable_state_impl.go:4384 @ v1.32.0`).
+4. WHEN the namespace name fits the byte limit and authentication succeeds,
+   THE edge SHALL authorize the full method exactly once against the requested
+   namespace, a read for `FetchWorkerConfig` and a write for `UpdateWorkerConfig`.
+   IF denied, THEN THE edge SHALL return `PERMISSION_DENIED` without looking up
+   the namespace (`common/api/metadata.go:190-191`,
+   `common/authorization/interceptor.go:160-184,322-329 @ v1.32.0`).
+5. WHEN authorization succeeds, THE edge SHALL check the namespace before
+   refusing the disabled command on gRPC and both HTTP bindings. For example,
+   an update in the unknown namespace `missing` returns `NOT_FOUND` with
+   `Namespace missing is not found.` An empty name returns `INVALID_ARGUMENT`
+   with `Namespace not set on request.`
+   (`service/frontend/fx.go:294-305,1064-1071`,
+   `service/frontend/http_api_server.go:397-399,440-447`,
+   `common/rpc/interceptor/namespace_validator.go:35,202-217,315-320 @ v1.32.0`).
 
 ### Requirement 9: Event-group markers stored and served
 
@@ -444,15 +483,17 @@ appear on the event that command records, as `1.32.0` stores them.
 4. THE markers SHALL be stored as sent: no validation, no size check, an unset
    variant kept as unset. `1.32.0` makes no check of them.
 5. `GetWorkflowExecutionHistory`, its reverse form, and the history on a workflow-task
-   poll SHALL return each event's markers in field 304.
+   poll SHALL return each recorded event's markers in field 304. A synthetic close
+   event for a legacy client carries neither markers nor metadata. For example, a
+   close-only read without `follows-next-run-id` returns an unannotated
+   continued-as-new event when the completed event names a successor
+   (`service/history/api/get_history_util.go:574-584,588-638 @ v1.32.0`).
 6. Events that no command records SHALL carry no markers.
 7. WHEN a command of a kind in criterion 1 carries `user_metadata`, THE kernel SHALL
    record it, unchanged, on the same event that receives the command's markers, and every
    history read SHALL return it on that event. `1.32.0` copies it next to the markers,
    with no gate and no check (`workflow_task_completed_handler.go:382-384`;
-   `components/nexusoperations/workflow/commands.go:236, 306 @ v1.32.0`). Today Tokeira
-   writes `user_metadata` only on the started event
-   (`crates/tokeira-edge/src/translate/history_serializer.rs:309-317`). Example: a
+   `components/nexusoperations/workflow/commands.go:236, 306 @ v1.32.0`). Example: a
    start-timer command with `user_metadata.summary` "wait for payment" yields a
    `TIMER_STARTED` event whose `user_metadata.summary` is that payload. The protocol-message
    rule of criterion 3 applies to it too.
@@ -472,10 +513,9 @@ storage failures handled as `1.32.0` handles them.
    SHALL record that cause's number verbatim, including causes Tokeira's kernel does not
    name and numbers the API does not define. `1.32.0` passes `request.GetCause()` to the
    event unchanged (`service/history/api/respondworkflowtaskfailed/api.go:84-130
-   @ v1.32.0`). Today Tokeira records every cause it does not model as
-   `WORKFLOW_WORKER_UNHANDLED_FAILURE` (`crates/tokeira-edge/src/grpc/translate.rs:1738-1776`).
+   @ v1.32.0`).
    Example: a worker reporting `WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE` (38),
-   or `WORKFLOW_TASK_FAILED_CAUSE_RESET_STICKY_TASK_QUEUE` (7), gets a
+   or `WORKFLOW_TASK_FAILED_CAUSE_BAD_COMPLETE_WORKFLOW_EXECUTION_ATTRIBUTES` (7), gets a
    `WORKFLOW_TASK_FAILED` event with cause 38, or 7.
 2a. `WORKFLOW_TASK_FAILED_CAUSE_GRPC_MESSAGE_TOO_LARGE` SHALL keep terminating the run,
    as `1.32.0` does (`api.go:88-101 @ v1.32.0`) and Tokeira already does.
@@ -504,13 +544,15 @@ where the campaign records them.
 2. `TestTimeSkipping_FeatureDisabled` and `TestPaginationDisabledRejected` SHALL pass
    (`tests/timeskipping_test.go:51-69`;
    `tests/workflow_completion_pagination_test.go:276-292 @ v1.32.0`).
-3. THE classification ledger SHALL keep the seven keys of the Contract Policy table
+3. THE classification ledger SHALL keep every key of the Contract Policy table
    as pinned behavioural constants owned by this spec, with no conformance override.
-4. `crates/tokeira-edge/UNSUPPORTED_FIELDS.md` SHALL drop the rows for
-   `page_number`, `intermediate_page`, `Command.event_group_markers` and
-   `PollWorkflowExecutionTimeSkippingRequest`, SHALL restate the start row for
-   `time_skipping_config` and the options row for `priority, time_skipping_config`
-   (`UNSUPPORTED_FIELDS.md:22, 89`) as the stock refusal, and SHALL say that an
-   `ExternalStorageReference` travels inside payload bytes.
+4. `crates/tokeira-edge/UNSUPPORTED_FIELDS.md` SHALL omit the rows for
+   `page_number`, `intermediate_page` and `Command.event_group_markers`.
+   The `PollWorkflowExecutionTimeSkippingRequest` row SHALL describe the execution
+   and namespace checks before the refusal
+   (`service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`).
+   The start and options rows SHALL describe the stock `time_skipping_config`
+   refusal. The field list SHALL distinguish supported priority updates and
+   explain that an `ExternalStorageReference` travels inside payload bytes.
 5. THE Ledger SHALL gain rows for the six suites with their pass, fail and
    classified-skip counts.

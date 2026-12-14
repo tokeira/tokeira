@@ -4948,6 +4948,8 @@ mod tests {
         };
         let mut transition = start_transition(run_key);
         transition.history_events.push(HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: fixed_now(),
             kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -5842,6 +5844,8 @@ mod tests {
         kind: HistoryEventKind,
     ) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at,
             kind,
@@ -8485,6 +8489,8 @@ mod tests {
         transition.next_state.workflow_id = WorkflowId(workflow_id.clone());
         if *with_history {
             transition.history_events.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: fixed_now(),
                 kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -9047,6 +9053,8 @@ mod tests {
                 let run_key = RunKey::new();
                 let mut transition = start_transition(run_key);
                 transition.history_events.push(HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: 1,
                     happened_at: fixed_now(),
                     kind: HistoryEventKind::WorkflowTaskScheduled {

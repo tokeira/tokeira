@@ -481,6 +481,8 @@ proptest! {
             .iter()
             .enumerate()
             .map(|(index, &size)| tokeira_kernel::HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: index as i64 + 1,
                 happened_at: OffsetDateTime::UNIX_EPOCH,
                 kind: signal(index, size),

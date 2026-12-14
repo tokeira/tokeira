@@ -187,6 +187,16 @@ repairs they start. When the node requires every shard and one fails, no
 further shard starts, the others finish, and every shard taken is released
 (Requirement 11.9).
 
+A node a placement controller directs to acquire several shards acquires and
+recovers up to ten of them at once too, through the same bound (Requirement
+11.10). It acquires a shard the directive names twice only once: a second
+acquisition of a shard still recovering would supersede the first and cancel
+it. When one acquisition fails, no further one starts, those going finish and
+keep the shards they recover, and the directive fails before relinquishing
+anything; the membership stream reconnects and the controller, whose
+placement is level-triggered, directs the shards still unowned again
+(Requirement 11.11).
+
 ### RunRepository Extensions
 
 New shard-filtered query methods added to the `RunRepository` trait (six methods total — see api.rs for the full set):

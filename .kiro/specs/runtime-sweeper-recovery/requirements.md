@@ -212,6 +212,8 @@ Depends on: Feature 1 (Lane OCC Retry and Mailbox Coalescing), Feature 2 (Activi
 7. WHILE the Sweeper rebuilds a shard, THE Sweeper SHALL repair and track every run of one page of recovery candidates at once, and repair every run of one page of each home walk at once, so that one slow run holds back only its own page. Each run's repair is its own one-run transaction under the acquisition's fence, so the order in which a page's runs finish changes nothing.
 8. WHEN a node without a placement controller takes its shards' leases at boot, THE Runtime SHALL recover up to ten shards at once. A Temporal v1.31.0 history host likewise acquires its shards ten at a time by default (`acquireShards`, `service/history/shard/controller_impl.go`; `history.acquireShardConcurrency`, `common/dynamicconfig/constants.go`; both @ v1.31.0).
 9. IF a shard cannot be taken or recovered at boot and the node requires every shard, THEN THE Runtime SHALL start no further shard, let the shards already recovering finish, and release every shard it took.
+10. WHEN a placement controller directs a node to acquire several shards, THE Runtime SHALL acquire and recover up to ten of them at once, as a boot does under criterion 8, and SHALL acquire a shard the directive names more than once only once.
+11. IF one of a directive's acquisitions fails, THEN THE Runtime SHALL start no further acquisition, let the acquisitions already going finish, keep every shard they recover, and fail the directive without relinquishing any shard it names, so that the controller directs the shards still unowned again.
 
 ---
 

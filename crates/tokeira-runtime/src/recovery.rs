@@ -121,6 +121,19 @@ pub(crate) const RECOVERY_PAGE: usize = 100;
 /// whenever the node's connections run short.
 const REPAIRS_AT_ONCE: NonZeroUsize = NonZeroUsize::new(RECOVERY_PAGE).expect("a page holds runs");
 
+/// Shards a node acquires and recovers at once: at boot without a placement
+/// controller, and when a controller's directive hands it several.
+///
+/// A Temporal history host likewise acquires its shards several at a time,
+/// ten by default (`acquireShards`, `service/history/shard/controller_impl.go`,
+/// and `history.acquireShardConcurrency` in `common/dynamicconfig/constants.go`,
+/// both @ v1.31.0). Each shard's lease, writer barrier and sweep are its own,
+/// so the order shards recover in changes nothing. The bound keeps what a node
+/// holds at once to ten shards' pages of decoded runs and the repairs they
+/// start; class admission then paces those repairs to the node's connections.
+pub const SHARDS_RECOVERED_AT_ONCE: NonZeroUsize =
+    NonZeroUsize::new(10).expect("a node recovers shards");
+
 /// Rows the sweep reads per page of due timers. A timer row is a few dozen
 /// bytes.
 #[cfg(test)]

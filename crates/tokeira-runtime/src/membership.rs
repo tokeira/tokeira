@@ -98,7 +98,9 @@ impl MembershipConfig {
 /// Implementations must not report acquisition success until the shard is
 /// ready for admission. In production that means the durable lease is held,
 /// lease renewal is running, recovery has swept durable history, and the local
-/// owner state has transitioned from `Sweeping` to `Active`.
+/// owner state has transitioned from `Sweeping` to `Active`. The client
+/// acquires several distinct shards at once, so acquisitions of different
+/// shards must not depend on one another.
 #[async_trait]
 pub trait MembershipShardLifecycle: Send + Sync + std::fmt::Debug {
     /// Acquire and fully activate one controller-assigned shard.
@@ -521,13 +523,37 @@ impl MembershipClient {
         }
     }
 
+    /// Acquire the directive's shards, up to
+    /// [`SHARDS_RECOVERED_AT_ONCE`](crate::SHARDS_RECOVERED_AT_ONCE) at once,
+    /// then relinquish its others one by one.
+    ///
+    /// Each acquisition's lease, writer barrier and recovery sweep are its own
+    /// shard's, so distinct shards recover together safely, as they do at a
+    /// boot without a controller. A shard named twice is acquired once: a
+    /// second acquisition of a shard still recovering would cancel the first
+    /// (`ShardOwner::record_acquired`), where one after the other the repeat
+    /// found it active and only renewed the lease.
+    ///
+    /// If an acquisition fails, no further one starts, those going finish and
+    /// keep the shards they recover, and the directive fails before
+    /// relinquishing anything. The stream then reconnects, and the controller,
+    /// whose placement is level-triggered, directs the shards still unowned
+    /// again.
     async fn apply_desired_placement(
         &self,
         acquire: impl Iterator<Item = u32> + Send,
         relinquish: impl Iterator<Item = u32> + Send,
     ) -> Result<()> {
-        for bundle in acquire {
-            self.shard_lifecycle.acquire_shard(ShardId(bundle)).await?;
+        let mut acquire = acquire.collect::<Vec<_>>();
+        acquire.sort_unstable();
+        acquire.dedup();
+        let acquired =
+            crate::bounded::run_bounded(acquire, crate::SHARDS_RECOVERED_AT_ONCE, |bundle| {
+                self.shard_lifecycle.acquire_shard(ShardId(bundle))
+            })
+            .await;
+        for result in acquired {
+            result?;
         }
         for bundle in relinquish {
             self.shard_lifecycle
@@ -617,6 +643,9 @@ mod tests {
         node_endpoint: String,
         inflight_transitions: AtomicUsize,
         pending_wft_replies: AtomicUsize,
+        acquire_calls: AtomicUsize,
+        acquiring: AtomicUsize,
+        most_acquiring: AtomicUsize,
     }
 
     #[async_trait]
@@ -637,6 +666,11 @@ mod tests {
         }
 
         async fn acquire_shard(&self, shard_id: ShardId) -> Result<ShardEpoch> {
+            self.acquire_calls.fetch_add(1, Ordering::AcqRel);
+            let going = self.acquiring.fetch_add(1, Ordering::AcqRel) + 1;
+            self.most_acquiring.fetch_max(going, Ordering::AcqRel);
+            tokio::task::yield_now().await;
+            self.acquiring.fetch_sub(1, Ordering::AcqRel);
             let outcome = self
                 .store
                 .try_acquire_bundle(
@@ -703,8 +737,16 @@ mod tests {
         store: Arc<InMemoryStore>,
         headroom: Arc<FixedHeadroom>,
     ) -> (MembershipClient, Arc<TestShardLifecycle>) {
+        client_with_shards(store, headroom, 4)
+    }
+
+    fn client_with_shards(
+        store: Arc<InMemoryStore>,
+        headroom: Arc<FixedHeadroom>,
+        shard_count: u32,
+    ) -> (MembershipClient, Arc<TestShardLifecycle>) {
         let config = config();
-        let shard_owner = Arc::new(RwLock::new(ShardOwner::new(4)));
+        let shard_owner = Arc::new(RwLock::new(ShardOwner::new(shard_count)));
         let shard_lifecycle = Arc::new(TestShardLifecycle {
             store,
             shard_owner: Arc::clone(&shard_owner),
@@ -712,6 +754,9 @@ mod tests {
             node_endpoint: config.node_endpoint.as_authority(),
             inflight_transitions: AtomicUsize::new(0),
             pending_wft_replies: AtomicUsize::new(0),
+            acquire_calls: AtomicUsize::new(0),
+            acquiring: AtomicUsize::new(0),
+            most_acquiring: AtomicUsize::new(0),
         });
         let client = MembershipClient::new(
             config,
@@ -785,6 +830,63 @@ mod tests {
                 .iter()
                 .any(|lease| { lease.bundle_id == ShardId(1) && lease.owner_node_id.is_none() })
         );
+    }
+
+    fn acquire_directive(acquire_bundles: Vec<u32>) -> pb::ControllerDirective {
+        pb::ControllerDirective {
+            directive: Some(controller_directive::Directive::DesiredPlacement(
+                pb::DesiredPlacementDirective {
+                    acquire_bundles,
+                    relinquish_bundles: Vec::new(),
+                    ..Default::default()
+                }
+                .into(),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn desired_placement_acquires_shards_up_to_the_bound_at_once() {
+        let store = Arc::new(InMemoryStore::default());
+        let headroom = Arc::new(FixedHeadroom::default());
+        let bound = crate::SHARDS_RECOVERED_AT_ONCE.get();
+        let shard_count = u32::try_from(bound * 2 + 3).unwrap();
+        let (client, lifecycle) = client_with_shards(Arc::clone(&store), headroom, shard_count);
+
+        client
+            .handle_directive(acquire_directive((0..shard_count).rev().collect()))
+            .await
+            .unwrap();
+
+        assert_eq!(lifecycle.most_acquiring.load(Ordering::Acquire), bound);
+        let owner = client
+            .shard_owner
+            .read()
+            .expect("shard_owner lock poisoned");
+        for shard in 0..shard_count {
+            assert!(owner.is_active(ShardId(shard)), "shard {shard} is active");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shard_named_twice_in_one_directive_is_acquired_once() {
+        let store = Arc::new(InMemoryStore::default());
+        let headroom = Arc::new(FixedHeadroom::default());
+        let (client, lifecycle) = client_with_lifecycle(Arc::clone(&store), headroom);
+
+        client
+            .handle_directive(acquire_directive(vec![2, 1, 2]))
+            .await
+            .unwrap();
+
+        assert_eq!(lifecycle.acquire_calls.load(Ordering::Acquire), 2);
+        let owner = client
+            .shard_owner
+            .read()
+            .expect("shard_owner lock poisoned");
+        assert!(owner.is_active(ShardId(1)));
+        assert!(owner.is_active(ShardId(2)));
     }
 
     #[tokio::test]

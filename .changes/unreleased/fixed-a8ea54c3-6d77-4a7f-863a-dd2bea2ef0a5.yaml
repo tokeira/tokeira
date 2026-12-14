@@ -1,0 +1,5 @@
+kind: fixed
+body: A node handed several shards by the placement controller recovers them ten at a time instead of one after another.
+time: 2026-12-14T13:26:55.000000+00:00
+custom:
+    Slice: a8ea54c3-6d77-4a7f-863a-dd2bea2ef0a5

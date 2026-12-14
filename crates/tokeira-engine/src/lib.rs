@@ -26,7 +26,7 @@ use std::{
     convert::Infallible,
     future::Future,
     net::SocketAddr,
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -5476,7 +5476,7 @@ where
     let owner = node_id.to_string();
     let outcomes = tokeira_runtime::bounded::run_bounded(
         0..shard_count,
-        SHARDS_RECOVERED_AT_ONCE,
+        tokeira_runtime::SHARDS_RECOVERED_AT_ONCE,
         |shard_index| {
             self_assign_dsql_shard(
                 runtime,
@@ -5525,18 +5525,6 @@ where
     );
     Ok(acquired)
 }
-
-/// Shards a node without a placement controller recovers at once at boot.
-///
-/// A Temporal history host likewise acquires its shards several at a time,
-/// ten by default (`acquireShards`, `service/history/shard/controller_impl.go`,
-/// and `history.acquireShardConcurrency` in `common/dynamicconfig/constants.go`,
-/// both @ v1.31.0). Each shard's lease, writer barrier and sweep are its own,
-/// so the order shards recover in changes nothing. The bound keeps what a boot
-/// holds at once to ten shards' pages of decoded runs and the repairs they
-/// start; class admission then paces those repairs to the node's connections.
-const SHARDS_RECOVERED_AT_ONCE: NonZeroUsize =
-    NonZeroUsize::new(10).expect("a boot recovers shards");
 
 /// Take one shard's lease and recover it, returning its lease and what its
 /// sweep rebuilt, or `None` when the shard is left unowned. With
@@ -7554,7 +7542,7 @@ mod tests {
 
     #[tokio::test]
     async fn self_assigned_boot_recovers_more_shards_than_it_runs_at_once() -> Result<()> {
-        let shard_count = u32::try_from(SHARDS_RECOVERED_AT_ONCE.get() * 2 + 3)?;
+        let shard_count = u32::try_from(tokeira_runtime::SHARDS_RECOVERED_AT_ONCE.get() * 2 + 3)?;
         let store = Arc::new(InMemoryStore::with_shard_count(shard_count));
         let runtime = self_assigning_runtime(Arc::clone(&store), shard_count);
         let leases = self_assign_dsql_shards(

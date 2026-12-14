@@ -317,6 +317,12 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
   - _Requirements: 11.7, 11.8, 11.9_
   - DONE â€” On the load rig, an overload left about 150,000 runs for a restarted node to recover. It recovered all 32 shards and listened 77 seconds after it started; before this change a node in the same position was still not listening after an hour. It made about 289,000 run repairs with no error, with up to about 1,000 `maintenance` connections in use at once.
 
+- [x] 20. Recover a controller's shards several at once
+  - A placement directive's shards are acquired and recovered up to ten at once, through the bound the boot uses; a shard the directive names twice is acquired once
+  - When one acquisition fails, no further one starts, those going finish, and the directive fails before relinquishing anything
+  - Tests: `desired_placement_acquires_shards_up_to_the_bound_at_once`, `a_shard_named_twice_in_one_directive_is_acquired_once`, `directive_takeover_of_more_shards_than_recovered_at_once_activates_every_shard`
+  - _Requirements: 11.10, 11.11_
+
 ## Notes
 
 - Tasks marked with `*` are optional and can be skipped for faster MVP

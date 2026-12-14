@@ -1888,9 +1888,9 @@ CREATE TABLE IF NOT EXISTS fastpath_log (
     PRIMARY KEY (log_id, segment))
 ```
 
-Checked against the Aurora DSQL quotas page on 2026-12-04: `bytea` holds at most
-1 MiB a value, a row at most 2 MiB, and a transaction may modify at most 3,000
-rows and 10 MiB. Tokeira's own live limit suite commits 9 MiB, not 10. A segment
+Checked against the Aurora DSQL quotas page: `bytea` holds at most 1 MiB a
+value, a row at most 2 MiB, and a transaction may modify at most 3,000 rows and
+10 MiB. Tokeira's own live limit suite commits 9 MiB, not 10. A segment
 is at most 960 KiB (Tokeira's part size) and a batch at most 8 MiB, so a batch is
 at most nine rows.
 

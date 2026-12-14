@@ -292,13 +292,17 @@
       "temporal_key": "component.nexusoperations.callback.endpoint.template",
       "temporal_default": "\"unset\"",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_completion.callback_url_template for external Nexus starts. If unset, the publisher retries without contacting the handler.",
+      "owner": ".kiro/specs/v132-nexus",
+      "conformance_override": "wired",
       "evidence": [
         "components/nexusoperations/config.go:114 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        "components/nexusoperations/executors.go:124-159,194-197 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
+        ".kiro/specs/v132-nexus",
+        "crates/tokeira-conformance/src/lib.rs",
+        "crates/tokeira-runtime/src/publisher/outbound/nexus.rs"
       ]
     },
     {
@@ -3179,13 +3183,15 @@
     },
     {
       "temporal_key": "history.enableSignalWithStartFromWorkflow",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default false keeps SignalWithStart-from-workflow gated; the lifecycle delta owns stock rejection.",
-      "owner": ".kiro/specs/v132-lifecycle-fidelity",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "Signal-with-start through the system endpoint is disabled in production. Conformance builds can enable it.",
+      "owner": ".kiro/specs/v132-nexus",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:3218 @ v1.32.0",
-        ".kiro/specs/v132-lifecycle-fidelity"
+        ".kiro/specs/v132-nexus",
+        "crates/tokeira-conformance/src/lib.rs",
+        "crates/tokeira-edge/src/workflow_service/system_nexus.rs"
       ],
       "added_in": "v1.32.0",
       "temporal_default": "false",
@@ -7010,18 +7016,20 @@
       "temporal_key": "nexusoperation.callback.endpoint.template",
       "temporal_default": "nil",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "Source default changes from the string \"unset\" to nil and the constructor now returns a parsed template. Explicit \"unset\" still converts to nil; external endpoints still need a template. The Nexus delta owns URL handling. No production raw-key control is added.",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_completion.callback_url_template for external Nexus starts. If unset, the publisher retries without contacting the handler.",
       "owner": ".kiro/specs/v132-nexus",
-      "conformance_override": "none",
+      "conformance_override": "wired",
       "evidence": [
         "chasm/lib/nexusoperation/config.go:161 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md",
-        "chasm/lib/nexusoperation/config.go:110 @ v1.31.0",
-        ".kiro/specs/v132-nexus"
+        "chasm/lib/nexusoperation/task_handler_base.go:89-102 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
+        ".kiro/specs/v132-nexus",
+        "crates/tokeira-conformance/src/lib.rs",
+        "crates/tokeira-runtime/src/publisher/outbound/nexus.rs"
       ],
       "default_changed_from": "\"unset\"",
-      "change_notes": "Source default changes from the string \"unset\" to nil and the constructor now returns a parsed template. Explicit \"unset\" still converts to nil; external endpoints still need a template. The Nexus delta owns URL handling."
+      "change_notes": "The constructor parses the template. Both nil and explicit \"unset\" mean no template. External starts require policy.nexus_completion.callback_url_template."
     },
     {
       "temporal_key": "nexusoperation.chasmWorkflowOperationsRolloutPercent",

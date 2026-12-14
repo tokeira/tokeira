@@ -2159,9 +2159,18 @@ pub enum NexusResolution {
     /// event in the same transition (`fabricateStartedEventIfMissing`,
     /// `components/nexusoperations/completion.go @ v1.31.0`).
     CompletionReceived {
+        /// The authorized namespace, including for a callback issued without workflow identity.
+        namespace_id: Option<NamespaceId>,
+        /// Allows a reset to be located even after the original run is deleted.
+        workflow_id: Option<WorkflowId>,
         /// Handler-issued token forwarded by the completion protocol's
         /// `Nexus-Operation-Token` header.
         operation_token: String,
+        /// A callback can win the race with the start reply. These fields
+        /// belong only on the missing start event (components/nexusoperations/completion.go:138-163 @ v1.32.0).
+        start_links: Vec<Link>,
+        /// The handler's start time when supplied, otherwise the transition time.
+        start_time: Option<OffsetDateTime>,
         /// Terminal outcome carried by the callback.
         outcome: NexusCompletionOutcome,
     },
@@ -2179,12 +2188,10 @@ pub enum NexusCompletionOutcome {
     Succeeded {
         /// Completion result payloads.
         result: Payloads,
-        /// Links the handler returned on the completion response.
-        links: Vec<Link>,
     },
-    /// The operation failed with a caller-facing, Nexus-operation-wrapped failure.
+    /// The lane wraps the handler cause using the operation in the loaded run.
     Failed {
-        /// Caller-facing, Nexus-operation-wrapped failure payload.
+        /// The handler cause on submission, the caller-facing failure at kernel entry.
         failure: Payload,
     },
     /// The operation was canceled.
@@ -2599,6 +2606,20 @@ pub enum WorkflowCommand {
     /// Anchor a validated timeout at the transition clock so history records
     /// the exact capped duration.
     StartTimerWithTimeout { timer_id: String, timeout: Duration },
+    /// Preserve command order and the task fence without consulting the registry in the kernel.
+    InvalidNexusOperation { refusal: NexusCommandRefusal },
+}
+
+/// The command position decides whether a Nexus refusal can take effect
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185 @ v1.32.0).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum NexusCommandRefusal {
+    /// Endpoint, system input and duration checks precede ordinary payload limits.
+    Attributes(String),
+    /// An ordinary header fault yields to an oversized input.
+    Header(String),
+    /// Return the RPC error without committing the tentative task completion.
+    Disabled(String),
 }
 
 impl WorkflowCommand {

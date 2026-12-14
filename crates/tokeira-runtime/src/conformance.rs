@@ -19,6 +19,8 @@ use std::sync::OnceLock;
 pub struct OverrideReads {
     /// Resolve a boolean override for the given dynamic-config key.
     pub read_bool: fn(&str) -> Option<bool>,
+    /// Resolve an external Nexus callback template as text.
+    pub read_text: fn(&str) -> Option<String>,
     /// Resolve an integer override for the given dynamic-config key.
     pub read_i64: fn(&str) -> Option<i64>,
     /// Resolve a float override for the given dynamic-config key.
@@ -62,6 +64,7 @@ impl OverrideReads {
 /// Inert default: no overrides configured, scope generation pinned to zero.
 const NO_OVERRIDES: OverrideReads = OverrideReads {
     read_bool: |_| None,
+    read_text: |_| None,
     read_i64: |_| None,
     read_f64: |_| None,
     read_duration: |_| None,
@@ -92,6 +95,7 @@ pub(crate) fn install_registry_reads() {
         read_i64: |key| tokeira_conformance::overrides().get_i64(key),
         read_f64: |key| tokeira_conformance::overrides().get_f64(key),
         read_duration: |key| tokeira_conformance::overrides().get_duration(key),
+        read_text: |key| tokeira_conformance::overrides().get_str(key),
         read_scope_generation: || tokeira_conformance::overrides().scope_generation(),
     });
 }

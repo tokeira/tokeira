@@ -35,7 +35,7 @@ use tokeira_runtime::{
     CompletionDeliveryOutcome, NexusCompletion, NexusCompletionClient, NexusCompletionFailureBody,
     NexusCompletionRuntimeConfig,
     chasm::{ChasmEngine, Engine, OutcomeApplied, SideEffectExecutor},
-    invoke_nexus_callback, nexus_completion_backoff,
+    invoke_nexus_callback_with_start_time, nexus_completion_backoff,
 };
 
 use crate::{
@@ -120,7 +120,6 @@ impl DeliverCallbackExecutor {
         &self,
         key: &ExecutionKey,
         state: &ActivityState,
-        callback: &ActivityCallback,
         target: &tokeira_chasm_activity::NexusTarget,
     ) -> anyhow::Result<CompletionDeliveryOutcome> {
         let mut links = Vec::new();
@@ -139,19 +138,21 @@ impl DeliverCallbackExecutor {
                 "activity completion omits unavailable namespace back-link"
             ),
         }
-        for encoded in &callback.links {
-            let link = tokeira_proto::common::Link::decode(encoded.as_slice())?;
-            links.push(crate::translate::to_internal::link_to_kernel(
-                crate::grpc::translate::link_to_edge(&link)?,
-            ));
-        }
-        invoke_nexus_callback(
+        // The completion identifies the activity itself. Registration links
+        // describe the callback and do not belong on the caller's start event.
+        // Retries preserve the original schedule time
+        // (chasm/lib/activity/activity.go:532-543 @ v1.32.0).
+        let start = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(
+            state.scheduled_time_nanos,
+        ))?;
+        invoke_nexus_callback_with_start_time(
             self.client.as_ref(),
             &self.config,
             &target.url,
             &target.header.clone().into_iter().collect(),
             activity_completion(state)?,
             &links,
+            Some(start),
         )
         .await
     }
@@ -306,7 +307,7 @@ impl SideEffectExecutor for DeliverCallbackExecutor {
         };
         let outcome = match &callback.target {
             Some(activity_callback::Target::Nexus(target)) => {
-                match self.nexus_delivery(key, &state, callback, target).await {
+                match self.nexus_delivery(key, &state, target).await {
                     Ok(CompletionDeliveryOutcome::Delivered) => TaskOutcome::Completed {
                         payload: Vec::new(),
                     },

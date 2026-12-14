@@ -1,12 +1,8 @@
-//! Caller-facing Nexus HTTP dispatch for Temporal v1.31.0 compatibility.
+//! Caller-facing Nexus HTTP dispatch and namespaced completion admission.
 //!
-//! The same public listener that serves Temporal gRPC forwards the two Nexus
-//! HTTP route families here. This module owns outer-route preprocessing, the
-//! Nexus RPC request grammar, authorization ordering, HTTP-to-worker request
-//! translation, synchronous caller correlation, worker-outcome conversion, and
-//! Nexus telemetry. The kernel is intentionally absent: caller-facing dispatch
-//! uses the runtime's disposable delivery broker and does not mutate workflow
-//! history.
+//! Worker dispatch uses the disposable task broker. Completion uses the token
+//! to reach the authoritative workflow runtime, after namespace and access
+//! checks on the frontend listener.
 #![allow(deprecated)]
 
 use std::{
@@ -19,7 +15,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use percent_encoding::percent_decode_str;
 use prost::Message;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use time::{Duration, OffsetDateTime};
 use tokeira_auth::{
@@ -421,6 +417,7 @@ impl ParsedOperation {
 /// registries.
 #[derive(Clone)]
 pub struct NexusHttpHandler {
+    completion_service: Option<Arc<crate::WorkflowService>>,
     namespaces: Arc<dyn NamespaceCache>,
     endpoints: Arc<dyn NexusEndpointStore>,
     broker: NexusTaskBroker,
@@ -450,6 +447,7 @@ impl NexusHttpHandler {
         authorizer: Arc<dyn NexusHttpAuthorizer>,
     ) -> Self {
         Self {
+            completion_service: None,
             namespaces,
             endpoints,
             broker,
@@ -466,22 +464,144 @@ impl NexusHttpHandler {
         self
     }
 
+    /// Bind the frontend callback route to the same workflow repository
+    /// and runtime that accepted the Nexus schedule.
+    pub fn with_completion_service(mut self, service: Arc<crate::WorkflowService>) -> Self {
+        self.completion_service = Some(service);
+        self
+    }
+
     /// Whether `path` belongs to a caller-facing Nexus route rather than tonic.
     pub fn recognizes_path(path: &str) -> bool {
         let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
-        (parts.len() >= 7
-            && parts.first() == Some(&"namespaces")
-            && parts.get(2) == Some(&"task-queues")
-            && parts.get(4) == Some(&"nexus-services"))
+        matches!(parts.as_slice(), ["namespaces", _, "nexus", "callback"])
+            || (parts.len() >= 7
+                && parts.first() == Some(&"namespaces")
+                && parts.get(2) == Some(&"task-queues")
+                && parts.get(4) == Some(&"nexus-services"))
             || (parts.len() >= 6
                 && parts.first() == Some(&"nexus")
                 && parts.get(1) == Some(&"endpoints")
                 && parts.get(3) == Some(&"services"))
     }
 
+    async fn complete(
+        &self,
+        name: &str,
+        request: &NexusHttpRequest,
+    ) -> Result<NexusHttpResponse, HandlerError> {
+        let start = Instant::now();
+        if request.method != "POST" {
+            return Err(HandlerError::not_found("not found"));
+        }
+        let service = self
+            .completion_service
+            .as_ref()
+            .ok_or_else(|| HandlerError::not_found("not found"))?;
+        let header = |name: &str| header_value(&request.headers, name);
+        let time = tokeira_runtime::parse_nexus_start_time(header("nexus-operation-start-time"))
+            .map_err(HandlerError::bad_request)?;
+        let mut token = header(tokeira_runtime::TEMPORAL_CALLBACK_TOKEN_HEADER)
+            .and_then(|s| tokeira_runtime::NexusCompletionToken::decode(s).ok())
+            .ok_or_else(|| HandlerError::bad_request("invalid callback token"))?;
+        // Identity-bearing tokens resolve by ID before comparing the URL. For a
+        // legacy token the URL supplies the authorization scope, and the lane
+        // enforces that namespace before accepting any outcome
+        // (service/frontend/nexus_completion_http_handler.go:125-212 @ v1.32.0).
+        let namespace = if let Some(id) = token.namespace_id {
+            self.namespaces
+                .get_by_id(&id.0.to_string())
+                .await
+                .map_err(|_| HandlerError::internal("namespace lookup failed"))?
+                .ok_or_else(|| {
+                    HandlerError::not_found(format!("namespace \"{}\" not found", id.0))
+                })?
+        } else {
+            self.namespaces
+                .get(&decode_outer_segment(name)?)
+                .await
+                .map_err(|_| HandlerError::internal("namespace lookup failed"))?
+                .ok_or_else(|| HandlerError::not_found("namespace not found"))?
+        };
+        let name = decode_outer_segment(name)?;
+        if namespace.name != name {
+            return Err(HandlerError::bad_request("invalid callback token"));
+        }
+        token.namespace_id = Some(namespace.namespace_id);
+        let target = NexusAuthorizationTarget {
+            api_name: "/temporal.api.nexusservice.v1.NexusService/CompleteNexusOperation".into(),
+            namespace: name.clone(),
+            nexus_endpoint_name: None,
+        };
+        match self.authorizer.authorize(&target, &request.headers).await {
+            NexusAuthorizationDecision::Allow => {}
+            NexusAuthorizationDecision::Unauthenticated => {
+                return Err(HandlerError::unauthenticated("unauthorized"));
+            }
+            NexusAuthorizationDecision::Deny { .. } => {
+                return Err(HandlerError::unauthorized("permission denied"));
+            }
+            NexusAuthorizationDecision::ExposedError { message, .. } => {
+                return Err(HandlerError::internal(message));
+            }
+        }
+        if !NAMESPACE_STATES_DEFAULT.contains(&namespace.state) {
+            return Err(HandlerError::bad_request("invalid namespace state"));
+        }
+        let operation_token = header(tokeira_runtime::NEXUS_OPERATION_TOKEN_HEADER);
+        if let Some(message) = crate::nexus_callback::operation_token_error(operation_token) {
+            return Err(HandlerError::bad_request(message));
+        }
+        if request.body_read_failed || request.body_too_large {
+            return Err(HandlerError::bad_request("invalid completion body"));
+        }
+        let content = prefixed_headers(&request.headers, "content-")
+            .into_iter()
+            .map(|(k, v)| (k, v.into_bytes()))
+            .collect();
+        let links = parse_links(&request.headers)?
+            .iter()
+            .filter_map(|link| tokeira_runtime::nexus_handler_link(&link.url, &link.link_type))
+            .collect();
+        let response = crate::nexus_callback::resolve_callback(
+            service.callback_runtime(),
+            token,
+            operation_token,
+            header(tokeira_runtime::NEXUS_OPERATION_STATE_HEADER),
+            &content,
+            &request.body,
+            crate::CallbackStart { links, time },
+        )
+        .await;
+        let outcome = match response.status {
+            200 => "success",
+            400 => "error_bad_request",
+            404 => "error_not_found",
+            _ => "error_internal",
+        };
+        crate::metrics::record_nexus_completion_request(&name, outcome);
+        crate::metrics::record_nexus_completion_latency(&name, start.elapsed());
+        Ok(NexusHttpResponse {
+            status: response.status,
+            headers: vec![],
+            body: response.body.unwrap_or_default(),
+        })
+    }
+
     /// Process one caller-facing Nexus HTTP request through the complete
     /// v1.31.0 admission, dispatch, and response lifecycle.
     pub async fn handle(&self, request: NexusHttpRequest) -> NexusHttpResponse {
+        if let Some(name) = request
+            .path
+            .strip_prefix("/namespaces/")
+            .and_then(|s| s.strip_suffix("/nexus/callback"))
+            && !name.contains('/')
+        {
+            return self
+                .complete(name, &request)
+                .await
+                .unwrap_or_else(|err| err.into_response(false));
+        }
         let request_started = self.clock.now();
         let metric_started = Instant::now();
 
@@ -1397,7 +1517,10 @@ fn failed_outcome_to_http(
         let wrapper = NexusFailure {
             message: String::new(),
             stack_trace: String::new(),
-            metadata: BTreeMap::from([("type".to_owned(), "nexus.HandlerError".to_owned())]),
+            metadata: Some(BTreeMap::from([(
+                "type".to_owned(),
+                "nexus.HandlerError".to_owned(),
+            )])),
             details: Some(handler_error_details(
                 &error_type,
                 retry_behavior_override(error.retry_behavior),
@@ -1527,7 +1650,10 @@ fn operation_error_failure(state: &str, cause: NexusFailure) -> NexusFailure {
     NexusFailure {
         message: "operation error".to_owned(),
         stack_trace: String::new(),
-        metadata: BTreeMap::from([("type".to_owned(), "nexus.OperationError".to_owned())]),
+        metadata: Some(BTreeMap::from([(
+            "type".to_owned(),
+            "nexus.OperationError".to_owned(),
+        )])),
         details: Some(json!({"state": state})),
         cause: Some(Box::new(cause)),
     }
@@ -1552,26 +1678,180 @@ fn operation_error_response(
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+// RawMessage retains an explicit null while omitting a missing field.
+// The distinction selects NexusFailure (common/nexus/failure.go:261-277 @ v1.32.0).
+fn present_details<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<JsonValue>, D::Error> {
+    JsonValue::deserialize(d).map(Some)
+}
+
+fn empty_metadata(value: &Option<BTreeMap<String, String>>) -> bool {
+    value.as_ref().is_none_or(BTreeMap::is_empty)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct NexusFailure {
     #[serde(skip_serializing_if = "String::is_empty")]
     message: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     stack_trace: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    metadata: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "empty_metadata")]
+    metadata: Option<BTreeMap<String, String>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_details"
+    )]
     details: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cause: Option<Box<NexusFailure>>,
+}
+
+// Loopback carries a lossless Temporal failure. An external handler sends
+// a Nexus failure and may mark the outer error as transport-only
+// (service/frontend/nexus_completion_http_handler.go:377-389 and
+// common/nexus/nexusrpc/api.go:283-306 @ v1.32.0).
+pub(crate) fn completion_failure(body: &[u8]) -> Result<failure_proto::Failure, String> {
+    if let Ok(local) = tokeira_runtime::NexusCompletionFailureBody::decode(body) {
+        return Ok(tokeira_proto::conversions::common::payload_to_failure(
+            &local.failure,
+        ));
+    }
+    let mut wire: NexusFailure = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if wire
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("unwrap-error"))
+        .is_some_and(|s| s == "true")
+        && let Some(cause) = wire.cause.take()
+    {
+        wire = *cause;
+    }
+    wire.into_temporal()
+}
+
+// The retry override is tri-state. Absence preserves the default for
+// the error type (common/nexus/failure.go:86-91,231-259 @ v1.32.0).
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct HandlerErrorDetails {
+    r#type: String,
+    retryable_override: Option<bool>,
+    encoded_attributes: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OperationErrorDetails {
+    state: String,
+}
+
+impl NexusFailure {
+    // Preserve the chain and restore the text omitted from encoded Temporal
+    // details (common/nexus/failure.go:192-230,261-316 @ v1.32.0).
+    fn into_temporal(mut self) -> Result<failure_proto::Failure, String> {
+        let mut failure = failure_proto::Failure {
+            message: std::mem::take(&mut self.message),
+            stack_trace: std::mem::take(&mut self.stack_trace),
+            ..Default::default()
+        };
+        match self
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("type"))
+            .map(String::as_str)
+        {
+            Some("temporal.api.failure.v1.Failure") => {
+                let decoded: failure_proto::Failure = crate::http_api::decode_nexus_json(
+                    "temporal.api.failure.v1.Failure",
+                    &serde_json::to_vec(&self.details).map_err(|err| err.to_string())?,
+                )?;
+                failure = failure_proto::Failure {
+                    message: failure.message,
+                    stack_trace: failure.stack_trace,
+                    ..decoded
+                };
+            }
+            Some("nexus.OperationError") => {
+                let details: OperationErrorDetails = serde_json::from_value(
+                    self.details
+                        .take()
+                        .ok_or("missing operation error details")?,
+                )
+                .map_err(|err| err.to_string())?;
+                failure.failure_info = Some(if details.state == "canceled" {
+                    failure_proto::failure::FailureInfo::CanceledFailureInfo(Default::default())
+                } else {
+                    failure_proto::failure::FailureInfo::ApplicationFailureInfo(
+                        failure_proto::ApplicationFailureInfo {
+                            r#type: "OperationError".into(),
+                            non_retryable: true,
+                            ..Default::default()
+                        },
+                    )
+                });
+            }
+            Some("nexus.HandlerError") => {
+                let details: HandlerErrorDetails = serde_json::from_value(
+                    self.details.take().ok_or("missing handler error details")?,
+                )
+                .map_err(|err| err.to_string())?;
+                let retry = match details.retryable_override {
+                    None => enums_proto::NexusHandlerErrorRetryBehavior::Unspecified,
+                    Some(true) => enums_proto::NexusHandlerErrorRetryBehavior::Retryable,
+                    Some(false) => enums_proto::NexusHandlerErrorRetryBehavior::NonRetryable,
+                };
+                failure.failure_info = Some(
+                    failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
+                        failure_proto::NexusHandlerFailureInfo {
+                            r#type: details.r#type,
+                            retry_behavior: retry as i32,
+                        },
+                    ),
+                );
+                if !details.encoded_attributes.is_empty() {
+                    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(details.encoded_attributes)
+                        .map_err(|err| err.to_string())?;
+                    failure.encoded_attributes = Some(crate::http_api::decode_nexus_json(
+                        "temporal.api.common.v1.Payload",
+                        &bytes,
+                    )?);
+                }
+            }
+            _ if self.metadata.is_some() || self.details.is_some() => {
+                // An allocated empty map selects the application type but
+                // contributes no details (common/nexus/failure.go:289-316 @ v1.32.0).
+                let details = if !empty_metadata(&self.metadata) || self.details.is_some() {
+                    let data = serde_json::to_vec(&self).map_err(|err| err.to_string())?;
+                    Some(common_proto::Payloads {
+                        payloads: vec![payload_with_encoding("json/plain", data)],
+                    })
+                } else {
+                    None
+                };
+                failure.failure_info =
+                    Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
+                        failure_proto::ApplicationFailureInfo {
+                            r#type: "NexusFailure".into(),
+                            details,
+                            ..Default::default()
+                        },
+                    ));
+            }
+            _ => {}
+        }
+        if let Some(cause) = self.cause {
+            failure.cause = Some(Box::new(cause.into_temporal()?));
+        }
+        Ok(failure)
+    }
 }
 
 fn proto_nexus_failure(failure: &nexus_v1::Failure) -> NexusFailure {
     NexusFailure {
         message: failure.message.clone(),
         stack_trace: failure.stack_trace.clone(),
-        metadata: failure.metadata.clone(),
+        metadata: (!failure.metadata.is_empty()).then(|| failure.metadata.clone()),
         details: (!failure.details.is_empty())
             .then(|| serde_json::from_slice(&failure.details).ok())
             .flatten(),
@@ -1597,7 +1877,10 @@ fn temporal_failure_to_nexus(failure: &failure_proto::Failure) -> NexusFailure {
         return NexusFailure {
             message: failure.message.clone(),
             stack_trace: failure.stack_trace.clone(),
-            metadata: BTreeMap::from([("type".to_owned(), "nexus.HandlerError".to_owned())]),
+            metadata: Some(BTreeMap::from([(
+                "type".to_owned(),
+                "nexus.HandlerError".to_owned(),
+            )])),
             details: Some(handler_error_details(
                 &info.r#type,
                 retry_behavior_override(info.retry_behavior),
@@ -1609,10 +1892,10 @@ fn temporal_failure_to_nexus(failure: &failure_proto::Failure) -> NexusFailure {
     NexusFailure {
         message: failure.message.clone(),
         stack_trace: failure.stack_trace.clone(),
-        metadata: BTreeMap::from([(
+        metadata: Some(BTreeMap::from([(
             "type".to_owned(),
             "temporal.api.failure.v1.Failure".to_owned(),
-        )]),
+        )])),
         details: Some(temporal_failure_json(failure, true)),
         cause,
     }
@@ -2044,7 +2327,10 @@ impl HandlerError {
         let mut failure = self.failure.unwrap_or_else(|| NexusFailure {
             message: self.message,
             stack_trace: String::new(),
-            metadata: BTreeMap::from([("type".to_owned(), "nexus.HandlerError".to_owned())]),
+            metadata: Some(BTreeMap::from([(
+                "type".to_owned(),
+                "nexus.HandlerError".to_owned(),
+            )])),
             details: Some(handler_error_details(
                 &self.error_type,
                 self.retryable_override,
@@ -2113,6 +2399,72 @@ mod tests {
     }
 
     #[test]
+    fn completion_failure_distinguishes_absent_empty_and_null_fields() {
+        assert!(completion_failure(b"{}").unwrap().failure_info.is_none());
+        for (body, has_details) in [
+            (br#"{"metadata":{}}"#.as_slice(), false),
+            (br#"{"details":null}"#.as_slice(), true),
+        ] {
+            let Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(info)) =
+                completion_failure(body).unwrap().failure_info
+            else {
+                panic!("expected NexusFailure")
+            };
+            assert_eq!(info.r#type, "NexusFailure");
+            assert_eq!(info.details.is_some(), has_details);
+            if let Some(details) = info.details {
+                assert_eq!(details.payloads[0].data, body);
+            }
+        }
+    }
+
+    #[test]
+    fn completion_failure_unwraps_only_the_transport_error_and_retains_the_chain() {
+        let attributes = payload_with_encoding("json/plain", b"42".to_vec());
+        let handler = failure_proto::Failure {
+            message: "handler failed".into(),
+            stack_trace: "handler stack".into(),
+            failure_info: Some(
+                failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
+                    failure_proto::NexusHandlerFailureInfo {
+                        r#type: "BAD_REQUEST".into(),
+                        retry_behavior: enums_proto::NexusHandlerErrorRetryBehavior::NonRetryable
+                            as i32,
+                    },
+                ),
+            ),
+            encoded_attributes: Some(attributes),
+            cause: Some(Box::new(failure_proto::Failure {
+                message: "bad amount".into(),
+                failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
+                    failure_proto::ApplicationFailureInfo {
+                        r#type: "Amount".into(),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let body = json!({
+            "metadata": {"type": "nexus.OperationError", "unwrap-error": "true"},
+            "details": {"state": "failed"},
+            "cause": temporal_failure_to_nexus(&handler)
+        });
+        assert_eq!(
+            completion_failure(&serde_json::to_vec(&body).unwrap()).unwrap(),
+            handler
+        );
+        assert!(completion_failure(br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#).is_err());
+        assert!(
+            completion_failure(
+                br#"{"metadata":{"type":"nexus.OperationError"},"details":{"state":4}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn handler_error_is_nexusrpc_failure() {
         let response = HandlerError::bad_request("bad input").into_response(false);
         assert_eq!(response.status, 400);
@@ -2125,6 +2477,45 @@ mod tests {
                 "details": {"type": "BAD_REQUEST"}
             })
         );
+    }
+
+    #[tokio::test]
+    async fn http_dispatch_sees_a_just_created_endpoint() {
+        let store = Arc::new(InMemoryNexusEndpointStore::new());
+        let cache = Arc::new(InMemoryNamespaceCache::new());
+        let namespace = ResolvedNamespace::default();
+        cache.insert(namespace.clone()).await.unwrap();
+        let handler = NexusHttpHandler::new(
+            cache,
+            store.clone(),
+            Default::default(),
+            Default::default(),
+            Arc::new(PermissiveNexusHttpAuthorizer),
+        );
+        let endpoint = store
+            .create(
+                tokeira_runtime::NexusEndpointSpec {
+                    name: "fresh".into(),
+                    description: vec![],
+                    target: NexusEndpointSpecTarget::Worker {
+                        namespace_name: namespace.name,
+                        namespace_id: namespace.namespace_id.0.to_string(),
+                        task_queue: "queue".into(),
+                    },
+                },
+                0,
+            )
+            .unwrap();
+        let path = format!(
+            "/nexus/endpoints/{}/services/service/operation",
+            endpoint.id
+        );
+        assert!(
+            matches!(handler.preprocess(&path).await,Ok(PreprocessedTarget::Endpoint(target)) if target.endpoint_name.as_deref()==Some("fresh"))
+        );
+        assert!(NexusHttpHandler::recognizes_path(
+            "/namespaces/default/nexus/callback"
+        ));
     }
 
     #[test]

@@ -13,6 +13,8 @@
 //! WFT round-trips. Updates flow through the `UpdateRegistry` and are
 //! surfaced to workers as `ProtocolMessage` entries on the poll response.
 
+mod system_nexus;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
@@ -1538,6 +1540,7 @@ pub struct WorkflowService {
     buffered_queries: BufferedQueryRegistry,
     broker: InMemoryBroker,
     nexus_broker: NexusTaskBroker,
+    nexus_registry: tokeira_runtime::NexusEndpointRegistry,
     nexus_http_waiters: NexusHttpWaiterRegistry,
     long_polls: LongPollGate,
     router: Arc<dyn EdgeRouter>,
@@ -1557,7 +1560,7 @@ pub struct WorkflowService {
     workflow_pause_gate: Option<bool>,
 }
 
-const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
+pub(crate) const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
 
 /// One node's admission of the original wire bytes. Routing may borrow it,
 /// but only local handling or forwarding can consume it. In particular, a
@@ -2164,6 +2167,7 @@ impl WorkflowService {
             buffered_queries,
             broker,
             nexus_broker,
+            nexus_registry: Default::default(),
             nexus_http_waiters: NexusHttpWaiterRegistry::default(),
             long_polls,
             router,
@@ -7635,105 +7639,126 @@ impl WorkflowService {
                     )
                     .await?;
 
-                ensure_local(
-                    self.router
-                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
-                        .await?,
-                )?;
-                let mut req = req;
-                if let Some(attributes) = self
-                    .admit_start_search_attributes(
-                        ctx.namespace_id()?,
-                        &req.namespace,
-                        req.search_attribute_admission.take(),
-                    )
-                    .await?
-                {
-                    req.search_attributes = attributes;
-                }
-                let internal = to_internal::signal_with_start_request_with_identities(
-                    req.clone(),
-                    &ctx,
-                    self.clock().now(),
-                    self.identities().as_ref(),
-                )?;
-                // History's order: the override's pinned version against the
-                // task queue, then the signal's size
-                // (service/history/api/signalwithstartworkflow/api.go:74;
-                // signal_with_start_workflow.go:36-43, 85-94 @ v1.31.0).
-                let pinned = self
-                    .validate_pinned_override(
-                        internal.namespace_id,
-                        &internal.task_queue.0,
-                        internal.versioning_override.as_ref(),
-                        req.versioning_override
-                            .as_ref()
-                            .is_some_and(VersioningOverride::checks_membership),
-                    )
-                    .await?;
-                if let Some(fault) = req.signal_refusal.clone() {
-                    return Err(EdgeError::BadRequest(fault));
-                }
-                let signal_request_id = internal.request.request_id.0.clone();
-                let outcome = self
-                    .runtime
-                    .signal_with_start_workflow(internal)
-                    .await
-                    .map_err(EdgeError::from)?;
-                // Only a run this call started reactivates its pinned
-                // version, not a running workflow it signalled
-                // (service/history/api/signalwithstartworkflow/api.go:92-94
-                // @ v1.31.0).
-                if matches!(&outcome, SignalWithStartResult::Started { .. }) {
-                    self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
-                        .await;
-                }
-                match outcome {
-                    SignalWithStartResult::Started {
-                        run_key,
-                        run_id,
-                        first_execution_run_id,
-                    } => {
-                        let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
-                        self.notify_history_run_key(run_key, last_event_id).await;
-                        Ok(SignalWithStartWorkflowExecutionResponse {
-                            run_id,
-                            first_execution_run_id,
-                            request_id: signal_request_id,
-                            started: true,
-                        })
-                    }
-                    SignalWithStartResult::Signaled {
-                        run_key,
-                        run_id,
-                        first_execution_run_id,
-                    } => {
-                        let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
-                        self.notify_history_run_key(run_key, last_event_id).await;
-                        Ok(SignalWithStartWorkflowExecutionResponse {
-                            run_id,
-                            first_execution_run_id,
-                            request_id: signal_request_id,
-                            started: false,
-                        })
-                    }
-                    SignalWithStartResult::Rejected {
-                        run_id,
-                        first_execution_run_id,
-                        start_request_id,
-                        reason,
-                        ..
-                    } => Err(EdgeError::WorkflowStartRejected {
-                        message: start_reject_message(reason, &req.workflow_id, run_id),
-                        run_id: run_id.0.to_string(),
-                        first_execution_run_id: first_execution_run_id.0.to_string(),
-                        start_request_id,
-                    }),
-                }
+                self.signal_with_start_admitted(&ctx, req, None).await
             },
         )
         .await
         .map_err(public_start_error)
+    }
+
+    // The system endpoint has no client headers to authenticate. Its
+    // namespace and request ID are bound to the admitted caller operation
+    // (chasm/lib/workflow/nexus_service.go:35-42,86-108 @ v1.32.0).
+    async fn signal_with_start_admitted(
+        &self,
+        ctx: &EdgeContext,
+        req: SignalWithStartWorkflowExecutionRequest,
+        nexus_run: Option<tokeira_types::RunId>,
+    ) -> EdgeResult<SignalWithStartWorkflowExecutionResponse> {
+        ensure_local(
+            self.router
+                .route_workflow(ctx.namespace_id()?, &req.workflow_id)
+                .await?,
+        )?;
+        let mut req = req;
+        if let Some(attributes) = self
+            .admit_start_search_attributes(
+                ctx.namespace_id()?,
+                &req.namespace,
+                req.search_attribute_admission.take(),
+            )
+            .await?
+        {
+            req.search_attributes = attributes;
+        }
+        let mut internal = to_internal::signal_with_start_request_with_identities(
+            req.clone(),
+            ctx,
+            self.clock().now(),
+            self.identities().as_ref(),
+        )?;
+        // Rediscovery must propose the same run. The runtime distinguishes
+        // a retry of its own create from a signal to an existing run by
+        // that run key (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:287-305 @ v1.32.0).
+        if let Some(run) = nexus_run {
+            internal.run_id = run;
+            internal.first_execution_run_id = Some(run);
+            internal.original_execution_run_id = Some(run);
+            internal.run_key = RunKey::derive(internal.namespace_id, &internal.workflow_id, run);
+        }
+        // History's order: the override's pinned version against the
+        // task queue, then the signal's size
+        // (service/history/api/signalwithstartworkflow/api.go:74;
+        // signal_with_start_workflow.go:36-43, 85-94 @ v1.31.0).
+        let pinned = self
+            .validate_pinned_override(
+                internal.namespace_id,
+                &internal.task_queue.0,
+                internal.versioning_override.as_ref(),
+                req.versioning_override
+                    .as_ref()
+                    .is_some_and(VersioningOverride::checks_membership),
+            )
+            .await?;
+        if let Some(fault) = req.signal_refusal.clone() {
+            return Err(EdgeError::BadRequest(fault));
+        }
+        let signal_request_id = internal.request.request_id.0.clone();
+        let outcome = self
+            .runtime
+            .signal_with_start_workflow(internal)
+            .await
+            .map_err(EdgeError::from)?;
+        // Only a run this call started reactivates its pinned
+        // version, not a running workflow it signalled
+        // (service/history/api/signalwithstartworkflow/api.go:92-94
+        // @ v1.31.0).
+        if matches!(&outcome, SignalWithStartResult::Started { .. }) {
+            self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
+                .await;
+        }
+        match outcome {
+            SignalWithStartResult::Started {
+                run_key,
+                run_id,
+                first_execution_run_id,
+            } => {
+                let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
+                self.notify_history_run_key(run_key, last_event_id).await;
+                Ok(SignalWithStartWorkflowExecutionResponse {
+                    run_id,
+                    first_execution_run_id,
+                    request_id: signal_request_id,
+                    started: true,
+                })
+            }
+            SignalWithStartResult::Signaled {
+                run_key,
+                run_id,
+                first_execution_run_id,
+            } => {
+                let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
+                self.notify_history_run_key(run_key, last_event_id).await;
+                Ok(SignalWithStartWorkflowExecutionResponse {
+                    run_id,
+                    first_execution_run_id,
+                    request_id: signal_request_id,
+                    started: false,
+                })
+            }
+            SignalWithStartResult::Rejected {
+                run_id,
+                first_execution_run_id,
+                start_request_id,
+                reason,
+                ..
+            } => Err(EdgeError::WorkflowStartRejected {
+                message: start_reject_message(reason, &req.workflow_id, run_id),
+                run_id: run_id.0.to_string(),
+                first_execution_run_id: first_execution_run_id.0.to_string(),
+                start_request_id,
+            }),
+        }
     }
 
     /// Check the start's search attributes even if the update failed. The
@@ -12389,7 +12414,19 @@ mod tests {
         }
     }
 
-    async fn update_test_service() -> Result<(
+    pub(super) async fn update_test_service() -> Result<(
+        WorkflowService,
+        Arc<TokeiraRuntime<InMemoryStore>>,
+        NamespaceId,
+        WorkflowId,
+        RunId,
+    )> {
+        update_test_service_with_nexus(Default::default()).await
+    }
+
+    pub(super) async fn update_test_service_with_nexus(
+        registry: tokeira_runtime::NexusEndpointRegistry,
+    ) -> Result<(
         WorkflowService,
         Arc<TokeiraRuntime<InMemoryStore>>,
         NamespaceId,
@@ -12397,12 +12434,17 @@ mod tests {
         RunId,
     )> {
         let store = Arc::new(InMemoryStore::default());
-        let runtime = Arc::new(TokeiraRuntime::new(
+        let runtime = Arc::new(TokeiraRuntime::new_with_nexus(
             store.clone(),
             2,
             LaneConfig::default(),
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
+            Default::default(),
+            Default::default(),
+            registry.clone(),
+            Arc::new(tokeira_runtime::NoopNexusHttpClient),
+            Default::default(),
         ));
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache.insert(ResolvedNamespace::default()).await?;
@@ -12420,7 +12462,8 @@ mod tests {
             InMemoryBroker::default(),
             LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
-        );
+        )
+        .with_nexus_registry(registry);
 
         let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let workflow_id = WorkflowId("update-edge-workflow".to_string());
@@ -12635,6 +12678,7 @@ mod tests {
             read_i64: |_| None,
             read_f64: |_| None,
             read_duration: |_| None,
+            read_text: |key| tokeira_conformance::overrides().get_str(key),
             read_scope_generation: || tokeira_conformance::overrides().scope_generation(),
         });
         tokeira_conformance::overrides().set(

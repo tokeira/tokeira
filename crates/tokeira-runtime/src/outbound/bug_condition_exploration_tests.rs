@@ -30,9 +30,10 @@ use crate::{
     activity_timeout::ActivityTrackingState,
     lane::{DispatchPublisher, LaneHandle, spawn_lane},
     nexus::{
-        InMemoryNexusEndpointStore, NexusCancelResult, NexusCompletionDeps, NexusEndpointRegistry,
-        NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore, NexusHttpClient,
-        NexusStartResult, NexusTimeoutTrackingState,
+        InMemoryNexusEndpointStore, NexusCancelResult, NexusCompletionDeps,
+        NexusCompletionRuntimeConfig, NexusEndpointRegistry, NexusEndpointSpec,
+        NexusEndpointSpecTarget, NexusEndpointStore, NexusHttpClient, NexusNamespaceResolver,
+        NexusStartCallback, NexusStartResult, NexusTimeoutTrackingState,
     },
     runtime::{RuntimeConfig, tests::sample_start_request},
     shard::ShardOwner,
@@ -92,6 +93,15 @@ struct NexusClient {
     cancels: AtomicUsize,
 }
 
+struct CallerNamespace;
+
+#[async_trait]
+impl NexusNamespaceResolver for CallerNamespace {
+    async fn name_for_id(&self, _: tokeira_types::NamespaceId) -> Result<Option<String>> {
+        Ok(Some("caller".into()))
+    }
+}
+
 #[async_trait]
 impl NexusHttpClient for NexusClient {
     async fn start_operation(
@@ -104,6 +114,20 @@ impl NexusHttpClient for NexusClient {
         _: Option<Duration>,
         _: &[KeyValue],
     ) -> Result<NexusStartResult> {
+        bail!("workflow dispatch requires a callback")
+    }
+
+    async fn start_with_callback(
+        &self,
+        _: &str,
+        _: &tokeira_kernel::PendingNexusOperation,
+        callback: &NexusStartCallback,
+        _: &[KeyValue],
+    ) -> Result<NexusStartResult> {
+        assert_eq!(
+            callback.url,
+            "https://frontend.example/namespaces/caller/nexus/callback"
+        );
         self.starts.fetch_add(1, Ordering::SeqCst);
         Ok(NexusStartResult::SyncCompleted {
             result: Payloads::default(),
@@ -317,8 +341,8 @@ impl Fixture {
     }
 
     async fn restart(&self) -> TokeiraRuntime<Repository> {
-        self.restart_with_nexus(Arc::new(NexusClient::default()))
-            .await
+        let runtime = TokeiraRuntime::new_with_config(self.repo.clone(), RuntimeConfig::default());
+        Self::advance_after_restart(runtime).await
     }
 
     async fn restart_with_nexus(&self, client: Arc<NexusClient>) -> TokeiraRuntime<Repository> {
@@ -335,13 +359,40 @@ impl Fixture {
                 0,
             )
             .unwrap();
-        let runtime = TokeiraRuntime::new_with_nexus_config(
+        let config = RuntimeConfig::default();
+        let runtime = TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
             self.repo.clone(),
-            RuntimeConfig::default(),
+            config.lane_count,
+            config.lane,
+            config.timer_scanner,
+            config.workflow_timeout_scanner,
+            config.activity_timeout_scanner,
+            config.nexus_timeout_scanner,
             NexusEndpointRegistry::new(endpoints),
             client,
-            NexusCompletionDeps::default(),
+            NexusCompletionDeps {
+                config: NexusCompletionRuntimeConfig {
+                    callback_url_template: Some(
+                        "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback"
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            1,
+            "restart".into(),
+            "127.0.0.1:0".into(),
+            true,
+            Some(Arc::new(CallerNamespace)),
+            tokeira_clock::system_clock(),
         );
+        Self::advance_after_restart(runtime).await
+    }
+
+    async fn advance_after_restart(
+        runtime: TokeiraRuntime<Repository>,
+    ) -> TokeiraRuntime<Repository> {
         runtime.ready().await.unwrap();
         // Advance the injected scheduler, never wall-clock sleeps. Each round
         // gives bounded scanners and their memory-store submissions an opportunity.

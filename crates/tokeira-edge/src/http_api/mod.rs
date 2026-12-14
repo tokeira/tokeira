@@ -19,6 +19,7 @@ use base64::{
 };
 
 pub use json::{JsonRepresentation, decode_json_message, encode_json_message};
+pub(crate) use json::{decode_nexus_json, decode_nexus_plain};
 pub use policy::{HttpApiMetadata, HttpApiPolicy};
 pub use response::{HttpApiRenderedResponse, render_error, render_success};
 pub use route::{HttpApiBinding, HttpApiCatalog, HttpApiMatch, HttpVerb, PathCapture};

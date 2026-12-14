@@ -1053,7 +1053,8 @@ where
         let activity_tracking =
             ActivityTrackingState::default().with_metric_namespaces(namespace_resolver.clone());
         let nexus_timeout_tracking = NexusTimeoutTrackingState::default();
-        let completion_callback_tracking = CompletionCallbackTrackingState::default();
+        let completion_callback_tracking =
+            CompletionCallbackTrackingState::with_run_capacity(config.cache_max_entries);
         #[cfg(feature = "test-support")]
         {
             shard_owner

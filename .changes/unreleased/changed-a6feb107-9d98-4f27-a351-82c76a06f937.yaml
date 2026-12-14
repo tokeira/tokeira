@@ -1,0 +1,5 @@
+kind: changed
+body: Servers that call external Nexus endpoints must set policy.nexus_completion.callback_url_template or those operations never start, even for synchronous calls.
+time: 2026-12-14T11:59:47+00:00
+custom:
+    Slice: a6feb107-9d98-4f27-a351-82c76a06f937

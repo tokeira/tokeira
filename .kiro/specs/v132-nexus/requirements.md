@@ -51,8 +51,8 @@ why each is pure, and states the stored-format change the event field brings.
   response links and signal request ids. It hands `v132-nexus` the attachment of update
   callbacks, the `__temporal_system` endpoint and every leaf that drives it
   (`v132-lifecycle-fidelity` Requirement 7.3, 7.5).
-- A concurrent change owns how Nexus payload content types, payload metadata and
-  headers are written and read. This spec states no payload encoding.
+- The general Nexus transport owns content types and payload metadata. The reserved
+  operation uses the proto-first converter for its request and response.
 
 ### Criteria of the existing Nexus specs that this spec changes
 
@@ -158,8 +158,8 @@ Out of scope, each with the answer Tokeira still returns:
 - **Cross-namespace commands.** `system.enableCrossNamespaceCommands` stays `false` in
   `1.32.0` as in `1.31.0` (`common/dynamicconfig/constants.go:144-146 @ v1.32.0`); no
   change.
-- **Payload encodings, payload metadata and Nexus headers** belong to the concurrent
-  payload change.
+- **General payload conversion.** This spec covers the reserved operation's
+  protobuf messages and the callback and link headers on the external transport.
 - **Temporal's internal representations.** Tests that inspect Temporal's completion
   token, its HSM and CHASM trees, its persistence tables or its MatchingService are
   Registry_Skips (Requirement 10).
@@ -196,19 +196,11 @@ Out of scope, each with the answer Tokeira still returns:
 - **System_Callback_URL already fires locally.** `crates/tokeira-runtime/src/publisher.rs:117`
   resolves it to the configured local listener; `crates/tokeira-runtime/src/nexus.rs:71`
   holds the constant.
-- **System_Endpoint is not served.** `crates/tokeira-kernel/src/limits.rs:34` names it
-  and `translate.rs:6092-6095` exempts its input from the size check, but the outbound
-  publisher resolves it in the endpoint registry and fails the operation with
-  "nexus endpoint not found: __temporal_system" (`outbound/nexus.rs:308-321`). The
-  baseline's links and signal-with-start-from-workflow suites fail on that text.
-- **No endpoint is checked at command time.** The kernel's schedule arm
-  (`crates/tokeira-kernel/src/kernel.rs:6809-6845`) checks the input size and the
-  pending count only. `1.32.0` fails the workflow task when the endpoint is not in the
-  registry (`components/nexusoperations/workflow/commands.go:91-109 @ v1.32.0`).
-- **Execution-time not-found has its own text.** `outbound/nexus.rs:310` and `:370`
-  fail with an `ApplicationFailure` "nexus endpoint not found: <name>", retryable.
-  `1.32.0` fails with a `NOT_FOUND` handler error "endpoint not registered"
-  (`components/nexusoperations/executors.go:174-191 @ v1.32.0`).
+- **Endpoint lookup.** The reserved endpoint bypasses the registry. Ordinary
+  names must resolve when the command is accepted. A later deletion fails the
+  operation with the handler error `NOT_FOUND`, "endpoint not registered"
+  (`components/nexusoperations/workflow/commands.go:53-109` and
+  `components/nexusoperations/executors.go:174-191,694-711 @ v1.32.0`).
 - **Standalone operation RPCs name the wrong spec.**
   `crates/tokeira-edge/src/grpc/workflow_service.rs:4215-4262` answers all eight with
   the `deferred_unary!` text naming `edge-nexus-task-transport`.
@@ -312,8 +304,8 @@ that handlers and the address policy work unchanged.
    `StartOperation` request SHALL carry callback URL System_Callback_URL and the
    completion token in its callback header (`components/nexusoperations/executors.go:124-141,
    262-267 @ v1.32.0`).
-2. WHEN the target is an external endpoint, THE callback URL SHALL remain Tokeira's
-   addressable completion URL, as `1.32.0` builds one from its callback template for
+2. WHEN the target is an external endpoint with a configured callback template, THE
+   callback URL SHALL be the addressable completion URL in Requirement 11 for
    external targets (`components/nexusoperations/executors.go:136-137, 143-160
    @ v1.32.0`).
 3. WHEN a callback fires, THE delivery SHALL be chosen by its URL: System_Callback_URL
@@ -355,7 +347,8 @@ workflow task with the same cause and message.
    that the corpus calls is registered only in builds tagged `test_dep`
    (`chasm/lib/tests/fx.go:1-15 @ v1.32.0`), so a production `1.32.0` server answers
    it with `service "TestService" not found`.
-5. WHEN SWS_Gate is off and a command names SWS_Operation with an input that decodes,
+5. WHEN a current task reaches a command naming SWS_Operation with an input that
+   decodes and SWS_Gate is off,
    THE `RespondWorkflowTaskCompleted` call SHALL fail `UNIMPLEMENTED`
    `"SignalWithStart operation is disabled"`, the workflow task SHALL stay started, and
    no history SHALL be written (`chasm/lib/workflow/nexus_service.go:18, 79-82`;
@@ -364,11 +357,12 @@ workflow task with the same cause and message.
    @ v1.32.0`). This is the Stock_Rejection.
 6. WHEN SWS_Gate is on, THE command's input SHALL be checked in this order, each
    failure failing the workflow task with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES`
-   and the message shown: a namespace other than the workflow's,
+   and the corresponding message. A nil request fails with `Request is empty`. Next
+   come a namespace other than the workflow's,
    `Namespace in request "<a>" does not match namespace in context "<b>"`; a non-empty
    `request_id`, `RequestID should not be set on the request`; non-empty `links`,
-   `Links should not be set on the request`; then the request checks a
-   `SignalWithStartWorkflowExecution` call makes (`chasm/lib/workflow/nexus_service.go:79-122
+   `Links should not be set on the request`; then the shared
+   `ValidateSignalWithStartRequest` checks (`chasm/lib/workflow/nexus_service.go:79-122
    @ v1.32.0`). An empty namespace takes the workflow's.
 7. THE remaining command checks (service and operation name lengths, timeouts, header
    keys and size, the pending-operation limit) SHALL apply after these, unchanged, and
@@ -376,6 +370,19 @@ workflow task with the same cause and message.
    (`components/nexusoperations/workflow/commands.go:94-181 @ v1.32.0`).
 8. THE key `history.enableSignalWithStartFromWorkflow` SHALL be a Conformance_Override;
    a production build SHALL use `false`.
+9. WHEN the completion token is stale or an earlier command fails, THE server SHALL
+   return that error before any disabled-operation refusal. For example, a stale
+   task returns `NOT_FOUND` even if it schedules a disabled operation
+   (`service/history/api/respondworkflowtaskcompleted/api.go:203-211,442` and
+   `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185 @ v1.32.0`).
+10. WHEN an ordinary registered endpoint receives oversized input and a disallowed
+    header, THE server SHALL terminate the workflow for the oversized input
+    (`components/nexusoperations/workflow/commands.go:154-181 @ v1.32.0`).
+11. WHEN the system input is `json/plain`, THE server SHALL read the generated Go
+    JSON field names. For example, `workflow_id` sets the workflow ID and
+    `workflowId` is ignored. WHEN the encoding is `json/protobuf`, THE server
+    SHALL recognize both spellings (`common/sdk/converter.go:11-17` and
+    `chasm/nexus_operation_processor.go:81-87 @ v1.32.0`).
 
 ### Requirement 5: SWS_Operation at execution time
 
@@ -397,7 +404,8 @@ sees the target's run and the link between the two workflows.
    `started` and `signal_link` (`:52-56`; `tests/signal_with_start_from_workflow_test.go:83-148
    @ v1.32.0`), and the handler link added to the operation SHALL name the target's
    signal event (`:46-50`).
-4. WHEN it fails with an error a `SignalWithStartWorkflowExecution` call would return,
+4. WHEN it fails with a non-retryable service error or the next attempt
+   reaches the schedule-to-close deadline,
    THE caller's history SHALL record `NexusOperationFailed` with the failure
    `startOnHistoryService` builds from that error
    (`components/nexusoperations/executors.go:1112 @ v1.32.0`;
@@ -405,11 +413,23 @@ sees the target's run and the link between the two workflows.
    rejects the duplicate fails the operation, as
    `tests/signal_with_start_from_workflow_test.go:428-448 @ v1.32.0` asserts.
 5. WHEN SWS_Gate was turned off after the command was accepted, THE operation SHALL
-   fail with the refusal `"SignalWithStart operation is disabled"`
-   (`chasm/lib/workflow/nexus_service.go:32-34 @ v1.32.0`).
+   fail with `Unimplemented: SignalWithStart operation is disabled` as a non-retryable
+   server failure (`chasm/lib/workflow/nexus_service.go:32-34` and
+   `components/nexusoperations/executors.go:1026-1028,1050-1060 @ v1.32.0`).
 6. THE target workflow SHALL receive the backlink and request id that a direct
    `SignalWithStartWorkflowExecution` with the same link gives it (`v132-lifecycle-fidelity` Requirements on
    signal links and request ids apply unchanged).
+7. WHEN the service returns Canceled, Unknown, Unavailable, DeadlineExceeded,
+   ResourceExhausted, Aborted or Internal and a retry fits the deadline, THE
+   engine SHALL record the failed attempt, its server failure and the next
+   attempt time without emitting a terminal event. For example, a target owned
+   by another node returns Unavailable and retries with backoff subject to the
+   operation timeouts (`common/util.go:766-790` and
+   `components/nexusoperations/executors.go:530-575,1050-1061 @ v1.32.0`).
+8. WHEN a system operation carries an unparseable cron schedule, THE engine
+   SHALL start without cron delay. A valid schedule delays the first task until
+   the next occurrence (`chasm/lib/workflow/nexus_service.go:39-42`,
+   `common/util.go:576` and `common/backoff/cron.go:33-41,67-72 @ v1.32.0`).
 
 ### Requirement 6: Endpoint-not-found answers
 
@@ -551,3 +571,100 @@ with each skip cited, so that the Ledger shows exactly what Tokeira answers.
    it falls in or raised to the integration seat.
 4. THE `v132-nexus` suites SHALL come out clean or classified three times in a row, and their
    Ledger rows SHALL be updated.
+
+### Requirement 11: External operation callbacks
+
+**User Story:** As an external handler, I want a callback URL and token so that I can
+complete a pending operation even when its caller has been reset.
+
+#### Acceptance Criteria
+
+1. WHEN the external endpoint has a callback template,
+   THE publisher SHALL substitute the caller's namespace name for `{{.NamespaceName}}`
+   and its ID for `{{.NamespaceID}}` and send the URL as `callback` and the completion
+   token as `Nexus-Callback-Temporal-Callback-Token` on external starts
+   (`components/nexusoperations/executors.go:124-160,258-265` and
+   `chasm/lib/nexusoperation/config.go:161-178 @ v1.32.0`).
+2. WHILE the template is unset, THE publisher SHALL fail each external start before
+   sending a request, recording a Nexus outbound metric or changing the operation.
+   For example, a synchronous operation stays scheduled at attempt zero with no
+   failure (`components/nexusoperations/executors.go:143-146,194-197` and
+   `chasm/lib/nexusoperation/operation_tasks.go:105-108 @ v1.32.0`).
+3. WHEN an external handler posts a completion to
+   `/namespaces/{namespace}/nexus/callback` with the returned token, THE frontend
+   SHALL resolve the matching scheduled operation in that namespace. IF a reset moved
+   the operation to the current run, THEN THE runtime SHALL accept the completion
+   only for the same request and scheduled event
+   (`components/nexusoperations/completion.go:211-223,238-247 @ v1.32.0`).
+4. WHEN the handler posts a failed completion with a Nexus JSON failure, THE
+   frontend SHALL preserve the cause in the Nexus operation failure. For example,
+   an operation error with message `test operation failed` gives the caller that
+   message and the accepted operation token. IF the failure is malformed, THEN
+   THE frontend SHALL return HTTP 400 without resolving the operation
+   (`common/nexus/nexusrpc/completion.go:256-291`, `common/nexus/failure.go:192-287`,
+   `components/nexusoperations/executors.go:944-960 @ v1.32.0`).
+5. THE server SHALL accept the optional TOML field
+   `policy.nexus_completion.callback_url_template` with no default URL. Omission
+   and the literal `"unset"` mean no template. For example,
+   `https://frontend/namespaces/{{.NamespaceName}}/nexus/callback` gives namespace
+   `demo` the URL `https://frontend/namespaces/demo/nexus/callback`.
+6. IF an expression is unterminated or names anything except `.NamespaceName`
+   or `.NamespaceID`, THEN THE server SHALL refuse to load the configuration
+   and name the field and offending expression, for example `{{.Cluster}}`.
+7. WHERE conformance overrides are enabled, THE publisher SHALL select the
+   first supplied value in order of `nexusoperation.callback.endpoint.template`,
+   `component.nexusoperations.callback.endpoint.template`, then the TOML field.
+   THE production publisher SHALL read only the TOML field.
+8. WHEN a start fails for lack of a template, THE publisher SHALL log one
+   warning naming `callback_url_template` and directing the operator to set a
+   reachable frontend callback URL.
+9. WHILE that start remains pending, THE outbound driver SHALL retry with
+   backoff, leaving cancellation and timeouts effective
+   (`service/history/queues/executable.go:724-739,813-834 @ v1.32.0`).
+10. WHEN dispatching to a worker or to the system endpoint, THE publisher
+    SHALL use the system route independently of the template
+    (`components/nexusoperations/executors.go:129-137 @ v1.32.0`).
+11. WHEN issuing a completion token, THE publisher SHALL include the namespace
+    ID and workflow ID. WHEN receiving it, THE frontend SHALL decode the token,
+    look up its namespace ID, compare the URL name, authorize the request and
+    enforce the 4096-byte operation-token limit before any run read. An unknown
+    ID gives HTTP 404. A different URL name or 4097 bytes gives HTTP 400
+    (`service/frontend/nexus_completion_http_handler.go:125-212` and
+    `components/nexusoperations/config.go:61-66 @ v1.32.0`).
+12. WHEN the original run is deleted, THE runtime SHALL use the token identity
+    to try the current run under the same request and scheduled-event checks.
+    WHEN a token lacks identity, THE frontend SHALL authorize against the URL
+    namespace before reading the run and return HTTP 404 for a missing original
+    (`components/nexusoperations/completion.go:199-247 @ v1.32.0`).
+13. WHEN a start commits during admission of a failed callback, THE runtime SHALL
+    wrap the cause with the accepted token even if the callback supplies a
+    different one (`components/nexusoperations/completion.go:199-222 @ v1.32.0`).
+14. WHEN a failure has explicit empty metadata or null details, THE server SHALL
+    convert it to an application failure of type `NexusFailure`. With neither
+    field the failure has no such type (`common/nexus/failure.go:198-277,289-316 @ v1.32.0`).
+
+### Requirement 12: Handler links and early completions
+
+**User Story:** As a workflow author, I want a link to the execution behind a Nexus
+operation so that I can find that execution even when its completion arrives first.
+
+#### Acceptance Criteria
+
+1. WHEN a synchronous external result includes an Activity link, THE completed event
+   SHALL carry that link (`common/nexus/links.go:16-45 @ v1.32.0`).
+2. WHEN a completion arrives before the start reply, THE kernel SHALL record the
+   supplied links and start time on the fabricated started event in the same transition
+   as the terminal event. THE completion SHALL NOT repeat the links
+   (`components/nexusoperations/completion.go:138-163,211-223 @ v1.32.0`).
+3. WHEN a backing workflow delivers its callback, THE link SHALL name its start event
+   for an initial callback or its options update by request ID for an attached callback
+   (`service/history/workflow/mutable_state_impl.go:881-912 @ v1.32.0`).
+4. WHEN a standalone activity delivers its completion, THE callback SHALL supply
+   the activity's namespace, activity ID and run ID as its link and its schedule
+   time as the start time (`chasm/lib/activity/activity.go:532-543 @ v1.32.0`).
+5. WHEN the backing namespace cannot be resolved, THE publisher SHALL send no
+   link. A registration link points to the caller and cannot identify the handler.
+6. WHEN either completion route receives a nonempty `Nexus-Operation-Start-Time`,
+   THE route SHALL accept HTTP dates in IMF-fixdate, RFC 850 and asctime format
+   and return HTTP 400 for a malformed value. Empty and absent headers supply no
+   start time (`common/nexus/nexusrpc/completion.go:237-242 @ v1.32.0`).

@@ -574,6 +574,14 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "Inbound Nexus completion-callback listener."
     ),
     field!(
+        "policy.nexus_completion.callback_url_template",
+        ConfiguredParity,
+        "<unset>",
+        false,
+        Some("nexus-task-transport"),
+        "Set a frontend URL reachable by external Nexus handlers, such as https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback. Only {{.NamespaceName}} and {{.NamespaceID}} expand. Without it, even synchronous external operations cannot start."
+    ),
+    field!(
         "policy.nexus_completion.system_callback_url",
         TokeiraNative,
         "\"http://127.0.0.1:7253\"",
@@ -955,6 +963,7 @@ list_max_page_size = 1000
 http_addr = "127.0.0.1:7253"
 # This URL must be reachable from Nexus workers.
 system_callback_url = "http://127.0.0.1:7253"
+callback_url_template = "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback"
 retry_initial_interval_ms = 1000
 retry_max_interval_ms = 3600000
 retry_backoff_coefficient = 2.0

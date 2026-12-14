@@ -25,6 +25,10 @@ use tokeira_kernel::{
     Command, Link, LoadedRun, NexusOperationResolvedRequest, NexusResolution, NexusTimeoutType,
     PendingNexusOperation, WorkerDeploymentVersionRef,
 };
+use tokeira_proto::{
+    conversions::common::{failure_to_payload, payload_to_failure},
+    failure as failure_proto,
+};
 use tokeira_storage::RunRepository;
 use tokeira_types::{
     BuildId, DeploymentId, ExternalPayloadDetail, NamespaceId, Payload, Payloads, RunKey, ShardId,
@@ -222,6 +226,18 @@ pub trait NexusNamespaceResolver: Send + Sync {
     async fn name_for_id(&self, namespace_id: NamespaceId) -> Result<Option<String>>;
 }
 
+/// External handlers need both the address and the opaque token. The
+/// scheduled-event link identifies the caller independently of that token.
+#[derive(Debug)]
+pub struct NexusStartCallback {
+    /// Fully expanded URL on the caller's frontend.
+    pub url: String,
+    /// Forwarded verbatim when the handler completes asynchronously.
+    pub token: String,
+    /// Link back to the scheduled event on the originating run.
+    pub link: Link,
+}
+
 #[async_trait]
 pub trait NexusHttpClient: Send + Sync {
     /// Start a Nexus operation on an External endpoint over HTTP.
@@ -239,6 +255,18 @@ pub trait NexusHttpClient: Send + Sync {
         schedule_to_close_timeout: Option<Duration>,
         trace_headers: &[KeyValue],
     ) -> Result<NexusStartResult>;
+
+    /// Send a workflow start with its callback. Clients without callback
+    /// transport must fail explicitly to avoid stranding an asynchronous start.
+    async fn start_with_callback(
+        &self,
+        _address: &str,
+        _pending: &PendingNexusOperation,
+        _callback: &NexusStartCallback,
+        _trace_headers: &[KeyValue],
+    ) -> Result<NexusStartResult> {
+        bail!("Nexus client does not support asynchronous external operations")
+    }
 
     /// Cancel a started Nexus operation on an External endpoint.
     ///
@@ -615,12 +643,29 @@ impl NexusEndpointStore for InMemoryNexusEndpointStore {
     }
 }
 
+/// The system endpoint shares the workflow service's request conversion and
+/// signal-with-start path. Only a committed caller operation can invoke it.
+#[async_trait]
+pub trait SystemNexusHandler: Send + Sync {
+    /// Return a terminal resolution for a service answer. Infrastructure
+    /// errors leave the caller pending for rediscovery with the same request ID.
+    async fn execute(
+        &self,
+        namespace_id: NamespaceId,
+        caller: Link,
+        pending: &PendingNexusOperation,
+    ) -> Result<NexusResolution>;
+}
+
 /// The runtime Nexus dispatch lookup, backed by the live [`NexusEndpointStore`]
 /// (Req 3). Replaces the former static `Arc<HashMap>` so dispatch reflects current
 /// committed endpoint admin state. `resolve` returns an **owned** config because the
 /// store is lock-backed and cannot lend a borrow.
 #[derive(Clone)]
 pub struct NexusEndpointRegistry {
+    // The service holds the runtime. A strong reference here would keep
+    // every lane alive after shutdown.
+    system: Arc<OnceLock<std::sync::Weak<dyn SystemNexusHandler>>>,
     store: Arc<dyn NexusEndpointStore>,
 }
 
@@ -635,6 +680,7 @@ impl std::fmt::Debug for NexusEndpointRegistry {
 impl Default for NexusEndpointRegistry {
     fn default() -> Self {
         Self {
+            system: Arc::default(),
             store: Arc::new(InMemoryNexusEndpointStore::new()),
         }
     }
@@ -644,7 +690,25 @@ impl NexusEndpointRegistry {
     /// Build a registry backed by `store` (the same store the OperatorService admin
     /// mutates, so created endpoints resolve and deleted ones stop resolving).
     pub fn new(store: Arc<dyn NexusEndpointStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            system: Arc::default(),
+        }
+    }
+
+    /// Bind the node's workflow service once, after runtime construction.
+    /// The service owner must keep it alive for the lifetime of the node.
+    pub fn attach_system(&self, handler: &Arc<dyn SystemNexusHandler>) -> Result<()> {
+        self.system
+            .set(Arc::downgrade(handler))
+            .map_err(|_| anyhow!("system Nexus handler already attached"))
+    }
+
+    pub(crate) fn system(&self) -> Result<Arc<dyn SystemNexusHandler>> {
+        self.system
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| anyhow!("system Nexus handler is unavailable"))
     }
 
     /// Resolve an endpoint name to its dispatch config, or `None` if unregistered.
@@ -804,30 +868,20 @@ pub enum NexusWorkerResult {
     Cancel(tokeira_kernel::NexusCancellationAttemptOutcome),
 }
 
-/// Routes an async Nexus completion back to the originator's pending operation.
-///
-/// Mirrors the role of v1.31.0's `tokenspb.NexusOperationCompletion`
-/// (`proto/internal/temporal/server/api/token/v1/message.proto @ v1.31.0`), wrapped
-/// in the versioned `{v,d}` envelope of `CallbackToken`
-/// (`common/nexus/callback_token.go @ v1.31.0`): versioned + opaque, verified only by
-/// version on decode. It is **not** signed — v1.31.0's `CallbackTokenGenerator` is a
-/// zero-field struct and the source notes signing/encryption "will come later"; token
-/// integrity rests on op-fencing at resolution (`StaleNexusResolution`/
-/// `UnknownNexusOperation`), tokeira's analogue of v1.31.0's `StateMachineRef`
-/// staleness check (design.md "Requirement refinements", Req 1.5).
-///
-/// `originator_run_key` (a tokeira global handle) subsumes v1.31.0's deprecated
-/// `namespace_id`/`workflow_id`/`run_id` identity tuple and enables cross-namespace
-/// routing. `request_id` keeps wire-parity with `NexusOperationCompletion.request_id`.
-/// v1.31.0's `ref` (StateMachineRef) is intentionally not modelled: tokeira addresses
-/// the pending op directly via `(operation_id, scheduled_event_id)` and fences
-/// staleness in `apply_nexus_operation_resolved`.
-///
-/// The token version lives on the outer envelope only (matching `CallbackToken.Version`
-/// @ v1.31.0; the inner `NexusOperationCompletion` proto has no version field), so this
-/// struct carries no `version` of its own — one source of truth that cannot diverge.
+/// An opaque, versioned JSON token for an asynchronous completion. The
+/// identity lets the frontend authorize before reading a run and lets
+/// history find a reset successor after deletion. Tokens are unsigned, so
+/// the lane checks that identity again on each fenced attempt
+/// (service/frontend/nexus_completion_http_handler.go:125-212 and
+/// components/nexusoperations/completion.go:199-247 @ v1.32.0).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NexusCompletionToken {
+    /// Absent on tokens issued before namespace-based admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_id: Option<NamespaceId>,
+    /// Always paired with the namespace on newly issued tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<tokeira_types::WorkflowId>,
     /// Global handle of the originator (caller) run that owns the pending operation.
     pub originator_run_key: RunKey,
     /// tokeira's per-operation identifier (the pending op key).
@@ -836,12 +890,7 @@ pub struct NexusCompletionToken {
     pub scheduled_event_id: i64,
     /// Originating request ID (wire-parity with `NexusOperationCompletion.request_id`).
     pub request_id: String,
-    /// Caller-side operation target, carried so the inbound `/nexus/callback` handler can
-    /// wrap a failed completion in a `NexusOperationFailureInfo` (so the caller decodes a
-    /// `NexusOperationError`) without loading the run — it works off `runtime` only. Opaque
-    /// and integrity-bound: read like the rest of the token (decode + version check), never
-    /// an operator-forgeable input. `#[serde(default)]` keeps decode tolerant of tokens
-    /// minted before this field existed.
+    /// Retained for receivers that build the failure from the token.
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
@@ -906,9 +955,75 @@ impl NexusCompletionToken {
         let inner = base64::engine::general_purpose::URL_SAFE
             .decode(envelope.data.as_bytes())
             .map_err(|error| anyhow!("invalid nexus completion token data: {error}"))?;
-        serde_json::from_slice(&inner)
-            .map_err(|error| anyhow!("invalid nexus completion token payload: {error}"))
+        let token: Self = serde_json::from_slice(&inner)
+            .map_err(|error| anyhow!("invalid nexus completion token payload: {error}"))?;
+        if token.namespace_id.is_some() != token.workflow_id.is_some() {
+            bail!("incomplete Nexus callback identity");
+        }
+        Ok(token)
     }
+}
+
+// Repeat on every OCC attempt. A start committed since admission supplies its
+// own token, and an unsigned callback must never select another workflow by
+// swapping a run key, even when a closed run would trigger reset fallback
+// (components/nexusoperations/completion.go:199-222 and
+// components/nexusoperations/executors.go:944-960 @ v1.32.0).
+pub(crate) fn prepare_callback(
+    state: &tokeira_kernel::WorkflowState,
+    request: &mut NexusOperationResolvedRequest,
+) -> Result<()> {
+    let NexusResolution::CompletionReceived {
+        namespace_id,
+        workflow_id,
+        operation_token,
+        outcome,
+        ..
+    } = &mut request.resolution
+    else {
+        return Ok(());
+    };
+    if namespace_id.is_some_and(|ns| ns != state.namespace_id)
+        || workflow_id
+            .as_ref()
+            .is_some_and(|wf| wf != &state.workflow_id)
+    {
+        return Err(
+            crate::lane::KernelRejected(tokeira_kernel::Reject::UnknownNexusOperation(
+                request.operation_id.clone(),
+            ))
+            .into(),
+        );
+    }
+    if let tokeira_kernel::NexusCompletionOutcome::Failed { failure } = outcome
+        && let Some(op) = state.pending_nexus_operations.get(&request.operation_id)
+    {
+        let token = if op.started {
+            &op.operation_token
+        } else {
+            &*operation_token
+        };
+        *failure = failure_to_payload(&failure_proto::Failure {
+            message: "nexus operation completed unsuccessfully".into(),
+            failure_info: Some(
+                failure_proto::failure::FailureInfo::NexusOperationExecutionFailureInfo(
+                    failure_proto::NexusOperationFailureInfo {
+                        endpoint: op.endpoint.clone(),
+                        service: op.service.clone(),
+                        operation: op.operation.clone(),
+                        scheduled_event_id: op.scheduled_event_id,
+                        // Older SDKs still decode the deprecated operation ID.
+                        #[allow(deprecated)]
+                        operation_id: token.clone(),
+                        operation_token: token.clone(),
+                    },
+                ),
+            ),
+            cause: Some(Box::new(payload_to_failure(failure))),
+            ..Default::default()
+        });
+    }
+    Ok(())
 }
 
 /// A terminal Nexus operation completion to deliver. The `Nexus-Operation-State` header
@@ -1074,9 +1189,7 @@ pub trait NexusCompletionClient: Send + Sync {
     /// application/json`. The `url` is always a resolved `http(s)://` address — the runtime
     /// resolves `SYSTEM_CALLBACK_URL` to the configured local listener before calling.
     ///
-    /// `links` carry best-effort completion metadata and are **not essential to
-    /// resolution** (design.md §5). The publisher passes stored callback links here,
-    /// but the HTTP implementation ignores them and emits no `Nexus-Link` headers.
+    /// The receiver uses `links` only if completion precedes the start reply.
     ///
     /// Returns the delivery outcome (never an `Err` for an HTTP/transport result — those
     /// are folded into `RetryableError`/`NonRetryableError`); the outer `Err` is
@@ -1089,6 +1202,21 @@ pub trait NexusCompletionClient: Send + Sync {
         completion: NexusCompletion,
         links: &[Link],
     ) -> Result<CompletionDeliveryOutcome>;
+
+    /// Supply the backing workflow's start time for a fabricated start event.
+    /// Transports without a time header can still deliver the outcome and links.
+    async fn complete_with_start_time(
+        &self,
+        url: &str,
+        token: &str,
+        operation_token: &str,
+        completion: NexusCompletion,
+        links: &[Link],
+        _start_time: Option<OffsetDateTime>,
+    ) -> Result<CompletionDeliveryOutcome> {
+        self.complete_operation(url, token, operation_token, completion, links)
+            .await
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2498,8 +2626,42 @@ pub struct CompletionCallbackTrackingEntry {
     pub callback_index: usize,
 }
 
+// The close publisher and retry scanner are distinct publishers sharing this
+// tracker. A closed run's registration positions are immutable across attempts.
+// Each cell holds at most one reference per admitted callback. Bound the number
+// of retained runs by the same budget as one lane's loaded-run cache. Eviction
+// or a failed read only costs another reconstruction from committed events.
+type AttachmentIndex = Arc<tokio::sync::OnceCell<Vec<Option<Arc<str>>>>>;
+
+#[derive(Debug)]
+struct CallbackAttachments {
+    capacity: usize,
+    order: VecDeque<RunKey>,
+    runs: HashMap<RunKey, AttachmentIndex>,
+}
+
+impl CallbackAttachments {
+    fn index(&mut self, key: RunKey) -> AttachmentIndex {
+        if let Some(index) = self.runs.get(&key) {
+            return index.clone();
+        }
+        if self.capacity == 0 {
+            return AttachmentIndex::default();
+        }
+        if self.runs.len() == self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.runs.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.runs.entry(key).or_default().clone()
+    }
+}
+
+/// Disposable callback deadlines and attachment references shared by all publishers.
 #[derive(Clone, Debug)]
 pub struct CompletionCallbackTrackingState {
+    attachments: Arc<Mutex<CallbackAttachments>>,
     pub(crate) wake: crate::deadline_wake::DeadlineWake,
     pub(crate) inner: crate::acquisition_tracking::AcquisitionEntries<
         (RunKey, usize),
@@ -2528,8 +2690,26 @@ impl Drop for CallbackAttemptPermit {
 
 impl Default for CompletionCallbackTrackingState {
     fn default() -> Self {
+        Self::with_run_capacity(crate::LaneConfig::default().cache_max_entries)
+    }
+}
+
+impl CompletionCallbackTrackingState {
+    pub(crate) fn attachment_index(&self, key: RunKey) -> AttachmentIndex {
+        self.attachments
+            .lock()
+            .expect("callback attachment lock poisoned")
+            .index(key)
+    }
+
+    pub(crate) fn with_run_capacity(capacity: usize) -> Self {
         let wake = crate::deadline_wake::DeadlineWake::default();
         Self {
+            attachments: Arc::new(Mutex::new(CallbackAttachments {
+                capacity,
+                order: VecDeque::new(),
+                runs: HashMap::new(),
+            })),
             inner: crate::acquisition_tracking::AcquisitionEntries::with_deadlines(
                 wake.clone(),
                 callback_due_at,
@@ -2662,6 +2842,9 @@ pub struct NexusCompletionRuntimeConfig {
     /// The address `temporal://system` resolves to when a callback fires (the local
     /// `/nexus/callback` listener).
     pub system_callback_url: String,
+    /// Public frontend template for external starts. The system listener is
+    /// local to this node and cannot serve as a fallback for remote handlers.
+    pub callback_url_template: Option<String>,
     /// First retry backoff interval.
     pub retry_initial_interval: Duration,
     /// Cap on the backoff interval.
@@ -2678,6 +2861,7 @@ impl Default for NexusCompletionRuntimeConfig {
         // 1s initial / 1h max / 2.0 coefficient, unbounded attempts.
         Self {
             system_callback_url: "http://127.0.0.1:7253".to_string(),
+            callback_url_template: None,
             retry_initial_interval: Duration::seconds(1),
             retry_max_interval: Duration::hours(1),
             retry_backoff_coefficient: 2.0,
@@ -3019,12 +3203,80 @@ mod hint_tests;
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use proptest::prelude::*;
     use time::OffsetDateTime;
     use tokio::{runtime::Runtime, sync::mpsc};
     use uuid::Uuid;
 
     use super::*;
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct LegacyCompletion {
+        originator_run_key: RunKey,
+        operation_id: String,
+        scheduled_event_id: i64,
+        request_id: String,
+        #[serde(default)]
+        endpoint: String,
+        #[serde(default)]
+        service: String,
+        #[serde(default)]
+        operation: String,
+    }
+
+    #[test]
+    fn callback_token_identity_is_compatible_in_both_directions() {
+        let old = LegacyCompletion {
+            originator_run_key: RunKey::new(),
+            operation_id: "id".into(),
+            scheduled_event_id: 4,
+            request_id: "id".into(),
+            endpoint: "external".into(),
+            service: "service".into(),
+            operation: "op".into(),
+        };
+        let codec = base64::engine::general_purpose::URL_SAFE;
+        let encoded = serde_json::to_string(
+            &serde_json::json!({"v":1,"d":codec.encode(serde_json::to_vec(&old).unwrap())}),
+        )
+        .unwrap();
+        let mut token = NexusCompletionToken::decode(&encoded).unwrap();
+        assert_eq!((token.namespace_id, &token.workflow_id), (None, &None));
+        token.namespace_id = Some(NamespaceId::new());
+        token.workflow_id = Some(tokeira_types::WorkflowId("caller".into()));
+        let new = token.encode().unwrap();
+        assert_eq!(NexusCompletionToken::decode(&new).unwrap(), token);
+        let envelope: serde_json::Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(envelope["v"], 1);
+        let bytes = codec.decode(envelope["d"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<LegacyCompletion>(&bytes).unwrap(),
+            old
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_index_shares_a_recovery_pass_and_bounds_retained_runs() {
+        let tracking = CompletionCallbackTrackingState::with_run_capacity(1);
+        let key = RunKey::new();
+        let first = tracking.attachment_index(key);
+        let second = tracking.clone().attachment_index(key);
+        assert!(Arc::ptr_eq(&first, &second));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..4 {
+            tracking
+                .attachment_index(key)
+                .get_or_init(|| async {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    vec![None]
+                })
+                .await;
+            assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+        tracking.attachment_index(RunKey::new());
+        assert!(tracking.attachment_index(key).get().is_none());
+    }
 
     fn versioned_key(
         namespace_id: NamespaceId,
@@ -3647,7 +3899,7 @@ mod tests {
             retry_max_interval: Duration::ZERO,
             retry_backoff_coefficient: 2.0,
             retry_max_attempts: 0,
-            system_callback_url: "http://127.0.0.1:7253".to_string(),
+            ..Default::default()
         };
         let delay = nexus_completion_backoff(&config, 1, 7);
         assert!(

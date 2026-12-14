@@ -115,11 +115,11 @@ pub use tokeira_config::{
 pub use tokeira_storage::dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory};
 
 use tokeira_edge::{
-    Authenticator, CacheBackedRouter, CallbackResponse, EdgeInterceptors, EdgeRoutingConfig,
-    HistoryNotifyingRepository, HistoryWaitRegistry, HttpApiCatalog, HttpApiPolicy,
-    InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter, LongPollGate, NamespaceCache,
-    OperatorService, PendingQueryStore, PollerRegistry, RepositoryBackedNamespaceCache,
-    ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
+    Authenticator, CacheBackedRouter, CallbackResponse, CallbackStart, EdgeInterceptors,
+    EdgeRoutingConfig, HistoryNotifyingRepository, HistoryWaitRegistry, HttpApiCatalog,
+    HttpApiPolicy, InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter, LongPollGate,
+    NamespaceCache, OperatorService, PendingQueryStore, PollerRegistry,
+    RepositoryBackedNamespaceCache, ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
     WorkerComputeNamespaceCatalogAdapter, WorkflowExecutionDescription, WorkflowService,
     conformance::{WireCoverageLayer, WireCoverageRecorder},
     grpc::{
@@ -127,7 +127,7 @@ use tokeira_edge::{
         operator_service::OperatorServiceGrpc, resource_exhausted::ResourceExhaustedHeadersLayer,
         runtime_adapter::RuntimeAdapter, workflow_service::WorkflowServiceGrpc,
     },
-    handle_nexus_callback,
+    handle_nexus_callback_with_start,
     nexus_http::MAX_NEXUS_PAYLOAD_BYTES,
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
     run_routing_subscription,
@@ -2397,10 +2397,30 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
         completion: NexusCompletion,
         links: &[Link],
     ) -> Result<CompletionDeliveryOutcome> {
+        self.complete_with_start_time(url, token, operation_token, completion, links, None)
+            .await
+    }
+
+    async fn complete_with_start_time(
+        &self,
+        url: &str,
+        token: &str,
+        operation_token: &str,
+        completion: NexusCompletion,
+        links: &[Link],
+        start_time: Option<time::OffsetDateTime>,
+    ) -> Result<CompletionDeliveryOutcome> {
         if url != system_callback_post_url(EMBEDDED_NEXUS_CALLBACK_BASE) {
             return self
                 .http
-                .complete_operation(url, token, operation_token, completion, links)
+                .complete_with_start_time(
+                    url,
+                    token,
+                    operation_token,
+                    completion,
+                    links,
+                    start_time,
+                )
                 .await;
         }
 
@@ -2425,13 +2445,17 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
                 (body, nexus_content_type_header(Some("application/json")))
             }
         };
-        let response = handle_nexus_callback(
+        let response = handle_nexus_callback_with_start(
             runtime.as_ref(),
             Some(token),
             Some(operation_token),
             Some(state),
             &content,
             &body,
+            CallbackStart {
+                links: links.to_vec(),
+                time: start_time,
+            },
         )
         .await;
         let detail = response
@@ -4175,6 +4199,7 @@ where
         client: nexus_completion_client,
         config: NexusCompletionRuntimeConfig {
             system_callback_url: resolved_system_callback_url,
+            callback_url_template: nexus_completion_cfg.callback_url_template,
             retry_initial_interval: time::Duration::milliseconds(
                 nexus_completion_cfg.retry_initial_interval_ms as i64,
             ),
@@ -4393,7 +4418,7 @@ where
         );
         let sampler = runtime.worker_compute_queue_sampler(controller_repository.clone(), node_id);
         let provider = Arc::new(NexusWorkerComputeProvider::new(
-            nexus_registry,
+            nexus_registry.clone(),
             nexus_http_client,
             runtime.nexus_task_broker(),
         ));
@@ -4673,6 +4698,7 @@ where
             task_queue_config_store,
             Arc::new(tokeira_runtime::BatchOperationStore::default()),
         )
+        .with_nexus_registry(nexus_registry.clone())
         .with_nexus_http_waiters(nexus_http_waiters.clone())
         .with_worker_task_provenance(worker_task_provenance)
         .with_scoped_worker_sessions(ScopedWorkerSessionRegistry::default())
@@ -4713,9 +4739,14 @@ where
         );
     let outbound_grpc =
         tokeira_edge::grpc::outbound_delivery::OutboundDeliveryGrpc::new(runtime.clone(), peer);
+    // The operator service owns this handle for the lifetime of the frontend.
+    // Publishers use a weak reference to avoid a runtime/service ownership cycle.
+    let workflows = Arc::new(workflow_service.clone());
+    nexus_registry
+        .attach_system(&(workflows.clone() as Arc<dyn tokeira_runtime::SystemNexusHandler>))?;
     let operator_service = OperatorService::new(operator_api, interceptors)
         .with_nexus_endpoints(nexus_endpoint_admin)
-        .with_namespace_deletion(namespaces.clone(), Arc::new(workflow_service.clone()));
+        .with_namespace_deletion(namespaces.clone(), workflows.clone());
     if background {
         let operator = operator_service.clone();
         let cancel = background_cancel.clone();
@@ -4744,6 +4775,7 @@ where
             nexus_http_waiters,
             nexus_http_authorizer,
         )
+        .with_completion_service(workflows)
         .with_clock(clock.clone()),
     ));
     let http_api_layer = HttpApiLayer::new(
@@ -5318,18 +5350,45 @@ async fn nexus_callback_response(
         }
     };
 
-    let CallbackResponse { status, body } = handle_nexus_callback(
+    let Ok(links) = tokeira_runtime::parse_response_links(&parts.headers) else {
+        return nexus_response(StatusCode::BAD_REQUEST, None);
+    };
+    let time = match callback_start_time(&parts.headers) {
+        Ok(time) => time,
+        Err((status, message)) => return nexus_response(status, Some(message.as_bytes().to_vec())),
+    };
+    let CallbackResponse { status, body } = handle_nexus_callback_with_start(
         runtime,
         token.as_deref(),
         operation_token.as_deref(),
         state.as_deref(),
         &content,
         &body_bytes,
+        CallbackStart { links, time },
     )
     .await;
 
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     nexus_response(status, body)
+}
+
+// Reject a malformed date on the listener just as on the namespaced route
+// (common/nexus/nexusrpc/completion.go:237-242 @ v1.32.0).
+fn callback_start_time(
+    headers: &hyper::HeaderMap,
+) -> Result<Option<time::OffsetDateTime>, (StatusCode, &'static str)> {
+    let header = headers
+        .get("nexus-operation-start-time")
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "failed to parse operation start time header",
+            )
+        })?;
+    tokeira_runtime::parse_nexus_start_time(header)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
 fn nexus_response(status: StatusCode, body: Option<Vec<u8>>) -> Response<Full<Bytes>> {
@@ -6133,6 +6192,29 @@ mod tests {
     // Endpoint target/config types are referenced only by the Nexus endpoint store
     // tests below; importing them here (not at crate scope) keeps the lib build clean.
     use tokeira_runtime::{EndpointTarget, NexusEndpointConfig};
+
+    #[test]
+    fn loopback_callback_accepts_http_dates_and_rejects_invalid_start_time() {
+        let mut headers = hyper::HeaderMap::new();
+        assert_eq!(callback_start_time(&headers).unwrap(), None);
+        for value in [
+            "",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "Thursday, 01-Jan-70 00:00:00 GMT",
+            "Thu Jan  1 00:00:00 1970",
+        ] {
+            headers.insert("nexus-operation-start-time", value.parse().unwrap());
+            assert_eq!(
+                callback_start_time(&headers).unwrap(),
+                (!value.is_empty()).then_some(time::OffsetDateTime::UNIX_EPOCH)
+            );
+        }
+        headers.insert("nexus-operation-start-time", "bad date".parse().unwrap());
+        assert_eq!(
+            callback_start_time(&headers).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+    }
 
     // A completion handed over in process is read as one that crossed HTTP:
     // metadata names lower-cased and the blanks around each value trimmed.

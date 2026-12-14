@@ -58,7 +58,7 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 10.4_
 
 - [ ] 2. The reserved endpoint and endpoint-not-found answers
-  - [ ] 2.1 Replay the `v132-nexus` leaves whose cause is not yet known
+  - [x] 2.1 Replay the `v132-nexus` leaves whose cause is not yet known
     - `TestNexusAsyncOperationWithMultipleCallers`, `…AsyncCompletionBeforeStart`,
       `…AsyncFailure`, `…AsyncCompletionAfterReset`, `…ScheduleToCloseTimeout`,
       `…StartsStandaloneActivityBidirectionalLinks`,
@@ -66,35 +66,83 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       record each cause in `design.md` § Replay signatures and assign it to a
       requirement, or raise it to the integration seat.
     - _Requirements: 10.3_
-  - [ ] 2.2 Kernel sentinel `WorkflowCommand::InvalidNexusOperation`
+    - DONE. Replay signatures cover both modes, external callbacks and early completion links (Requirements 11, 12).
+  - [x] 2.2 Kernel sentinel `WorkflowCommand::InvalidNexusOperation`
     - Fails the workflow task with `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` and the
       message, and reschedules, as `InvalidSearchAttributes` does.
     - _Requirements: 4.2, 4.3, 4.6, 6.1_
-  - [ ] 2.3 Command-time checks in the edge
+    - DONE. Invalid commands reject the tentative completion through the task failure path.
+  - [x] 2.3 Command-time checks in the edge
     - System_Endpoint: header, static service and operation table, decode, SWS_Gate
-      (`UNIMPLEMENTED`, nothing proposed), request fields, request validation. Other
+      (`UNIMPLEMENTED`, no commit), request fields, request validation. Other
       endpoints: registry lookup, `endpoint "<name>" not found`. Wire
       `history.enableSignalWithStartFromWorkflow` as a conformance-only override.
     - _Requirements: 4.1–4.8, 6.1_
-  - [ ] 2.4 Run SWS_Operation in-process
+    - DONE. The edge checks reserved inputs and the live registry in command order.
+  - [x] 2.4 Run SWS_Operation in-process
     - New System_Endpoint arm in the outbound publisher: gate re-check, request
       rewrite, the runtime's signal-with-start, fenced resolution with the encoded
       response and the handler link; service errors as `startOnHistoryService` builds
       them.
     - _Requirements: 5.1–5.6_
-  - [ ] 2.5 `NOT_FOUND` "endpoint not registered" at execution time
+    - DONE. The publisher uses the shared signal-with-start path and fences caller resolution.
+  - [x] 2.5 `NOT_FOUND` "endpoint not registered" at execution time
     - Both `None` arms in `outbound/nexus.rs`, start and cancel; confirm a just-created
       endpoint is found by the HTTP path.
     - _Requirements: 6.2, 6.3, 6.4_
-  - [ ] 2.6 Classification ledger: `history.enableSignalWithStartFromWorkflow` to a
+    - DONE. Start and cancel return the handler failure. HTTP admission sees a committed create.
+  - [x] 2.6 Classification ledger: `history.enableSignalWithStartFromWorkflow` to a
     conformance-only override, `Wired`, `v132-nexus` owner; `check-temporal` clean.
     - _Requirements: 4.8_
-  - [ ] 2.7 Property tests: Property 6, Property 7, Property 8
+    - DONE. The execution gate and both template keys are wired. The configuration page matches.
+  - [x] 2.7 Property tests: Property 6, Property 7, Property 8
     - Tags: `… Property 6: system-endpoint command refusal order`, `… Property 7:
       unregistered endpoint at command time`, `… Property 8: SWS_Operation is
       idempotent across retries`
     - _Requirements: 4.1–4.7, 5.2, 5.3, 6.1_
-  - [ ] 2.8 Checkpoint: bar green; corpus `TestSignalWithStartFromWorkflowTestSuite`,
+    - DONE. Generated cases cover refusal order, endpoint membership and retry identity.
+  - [x] 2.8 Deliver external operation callbacks
+    - Expand both template keys, send the callback token and check the namespace.
+      Retry a closed run's callback against the current run under the request and
+      scheduled-event checks. Convert failed Nexus JSON completions.
+    - Property 12 tests single-pass namespace substitution. Exercise reset,
+      duplicate completions and the failure cause with in-memory requests.
+    - _Requirements: 11.1–11.4_
+    - DONE. External starts carry the configured URL and token. Tests cover the
+      production default, namespace checks, reset identity and JSON failures.
+  - [x] 2.9 Preserve handler links and early start times
+    - Keep synchronous activity links. Supply the backing workflow's start or
+      attachment reference and the activity's schedule time and link. Put the
+      handler metadata on a missing start in the terminal transition.
+    - Property 13 tests the order, timestamps and ownership of the links.
+    - _Requirements: 12.1–12.4_
+    - DONE. The publisher resolves attachments from committed history. The kernel
+      records the handler token, links and time once when completion arrives first.
+  - [x] 2.10 Configure external callback addresses
+    - Pass `policy.nexus_completion.callback_url_template` from the server to the
+      publisher. Validate expressions on load and document both Temporal keys
+      against that setting. Test override precedence and TOML round-trips.
+    - Property 14 checks repeated fields and literal text.
+    - _Requirements: 11.1, 11.5–11.7_
+    - DONE. The optional setting accepts the two namespace fields. Configuration
+      errors identify the field and the expression. Both overrides take precedence.
+  - [x] 2.11 Retry external starts without a callback address
+    - Fail before dispatch, warn once and let the outbound driver delay retries.
+      Check the request and token with a template and the worker and system routes
+      without one.
+    - _Requirements: 11.1, 11.2, 11.8–11.10_
+    - DONE. A paused clock verifies increasing retry delays, unchanged operation
+      state, no requests and no Nexus outbound metrics.
+  - [x] 2.12 Preserve command order and system service failure semantics
+    - _Requirements: 4.5, 4.9–4.11, 5.4, 5.7–5.8_
+    - DONE. Tests cover stale tasks, earlier commands, payload limits, both JSON
+      encodings, cron timing, retryable service codes and terminal failures.
+  - [x] 2.13 Authorize callbacks before run access and recover attachment links
+    - _Requirements: 11.3–11.4, 11.11–11.14, 12.2–12.6_
+    - DONE. Tests cover tokens with and without identity, deleted
+      originals, denied reads, operation-token limits, concurrent starts, HTTP
+      dates, JSON field presence and retry reads for buffered attachments.
+  - [ ] 2.14 Checkpoint: bar green; corpus `TestSignalWithStartFromWorkflowTestSuite`,
     the signal-with-start leaves of `TestLinksTestSuite`, and
     `TestNexusWorkflowTestSuiteHSM` and `TestNexusWorkflowTestSuiteCHASM` (minus their
     Registry_Skips) clean three times; Ledger rows updated.
@@ -124,11 +172,19 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       accepted update, hold on a sent one, flush after acceptance, dedupe by request
       id; register nothing. Edge: serialize the field.
     - _Requirements: 9.1–9.5_
-  - [ ] 3.5 Property tests: Property 9, Property 10, Property 11
+  - [ ] 3.5 Preserve the handler cause on canceled Nexus completions
+    - Store the converted failure on `NexusOperationCanceled` in the shared
+      history envelope for new fields on existing events
+      (`.kiro/specs/temporal-v1.32-compatibility/design.md`, Stored history
+      across the delta specs, rule 2). Verify a nested cause and a legacy
+      application failure normalized to cancellation after history reload
+      (`components/nexusoperations/completion.go:89-114 @ v1.32.0`).
+    - _Requirements: 11.4_
+  - [ ] 3.6 Property tests: Property 9, Property 10, Property 11
     - Tags: `… Property 9: standalone refusal`, `… Property 10: error counter pairs
       with request counter`, `… Property 11: update-callback attachment events`
     - _Requirements: 7.1, 7.3, 8.1, 9.1–9.5_
-  - [ ] 3.6 Checkpoint: bar green; corpus `TestNexusApiTestSuiteWithLegacyErrorPaths`,
+  - [ ] 3.7 Checkpoint: bar green; corpus `TestNexusApiTestSuiteWithLegacyErrorPaths`,
     `TestNexusApiTestSuiteWithTemporalFailures`, `TestNexusAPIValidationTestSuite` and
     `TestNexusEndpointsOperatorSuite` clean three times; Ledger rows updated.
     - _Requirements: 10.4_
@@ -169,7 +225,7 @@ runs after `v132-lifecycle-fidelity`'s update `request_id` precondition has land
   each checkpoint measures only the leaves its group owns.
 - Task 2.3 decodes the System_Endpoint input with the proto-first payload rule of the
   concurrent payload change, so it lands after that change.
-- The signal-with-start leaves of `TestLinksTestSuite` in checkpoint 2.8 also need
+- The signal-with-start leaves of `TestLinksTestSuite` in checkpoint 2.14 also need
   `v132-lifecycle-fidelity`'s signal backlinks; they come out clean only after both.
 - No task changes a table, a column or a migration. Task 3.4 appends an event kind,
   which leaves the history-batch envelope unchanged, and adds a state-extension section (`design.md`

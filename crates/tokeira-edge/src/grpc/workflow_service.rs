@@ -1367,11 +1367,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         let mut request = request.into_inner();
         translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
-        let edge_req = translate::respond_completed_request_to_edge_with_identities(
-            request,
-            self.inner.identities().as_ref(),
-        )
-        .map_err(proto_conversion_status)?;
+        let refusal = self
+            .inner
+            .nexus_command_refusal(&reply, &request.commands)
+            .await?;
+        let edge_req =
+            translate::translate_completion(request, self.inner.identities().as_ref(), refusal)
+                .map_err(proto_conversion_status)?;
         debug!(
             num_commands = edge_req.commands.len(),
             num_query_results = edge_req.query_results.len(),

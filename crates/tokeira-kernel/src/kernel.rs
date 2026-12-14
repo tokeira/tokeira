@@ -3366,30 +3366,36 @@ impl BasicKernel {
             }
             NexusResolution::CompletionReceived {
                 operation_token,
+                start_links,
+                start_time,
                 outcome,
+                ..
             } => {
                 // A backing workflow can close before its StartOperation response is
                 // committed. Temporal records the missing Started event and the terminal
                 // event under one write access so an SDK never observes a terminal Nexus
                 // operation without first learning its token
-                // (`fabricateStartedEventIfMissing` + `CompletionHandler`,
-                // components/nexusoperations/completion.go @ v1.31.0).
+                // (components/nexusoperations/completion.go:138-163,211-223 @ v1.32.0).
                 if !pending.started {
-                    builder.append_external(HistoryEventKind::NexusOperationStarted {
-                        operation_id: pending.operation_id.clone(),
-                        scheduled_event_id: pending.scheduled_event_id,
-                        operation_token: operation_token.clone(),
-                        links: Vec::new(),
-                    });
+                    builder.append_external_at(
+                        start_time.unwrap_or(builder.now),
+                        HistoryEventKind::NexusOperationStarted {
+                            operation_id: pending.operation_id.clone(),
+                            scheduled_event_id: pending.scheduled_event_id,
+                            operation_token: operation_token.clone(),
+                            links: start_links,
+                        },
+                    );
                 }
 
                 match outcome {
-                    NexusCompletionOutcome::Succeeded { result, links } => {
+                    NexusCompletionOutcome::Succeeded { result } => {
                         builder.append_external(HistoryEventKind::NexusOperationCompleted {
                             operation_id: pending.operation_id.clone(),
                             scheduled_event_id: pending.scheduled_event_id,
                             result,
-                            links,
+                            // Callback links belong only to a missing start.
+                            links: Vec::new(),
                         });
                     }
                     NexusCompletionOutcome::Failed { failure } => {
@@ -6145,6 +6151,29 @@ fn apply_workflow_command(
             cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
             message: Some("nested continue-as-new timing envelope".to_owned()),
         }),
+        WorkflowCommand::InvalidNexusOperation { refusal } => {
+            let message = match refusal {
+                crate::NexusCommandRefusal::Disabled(message) => {
+                    return Err(Reject::NexusOperationDisabled(message));
+                }
+                crate::NexusCommandRefusal::Attributes(message) => message,
+                crate::NexusCommandRefusal::Header(message) => {
+                    // Only ordinary headers follow the input limit. A system header
+                    // fails before decoding (components/nexusoperations/workflow/commands.go:55-62,154-181 @ v1.32.0).
+                    reject_if_over_limit(
+                        sizes.and_then(|sizes| sizes.payload),
+                        limits.blob_size_limit,
+                        WorkflowTaskFailedCause::BadScheduleNexusOperationAttributes,
+                        "ScheduleNexusOperationCommandAttributes.Input exceeds size limit",
+                    )?;
+                    message
+                }
+            };
+            Err(Reject::InvalidCommandAttributes {
+                cause: WorkflowTaskFailedCause::BadScheduleNexusOperationAttributes,
+                message: Some(message),
+            })
+        }
         WorkflowCommand::InvalidSearchAttributes { message } => {
             Err(Reject::InvalidCommandAttributes {
                 cause: WorkflowTaskFailedCause::BadSearchAttributes,
@@ -6982,7 +7011,13 @@ fn apply_workflow_command(
                 workflow_task_completed_event_id,
                 operation_id: operation_id.clone(),
                 endpoint: endpoint.clone(),
-                endpoint_id: endpoint.clone(),
+                // No registry record exists for the reserved endpoint
+                // (components/nexusoperations/workflow/commands.go:53-55,107 @ v1.32.0).
+                endpoint_id: if endpoint == crate::limits::SYSTEM_NEXUS_ENDPOINT {
+                    String::new()
+                } else {
+                    endpoint.clone()
+                },
                 service: service.clone(),
                 operation: operation.clone(),
                 input: input.clone(),
@@ -9724,6 +9759,10 @@ fn activity_id_not_started_details() -> Payloads {
 /// codes or internal retry decisions.
 #[derive(Debug, Error, PartialEq)]
 pub enum Reject {
+    /// A disabled operation refuses the RPC without failing the task.
+    #[error("{0}")]
+    NexusOperationDisabled(String),
+
     /// A worker acknowledged cancellation without a durable cancellation request.
     #[error("unable to mark activity as canceled without activity being request canceled first")]
     ActivityCancelNotRequested,

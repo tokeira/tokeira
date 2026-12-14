@@ -460,6 +460,12 @@ impl From<anyhow::Error> for EdgeError {
             };
         }
         if let Some(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::NexusOperationDisabled(message),
+        )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::Unimplemented(message.clone());
+        }
+        if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::ForcedWorkflowTaskWhilePaused,
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
         {

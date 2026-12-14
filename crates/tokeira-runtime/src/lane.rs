@@ -2247,8 +2247,13 @@ fn apply_attempt<K: Kernel>(
     run_key: RunKey,
     transition_span: &tracing::Span,
 ) -> Result<Box<tokeira_kernel::Transition>> {
-    let (loaded, attempt_command) =
+    let (loaded, mut attempt_command) =
         reconcile_held_updates(loaded, command.clone(), update_registry, run_key);
+    if let (LoadedRun::Existing(state), Command::NexusOperationResolved(request)) =
+        (&loaded, &mut attempt_command)
+    {
+        crate::nexus::prepare_callback(state, request)?;
+    }
     transition_span.in_scope(|| {
         kernel
             .apply(loaded, attempt_command)

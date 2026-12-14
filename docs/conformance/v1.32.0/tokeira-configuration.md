@@ -1,5 +1,24 @@
 # Tokeira configuration for the Temporal v1.32.0 target
 
+## External Nexus operations
+
+Set `policy.nexus_completion.callback_url_template` to a frontend address the
+external handler can reach. Without it, all external starts wait for configuration,
+including synchronous calls. The publisher retries with backoff until the operation
+can start, times out or is cancelled. Worker and system endpoints use
+`temporal://system` independently of this setting.
+
+```toml
+[policy.nexus_completion]
+callback_url_template = "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback"
+```
+
+For namespace `demo`, the example sends
+`https://frontend.example/namespaces/demo/nexus/callback`. Only `{{.NamespaceName}}`
+and `{{.NamespaceID}}` expand. An unknown or unfinished expression prevents
+startup. Restart the server after setting the template. Both
+[Temporal callback settings](temporal-configuration.md) map to this field.
+
 ## Visibility queries
 
 Temporal server v1.32.0 defaults `system.visibilityEnableUnifiedQueryConverter` to

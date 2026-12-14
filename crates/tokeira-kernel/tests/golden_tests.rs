@@ -9024,6 +9024,12 @@ fn nexus_operation_resolved_completed() {
 #[test]
 fn nexus_completion_before_start_records_token_before_empty_result() {
     let state = with_pending_nexus_operation(make_open_state(), "op-1");
+    let link = tokeira_kernel::Link::Activity {
+        namespace: "default".into(),
+        activity_id: "charge".into(),
+        run_id: "activity-run".into(),
+    };
+    let started = now() - time::Duration::seconds(2);
     let transition = kernel()
         .apply(
             LoadedRun::Existing(state),
@@ -9032,10 +9038,13 @@ fn nexus_completion_before_start_records_token_before_empty_result() {
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
+                    namespace_id: None,
+                    workflow_id: None,
+                    start_links: vec![link.clone()],
+                    start_time: Some(started),
                     operation_token: "worker-operation-token".into(),
                     outcome: NexusCompletionOutcome::Succeeded {
                         result: Payloads::default(),
-                        links: Vec::new(),
                     },
                 },
                 now: now(),
@@ -9044,21 +9053,22 @@ fn nexus_completion_before_start_records_token_before_empty_result() {
         .unwrap();
 
     assert_eq!(transition.history_events.len(), 3);
+    assert_eq!(transition.history_events[0].happened_at, started);
     assert!(matches!(
         &transition.history_events[0].kind,
         HistoryEventKind::NexusOperationStarted {
             scheduled_event_id: 12,
-            operation_token,
+            operation_token, links,
             ..
-        } if operation_token == "worker-operation-token"
+        } if operation_token == "worker-operation-token" && links == &[link]
     ));
     assert!(matches!(
         &transition.history_events[1].kind,
         HistoryEventKind::NexusOperationCompleted {
             scheduled_event_id: 12,
-            result,
+            result, links,
             ..
-        } if result.0.is_empty()
+        } if result.0.is_empty() && links.is_empty()
     ));
     assert!(matches!(
         transition.history_events[2].kind,
@@ -9088,10 +9098,13 @@ fn nexus_completion_after_start_does_not_duplicate_started_event() {
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
+                    namespace_id: None,
+                    workflow_id: None,
+                    start_links: Vec::new(),
+                    start_time: None,
                     operation_token: "worker-operation-token".into(),
                     outcome: NexusCompletionOutcome::Succeeded {
                         result: Payloads::default(),
-                        links: Vec::new(),
                     },
                 },
                 now: now(),

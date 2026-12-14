@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus callbacks check authorization before reading a workflow and can reach the current run after reset even when the original run has been deleted.
+time: 2026-12-14T12:41:09+00:00
+custom:
+    Slice: efd601e7-2227-4c99-a466-1e097f9d6291

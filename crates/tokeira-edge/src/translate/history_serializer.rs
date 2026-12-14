@@ -1777,7 +1777,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         ),
         HistoryEventKind::NexusOperationScheduled {
             workflow_task_completed_event_id,
-            operation_id: _,
+            operation_id,
             endpoint,
             endpoint_id,
             service,
@@ -1789,6 +1789,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             start_to_close_timeout,
         } => Attributes::NexusOperationScheduledEventAttributes(
             history::NexusOperationScheduledEventAttributes {
+                // This same ID must identify every retry and the signal's
+                // request reference (components/nexusoperations/workflow/commands.go:220-234 @ v1.32.0).
+                request_id: operation_id.clone(),
                 endpoint: endpoint.clone(),
                 endpoint_id: endpoint_id.clone(),
                 service: service.clone(),

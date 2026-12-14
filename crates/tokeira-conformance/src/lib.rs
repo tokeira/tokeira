@@ -394,6 +394,21 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     KeySpec {
+        key: "history.enableSignalWithStartFromWorkflow",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "component.nexusoperations.callback.endpoint.template",
+        value_type: ValueType::Text,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "nexusoperation.callback.endpoint.template",
+        value_type: ValueType::Text,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
         key: "callback.maxPerExecution",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
@@ -820,6 +835,12 @@ mod tests {
         }
         for (key, value_type) in [
             ("callback.allowedAddresses", ValueType::Json),
+            ("history.enableSignalWithStartFromWorkflow", ValueType::Bool),
+            (
+                "component.nexusoperations.callback.endpoint.template",
+                ValueType::Text,
+            ),
+            ("nexusoperation.callback.endpoint.template", ValueType::Text),
             ("callback.maxPerExecution", ValueType::Int),
         ] {
             let spec = classification(key).expect("callback override classified");

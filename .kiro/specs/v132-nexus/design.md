@@ -6,18 +6,19 @@ This spec brings Tokeira's completion callbacks and workflow-scheduled Nexus ope
 answers Temporal server `1.32.0` gives. Most of the work is at the compatibility edge
 (callback admission, command-time Nexus checks, the standalone refusals, one metric)
 and in the runtime's outbound Nexus publisher (the callback URL a worker handler
-receives, the reserved endpoint, the not-found failures). Two changes reach the kernel:
-a command sentinel that carries an edge-side Nexus refusal into the workflow-task
-failure, and a new event kind, appended last, that records an update-callback
-attachment and is served as a `WORKFLOW_EXECUTION_OPTIONS_UPDATED` event. Both are pure data; neither adds I/O to the kernel.
+receives, the reserved endpoint, the not-found failures). The kernel checks command refusals in task order and takes the start metadata for an early
+completion from the completion command. A distinct event kind records an update
+callback attachment and is served as a `WORKFLOW_EXECUTION_OPTIONS_UPDATED` event.
+These transitions use only their inputs and run state.
 
 ## Dependencies and Non-Goals
 
 ### Owning relationships
 
-- The umbrella spec owns the pins, the fork branch and the Ledger. This spec adds three
+- The umbrella spec owns the pins, the fork branch and the Ledger. This spec adds five
   Conformance_Override keys (`callback.allowedAddresses`, `callback.maxPerExecution`,
-  `history.enableSignalWithStartFromWorkflow`) to the classification ledger and retires
+  `history.enableSignalWithStartFromWorkflow`, `component.nexusoperations.callback.endpoint.template`,
+  `nexusoperation.callback.endpoint.template`) to the classification ledger and retires
   two (`component.callbacks.allowedAddresses`, `system.maxCallbacksPerWorkflow` as a
   start cap).
 - `kernel-nexus-operations`, `runtime-nexus-dispatch`, `runtime-nexus-http-client`
@@ -26,7 +27,7 @@ attachment and is served as a `WORKFLOW_EXECUTION_OPTIONS_UPDATED` event. Both a
 - `v132-lifecycle-fidelity` owns update admission, the `request_id` precondition, response links and signal
   request ids. This spec consumes them: SWS_Operation reuses `v132-lifecycle-fidelity`'s signal-with-start path, and
   update-callback attachment runs after `v132-lifecycle-fidelity`'s precondition.
-- The concurrent payload change owns Nexus content types, payload metadata and headers.
+- The external transport uses the shared payload metadata and content type mapping.
 
 ### Non-goals
 
@@ -46,7 +47,7 @@ below keeps the observable answer and says how.
 | `1.32.0` mechanism | Tokeira mechanism | Same answer because |
 |---|---|---|
 | The frontend's `callback.Validator` checks callbacks before history is called (`service/frontend/workflow_handler.go:682-686 @ v1.32.0`) | `validate_completion_callbacks` in the edge's request translation (`crates/tokeira-edge/src/grpc/translate.rs:524-537`) | Both run before any transition is proposed and refuse with the same status and text |
-| The history service's command handler looks up the endpoint registry while it handles `ScheduleNexusOperation` (`components/nexusoperations/workflow/commands.go:53-109 @ v1.32.0`) | The edge resolves each command's endpoint before it proposes the workflow-task completion, and replaces a refused command with the sentinel `WorkflowCommand::InvalidNexusOperation`; the kernel turns the sentinel into the workflow-task failure | The kernel stays pure (§2), and the failure is authored atomically with the workflow-task reschedule, exactly as `InvalidSearchAttributes` and `InvalidDuration` already do (`crates/tokeira-kernel/src/command.rs:2478-2493`) |
+| The history service's command handler looks up the endpoint registry while it handles `ScheduleNexusOperation` (`components/nexusoperations/workflow/commands.go:53-109 @ v1.32.0`) | The edge resolves each command's endpoint before it proposes the workflow-task completion, and replaces a refused command with the sentinel `WorkflowCommand::InvalidNexusOperation`; the kernel checks the sentinel after the task token and earlier commands | The kernel stays pure (§2), and the failure is authored atomically with the workflow-task reschedule, exactly as `InvalidSearchAttributes` and `InvalidDuration` already do (`crates/tokeira-kernel/src/command.rs:2478-2493`) |
 | The system endpoint's operations run in the history service through `StartNexusOperation` (`components/nexusoperations/executors.go:1112`; `service/history/handler.go:2543 @ v1.32.0`) | The runtime's outbound Nexus publisher runs SWS_Operation in-process through the same signal-with-start path the edge's `SignalWithStartWorkflowExecution` uses, then resolves the caller's operation with `Command::NexusOperationResolved` | History is authority (§3): the target's signal-with-start is one transition on the target run, the caller's resolution one transition on the caller run; the operation's request id makes the first idempotent, so a crash between the two retries to the same answer |
 | A CHASM callback component chooses internal or outbound delivery by URL (`chasm/lib/callback/component.go:96-110`; `chasm/lib/callback/request.go:105-118 @ v1.32.0`) | The runtime's callback firing already resolves System_Callback_URL to the local completion listener (`crates/tokeira-runtime/src/publisher.rs:117`) | Delivery is chosen by the URL alone in both |
 | Callbacks for a sent update wait in memory on the update object until acceptance (`service/history/workflow/update/update.go:411-433 @ v1.32.0`) | They wait in the run's durable `PendingUpdate` state | Same events in the same order; Tokeira's hold also survives a reload, which `1.32.0`'s in-memory hold does not promise. No corpus test observes the difference |
@@ -77,8 +78,8 @@ flowchart LR
 
 ### Where the design touches §2, §3 and storage
 
-- **Kernel purity (§2).** The kernel gains one command variant carrying a message
-  string, one field on an event kind and one list on `PendingUpdate`. The
+- **Kernel purity (§2).** The kernel gains one command variant carrying a refusal
+  reason, one field on an event kind and one list on `PendingUpdate`. The
   endpoint registry and the SWS gate are read only by the edge and the runtime.
 - **History is authority (§3).** Every new outcome is a kernel transition: the
   workflow-task failure, the caller's `NexusOperationCompleted` or `NexusOperationFailed`,
@@ -148,6 +149,120 @@ listener, which uses the token to identify the caller's scheduled operation. A
 `source` header cannot redirect delivery
 (`chasm/lib/callback/config.go:41-48` and `chasm/lib/callback/request.go:116-122 @ v1.32.0`).
 
+### External completions and handler links (Requirements 11, 12)
+
+External starts need a callback address reachable by the handler, even for
+synchronous operations. Set `policy.nexus_completion.callback_url_template` to
+`https://frontend/namespaces/{{.NamespaceName}}/nexus/callback` and namespace
+`demo` gets `https://frontend/namespaces/demo/nexus/callback`. The engine passes
+the optional string from `NexusCompletionConfig` to `NexusCompletionRuntimeConfig`.
+The local `system_callback_url` is never a default for remote handlers. Worker
+and system endpoints keep their system route
+(`components/nexusoperations/executors.go:124-141`,
+`chasm/lib/nexusoperation/task_handler_helpers.go:326-343 @ v1.32.0`).
+
+The publisher selects one template. A conformance build checks
+`nexusoperation.callback.endpoint.template` and then
+`component.nexusoperations.callback.endpoint.template` before the server setting.
+Production uses the server setting alone. Omission and explicit `"unset"` mean
+no address. Temporal's workflow executor checks the string `"unset"`, and its
+CHASM executor uses a parsed template with a nil default and converts `"unset"`
+to nil (`components/nexusoperations/config.go:114-120`,
+`components/nexusoperations/executors.go:143-159`,
+`chasm/lib/nexusoperation/config.go:161-178`,
+`chasm/lib/nexusoperation/task_handler_base.go:89-102 @ v1.32.0`).
+
+Tokeira accepts only `{{.NamespaceName}}` and `{{.NamespaceID}}`, allowing
+whitespace around a field. These are the two inputs Temporal supplies to its
+Go template. Restricting expressions keeps the publisher free of a template
+interpreter and lets the server diagnose invalid configuration at startup.
+For example, `{{.Cluster}}` or an unfinished `{{.NamespaceID` makes loading fail
+with the field path and expression. Each substitution is literal, so a name
+containing `{{.NamespaceID}}` stays intact. The request carries the URL in the
+`callback` query and the token in `Nexus-Callback-Temporal-Callback-Token`
+(`components/nexusoperations/executors.go:258-265`,
+`common/nexus/nexusrpc/client.go:260-279 @ v1.32.0`).
+
+Without a template, each invocation fails before the request. The publisher
+warns once per attempt with the setting and the address to supply. Returning an
+error to the outbound driver leaves the scheduled operation, attempt count and
+failure unchanged and emits no Nexus request or latency metric. The driver
+delays rediscovery for two seconds, then four, doubling up to 64 seconds.
+Cancellation and timeouts still apply. This follows the internal error before
+dispatch and delayed rescheduling in `components/nexusoperations/executors.go:143-146,194-197`,
+`chasm/lib/nexusoperation/operation_tasks.go:105-108` and
+`service/history/queues/executable.go:532-537,724-739,813-834 @ v1.32.0`.
+
+Tokeira keeps retrying a pending start through its existing delivery mechanism.
+Temporal disables immediate dead-lettering of internal errors by default. Its
+separate limit for unexpected errors can send a task to the dead-letter queue
+after 70 failures (`common/dynamicconfig/constants.go:2860-2875`,
+`service/history/queues/executable.go:574-582,613-623 @ v1.32.0`).
+Tokeira reconstructs delivery from the committed operation. A queue cutoff
+would either disappear on recovery or need a durable marker for a configuration
+error that never reached the handler.
+
+The frontend authorizes a completion before reading a run. For example, a POST
+to `/namespaces/demo/nexus/callback` with a token for `payments` gives HTTP 400
+even if `demo` does not exist. The frontend decodes the token, resolves the
+namespace by ID (HTTP 404 if unknown), compares the URL name, checks authorization
+and rejects operation tokens over 4096 bytes with HTTP 400. Only then does it
+submit the completion (`service/frontend/nexus_completion_http_handler.go:125-212`
+and `components/nexusoperations/config.go:61-66 @ v1.32.0`).
+
+The versioned JSON token carries the caller's namespace ID and workflow ID.
+Receivers that do not recognize these fields ignore them. They are optional
+on decode so an outstanding callback can still complete during an upgrade.
+For a token without identity the URL supplies the namespace to authorize before
+any run read. Each commit attempt checks the authorized identity against the
+loaded run. A closed run can redirect to the current run after reset. A deleted
+original can do so only with both IDs in the token, because the run key alone
+cannot identify the current workflow. The kernel checks the request and
+scheduled event on the destination. A mismatch or a missing operation gives
+HTTP 404 (`components/nexusoperations/completion.go:199-247 @ v1.32.0`).
+
+Both routes accept an absent or empty start time. They parse a nonempty value
+as IMF-fixdate, RFC 850 or asctime and reject a malformed date with HTTP 400
+(`common/nexus/nexusrpc/completion.go:237-242 @ v1.32.0` and Go 1.26.8
+`net/http/header.go:120-137`).
+
+A failed completion preserves the handler's error. For example, a failed
+`nexus.OperationError` becomes a non-retryable application failure of type
+`OperationError` inside the operation failure. Only an explicit `unwrap-error`
+marker removes a transport wrapper. Handler errors keep the retry override and
+encoded attributes. Temporal failure details restore the outer message and stack
+trace. The lane wraps the cause with the operation token in the fenced state,
+using the supplied token only when the callback wins the start race. An empty
+metadata object selects `NexusFailure` without details. Explicit `"details":null`
+selects the same type and retains the null. Unrecognized metadata and details
+travel in a `json/plain` payload
+(`common/nexus/nexusrpc/api.go:283-306`, `common/nexus/failure.go:192-316`,
+`service/frontend/nexus_completion_http_handler.go:377-389 @ v1.32.0`).
+
+The external start carries the caller's scheduled-event link. Workflow and activity
+links from the reply survive transport. A backing workflow's callback links to
+its start or to the request that attached the callback. If a completion arrives
+first, its links and start time belong on the synthesized start event only. These
+inputs travel on the completion command without changing stored layouts
+(`common/nexus/links.go:16-45`, `service/history/workflow/mutable_state_impl.go:881-912`,
+`components/nexusoperations/completion.go:138-163 @ v1.32.0`).
+
+The callback list preserves attachment order. For example, if one caller starts
+the workflow and another attaches a callback with request ID `r`, the first link
+names event 1 and the second names the options update for `r`. The publisher uses
+the positions in committed options updates, including updates flushed from a
+workflow task's buffer. Identical callback URLs alone cannot distinguish the two.
+The close publisher and retry scanner share a volatile index by run key and
+callback position. They reconstruct it once from committed attachment counts,
+including requests that attach zero or multiple callbacks. Each run has at most
+one reference per registered callback. The index retains at most one lane's
+configured run capacity. Eviction and restart require another reconstruction,
+with no stored association. If the namespace resolver or name is absent, the
+publisher sends no link because the registration links identify the caller.
+An activity supplies its own link and schedule time. The HTTP start-time header
+has second precision (`chasm/lib/activity/activity.go:532-543` and
+`common/nexus/nexusrpc/completion.go:166-177 @ v1.32.0`).
+
 ### Command-time Nexus checks (Requirements 4, 6.1)
 
 In the edge's workflow-task translation, for each `ScheduleNexusOperation` command, in
@@ -159,52 +274,91 @@ order, before the command is handed to the kernel:
      `temporal.api.workflowservice.v1.WorkflowService` / `SignalWithStartWorkflowExecution`;
      a miss → sentinel `service "<s>" not found` or `operation "<o>" not found`;
    - decode the input as `SignalWithStartWorkflowExecutionRequest` with the proto-first
-     payload rule the concurrent payload change defines; failure → sentinel
+     converter selected by payload encoding. Binary protobuf uses the vendored
+     message. `json/protobuf` accepts protobuf JSON field names and proto names.
+     `json/plain` uses the Go struct tags. For example, `workflow_id` sets the ID
+     in either encoding, while `workflowId` sets it only in protobuf JSON
+     (`workflowservice/v1/request_response.pb.go:4276-4280` in API v1.63.5 and
+     `converter/json_payload_converter.go:29-30` in SDK v1.44.0).
+     A null request reaches the gate
+     before the nil check (`common/sdk/converter.go:11-17`,
+     `chasm/nexus_operation_processor.go:81-87`,
+     `chasm/lib/workflow/nexus_service.go:79-86 @ v1.32.0`). A decode failure gives
      `failed to decode input payload: <error>`;
-   - SWS_Gate off → return `UNIMPLEMENTED "SignalWithStart operation is disabled"`
-     from the RPC; nothing is proposed;
+   - SWS_Gate off → preserve the disabled refusal at the command's position.
    - SWS_Gate on → the checks of Requirement 4.6, then the edge's existing
      signal-with-start request validation; failure → sentinel with that message.
 2. Any other endpoint: look it up in the namespace's endpoint store; a miss → sentinel
    `endpoint "<name>" not found`.
 
-The sentinel is `WorkflowCommand::InvalidNexusOperation { message: String }`. The kernel
-handles it like `InvalidSearchAttributes`: it fails the workflow task with cause
-`BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` and the message, and reschedules. Commands
-after the refused one in the same completion are not applied, as with every other
-invalid command. The remaining schedule checks stay in the kernel's schedule arm.
+`WorkflowCommand::InvalidNexusOperation` carries the kind of refusal and the
+message. The kernel checks the task token and earlier commands first. A disabled
+operation returns `UNIMPLEMENTED` without a commit. For ordinary endpoints
+the kernel checks the measured input before applying a header refusal, so an
+oversized input terminates the workflow. Other attribute errors reject the
+tentative completion as for `InvalidSearchAttributes`
+(`service/history/api/respondworkflowtaskcompleted/api.go:203-211,442`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185`
+and `components/nexusoperations/workflow/commands.go:154-181 @ v1.32.0`). The runtime
+commits the failure and retry under the task fence. No command from the rejected
+completion takes effect. The ordinary retry can be transient, with only the failure
+in history and a pending retry in state. Buffered events force a real schedule
+(`service/history/workflow/workflow_task_state_machine.go:320-335 @ v1.32.0`).
+The edge checks lengths, timeouts and headers after lookup. The kernel enforces
+the pending operation limit against authoritative state.
 
 ### SWS_Operation execution (Requirement 5)
 
 In `outbound/nexus.rs`, before the endpoint registry is consulted, an operation whose
-endpoint is System_Endpoint takes a new arm:
+endpoint is System_Endpoint calls the shared workflow service in process:
 
 1. Re-read SWS_Gate; off → resolve the operation failed with the refusal text.
 2. Decode the scheduled input, set `namespace` to the caller's, `request_id` to the
    operation's request id and `links` to the caller's scheduled-event link.
 3. Call the runtime's signal-with-start (the path behind the edge's
    `SignalWithStartWorkflowExecution`), which commits on the target run.
+   Direct history execution skips frontend cron validation. A malformed schedule
+   gives no start delay and a valid one gives the next scheduled time
+   (`chasm/lib/workflow/nexus_service.go:39-42`, `common/util.go:576` and
+   `common/backoff/cron.go:33-41,67-72 @ v1.32.0`).
 4. Success → `NexusOperationResolved` with a completed resolution whose result encodes
    the `SignalWithStartWorkflowExecutionResponse` (`run_id`, `started`, `signal_link`)
    and whose handler link names the target's signal event.
-5. A service error → `NexusOperationResolved` with the failure `startOnHistoryService`
-   builds from that error; the replay task pins each text the corpus asserts.
+5. A retryable service error records `AttemptFailed` with the server failure,
+   incremented attempt count and next time from the operation retry policy.
+   Canceled, Unknown, Unavailable, DeadlineExceeded, ResourceExhausted, Aborted
+   and Internal retry. Other codes and retries at or past schedule-to-close
+   produce a terminal failure (`common/util.go:766-790` and
+   `components/nexusoperations/executors.go:530-575,1050-1061 @ v1.32.0`).
+   For example, disabling the operation after admission gives
+   the non-retryable server failure `Unimplemented: SignalWithStart operation is disabled`
+   (`components/nexusoperations/executors.go:1026-1028,1050-1060 @ v1.32.0`).
+
+A target owned by another node gives `RemoteRouteUnsupported`, mapped to
+Unavailable. Each attempt is recorded and retried with backoff subject to the
+operation timeouts. Temporal routes the request to the target shard
+(`components/nexusoperations/executors.go:1129-1144 @ v1.32.0`). Tokeira requires
+local ownership because the internal delivery service has no authenticated
+system start operation. The public RPC would change authorization and the
+proposed run ID used for replay.
 
 The outbound publisher already holds an `Attempt` and an owner lease for the caller run,
 so step 4 or 5 is fenced like every other resolution. If the process dies after step 3,
 the retry repeats step 3 with the same request id, the target run answers from its
-request-id record without a second signal, and step 4 writes the same result.
+request-id record without a second signal, and step 4 writes the same result. Using
+the operation UUID as the proposed target run ID also preserves `started` on a
+retry. The shared service is held weakly so the registry cannot keep its own
+runtime alive.
 
 ### Endpoint-not-found at execution time (Requirement 6.2, 6.3)
 
-The two `None` arms in `outbound/nexus.rs` (`:308-321`, `:363-371`) build a
+The two `None` arms in `outbound/nexus.rs` build a
 non-retryable `NOT_FOUND` handler failure `"endpoint not registered"` through the same
-failure builder the HTTP client uses for a handler error, in place of the
-`ApplicationFailure`. The cancel arm checks for System_Endpoint before it consults the
+failure builder the HTTP client uses for a handler error. The cancel arm checks for System_Endpoint before it consults the
 registry. The registry reads its store on every call
 (`crates/tokeira-runtime/src/nexus.rs:632-661`), so a just-created endpoint is found
 (Requirement 6.4); the edge's HTTP path resolves through the live endpoint store
-(`edge-nexus-http-dispatch` Requirement 2.4), and the replay task confirms it.
+(`edge-nexus-http-dispatch` Requirement 2.4).
 
 ### Standalone refusals (Requirement 7)
 
@@ -246,16 +400,15 @@ op is produced.
 
 | Type | Change | Wire counterpart |
 |---|---|---|
-| `tokeira_kernel::WorkflowCommand` | `+ InvalidNexusOperation { message: String }` | `WorkflowTaskFailedEventAttributes` with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` |
+| `tokeira_kernel::WorkflowCommand` | `InvalidNexusOperation { refusal: NexusCommandRefusal }` | `WorkflowTaskFailedEventAttributes` with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` |
 | `HistoryEventKind::WorkflowUpdateCallbacksAttached` | new variant, appended last: `{ workflow_update_options: Vec<WorkflowUpdateOptionsUpdate> }`; the envelope version does not change; the serializer writes it as event type `WORKFLOW_EXECUTION_OPTIONS_UPDATED` with only field 8 set | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) |
 | `WorkflowUpdateOptionsUpdate` (kernel) | new: `update_id`, `attached_request_id`, `attached_completion_callbacks` | `WorkflowExecutionOptionsUpdatedEventAttributes.WorkflowUpdateOptionsUpdate` |
 | `PendingUpdate` | `+ held_callbacks: Vec<(String, Vec<CompletionCallback>)>`, `#[serde(skip)]` in the positional layout and stored in a state-extension section | none |
 | edge constants | `MAX_CALLBACKS_PER_EXECUTION = 2000`; keys renamed | `callback.maxPerExecution`, `callback.allowedAddresses` |
 | edge metric | `+ tokeira_edge_nexus_request_errors_total` | `nexus_request_errors` |
 
-Two new named types in total (the sentinel variant is a variant, not a type):
-`WorkflowUpdateOptionsUpdate` mirrors a proto message, and the held-callback tuple
-needs no name.
+The callback URL, token, start time and links use the transport and command types.
+The existing history events carry the resulting links and event time.
 
 ## Replay signatures
 
@@ -274,8 +427,13 @@ marked *replay* are recorded by the replay task before their fix lands.
 | `TestNexusApiTestSuite*/…_Outcomes/*` error outcomes | fail | no `nexus_request_errors` | 8.1 |
 | `TestNexusAPIValidationTestSuite/…_NamespaceNotFound` | fail | *replay* (exact label map) | 6.5 |
 | `TestNexusWorkflowTestSuite*/TestNexusOperationCallerMetrics` | fail | no caller metrics | 8.2 |
-| `…/TestNexusAsyncOperationWithMultipleCallers/*` | fail | *replay* (worker callback URL and the attach cap are candidates) | 2.3, 3.1 |
-| `…/TestNexusOperationAsyncCompletionBeforeStart`, `…AsyncFailure`, `…AsyncCompletionAfterReset`, `…ScheduleToCloseTimeout`, `…StartsStandaloneActivityBidirectionalLinks`, `…AsyncStandaloneActivityCompletionBeforeStart` | fail | *replay* | 10.3 |
+| `…/TestNexusAsyncOperationWithMultipleCallers/*` | pass in both modes | Worker callbacks use the admitted system URL and can attach to one backing workflow | 2.3, 3.1 |
+| `…/TestNexusOperationScheduleToCloseTimeout` | pass in both modes | The worker can start its backing workflow with the system callback and leave the operation pending until timeout | 3.1 |
+| `…/TestNexusOperationAsyncCompletionBeforeStart` | fail in both modes | The synthesized start lacks the backing workflow's start or attachment link | 12.2, 12.3 |
+| `…/TestNexusOperationStartsStandaloneActivityBidirectionalLinks` | fail in CHASM, skipped in HSM | The external response decoder discards the Activity link | 12.1 |
+| `…/TestNexusOperationAsyncStandaloneActivityCompletionBeforeStart` | HSM skipped, no CHASM result in the replay | The completion path drops the activity link before synthesizing the start (`tests/nexus_workflow_test.go:824-892 @ v1.32.0`) | 12.2 |
+| `…/TestNexusOperationAsyncFailure` | fail in both modes | The handler posts to an empty callback URL. An external failure also needs Nexus JSON decoding | 11.1, 11.3 |
+| `…/TestNexusOperationAsyncCompletionAfterReset` | fail in both modes | The handler posts to an empty callback URL. The original token identifies the run closed by reset | 11.1, 11.3 |
 | `TestNexusEndpoints{Common,Matching}Suite` | fail | internal tables | 10.2 |
 | `TestNexusStandaloneTestSuite` | 69 fail | gate enabled | 10.2 |
 | `TestNexusWorkflowUpdateTestSuite`, `TestUpdateSameRequestIDDeduplicatesCallbacks` | fail | gate enabled | 10.2 |
@@ -342,8 +500,8 @@ fourth, sixth or seventh kind fails the workflow task with
 
 *For any* namespace endpoint set and command endpoint name other than System_Endpoint,
 the workflow task fails with `endpoint "<name>" not found` iff the name is not in the
-set, and the run's history after the failure is the history before the completion plus
-the workflow-task failure and reschedule.
+set. The failed completion records no command effects. The retry is pending even
+when it is transient and the only new event is the workflow-task failure.
 
 **Validates: Requirements 6.1**
 
@@ -384,6 +542,29 @@ writes nothing; and no callback is registered.
 
 **Validates: Requirements 9.1–9.5**
 
+### Property 12: Namespace substitution is single-pass
+
+*For any* namespace name and ID, each occurrence of a namespace field in the
+template expands once. Text inside either value stays literal.
+
+**Validates: Requirements 11.1**
+
+### Property 13: Only the fabricated start carries callback metadata
+
+*For any* handler token, links and optional start time delivered before a start
+reply, the start precedes the completion and carries the links and token. Its
+time is the supplied time or the transition time when absent. The completion
+keeps the transition time and carries no links.
+
+**Validates: Requirements 12.2**
+
+### Property 14: Callback templates round-trip
+
+*For any* template composed of literal URL text and the two allowed namespace
+fields, validation succeeds and a TOML round-trip preserves the exact template.
+
+**Validates: Requirements 11.5, 11.6**
+
 ## Error Handling
 
 | Condition | Internal | External |
@@ -392,8 +573,10 @@ writes nothing; and no callback is registered.
 | Start carries too many callbacks | `ProtoConversionError::InvalidArgument` | `INVALID_ARGUMENT` "…to an execution" |
 | Attach exceeds the cap | `Reject::CompletionCallbackLimitExceeded` | `FAILED_PRECONDITION` "…to a workflow (m callbacks already attached)" |
 | Bad command on System_Endpoint, or unregistered endpoint | `WorkflowCommand::InvalidNexusOperation` | workflow task failed, `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` |
-| SWS_Gate off at command time | edge refusal | `UNIMPLEMENTED` "SignalWithStart operation is disabled" |
+| SWS_Gate off at command time | disabled refusal in command order | `UNIMPLEMENTED` "SignalWithStart operation is disabled" |
 | Endpoint deleted before start or cancel | `NexusResolution::Failed` | `NOT_FOUND` handler failure "endpoint not registered", non-retryable |
+| Invalid callback expression | Configuration validation error | Startup fails with the field and expression |
+| External start without a template | Retryable delivery error | No request or operation transition |
 | Standalone RPC | edge refusal | `UNIMPLEMENTED` "Standalone Nexus operation is disabled" |
 
 ## Remaining differences from `1.32.0`
@@ -406,6 +589,11 @@ writes nothing; and no callback is registered.
   the kernel and runtime with the in-memory store, 9 and 10 in the edge.
 - Property tests for Property 5 in the runtime and edge check the dispatched URL,
   the callback header on the wire and the operation identified by the inbound handler.
+- Property 12 exercises both namespace substitutions in the publisher. Property 13
+  checks event order, time and links in the kernel. Runtime and edge examples cover
+  reset, attached callbacks, activity links, namespace checks and failure conversion.
+- Property 14 checks the production configuration. A paused clock checks the
+  spacing of warnings and the unchanged operation across outbound retries.
 - Each property test carries `// Feature: v132-nexus, Property N: <title>`.
 - Corpus: the checkpoint tasks name the suites that must come out clean or classified
   three times.

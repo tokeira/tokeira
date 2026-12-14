@@ -7564,12 +7564,20 @@ proptest! {
     }
 
     // Feature: nexus-async-completion, completion-before-start ordering invariant.
+    // Feature: v132-nexus, Property 13: only the fabricated start carries callback metadata
+    // The terminal event retains the commit clock even for a backdated start.
     #[test]
     fn completion_before_start_always_publishes_the_handler_token_first(
         operation_id in arb_small_string(),
         operation_token in arb_small_string(),
+        seconds in proptest::option::of(0i64..86400),
+        activities in proptest::collection::vec(arb_small_string(), 0..5),
     ) {
         let now = fixed_now();
+        let started = seconds.map(|delta| now - time::Duration::seconds(delta));
+        let links: Vec<_> = activities.into_iter().map(|activity_id| tokeira_kernel::Link::Activity {
+            namespace: "handler".into(), activity_id, run_id: "run".into(),
+        }).collect();
         let transition = kernel().apply(
             LoadedRun::Existing(with_pending_nexus_operation(make_open_state(now), &operation_id)),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
@@ -7577,10 +7585,12 @@ proptest! {
                 operation_id: operation_id.clone(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
+namespace_id: None, workflow_id: None,
+                    start_links: links.clone(),
+                    start_time: started,
                     operation_token: operation_token.clone(),
                     outcome: NexusCompletionOutcome::Succeeded {
                         result: Payloads::default(),
-                        links: Vec::new(),
                     },
                 },
                 now,
@@ -7588,18 +7598,20 @@ proptest! {
         ).unwrap();
 
         prop_assert_eq!(transition.history_events.len(), 3);
+        prop_assert_eq!(transition.history_events[0].happened_at, started.unwrap_or(now));
+        prop_assert_eq!(transition.history_events[1].happened_at, now);
         prop_assert_eq!(
             matches!(
                 &transition.history_events[0].kind,
-                HistoryEventKind::NexusOperationStarted { operation_token: recorded, .. }
-                    if recorded == &operation_token
+                HistoryEventKind::NexusOperationStarted { operation_token: recorded, links: actual, .. }
+                    if recorded == &operation_token && actual == &links
             ),
             true
         );
         prop_assert_eq!(
             matches!(
                 &transition.history_events[1].kind,
-                HistoryEventKind::NexusOperationCompleted { result, .. } if result.0.is_empty()
+                HistoryEventKind::NexusOperationCompleted { result, links, .. } if result.0.is_empty() && links.is_empty()
             ),
             true
         );

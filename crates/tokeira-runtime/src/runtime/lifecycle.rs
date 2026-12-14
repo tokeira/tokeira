@@ -2248,7 +2248,10 @@ fn apply_client_cron_signal_backoff(request: &mut SignalWithStartRequest) -> Res
             "CronSchedule and WorkflowStartDelay may not be used together."
         ));
     }
-    request.workflow_start_delay = Some(cron_initial_backoff(cron_schedule, request.now)?);
+    // Public requests have passed frontend validation. A system operation
+    // enters history directly, where an unparseable schedule adds no delay
+    // (common/util.go:576 and common/backoff/cron.go:33-41,67-72 @ v1.32.0).
+    request.workflow_start_delay = cron_initial_backoff(cron_schedule, request.now).ok();
     Ok(())
 }
 

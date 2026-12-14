@@ -79,6 +79,22 @@ pub async fn invoke_nexus_callback(
     completion: NexusCompletion,
     links: &[Link],
 ) -> Result<CompletionDeliveryOutcome> {
+    invoke_nexus_callback_with_start_time(client, config, url, header, completion, links, None)
+        .await
+}
+
+/// Carry the workflow start or activity schedule time so a completion
+/// delivered before the start reply can date the caller's start event
+/// (common/nexus/nexusrpc/completion.go:166-177 @ v1.32.0).
+pub async fn invoke_nexus_callback_with_start_time(
+    client: &dyn NexusCompletionClient,
+    config: &NexusCompletionRuntimeConfig,
+    url: &str,
+    header: &HashMap<String, String>,
+    completion: NexusCompletion,
+    links: &[Link],
+    start_time: Option<OffsetDateTime>,
+) -> Result<CompletionDeliveryOutcome> {
     // Look the token header up case-INSENSITIVELY. HTTP header names are
     // case-insensitive, and the inbound `StartWorkflowExecution` path lowercases
     // every callback header key (`callback_to_edge`, mirroring v1.31.0's
@@ -124,7 +140,14 @@ pub async fn invoke_nexus_callback(
     };
 
     client
-        .complete_operation(&target, &token, &operation_token, completion, links)
+        .complete_with_start_time(
+            &target,
+            &token,
+            &operation_token,
+            completion,
+            links,
+            start_time,
+        )
         .await
 }
 
@@ -618,6 +641,98 @@ where
         ))
     }
 
+    // Closing flushes buffered updates, so their event IDs give registration
+    // order. Count backwards from the final list to distinguish identical
+    // registrations, including requests attaching zero or several callbacks
+    // (service/history/workflow/mutable_state_impl.go:881-912 @ v1.32.0).
+    async fn callback_attachments(&self, state: &WorkflowState) -> Result<Vec<Option<Arc<str>>>> {
+        let mut attachments = vec![None; state.completion_callbacks.len()];
+        let mut updates: Vec<_> = state
+            .request_id_infos
+            .iter()
+            .filter(|(_, info)| {
+                !info.buffered
+                    && info.event_type
+                        == tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32
+            })
+            .collect();
+        updates.sort_unstable_by_key(|(_, info)| std::cmp::Reverse(info.event_id));
+        let mut end = state.completion_callbacks.len();
+        for (request_id, info) in updates {
+            let Some(event) = self
+                .repo
+                .read_history_event(state.run_key, info.event_id)
+                .await?
+            else {
+                anyhow::bail!("missing callback attachment event {}", info.event_id);
+            };
+            let tokeira_kernel::HistoryEventKind::WorkflowExecutionOptionsUpdated {
+                attached_completion_callbacks,
+                completion_callbacks,
+                ..
+            } = event.kind
+            else {
+                continue;
+            };
+            let Some(first) = end.checked_sub(attached_completion_callbacks.len()) else {
+                // A replacement can detach registrations from older updates.
+                break;
+            };
+            let request: Arc<str> = Arc::from(request_id.as_str());
+            for (index, original) in (first..end).zip(attached_completion_callbacks) {
+                let callback = &state.completion_callbacks[index];
+                if original.spec == callback.spec
+                    && original.registration_time == callback.registration_time
+                {
+                    attachments[index] = Some(request.clone());
+                }
+            }
+            if first == 0 || !matches!(completion_callbacks, tokeira_kernel::FieldChange::Unchanged)
+            {
+                break;
+            }
+            end = first;
+        }
+        Ok(attachments)
+    }
+
+    async fn callback_link(
+        &self,
+        state: &WorkflowState,
+        callback_index: usize,
+    ) -> Result<Option<Link>> {
+        let Some(resolver) = &self.namespace_resolver else {
+            return Ok(None);
+        };
+        let Some(namespace) = resolver.name_for_id(state.namespace_id).await? else {
+            return Ok(None);
+        };
+        let index = self
+            .completion_callback_tracking
+            .attachment_index(state.run_key);
+        // No tracker lock spans storage I/O. Concurrent first deliveries share
+        // one lookup, and an interrupted reconstruction never publishes a prefix.
+        let attachments = index
+            .get_or_try_init(|| self.callback_attachments(state))
+            .await?;
+        let reference = match &attachments[callback_index] {
+            Some(request_id) => tokeira_kernel::LinkWorkflowEventReference::RequestId {
+                request_id: request_id.to_string(),
+                event_type: tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32,
+            },
+            None => tokeira_kernel::LinkWorkflowEventReference::Event {
+                event_id: 1,
+                event_type: tokeira_proto::enums::EventType::WorkflowExecutionStarted as i32,
+            },
+        };
+        Ok(Some(Link::WorkflowEvent {
+            namespace,
+            workflow_id: state.workflow_id.0.clone(),
+            run_id: state.run_id.0.to_string(),
+            reference: Some(reference),
+        }))
+    }
+
     /// Fire one completion callback: build the Nexus completion from the terminal
     /// `outcome`, POST it to the callback URL (resolving `temporal://system` to the
     /// configured local listener), and record the attempt outcome on the closed run via
@@ -690,17 +805,27 @@ where
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
+        let links = match self.callback_link(&state, callback_index).await {
+            Ok(Some(link)) => vec![link],
+            // Registration links name the caller. Echoing them would make
+            // the missing start point back to its own scheduled event.
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(?error, "cannot read Nexus callback attachment");
+                return;
+            }
+        };
         let delivery = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
             _ = attempt.acquisition.cancel.cancelled() => return,
-            result = tokio::time::timeout(std::time::Duration::from_secs(60), invoke_nexus_callback(
+            result = tokio::time::timeout(std::time::Duration::from_secs(60), invoke_nexus_callback_with_start_time(
             self.nexus_completion_client.as_ref(),
             &self.nexus_completion_config,
             url,
             &headers,
             completion,
-            &callback.links,
+            &links, Some(state.started_at),
         )) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("callback delivery timed out"))),
         };
 

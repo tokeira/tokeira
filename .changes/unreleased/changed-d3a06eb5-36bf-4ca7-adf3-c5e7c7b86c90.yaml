@@ -1,0 +1,5 @@
+kind: changed
+body: Nexus validates endpoints when a workflow task completes, runs system signal-with-start in process and preserves handler links on early completion.
+time: 2026-12-13T23:02:03+00:00
+custom:
+    Slice: d3a06eb5-36bf-4ca7-adf3-c5e7c7b86c90

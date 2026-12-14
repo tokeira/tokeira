@@ -139,7 +139,7 @@ const DEFAULT_STICKY_TTL: Duration = Duration::from_secs(30);
 // Frontend admission defaults (common/dynamicconfig/constants.go:1085-1094
 // and chasm/lib/callback/config.go:17-21 @ v1.32.0).
 const CALLBACK_URL_MAX_LENGTH: usize = 1000;
-const CALLBACK_HEADER_MAX_SIZE: usize = 8 * 1024;
+pub(crate) const CALLBACK_HEADER_MAX_SIZE: usize = 8 * 1024;
 const MAX_CALLBACKS_PER_EXECUTION: usize = 2000;
 // Both list handlers read FrontendVisibilityMaxPageSize (common/dynamicconfig/constants.go:709-712,
 // service/frontend/service.go:288 and chasm/lib/activity/config.go:86 @ v1.32.0).
@@ -1059,7 +1059,7 @@ fn callbacks_to_edge(
     callbacks.iter().map(callback_to_edge).collect()
 }
 
-fn priority_to_edge(
+pub(crate) fn priority_to_edge(
     priority: Option<&proto_common::Priority>,
 ) -> Result<Option<EdgePriority>, ProtoConversionError> {
     let Some(priority) = priority else {
@@ -3818,10 +3818,20 @@ pub fn respond_completed_request_to_edge(
 }
 
 /// Translate command allocations through the stack source without changing validation order.
-#[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
 pub(crate) fn respond_completed_request_to_edge_with_identities(
+    req: workflowservice::RespondWorkflowTaskCompletedRequest,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
+    translate_completion(req, identities, None)
+}
+
+/// Match refusals by wire index before inserting unreferenced protocol
+/// messages, which can change a command's position in history.
+#[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
+pub(crate) fn translate_completion(
     mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
     identities: &dyn tokeira_types::IdentitySource,
+    refusal: Option<(usize, tokeira_kernel::NexusCommandRefusal)>,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
     let wire_completion_empty = req.commands.is_empty() && req.messages.is_empty();
     // A negative number alone is an ordinary completion. A disabled page
@@ -3852,7 +3862,7 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
     // Leftover messages can shift a close command. Keep measurements and
     // annotations beside their command until its final index is known.
     let mut commands = Vec::new();
-    for mut cmd in req.commands {
+    for (index, mut cmd) in req.commands.into_iter().enumerate() {
         let annotations = if cmd.event_group_markers.is_empty() && cmd.user_metadata.is_none() {
             None
         } else {
@@ -3870,6 +3880,18 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
             })
         };
         let sizes = command_payload_sizes(&cmd);
+        if let Some((failed, reason)) = &refusal
+            && *failed == index
+        {
+            commands.push((
+                WorkflowCommand::InvalidNexusOperation {
+                    refusal: reason.clone(),
+                },
+                sizes,
+                annotations,
+            ));
+            break;
+        }
         match proto_command_to_workflow_command_with_identities(cmd, &request_namespace, identities)
         {
             Ok(WorkflowCommand::ProtocolMessage { message_id, .. }) => {
@@ -4934,7 +4956,7 @@ fn kernel_callback_state_to_proto(state: &KernelCallbackState) -> enums::Callbac
     }
 }
 
-fn kernel_link_to_proto(link: &KernelLink) -> proto_common::Link {
+pub(crate) fn kernel_link_to_proto(link: &KernelLink) -> proto_common::Link {
     use proto_common::link::Variant;
     match link {
         KernelLink::WorkflowEvent {
@@ -6230,15 +6252,12 @@ pub fn reset_response_to_proto(
     }
 }
 
-/// A signal-with-start checks the cron schedule before the workflow ID.
-/// As in [`start_request_to_edge`], search attribute faults take precedence
-/// over priority, links and time skipping, even for an existing run
-/// (service/frontend/workflow_handler.go:2345-2368,
-/// chasm/lib/workflow/validator.go:148-221 @ v1.32.0).
-pub fn signal_with_start_request_to_edge(
-    mut req: workflowservice::SignalWithStartWorkflowExecutionRequest,
-) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
-    validate_client_cron_schedule(non_empty(req.cron_schedule.clone()).as_deref())?;
+/// A system operation uses the shared workflow validator before it is
+/// scheduled. The public RPC also runs frontend-only checks
+/// (chasm/lib/workflow/validator.go:148-220 @ v1.32.0).
+pub(crate) fn validate_signal_with_start_fields(
+    req: &workflowservice::SignalWithStartWorkflowExecutionRequest,
+) -> Result<(&taskqueue_proto::TaskQueue, Option<RetryPolicy>), ProtoConversionError> {
     validate_workflow_id(&req.workflow_id)?;
     let task_queue = validate_signal_with_start_names(
         &req.signal_name,
@@ -6270,6 +6289,29 @@ pub fn signal_with_start_request_to_edge(
              for this operation.",
         ));
     }
+
+    Ok((task_queue, retry_policy))
+}
+
+/// A signal-with-start checks the cron schedule before the workflow ID.
+/// As in [`start_request_to_edge`], search attribute faults take precedence
+/// over priority, links and time skipping, even for an existing run
+/// (service/frontend/workflow_handler.go:2345-2368,
+/// chasm/lib/workflow/validator.go:148-221 @ v1.32.0).
+pub fn signal_with_start_request_to_edge(
+    req: workflowservice::SignalWithStartWorkflowExecutionRequest,
+) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
+    validate_client_cron_schedule(non_empty(req.cron_schedule.clone()).as_deref())?;
+    signal_with_start_history_request(req)
+}
+
+// The system handler enters history directly, bypassing frontend cron validation
+// (chasm/lib/workflow/nexus_service.go:39-42 @ v1.32.0).
+pub(crate) fn signal_with_start_history_request(
+    mut req: workflowservice::SignalWithStartWorkflowExecutionRequest,
+) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
+    let (task_queue, retry_policy) = validate_signal_with_start_fields(&req)?;
+    let task_queue = task_queue.clone();
 
     let mut conflict_policy = if matches!(
         enums::WorkflowIdConflictPolicy::try_from(req.workflow_id_conflict_policy).ok(),
@@ -6739,7 +6781,7 @@ fn invalid_continue_as_new_duration(
     })
 }
 
-fn invalid_nexus_duration(
+pub(crate) fn invalid_nexus_duration(
     attrs: &command::ScheduleNexusOperationCommandAttributes,
 ) -> Option<String> {
     [
@@ -7476,6 +7518,7 @@ pub fn workflow_command_to_proto(
         WorkflowCommand::UpdateCompleted { .. }
         | WorkflowCommand::UpdateRejected { .. }
         | WorkflowCommand::RequestNewWorkflowTask
+        | WorkflowCommand::InvalidNexusOperation { .. }
         | WorkflowCommand::InvalidSearchAttributes { .. }
         | WorkflowCommand::InvalidDuration { .. }
         | WorkflowCommand::ContinueAsNewWithBackoff { .. } => {

@@ -1,9 +1,12 @@
 //! Canonical protobuf JSON and Temporal payload-shorthand transforms.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use prost_reflect::{DynamicMessage, Kind, MessageDescriptor, ReflectMessage};
+use prost_reflect::{
+    DeserializeOptions, DynamicMessage, Kind, MapKey, MessageDescriptor, ReflectMessage,
+    Value as ProtoValue,
+};
 use serde_json::{Map, Value};
 
 use super::{
@@ -16,6 +19,156 @@ const PAYLOADS: &str = "temporal.api.common.v1.Payloads";
 const ENCODING: &str = "encoding";
 const MESSAGE_TYPE: &str = "messageType";
 const PROTO_TYPE_KEY: &str = "_protoMessageType";
+
+/// Nexus uses canonical protobuf JSON with unknown fields discarded. Share
+/// the HTTP schema so nested payloads, enums and durations decode consistently
+/// (common/sdk/converter.go:11-17 and common/nexus/failure.go:198-207 @ v1.32.0).
+pub(crate) fn decode_nexus_json<T: prost::Message + Default>(
+    name: &str,
+    data: &[u8],
+) -> Result<T, String> {
+    let descriptor = nexus_descriptor(name);
+    let mut deserializer = serde_json::Deserializer::from_slice(data);
+    let message = DynamicMessage::deserialize_with_options(
+        descriptor,
+        &mut deserializer,
+        &DeserializeOptions::new().deny_unknown_fields(false),
+    )
+    .map_err(|err| format!("unable to decode: {err}"))?;
+    deserializer
+        .end()
+        .map_err(|err| format!("unable to decode: {err}"))?;
+    message
+        .transcode_to()
+        .map_err(|err| format!("unable to decode: {err}"))
+}
+
+fn nexus_descriptor(name: &str) -> MessageDescriptor {
+    static CATALOG: OnceLock<super::HttpApiCatalog> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| super::HttpApiCatalog::pinned().expect("vendored API catalog"))
+        .pool()
+        .get_message_by_name(name)
+        .expect("vendored Nexus message type")
+}
+
+// The SDK's json/plain converter uses encoding/json on generated Go structs
+// (common/sdk/converter.go:11-17 and chasm/nexus_operation_processor.go:81-87 @ v1.32.0,
+// converter/json_payload_converter.go:29-30 @ v1.44.0). Their JSON tags use
+// proto names, enums are numbers and durations are ordinary nested structs.
+pub(crate) fn decode_nexus_plain<T: prost::Message + Default>(
+    name: &str,
+    data: &[u8],
+) -> Result<Option<T>, String> {
+    let value: Value =
+        serde_json::from_slice(data).map_err(|err| format!("unable to decode: {err}"))?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    plain_message(nexus_descriptor(name), &value)?
+        .transcode_to()
+        .map(Some)
+        .map_err(|err| format!("unable to decode: {err}"))
+}
+
+fn plain_message(descriptor: MessageDescriptor, value: &Value) -> Result<DynamicMessage, String> {
+    let mut message = DynamicMessage::new(descriptor.clone());
+    let object = value.as_object().ok_or_else(|| {
+        format!(
+            "unable to decode: expected object for {}",
+            descriptor.name()
+        )
+    })?;
+    for (key, value) in object {
+        let Some(field) = descriptor
+            .fields()
+            .find(|field| field.name().eq_ignore_ascii_case(key))
+        else {
+            continue;
+        };
+        if value.is_null()
+            || field
+                .containing_oneof()
+                .is_some_and(|oneof| !oneof.name().starts_with('_'))
+        {
+            continue;
+        }
+        let kind = field.kind();
+        let decoded = if field.is_map() {
+            let Kind::Message(entry) = kind else {
+                unreachable!()
+            };
+            let values = value
+                .as_object()
+                .ok_or_else(|| format!("unable to decode: expected map for {key}"))?;
+            let kind = entry.map_entry_value_field().kind();
+            ProtoValue::Map(
+                values
+                    .iter()
+                    .map(|(name, val)| Ok((MapKey::String(name.clone()), plain_value(&kind, val)?)))
+                    .collect::<Result<_, String>>()?,
+            )
+        } else if field.is_list() {
+            let values = value
+                .as_array()
+                .ok_or_else(|| format!("unable to decode: expected array for {key}"))?;
+            ProtoValue::List(
+                values
+                    .iter()
+                    .map(|val| plain_value(&kind, val))
+                    .collect::<Result<_, _>>()?,
+            )
+        } else {
+            plain_value(&kind, value)?
+        };
+        message
+            .try_set_field(&field, decoded)
+            .map_err(|err| format!("unable to decode: {err}"))?;
+    }
+    Ok(message)
+}
+
+fn plain_value(kind: &Kind, value: &Value) -> Result<ProtoValue, String> {
+    let invalid = || "unable to decode: invalid JSON field value".to_owned();
+    match kind {
+        Kind::Message(descriptor) => {
+            plain_message(descriptor.clone(), value).map(ProtoValue::Message)
+        }
+        Kind::String => value
+            .as_str()
+            .map(|s| ProtoValue::String(s.to_owned()))
+            .ok_or_else(invalid),
+        Kind::Bytes => STANDARD
+            .decode(value.as_str().ok_or_else(invalid)?)
+            .map(|data| ProtoValue::Bytes(data.into()))
+            .map_err(|_| invalid()),
+        Kind::Enum(_) => value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(ProtoValue::EnumNumber)
+            .ok_or_else(invalid),
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(ProtoValue::I32)
+            .ok_or_else(invalid),
+        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => {
+            value.as_i64().map(ProtoValue::I64).ok_or_else(invalid)
+        }
+        Kind::Uint32 | Kind::Fixed32 => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(ProtoValue::U32)
+            .ok_or_else(invalid),
+        Kind::Uint64 | Kind::Fixed64 => value.as_u64().map(ProtoValue::U64).ok_or_else(invalid),
+        Kind::Float => value
+            .as_f64()
+            .map(|n| ProtoValue::F32(n as f32))
+            .ok_or_else(invalid),
+        Kind::Double => value.as_f64().map(ProtoValue::F64).ok_or_else(invalid),
+        Kind::Bool => value.as_bool().map(ProtoValue::Bool).ok_or_else(invalid),
+    }
+}
 
 /// Selected Temporal JSON representation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

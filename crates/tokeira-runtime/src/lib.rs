@@ -24,6 +24,7 @@ mod acquisition_tracking;
 pub mod activity_timeout;
 pub mod admission;
 pub mod batch;
+pub mod bounded;
 pub mod broker;
 pub mod buffered_queries;
 #[cfg(test)]

@@ -285,45 +285,49 @@ async fn acquisition_spans_recovery_pages(activities: bool) -> Result<()> {
         expected.sort_by_key(|state| state.run_key);
         let (mut entered, mut resume) = runtime.wft_timeout_tracking.pause_next_recovery();
         let acquiring = runtime.clone();
-        let acquisition = runtime
+        let mut acquisition = runtime
             .runtime_shutdown
             .spawn(async move { acquiring.acquire_shard(home).await });
-        for index in 0..expected.len() {
-            entered
-                .await
-                .context("recovery ended before all seeded candidates")?;
-            let current = runtime
-                .shard_owner
-                .read()
-                .expect("acquisition fixture invariant")
-                .acquisition(home)
-                .context("missing acquiring generation")?;
-            anyhow::ensure!(
-                !runtime
-                    .shard_owner
-                    .read()
-                    .expect("acquisition fixture invariant")
-                    .acquisition_active(&current),
-                "home became active before recovery completed"
-            );
-            // Re-arm before releasing this row, so the next page cannot race
-            // past the test's barrier. The last pause is in a different SQL page.
-            if index + 1 < expected.len() {
-                let (next_entered, next_resume) =
-                    runtime.wft_timeout_tracking.pause_next_recovery();
-                resume
-                    .send(())
-                    .map_err(|_| anyhow!("recovery lost its resume receiver"))?;
-                entered = next_entered;
-                resume = next_resume;
-            } else {
-                resume
-                    .send(())
-                    .map_err(|_| anyhow!("recovery lost its final resume receiver"))?;
-                break;
+        // A page's runs recover together, so a pause holds one run, and with
+        // it the page. The pause is re-armed before each release, and the next
+        // page starts only once this page's runs have all finished, so every
+        // page pauses at least once: both of the seeded pages are checked.
+        let mut pauses = 0usize;
+        let acquired = loop {
+            tokio::select! {
+                reached = &mut entered => {
+                    reached.context("recovery dropped its pause")?;
+                    pauses += 1;
+                    let current = runtime
+                        .shard_owner
+                        .read()
+                        .expect("acquisition fixture invariant")
+                        .acquisition(home)
+                        .context("missing acquiring generation")?;
+                    anyhow::ensure!(
+                        !runtime
+                            .shard_owner
+                            .read()
+                            .expect("acquisition fixture invariant")
+                            .acquisition_active(&current),
+                        "home became active before recovery completed"
+                    );
+                    let (next_entered, next_resume) =
+                        runtime.wft_timeout_tracking.pause_next_recovery();
+                    resume
+                        .send(())
+                        .map_err(|_| anyhow!("recovery lost its resume receiver"))?;
+                    entered = next_entered;
+                    resume = next_resume;
+                }
+                finished = &mut acquisition => break finished,
             }
-        }
-        acquisition.await??;
+        };
+        acquired??;
+        anyhow::ensure!(
+            pauses >= 2,
+            "recovery paused in {pauses} places, fewer than its two candidate pages"
+        );
         let current = runtime
             .shard_owner
             .read()

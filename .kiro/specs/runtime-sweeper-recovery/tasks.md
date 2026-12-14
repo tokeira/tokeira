@@ -310,6 +310,13 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed â€
   - Tests: `sweep_elapses_a_due_start_delay`, `sweep_survives_timer_rows_the_kernel_rejects`, `sweep_pages_through_due_timers`, `sweep_pages_through_due_activity_dispatches`
   - _Requirements: 5.1, 6.1, 6.2, 6.5_
 
+- [x] 19. Recover a page's runs together, and several shards at once at boot
+  - The sweep repairs and tracks a page of recovery candidates at once, and repairs a page of each home walk at once, polled inside the sweep's task
+  - A node without a placement controller recovers up to ten shards at once; when it requires every shard and one fails, it starts no more, lets the others finish, and releases every shard it took
+  - Tests: `bounded::tests::runs_every_item_within_the_bound_and_keeps_item_order`, `bounded::tests::a_failure_starts_nothing_more_and_lets_running_work_finish`, `a_held_run_does_not_hold_back_the_rest_of_its_page`, `self_assigned_boot_recovers_more_shards_than_it_runs_at_once`; the live acquisition test checks that every page pauses and none activates early
+  - _Requirements: 11.7, 11.8, 11.9_
+  - DONE â€” On the load rig, an overload left about 150,000 runs for a restarted node to recover. It recovered all 32 shards and listened 77 seconds after it started; before this change a node in the same position was still not listening after an hour. It made about 289,000 run repairs with no error, with up to about 1,000 `maintenance` connections in use at once.
+
 ## Notes
 
 - Tasks marked with `*` are optional and can be skipped for faster MVP

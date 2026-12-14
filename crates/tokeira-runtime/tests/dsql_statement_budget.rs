@@ -45,6 +45,12 @@
 //! report of every count, commit time and plan. `TOKEIRA_DSQL_STATEMENT_REPEAT`,
 //! when set, runs that many more lifecycles after the measured one and reports
 //! their window, for the cluster's per-minute DPU metrics.
+//!
+//! **Round trips at a large target.** A second test runs the lifecycle many
+//! times on a node of 50 connections and on one of 500, and counts the
+//! statements each prepares from its connections' statement caches, which
+//! sqlx's events leave out. It reads the cluster's own connection limit, so
+//! it also needs `TOKEIRA_DSQL_TEST_REGION`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1291,4 +1297,220 @@ fn accounted_report(accounted: &Accounted, unattributed: u64) -> String {
         let _ = writeln!(out, "| {operation} | {cause} | {transaction} | {samples} |");
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Round trips at a large target
+// ---------------------------------------------------------------------------
+
+/// The large target compared with a target of 50.
+const LARGE_TARGET: usize = 500;
+/// Lifecycles run before measuring, so that the connections at the top of the
+/// ready stack have prepared every statement a lifecycle sends.
+const WARM_LIFECYCLES: usize = 10;
+/// Lifecycles measured at each target.
+const MEASURED_LIFECYCLES: usize = 10;
+/// Long enough for a reservoir of the large target to fill at the ledger's
+/// pace, its burst opening in steps.
+const FILL_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What the measured lifecycles cost at one target.
+#[derive(Debug)]
+struct AtTarget {
+    target: usize,
+    /// The connections the reservoir held once filled.
+    held: usize,
+    /// Statements sqlx reported over the measured lifecycles, and the
+    /// transactions among them, each of which sent one BEGIN more.
+    statements: usize,
+    transactions: usize,
+    /// Statements prepared during the warm-up, and during the measured
+    /// lifecycles.
+    prepared_warming: usize,
+    prepared_measured: usize,
+    /// The connections holding prepared statements at the end.
+    connections: usize,
+}
+
+impl AtTarget {
+    /// Round trips per workflow with every statement already prepared.
+    fn warm_count(&self) -> f64 {
+        (self.statements + self.transactions) as f64 / MEASURED_LIFECYCLES as f64
+    }
+
+    /// Round trips per workflow, the prepares included.
+    fn round_trips(&self) -> f64 {
+        (self.statements + self.transactions + self.prepared_measured) as f64
+            / MEASURED_LIFECYCLES as f64
+    }
+}
+
+/// Run the lifecycle on a node of `target` connections, warmed and then
+/// measured. Each target gets a store, a runtime and shard leases of its
+/// own, released before the next.
+async fn lifecycles_at(
+    recorder: &Arc<Recorder>,
+    url: &str,
+    region: &str,
+    target: usize,
+) -> Result<AtTarget> {
+    recorder.enter(OBSERVE);
+    let store = DsqlStore::from_database_url_with_quota_for_tests(
+        url,
+        DsqlPoolConfig {
+            migration: MigrationConfig {
+                migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../tokeira-storage/migrations"),
+            },
+            reservoir: ReservoirConfig::default(),
+            shard_count: SHARD_COUNT,
+            ..DsqlPoolConfig::default()
+        },
+        target,
+        region,
+    )
+    .await?;
+    {
+        let mut permit =
+            ConnectionDirector::acquire(store.connection_director(), DbClass::Maintenance).await?;
+        store
+            .migration_runner()
+            .apply_connection(permit.connection()?)
+            .await?;
+    }
+    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
+    let (director, repo, _, _, _) = store.into_parts();
+    // Connections a refill adds go on top of the ready stack, so the warm-up
+    // starts only once the reservoir is full.
+    let held = director
+        .filled_for_tests(FILL_WITHIN)
+        .await
+        .map_err(|held| anyhow::anyhow!("a target of {target} held only {held} connections"))?;
+    let repo = Arc::new(repo);
+    let runtime = TokeiraRuntime::new_with_nexus_and_shards(
+        repo.clone(),
+        2,
+        LaneConfig {
+            controller_managed_placement: true,
+            ..LaneConfig::default()
+        },
+        TimerScannerConfig::default(),
+        WorkflowTimeoutScannerConfig::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Arc::new(NoopNexusHttpClient),
+        Default::default(),
+        SHARD_COUNT,
+        OWNER.to_owned(),
+        false,
+    );
+    let mut epochs = Vec::new();
+    for home in 0..SHARD_COUNT {
+        epochs.push((ShardId(home), runtime.acquire_shard(ShardId(home)).await?));
+    }
+    let mut lifecycle = Lifecycle {
+        runtime,
+        repo: repo.clone(),
+        recorder: recorder.clone(),
+        namespace_id: NamespaceId::new(),
+        workflow_id: WorkflowId(String::new()),
+        run_key: None,
+        steps: Vec::new(),
+        held: BTreeMap::new(),
+    };
+    let lifecycles = async |lifecycle: &mut Lifecycle, count: usize| -> Result<()> {
+        for _ in 0..count {
+            lifecycle.workflow_id =
+                WorkflowId(format!("warm-count-{target}-{}", uuid::Uuid::new_v4()));
+            lifecycle.run_key = None;
+            lifecycle.steps.clear();
+            lifecycle.run().await?;
+        }
+        Ok(())
+    };
+
+    let (cold, _) = director.prepared_statements_for_tests(POLL).await?;
+    let warming = lifecycles(&mut lifecycle, WARM_LIFECYCLES).await;
+    let (warm, _) = director.prepared_statements_for_tests(POLL).await?;
+    let from = recorder.statements().len();
+    let measuring = lifecycles(&mut lifecycle, MEASURED_LIFECYCLES).await;
+    let (prepared, connections) = director.prepared_statements_for_tests(POLL).await?;
+    let measured: Vec<Statement> = recorder.statements()[from..]
+        .iter()
+        .filter(|statement| statement.step != OBSERVE)
+        .cloned()
+        .collect();
+
+    let shutdown = lifecycle.runtime.shutdown_handle();
+    shutdown.begin_shutdown();
+    let _ = shutdown
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await;
+    for (home, epoch) in epochs {
+        let _ = repo.relinquish_bundle(home, OWNER.to_owned(), epoch).await;
+    }
+    director.shutdown().await?;
+    warming?;
+    measuring?;
+
+    Ok(AtTarget {
+        target,
+        held,
+        statements: measured.len(),
+        transactions: measured
+            .iter()
+            .filter(|statement| statement.sql == "COMMIT" || statement.sql == "ROLLBACK")
+            .count(),
+        prepared_warming: warm.saturating_sub(cold),
+        prepared_measured: prepared.saturating_sub(warm),
+        connections,
+    })
+}
+
+/// The statement round trips of a workflow at a large target, against a
+/// target of 50. Checkout hands out the connection returned most recently, so
+/// a node of any size serves a run of lifecycles from the few connections at
+/// the top of its ready stack, and those keep every statement prepared: once
+/// warm, a lifecycle prepares nothing, and its round trips are the warm count
+/// whatever the target. Needs `TOKEIRA_DSQL_TEST_REGION` beside the URL, for
+/// the cluster's own connection limit, and an open-file limit above the
+/// large target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::print_stderr)] // A live test reports what it measured.
+async fn dsql_round_trips_at_a_large_target_stay_at_the_warm_count() -> Result<()> {
+    let (Ok(url), Ok(region)) = (
+        std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL"),
+        std::env::var("TOKEIRA_DSQL_TEST_REGION"),
+    ) else {
+        return Ok(());
+    };
+    let (recorder, _) = install();
+    let small = lifecycles_at(&recorder, &url, &region, 50).await?;
+    let large = lifecycles_at(&recorder, &url, &region, LARGE_TARGET).await?;
+    for at in [&small, &large] {
+        eprintln!(
+            "warm count: a target of {} held {}; the warm-up prepared {} statements; each \
+             measured workflow made {:.1} round trips against a warm count of {:.1}, preparing \
+             {} statements in all, on {} connections holding prepared statements",
+            at.target,
+            at.held,
+            at.prepared_warming,
+            at.round_trips(),
+            at.warm_count(),
+            at.prepared_measured,
+            at.connections,
+        );
+    }
+    assert!(
+        large.held > small.held,
+        "the large target held {} connections, no more than the target of 50",
+        large.held
+    );
+    assert_eq!(
+        large.prepared_measured, 0,
+        "a warm node of {} connections prepared statements again: {large:?}",
+        large.held
+    );
+    Ok(())
 }

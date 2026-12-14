@@ -593,7 +593,7 @@ the engine's `WallClock` and run on Tokio's paused time.
       permission and the open-file limit. The warnings for the table, the quota read and a process limit
       point to the section.
 
-- [ ] 18. Live tests of the new code
+- [x] 18. Live tests of the new code
   - Under `dsql-integration`, on an ephemeral cluster and a scratch table:
     - the quota reader against a real account: the account's value, and a cluster's own value or
       `NoSuchResourceException`;
@@ -603,16 +603,36 @@ the engine's `WallClock` and run on Tokio's paused time.
     - the statement round trips per workflow at a large target, against a target of 50. The ready stack
       should keep them at the warm count.
   - _Requirements: 2.1, 7.1, 7.2, 7.4, 7.5, 7.6, 10.2, 10.3_
+  - DONE — On a throwaway cluster, the account's quota read 10,000 and the cluster had no value of its own,
+    so the reader took the account's. An aged connection was pinged in about 13 ms before it was handed out.
+    A connection whose caller gave up mid-statement was back in service when the statement ended, and one
+    abandoned mid-transaction within 30 ms, with nothing of either transaction visible. DSQL does not
+    support `pg_backend_pid`, so a session closed under the pool is covered by the fake server only. In the
+    storm both nodes paused at the first `53400`, and only probes went, one at a time, each refusal doubling
+    the pause. DSQL refused new connections for about half a minute after the other client stopped; the
+    fifth probe connected, and the burst reopened from its first step. A node of 500 made as many round
+    trips per workflow as its warm count and prepared no statement once warm.
 
-- [ ] 19. Validation runs on the second PR's build
-  - [ ] 19.1 The load rig at 100 and 250 new workflows a second
+- [x] 19. Validation runs on the second PR's build
+  - [x] 19.1 The load rig at 100 and 250 new workflows a second
     - Run the requirements' evidence steps again. The pass condition is no wait for a read permit while the
       cluster has connections to spare. If latency moves, check per-connection plan caching first.
     - _Requirements: 3.1, 3.2, 12.2_
-  - [ ] 19.2 Restart after an overload
+    - DONE — On the same rig and a fresh cluster, with start admission only observing as in the evidence
+      runs, the node held 8,999 connections about two minutes after it started. At 100 a second all 12,000
+      workflows completed, p99 366 ms against 480 ms before. At 250 a second all 30,000 completed, p99
+      318 ms, where before every start timed out. The read permit wait p99 stayed under a microsecond, no
+      sample showed a read waiter, and at most 95 connections were in use. Latency fell rather than rose,
+      so plan caching needed no check; the live test of a node of 500 found no statement prepared once warm.
+  - [x] 19.2 Restart after an overload
     - Measure how long a restarted node takes to recover its shards and listen. If it is still slow, record
       it for a separate defect, as the requirements' notes say.
     - _Requirements: 11.1_
+    - DONE — A step at 1,000 a second left tens of thousands of runs open. The restarted node was still not
+      listening an hour later. It brought its shards back one at a time, about 200 seconds apart, and had 17
+      of 32 back within the hour. It used about 3% of one core, at most 31 connections were in use, and no
+      read waited for a permit, so the larger read share did not shorten it. It is still slow, so it is a
+      separate defect.
 
 - [x] 20. Deferral sweep
   - Search code comments for `dsql-healthy-connections`, this plan's task numbers, `distributed_bucket`,

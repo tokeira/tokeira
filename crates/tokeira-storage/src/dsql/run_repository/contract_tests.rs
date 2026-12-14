@@ -59,11 +59,7 @@ impl Fixture {
                 migration: MigrationConfig {
                     migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
                 },
-                reservoir: ReservoirConfig {
-                    target_ready: 5,
-                    inflight_limit: 2,
-                    ..Default::default()
-                },
+                reservoir: ReservoirConfig::default(),
                 shard_count: SHARD_COUNT,
                 projection_partition_count: 16,
                 conflict_policy: CurrentExecutionConflictPolicy::Reject,

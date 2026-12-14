@@ -147,7 +147,7 @@ has a required property-based test task. Corpus checkpoints run the named suites
       `docs/readiness/conformance.md`; rows 4.23 and 4.26 link to it.
     - _Requirements: 12.1_
 
-- [ ] 2. Group 2 — `GROUP BY`, `ORDER BY` and the division
+- [x] 2. Group 2 — `GROUP BY`, `ORDER BY` and the division
   - [x] 2.1 `GROUP BY` and `ORDER BY` in the converter
     - Single-field check; allowlist `ExecutionStatus`, `TemporalNamespaceDivision`,
       `TemporalLowCardinalityKeyword*`; refusal naming the field as written; `ORDER BY`
@@ -246,7 +246,7 @@ has a required property-based test task. Corpus checkpoints run the named suites
       `default_lists_and_counts_agree_before_and_after_division_registration`
       checks lists, totals and status counts with and without a registered division.
     - _Requirements: 8.1_
-  - [ ] 2.12 Checkpoint: crate tests and clippy green; the `dsql-integration` tests of
+  - [x] 2.12 Checkpoint: crate tests and clippy green; the `dsql-integration` tests of
     `tokeira-projection` green against an ephemeral DSQL cluster; `TestAdvancedVisibilitySuite` and
     `TestAdvancedVisibilitySuiteLegacy` clean three times, the legacy entrypoint
     running with its converter override labelled as not honoured;
@@ -254,4 +254,21 @@ has a required property-based test task. Corpus checkpoints run the named suites
     still clean; Ledger row 4.24 updated; the batch `…/VisibilityQuery` leaves and
     `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility` re-run once
     with outcomes reported to their owning specs.
+    - DONE. The grouping change passed the crate tests and Clippy for
+      `tokeira-projection` and `tokeira-edge` (`cargo lint` without warnings,
+      workspace nextest 5,709 passed and 11 skipped). All 190 projection
+      tests with `dsql-integration` passed on each of two ephemeral DSQL
+      clusters, including `dsql_cancelled_visibility_start_preserves_next_write`.
+    - On `52a5b45e` with fork `af21f04b`, each of three runs gave 21 / 0 / 1
+      for each advanced entrypoint, 1 / 0 / 0 for workflow visibility and
+      2 / 0 / 0 for aliases. Only the Elasticsearch order test skipped.
+      The harness labelled the legacy `false` override
+      `TOKEIRA_CONFIG_TEST_UNHONOURED` on all 22 tests each time.
+      Ledger rows 4.23, 4.24 and 4.26 link to the
+      [query converter checkpoint](../../../docs/readiness/conformance.md#query-converter-after-the-merge-of-main).
+    - [Workflow batches](../v132-batch-operations-and-workers/tasks.md) record
+      all six public query cases passing and the separate, internal AdminService
+      query case failing. [Standalone activities](../v132-standalone-activities/tasks.md)
+      record the registry exclusions. [Schedules](../v132-lifecycle-fidelity/tasks.md)
+      record one pass each for the counts and next-action filters.
     - _Requirements: 11.1–11.3, 12.1, 12.2_

@@ -41,9 +41,9 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 | `search-attributes` — Search attributes | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `task-queue-management` — Task queue management, priority, and fairness | implemented | in-surface | general-availability | enabled | enabled | public-api: `WorkflowService.UpdateTaskQueueConfig` | task-queue / durable-live-api |
 | `user-fairness` — Task queue User Fairness | implemented | in-surface | general-availability | disabled | disabled | toml: `policy.task_queues.enable_fairness = true` | cluster, task-queue / startup-static |
-| `v132-activity-execution-operators` — Activity execution operators | stubbed | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
+| `v132-activity-execution-operators` — Activity execution operators | implemented | out-of-surface | absent | not-applicable | enabled | none | not-applicable / immutable |
 | `v132-count-workers` — Worker count | implemented | out-of-surface | absent | not-applicable | enabled | none | not-applicable / immutable |
-| `v132-time-skipping-poll` — Workflow time-skipping poll | stubbed | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
+| `v132-time-skipping-poll` — Workflow time-skipping poll | implemented | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
 | `visibility` — Workflow visibility | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `worker-compute-controller` — Worker Compute Controller | experimental | out-of-surface | experimental | disabled | disabled | toml: `policy.worker_compute.enabled = true` | cluster / startup-static |
 | `worker-config` — Worker configuration | unsupported | in-surface | general-availability | enabled | unavailable | unavailable | not-applicable / not-applicable |
@@ -258,9 +258,9 @@ Weighted within-priority handout is disabled by default, preserves metadata whil
 
 ### Activity execution operators (`v132-activity-execution-operators`)
 
-Deferred to v132-standalone-activities; outside the unchanged v1.31.0 claim.
+Workflow activities support pause, unpause, reset and options updates. Standalone requests receive the v1.32.0 default refusal.
 
-- Guidance: Absent from Temporal v1.31.0/API v1.62.8 and outside this compatibility claim.
+- Guidance: Supply a workflow ID to operate on a workflow activity. Standalone operator commands are disabled.
 - Prerequisites: none
 - Evidence: manual-review `.kiro/specs/v132-standalone-activities/`; manual-review `chasm/lib/activity/frontend.go:450-570 @ v1.32.0`
 
@@ -274,11 +274,11 @@ Counts live workers matching the ListWorkers query and system-worker selection b
 
 ### Workflow time-skipping poll (`v132-time-skipping-poll`)
 
-Deferred to v132-gated-surfaces; outside the unchanged v1.31.0 claim.
+Stock v1.32.0 rejection only. After execution and namespace checks the poll returns UNIMPLEMENTED because frontend.WorkflowTimeSkippingEnabled defaults to false.
 
 - Guidance: Absent from Temporal v1.31.0/API v1.62.8 and outside this compatibility claim.
 - Prerequisites: none
-- Evidence: manual-review `.kiro/specs/v132-gated-surfaces/`; manual-review `service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`
+- Evidence: manual-review `.kiro/specs/v132-gated-surfaces/`; manual-review `service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`; manual-review `common/dynamicconfig/constants.go:3639-3643 @ v1.32.0`
 
 ### Workflow visibility (`visibility`)
 
@@ -422,9 +422,6 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 
 | Field | Class | Default | Required in optional section | Restart | Owning feature | Guidance |
 |---|---|---|---|---|---|---|
-| `capacity.dsql.burst_capacity` | capacity | `1000` | no | yes | — | DSQL connection-rate burst allowance. |
-| `capacity.dsql.connection_rate_per_second` | capacity | `100` | no | yes | — | Fleet-wide DSQL connection establishment rate. |
-| `capacity.dsql.max_connections` | capacity | `10000` | no | yes | — | Fleet-wide DSQL connection ceiling. |
 | `capacity.performance.target_p99_wft_latency_ms` | capacity | `50` | no | yes | — | Capacity-planning workflow-task p99 latency target. |
 | `capacity.performance.target_workflow_starts_per_second` | capacity | `1000` | no | yes | — | Capacity-planning workflow-start target. |
 | `emergency.cap_poll_admission` | emergency | `<unset>` | no | yes | — | Emergency-only cap on concurrent poll admission. |
@@ -436,7 +433,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `infrastructure.dsql.conn_lease_table` | infrastructure | `<unset>` | no | yes | — | No longer used; still accepted so existing configurations load, ignored with a warning at startup. |
 | `infrastructure.dsql.endpoint` | infrastructure | `<unset>` | yes | yes | — | Required when storage is dsql; normally written by the provisioner. |
 | `infrastructure.dsql.migration_policy` | infrastructure | `<unset>` | no | yes | — | Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused. |
-| `infrastructure.dsql.rate_limiter_table` | infrastructure | `<unset>` | no | yes | — | Provisioned DynamoDB table for distributed rate limiting. |
+| `infrastructure.dsql.rate_limiter_table` | infrastructure | `<unset>` | no | yes | — | DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections. It also needs servicequotas:GetServiceQuota on the DSQL connection quota, and a hard open-file limit of at least 65,536 to hold its fair share of the cluster's connections; see What the Engine Needs Where It Runs in docs/architecture/060-connection-management.md. |
 | `infrastructure.dsql.readonly_role_arn` | infrastructure | `<unset>` | no | yes | — | Read-only identity for inspection tooling. |
 | `infrastructure.dsql.region` | infrastructure | `<unset>` | no | yes | — | Optional DSQL signing region; defaults to infrastructure.region. |
 | `infrastructure.dsql.runtime_role_arn` | infrastructure | `<unset>` | no | yes | — | Runtime identity for authoritative DSQL reads and writes. |

@@ -256,6 +256,19 @@ request shape works against Tokeira and the targeted release.
     work only on its own load signals (`.kiro/specs/load-driven-admission/requirements.md`,
     introduction). Example: two terminate batches started one after the other in one
     namespace both start on Tokeira; while the first runs, `1.32.0` refuses the second.
+11. WHEN `StartBatchOperation` is called, THE edge SHALL check the namespace
+    name's byte length before authentication. For example, a 1,001-byte name
+    yields `INVALID_ARGUMENT` with `Namespace length exceeds limit.` before
+    policy runs (`service/frontend/fx.go:294-305,679-684`,
+    `common/dynamicconfig/constants.go:494-496`,
+    `common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0`).
+    WHEN the name fits the limit and authentication succeeds, THE edge SHALL
+    authorize the method and request namespace, then resolve the namespace and
+    check its state before validating the batch
+    (`common/authorization/interceptor.go:160-184`,
+    `common/rpc/interceptor/namespace_validator.go:202-217,315-320 @ v1.32.0`).
+    For example, a batch without a job ID in an unknown namespace yields
+    `PERMISSION_DENIED` for a denied caller and `NOT_FOUND` for an allowed caller.
 
 ### Requirement 3: Describe echoes the selector
 

@@ -17,24 +17,24 @@ pub mod chasm_node;
 pub mod codec;
 pub mod config;
 pub mod connection;
-pub(crate) mod connection_coordinator;
 pub mod connection_factory;
 pub mod control_lease;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod control_lease_state_for_tests;
 pub(crate) mod convert;
-pub mod distributed_bucket;
-pub(crate) mod embedded_reservoir;
 pub(crate) mod key_codec;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod large_value_tests;
+pub(crate) mod ledger;
 pub mod migration;
 pub mod namespace;
 pub mod operation;
+pub(crate) mod process_limits;
 pub(crate) mod projection_image_parts;
 pub mod projection_log;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod query_plan_for_tests;
+pub(crate) mod quota;
 pub mod reservoir;
 pub mod run_repository;
 pub mod schema_compatibility;
@@ -53,8 +53,6 @@ pub use config::*;
 pub use connection::*;
 pub use connection_factory::*;
 pub use control_lease::*;
-pub use distributed_bucket::*;
-pub use embedded_reservoir::WarmupDeadline;
 pub use migration::*;
 pub use namespace::*;
 pub use operation::{OperationOutcome, in_operation};
@@ -67,6 +65,14 @@ pub use validation::*;
 pub use worker_compute_repository::*;
 pub use worker_deployment_repository::*;
 pub use worker_task_provenance::*;
+
+/// The most connections a test store holds. Many test processes share one
+/// cluster, each with a connection ledger of its own that believes it is the
+/// cluster's only node, so each holds few: its starting connections, one per
+/// operation class, and room for the rotator to replace one before retiring
+/// it.
+#[cfg(any(test, feature = "dsql-integration"))]
+pub const TEST_STORE_CONNECTIONS: usize = 10;
 
 /// Production DSQL storage foundation.
 #[derive(Debug)]
@@ -85,7 +91,6 @@ pub struct DsqlStore {
 
 #[derive(Debug)]
 struct StoreFoundationConfig {
-    reservoir: config::ReservoirConfig,
     migration: config::MigrationConfig,
     shard_count: u32,
     projection_partition_count: u32,
@@ -96,7 +101,6 @@ struct StoreFoundationConfig {
 impl From<config::DsqlPoolConfig> for StoreFoundationConfig {
     fn from(config: config::DsqlPoolConfig) -> Self {
         Self {
-            reservoir: config.reservoir,
             migration: config.migration,
             shard_count: config.shard_count,
             projection_partition_count: config.projection_partition_count,
@@ -109,7 +113,6 @@ impl From<config::DsqlPoolConfig> for StoreFoundationConfig {
 impl From<config::EmbeddedDsqlPoolConfig> for StoreFoundationConfig {
     fn from(config: config::EmbeddedDsqlPoolConfig) -> Self {
         Self {
-            reservoir: config.reservoir_config(),
             migration: config.migration,
             shard_count: config.shard_count,
             projection_partition_count: config.projection_partition_count,
@@ -122,8 +125,8 @@ impl From<config::EmbeddedDsqlPoolConfig> for StoreFoundationConfig {
 impl DsqlStore {
     /// Construct the foundational DSQL components from IAM auth settings.
     ///
-    /// The full startup sequence is internal: DynamoDB coordination validation,
-    /// distributed rate limiting, and reservoir warmup.
+    /// The full startup sequence is internal: the fleet's connection ledger,
+    /// then reservoir warmup.
     pub async fn connect(
         auth: config::DsqlAuthConfig,
         config: config::DsqlPoolConfig,
@@ -150,33 +153,43 @@ impl DsqlStore {
             &auth.endpoint,
             &region,
         )?);
-        // The rate limiter table must be reachable for a node to start: nodes
-        // that start together share the cluster's connection burst through it.
-        // Once running, a node rides out a DynamoDB failure on its fallback
-        // limiter. The client is injected by the caller (a runtime resource,
-        // not config) so config defaults never construct an SDK/TLS stack.
-        let bucket = Arc::new(distributed_bucket::DistributedTokenBucket::new(
+        // Every node of the fleet books its connects from one ledger in the
+        // coordination table, so the fleet keeps within the cluster's limits
+        // however many nodes it runs. A table that does not answer does not
+        // stop the start: the node opens nothing until it does, the ledger
+        // says why, naming the table, and warmup says how far it filled. The
+        // client is injected by the caller (a runtime resource, not config) so
+        // config defaults never construct an SDK/TLS stack.
+        let ledger = ledger::Ledger::in_dynamodb(
             ddb_client,
-            config.coordination.rate_limiter_table.clone(),
+            &config.coordination.rate_limiter_table,
             &auth.endpoint,
-            config.connection_rate_per_second,
-            config.burst_capacity,
-        ));
-        bucket.validate_table().await?;
-        let reservoir =
-            reservoir::Reservoir::start(config.reservoir.clone(), factory, bucket).await?;
-        Self::from_reservoir(reservoir, config).await
+            &region,
+        )
+        .await;
+        let reservoir = reservoir::Reservoir::start(
+            config.reservoir.clone(),
+            factory,
+            ledger,
+            Arc::new(process_limits::ProcessLimits::start()?),
+            reservoir::WarmupDeadline::new(std::time::Instant::now() + reservoir::WARMUP_TIMEOUT),
+        )
+        .await?;
+        let director = connection::DsqlConnectionDirector::start(reservoir)?;
+        Self::from_director(director, StoreFoundationConfig::from(config)).await
     }
 
     /// Construct a DynamoDB-free DSQL foundation for one embedded engine process.
     ///
     /// The caller owns the end-to-end startup deadline. This path constructs
-    /// only IAM authentication, the embedded raw-connection reservoir, five
-    /// operation-class budgets, and process-local connection admission.
+    /// only IAM authentication, the reservoir, class admission, and a
+    /// connection ledger in memory: the engine's owner claim makes it the
+    /// cluster's only engine. Like a fleet node, it holds what the ledger and
+    /// its process's limits allow.
     pub async fn connect_embedded(
         auth: config::DsqlAuthConfig,
         config: config::EmbeddedDsqlPoolConfig,
-        warmup_deadline: embedded_reservoir::WarmupDeadline,
+        warmup_deadline: reservoir::WarmupDeadline,
     ) -> anyhow::Result<Self> {
         config.validate()?;
         auth.validate()?;
@@ -187,62 +200,112 @@ impl DsqlStore {
             &auth.endpoint,
             &region,
         )?);
-        let reservoir_config = config.reservoir_config();
-        let coordinator: Arc<dyn connection_coordinator::EmbeddedConnectionCoordinator> = Arc::new(
-            connection_coordinator::ProcessLocalConnectionCoordinator::new(
-                config.max_connections,
-                config.connection_rate_per_second,
-                config.connection_burst,
-            )?,
-        );
-        let reservoir = embedded_reservoir::EmbeddedReservoir::start_with_deadline(
-            reservoir_config,
+        let ledger = ledger::Ledger::in_memory(&auth.endpoint, &region).await;
+        let reservoir = reservoir::Reservoir::start(
+            config.reservoir_config(),
             factory,
-            coordinator,
-            warmup_deadline.instant(),
+            ledger,
+            Arc::new(process_limits::ProcessLimits::start()?),
+            warmup_deadline,
         )
         .await?;
-        Self::from_embedded_reservoir(reservoir, StoreFoundationConfig::from(config)).await
+        let director = connection::DsqlConnectionDirector::start_embedded(reservoir)?;
+        Self::from_director(director, StoreFoundationConfig::from(config)).await
     }
 
     /// Construct the foundational DSQL components from a database URL for tests.
     ///
     /// This path deliberately bypasses IAM and DynamoDB so unit/integration
     /// tests can exercise repository behavior against a local PostgreSQL-like
-    /// endpoint without requiring AWS credentials.
+    /// endpoint without requiring AWS credentials: its connection ledger is
+    /// in memory, and reads a connection limit small enough for the test
+    /// processes of one run to share a cluster.
     #[cfg(any(test, feature = "dsql-integration"))]
     pub async fn from_database_url_for_tests(
         url: impl Into<String>,
         config: config::DsqlPoolConfig,
     ) -> anyhow::Result<Self> {
         config.validate()?;
-        let factory = Arc::new(connection_factory::DatabaseUrlConnectionFactory::new(url));
-        let bucket = Arc::new(distributed_bucket::DistributedTokenBucket::local_for_tests(
-            config.connection_rate_per_second,
-            config.burst_capacity,
-        ));
-        let reservoir =
-            reservoir::Reservoir::start(config.reservoir.clone(), factory, bucket).await?;
-        Self::from_reservoir(reservoir, config).await
+        Self::from_database_url_holding_for_tests(url, config, TEST_STORE_CONNECTIONS).await
     }
 
-    async fn from_reservoir(
-        reservoir: reservoir::Reservoir,
+    /// [`Self::from_database_url_for_tests`], holding at most `most`
+    /// connections, for a test that depends on the node's size. At least
+    /// [`MIN_TARGET`], one per operation class, or warmup waits its full time.
+    #[cfg(any(test, feature = "dsql-integration"))]
+    pub async fn from_database_url_holding_for_tests(
+        url: impl Into<String>,
         config: config::DsqlPoolConfig,
+        most: usize,
     ) -> anyhow::Result<Self> {
-        // One `Arc<DsqlConnectionDirector>` is shared by all DSQL surfaces so
-        // class budgets and reservoir state remain globally coordinated.
-        let director = connection::DsqlConnectionDirector::start(config.clone(), reservoir)?;
+        config.validate()?;
+        let factory = Arc::new(connection_factory::DatabaseUrlConnectionFactory::new(url));
+        let reservoir =
+            reservoir::Reservoir::start_alone_for_tests(config.reservoir.clone(), factory, most)
+                .await?;
+        let director = connection::DsqlConnectionDirector::start(reservoir)?;
         Self::from_director(director, StoreFoundationConfig::from(config)).await
     }
 
-    async fn from_embedded_reservoir(
-        reservoir: embedded_reservoir::EmbeddedReservoir,
-        config: StoreFoundationConfig,
+    /// [`Self::from_database_url_holding_for_tests`] on the ledger an
+    /// embedded engine uses: its items in memory, and the cluster's own
+    /// connection limit read through Service Quotas in `region` with the
+    /// default credentials. `most` may then reach past the small limit every
+    /// other test store reads, for a test of a large node.
+    #[cfg(feature = "dsql-integration")]
+    pub async fn from_database_url_with_quota_for_tests(
+        url: impl Into<String>,
+        config: config::DsqlPoolConfig,
+        most: usize,
+        region: &str,
     ) -> anyhow::Result<Self> {
-        let director =
-            connection::DsqlConnectionDirector::start_embedded(&config.reservoir, reservoir)?;
-        Self::from_director(director, config).await
+        config.validate()?;
+        let url = url.into();
+        let endpoint = url
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .get_host()
+            .to_owned();
+        let factory = Arc::new(connection_factory::DatabaseUrlConnectionFactory::new(url));
+        let ledger = ledger::Ledger::in_memory(&endpoint, region).await;
+        let reservoir = reservoir::Reservoir::start_on_ledger_for_tests(
+            config.reservoir.clone(),
+            factory,
+            ledger,
+            most,
+        )
+        .await?;
+        let director = connection::DsqlConnectionDirector::start(reservoir)?;
+        Self::from_director(director, StoreFoundationConfig::from(config)).await
+    }
+
+    /// Construct an embedded DSQL foundation from a database URL for tests.
+    ///
+    /// The embedded counterpart of [`Self::from_database_url_for_tests`]: no
+    /// IAM and no DynamoDB, and a connection ledger in memory. `most` caps the
+    /// connections it holds, as a process's limits would; at least
+    /// [`MIN_TARGET`], one per operation class.
+    #[cfg(any(test, feature = "dsql-integration"))]
+    pub async fn embedded_from_database_url_for_tests(
+        url: impl Into<String>,
+        config: config::EmbeddedDsqlPoolConfig,
+        warmup_deadline: reservoir::WarmupDeadline,
+        most: usize,
+    ) -> anyhow::Result<Self> {
+        config.validate()?;
+        let factory = Arc::new(connection_factory::DatabaseUrlConnectionFactory::new(url));
+        let ledger = ledger::Ledger::alone_for_tests("embedded.dsql.test").await;
+        let reservoir = reservoir::Reservoir::start(
+            config.reservoir_config(),
+            factory,
+            ledger,
+            Arc::new(process_limits::ProcessLimits::capped(
+                u64::try_from(most).unwrap_or(u64::MAX),
+            )),
+            warmup_deadline,
+        )
+        .await?;
+        let director = connection::DsqlConnectionDirector::start_embedded(reservoir)?;
+        Self::from_director(director, StoreFoundationConfig::from(config)).await
     }
 
     async fn from_director(
@@ -384,7 +447,7 @@ mod tests {
         };
         let config = config::DsqlPoolConfig {
             reservoir: config::ReservoirConfig {
-                target_ready: 0,
+                scan_interval: time::Duration::ZERO,
                 ..config::ReservoirConfig::default()
             },
             ..config::DsqlPoolConfig::default()

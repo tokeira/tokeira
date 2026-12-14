@@ -1,5 +1,8 @@
-//! Real SQLx startup cancellation on a one-slot reservoir. The coordinator
-//! observes retirement without replacing the production return processor.
+//! Real SQLx startup cancellation against a live database. The reservoir
+//! holds five connections and the test holds four of them, so every checkout
+//! it makes can only take the one connection under test: a cancelled start
+//! must come back settled on that same connection, and only a connection
+//! marked bad is replaced.
 
 use std::{
     future::Future,
@@ -8,10 +11,9 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Waker},
-    time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use sqlx::{PgConnection, postgres::PgPoolOptions};
 use uuid::Uuid;
@@ -20,45 +22,32 @@ use crate::{
     ConnectionDirector, DbClass,
     contract_tests::required_url,
     dsql::{
-        DatabaseUrlConnectionFactory, DsqlConnectionDirector, DsqlPermit, MigrationRunner,
-        ReservoirConfig,
-        connection_coordinator::{
-            EmbeddedConnectionCoordinator, ProcessLocalConnectionCoordinator,
-        },
-        embedded_reservoir::EmbeddedReservoir,
+        DatabaseUrlConnectionFactory, DsqlConnectionDirector, DsqlPermit, MIN_TARGET,
+        MigrationRunner, Reservoir, ReservoirConfig,
+        connection_factory::{ConnectionFactoryError, PhysicalConnectionFactory},
     },
 };
 
 #[derive(Debug)]
-struct CountedCoordinator {
-    inner: ProcessLocalConnectionCoordinator,
-    creations: AtomicUsize,
-    releases: AtomicUsize,
+struct CountedFactory {
+    inner: DatabaseUrlConnectionFactory,
+    creations: Arc<AtomicUsize>,
 }
 
 #[async_trait]
-impl EmbeddedConnectionCoordinator for CountedCoordinator {
-    async fn validate(&self) -> Result<()> {
-        self.inner.validate().await
-    }
-    async fn acquire_slot(&self) -> Result<()> {
-        self.inner.acquire_slot().await
-    }
-    async fn acquire_creation_token(&self) -> Result<()> {
-        self.inner.acquire_creation_token().await?;
+impl PhysicalConnectionFactory for CountedFactory {
+    async fn create_connection(&self) -> Result<PgConnection, ConnectionFactoryError> {
         self.creations.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        self.inner.create_connection().await
     }
-    fn release_slot(&self) {
-        self.releases.fetch_add(1, Ordering::SeqCst);
-        self.inner.release_slot();
-    }
-    fn used_slots(&self) -> usize {
-        self.inner.used_slots()
-    }
-    async fn shutdown(&self) -> Result<()> {
-        self.inner.shutdown().await
-    }
+}
+
+fn connection_id(permit: &DsqlPermit) -> u64 {
+    permit
+        .entry
+        .as_ref()
+        .expect("a permit holds its connection until it is dropped")
+        .id
 }
 
 fn cancel_pending(start: impl Future) -> Result<()> {
@@ -134,33 +123,43 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
         .connect(&url)
         .await?;
     MigrationRunner::embedded().apply(&pool).await?;
-    let config = ReservoirConfig {
-        target_ready: 1,
-        inflight_limit: 1,
-        ..Default::default()
-    };
-    let coordinator = Arc::new(CountedCoordinator {
-        inner: ProcessLocalConnectionCoordinator::new(1, 10.0, 1)?,
-        creations: AtomicUsize::new(0),
-        releases: AtomicUsize::new(0),
-    });
-    let reservoir = EmbeddedReservoir::start_with_deadline(
-        config.clone(),
-        Arc::new(DatabaseUrlConnectionFactory::new(url)),
-        coordinator.clone(),
-        Instant::now() + Duration::from_secs(30),
+    let creations = Arc::new(AtomicUsize::new(0));
+    // At its starting size the reservoir keeps no place for rotation, so it
+    // opens exactly its five connections and nothing more until one leaves.
+    let reservoir = Reservoir::start_alone_for_tests(
+        ReservoirConfig::default(),
+        Arc::new(CountedFactory {
+            inner: DatabaseUrlConnectionFactory::new(url),
+            creations: Arc::clone(&creations),
+        }),
+        MIN_TARGET,
     )
     .await?;
-    let director = DsqlConnectionDirector::start_embedded(&config, reservoir)?;
+    let director = DsqlConnectionDirector::start(reservoir)?;
     let key = Uuid::new_v4();
     let result = async {
+        let mut others = Vec::new();
+        for class in [
+            DbClass::Control,
+            DbClass::Commit,
+            DbClass::Projection,
+            DbClass::Maintenance,
+        ] {
+            others.push(director.acquire(class).await?);
+        }
+        let opened = creations.load(Ordering::SeqCst);
+        ensure!(
+            opened == MIN_TARGET,
+            "the reservoir opened {opened} connections"
+        );
         let mut permit = director.acquire(DbClass::Read).await?;
+        let under_test = connection_id(&permit);
         drop(permit.begin_read_only());
         ensure!(
-            !permit.marked_bad,
-            "an unpolled BEGIN changed permit health"
+            !permit.unsettled && !permit.marked_bad,
+            "an unpolled BEGIN changed the permit's state"
         );
-        for (index, read_only) in [true, false].into_iter().enumerate() {
+        for read_only in [true, false] {
             // A manual first poll reaches SQLx's real socket wait. Cancellation
             // is driven by Pending, not a timer racing network latency.
             if read_only {
@@ -169,20 +168,25 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
                 cancel_pending(permit.begin())?;
             }
             ensure!(
-                permit.marked_bad,
-                "cancelled startup left the permit reusable"
+                permit.unsettled,
+                "a cancelled start left the connection marked settled"
             );
             ensure!(
-                coordinator.used_slots() == 1,
-                "startup guard released the slot early"
+                !permit.marked_bad,
+                "a cancelled start marked the connection broken"
             );
             drop(permit);
-            // With one physical slot, this awaited checkout cannot complete
-            // until the return processor retires and the refiller replaces it.
-            permit = director.acquire(DbClass::Commit).await?;
-            ensure!(coordinator.creations.load(Ordering::SeqCst) == index + 2);
-            ensure!(coordinator.releases.load(Ordering::SeqCst) == index + 1);
-            ensure!(coordinator.used_slots() == 1);
+            // The only free connection is the one just returned, and its
+            // admission comes back only once the settler has settled it.
+            permit = director
+                .acquire(DbClass::Commit)
+                .await
+                .context("the cancelled start's connection did not come back")?;
+            ensure!(connection_id(&permit) == under_test);
+            ensure!(
+                creations.load(Ordering::SeqCst) == MIN_TARGET,
+                "a cancelled start cost its connection"
+            );
             let mut write = permit.begin().await?;
             sqlx::query("SELECT 1 FROM workflow_hot WHERE false FOR UPDATE")
                 .fetch_all(&mut *write)
@@ -191,28 +195,31 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
         }
         preserve_transactions(&mut permit, key).await?;
         ensure!(
-            !permit.marked_bad,
-            "successful transactions poisoned the permit"
+            !permit.unsettled && !permit.marked_bad,
+            "successful transactions left the connection unsettled or broken"
         );
         drop(permit);
         let mut permit = director.acquire(DbClass::Read).await?;
+        ensure!(connection_id(&permit) == under_test);
         ensure!(
-            coordinator.creations.load(Ordering::SeqCst) == 3,
-            "healthy return replaced its connection"
+            creations.load(Ordering::SeqCst) == MIN_TARGET,
+            "a healthy return replaced its connection"
         );
-        ensure!(coordinator.releases.load(Ordering::SeqCst) == 2);
         permit.mark_bad();
         permit.begin_read_only().await?.commit().await?;
         permit.begin().await?.rollback().await?;
         ensure!(
             permit.marked_bad,
-            "successful startup cleared a prior bad mark"
+            "a successful start cleared a prior bad mark"
         );
         drop(permit);
+        // The broken connection is retired, and the read waits for the
+        // replacement the refiller opens in its place.
         let permit = director.acquire(DbClass::Read).await?;
-        ensure!(coordinator.creations.load(Ordering::SeqCst) == 4);
-        ensure!(coordinator.releases.load(Ordering::SeqCst) == 3);
+        ensure!(connection_id(&permit) != under_test);
+        ensure!(creations.load(Ordering::SeqCst) == MIN_TARGET + 1);
         drop(permit);
+        drop(others);
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -232,7 +239,7 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
     }
     .await;
     pool.close().await;
-    let result = [
+    [
         ("connection shutdown", shutdown),
         ("fixture cleanup", cleanup),
     ]
@@ -243,13 +250,5 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
         }
         (Err(error), _) | (_, Err(error)) => Err(error),
         _ => Ok(()),
-    });
-    result?;
-    ensure!(coordinator.used_slots() == 0);
-    ensure!(coordinator.creations.load(Ordering::SeqCst) == 4);
-    ensure!(
-        coordinator.releases.load(Ordering::SeqCst) == 4,
-        "physical slots were not released exactly once"
-    );
-    Ok(())
+    })
 }

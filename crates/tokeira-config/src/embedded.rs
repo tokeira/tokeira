@@ -12,17 +12,9 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::{ConfigError, TokeiraConfig};
+use crate::{ConfigError, TokeiraConfig, retired::warn_retired_settings};
 
 const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 900_000;
-const DEFAULT_MAX_CONNECTIONS: usize = 8;
-const DEFAULT_CONCURRENT_CONNECTION_CREATIONS: usize = 2;
-const DEFAULT_CONNECTION_RATE_PER_SECOND: f64 = 8.0;
-const DEFAULT_CONNECTION_BURST: u64 = 2;
-const MAX_EMBEDDED_CONNECTIONS: usize = 16;
-const MAX_CONCURRENT_CONNECTION_CREATIONS: usize = 4;
-const MAX_CONNECTION_RATE_PER_SECOND: f64 = 16.0;
-const MAX_CONNECTION_BURST: u64 = 4;
 
 /// Complete startup configuration for an in-process engine.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,14 +67,12 @@ impl EmbeddedEngineConfig {
                     &mut errors,
                 );
                 validate_nonempty(&config.region, "storage.region", &mut errors);
-                validate_limits(&config.limits, &mut errors);
             }
             EmbeddedStorageConfig::ExistingDsql(config) => {
                 validate_nonempty(&config.region, "storage.region", &mut errors);
                 validate_nonempty(&config.cluster_id, "storage.cluster_id", &mut errors);
                 validate_nonempty(&config.cluster_arn, "storage.cluster_arn", &mut errors);
                 validate_nonempty(&config.endpoint, "storage.endpoint", &mut errors);
-                validate_limits(&config.limits, &mut errors);
             }
         }
 
@@ -91,6 +81,38 @@ impl EmbeddedEngineConfig {
         } else {
             Err(EmbeddedConfigError::Validation(errors))
         }
+    }
+
+    /// The retired keys this configuration sets, by full dotted path in the
+    /// embedded document, in a fixed order: the server's (under `server.`),
+    /// then the storage `limits` fields. One entry per key, none for a key
+    /// left out.
+    ///
+    /// Pure, so a configuration can be checked without a log capture. The
+    /// engine passes the result to [`warn_retired_settings`] once per start;
+    /// validation never warns, because a host may validate a configuration
+    /// more than once.
+    #[must_use]
+    pub fn retired_settings(&self) -> Vec<String> {
+        let server = self
+            .server
+            .retired_settings()
+            .into_iter()
+            .map(|key| format!("server.{key}"));
+        let limits = match &self.storage {
+            EmbeddedStorageConfig::InMemory => Vec::new(),
+            EmbeddedStorageConfig::ManagedDsql(config) => config.limits.retired_settings(),
+            EmbeddedStorageConfig::ExistingDsql(config) => config.limits.retired_settings(),
+        };
+        server
+            .chain(limits.into_iter().map(str::to_owned))
+            .collect()
+    }
+
+    /// Log one warning for each key [`Self::retired_settings`] returns. Call
+    /// once per engine start; the host's tracing subscriber receives them.
+    pub fn warn_retired_settings(&self) {
+        warn_retired_settings(&self.retired_settings());
     }
 
     /// Return the effective migration policy after explicit storage intent validates.
@@ -172,8 +194,9 @@ pub struct ManagedEmbeddedDsqlConfig {
     /// Managed mode defaults to automatic migration only after intent validation.
     #[serde(default)]
     pub migration_policy: Option<DsqlMigrationPolicy>,
-    /// Deliberately small process-local connection-creation envelope.
-    #[serde(default)]
+    /// Retired connection limits: accepted so an older configuration keeps
+    /// loading, read by nothing.
+    #[serde(default, skip_serializing_if = "EmbeddedDsqlLimits::is_unset")]
     pub limits: EmbeddedDsqlLimits,
     /// Optional creation metadata; never used for discovery or identity.
     #[serde(default)]
@@ -208,8 +231,9 @@ pub struct ExistingEmbeddedDsqlConfig {
     pub endpoint: String,
     /// Explicit policy required for an operator-supplied cluster.
     pub migration_policy: DsqlMigrationPolicy,
-    /// Deliberately small process-local connection-creation envelope.
-    #[serde(default)]
+    /// Retired connection limits: accepted so an older configuration keeps
+    /// loading, read by nothing.
+    #[serde(default, skip_serializing_if = "EmbeddedDsqlLimits::is_unset")]
     pub limits: EmbeddedDsqlLimits,
 }
 
@@ -223,28 +247,66 @@ pub enum DsqlMigrationPolicy {
     ValidateOnly,
 }
 
-/// Bounded connection resources available to one embedded DSQL process.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The retired `storage.limits` table of a DSQL embedded engine.
+///
+/// The engine manages its DSQL connections itself (see [`crate::retired`]):
+/// its connection ledger and its process's own limits decide how many
+/// connections it holds, so none of these fields has an effect. Each still
+/// parses, with the type it always had, so a configuration written for an
+/// earlier release loads, and validation refuses no value of one.
+/// [`EmbeddedEngineConfig::retired_settings`] names each field set so the
+/// engine can warn about it once.
+///
+/// The storage table is decoded through `serde_json::Value`, which cannot
+/// hold a non-finite float, so a `nan` or `inf` rate arrives as unset: the
+/// configuration loads, without a warning for that field.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddedDsqlLimits {
-    /// Maximum physical database connections.
-    pub max_connections: usize,
-    /// Maximum connection establishments simultaneously in flight.
-    pub concurrent_connection_creations: usize,
-    /// Maximum sustained connection-establishment rate.
-    pub connection_rate_per_second: f64,
-    /// Maximum connection-establishment token burst.
-    pub connection_burst: u64,
+    /// Retired; was the maximum number of physical database connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+    /// Retired; was the number of connection establishments in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrent_connection_creations: Option<usize>,
+    /// Retired; was the sustained connection-establishment rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_rate_per_second: Option<f64>,
+    /// Retired; was the connection-establishment burst.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_burst: Option<u64>,
 }
 
-impl Default for EmbeddedDsqlLimits {
-    fn default() -> Self {
-        Self {
-            max_connections: DEFAULT_MAX_CONNECTIONS,
-            concurrent_connection_creations: DEFAULT_CONCURRENT_CONNECTION_CREATIONS,
-            connection_rate_per_second: DEFAULT_CONNECTION_RATE_PER_SECOND,
-            connection_burst: DEFAULT_CONNECTION_BURST,
-        }
+impl EmbeddedDsqlLimits {
+    /// Whether no retired field is set.
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        self.retired_settings().is_empty()
+    }
+
+    /// The full path of each field that is set, in declaration order.
+    fn retired_settings(&self) -> Vec<&'static str> {
+        [
+            (
+                "storage.limits.max_connections",
+                self.max_connections.is_some(),
+            ),
+            (
+                "storage.limits.concurrent_connection_creations",
+                self.concurrent_connection_creations.is_some(),
+            ),
+            (
+                "storage.limits.connection_rate_per_second",
+                self.connection_rate_per_second.is_some(),
+            ),
+            (
+                "storage.limits.connection_burst",
+                self.connection_burst.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
     }
 }
 
@@ -294,43 +356,6 @@ fn validate_nonempty_path(value: &Path, field: &str, errors: &mut Vec<EmbeddedVa
     }
 }
 
-fn validate_limits(limits: &EmbeddedDsqlLimits, errors: &mut Vec<EmbeddedValidationError>) {
-    if !(1..=MAX_EMBEDDED_CONNECTIONS).contains(&limits.max_connections) {
-        errors.push(EmbeddedValidationError::new(
-            "storage.limits.max_connections",
-            "must be between 1 and 16 in embedded mode",
-        ));
-    }
-    if !(1..=MAX_CONCURRENT_CONNECTION_CREATIONS).contains(&limits.concurrent_connection_creations)
-    {
-        errors.push(EmbeddedValidationError::new(
-            "storage.limits.concurrent_connection_creations",
-            "must be between 1 and 4 in embedded mode",
-        ));
-    }
-    if limits.concurrent_connection_creations > limits.max_connections {
-        errors.push(EmbeddedValidationError::new(
-            "storage.limits.concurrent_connection_creations",
-            "must not exceed max_connections",
-        ));
-    }
-    if !limits.connection_rate_per_second.is_finite()
-        || limits.connection_rate_per_second <= 0.0
-        || limits.connection_rate_per_second > MAX_CONNECTION_RATE_PER_SECOND
-    {
-        errors.push(EmbeddedValidationError::new(
-            "storage.limits.connection_rate_per_second",
-            "must be finite and between 0 and 16 in embedded mode",
-        ));
-    }
-    if !(1..=MAX_CONNECTION_BURST).contains(&limits.connection_burst) {
-        errors.push(EmbeddedValidationError::new(
-            "storage.limits.connection_burst",
-            "must be between 1 and 4 in embedded mode",
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -349,28 +374,37 @@ mod tests {
     }
 
     #[test]
-    fn exact_limit_defaults_and_maxima_validate() {
-        assert_eq!(
-            EmbeddedDsqlLimits::default(),
-            EmbeddedDsqlLimits {
-                max_connections: 8,
-                concurrent_connection_creations: 2,
-                connection_rate_per_second: 8.0,
-                connection_burst: 2,
-            }
-        );
+    fn limits_default_to_unset_and_values_once_refused_validate() {
+        assert!(EmbeddedDsqlLimits::default().is_unset());
+        assert!(managed_config().retired_settings().is_empty());
 
+        // Each value lies outside the range validation used to enforce.
         let mut config = managed_config();
         config.storage = EmbeddedStorageConfig::ManagedDsql(ManagedEmbeddedDsqlConfig {
             limits: EmbeddedDsqlLimits {
-                max_connections: 16,
-                concurrent_connection_creations: 4,
-                connection_rate_per_second: 16.0,
-                connection_burst: 4,
+                max_connections: Some(0),
+                concurrent_connection_creations: Some(17),
+                connection_rate_per_second: Some(-1.0),
+                connection_burst: Some(1_000),
             },
             ..managed_dsql_config()
         });
-        config.validate().expect("maximum embedded envelope");
+        config.validate().expect("retired limits are never refused");
+        assert_eq!(
+            config.retired_settings(),
+            [
+                "storage.limits.max_connections",
+                "storage.limits.concurrent_connection_creations",
+                "storage.limits.connection_rate_per_second",
+                "storage.limits.connection_burst",
+            ]
+        );
+    }
+
+    #[test]
+    fn unset_limits_are_left_out_of_the_serialized_document() {
+        let encoded = toml::to_string(&managed_config()).expect("serialize embedded config");
+        assert!(!encoded.contains("storage.limits"), "{encoded}");
     }
 
     #[test]
@@ -474,10 +508,10 @@ mod tests {
         #[test]
         fn property_embedded_configuration_is_explicit_and_closed(
             mode in 0u8..3,
-            max_connections in 0usize..20,
-            concurrent_creations in 0usize..8,
-            rate in -2.0f64..20.0,
-            burst in 0u64..8,
+            max_connections in proptest::option::of(0usize..20),
+            concurrent_creations in proptest::option::of(0usize..8),
+            rate in proptest::option::of(-2.0f64..20.0),
+            burst in proptest::option::of(0u64..8),
             include_managed_policy in any::<bool>(),
         ) {
             let limits = EmbeddedDsqlLimits {
@@ -516,15 +550,8 @@ mod tests {
                 std::mem::discriminant(&config.storage),
             );
 
-            let limits_valid = (1..=16).contains(&limits.max_connections)
-                && (1..=4).contains(&limits.concurrent_connection_creations)
-                && limits.concurrent_connection_creations <= limits.max_connections
-                && limits.connection_rate_per_second.is_finite()
-                && limits.connection_rate_per_second > 0.0
-                && limits.connection_rate_per_second <= 16.0
-                && (1..=4).contains(&limits.connection_burst);
-            let expected_valid = mode == 0 || limits_valid;
-            prop_assert_eq!(decoded.validate().is_ok(), expected_valid);
+            // The retired limits never decide validity.
+            prop_assert!(decoded.validate().is_ok());
 
             let expected_policy = match mode {
                 0 => None,

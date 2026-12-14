@@ -9,8 +9,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::{
-    BudgetAllocationResult, BundleLease, ControlRepository, DbClass, GenerationAdvanceResult,
-    LeaseOutcome, LeaseRepository,
+    BundleLease, ControlRepository, DbClass, GenerationAdvanceResult, LeaseOutcome, LeaseRepository,
 };
 
 use super::{DsqlRunRepository, epoch_from_sql, epoch_to_sql};
@@ -377,59 +376,6 @@ impl ControlRepository for DsqlRunRepository {
             read_generation(permit.connection()?).await
         })
     }
-
-    #[instrument(name = "dsql.allocate_budget", skip(self), fields(expected_version, allocator_id = %allocator_id))]
-    async fn allocate_budget(
-        &self,
-        expected_version: u64,
-        allocator_id: Uuid,
-        rate_budget: f64,
-        capacity_budget: u64,
-    ) -> Result<BudgetAllocationResult> {
-        record_dsql_operation!(self, "allocate_budget", None, {
-            let expected_version =
-                convert::i64_from_u64(expected_version, "budget_allocation.version")?;
-            let capacity_budget =
-                convert::i64_from_u64(capacity_budget, "budget_allocation.capacity_budget")?;
-            let mut permit = self.director.acquire(DbClass::Control).await?;
-            let row = sqlx::query_as::<_, (i64,)>(
-                "UPDATE budget_allocation
-             SET version = version + 1,
-                 allocator_id = $2,
-                 allocated_at = now(),
-                 rate_budget = $3,
-                 capacity_budget = $4
-             WHERE id = 1 AND version = $1
-             RETURNING version",
-            )
-            .bind(expected_version)
-            .bind(allocator_id)
-            .bind(rate_budget)
-            .bind(capacity_budget)
-            .fetch_optional(permit.connection()?)
-            .await
-            .context("failed to allocate connection budget")?;
-
-            match row {
-                Some((version,)) => Ok(BudgetAllocationResult::Allocated {
-                    version: convert::u64_from_i64(version, "budget_allocation.version")?,
-                }),
-                // Read on the connection this operation holds: see
-                // `read_generation`.
-                None => Ok(BudgetAllocationResult::Conflict {
-                    current_version: read_budget_version(permit.connection()?).await?,
-                }),
-            }
-        })
-    }
-
-    #[instrument(name = "dsql.current_budget_version", skip(self))]
-    async fn current_budget_version(&self) -> Result<u64> {
-        record_dsql_operation!(self, "current_budget_version", None, {
-            let mut permit = self.director.acquire(DbClass::Control).await?;
-            read_budget_version(permit.connection()?).await
-        })
-    }
 }
 
 /// Read the routing generation on a connection the caller already holds.
@@ -452,16 +398,6 @@ async fn read_generation(connection: &mut PgConnection) -> Result<GenerationCoun
     )?))
 }
 
-/// Read the budget allocation's version on a connection the caller already
-/// holds, for the reason given on [`read_generation`].
-async fn read_budget_version(connection: &mut PgConnection) -> Result<u64> {
-    let (version,) =
-        sqlx::query_as::<_, (i64,)>("SELECT version FROM budget_allocation WHERE id = 1")
-            .fetch_one(connection)
-            .await
-            .context("failed to read budget allocation version")?;
-    convert::u64_from_i64(version, "budget_allocation.version")
-}
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum RenewDecision {
     Renew,

@@ -10,27 +10,27 @@
 //! (`docs/testing/dsql-live-suites.md`).
 //!
 //! **The setup.** The runtime has one lane, so every run shares it, and its
-//! reservoir target gives the `Commit` class a small allocation above one. A
-//! lane runs up to `N = max(lane_count, ceiling)` activations of different
-//! runs at once, where the ceiling is that allocation; with one lane, `N` is
-//! the allocation. The test starts `3 * N` runs and signals each of them
-//! several times, every run's work concurrently with every other's.
+//! store holds a few connections. A lane runs up to
+//! `N = max(lane_count, ceiling)` activations of different runs at once, where
+//! the ceiling is the most connections the store may hold; with one lane, `N`
+//! is that most. The test starts `3 * N` runs and signals each of them several
+//! times, every run's work concurrently with every other's.
 //!
-//! **What bounds the permits.** The `dsql.commit_transition` span opens before
-//! the commit waits for its `Commit` permit, so open spans include commits
-//! still queued for one and can't bound the permits held. The window measured
+//! **What bounds the connections.** The `dsql.commit_transition` span opens before
+//! the commit waits for its connection, so open spans include commits still
+//! queued for one and can't bound the connections held. The window measured
 //! instead is narrower: from the first SQLx statement event inside an attempt's
 //! span to its last. SQLx reports each statement as a `sqlx::query` event when
 //! the statement finishes, and the first one (the fence read) runs on the
 //! connection the permit lent, after BEGIN; the last (COMMIT, or ROLLBACK for
 //! an attempt that lost) runs before the permit is dropped. Every window
 //! therefore sits inside a held permit, and the peak number of windows open at
-//! once is at most the number of permits held then. Only the repository's
+//! once is at most the number of connections held then. Only the repository's
 //! attempt span counts (the one carrying `expected_seq`; the trait-boundary
-//! span of the same name carries none). Other operations of the `Commit` class
-//! share the permits without being counted, which only lowers the peak, so
-//! the upper bound stays sound; a peak above one shows same-lane commits
-//! really overlapped.
+//! span of the same name carries none). Other operations share the
+//! connections without being counted, which only lowers the peak, so the
+//! upper bound stays sound; a peak above one shows same-lane commits really
+//! overlapped.
 
 use std::{
     collections::BTreeMap,
@@ -48,10 +48,7 @@ use tokeira_runtime::{
 };
 use tokeira_storage::{
     CommitResult, ConnectionDirector, DbClass, LeaseRepository, RunRepository,
-    dsql::{
-        DsqlPoolConfig, DsqlStore, MIN_TARGET, MigrationConfig, ReservoirConfig,
-        run_repository::DsqlRunRepository,
-    },
+    dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig, run_repository::DsqlRunRepository},
 };
 use tokeira_types::{
     ExecutionRef, NamespaceId, Payload, Payloads, RequestContext, RequestId, RunKey, ShardId,
@@ -71,19 +68,12 @@ const OWNER: &str = "lane-concurrency";
 const WORKFLOW_QUEUE: &str = "lane-concurrency-workflow";
 const COMMIT_SPAN: &str = "dsql.commit_transition";
 const LANE_COUNT: usize = 1;
-/// The reservoir's configured target. `default_allocations` in
-/// `tokeira-storage`'s connection director gives every class one permit and
-/// the `Commit` class half of the rest: `1 + (9 - MIN_TARGET) / 2 = 3`. So
-/// `N = max(1, 3) = 3`, and a lane can run more activations than one at once
+/// The most connections the store holds, which
+/// `RunRepository::commit_concurrency_ceiling` reports for DSQL. So
+/// `N = max(1, 9) = 9`, and a lane can run more activations than one at once
 /// while the cluster sees only a few concurrent commits.
-const RESERVOIR_TARGET: usize = 9;
+const HOLDING: usize = 9;
 const SIGNALS_PER_RUN: usize = 8;
-
-/// The `Commit` allocation `default_allocations` gives `RESERVOIR_TARGET`,
-/// which `RunRepository::commit_concurrency_ceiling` reports for DSQL.
-const fn commit_allocation() -> usize {
-    1 + (RESERVOIR_TARGET - MIN_TARGET) / 2
-}
 
 // ---------------------------------------------------------------------------
 // Recorder
@@ -411,21 +401,17 @@ async fn dsql_lane_concurrent_commits_stay_within_commit_permits() -> Result<()>
         return Ok(());
     };
     let recorder = install();
-    let store = DsqlStore::from_database_url_for_tests(
+    let store = DsqlStore::from_database_url_holding_for_tests(
         url,
         DsqlPoolConfig {
             migration: MigrationConfig {
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: ReservoirConfig {
-                target_ready: RESERVOIR_TARGET,
-                inflight_limit: 2,
-                ..ReservoirConfig::default()
-            },
             shard_count: SHARD_COUNT,
             ..DsqlPoolConfig::default()
         },
+        HOLDING,
     )
     .await?;
     {
@@ -440,14 +426,13 @@ async fn dsql_lane_concurrent_commits_stay_within_commit_permits() -> Result<()>
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
 
-    let allocation = commit_allocation();
     assert_eq!(
         repo.commit_concurrency_ceiling(),
-        Some(allocation),
-        "the repository's commit ceiling is the Commit allocation of the reservoir target"
+        Some(HOLDING),
+        "the repository's commit ceiling is the most connections the store holds"
     );
     // The lane's activation bound, as `node_activation_bound` computes it.
-    let slots = LANE_COUNT.max(allocation);
+    let slots = LANE_COUNT.max(HOLDING);
     assert!(slots >= 2, "N = {slots} lets no two runs overlap");
 
     // Controller-managed placement fences every write with the home's lease,
@@ -529,7 +514,7 @@ async fn dsql_lane_concurrent_commits_stay_within_commit_permits() -> Result<()>
     #[allow(clippy::print_stdout)] // The run's summary, visible with `--no-capture`.
     {
         println!(
-            "lane concurrency: runs={run_count} signals={} N={slots} commit_allocation={allocation} \
+            "lane concurrency: runs={run_count} signals={} N={slots} holding={HOLDING} \
              peak_concurrent_commits={peak} attempts={} committed={committed} elapsed={elapsed:?}",
             run_count * SIGNALS_PER_RUN,
             windows.len(),
@@ -549,8 +534,8 @@ async fn dsql_lane_concurrent_commits_stay_within_commit_permits() -> Result<()>
         windows.len()
     );
     assert!(
-        peak <= allocation,
-        "{peak} commits held a connection at once; the Commit class has {allocation} permits"
+        peak <= HOLDING,
+        "{peak} commits held a connection at once; the store holds at most {HOLDING}"
     );
     Ok(())
 }

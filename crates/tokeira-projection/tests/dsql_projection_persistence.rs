@@ -587,11 +587,7 @@ impl TestContext {
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../tokeira-storage/migrations"),
             },
-            reservoir: tokeira_storage::dsql::ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 2,
-                ..tokeira_storage::dsql::ReservoirConfig::default()
-            },
+            reservoir: tokeira_storage::dsql::ReservoirConfig::default(),
             ..DsqlPoolConfig::default()
         };
         let store = DsqlStore::from_database_url_for_tests(url.clone(), config).await?;

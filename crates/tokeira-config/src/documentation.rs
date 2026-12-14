@@ -77,6 +77,13 @@ macro_rules! field {
 ///
 /// Live task-queue rates and fairness-weight overrides are intentionally absent:
 /// they are authored through `UpdateTaskQueueConfig`, not startup TOML.
+///
+/// Retired keys are absent too. The engine manages its DSQL connections itself,
+/// so the `[capacity.dsql]` keys (`max_connections`, `connection_rate_per_second`,
+/// `burst_capacity`) are still accepted, so that older documents load, but they
+/// are ignored and `tokeirad` logs one warning for each one set
+/// ([`crate::TokeiraConfig::retired_settings`]). Documenting them would offer
+/// operators a setting that does nothing.
 pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
     field!(
         "infrastructure.peer.path",
@@ -156,7 +163,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "<unset>",
         false,
         None,
-        "Provisioned DynamoDB table for distributed rate limiting."
+        "DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections. It also needs servicequotas:GetServiceQuota on the DSQL connection quota, and a hard open-file limit of at least 65,536 to hold its fair share of the cluster's connections; see What the Engine Needs Where It Runs in docs/architecture/060-connection-management.md."
     ),
     field!(
         "infrastructure.dsql.conn_lease_table",
@@ -815,30 +822,6 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "Capacity-planning workflow-task p99 latency target."
     ),
     field!(
-        "capacity.dsql.max_connections",
-        Capacity,
-        "10000",
-        false,
-        None,
-        "Fleet-wide DSQL connection ceiling."
-    ),
-    field!(
-        "capacity.dsql.connection_rate_per_second",
-        Capacity,
-        "100",
-        false,
-        None,
-        "Fleet-wide DSQL connection establishment rate."
-    ),
-    field!(
-        "capacity.dsql.burst_capacity",
-        Capacity,
-        "1000",
-        false,
-        None,
-        "DSQL connection-rate burst allowance."
-    ),
-    field!(
         "emergency.disable_stickiness",
         Emergency,
         "false",
@@ -1020,11 +1003,6 @@ build_id = "build-a"
 [capacity.performance]
 target_workflow_starts_per_second = 1000
 target_p99_wft_latency_ms = 50
-
-[capacity.dsql]
-max_connections = 10000
-connection_rate_per_second = 100
-burst_capacity = 1000
 
 [emergency]
 disable_stickiness = false

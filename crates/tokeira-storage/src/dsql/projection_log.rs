@@ -120,7 +120,7 @@ impl DsqlProjectionLog {
     ) -> Result<ProjectionPage> {
         if limit == 0 {
             // A zero-limit read is a bookkeeping operation. Avoiding a connection
-            // checkout keeps it from consuming class budget.
+            // checkout keeps it from taking a projection admission.
             metrics::record_dsql_projection_batch_size(partition_id, 0);
             return Ok(ProjectionPage {
                 images: Vec::new(),

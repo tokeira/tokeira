@@ -1,105 +1,113 @@
-//! Warm raw DSQL connection reservoir.
+//! The DSQL connection reservoir: the one pool of physical connections every
+//! engine holds, whether it runs as one node of a `tokeirad` fleet or as the
+//! embedded engine that owns its cluster.
 //!
-//! The reservoir owns physical `PgConnection`s. A caller first obtains an
-//! operation-class permit, then checkout takes a warm connection, waiting up
-//! to [`CHECKOUT_WAIT`] for one to be returned or created, or reports `Empty`
-//! so the caller can shed work. Background tasks refill, scan and process
-//! returns independently; checkout never connects or calls DynamoDB itself.
+//! A caller first gets an operation-class admission, then checkout takes the
+//! ready connection returned most recently, waiting up to [`CHECKOUT_WAIT`]
+//! for one, or reports `Empty` so the caller can shed work. Background tasks
+//! fill the reservoir, replace old connections, check idle ones, settle the
+//! ones a caller left mid-exchange and follow the fleet's ledger; checkout
+//! never connects or calls DynamoDB itself.
 //!
-//! The invariants that keep a node within its connection budget and keep
-//! checkout from finding the reservoir empty while the class budgets still
-//! admit work:
+//! The invariants:
 //!
-//! - **A node holds no more live connections than its target.** Live
-//!   connections are the ready ones, the ones checked out and the ones being
-//!   created. The refiller takes a place in the `LiveCount` before it
-//!   connects, as a `LiveCharge`; the charge travels with the attempt, then
-//!   with the connection through the ready queue, the caller's permit and the
-//!   return path, and gives its place back when it is dropped. No path
-//!   releases a place by hand, so none can release one twice or forget to.
-//! - **A returned connection always fits in the ready queue.** The queue holds
-//!   the configured target; a directive can lower the target but never raise
-//!   it, and ready connections are a subset of live ones.
-//! - **A class permit travels with its connection.** It is released only once
-//!   the return processor has put the connection back in the ready queue (or
-//!   retired it). Releasing it first would let the next caller of that class
-//!   find the queue empty while the connection it needs is still on its way
-//!   back.
-//! - **A connection's lifetime fits inside DSQL's connection duration.** DSQL
-//!   checks a connection's IAM token only when it opens and closes it after 60
-//!   minutes; lifetimes of 50 to 54 minutes plus the guard window leave room
-//!   for a 5-minute transaction begun just before the guard window.
-//! - The refiller makes up to the in-flight limit of connections at once, and
-//!   a failing refill backs off exponentially, shared across every attempt.
+//! - **A node holds no more connections than it may.** The most it may hold is
+//!   the lower of its allocation, the share of the fleet's connections the
+//!   ledger gives it, and what the process's own limits allow
+//!   (`ProcessLimits`). Every connection, and every connect in flight, holds
+//!   one place in the `LiveCount`, as a `LiveCharge` taken before the
+//!   connect and given back when it is dropped. No path releases a place by
+//!   hand, so none can release one twice or forget to.
+//! - **Replacement comes first, inside the node's share.** The rotator connects
+//!   a replacement before it retires the connection it replaces, so the node
+//!   never dips while it renews its connections. The replacement takes a place
+//!   like any connect: the refiller leaves one place free for it while no
+//!   caller waits, so rotation never takes the node past its allocation.
+//! - **No connection is handed out too old.** DSQL closes a connection after 60
+//!   minutes and a transaction may run for 5, so a connection is handed out
+//!   only while `age + GUARD_WINDOW` stays within 55 minutes: at most 54 min
+//!   15 s (`hand_out_age`). The rotator renews every connection about every
+//!   `LIFETIME`; the scanner retires any connection that reaches the
+//!   hand-out age, whether or not its replacement was admitted.
+//! - **A dead connection is not handed out.** A connection idle for
+//!   `CHECKOUT_PING_IDLE` is pinged before it is handed out, and idle
+//!   connections are pinged about every `IDLE_CHECK_INTERVAL`. A connection
+//!   whose ping fails is retired, and its place freed at once.
+//! - **A caller giving up never costs a connection.** A connection returned in
+//!   the middle of an exchange is *unsettled* (`operation`): the settler reads
+//!   every reply still owed, rolls back, and returns it to the ready stack. It
+//!   closes one that fails to settle within `SETTLE_TIMEOUT`.
+//! - **A class admission travels with its connection.** It is released only
+//!   once the connection is back in the ready stack, or retired. Releasing it
+//!   first would let the next caller of that class find the stack empty while
+//!   the connection it needs is still on its way back.
+//! - **Every connect is booked from the fleet's ledger.** The refiller and the
+//!   rotator book each connect before they open it, and report a refusal from
+//!   DSQL to the ledger, so a refusal pauses every node's connects at once and
+//!   one probe ends the pause. Nothing else counts as a refusal. Connects in
+//!   flight are bounded by the fleet's learned burst.
 
 use std::{
+    cmp::Reverse,
+    collections::{HashSet, VecDeque},
     error::Error as StdError,
     fmt,
     future::Future,
     sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration as StdDuration, Instant},
 };
 
 use anyhow::Result;
-use async_channel::{TryRecvError, TrySendError};
-use rand::Rng;
-use sqlx::PgConnection;
+use sqlx::{Connection, Executor, PgConnection};
 use tokeira_observability::OutcomeLabel;
 use tokio::{
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Notify, Semaphore, futures::Notified, mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 
 use crate::metrics;
 
 use super::{
-    DistributedTokenBucket, MIN_TARGET, PhysicalConnectionFactory, ReservoirConfig,
-    connection_factory::create_within_timeout, operation::BrokenFlag,
+    DSQL_MAX_CONNECTION_DURATION, DSQL_MAX_TRANSACTION, MIN_TARGET, PhysicalConnectionFactory,
+    ReservoirConfig,
+    connection::{ClassPermit, WindowMax},
+    connection_factory::create_within_timeout,
+    ledger::{Ledger, LedgerView, NodeUse, PROBE_TIMEOUT, Priority, Refusal, Withheld},
+    operation::ConnectionFlags,
+    process_limits::{Allowance, ProcessLimits},
 };
 
-/// Default warm connection target for one node.
-// Pinned here for reservoir startup wiring and tested as part of the DSQL connection-duration contract.
-#[allow(dead_code)]
-pub(crate) const TARGET_READY: usize = 50;
-/// Maximum entries inspected by one scanner pass.
-///
-/// The scanner only inspects half of the target pool so a scan cannot drain the
-/// channel and starve concurrent checkouts.
-// Pinned here for reservoir startup wiring and tested as part of the DSQL connection-duration contract.
-#[allow(dead_code)]
-pub(crate) const SCAN_BUDGET: usize = TARGET_READY / 2;
-/// Base age before a connection becomes eligible for retirement.
-pub(crate) const BASE_LIFETIME: StdDuration = StdDuration::from_secs(50 * 60);
-/// Most jitter added to [`BASE_LIFETIME`], spreading the retirement of
-/// connections created together over four minutes.
-pub(crate) const LIFETIME_JITTER: StdDuration = StdDuration::from_secs(4 * 60);
-/// No connection is handed out this close to the end of its lifetime.
+/// How long a connection serves before the rotator replaces it. The rotator
+/// takes one turn every `LIFETIME / held`, so each connection is replaced
+/// about this long after it opened, and the node's connects for replacement
+/// are spread evenly instead of arriving in waves.
+pub(crate) const LIFETIME: StdDuration = StdDuration::from_secs(50 * 60);
+/// No connection is handed out this close to the end of its hand-out time.
 pub(crate) const GUARD_WINDOW: StdDuration = StdDuration::from_secs(45);
-/// Maximum concurrent physical connection creation attempts.
-// Pinned here for reservoir startup wiring and tested as part of the DSQL connection-duration contract.
-#[allow(dead_code)]
-pub(crate) const INFLIGHT_LIMIT: usize = 8;
+/// How often the scanner looks over the ready stack.
 pub(crate) const SCAN_INTERVAL: StdDuration = StdDuration::from_secs(1);
-/// Longest a start waits for its reservoir to fill. A start that runs out of
-/// time serves with the connections it holds while the refiller fills the
-/// rest: a fleet started at once shares the cluster's connection burst and
-/// then its rate, so a node may not fill within this time however healthy.
+/// The longest a start waits for its starting connections, one per operation
+/// class. A start that runs out of time serves with the connections it holds
+/// while the refiller keeps filling: a fleet started at once shares the
+/// cluster's connection burst and then its rate, so a node may not fill within
+/// this time however healthy.
 pub(crate) const WARMUP_TIMEOUT: StdDuration = StdDuration::from_secs(30);
-/// How often warmup looks at the ready queue. Polling with a sleep, not a
-/// yield, keeps warmup from spinning a runtime worker until the queue fills.
-const WARMUP_POLL_INTERVAL: StdDuration = StdDuration::from_millis(10);
+/// How long the refiller waits before looking again when it has nothing to
+/// do.
 pub(crate) const REFILLER_IDLE_INTERVAL: StdDuration = StdDuration::from_millis(100);
-/// Delay before the next refill attempt after the first failure in a row.
-pub(crate) const REFILLER_ERROR_BACKOFF: StdDuration = StdDuration::from_millis(250);
-/// Longest delay between refill attempts while they keep failing.
-///
-/// The delay doubles with each failure in a row, so a cluster that refuses
-/// connections (too many, or too fast) sees this node's attempts thin out to
-/// one every ten seconds; the first success restores full speed.
-pub(crate) const REFILLER_MAX_BACKOFF: StdDuration = StdDuration::from_secs(10);
+/// The shortest wait before the refiller asks the ledger again after it
+/// booked nothing, so a wait the ledger rounds to nothing never spins.
+const LEAST_RETRY: StdDuration = StdDuration::from_millis(1);
+/// How often the reservoir reports its use to the ledger for its entry, and
+/// asks the ledger to grow its allocation when callers wait with every
+/// connection in use.
+pub(crate) const USE_REPORT_INTERVAL: StdDuration = StdDuration::from_secs(1);
+/// The shortest time between rotation turns when the node holds nothing, so
+/// a rotator with nothing to rotate looks again soon without spinning.
+const ROTATION_IDLE_INTERVAL: StdDuration = StdDuration::from_secs(1);
 /// Longest checkout waits for a connection when none is ready.
 ///
 /// A caller admitted by its class finds a connection unless one is between
@@ -111,36 +119,100 @@ pub(crate) const REFILLER_MAX_BACKOFF: StdDuration = StdDuration::from_secs(10);
 /// calls. The storage layer does not see a request's deadline; a cancelled
 /// request drops the wait.
 pub const CHECKOUT_WAIT: StdDuration = StdDuration::from_secs(1);
+/// A connection idle this long is pinged before it is handed out. One used
+/// more recently is not: its own traffic shows whether it is alive.
+pub(crate) const CHECKOUT_PING_IDLE: StdDuration = StdDuration::from_secs(1);
+/// Each idle connection is pinged about this often. An idle connection costs
+/// nothing only while it sends nothing: pinging 9,000 idle connections every
+/// second would cost a sole owner 9,000 round trips a second, where this
+/// interval costs 30. A connection found dead late errs safe: the fleet
+/// thinks it holds more than it does, so it opens fewer, never more.
+pub(crate) const IDLE_CHECK_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
+/// A ping is a protocol `Sync`, answered in one round trip: milliseconds,
+/// even from another Region.
+pub(crate) const PING_TIMEOUT: StdDuration = StdDuration::from_secs(1);
+/// The longest a settle may take. Tokeira's statements take milliseconds, so
+/// a settle that waits longer is waiting on something stuck; DSQL bills every
+/// second a transaction stays open, and closing the connection ends it at
+/// once. A new connection costs less than keeping it.
+pub(crate) const SETTLE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
-/// The number of live connections a reservoir holds, against its target.
+/// The most a connection may have aged when it is handed out: DSQL's
+/// connection duration, less the longest transaction begun on it, less
+/// `guard_window`. With the default guard window, 54 min 15 s.
+pub(crate) fn hand_out_age(guard_window: StdDuration) -> StdDuration {
+    let cutoff = DSQL_MAX_CONNECTION_DURATION.saturating_sub(DSQL_MAX_TRANSACTION);
+    StdDuration::try_from(cutoff)
+        .expect("DSQL's connection duration exceeds its longest transaction")
+        .saturating_sub(guard_window)
+}
+
+/// The number of live connections a reservoir holds, against the most it may.
 ///
-/// Live connections are the ready ones, the ones checked out and the ones
-/// being created. Each holds one [`LiveCharge`], so the count changes only when
-/// a charge is taken or dropped.
+/// Live connections are the ready ones, the ones checked out, the ones
+/// settling and the ones being created. Each holds one [`LiveCharge`], so the
+/// count changes only when a charge is taken or dropped. The most the node may
+/// hold is the lower of its target, what its process allows, and its
+/// allocation, the share the fleet's ledger gives it.
 #[derive(Debug)]
 pub(crate) struct LiveCount {
     count: AtomicUsize,
     target: AtomicUsize,
+    allocation: AtomicUsize,
+    /// Charges held by connects that have not yet ended.
+    connecting: AtomicUsize,
+    /// Notified whenever the connections held change, for class admission.
+    held_changed: Notify,
 }
 
 impl LiveCount {
+    /// A count against `target`, with an unbounded allocation until a ledger
+    /// sets one.
     pub(crate) fn new(target: usize) -> Arc<Self> {
         metrics::set_dsql_reservoir_live_connections(0);
         Arc::new(Self {
             count: AtomicUsize::new(0),
             target: AtomicUsize::new(target),
+            allocation: AtomicUsize::new(usize::MAX),
+            connecting: AtomicUsize::new(0),
+            held_changed: Notify::new(),
         })
     }
 
-    /// Take a place if the count is below the target.
-    ///
-    /// A compare-and-swap loop, so two creations can never both take the last
-    /// place, and the count never passes a target that was not lowered under
-    /// it.
+    /// Take a place if the count is below the most the node may hold.
     pub(crate) fn try_charge(self: &Arc<Self>) -> Option<LiveCharge> {
+        self.try_charge_within(self.limit())
+    }
+
+    /// Take a place for the refiller: below the most the node may hold, less
+    /// one place kept for the rotator while no caller waits. Callers waiting
+    /// outrank renewal, and a node at its starting size keeps all of them.
+    pub(crate) fn try_charge_for_refill(
+        self: &Arc<Self>,
+        callers_wait: bool,
+    ) -> Option<LiveCharge> {
+        if callers_wait {
+            self.try_charge_within(self.limit())
+        } else {
+            self.try_charge_within(self.fill_level())
+        }
+    }
+
+    /// What the refiller fills the node to while no caller waits: the most it
+    /// may hold, less the place kept for the rotator's replacement, which a
+    /// node at its starting size does not keep.
+    pub(crate) fn fill_level(&self) -> usize {
+        let limit = self.limit();
+        limit - usize::from(limit > MIN_TARGET)
+    }
+
+    /// A compare-and-swap loop, so two creations can never both take the last
+    /// place, and the count never passes a limit that was not lowered under
+    /// it.
+    fn try_charge_within(self: &Arc<Self>, limit: usize) -> Option<LiveCharge> {
         let mut current = self.count.load(Ordering::Acquire);
         loop {
-            if current >= self.target.load(Ordering::Acquire) {
+            if current >= limit {
                 return None;
             }
             match self.count.compare_exchange_weak(
@@ -164,27 +236,55 @@ impl LiveCount {
         self.count.load(Ordering::Acquire)
     }
 
+    /// Live connections that have connected: those ready, checked out and
+    /// settling.
+    pub(crate) fn held(&self) -> usize {
+        self.count()
+            .saturating_sub(self.connecting.load(Ordering::Acquire))
+    }
+
     pub(crate) fn target(&self) -> usize {
         self.target.load(Ordering::Acquire)
     }
 
-    fn set_target(&self, target: usize) {
+    /// Set what the process allows, which the sizer recomputes on every view.
+    pub(crate) fn set_target(&self, target: usize) {
         self.target.store(target, Ordering::Release);
     }
 
-    /// Live connections above the current target, which the scanner and the
-    /// return processor retire as they meet them. Positive only after a
-    /// directive lowered the target under connections already live.
+    pub(crate) fn allocation(&self) -> usize {
+        self.allocation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_allocation(&self, allocation: usize) {
+        self.allocation.store(allocation, Ordering::Release);
+    }
+
+    /// The most live connections the node may hold now.
+    pub(crate) fn limit(&self) -> usize {
+        self.target().min(self.allocation())
+    }
+
+    /// Live connections above the most the node may hold, which the scanner
+    /// and the return path retire as they meet them. Positive only after the
+    /// ledger lowered the allocation, or the process its allowance, under
+    /// connections already live.
     pub(crate) fn excess(&self) -> usize {
-        self.count().saturating_sub(self.target())
+        self.count().saturating_sub(self.limit())
+    }
+
+    /// A future that completes once the connections held change; enable it
+    /// before looking at the count, so a change in between is not missed.
+    pub(crate) fn held_changed(&self) -> Notified<'_> {
+        self.held_changed.notified()
     }
 }
 
 /// One place in a reservoir's [`LiveCount`].
 ///
-/// Taken by the refiller before a connect, never cloned, and given back
-/// exactly once, when it is dropped — with a failed attempt, or with the
-/// connection it travels with, wherever that connection is dropped.
+/// Taken before a connect, never cloned, and given back exactly once, when it
+/// is dropped — with a failed attempt, or with the connection it travels with,
+/// wherever that connection is dropped.
 #[derive(Debug)]
 pub(crate) struct LiveCharge {
     live: Arc<LiveCount>,
@@ -194,40 +294,407 @@ impl Drop for LiveCharge {
     fn drop(&mut self) {
         let previous = self.live.count.fetch_sub(1, Ordering::AcqRel);
         metrics::set_dsql_reservoir_live_connections(previous.saturating_sub(1));
+        self.live.held_changed.notify_waiters();
     }
 }
 
+/// Marks one connect in flight in a [`LiveCount`] for as long as it lives,
+/// so the count of connections held leaves it out.
+#[derive(Debug)]
+pub(crate) struct Connecting(Arc<LiveCount>);
+
+impl Connecting {
+    pub(crate) fn start(live: &Arc<LiveCount>) -> Self {
+        live.connecting.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for Connecting {
+    fn drop(&mut self) {
+        self.0.connecting.fetch_sub(1, Ordering::AcqRel);
+        // A connect that succeeded leaves its charge with the connection, so
+        // the node holds one more.
+        self.0.held_changed.notify_waiters();
+    }
+}
+
+/// Callers waiting for a connection, and the most connections in use since
+/// the last report, from which the follower keeps the node's recent peak for
+/// its entry in the ledger.
+#[derive(Debug, Default)]
+pub(crate) struct Demand {
+    waiting: AtomicUsize,
+    peak_in_use: AtomicUsize,
+}
+
+impl Demand {
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Acquire)
+    }
+
+    /// Count one caller waiting for as long as the guard lives.
+    pub(crate) fn wait(self: &Arc<Self>) -> Waiting {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        Waiting(Arc::clone(self))
+    }
+
+    fn saw_in_use(&self, in_use: usize) {
+        self.peak_in_use.fetch_max(in_use, Ordering::AcqRel);
+    }
+
+    /// The most in use since the last call, which starts the next span from
+    /// `in_use` now.
+    fn take_peak(&self, in_use: usize) -> usize {
+        self.peak_in_use.swap(in_use, Ordering::AcqRel).max(in_use)
+    }
+}
+
+/// One caller counted as waiting, until it is dropped.
+#[derive(Debug)]
+pub(crate) struct Waiting(Arc<Demand>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Where a connection is in its life. The reservoir's paths decide on it: a
+/// permit sets it when it returns its connection, and the return path routes
+/// the connection by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryState {
+    /// In the ready stack, or on its way there.
+    Ready,
+    /// Checked out by a caller.
+    InUse,
+    /// Returned in the middle of an exchange; the settler must settle it
+    /// before it serves again.
+    Unsettled,
+    /// Returned unusable (`mark_bad`); it is closed.
+    Retiring,
+}
+
+/// One physical connection and what the reservoir knows about it.
 #[derive(Debug)]
 pub struct ReservoirEntry {
     /// The physical connection.
     pub(crate) connection: PgConnection,
-    /// Creation time, used for lifetime retirement rather than checkout age.
+    /// When it opened: its age decides rotation and the hand-out limit.
     pub(crate) created_at: Instant,
-    /// Per-connection lifetime after jitter was assigned at creation.
-    pub(crate) max_lifetime: StdDuration,
-    /// Set by a failed operation that left this connection unusable.
-    pub(crate) broken: BrokenFlag,
+    /// When it last answered: a return, a ping or its creation. Its idle time
+    /// decides the liveness checks.
+    pub(crate) last_used: Instant,
+    /// Marks set by an operation that used it, shared with every holder.
+    pub(crate) flags: ConnectionFlags,
+    pub(crate) state: EntryState,
     /// This connection's place in the live count, given back when the entry
-    /// is dropped.
-    pub(crate) live: LiveCharge,
+    /// is dropped, wherever that is.
+    _place: LiveCharge,
+    /// Unique within its reservoir, so the rotator and the scanner can take a
+    /// particular entry out of the ready stack.
+    pub(crate) id: u64,
 }
 
-impl ReservoirEntry {
-    fn should_retire(&self, guard_window: StdDuration) -> bool {
-        within_guard_window(self.created_at, self.max_lifetime, guard_window)
+/// What happens to a connection on its way back to the ready stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Ready,
+    Settle,
+    Retire(&'static str),
+}
+
+/// Route a connection coming back to the ready stack, from a caller, the
+/// settler, or the ready stack itself at checkout or a scan.
+///
+/// A connection that is going to be closed anyway is never settled: closing
+/// it ends whatever was unfinished on it.
+fn route(
+    state: EntryState,
+    flags: &ConnectionFlags,
+    past_hand_out_age: bool,
+    over_limit: bool,
+) -> Route {
+    if state == EntryState::Retiring {
+        Route::Retire("bad_flag")
+    } else if flags.is_broken() {
+        Route::Retire("broken")
+    } else if flags.is_rotated() {
+        Route::Retire("expired")
+    } else if past_hand_out_age {
+        Route::Retire("guard_window")
+    } else if over_limit {
+        Route::Retire("budget_cap")
+    } else if state == EntryState::Unsettled || flags.is_unsettled() {
+        Route::Settle
+    } else {
+        Route::Ready
     }
 }
 
+/// The ready connections, the one returned most recently on top.
+///
+/// Each connection prepares a statement the first time it runs it, in a round
+/// trip of its own, and keeps sqlx's default of 100 prepared statements.
+/// Handed out oldest first, thousands of connections would take turns and most
+/// requests would land on one that had not prepared their statement. Handed
+/// out most recent first, a small working set stays prepared, and the rest
+/// stay idle and cost nothing. New, rotated-in and idle-checked connections go
+/// to the bottom, so they do not displace the working set.
+///
+/// The stack is unbounded: a raised allocation must never block a return.
+#[derive(Debug, Default)]
+struct ReadyStack {
+    stack: Mutex<Stack>,
+    /// Notified once for every connection pushed, waking one waiting checkout.
+    arrived: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Stack {
+    /// The back is the top.
+    entries: VecDeque<ReservoirEntry>,
+    closed: bool,
+}
+
+impl ReadyStack {
+    fn lock(&self) -> MutexGuard<'_, Stack> {
+        // Every critical section leaves the stack consistent, so a panic in
+        // one leaves nothing half-done for the next.
+        self.stack.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Put `entry` on top; a closed stack hands it back.
+    fn push_top(&self, entry: ReservoirEntry) -> Result<(), ReservoirEntry> {
+        self.push(entry, true)
+    }
+
+    /// Put `entry` at the bottom; a closed stack hands it back.
+    fn push_bottom(&self, entry: ReservoirEntry) -> Result<(), ReservoirEntry> {
+        self.push(entry, false)
+    }
+
+    fn push(&self, entry: ReservoirEntry, top: bool) -> Result<(), ReservoirEntry> {
+        let len = {
+            let mut stack = self.lock();
+            if stack.closed {
+                return Err(entry);
+            }
+            if top {
+                stack.entries.push_back(entry);
+            } else {
+                stack.entries.push_front(entry);
+            }
+            stack.entries.len()
+        };
+        publish_ready(len);
+        self.arrived.notify_one();
+        Ok(())
+    }
+
+    /// The connection on top, if any; a closed stack is an error.
+    fn pop_top(&self) -> Result<Option<ReservoirEntry>, ReservoirError> {
+        let mut stack = self.lock();
+        if stack.closed {
+            return Err(ReservoirError::Closed);
+        }
+        let entry = stack.entries.pop_back();
+        if entry.is_some() {
+            publish_ready(stack.entries.len());
+        }
+        Ok(entry)
+    }
+
+    fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    /// Take out every entry `select` picks, scanning from the bottom.
+    fn take_where(&self, mut select: impl FnMut(&ReservoirEntry) -> bool) -> Vec<ReservoirEntry> {
+        let mut stack = self.lock();
+        let mut taken = Vec::new();
+        let mut kept = VecDeque::with_capacity(stack.entries.len());
+        for entry in stack.entries.drain(..) {
+            if select(&entry) {
+                taken.push(entry);
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        stack.entries = kept;
+        publish_ready(stack.entries.len());
+        taken
+    }
+
+    /// Take out up to `most` entries from the bottom, the longest idle.
+    fn take_bottom(&self, most: usize) -> Vec<ReservoirEntry> {
+        let mut stack = self.lock();
+        let most = most.min(stack.entries.len());
+        let taken = stack.entries.drain(..most).collect();
+        publish_ready(stack.entries.len());
+        taken
+    }
+
+    /// Take out the entries whose ids are in `ids`.
+    fn take_ids(&self, ids: &HashSet<u64>) -> Vec<ReservoirEntry> {
+        self.take_where(|entry| ids.contains(&entry.id))
+    }
+
+    /// The ready connection opened longest ago: its id, and its flags so the
+    /// rotator can retire it even if a caller takes it meanwhile.
+    fn oldest(&self) -> Option<(u64, ConnectionFlags)> {
+        self.lock()
+            .entries
+            .iter()
+            .min_by_key(|entry| entry.created_at)
+            .map(|entry| (entry.id, entry.flags.clone()))
+    }
+
+    /// How long each ready connection has been idle, with its id.
+    fn idle_times(&self, now: Instant) -> Vec<(StdDuration, u64)> {
+        self.lock()
+            .entries
+            .iter()
+            .map(|entry| (now.saturating_duration_since(entry.last_used), entry.id))
+            .collect()
+    }
+
+    /// Refuse every later push and hand back what the stack held.
+    fn close(&self) -> Vec<ReservoirEntry> {
+        let entries = {
+            let mut stack = self.lock();
+            stack.closed = true;
+            stack.entries.drain(..).collect()
+        };
+        publish_ready(0);
+        self.arrived.notify_waiters();
+        entries
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+}
+
+fn publish_ready(len: usize) {
+    metrics::record_dsql_pool_connections_total(len);
+    metrics::set_dsql_reservoir_ready_connections(len);
+}
+
+/// What the reservoir's tasks and its callers' permits share.
 #[derive(Debug)]
-pub struct ReturnedConnection {
-    /// Connection returned by a completed storage operation.
-    pub(crate) entry: ReservoirEntry,
-    /// Caller-set health flag. The return processor does not ping; bad-flagged
-    /// connections are retired immediately.
-    pub(crate) marked_bad: bool,
-    /// The returning caller's class permit, released once the connection is
-    /// back in the ready queue or retired.
-    pub(crate) class_permit: Option<OwnedSemaphorePermit>,
+struct Shared {
+    ready: ReadyStack,
+    live: Arc<LiveCount>,
+    demand: Arc<Demand>,
+    settle_tx: mpsc::UnboundedSender<Settle>,
+    guard_window: StdDuration,
+    next_id: AtomicU64,
+}
+
+/// A connection for the settler, with the class admission of the caller that
+/// left it unsettled, released once it is settled or closed.
+#[derive(Debug)]
+struct Settle {
+    entry: ReservoirEntry,
+    class_permit: Option<ClassPermit>,
+}
+
+impl Shared {
+    fn entry(&self, connection: PgConnection, live: LiveCharge) -> ReservoirEntry {
+        let now = Instant::now();
+        ReservoirEntry {
+            connection,
+            created_at: now,
+            last_used: now,
+            flags: ConnectionFlags::default(),
+            state: EntryState::Ready,
+            _place: live,
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    fn past_hand_out_age(&self, entry: &ReservoirEntry, now: Instant) -> bool {
+        now.saturating_duration_since(entry.created_at) >= hand_out_age(self.guard_window)
+    }
+
+    /// Route `entry`. With `count_excess`, a connection above a lowered
+    /// limit retires: right for one connection at a time, which lowers the
+    /// excess as it goes, and wrong for a sweep over the whole stack, which
+    /// retires the excess itself.
+    fn route(&self, entry: &ReservoirEntry, count_excess: bool, now: Instant) -> Route {
+        route(
+            entry.state,
+            &entry.flags,
+            self.past_hand_out_age(entry, now),
+            count_excess && self.live.excess() > 0,
+        )
+    }
+
+    /// Take back a connection a caller or the settler is done with: put it on
+    /// top of the ready stack, settle it, or retire it, then release the
+    /// caller's class admission.
+    fn give_back(&self, mut entry: ReservoirEntry, class_permit: Option<ClassPermit>) {
+        let now = Instant::now();
+        match self.route(&entry, true, now) {
+            Route::Ready => {
+                entry.state = EntryState::Ready;
+                entry.last_used = now;
+                metrics::record_dsql_pool_connection_returned();
+                if let Err(entry) = self.ready.push_top(entry) {
+                    retire(entry, "shutdown");
+                }
+                // Only now may the next caller of this class be admitted: the
+                // connection it will check out is already in the stack.
+                drop(class_permit);
+            }
+            Route::Settle => self.settle(entry, class_permit),
+            Route::Retire(reason) => {
+                // The connection's place goes back before the admission, so
+                // the refiller can start the replacement the next caller of
+                // this class will wait for.
+                retire(entry, reason);
+                drop(class_permit);
+            }
+        }
+    }
+
+    fn settle(&self, mut entry: ReservoirEntry, class_permit: Option<ClassPermit>) {
+        entry.state = EntryState::Unsettled;
+        if let Err(error) = self.settle_tx.send(Settle {
+            entry,
+            class_permit,
+        }) {
+            // The settler stopped: the reservoir is shutting down.
+            let Settle {
+                entry,
+                class_permit,
+            } = error.0;
+            retire(entry, "shutdown");
+            drop(class_permit);
+        }
+    }
+}
+
+/// Record a retirement and close the connection; dropping the entry gives its
+/// place in the live count back.
+fn retire(entry: ReservoirEntry, reason: &'static str) {
+    metrics::record_dsql_reservoir_connection_age(reason, entry.created_at.elapsed());
+    metrics::record_dsql_pool_connection_retired(reason);
+    drop(entry);
+}
+
+/// The way back into a reservoir for a connection a caller checked out.
+#[derive(Clone, Debug)]
+pub struct ReturnPath(Arc<Shared>);
+
+impl ReturnPath {
+    /// Take back a checked-out connection, then release the caller's class
+    /// admission. Runs no I/O, so a permit's `Drop` may call it.
+    pub(crate) fn give_back(&self, entry: ReservoirEntry, class_permit: Option<ClassPermit>) {
+        self.0.give_back(entry, class_permit);
+    }
 }
 
 #[derive(Debug)]
@@ -247,777 +714,1397 @@ impl fmt::Display for ReservoirError {
 
 impl StdError for ReservoirError {}
 
-/// How far warmup filled the reservoir.
+/// How warmup ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WarmupOutcome {
-    /// The ready queue reached the target.
-    Full { held: usize },
-    /// The 30-second warmup passed with `held` of `target` connections ready.
-    Partial { held: usize, target: usize },
+    /// The node holds its starting connections, one per operation class.
+    Started { held: usize },
+    /// The warmup time passed with `held` connections.
+    TimedOut { held: usize },
+}
+
+/// Caller-owned monotonic deadline for a reservoir's warmup. Warmup also ends
+/// at `WARMUP_TIMEOUT`, whichever comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarmupDeadline {
+    at: Instant,
+}
+
+impl WarmupDeadline {
+    /// Wrap an absolute process-monotonic startup deadline.
+    pub const fn new(at: Instant) -> Self {
+        Self { at }
+    }
+
+    /// Absolute process-monotonic instant at which warmup must stop.
+    pub const fn instant(self) -> Instant {
+        self.at
+    }
 }
 
 #[derive(Debug)]
 pub struct Reservoir {
-    ready: async_channel::Receiver<ReservoirEntry>,
-    return_tx: mpsc::UnboundedSender<ReturnedConnection>,
-    live: Arc<LiveCount>,
-    limiter: Arc<DistributedTokenBucket>,
-    refiller_handle: JoinHandle<()>,
-    scanner_handle: JoinHandle<()>,
-    return_processor_handle: JoinHandle<()>,
+    shared: Arc<Shared>,
+    /// Absent only in the idle reservoirs tests build without a fleet.
+    ledger: Option<Ledger>,
+    /// The connects in flight, bounded by the learned burst.
+    inflight: Arc<Semaphore>,
+    tasks: Vec<JoinHandle<()>>,
     config: ReservoirConfig,
+    /// See [`Self::concurrency_ceiling`].
+    concurrency_ceiling: usize,
 }
 
 impl Reservoir {
     /// Start the reservoir's background tasks and wait for warmup.
     ///
-    /// A warmup that times out does not fail the start: the reservoir serves
-    /// with the connections it holds and the refiller keeps filling.
-    pub async fn start(
+    /// Every connect is booked from `ledger`, and the node holds at most the
+    /// lower of the allocation it publishes and what `limits` allow. Warmup
+    /// ends once the node holds its starting connections, at `warmup_deadline`,
+    /// or after [`WARMUP_TIMEOUT`], whichever comes first. A warmup that times
+    /// out does not fail the start: the reservoir serves with the connections
+    /// it holds, says how many, and the refiller keeps filling.
+    pub(crate) async fn start(
         config: ReservoirConfig,
         factory: Arc<dyn PhysicalConnectionFactory>,
-        limiter: Arc<DistributedTokenBucket>,
+        ledger: Ledger,
+        limits: Arc<ProcessLimits>,
+        warmup_deadline: WarmupDeadline,
     ) -> Result<Self> {
-        config.validate_distributed()?;
-        // Ready connections are a subset of live ones, which never exceed the
-        // configured target, so a return or a creation never waits for room.
-        let (ready_tx, ready) = async_channel::bounded(config.target_ready);
-        let (return_tx, return_rx) = mpsc::unbounded_channel();
-        let inflight = Arc::new(Semaphore::new(config.inflight_limit));
-        let live = LiveCount::new(config.target_ready);
-        metrics::set_dsql_reservoir_target_connections(config.target_ready);
-        metrics::set_dsql_reservoir_ready_connections(0);
-        let refiller_handle = spawn_refiller(
-            config.clone(),
-            factory,
-            ready_tx.clone(),
-            Arc::clone(&limiter),
-            inflight,
-            Arc::clone(&live),
-        );
-        let scanner_handle = spawn_scanner(
-            config.clone(),
-            ready_tx.clone(),
-            ready.clone(),
-            Arc::clone(&live),
-        );
-        let return_processor_handle =
-            spawn_return_processor(config.clone(), ready_tx, return_rx, Arc::clone(&live));
-        let reservoir = Self {
-            ready,
-            return_tx,
-            live,
-            limiter,
-            refiller_handle,
-            scanner_handle,
-            return_processor_handle,
-            config,
+        config.validate()?;
+        let view = ledger.view();
+        let (allocation, burst, fleet_ceiling) = {
+            let seen = view.borrow();
+            (seen.allocation, seen.learned_burst, seen.ceiling)
         };
-        if let WarmupOutcome::Partial { held, target } = reservoir.warmup().await {
+        let process_most = to_usize(limits.max_connections(0).max);
+        let concurrency_ceiling = process_most.min(to_usize(u64::from(fleet_ceiling)));
+        let inflight = Arc::new(Semaphore::new(permits_for(burst)));
+        let live = LiveCount::new(process_most);
+        live.set_allocation(to_usize(u64::from(allocation)));
+        metrics::set_dsql_reservoir_target_connections(live.limit());
+        let (settle_tx, settle_rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            ready: ReadyStack::default(),
+            live,
+            demand: Arc::new(Demand::default()),
+            settle_tx,
+            guard_window: to_std(config.guard_window, GUARD_WINDOW),
+            next_id: AtomicU64::new(0),
+        });
+        publish_ready(0);
+        let tasks = vec![
+            spawn_refiller(
+                factory.clone(),
+                Arc::clone(&shared),
+                ledger.clone(),
+                Arc::clone(&inflight),
+            ),
+            tokio::spawn(scan(
+                Arc::clone(&shared),
+                to_std(config.scan_interval, SCAN_INTERVAL),
+            )),
+            tokio::spawn(settle_returns(Arc::clone(&shared), settle_rx)),
+            tokio::spawn(rotate(
+                Arc::clone(&shared),
+                ledger.clone(),
+                factory,
+                to_std(config.base_lifetime, LIFETIME),
+            )),
+            tokio::spawn(follow(
+                ledger.clone(),
+                view,
+                Arc::clone(&inflight),
+                permits_for(burst),
+                Arc::clone(&shared.live),
+                Arc::clone(&shared.demand),
+                limits,
+                {
+                    let shared = Arc::clone(&shared);
+                    move || shared.ready.len()
+                },
+            )),
+        ];
+        let reservoir = Self {
+            shared,
+            ledger: Some(ledger),
+            inflight,
+            tasks,
+            config,
+            concurrency_ceiling,
+        };
+        // Tokio's clock, so a test on a paused clock sees warmup end on time.
+        let deadline = tokio::time::Instant::from_std(warmup_deadline.instant())
+            .min(tokio::time::Instant::now() + WARMUP_TIMEOUT);
+        if let WarmupOutcome::TimedOut { held } = reservoir.warmup(deadline).await {
             tracing::warn!(
-                ready_connections = held,
-                target_connections = target,
+                held_connections = held,
+                starting_connections = MIN_TARGET,
                 warmup_timeout_seconds = WARMUP_TIMEOUT.as_secs(),
-                "the DSQL connection reservoir did not fill within its warmup time; serving with \
-                 the connections it holds while it keeps filling"
+                "the DSQL connection reservoir did not open one connection for each operation \
+                 class within its warmup time; serving with the connections it holds while it \
+                 keeps filling"
             );
         }
         Ok(reservoir)
     }
 
-    /// Wait until the ready queue reaches the target, or the 30-second warmup
-    /// passes, and report how far it filled.
-    pub async fn warmup(&self) -> WarmupOutcome {
-        let started = tokio::time::Instant::now();
+    /// Wait until the node holds its starting connections, one per operation
+    /// class, or `deadline` passes, and report which.
+    pub async fn warmup(&self, deadline: tokio::time::Instant) -> WarmupOutcome {
+        let live = &self.shared.live;
         loop {
-            let held = self.ready.len();
-            let target = self.live.target();
-            if held >= target {
-                metrics::record_dsql_pool_connections_total(held);
-                metrics::set_dsql_reservoir_ready_connections(held);
-                return WarmupOutcome::Full { held };
+            // Enabled before the count is read, so a connection that lands in
+            // between still wakes this wait: serving starts the moment the
+            // fifth is held, not at a later look.
+            let changed = live.held_changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let held = live.held();
+            if held >= MIN_TARGET {
+                return WarmupOutcome::Started { held };
             }
-            if started.elapsed() > WARMUP_TIMEOUT {
-                metrics::record_dsql_pool_connections_total(held);
-                metrics::set_dsql_reservoir_ready_connections(held);
-                return WarmupOutcome::Partial { held, target };
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                let held = live.held();
+                return if held >= MIN_TARGET {
+                    WarmupOutcome::Started { held }
+                } else {
+                    WarmupOutcome::TimedOut { held }
+                };
             }
-            tokio::time::sleep(WARMUP_POLL_INTERVAL).await;
         }
     }
 
-    /// Take a ready connection at once, or one that arrives within
-    /// [`CHECKOUT_WAIT`], or report the reservoir empty.
+    /// Take the ready connection returned most recently, or one that arrives
+    /// within [`CHECKOUT_WAIT`], or report the reservoir empty.
     ///
-    /// Waiting is the channel's `recv`, which is cancel-safe: dropping this
-    /// future while it waits takes no connection out of the ready queue.
+    /// A connection idle for `CHECKOUT_PING_IDLE` is pinged first; one whose
+    /// ping fails is retired and checkout takes the next, within the same
+    /// wait. Dropping this future takes no connection out of service: a
+    /// connection being pinged goes to the settler.
     pub async fn checkout(&self) -> Result<ReservoirEntry, ReservoirError> {
         let deadline = tokio::time::Instant::now() + CHECKOUT_WAIT;
         loop {
-            // The fast path takes a ready connection without arming a timer.
-            let entry = match self.ready.try_recv() {
-                Ok(entry) => entry,
-                Err(TryRecvError::Closed) => return Err(ReservoirError::Closed),
-                Err(TryRecvError::Empty) => {
-                    match tokio::time::timeout_at(deadline, self.ready.recv()).await {
-                        Ok(Ok(entry)) => entry,
-                        Ok(Err(_closed)) => return Err(ReservoirError::Closed),
-                        Err(_elapsed) => {
-                            metrics::record_dsql_pool_empty_reservoir();
-                            return Err(ReservoirError::Empty);
-                        }
+            let Some(entry) = self.shared.ready.pop_top()? else {
+                self.wait_for_arrival(deadline).await?;
+                continue;
+            };
+            let now = Instant::now();
+            match self.shared.route(&entry, true, now) {
+                Route::Ready => {}
+                Route::Settle => {
+                    self.shared.settle(entry, None);
+                    continue;
+                }
+                Route::Retire(reason) => {
+                    retire(entry, reason);
+                    continue;
+                }
+            }
+            let entry = if now.saturating_duration_since(entry.last_used) >= CHECKOUT_PING_IDLE {
+                match self.ping_before_handing_out(entry, deadline).await {
+                    Pinged::Alive(entry) => entry,
+                    Pinged::Dead => continue,
+                    Pinged::OutOfTime => {
+                        metrics::record_dsql_pool_empty_reservoir();
+                        return Err(ReservoirError::Empty);
                     }
                 }
+            } else {
+                entry
             };
-            // An operation that failed on this connection flagged it after
-            // returning it; it never reaches another caller.
-            if entry.broken.is_set() {
-                record_retirement("broken", entry.created_at.elapsed());
-                continue;
-            }
-            metrics::record_dsql_pool_connections_total(self.ready.len());
-            metrics::set_dsql_reservoir_ready_connections(self.ready.len());
+            let mut entry = entry;
+            entry.state = EntryState::InUse;
+            let held = self.shared.live.held();
+            self.shared
+                .demand
+                .saw_in_use(held.saturating_sub(self.shared.ready.len()));
             return Ok(entry);
         }
     }
 
-    pub fn return_sender(&self) -> mpsc::UnboundedSender<ReturnedConnection> {
-        self.return_tx.clone()
+    /// Wait for a connection to arrive, counted as a caller waiting so the
+    /// refiller books at `Needed` and the ledger sees demand.
+    async fn wait_for_arrival(&self, deadline: tokio::time::Instant) -> Result<(), ReservoirError> {
+        let _waiting = self.shared.demand.wait();
+        let arrived = self.shared.ready.arrived.notified();
+        tokio::pin!(arrived);
+        // Registered before the second look, so a push between the two is
+        // never missed.
+        arrived.as_mut().enable();
+        if self.shared.ready.len() > 0 {
+            return Ok(());
+        }
+        if self.shared.ready.is_closed() {
+            return Err(ReservoirError::Closed);
+        }
+        match tokio::time::timeout_at(deadline, arrived).await {
+            Ok(()) => Ok(()),
+            Err(_elapsed) => {
+                metrics::record_dsql_pool_empty_reservoir();
+                Err(ReservoirError::Empty)
+            }
+        }
+    }
+
+    async fn ping_before_handing_out(
+        &self,
+        entry: ReservoirEntry,
+        deadline: tokio::time::Instant,
+    ) -> Pinged {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut pinging = Pinging {
+            entry: Some(entry),
+            shared: &self.shared,
+        };
+        let answered =
+            tokio::time::timeout(PING_TIMEOUT.min(remaining), pinging.connection().ping()).await;
+        match answered {
+            Ok(Ok(())) => Pinged::Alive(pinging.passed()),
+            Ok(Err(_)) => {
+                pinging.retire("dead_idle");
+                Pinged::Dead
+            }
+            // Cut short by the caller's wait, not by its own timeout: the
+            // connection is not known to be dead, so the settler pings it
+            // again (dropping `pinging` hands it over).
+            Err(_elapsed) if remaining < PING_TIMEOUT => Pinged::OutOfTime,
+            Err(_elapsed) => {
+                pinging.retire("dead_idle");
+                Pinged::Dead
+            }
+        }
+    }
+
+    /// The way back into this reservoir for the connections it hands out.
+    pub fn return_path(&self) -> ReturnPath {
+        ReturnPath(Arc::clone(&self.shared))
     }
 
     pub fn ready_count(&self) -> usize {
-        self.ready.len()
+        self.shared.ready.len()
     }
 
-    /// Connections this reservoir holds: ready, checked out and being created.
+    /// Connections this reservoir holds: ready, checked out, settling and
+    /// being created.
     pub fn live_count(&self) -> usize {
-        self.live.count()
+        self.shared.live.count()
     }
 
-    /// Current target: the configured `target_ready` until a connection budget
-    /// directive lowers it.
-    pub fn target_ready(&self) -> usize {
-        self.live.target()
+    /// Connections this reservoir holds that have connected.
+    pub fn held(&self) -> usize {
+        self.shared.live.held()
     }
 
-    /// The cluster-wide rate limiter this reservoir's refiller admits through.
-    pub fn limiter(&self) -> &DistributedTokenBucket {
-        &self.limiter
+    /// The most this node should hold now: the lower of its allocation and
+    /// what its process allows.
+    pub fn target(&self) -> usize {
+        self.shared.live.limit()
     }
 
-    /// Set the target to `new_target`, at most the configured target and at
-    /// least [`MIN_TARGET`], and retire idle connections above it now; returns
-    /// how many were retired and the target applied.
-    ///
-    /// A connection checked out under the old target is retired as it comes
-    /// back (the return processor's `budget_cap`), so a lower target never
-    /// interrupts work. A directive can only lower the target: the cluster's
-    /// share is a ceiling on this node, not a licence to exceed its
-    /// configuration.
-    pub fn reconfigure_target(&self, new_target: usize) -> (usize, usize) {
-        let target = new_target.min(self.config.target_ready).max(MIN_TARGET);
-        self.live.set_target(target);
-        metrics::set_dsql_reservoir_target_connections(target);
-        let mut retired = 0usize;
-        while self.live.excess() > 0 {
-            let Ok(entry) = self.ready.try_recv() else {
-                break;
-            };
-            retired += 1;
-            record_retirement("budget_cap", entry.created_at.elapsed());
-        }
-        metrics::record_dsql_pool_connections_total(self.ready.len());
-        metrics::set_dsql_reservoir_ready_connections(self.ready.len());
-        (retired, target)
+    pub(crate) fn live(&self) -> &Arc<LiveCount> {
+        &self.shared.live
     }
 
-    /// Retire ready connections until `keep` remain, as a mass retirement
-    /// would, so tests can watch the refill. Returns how many were retired.
-    #[cfg(any(test, feature = "dsql-integration"))]
-    pub fn retire_ready_for_tests(&self, keep: usize) -> usize {
-        let mut retired = 0usize;
-        while self.ready.len() > keep {
-            let Ok(entry) = self.ready.try_recv() else {
-                break;
-            };
-            retired += 1;
-            record_retirement("guard_window", entry.created_at.elapsed());
-        }
-        retired
+    /// Callers waiting for a connection, which class admission adds its
+    /// waiters to.
+    pub(crate) fn demand(&self) -> &Arc<Demand> {
+        &self.shared.demand
     }
 
     pub fn config(&self) -> &ReservoirConfig {
         &self.config
     }
 
-    /// A reservoir with an empty ready queue and no refiller, scanner, or
-    /// return processor, for tests of target and retirement bookkeeping.
-    ///
-    /// A physical `PgConnection` cannot be fabricated offline, so tests that
-    /// need the queue populated must run against a live database instead.
-    /// Must be called inside a Tokio runtime: the idle task that keeps the
-    /// ready channel open is spawned on it.
+    /// The most connections this node could ever hold: what its process
+    /// allowed at startup, capped by the fleet's ceiling. Fixed for the
+    /// reservoir's life, so callers can size structures by it once.
+    pub fn concurrency_ceiling(&self) -> usize {
+        self.concurrency_ceiling
+    }
+
+    /// Retire ready connections until `keep` remain, as a mass retirement
+    /// would, so tests can watch the refill. Returns how many were retired.
+    #[cfg(any(test, feature = "dsql-integration"))]
+    pub fn retire_ready_for_tests(&self, keep: usize) -> usize {
+        let excess = self.shared.ready.len().saturating_sub(keep);
+        let retired = self.shared.ready.take_bottom(excess);
+        let count = retired.len();
+        for entry in retired {
+            retire(entry, "guard_window");
+        }
+        count
+    }
+
+    /// A reservoir with an empty ready stack, no ledger, and no background
+    /// task but its settler, for tests of checkout and the return path.
+    /// Connections reach it through [`Self::add_ready_for_tests`].
     #[cfg(any(test, feature = "dsql-integration"))]
     pub fn idle_for_tests(config: ReservoirConfig) -> Self {
-        let (mut reservoir, ready_tx) = Self::idle_with_ready_sender(config);
-        // The idle refiller keeps the ready channel open until the reservoir
-        // drops and aborts it.
-        reservoir.refiller_handle.abort();
-        reservoir.refiller_handle = tokio::spawn(async move {
-            let _ready_tx = ready_tx;
-            std::future::pending::<()>().await;
+        let (settle_tx, settle_rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            ready: ReadyStack::default(),
+            live: LiveCount::new(usize::MAX),
+            demand: Arc::new(Demand::default()),
+            settle_tx,
+            guard_window: to_std(config.guard_window, GUARD_WINDOW),
+            next_id: AtomicU64::new(0),
         });
-        reservoir
-    }
-
-    /// An idle reservoir and the sender of its ready queue, so a test can
-    /// make connections arrive when it chooses.
-    #[cfg(any(test, feature = "dsql-integration"))]
-    pub(crate) fn idle_with_ready_sender(
-        config: ReservoirConfig,
-    ) -> (Self, async_channel::Sender<ReservoirEntry>) {
-        let (ready_tx, ready) = async_channel::bounded(config.target_ready);
-        let (return_tx, _return_rx) = mpsc::unbounded_channel();
-        let idle = || tokio::spawn(std::future::pending::<()>());
-        let reservoir = Self {
-            ready,
-            return_tx,
-            live: LiveCount::new(config.target_ready),
-            limiter: Arc::new(DistributedTokenBucket::local_for_tests(1_000.0, 1_000)),
-            refiller_handle: idle(),
-            scanner_handle: idle(),
-            return_processor_handle: idle(),
+        let settler = tokio::spawn(settle_returns(Arc::clone(&shared), settle_rx));
+        Self {
+            shared,
+            ledger: None,
+            inflight: Arc::new(Semaphore::new(1)),
+            tasks: vec![settler],
             config,
-        };
-        (reservoir, ready_tx)
+            // The test ledger's ceiling, as a reservoir started alone has.
+            concurrency_ceiling: usize::try_from(super::ledger::policy::count::ceiling_target(
+                super::quota::TEST_CONNECTION_LIMIT,
+            ))
+            .expect("the test ledger's ceiling is positive"),
+        }
     }
 
-    /// Stop the background tasks. Connections still held drop with the
-    /// reservoir and its callers' permits.
+    /// Put `connection` on top of the ready stack as a connection just
+    /// returned, taking a place in the live count for it.
+    #[cfg(test)]
+    pub(crate) fn add_ready_for_tests(&self, connection: PgConnection) -> ConnectionFlags {
+        self.add_aged_for_tests(connection, StdDuration::ZERO, StdDuration::ZERO)
+    }
+
+    /// Put `connection` on top of the ready stack as one opened `age` ago and
+    /// idle for `idle`, taking a place in the live count for it. Returns its
+    /// flags, shared with whoever checks it out.
+    #[cfg(test)]
+    pub(crate) fn add_aged_for_tests(
+        &self,
+        connection: PgConnection,
+        age: StdDuration,
+        idle: StdDuration,
+    ) -> ConnectionFlags {
+        let charge = self
+            .shared
+            .live
+            .try_charge()
+            .expect("a test reservoir has room for the connections it is given");
+        let mut entry = self.shared.entry(connection, charge);
+        let now = Instant::now();
+        entry.created_at = now
+            .checked_sub(age)
+            .expect("the clock reaches back that far");
+        entry.last_used = now
+            .checked_sub(idle)
+            .expect("the clock reaches back that far");
+        let flags = entry.flags.clone();
+        if self.shared.ready.push_top(entry).is_err() {
+            panic!("a test added a connection to a closed reservoir");
+        }
+        flags
+    }
+
+    /// A reservoir that books from a ledger of its own in memory, as the only
+    /// node of its cluster, holding at most `most` connections.
+    #[cfg(any(test, feature = "dsql-integration"))]
+    pub async fn start_alone_for_tests(
+        config: ReservoirConfig,
+        factory: Arc<dyn PhysicalConnectionFactory>,
+        most: usize,
+    ) -> Result<Self> {
+        let ledger = Ledger::alone_for_tests("reservoir.dsql.test").await;
+        Self::start(
+            config,
+            factory,
+            ledger,
+            Arc::new(ProcessLimits::capped(
+                u64::try_from(most).unwrap_or(u64::MAX),
+            )),
+            WarmupDeadline::new(Instant::now() + WARMUP_TIMEOUT),
+        )
+        .await
+    }
+
+    /// A reservoir that books from the fleet's ledger in the DynamoDB `table`,
+    /// as `tokeirad` does, for the cluster at `endpoint` in `region`, holding
+    /// at most `most` connections.
+    #[cfg(feature = "dsql-integration")]
+    pub async fn start_in_fleet_for_tests(
+        config: ReservoirConfig,
+        factory: Arc<dyn PhysicalConnectionFactory>,
+        most: usize,
+        dynamodb: aws_sdk_dynamodb::Client,
+        table: &str,
+        endpoint: &str,
+        region: &str,
+    ) -> Result<Self> {
+        let ledger = Ledger::in_dynamodb(dynamodb, table, endpoint, region).await;
+        Self::start(
+            config,
+            factory,
+            ledger,
+            Arc::new(ProcessLimits::capped(
+                u64::try_from(most).unwrap_or(u64::MAX),
+            )),
+            WarmupDeadline::new(Instant::now() + WARMUP_TIMEOUT),
+        )
+        .await
+    }
+
+    /// A reservoir that books from `ledger`, holding at most `most`
+    /// connections, for a test that chooses its own ledger.
+    #[cfg(feature = "dsql-integration")]
+    pub(crate) async fn start_on_ledger_for_tests(
+        config: ReservoirConfig,
+        factory: Arc<dyn PhysicalConnectionFactory>,
+        ledger: Ledger,
+        most: usize,
+    ) -> Result<Self> {
+        Self::start(
+            config,
+            factory,
+            ledger,
+            Arc::new(ProcessLimits::capped(
+                u64::try_from(most).unwrap_or(u64::MAX),
+            )),
+            WarmupDeadline::new(Instant::now() + WARMUP_TIMEOUT),
+        )
+        .await
+    }
+
+    /// The statements prepared on this reservoir's connections, and how many
+    /// connections hold them, read at a moment when every connection it holds
+    /// is ready. sqlx reports no round trip it spends preparing a statement,
+    /// so a test counts them from each connection's statement cache. Waits up
+    /// to `within` for the connections in use to come back.
+    #[cfg(feature = "dsql-integration")]
+    pub async fn prepared_statements_for_tests(
+        &self,
+        within: StdDuration,
+    ) -> anyhow::Result<(usize, usize)> {
+        let counted = async {
+            loop {
+                let arrived = self.shared.ready.arrived.notified();
+                tokio::pin!(arrived);
+                // Registered before the look, so a return between the two is
+                // never missed.
+                arrived.as_mut().enable();
+                {
+                    let stack = self.shared.ready.lock();
+                    if stack.entries.len() >= self.shared.live.held() {
+                        let prepared = stack
+                            .entries
+                            .iter()
+                            .map(|entry| entry.connection.cached_statements_size())
+                            .sum();
+                        return (prepared, stack.entries.len());
+                    }
+                }
+                arrived.await;
+            }
+        };
+        tokio::time::timeout(within, counted)
+            .await
+            .map_err(|_| anyhow::anyhow!("connections were still in use after {within:?}"))
+    }
+
+    /// Wait up to `within` for the node to fill to what its refiller holds
+    /// while no caller waits: `Ok` with the connections held once it has,
+    /// `Err` with those held when the time ran out.
+    #[cfg(any(test, feature = "dsql-integration"))]
+    pub async fn filled_for_tests(&self, within: StdDuration) -> Result<usize, usize> {
+        let live = &self.shared.live;
+        let filled = async {
+            loop {
+                let changed = live.held_changed();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let held = live.held();
+                if held >= live.fill_level() {
+                    return held;
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(within, filled)
+            .await
+            .map_err(|_| live.held())
+    }
+
+    /// Stop handing out connections and stop the background tasks. Ready
+    /// connections close now; a connection still checked out closes when its
+    /// permit drops, because the stack no longer takes returns.
+    pub(crate) fn begin_shutdown(&self) {
+        for entry in self.shared.ready.close() {
+            retire(entry, "shutdown");
+        }
+        self.abort_tasks();
+    }
+
+    /// Leave the fleet's ledger, releasing this node's allocation at once
+    /// rather than when its entry lapses.
+    pub(crate) async fn leave(&self) {
+        if let Some(ledger) = &self.ledger {
+            ledger.leave().await;
+        }
+    }
+
+    /// Stop the reservoir and leave the fleet's ledger. Connections still
+    /// checked out close as their permits drop; the process stopping closes
+    /// any left moments later, well inside the margin the fleet ceiling keeps
+    /// below the cluster's limit.
     pub async fn shutdown(&self) -> Result<()> {
-        self.refiller_handle.abort();
-        self.scanner_handle.abort();
-        self.return_processor_handle.abort();
+        self.begin_shutdown();
+        self.leave().await;
         Ok(())
+    }
+
+    fn abort_tasks(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        // Ends any wait to shrink the in-flight permits.
+        self.inflight.close();
     }
 }
 
 impl Drop for Reservoir {
     fn drop(&mut self) {
-        self.refiller_handle.abort();
-        self.scanner_handle.abort();
-        self.return_processor_handle.abort();
+        self.begin_shutdown();
     }
 }
 
-/// Keep the reservoir at its target with up to `inflight` creations at once.
+enum Pinged {
+    Alive(ReservoirEntry),
+    Dead,
+    OutOfTime,
+}
+
+/// A connection being pinged at checkout. Dropped before the ping ends — the
+/// caller gave up, or its wait ran out — it goes to the settler, which pings
+/// it again, so a caller giving up never costs a connection.
+struct Pinging<'a> {
+    entry: Option<ReservoirEntry>,
+    shared: &'a Shared,
+}
+
+impl Pinging<'_> {
+    fn connection(&mut self) -> &mut PgConnection {
+        &mut self
+            .entry
+            .as_mut()
+            .expect("a connection being pinged is held until the ping ends")
+            .connection
+    }
+
+    fn passed(mut self) -> ReservoirEntry {
+        let mut entry = self
+            .entry
+            .take()
+            .expect("a connection being pinged is held until the ping ends");
+        entry.last_used = Instant::now();
+        entry
+    }
+
+    fn retire(mut self, reason: &'static str) {
+        if let Some(entry) = self.entry.take() {
+            retire(entry, reason);
+        }
+    }
+}
+
+impl Drop for Pinging<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            self.shared.settle(entry, None);
+        }
+    }
+}
+
+/// How a connect ended, as the refiller reports it to the ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Connect {
+    Connected,
+    /// DSQL refused it for one of its limits.
+    Refused(Refusal),
+    /// Anything else: a DNS lookup, a transport error, a timeout. It says
+    /// nothing about the cluster's limits, so the ledger is not told.
+    Failed,
+}
+
+/// Keep the reservoir at the most it may hold, booking each connect from the
+/// ledger. New connections go to the bottom of the ready stack.
 fn spawn_refiller(
-    config: ReservoirConfig,
     factory: Arc<dyn PhysicalConnectionFactory>,
-    ready_tx: async_channel::Sender<ReservoirEntry>,
-    limiter: Arc<DistributedTokenBucket>,
+    shared: Arc<Shared>,
+    ledger: Ledger,
     inflight: Arc<Semaphore>,
-    live: Arc<LiveCount>,
 ) -> JoinHandle<()> {
+    let live = Arc::clone(&shared.live);
+    let demand = Arc::clone(&shared.demand);
     tokio::spawn(refill(
         inflight,
         live,
-        limiter,
+        ledger,
+        demand,
         move |charge, refill_started| {
-            create_into_ready(
-                assign_lifetime(&config),
-                Arc::clone(&factory),
-                ready_tx.clone(),
-                charge,
-                refill_started,
-            )
+            let factory = Arc::clone(&factory);
+            let shared = Arc::clone(&shared);
+            async move {
+                let (outcome, entry) = connect(factory.as_ref(), &shared, charge).await;
+                record_refill(outcome, refill_started);
+                if let Some(entry) = entry
+                    && let Err(entry) = shared.ready.push_bottom(entry)
+                {
+                    // Shutdown won the race after the connection was made.
+                    retire(entry, "shutdown");
+                }
+                outcome
+            }
         },
     ))
 }
 
+fn record_refill(outcome: Connect, refill_started: Instant) {
+    let label = if outcome == Connect::Connected {
+        OutcomeLabel::Success
+    } else {
+        OutcomeLabel::Failure
+    };
+    metrics::record_dsql_reservoir_refill_duration(label, refill_started.elapsed());
+}
+
+/// Open one connection under `live`, and report how the connect ended. A
+/// failed, timed-out or cancelled attempt drops `live` and gives its place
+/// back.
+async fn connect(
+    factory: &dyn PhysicalConnectionFactory,
+    shared: &Shared,
+    live: LiveCharge,
+) -> (Connect, Option<ReservoirEntry>) {
+    let create_started = Instant::now();
+    let created = create_within_timeout(factory).await;
+    metrics::record_dsql_reservoir_connection_create_duration(create_started.elapsed());
+    match created {
+        Ok(connection) => {
+            metrics::record_dsql_pool_connection_created();
+            (Connect::Connected, Some(shared.entry(connection, live)))
+        }
+        Err(error) => {
+            metrics::record_dsql_reservoir_refill_error("factory");
+            metrics::record_dsql_connection_error(error.kind());
+            tracing::warn!(error = %error, error_kind = error.kind(), "failed to create DSQL connection");
+            (
+                error.refusal().map_or(Connect::Failed, Connect::Refused),
+                None,
+            )
+        }
+    }
+}
+
 /// The refiller's loop. `create` makes one connection under the charge it is
-/// given and reports whether it connected; the fleet scenarios drive this
+/// given and reports how the connect ended; the fleet simulations drive this
 /// same loop with a simulated cluster.
 ///
 /// One task decides, in this order: an in-flight permit, a place in the live
-/// count, a cluster rate admission. Each admitted creation then runs as its own
-/// task in a `JoinSet` this task owns, holding its in-flight permit throughout,
-/// so aborting the refiller at shutdown cancels every creation it started, and
-/// each cancelled creation's [`LiveCharge`] gives its place back. A connection
-/// checked out is still live, so it is not replaced: the node never holds more
-/// connections than its target, however many are in use.
+/// count, a booking from the ledger. Each booked connect then runs as its own
+/// task in a `JoinSet` this task owns, holding its in-flight permit
+/// throughout, so aborting the refiller at shutdown cancels every connect it
+/// started, and each cancelled connect's [`LiveCharge`] gives its place back.
+/// A connection checked out is still live, so it is not replaced: the node
+/// never holds more connections than it may, however many are in use.
 ///
-/// Failures anywhere in a refill (a refused admission, a refused or timed-out
-/// connect) count toward one shared streak, and every new attempt waits
-/// [`refill_backoff`] of that streak first. The first created connection ends
-/// the streak and cuts short a wait already under way, so a cluster that
-/// recovers is refilled at once rather than after the longest delay.
+/// The refiller asks at `Needed` while callers wait or while the node holds
+/// fewer than its starting connections, one per class, and at `Refill`
+/// otherwise. When the ledger books nothing, it waits the time the ledger
+/// gives, holding nothing: during a pause that is the pause's end, the same
+/// for every node.
 pub(crate) async fn refill<C, F>(
     inflight: Arc<Semaphore>,
     live: Arc<LiveCount>,
-    limiter: Arc<DistributedTokenBucket>,
+    ledger: Ledger,
+    demand: Arc<Demand>,
     create: C,
 ) where
     C: Fn(LiveCharge, Instant) -> F,
-    F: Future<Output = bool> + Send + 'static,
+    F: Future<Output = Connect> + Send + 'static,
 {
     let mut creating = JoinSet::new();
-    let failures = Arc::new(AtomicU32::new(0));
-    let recovered = Arc::new(Notify::new());
     loop {
-        let streak = failures.load(Ordering::Acquire);
-        if streak > 0 {
-            let mut success = std::pin::pin!(recovered.notified());
-            success.as_mut().enable();
-            // Registered before the second look, so a success between the two
-            // cannot be missed.
-            if failures.load(Ordering::Acquire) > 0 {
-                tokio::select! {
-                    () = tokio::time::sleep(refill_backoff(streak)) => {}
-                    () = success => {}
-                }
-            }
-        }
-        let Ok(inflight_permit) = inflight.clone().acquire_owned().await else {
+        let Ok(inflight_permit) = Arc::clone(&inflight).acquire_owned().await else {
             return;
         };
         while creating.try_join_next().is_some() {}
-        let Some(charge) = live.try_charge() else {
+        let callers_wait = demand.waiting() > 0;
+        let Some(charge) = live.try_charge_for_refill(callers_wait) else {
             drop(inflight_permit);
             tokio::time::sleep(REFILLER_IDLE_INTERVAL).await;
             continue;
         };
+        let priority = if callers_wait || live.held() < MIN_TARGET {
+            Priority::Needed
+        } else {
+            Priority::Refill
+        };
         let refill_started = Instant::now();
-        // The place is taken before the admission, so this node never spends
-        // the cluster's rate on a connection it has no room for.
-        if let Err(error) = limiter.admit().await {
-            drop(charge);
-            metrics::record_dsql_reservoir_refill_error("rate_limiter");
-            metrics::record_dsql_reservoir_refill_duration(
-                OutcomeLabel::Failure,
-                refill_started.elapsed(),
-            );
-            tracing::warn!(error = %error, "the DSQL connection rate limiter refused a connection creation");
-            failures.fetch_add(1, Ordering::AcqRel);
-            continue;
-        }
+        // The place is taken before the booking, so this node never spends
+        // the fleet's rate on a connection it has no room for.
+        let admission = match ledger.admit(priority).await {
+            Ok(admission) => admission,
+            Err(withheld) => {
+                drop(charge);
+                drop(inflight_permit);
+                tracing::trace!(
+                    reason = %withheld.reason,
+                    retry_in_ms = withheld.retry_in.as_millis(),
+                    "the DSQL connection ledger booked no connect"
+                );
+                tokio::time::sleep(withheld.retry_in.max(LEAST_RETRY)).await;
+                continue;
+            }
+        };
+        let probe = admission.is_probe();
+        let connecting = Connecting::start(&live);
         let attempt = create(charge, refill_started);
-        let failures = Arc::clone(&failures);
-        let recovered = Arc::clone(&recovered);
+        let live = Arc::clone(&live);
         creating.spawn(async move {
-            // Held for the whole attempt, so at most the in-flight limit of
+            // Held for the whole attempt, so at most the learned burst of
             // connects run at once.
             let _inflight_permit = inflight_permit;
-            if attempt.await {
-                failures.store(0, Ordering::Release);
-                recovered.notify_waiters();
+            let ended = if probe {
+                // One hung probe must not hold every node's connects; a
+                // dropped attempt gives its place back.
+                tokio::time::timeout(PROBE_TIMEOUT, attempt)
+                    .await
+                    .unwrap_or_else(|_elapsed| {
+                        metrics::record_dsql_reservoir_refill_error("probe_timeout");
+                        Connect::Failed
+                    })
             } else {
-                failures.fetch_add(1, Ordering::AcqRel);
-            }
+                attempt.await
+            };
+            drop(connecting);
+            report(admission, ended, &live).await;
         });
     }
 }
 
-/// Make one connection and hand it to the ready queue; reports whether it
-/// connected. A failed, timed-out or cancelled attempt drops `live` and gives
-/// its place back.
-async fn create_into_ready(
-    max_lifetime: StdDuration,
-    factory: Arc<dyn PhysicalConnectionFactory>,
-    ready_tx: async_channel::Sender<ReservoirEntry>,
-    live: LiveCharge,
-    refill_started: Instant,
-) -> bool {
-    let create_started = Instant::now();
-    let connection = match create_within_timeout(factory.as_ref()).await {
-        Ok(connection) => connection,
-        Err(error) => {
-            metrics::record_dsql_reservoir_connection_create_duration(create_started.elapsed());
-            metrics::record_dsql_reservoir_refill_error("factory");
-            metrics::record_dsql_reservoir_refill_duration(
-                OutcomeLabel::Failure,
-                refill_started.elapsed(),
-            );
-            metrics::record_dsql_connection_error(error.kind());
-            tracing::warn!(error = %error, error_kind = error.kind(), "failed to create DSQL connection");
-            return false;
+/// Tell the ledger how a booked connect ended.
+async fn report(admission: super::ledger::Admission, ended: Connect, live: &LiveCount) {
+    match ended {
+        Connect::Connected => admission.succeeded().await,
+        Connect::Refused(refusal) => {
+            let held = u32::try_from(live.held()).unwrap_or(u32::MAX);
+            admission.refused(refusal, held).await;
         }
-    };
-    metrics::record_dsql_reservoir_connection_create_duration(create_started.elapsed());
-    metrics::record_dsql_pool_connection_created();
-    let entry = ReservoirEntry {
-        connection,
-        created_at: Instant::now(),
-        max_lifetime,
-        broken: BrokenFlag::default(),
-        live,
-    };
-    // The queue always has room (see `Reservoir::start`), so this send never
-    // waits. A closed queue means shutdown won the race after the connection
-    // was made; the entry and its charge drop here.
-    if ready_tx.send(entry).await.is_err() {
-        metrics::record_dsql_reservoir_refill_error("ready_channel_closed");
-        metrics::record_dsql_reservoir_refill_duration(
-            OutcomeLabel::Failure,
-            refill_started.elapsed(),
-        );
-        return true;
+        // A probe dropped unanswered frees the probe for the next node that
+        // asks.
+        Connect::Failed => drop(admission),
     }
-    metrics::record_dsql_pool_connections_total(ready_tx.len());
-    metrics::set_dsql_reservoir_ready_connections(ready_tx.len());
-    metrics::record_dsql_reservoir_refill_duration(OutcomeLabel::Success, refill_started.elapsed());
-    true
 }
 
-/// The delay before a refill attempt after `failures` failures in a row:
-/// [`REFILLER_ERROR_BACKOFF`] doubled per failure, capped at
-/// [`REFILLER_MAX_BACKOFF`], with equal jitter (half fixed, half random) so
-/// nodes refused together do not retry together.
-pub(crate) fn refill_backoff(failures: u32) -> StdDuration {
-    let doublings = failures.saturating_sub(1).min(16);
-    let ceiling = REFILLER_ERROR_BACKOFF
-        .saturating_mul(1 << doublings)
-        .min(REFILLER_MAX_BACKOFF);
-    let half = ceiling / 2;
-    let jitter_millis = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
-    half + StdDuration::from_millis(rand::thread_rng().gen_range(0..=jitter_millis))
+/// In-flight permits for a learned burst: at least one, so a node can always
+/// connect.
+fn permits_for(burst: u32) -> usize {
+    usize::try_from(burst).unwrap_or(usize::MAX).max(1)
 }
 
-/// Retire ready connections that are broken, inside their guard window, or
-/// above a lowered target, examining at most [`scan_budget`] entries a pass.
+/// The rotator: one turn every `lifetime / held`, so a node renews each of its
+/// connections about once a lifetime, at an even pace.
+async fn rotate(
+    shared: Arc<Shared>,
+    ledger: Ledger,
+    factory: Arc<dyn PhysicalConnectionFactory>,
+    lifetime: StdDuration,
+) {
+    let held = Arc::clone(&shared.live);
+    pace_turns(
+        lifetime,
+        move || held.held(),
+        || {
+            let (shared, ledger, factory) =
+                (Arc::clone(&shared), ledger.clone(), Arc::clone(&factory));
+            async move {
+                rotation_turn(&shared, &ledger, |charge| {
+                    let factory = Arc::clone(&factory);
+                    let shared = Arc::clone(&shared);
+                    async move { connect(factory.as_ref(), &shared, charge).await }
+                })
+                .await
+            }
+        },
+    )
+    .await;
+}
+
+/// Take a `turn` every `lifetime / held`.
 ///
-/// Every connection the scanner drops carries its [`LiveCharge`], so dropping
-/// it gives its place back; the scanner never touches the count.
-fn spawn_scanner(
-    config: ReservoirConfig,
-    ready_tx: async_channel::Sender<ReservoirEntry>,
-    ready_rx: async_channel::Receiver<ReservoirEntry>,
-    live: Arc<LiveCount>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let sleep_for = duration_or_default(config.scan_interval, SCAN_INTERVAL);
-            tokio::time::sleep(sleep_for).await;
-
-            let guard_window = duration_or_default(config.guard_window, GUARD_WINDOW);
-            let batch_size = scan_budget(live.target());
-            let mut scanned = 0;
-            while scanned < batch_size {
-                let Ok(entry) = ready_rx.try_recv() else {
-                    break;
-                };
-                scanned += 1;
-                let retirement = idle_retirement_reason(
-                    entry.broken.is_set(),
-                    entry.should_retire(guard_window),
-                    live.excess() > 0,
-                );
-                if let Some(reason) = retirement {
-                    record_retirement(reason, entry.created_at.elapsed());
-                } else if let Err(error) = ready_tx.try_send(entry) {
-                    // The queue cannot be full: the scanner took this entry
-                    // out of it. Closed means shutdown; the entry drops.
-                    drop(error.into_inner());
-                    break;
-                }
-            }
-            metrics::record_dsql_pool_connections_total(ready_tx.len());
-            metrics::set_dsql_reservoir_ready_connections(ready_tx.len());
+/// Turns are timed from when the last one was due, not from when it ended, so
+/// the time a turn spends booking and connecting does not stretch the
+/// interval: a sole owner holding 9,000 connections turns every 333 ms, and a
+/// 100 ms connect timed from the end would renew each connection every 65
+/// minutes instead of 50, past the hand-out age. A turn that outlasts its
+/// whole interval starts the next interval from then, so a stall is never
+/// made up in a burst.
+///
+/// `held` is read again at least every [`ROTATION_IDLE_INTERVAL`] while a
+/// turn is awaited, not once per interval: the count moves as the node fills,
+/// and an interval fixed while it held one connection would be a whole
+/// lifetime, after which the connections it opened together as it filled
+/// would all reach the hand-out age at once. The first turn comes one
+/// interval after the node last held nothing.
+pub(crate) async fn pace_turns<F>(
+    lifetime: StdDuration,
+    held: impl Fn() -> usize,
+    mut turn: impl FnMut() -> F,
+) where
+    F: Future<Output = Turn>,
+{
+    // Tokio's clock, so tests on paused time move it.
+    let mut last = tokio::time::Instant::now();
+    loop {
+        let holding = held();
+        let now = tokio::time::Instant::now();
+        if holding == 0 {
+            last = now;
+            tokio::time::sleep(ROTATION_IDLE_INTERVAL).await;
+            continue;
         }
-    })
+        let interval = turn_interval(lifetime, holding);
+        let due = last + interval;
+        if due > now {
+            tokio::time::sleep_until(due.min(now + ROTATION_IDLE_INTERVAL)).await;
+            continue;
+        }
+        last = if now.duration_since(due) >= interval {
+            now
+        } else {
+            due
+        };
+        let ended = turn().await;
+        tracing::trace!(turn = ?ended, "DSQL connection rotation turn");
+    }
 }
 
-/// Put returned connections back in the ready queue, or retire them, and
-/// release each caller's class permit last.
-fn spawn_return_processor(
-    config: ReservoirConfig,
-    ready_tx: async_channel::Sender<ReservoirEntry>,
-    mut return_rx: mpsc::UnboundedReceiver<ReturnedConnection>,
-    live: Arc<LiveCount>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let guard_window = duration_or_default(config.guard_window, GUARD_WINDOW);
-        while let Some(returned) = return_rx.recv().await {
-            let ReturnedConnection {
-                entry,
-                marked_bad,
-                class_permit,
-            } = returned;
-            let validate_started = Instant::now();
-            let retirement = return_retirement_reason(
-                marked_bad,
-                entry.broken.is_set(),
-                entry.should_retire(guard_window),
-                live.excess() > 0,
-            );
-            metrics::record_dsql_reservoir_connection_validate_duration(validate_started.elapsed());
-            if let Some(reason) = retirement {
-                record_retirement(reason, entry.created_at.elapsed());
-                // The connection's place goes back before its class permit, so
-                // the refiller can start the replacement the next caller of
-                // this class will wait for.
-                drop(entry);
-                drop(class_permit);
-                continue;
-            }
-            metrics::record_dsql_pool_connection_returned();
-            match ready_tx.try_send(entry) {
-                Ok(()) => {}
-                // Unreachable: ready connections are a subset of live ones,
-                // which never exceed the queue's capacity. Retiring rather
-                // than waiting keeps one stuck return from holding up every
-                // return queued behind it, each with its caller's permit.
-                Err(TrySendError::Full(entry)) => {
-                    record_retirement("ready_channel_full", entry.created_at.elapsed());
+/// The time between two rotation turns while the node holds `held`.
+pub(crate) fn turn_interval(lifetime: StdDuration, held: usize) -> StdDuration {
+    match u32::try_from(held) {
+        Ok(0) => ROTATION_IDLE_INTERVAL,
+        Ok(held) => lifetime / held,
+        Err(_) => lifetime / u32::MAX,
+    }
+}
+
+/// How one rotation turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// The replacement is in the ready stack and the old connection retired,
+    /// or marked to retire when its caller returns it.
+    Rotated,
+    /// No connection is ready to rotate.
+    NothingReady,
+    /// Every place is taken: callers waiting took the place kept for
+    /// rotation, or the node is at its starting size, which keeps none. The
+    /// old connection stays until the scanner retires it at the hand-out age.
+    NoPlace,
+    /// Every place was taken with no caller waiting, above the refiller's
+    /// fill level: the connection whose turn it was is retired without a
+    /// replacement, so the node keeps a place for the next turn.
+    Trimmed,
+    /// The ledger booked nothing, or the connect failed or was refused. The
+    /// old connection stays.
+    NotReplaced,
+}
+
+/// Take one rotation turn on the ready connection opened longest ago: book a
+/// `Rotation` admission, connect the replacement, put it in the ready stack,
+/// and only then retire the old connection.
+async fn rotation_turn<C, F>(shared: &Shared, ledger: &Ledger, create: C) -> Turn
+where
+    C: FnOnce(LiveCharge) -> F,
+    F: Future<Output = (Connect, Option<ReservoirEntry>)>,
+{
+    let Some((old, old_flags)) = shared.ready.oldest() else {
+        return Turn::NothingReady;
+    };
+    let Some(charge) = shared.live.try_charge() else {
+        // A node comes to hold its whole limit, with no place for a
+        // replacement, when callers waited and the refiller filled the place
+        // kept for rotation, or when a lowered limit left the scanner
+        // retiring down to it. Once no caller waits, the connection whose
+        // turn this is goes without a replacement, which returns the node to
+        // the refiller's fill level. Waiting for a place instead would leave
+        // every turn without one, and the node's connections would reach the
+        // hand-out age unreplaced, together.
+        if shared.demand.waiting() == 0 && shared.live.count() > shared.live.fill_level() {
+            let trimmed = shared.ready.take_ids(&HashSet::from([old]));
+            if !trimmed.is_empty() {
+                for entry in trimmed {
+                    retire(entry, "budget_cap");
                 }
-                Err(TrySendError::Closed(entry)) => {
-                    record_retirement("return_channel_closed", entry.created_at.elapsed());
+                return Turn::Trimmed;
+            }
+        }
+        return Turn::NoPlace;
+    };
+    let Some(admission) = book_rotation(ledger).await else {
+        return Turn::NotReplaced;
+    };
+    let connecting = Connecting::start(&shared.live);
+    let attempt = create(charge);
+    let (ended, replacement) = if admission.is_probe() {
+        // A rotation can take the fleet's probe like any connect, and one
+        // hung probe must not hold every node's connects. A dropped attempt
+        // gives its place back.
+        tokio::time::timeout(PROBE_TIMEOUT, attempt)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                metrics::record_dsql_reservoir_refill_error("probe_timeout");
+                (Connect::Failed, None)
+            })
+    } else {
+        attempt.await
+    };
+    drop(connecting);
+    report(admission, ended, &shared.live).await;
+    let Some(replacement) = replacement else {
+        return Turn::NotReplaced;
+    };
+    if let Err(replacement) = shared.ready.push_bottom(replacement) {
+        retire(replacement, "shutdown");
+        return Turn::NotReplaced;
+    }
+    // Marked first, so a caller that took the old connection meanwhile
+    // retires it on return, and checkout and the scanner retire it wherever
+    // they meet it.
+    old_flags.mark_rotated();
+    for entry in shared.ready.take_ids(&HashSet::from([old])) {
+        retire(entry, "expired");
+    }
+    Turn::Rotated
+}
+
+/// Book a rotation's connect, or `None` to skip the turn.
+///
+/// A rotation told to wait (behind the front of the `Rotation` line, for the
+/// open burst, or after a write that met another node's) waits and asks
+/// again, as the refiller does: the line admits each priority's waiting
+/// requests in turn across nodes, and a node that walked away would leave its
+/// place in the line for every node's rotations to wait on until it lapsed.
+/// In a fleet whose rotations meet in the line, most turns would be lost and
+/// connections would age past the hand-out age unreplaced. Waiting holds only
+/// the place the refiller keeps for rotation, and the turns after it are not
+/// made up in a burst ([`pace_turns`]).
+///
+/// The turn is skipped only when the fleet is opening nothing: in a pause,
+/// while another node's probe is in flight, or while the node cannot read the
+/// store or has opened its whole last allocation out of reach. The connection
+/// it would have replaced stays, and the next turn tries again.
+pub(crate) async fn book_rotation(ledger: &Ledger) -> Option<super::ledger::Admission> {
+    loop {
+        match ledger.admit(Priority::Rotation).await {
+            Ok(admission) => return Some(admission),
+            Err(withheld) => match withheld.reason {
+                Withheld::Paused | Withheld::Probing | Withheld::Full | Withheld::Unread => {
+                    return None;
+                }
+                Withheld::Spent | Withheld::Behind | Withheld::Turn | Withheld::Contended => {
+                    tokio::time::sleep(withheld.retry_in.max(LEAST_RETRY)).await;
+                }
+            },
+        }
+    }
+}
+
+/// The scanner: once every `interval`, retire what must go from the ready
+/// stack, hand unsettled connections to the settler, and ping the idle
+/// connections whose check is due.
+async fn scan(shared: Arc<Shared>, interval: StdDuration) {
+    loop {
+        tokio::time::sleep(interval).await;
+        scan_pass(&shared, interval, Instant::now()).await;
+    }
+}
+
+/// One pass of the scanner, as of `now`, which tests move ahead of the clock.
+async fn scan_pass(shared: &Shared, interval: StdDuration, now: Instant) {
+    for entry in shared
+        .ready
+        .take_where(|entry| shared.route(entry, false, now) != Route::Ready)
+    {
+        match shared.route(&entry, false, now) {
+            Route::Settle => shared.settle(entry, None),
+            Route::Retire(reason) => retire(entry, reason),
+            Route::Ready => {
+                if let Err(entry) = shared.ready.push_bottom(entry) {
+                    retire(entry, "shutdown");
+                }
+            }
+        }
+    }
+    // The allocation was lowered under connections already held: the most
+    // idle go first, and nothing in use is interrupted.
+    for entry in shared.ready.take_bottom(shared.live.excess()) {
+        retire(entry, "budget_cap");
+    }
+    let mut idle = shared.ready.idle_times(now);
+    idle.retain(|(idle, _)| *idle >= IDLE_CHECK_INTERVAL / 2);
+    idle.sort_unstable_by_key(|(idle, _)| Reverse(*idle));
+    let idle_desc: Vec<StdDuration> = idle.iter().map(|(idle, _)| *idle).collect();
+    let due = pings_due(&idle_desc, IDLE_CHECK_INTERVAL, interval);
+    if due == 0 {
+        return;
+    }
+    let ids = idle.iter().take(due).map(|(_, id)| *id).collect();
+    let mut pings = JoinSet::new();
+    for mut entry in shared.ready.take_ids(&ids) {
+        pings.spawn(async move {
+            let answered = tokio::time::timeout(PING_TIMEOUT, entry.connection.ping()).await;
+            (entry, matches!(answered, Ok(Ok(()))))
+        });
+    }
+    while let Some(pinged) = pings.join_next().await {
+        // A ping task never panics; an aborted one means shutdown.
+        let Ok((mut entry, alive)) = pinged else {
+            continue;
+        };
+        if !alive {
+            retire(entry, "dead_idle");
+            continue;
+        }
+        entry.last_used = now;
+        // Back to the bottom: an idle connection stays idle, and the working
+        // set on top keeps its prepared statements.
+        if let Err(entry) = shared.ready.push_bottom(entry) {
+            retire(entry, "shutdown");
+        }
+    }
+}
+
+/// How many idle connections to ping on this pass, given how long each has
+/// been idle, longest first, so that every one is pinged before it has been
+/// idle for `interval`, at an even pace.
+///
+/// The `k` longest idle must all be pinged within the time the `k`-th has
+/// left, `interval − idle[k]`, which spans this pass and `(interval −
+/// idle[k]) / pass` more; spread evenly, this pass takes `ceil(k / passes)`
+/// of them.
+/// The pass pings the most any `k` needs. Idle times spread evenly over the
+/// interval — the steady state — give `N × pass / interval`: at 9,000 idle
+/// connections, 30 a second. Connections that went idle together are pinged
+/// in a run that brings them back to the steady state.
+pub(crate) fn pings_due(
+    idle_desc: &[StdDuration],
+    interval: StdDuration,
+    pass: StdDuration,
+) -> usize {
+    let pass_us = pass.as_micros().max(1);
+    idle_desc
+        .iter()
+        .enumerate()
+        .map(|(index, idle)| {
+            let left = interval.saturating_sub(*idle).as_micros();
+            // This pass and every later one up to the deadline.
+            let passes = left / pass_us + 1;
+            let needed = u128::try_from(index + 1).unwrap_or(u128::MAX);
+            usize::try_from(needed.div_ceil(passes)).unwrap_or(usize::MAX)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The settler: settle each unsettled connection as its own task, so one slow
+/// settle holds up no other.
+async fn settle_returns(shared: Arc<Shared>, mut settle_rx: mpsc::UnboundedReceiver<Settle>) {
+    let mut settling = JoinSet::new();
+    loop {
+        tokio::select! {
+            job = settle_rx.recv() => {
+                let Some(job) = job else {
                     return;
-                }
+                };
+                let shared = Arc::clone(&shared);
+                settling.spawn(async move { settle_one(&shared, job).await });
             }
-            metrics::record_dsql_pool_connections_total(ready_tx.len());
-            metrics::set_dsql_reservoir_ready_connections(ready_tx.len());
-            // Only now may the next caller of this class take the permit: the
-            // connection it will check out is already in the ready queue.
+            Some(_) = settling.join_next(), if !settling.is_empty() => {}
+        }
+    }
+}
+
+async fn settle_one(shared: &Shared, job: Settle) {
+    let Settle {
+        mut entry,
+        class_permit,
+    } = job;
+    match tokio::time::timeout(SETTLE_TIMEOUT, settle(&mut entry.connection)).await {
+        Ok(Ok(())) => {
+            entry.flags.settled();
+            entry.state = EntryState::Ready;
+            shared.give_back(entry, class_permit);
+        }
+        Ok(Err(_)) => {
+            retire(entry, "unsettled");
             drop(class_permit);
         }
-    })
-}
-
-/// Why a returned connection retires instead of going back to the ready
-/// queue, if it does. Validation reads only flags, the lifetime and the live
-/// count, never the network (Req 6.3).
-fn return_retirement_reason(
-    marked_bad: bool,
-    broken: bool,
-    inside_guard_window: bool,
-    over_target: bool,
-) -> Option<&'static str> {
-    if marked_bad {
-        Some("bad_flag")
-    } else {
-        idle_retirement_reason(broken, inside_guard_window, over_target)
+        Err(_elapsed) => {
+            retire(entry, "unsettled");
+            drop(class_permit);
+        }
     }
 }
 
-/// Why a connection the reservoir holds retires, if it does: an operation
-/// broke it, it is inside its guard window, or the node holds more live
-/// connections than a lowered target allows.
-fn idle_retirement_reason(
-    broken: bool,
-    inside_guard_window: bool,
-    over_target: bool,
-) -> Option<&'static str> {
-    if broken {
-        Some("broken")
-    } else if inside_guard_window {
-        Some("guard_window")
-    } else if over_target {
-        Some("budget_cap")
-    } else {
-        None
+/// Read every reply the connection still owes, then end any transaction the
+/// server still has open.
+///
+/// sqlx's `ping` first waits for every reply owed by an exchange a dropped
+/// future left unfinished, and flushes a `ROLLBACK` a dropped transaction
+/// queued; then it sends a `Sync`. `ROLLBACK` outside a transaction only
+/// warns, so it is sent unconditionally: it also ends a transaction a
+/// cancelled `BEGIN` opened, which sqlx never learned of.
+async fn settle(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    connection.ping().await?;
+    connection.execute(sqlx::raw_sql("ROLLBACK")).await?;
+    Ok(())
+}
+
+/// Follow the ledger's view and report this node's use to it; `ready` counts
+/// the connections ready for checkout. The fleet simulations drive this same
+/// loop beside the refiller.
+///
+/// On every view, the sizer sets the most the node may hold: the live count
+/// takes the view's allocation and what the process allows (the scanner and
+/// the return path retire what a lowered limit leaves above it, and nothing
+/// in use is interrupted), and the in-flight permits follow the learned
+/// burst. Once every [`USE_REPORT_INTERVAL`]: the process's allowance is read
+/// again, the node's use goes to its entry, and while callers wait with every
+/// place taken and the allocation is what holds the node below what its
+/// process allows, the node asks the ledger to grow it.
+#[allow(clippy::too_many_arguments)] // Each is one shared piece of the reservoir the loop follows.
+pub(crate) async fn follow(
+    ledger: Ledger,
+    mut view: watch::Receiver<LedgerView>,
+    inflight: Arc<Semaphore>,
+    mut permits: usize,
+    live: Arc<LiveCount>,
+    demand: Arc<Demand>,
+    limits: Arc<ProcessLimits>,
+    ready: impl Fn() -> usize,
+) {
+    let mut report = tokio::time::interval(USE_REPORT_INTERVAL);
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut shares = view.borrow().clone();
+    // The node's recent peak is the most in use over `PEAK_WINDOW`, not over
+    // the last report: a node whose burst of work ended a second ago must not
+    // release the connections it needed for it, nor count as idle to a node
+    // whose callers wait.
+    let mut recent = WindowMax::default();
+    loop {
+        tokio::select! {
+            changed = view.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let burst = {
+                    let seen = view.borrow_and_update();
+                    shares = seen.clone();
+                    seen.learned_burst
+                };
+                live.set_allocation(to_usize(u64::from(shares.allocation)));
+                size(&live, &limits, shares.fair_share);
+                permits = resize(&inflight, permits, permits_for(burst));
+            }
+            _ = report.tick() => {
+                let allowance = size(&live, &limits, shares.fair_share);
+                let held = live.held();
+                let in_use = held.saturating_sub(ready());
+                let waiting = demand.waiting();
+                let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+                ledger.report_use(NodeUse {
+                    held: count(held),
+                    in_use: count(in_use),
+                    waiting: count(waiting),
+                    peak: count({
+                        let now = tokio::time::Instant::now();
+                        recent.record(now, demand.take_peak(in_use));
+                        recent.most(now)
+                    }),
+                    most: u32::try_from(allowance.max).unwrap_or(u32::MAX),
+                });
+                metrics::record_dsql_node_connections(metrics::DsqlNodeGauges {
+                    endpoint: ledger.endpoint(),
+                    fair_share: shares.fair_share,
+                    allocation: shares.allocation,
+                    held,
+                    in_use,
+                    limited_by: allowance
+                        .limited_by
+                        .map_or("none", |(kind, _)| kind.label()),
+                });
+                let (allocation, target) = (live.allocation(), live.target());
+                if waiting > 0 && live.count() >= live.limit() && allocation < target {
+                    ledger.grow(count(target - allocation), true).await;
+                }
+            }
+        }
     }
 }
 
-/// Record a retirement. The caller drops the entry, whose charge gives its
-/// place in the live count back.
-fn record_retirement(reason: &'static str, age: StdDuration) {
-    metrics::record_dsql_reservoir_connection_age(reason, age);
-    metrics::record_dsql_pool_connection_retired(reason);
+/// The sizer: set the live count's target to what the process allows now,
+/// and warn once when that holds the node below its fair share. Returns what
+/// the process allows.
+fn size(live: &LiveCount, limits: &ProcessLimits, fair_share: u32) -> Allowance {
+    let held = u64::try_from(live.held()).unwrap_or(u64::MAX);
+    let allowance = limits.max_connections(held);
+    live.set_target(to_usize(allowance.max));
+    limits.note_fair_share(allowance, u64::from(fair_share));
+    metrics::set_dsql_reservoir_target_connections(live.limit());
+    allowance
 }
 
-pub(crate) fn assign_lifetime(config: &ReservoirConfig) -> StdDuration {
-    let base = duration_or_default(config.base_lifetime, BASE_LIFETIME);
-    let jitter_max = duration_or_default(config.lifetime_jitter, LIFETIME_JITTER);
-    if jitter_max.is_zero() {
-        return base;
+/// Resize `inflight` from `from` permits to `to`. A grown semaphore gains
+/// permits at once; a shrunk one forgets them as connects in flight end, so
+/// no connect under way is cut short. Returns the new size.
+fn resize(inflight: &Arc<Semaphore>, from: usize, to: usize) -> usize {
+    if to > from {
+        inflight.add_permits(to - from);
+    } else if to < from {
+        let forget = u32::try_from(from - to).unwrap_or(u32::MAX);
+        let inflight = Arc::clone(inflight);
+        tokio::spawn(async move {
+            // A closed semaphore means the reservoir stopped.
+            if let Ok(permits) = inflight.acquire_many_owned(forget).await {
+                permits.forget();
+            }
+        });
     }
-    let jitter = rand::thread_rng().gen_range(0..=jitter_max.as_secs());
-    base + StdDuration::from_secs(jitter)
+    to
 }
 
-pub(crate) fn within_guard_window(
-    created_at: Instant,
-    max_lifetime: StdDuration,
-    guard_window: StdDuration,
-) -> bool {
-    // Saturating arithmetic treats already-expired connections as definitely
-    // inside the guard window without panicking on clock skew or long pauses.
-    created_at.elapsed().saturating_add(guard_window) >= max_lifetime
+fn to_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-pub(crate) fn scan_budget(target_ready: usize) -> usize {
-    (target_ready / 2).max(1)
-}
-
-fn duration_or_default(value: time::Duration, fallback: StdDuration) -> StdDuration {
+fn to_std(value: time::Duration, fallback: StdDuration) -> StdDuration {
     value.try_into().unwrap_or(fallback)
 }
 
 #[cfg(test)]
+mod fake_server;
+#[cfg(test)]
 mod fleet_tests;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod live_tests;
+#[cfg(test)]
+mod liveness_tests;
 #[cfg(test)]
 mod scenario_tests;
 
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
-    use time::Duration;
 
     use super::*;
     use crate::dsql::{DSQL_MAX_CONNECTION_DURATION, DSQL_MAX_TRANSACTION};
 
-    fn lifetimes(base_secs: u64, jitter_secs: u64, guard_secs: u64) -> ReservoirConfig {
-        ReservoirConfig {
-            target_ready: MIN_TARGET,
-            inflight_limit: 1,
-            base_lifetime: Duration::seconds(i64::try_from(base_secs).unwrap()),
-            lifetime_jitter: Duration::seconds(i64::try_from(jitter_secs).unwrap()),
-            guard_window: Duration::seconds(i64::try_from(guard_secs).unwrap()),
-            scan_interval: Duration::seconds(1),
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-
-        // Feature: dsql-reservoir-redesign, Property 1: Lifetime Jitter Bounds
-        #[test]
-        fn assigned_lifetimes_stay_within_the_jitter_bounds(_seed in any::<u64>()) {
-            let lifetime = assign_lifetime(&ReservoirConfig::default());
-            prop_assert!(lifetime >= BASE_LIFETIME);
-            prop_assert!(lifetime <= BASE_LIFETIME + LIFETIME_JITTER);
-            prop_assert!(lifetime >= StdDuration::from_secs(50 * 60));
-            prop_assert!(lifetime <= StdDuration::from_secs(54 * 60));
-        }
-
-        #[test]
-        fn assigned_lifetimes_follow_the_configuration(
-            base_secs in 1u64..3_300,
-            jitter_secs in 0u64..600,
-            guard_secs in 1u64..120,
-        ) {
-            let config = lifetimes(base_secs, jitter_secs, guard_secs);
-            prop_assume!(config.validate().is_ok());
-            let lifetime = assign_lifetime(&config);
-            prop_assert!(lifetime >= StdDuration::from_secs(base_secs));
-            prop_assert!(lifetime <= StdDuration::from_secs(base_secs + jitter_secs));
-        }
-
-        // Feature: dsql-reservoir-redesign, Property 2: Lifetime Within DSQL's Connection Duration
-        #[test]
-        fn accepted_lifetimes_fit_dsqls_connection_duration(
-            base_secs in 1u64..4_000,
-            jitter_secs in 0u64..900,
-            guard_secs in 1u64..300,
-        ) {
-            let config = lifetimes(base_secs, jitter_secs, guard_secs);
-            let longest = Duration::seconds(i64::try_from(base_secs + jitter_secs + guard_secs).unwrap());
-            let fits = longest + DSQL_MAX_TRANSACTION <= DSQL_MAX_CONNECTION_DURATION;
-            prop_assert_eq!(config.validate().is_ok(), fits);
-        }
-
-        #[test]
-        fn scan_budget_is_bounded_by_half_target(target_ready in 1usize..500) {
-            let budget = scan_budget(target_ready);
-            prop_assert!(budget <= target_ready.max(2) / 2);
-            prop_assert!(budget >= 1);
-        }
-    }
-
     #[test]
-    fn refill_backoff_doubles_from_the_initial_delay_up_to_the_cap() {
-        for failures in 1..=64 {
-            let ceiling = REFILLER_ERROR_BACKOFF
-                .saturating_mul(1 << (failures - 1).min(16))
-                .min(REFILLER_MAX_BACKOFF);
-            for _ in 0..32 {
-                let delay = refill_backoff(failures);
-                assert!(delay >= ceiling / 2, "{failures}: {delay:?}");
-                assert!(delay <= ceiling, "{failures}: {delay:?}");
-            }
-        }
-        assert!(refill_backoff(1) <= REFILLER_ERROR_BACKOFF);
-        assert!(refill_backoff(u32::MAX) >= REFILLER_MAX_BACKOFF / 2);
-    }
-
-    #[test]
-    fn returns_retire_on_the_bad_flag_a_break_the_guard_window_or_a_lowered_target() {
-        assert_eq!(return_retirement_reason(false, false, false, false), None);
+    fn the_hand_out_age_leaves_room_for_a_transaction_and_the_guard_window() {
         assert_eq!(
-            return_retirement_reason(true, true, true, true),
-            Some("bad_flag")
+            hand_out_age(GUARD_WINDOW),
+            StdDuration::from_secs(54 * 60 + 15)
         );
-        assert_eq!(
-            return_retirement_reason(false, true, true, true),
-            Some("broken")
-        );
-        assert_eq!(
-            return_retirement_reason(false, false, true, true),
-            Some("guard_window")
-        );
-        assert_eq!(
-            return_retirement_reason(false, false, false, true),
-            Some("budget_cap")
-        );
-    }
-
-    #[test]
-    fn default_internal_constants_fit_dsqls_connection_duration() {
-        assert_eq!(TARGET_READY, 50);
-        assert_eq!(SCAN_BUDGET, 25);
-        assert_eq!(INFLIGHT_LIMIT, 8);
-        assert_eq!(SCAN_INTERVAL, StdDuration::from_secs(1));
-        assert_eq!(CHECKOUT_WAIT, StdDuration::from_secs(1));
-        let longest = BASE_LIFETIME + LIFETIME_JITTER + GUARD_WINDOW;
-        assert_eq!(longest, StdDuration::from_secs(54 * 60 + 45));
+        let longest = hand_out_age(GUARD_WINDOW) + GUARD_WINDOW;
         assert!(
             longest + StdDuration::try_from(DSQL_MAX_TRANSACTION).unwrap()
                 <= StdDuration::try_from(DSQL_MAX_CONNECTION_DURATION).unwrap()
         );
+        assert!(LIFETIME < hand_out_age(GUARD_WINDOW));
     }
 
     #[test]
-    fn guard_window_enforces_retirement_boundary() {
-        let created_at = Instant::now() - StdDuration::from_secs(100);
-        assert!(within_guard_window(
-            created_at,
-            StdDuration::from_secs(120),
-            StdDuration::from_secs(25)
-        ));
-        assert!(!within_guard_window(
-            created_at,
-            StdDuration::from_secs(140),
-            StdDuration::from_secs(25)
-        ));
+    fn a_returned_connection_goes_where_its_state_and_flags_say() {
+        let clean = ConnectionFlags::default();
+        assert_eq!(route(EntryState::InUse, &clean, false, false), Route::Ready);
+        assert_eq!(
+            route(EntryState::Unsettled, &clean, false, false),
+            Route::Settle
+        );
+        assert_eq!(
+            route(EntryState::Retiring, &clean, false, false),
+            Route::Retire("bad_flag")
+        );
+        assert_eq!(
+            route(EntryState::Unsettled, &clean, true, false),
+            Route::Retire("guard_window")
+        );
+        assert_eq!(
+            route(EntryState::Unsettled, &clean, false, true),
+            Route::Retire("budget_cap")
+        );
+        let unsettled = ConnectionFlags::default();
+        unsettled.mark_unsettled();
+        assert_eq!(
+            route(EntryState::InUse, &unsettled, false, false),
+            Route::Settle
+        );
+        let rotated = ConnectionFlags::default();
+        rotated.mark_rotated();
+        assert_eq!(
+            route(EntryState::InUse, &rotated, false, false),
+            Route::Retire("expired")
+        );
+        let broken = ConnectionFlags::default();
+        broken.mark_broken();
+        broken.mark_unsettled();
+        assert_eq!(
+            route(EntryState::Unsettled, &broken, false, false),
+            Route::Retire("broken")
+        );
     }
 
-    #[tokio::test]
-    async fn a_directive_lowers_the_target_never_raises_it_and_floors_at_one_per_class() {
-        let reservoir = Reservoir::idle_for_tests(ReservoirConfig {
-            target_ready: 8,
-            ..ReservoirConfig::default()
-        });
-        assert_eq!(reservoir.target_ready(), 8);
-
-        assert_eq!(reservoir.reconfigure_target(6), (0, 6));
-        assert_eq!(reservoir.target_ready(), 6);
-        assert_eq!(reservoir.config().target_ready, 8);
-
-        assert_eq!(reservoir.reconfigure_target(100).1, 8);
-        assert_eq!(reservoir.reconfigure_target(0).1, MIN_TARGET);
-        assert_eq!(reservoir.target_ready(), MIN_TARGET);
+    #[test]
+    fn rotation_turns_divide_the_lifetime_by_the_connections_held() {
+        assert_eq!(
+            turn_interval(LIFETIME, 9_000),
+            StdDuration::from_millis(333) + StdDuration::from_nanos(333_333)
+        );
+        assert_eq!(turn_interval(LIFETIME, 1), LIFETIME);
+        assert_eq!(turn_interval(LIFETIME, 0), ROTATION_IDLE_INTERVAL);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn an_empty_reservoir_waits_one_checkout_wait_then_reports_empty() {
-        let reservoir = Reservoir::idle_for_tests(ReservoirConfig::default());
-        let started = tokio::time::Instant::now();
-        assert!(matches!(
-            reservoir.checkout().await,
-            Err(ReservoirError::Empty)
-        ));
-        assert_eq!(started.elapsed(), CHECKOUT_WAIT);
+    #[test]
+    fn evenly_spread_idle_connections_are_pinged_at_thirty_a_second_per_nine_thousand() {
+        let interval = IDLE_CHECK_INTERVAL;
+        let count = 9_000u32;
+        // Idle times spread evenly over the eligible half of the interval.
+        let idle_desc: Vec<StdDuration> = (0..count / 2)
+            .map(|index| interval - interval * (index + 1) / count)
+            .collect();
+        let due = pings_due(&idle_desc, interval, SCAN_INTERVAL);
+        assert!((30..=31).contains(&due), "{due}");
+        assert_eq!(pings_due(&[], interval, SCAN_INTERVAL), 0);
+    }
+
+    proptest! {
+        // Pinging what `pings_due` asks for on every pass, oldest first,
+        // reaches every idle connection before it has been idle for the
+        // interval.
+        #[test]
+        fn every_idle_connection_is_pinged_within_the_interval(
+            mut idle_secs in prop::collection::vec(150u64..300, 1..400),
+        ) {
+            let interval = IDLE_CHECK_INTERVAL;
+            let pass = SCAN_INTERVAL;
+            idle_secs.sort_unstable_by(|left, right| right.cmp(left));
+            let mut idle: Vec<StdDuration> =
+                idle_secs.into_iter().map(StdDuration::from_secs).collect();
+            while !idle.is_empty() {
+                let due = pings_due(&idle, interval, pass).min(idle.len());
+                prop_assert!(due >= 1);
+                idle.drain(..due);
+                for left in &mut idle {
+                    *left += pass;
+                    prop_assert!(*left <= interval, "a connection idled past the interval");
+                }
+            }
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -1025,6 +2112,7 @@ mod tests {
         Charge,
         DropOne(usize),
         SetTarget(usize),
+        SetAllocation(usize),
     }
 
     fn live_event() -> impl Strategy<Value = LiveEvent> {
@@ -1032,29 +2120,32 @@ mod tests {
             4 => Just(LiveEvent::Charge),
             3 => any::<usize>().prop_map(LiveEvent::DropOne),
             1 => (MIN_TARGET..=40usize).prop_map(LiveEvent::SetTarget),
+            1 => (0..=50usize).prop_map(LiveEvent::SetAllocation),
         ]
     }
 
     proptest! {
         // Feature: dsql-reservoir-redesign, Property 9: Live Connections Within the Target
         #[test]
-        fn the_live_count_matches_the_charges_held_and_never_grows_past_the_target(
+        fn the_live_count_matches_the_charges_held_and_never_grows_past_the_target_or_allocation(
             configured in MIN_TARGET..=40usize,
             events in prop::collection::vec(live_event(), 1..400),
         ) {
             let live = LiveCount::new(configured);
             let mut held = Vec::new();
             let mut target = configured;
+            let mut allocation = usize::MAX;
             for event in events {
+                let limit = target.min(allocation);
                 match event {
                     LiveEvent::Charge => {
                         let before = live.count();
                         match live.try_charge() {
                             Some(charge) => {
-                                prop_assert!(before < target);
+                                prop_assert!(before < limit);
                                 held.push(charge);
                             }
-                            None => prop_assert!(before >= target),
+                            None => prop_assert!(before >= limit),
                         }
                     }
                     LiveEvent::DropOne(index) if !held.is_empty() => {
@@ -1062,21 +2153,44 @@ mod tests {
                     }
                     LiveEvent::DropOne(_) => {}
                     LiveEvent::SetTarget(new_target) => {
-                        target = new_target.min(configured);
+                        target = new_target;
                         live.set_target(target);
+                    }
+                    LiveEvent::SetAllocation(new_allocation) => {
+                        allocation = new_allocation;
+                        live.set_allocation(allocation);
                     }
                 }
                 prop_assert_eq!(live.count(), held.len());
-                prop_assert_eq!(live.excess(), held.len().saturating_sub(target));
+                prop_assert_eq!(live.excess(), held.len().saturating_sub(target.min(allocation)));
             }
-            // Once every charge taken under an older target is dropped, the
+            // Once every charge taken under an older limit is dropped, the
             // count never passes the current one.
             held.clear();
             while let Some(charge) = live.try_charge() {
                 held.push(charge);
             }
-            prop_assert_eq!(live.count(), target);
+            prop_assert_eq!(live.count(), target.min(allocation));
         }
+    }
+
+    #[test]
+    fn the_refiller_keeps_one_place_for_rotation_unless_callers_wait() {
+        let live = LiveCount::new(8);
+        let mut held = Vec::new();
+        while let Some(charge) = live.try_charge_for_refill(false) {
+            held.push(charge);
+        }
+        assert_eq!(held.len(), 7);
+        held.push(live.try_charge_for_refill(true).unwrap());
+        assert_eq!(live.count(), 8);
+        // A node at its starting size keeps every place.
+        let small = LiveCount::new(MIN_TARGET);
+        let mut held = Vec::new();
+        while let Some(charge) = small.try_charge_for_refill(false) {
+            held.push(charge);
+        }
+        assert_eq!(held.len(), MIN_TARGET);
     }
 
     #[test]
@@ -1106,5 +2220,16 @@ mod tests {
             drop(taken);
             assert_eq!(live.count(), 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_reservoir_waits_one_checkout_wait_then_reports_empty() {
+        let reservoir = Reservoir::idle_for_tests(ReservoirConfig::default());
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            reservoir.checkout().await,
+            Err(ReservoirError::Empty)
+        ));
+        assert_eq!(started.elapsed(), CHECKOUT_WAIT);
     }
 }

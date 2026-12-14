@@ -4,21 +4,28 @@
 //! `service/frontend/namespace_handler.go`,
 //! `common/searchattribute/validator.go @ v1.31.0`).
 
-use super::*;
+use super::{namespace_call_authorization::AdmissionProbe, *};
 use proptest::prelude::*;
 use tokeira_proto::{
-    common::{ActivityType, Payload, Payloads, RetryPolicy, SearchAttributes, WorkflowExecution},
+    common::{
+        ActivityType, Payload, Payloads, ResetOptions, RetryPolicy, SearchAttributes,
+        WorkflowExecution, reset_options::Target,
+    },
     failure::{Failure, failure::FailureInfo},
     history::{HistoryEvent, history_event::Attributes},
     public::temporal::api::{
         batch::v1 as proto_batch,
         command::v1::{Command, ScheduleActivityTaskCommandAttributes, command},
         deployment::v1 as deployment,
+        workflow::v1::{PostResetOperation, WorkflowExecutionOptions, post_reset_operation},
     },
     taskqueue::TaskQueue,
 };
-use workflowservice::execute_multi_operation_request::{
-    Operation as MultiOperationItem, operation::Operation as MultiOperationLeg,
+use workflowservice::{
+    execute_multi_operation_request::{
+        Operation as MultiOperationItem, operation::Operation as MultiOperationLeg,
+    },
+    start_batch_operation_request::Operation as BatchOperation,
 };
 
 const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
@@ -2226,65 +2233,261 @@ async fn time_skipping_preserves_multi_operation_namespace_and_both_faults() {
     assert_eq!(status.message(), "Namespace missing is not found.");
 }
 
-#[tokio::test]
-async fn batch_time_skipping_follows_namespace_and_precedes_target_checks() {
-    let grpc = grpc_with_registered_attributes().await;
-    let mut batch = workflowservice::StartBatchOperationRequest {
-        namespace: "missing".into(),
+fn options_batch(
+    namespace: &str,
+    reset: bool,
+    configured: bool,
+) -> workflowservice::StartBatchOperationRequest {
+    let options = Some(WorkflowExecutionOptions {
+        time_skipping_config: configured.then(Default::default),
+        ..Default::default()
+    });
+    let mask = Some(prost_types::FieldMask {
+        paths: vec!["bad_path".into()],
+    });
+    let operation = if reset {
+        BatchOperation::ResetOperation(proto_batch::BatchOperationReset {
+            options: Some(ResetOptions {
+                target: Some(Target::FirstWorkflowTask(())),
+                ..Default::default()
+            }),
+            post_reset_operations: vec![PostResetOperation {
+                variant: Some(post_reset_operation::Variant::UpdateWorkflowOptions(
+                    post_reset_operation::UpdateWorkflowOptions {
+                        workflow_execution_options: options,
+                        update_mask: mask,
+                    },
+                )),
+            }],
+            ..Default::default()
+        })
+    } else {
+        BatchOperation::UpdateWorkflowOptionsOperation(
+            proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
+                workflow_execution_options: options,
+                update_mask: mask,
+                ..Default::default()
+            },
+        )
+    };
+    workflowservice::StartBatchOperationRequest {
+        namespace: namespace.into(),
         job_id: "batch".into(),
         reason: "options".into(),
         visibility_query: "WorkflowType = 'type'".into(),
-        operation: Some(workflowservice::start_batch_operation_request::Operation::UpdateWorkflowOptionsOperation(
-            proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
-                workflow_execution_options: Some(tokeira_proto::public::temporal::api::workflow::v1::WorkflowExecutionOptions {
-                    time_skipping_config: Some(Default::default()),
-                    ..Default::default()
-                }),
-                update_mask: Some(prost_types::FieldMask { paths: vec!["bad_path".into()] }),
-                ..Default::default()
-            }
-        )),
+        operation: Some(operation),
         ..Default::default()
-    };
-    let status = grpc
-        .start_batch_operation(Request::new(batch.clone()))
+    }
+}
+
+#[tokio::test]
+async fn namespace_admission_precedes_malformed_requests() {
+    for allow in [false, true] {
+        let probe = Arc::new(AdmissionProbe::default());
+        let grpc = probe.service(allow);
+        for namespace in ["default", "missing", "deleted", ""] {
+            let check = |method, status: tonic::Status, request_error| {
+                probe.assert_call(method, namespace, allow);
+                let expected = match namespace {
+                    _ if !allow => (Code::PermissionDenied, "Request unauthorized."),
+                    "missing" => (Code::NotFound, "Namespace missing is not found."),
+                    "deleted" => (
+                        Code::FailedPrecondition,
+                        "Namespace has invalid state: Deleted. Must be Registered or Deprecated.",
+                    ),
+                    "" => (Code::InvalidArgument, "Namespace not set on request."),
+                    _ => (Code::InvalidArgument, request_error),
+                };
+                assert_eq!(
+                    (status.code(), status.message()),
+                    expected,
+                    "{method} in {namespace}"
+                );
+            };
+
+            let poll = workflowservice::PollWorkflowExecutionTimeSkippingRequest {
+                namespace: namespace.into(),
+                ..Default::default()
+            };
+            check(
+                "PollWorkflowExecutionTimeSkipping",
+                grpc.poll_workflow_execution_time_skipping(Request::new(poll))
+                    .await
+                    .unwrap_err(),
+                "Execution is not set on request.",
+            );
+            let multi = workflowservice::ExecuteMultiOperationRequest {
+                namespace: namespace.into(),
+                ..Default::default()
+            };
+            check(
+                "ExecuteMultiOperation",
+                grpc.execute_multi_operation(Request::new(multi))
+                    .await
+                    .unwrap_err(),
+                "Operations have to be exactly [Start, Update].",
+            );
+            for reset in [false, true] {
+                for configured in [false, true] {
+                    let mut batch = options_batch(namespace, reset, configured);
+                    batch.job_id.clear();
+                    check(
+                        "StartBatchOperation",
+                        grpc.start_batch_operation(Request::new(batch))
+                            .await
+                            .unwrap_err(),
+                        "JobId is not set on request.",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_time_skipping_follows_namespace_and_precedes_target_checks() {
+    for allow in [false, true] {
+        let probe = Arc::new(AdmissionProbe::default());
+        let grpc = probe.service(allow);
+        for namespace in ["default", "missing"] {
+            for reset in [false, true] {
+                let batch = options_batch(namespace, reset, true);
+                let status = grpc
+                    .start_batch_operation(Request::new(batch))
+                    .await
+                    .unwrap_err();
+                probe.assert_call("StartBatchOperation", namespace, allow);
+                let expected = if !allow {
+                    (Code::PermissionDenied, "Request unauthorized.")
+                } else if namespace == "missing" {
+                    (Code::NotFound, "Namespace missing is not found.")
+                } else {
+                    (Code::Unimplemented, TIME_SKIPPING)
+                };
+                assert_eq!((status.code(), status.message()), expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_without_time_skipping_reuses_admission_for_dispatch() {
+    let probe = Arc::new(AdmissionProbe::default());
+    let grpc = probe.service(true);
+    grpc.start_batch_operation(Request::new(options_batch("default", false, false)))
         .await
-        .unwrap_err();
-    assert_eq!(status.code(), Code::NotFound);
-    assert_eq!(status.message(), "Namespace missing is not found.");
-    batch.namespace = "default".into();
-    let status = grpc
-        .start_batch_operation(Request::new(batch))
-        .await
-        .unwrap_err();
-    assert_eq!(status.code(), Code::Unimplemented);
-    assert_eq!(status.message(), TIME_SKIPPING);
+        .unwrap();
+    probe.assert_call("StartBatchOperation", "default", true);
+}
+
+#[tokio::test]
+async fn time_skipping_multi_operation_authorizes_the_outer_call_once() {
+    for allow in [false, true] {
+        let probe = Arc::new(AdmissionProbe::default());
+        let grpc = probe.service(allow);
+        for namespace in ["default", "missing"] {
+            let mut start = start_request("workflow");
+            start.time_skipping_config = Some(Default::default());
+            let update = update_request(
+                "workflow",
+                enums::UpdateWorkflowExecutionLifecycleStage::Completed,
+            );
+            let request = workflowservice::ExecuteMultiOperationRequest {
+                namespace: namespace.into(),
+                operations: vec![
+                    MultiOperationItem {
+                        operation: Some(MultiOperationLeg::StartWorkflow(start)),
+                    },
+                    MultiOperationItem {
+                        operation: Some(MultiOperationLeg::UpdateWorkflow(update)),
+                    },
+                ],
+                ..Default::default()
+            };
+            let status = grpc
+                .execute_multi_operation(Request::new(request))
+                .await
+                .unwrap_err();
+            probe.assert_call("ExecuteMultiOperation", namespace, allow);
+            if !allow {
+                assert_eq!(
+                    (status.code(), status.message()),
+                    (Code::PermissionDenied, "Request unauthorized.")
+                );
+            } else if namespace == "missing" {
+                assert_eq!(
+                    (status.code(), status.message()),
+                    (Code::NotFound, "Namespace missing is not found.")
+                );
+            } else {
+                assert_eq!(status.code(), Code::Unimplemented);
+                let legs = multi_operation_statuses(&status);
+                assert_eq!(legs[0].1, TIME_SKIPPING);
+                assert_eq!(legs[1].0, Code::Aborted as i32);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_operation_reuses_admission_when_search_attributes_need_checking() {
+    let probe = Arc::new(AdmissionProbe::default());
+    let grpc = probe.service(true);
+    for configured in [false, true] {
+        for valid_update in [false, true] {
+            let mut start = start_request("workflow");
+            start.time_skipping_config = configured.then(Default::default);
+            start.search_attributes = attributes(&[("WorkflowId", typed("\"a\"", "Keyword"))]);
+            let mut update = update_request(
+                "workflow",
+                enums::UpdateWorkflowExecutionLifecycleStage::Completed,
+            );
+            if !valid_update {
+                update.request.as_mut().unwrap().meta = None;
+            }
+            let status = multi_operation(&grpc, start, update).await.unwrap_err();
+            probe.assert_call("ExecuteMultiOperation", "default", true);
+            let legs = multi_operation_statuses(&status);
+            assert_eq!(
+                legs[0].1,
+                "WorkflowId attribute can't be set in SearchAttributes"
+            );
+            assert_eq!(
+                legs[1].0,
+                if valid_update {
+                    Code::Aborted
+                } else {
+                    Code::InvalidArgument
+                } as i32
+            );
+        }
+    }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
-    // Feature: v132-gated-surfaces, Property 2: the poll answers in three steps
+    // Feature: v132-gated-surfaces, Property 2: admission precedes execution and the gate
     #[test]
-    fn time_skipping_poll_checks_execution_then_namespace_then_gate(
+    fn time_skipping_poll_checks_namespace_then_execution_then_gate(
         present in prop::bool::weighted(0.85),
         workflow_id in prop_oneof![1 => Just(String::new()), 4 => "[a-z]{1,12}"],
         run_id in prop_oneof![Just(String::new()), Just("invalid".into()), any::<u128>().prop_map(|id| uuid::Uuid::from_u128(id).to_string())],
         namespace in prop::sample::select(vec!["", "missing", "default"]),
         fast_forward_id in prop_oneof![Just(String::new()), Just(" ".into()), any::<String>()],
     ) {
-        let expected = if !present {
+        let expected = if namespace.is_empty() {
+            (Code::InvalidArgument, "Namespace not set on request.")
+        } else if namespace == "missing" {
+            (Code::NotFound, "Namespace missing is not found.")
+        } else if !present {
             (Code::InvalidArgument, "Execution is not set on request.")
         } else if workflow_id.is_empty() {
             (Code::InvalidArgument, "WorkflowId is not set on request.")
         } else if run_id == "invalid" {
             (Code::InvalidArgument, "Invalid RunId.")
         } else {
-            match namespace {
-                "" => (Code::InvalidArgument, "Namespace is empty."),
-                "missing" => (Code::NotFound, "Namespace missing is not found."),
-                _ => (Code::Unimplemented, TIME_SKIPPING),
-            }
+            (Code::Unimplemented, TIME_SKIPPING)
         };
         let request = workflowservice::PollWorkflowExecutionTimeSkippingRequest {
             namespace: namespace.into(),
@@ -2292,11 +2495,16 @@ proptest! {
             fast_forward_id,
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let status = runtime.block_on(async {
-            grpc_with_registered_attributes().await
-                .poll_workflow_execution_time_skipping(Request::new(request)).await.unwrap_err()
-        });
-        prop_assert_eq!((status.code(), status.message()), expected);
+        for allow in [false, true] {
+            let probe = Arc::new(AdmissionProbe::default());
+            let status = runtime.block_on(async {
+                probe.service(allow)
+                    .poll_workflow_execution_time_skipping(Request::new(request.clone())).await.unwrap_err()
+            });
+            probe.assert_call("PollWorkflowExecutionTimeSkipping", namespace, allow);
+            let answer = if allow { expected } else { (Code::PermissionDenied, "Request unauthorized.") };
+            prop_assert_eq!((status.code(), status.message()), answer);
+        }
     }
 }
 

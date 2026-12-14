@@ -3,15 +3,16 @@
 //! Opt-in load on a live cluster through the production connection factory:
 //! a burst of operations through a small reservoir, a connection storm from
 //! several reservoirs refilling at once, and several reservoirs starting
-//! together through one shared rate limiter table.
+//! together through one shared connection ledger.
 //!
 //! All need `TOKEIRA_DSQL_TEST_ENDPOINT` and `TOKEIRA_DSQL_TEST_REGION`, and
-//! the shared start also `TOKEIRA_DSQL_TEST_RATE_LIMITER_TABLE`, a DynamoDB
-//! table in that Region keyed by the string `pk`; an unset gate returns without
-//! connecting. Nothing here creates schema. The storm opens thousands of
-//! connections and bypasses the cluster-wide rate limiter on purpose, so point
-//! these only at a throwaway cluster, and run them one at a time: each spends
-//! the cluster's connection burst. Each test prints what it measured.
+//! the shared start also `TOKEIRA_DSQL_TEST_RATE_LIMITER_TABLE`, the ledger's
+//! DynamoDB table in that Region; an unset gate returns without connecting.
+//! Nothing here creates schema. In the burst and the storm each reservoir
+//! books from a ledger of its own, so together the storm's reservoirs spend
+//! past the cluster's connection rate on purpose. Point these only at a
+//! throwaway cluster, and run them one at a time: each spends the cluster's
+//! connection burst. Each test prints what it measured.
 
 #![allow(clippy::print_stderr)] // A live probe reports its measurements.
 
@@ -24,15 +25,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, ensure};
 use async_trait::async_trait;
 use sqlx::PgConnection;
 use tokeira_storage::{
     ConnectionDirector, DbClass, PersistenceCapacityExhausted,
     dsql::{
-        ConnectionFactory, ConnectionFactoryError, DistributedTokenBucket, DsqlConnectionDirector,
-        DsqlPoolConfig, PhysicalConnectionFactory, Reservoir, ReservoirConfig, WarmupOutcome,
-        in_operation,
+        ConnectionFactory, ConnectionFactoryError, DsqlConnectionDirector,
+        PhysicalConnectionFactory, Reservoir, ReservoirConfig, in_operation,
     },
 };
 use tokio::task::JoinSet;
@@ -112,21 +112,16 @@ impl PhysicalConnectionFactory for Counted {
     }
 }
 
-fn config(target_ready: usize, inflight_limit: usize) -> ReservoirConfig {
-    ReservoirConfig {
-        target_ready,
-        inflight_limit,
-        ..ReservoirConfig::default()
-    }
-}
+/// How long a reservoir may take to fill, its connects paced by its ledger.
+const FILL_WITHIN: Duration = Duration::from_secs(120);
 
-/// A reservoir over `factory` with a process-local rate limiter generous
-/// enough that only the cluster itself limits connects.
-async fn reservoir(factory: &Arc<Counted>, config: ReservoirConfig) -> Result<Reservoir> {
-    Reservoir::start(
-        config,
+/// A reservoir over `factory` that books from a ledger of its own, as the
+/// only node of its cluster, holding at most `most` connections.
+async fn reservoir(factory: &Arc<Counted>, most: usize) -> Result<Reservoir> {
+    Reservoir::start_alone_for_tests(
+        ReservoirConfig::default(),
         Arc::clone(factory) as Arc<dyn PhysicalConnectionFactory>,
-        Arc::new(DistributedTokenBucket::local_for_tests(10_000.0, 10_000)),
+        most,
     )
     .await
 }
@@ -137,15 +132,8 @@ async fn a_burst_through_a_small_reservoir_never_finds_it_empty() -> Result<()> 
         return Ok(());
     };
     let factory = Counted::new(&endpoint, &region)?;
-    let reservoir_config = config(10, 8);
-    let reservoir = reservoir(&factory, reservoir_config.clone()).await?;
-    let director = Arc::new(DsqlConnectionDirector::start(
-        DsqlPoolConfig {
-            reservoir: reservoir_config,
-            ..DsqlPoolConfig::default()
-        },
-        reservoir,
-    )?);
+    let reservoir = reservoir(&factory, 10).await?;
+    let director = Arc::new(DsqlConnectionDirector::start(reservoir)?);
 
     let started = Instant::now();
     let mut workers: JoinSet<Result<usize>> = JoinSet::new();
@@ -186,7 +174,7 @@ async fn a_burst_through_a_small_reservoir_never_finds_it_empty() -> Result<()> 
     );
     assert_eq!(
         empty, 0,
-        "the class budgets admitted work the reservoir could not serve"
+        "class admission admitted work the reservoir could not serve"
     );
     Ok(())
 }
@@ -197,39 +185,35 @@ async fn a_connection_storm_refills_every_reservoir_without_losing_a_place() -> 
         return Ok(());
     };
 
-    // The same refill one connect at a time, which is how the refiller worked
-    // before it made connections in parallel.
-    let factory = Counted::new(&endpoint, &region)?;
-    let serial = reservoir(&factory, config(50, 1)).await?;
-    serial.retire_ready_for_tests(1);
-    let started = Instant::now();
-    assert!(matches!(serial.warmup().await, WarmupOutcome::Full { .. }));
-    let serial_refill = started.elapsed();
-    drop(serial);
-
-    // Eight reservoirs, eight connects in flight each, retiring and refilling
-    // fifty connections five times over: thousands of connects in seconds,
-    // past the cluster's connection burst. A place in a live count that a
-    // retirement, a refused connect or a timed-out connect failed to give
-    // back would stall the next refill one short, and its warmup would come
-    // back partial.
+    // Eight reservoirs, each booking from a ledger of its own, retiring all
+    // but one of the forty-odd connections a test ledger allows and refilling
+    // them five times over: over seventeen hundred connects, past the
+    // cluster's connection burst. A place in a live count that a retirement,
+    // a refused connect or a timed-out connect failed to give back would hold
+    // the count up with no connection behind it, and the refill would stop
+    // with fewer connections ready than it first filled to.
     let factory = Counted::new(&endpoint, &region)?;
     let mut storm: JoinSet<Result<Vec<Duration>>> = JoinSet::new();
     for _ in 0..8 {
         let factory = Arc::clone(&factory);
         storm.spawn(async move {
-            let reservoir = reservoir(&factory, config(50, 8)).await?;
+            let reservoir = reservoir(&factory, 50).await?;
+            let level = reservoir
+                .filled_for_tests(FILL_WITHIN)
+                .await
+                .map_err(|held| anyhow!("the first fill stopped at {held}"))?;
             let mut refills = Vec::new();
             for _ in 0..5 {
                 reservoir.retire_ready_for_tests(1);
                 let started = Instant::now();
-                let outcome = reservoir.warmup().await;
+                let held = reservoir
+                    .filled_for_tests(FILL_WITHIN)
+                    .await
+                    .map_err(|held| anyhow!("a refill stopped at {held} of {level}"))?;
                 refills.push(started.elapsed());
-                anyhow::ensure!(
-                    matches!(outcome, WarmupOutcome::Full { .. }),
-                    "a refill stopped short: {outcome:?}"
-                );
-                anyhow::ensure!(reservoir.live_count() == 50, "a place was lost");
+                ensure!(held == level, "a refill reached {held}, not {level}");
+                // A rotation turn may hold one more for a moment.
+                ensure!(reservoir.ready_count() >= level, "a place was lost");
             }
             reservoir.shutdown().await?;
             Ok(refills)
@@ -243,8 +227,8 @@ async fn a_connection_storm_refills_every_reservoir_without_losing_a_place() -> 
     let elapsed = started.elapsed();
     refills.sort();
     eprintln!(
-        "storm: serial refill of 49 took {serial_refill:?}; 8 reservoirs x 5 refills of 49 in \
-         {elapsed:?}, {} connections made; refill median {:?}, max {:?}; failed connects {:?}",
+        "storm: 8 reservoirs x 5 refills in {elapsed:?}, {} connections made; refill \
+         median {:?}, max {:?}; failed connects {:?}",
         factory.created.load(Ordering::Acquire),
         refills[refills.len() / 2],
         refills[refills.len() - 1],
@@ -254,7 +238,7 @@ async fn a_connection_storm_refills_every_reservoir_without_losing_a_place() -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn reservoirs_sharing_a_rate_limiter_table_start_together_past_the_burst() -> Result<()> {
+async fn reservoirs_sharing_a_ledger_start_together_past_the_burst() -> Result<()> {
     let Some((endpoint, region)) = live_cluster() else {
         return Ok(());
     };
@@ -267,21 +251,29 @@ async fn reservoirs_sharing_a_rate_limiter_table_start_together_past_the_burst()
         .await;
     let client = aws_sdk_dynamodb::Client::new(&aws);
 
-    // Twenty-four reservoirs of fifty: 1,200 connects, past the cluster's
-    // burst of 1,000, so the last 200 wait for its rate.
+    // Twenty-four reservoirs of at most fifty, each keeping one place for
+    // rotation: 1,176 connects, past the ledger's learned burst of 900, so
+    // the last few hundred wait for its rate.
     let factory = Counted::new(&endpoint, &region)?;
     let started = Instant::now();
     let mut nodes: JoinSet<Result<(Duration, Reservoir)>> = JoinSet::new();
     for _ in 0..24 {
         let factory = Arc::clone(&factory);
-        let bucket =
-            DistributedTokenBucket::new(client.clone(), table.clone(), &endpoint, 100.0, 1_000);
+        let (client, table, endpoint, region) = (
+            client.clone(),
+            table.clone(),
+            endpoint.clone(),
+            region.clone(),
+        );
         nodes.spawn(async move {
-            bucket.validate_table().await?;
-            let reservoir = Reservoir::start(
-                config(50, 8),
+            let reservoir = Reservoir::start_in_fleet_for_tests(
+                ReservoirConfig::default(),
                 factory as Arc<dyn PhysicalConnectionFactory>,
-                Arc::new(bucket),
+                50,
+                client,
+                &table,
+                &endpoint,
+                &region,
             )
             .await?;
             Ok((started.elapsed(), reservoir))
@@ -296,7 +288,7 @@ async fn reservoirs_sharing_a_rate_limiter_table_start_together_past_the_burst()
     }
     let mut full = 0;
     for reservoir in &reservoirs {
-        if matches!(reservoir.warmup().await, WarmupOutcome::Full { .. }) {
+        if reservoir.filled_for_tests(FILL_WITHIN).await.is_ok() {
             full += 1;
         }
     }

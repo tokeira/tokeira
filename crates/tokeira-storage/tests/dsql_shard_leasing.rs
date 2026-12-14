@@ -401,11 +401,7 @@ impl TestContext {
             migration: MigrationConfig {
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
             },
-            reservoir: tokeira_storage::dsql::ReservoirConfig {
-                target_ready: 5,
-                inflight_limit: 2,
-                ..tokeira_storage::dsql::ReservoirConfig::default()
-            },
+            reservoir: tokeira_storage::dsql::ReservoirConfig::default(),
             shard_count,
             conflict_policy: CurrentExecutionConflictPolicy::Reject,
             ..DsqlPoolConfig::default()

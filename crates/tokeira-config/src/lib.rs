@@ -3,6 +3,7 @@ pub mod embedded;
 pub mod loader;
 pub mod overlay;
 pub mod peer;
+pub mod retired;
 pub mod secret;
 pub mod source;
 pub use documentation::{CONFIG_FIELD_CATALOG, ConfigFieldClass, ConfigFieldDocumentation};
@@ -13,6 +14,7 @@ pub use embedded::{
 };
 pub use loader::{ConfigLoaderError, load_config, load_config_from_source, write_config_toml};
 pub use overlay::{overlay_document, overlay_document_str, render_document};
+pub use retired::{retired_setting_warning, warn_retired_settings};
 pub use secret::{NoSecretsProvider, Secret, SecretError, SecretRef, SecretsProvider};
 pub use source::{CONFIG_ENV, ConfigSource};
 
@@ -952,7 +954,10 @@ pub struct QuotasConfig {
 pub struct CapacityConfig {
     #[serde(default)]
     pub performance: PerformanceConfig,
-    #[serde(default)]
+    /// Retired: accepted so an older document keeps loading, read by nothing.
+    /// Left out of a serialized document when no key of it is set, so a
+    /// dumped or rendered configuration never offers it to an operator.
+    #[serde(default, skip_serializing_if = "DsqlCapacityConfig::is_unset")]
     pub dsql: DsqlCapacityConfig,
 }
 
@@ -965,15 +970,55 @@ pub struct PerformanceConfig {
     pub target_p99_wft_latency_ms: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The retired `[capacity.dsql]` table.
+///
+/// The engine manages its DSQL connections itself (see [`retired`]), so none
+/// of these keys has an effect. Each still parses, with the type it always
+/// had, so a configuration written for an earlier release loads; no value is
+/// refused. [`TokeiraConfig::retired_settings`] names each one set so the
+/// process can warn about it once.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DsqlCapacityConfig {
-    #[serde(default = "default_max_connections")]
-    pub max_connections: u32,
-    #[serde(default = "default_conn_rate")]
-    pub connection_rate_per_second: u32,
-    #[serde(default = "default_burst")]
-    pub burst_capacity: u32,
+    /// Retired; was the fleet-wide DSQL connection ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
+    /// Retired; was the fleet-wide DSQL connection establishment rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_rate_per_second: Option<u32>,
+    /// Retired; was the DSQL connection-rate burst allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_capacity: Option<u32>,
+}
+
+impl DsqlCapacityConfig {
+    /// Whether no retired key of the table is set.
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        self.retired_settings().is_empty()
+    }
+
+    /// The full path of each key of the table that is set, in declaration
+    /// order.
+    fn retired_settings(&self) -> Vec<&'static str> {
+        [
+            (
+                "capacity.dsql.max_connections",
+                self.max_connections.is_some(),
+            ),
+            (
+                "capacity.dsql.connection_rate_per_second",
+                self.connection_rate_per_second.is_some(),
+            ),
+            (
+                "capacity.dsql.burst_capacity",
+                self.burst_capacity.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1163,16 +1208,6 @@ impl Default for PerformanceConfig {
     }
 }
 
-impl Default for DsqlCapacityConfig {
-    fn default() -> Self {
-        Self {
-            max_connections: default_max_connections(),
-            connection_rate_per_second: default_conn_rate(),
-            burst_capacity: default_burst(),
-        }
-    }
-}
-
 impl TokeiraConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         Self::from_source(&ConfigSource::File(path.to_path_buf()))
@@ -1182,11 +1217,33 @@ impl TokeiraConfig {
     /// locator — read, parse, storage defaults, validate — so a document
     /// arriving through `env:` behaves exactly like the same bytes in a file.
     pub fn from_source(source: &ConfigSource) -> Result<Self, ConfigError> {
-        let content = source.read()?;
-        let mut config: TokeiraConfig = toml::from_str(&content)?;
+        Self::from_document(&source.read()?)
+    }
+
+    /// The load pipeline after the read: parse, storage defaults, validate.
+    fn from_document(content: &str) -> Result<Self, ConfigError> {
+        let mut config: TokeiraConfig = toml::from_str(content)?;
         config.apply_storage_defaults();
         config.validate()?;
         Ok(config)
+    }
+
+    /// The retired keys this configuration sets, by full dotted path, in a
+    /// fixed order: one entry per key, none for a key left out.
+    ///
+    /// Pure, so a load can be checked without a log capture. The process that
+    /// loaded the configuration passes the result to
+    /// [`warn_retired_settings`] once, after its tracing subscriber is
+    /// installed (see [`retired`]).
+    #[must_use]
+    pub fn retired_settings(&self) -> Vec<&'static str> {
+        self.capacity.dsql.retired_settings()
+    }
+
+    /// Log one warning for each key [`Self::retired_settings`] returns. Call
+    /// once per load, after the tracing subscriber is installed.
+    pub fn warn_retired_settings(&self) {
+        warn_retired_settings(&self.retired_settings());
     }
 
     /// Produce the complete rendered document for a partial overlay: overlay
@@ -1759,18 +1816,6 @@ fn default_target_wf_starts() -> u32 {
 
 fn default_target_p99() -> u32 {
     50
-}
-
-fn default_max_connections() -> u32 {
-    10_000
-}
-
-fn default_conn_rate() -> u32 {
-    100
-}
-
-fn default_burst() -> u32 {
-    1_000
 }
 
 #[cfg(test)]
@@ -2846,6 +2891,161 @@ mod tests {
             let expected_partition_count = if partition_count == 16 { 4 } else { partition_count };
             prop_assert_eq!(config.infrastructure.placement.shard_count, expected_shard_count);
             prop_assert_eq!(config.infrastructure.placement.partition_count, expected_partition_count);
+        }
+    }
+
+    /// Largest integer a TOML document can hold.
+    const TOML_INTEGER_MAX: u64 = i64::MAX as u64;
+
+    /// Any finite float: the values a TOML document and the embedded
+    /// storage table's `serde_json::Value` intermediate both carry.
+    fn arb_finite_f64() -> impl Strategy<Value = f64> {
+        prop::num::f64::NORMAL | prop::num::f64::SUBNORMAL | prop::num::f64::ZERO
+    }
+
+    /// Insert `value` at `key` of a TOML table, creating the tables on its
+    /// dotted path. A key whose value is `None` is left out.
+    fn insert_retired(
+        document: &mut toml::Table,
+        path: &[&str],
+        value: Option<toml::Value>,
+    ) -> Option<String> {
+        let value = value?;
+        let (key, tables) = path.split_last().expect("a key path is never empty");
+        let mut table = document;
+        for name in tables {
+            table = table
+                .entry(name.to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("retired keys live in tables");
+        }
+        table.insert(key.to_string(), value);
+        Some(path.join("."))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+
+        // Feature: dsql-healthy-connections, Property 1: Settings have no effect
+        // Invariant: setting any retired key to any value loads, changes nothing else, and
+        // names that key exactly once among the warnings.
+        #[test]
+        fn property_retired_settings_have_no_effect(
+            server in arb_valid_config(),
+            capacity in (
+                proptest::option::of(any::<u32>()),
+                proptest::option::of(any::<u32>()),
+                proptest::option::of(any::<u32>()),
+            ),
+            limits in (
+                proptest::option::of(0..=TOML_INTEGER_MAX),
+                proptest::option::of(0..=TOML_INTEGER_MAX),
+                proptest::option::of(arb_finite_f64()),
+                proptest::option::of(0..=TOML_INTEGER_MAX),
+            ),
+            existing in any::<bool>(),
+        ) {
+            let integer = |value: u64| {
+                toml::Value::Integer(i64::try_from(value).expect("generated within TOML's range"))
+            };
+            let retired_capacity = [
+                ("max_connections", capacity.0),
+                ("connection_rate_per_second", capacity.1),
+                ("burst_capacity", capacity.2),
+            ];
+            let retired_limits = [
+                ("max_connections", limits.0.map(integer)),
+                ("concurrent_connection_creations", limits.1.map(integer)),
+                ("connection_rate_per_second", limits.2.map(toml::Value::Float)),
+                ("connection_burst", limits.3.map(integer)),
+            ];
+
+            // The server document through tokeirad's load pipeline.
+            let without: toml::Table = toml::from_str(&server.to_toml().unwrap()).unwrap();
+            let mut with = without.clone();
+            let mut expected = Vec::new();
+            for (key, value) in retired_capacity {
+                expected.extend(insert_retired(
+                    &mut with,
+                    &["capacity", "dsql", key],
+                    value.map(|value| toml::Value::Integer(i64::from(value))),
+                ));
+            }
+            let loaded_without = TokeiraConfig::from_document(&toml::to_string(&without).unwrap())
+                .expect("the configuration without retired keys loads");
+            let loaded_with = TokeiraConfig::from_document(&toml::to_string(&with).unwrap())
+                .expect("retired keys never refuse a configuration");
+            prop_assert!(loaded_without.retired_settings().is_empty());
+            prop_assert_eq!(loaded_with.retired_settings(), expected.clone());
+            let mut cleared = loaded_with;
+            cleared.capacity.dsql = DsqlCapacityConfig::default();
+            prop_assert_eq!(cleared, loaded_without);
+
+            // The embedded engine's document: the same server keys under
+            // `server`, and the storage limits.
+            let storage = if existing {
+                EmbeddedStorageConfig::ExistingDsql(ExistingEmbeddedDsqlConfig {
+                    region: "test-region".to_owned(),
+                    cluster_id: "test-cluster".to_owned(),
+                    cluster_arn: "test-cluster-arn".to_owned(),
+                    endpoint: "test-cluster.invalid".to_owned(),
+                    migration_policy: DsqlMigrationPolicy::ValidateOnly,
+                    limits: EmbeddedDsqlLimits::default(),
+                })
+            } else {
+                EmbeddedStorageConfig::ManagedDsql(ManagedEmbeddedDsqlConfig {
+                    intent: ManagedClusterIntent::CreateOrRecover,
+                    descriptor_path: PathBuf::from("cluster.json"),
+                    region: "test-region".to_owned(),
+                    migration_policy: None,
+                    limits: EmbeddedDsqlLimits::default(),
+                    tags: std::collections::BTreeMap::new(),
+                })
+            };
+            let embedded = EmbeddedEngineConfig {
+                server,
+                storage,
+                ..EmbeddedEngineConfig::default()
+            };
+            let embedded_without: toml::Table =
+                toml::from_str(&toml::to_string(&embedded).unwrap()).unwrap();
+            let mut embedded_with = embedded_without.clone();
+            let mut embedded_expected = Vec::new();
+            for (key, value) in retired_capacity {
+                embedded_expected.extend(insert_retired(
+                    &mut embedded_with,
+                    &["server", "capacity", "dsql", key],
+                    value.map(|value| toml::Value::Integer(i64::from(value))),
+                ));
+            }
+            for (key, value) in retired_limits {
+                embedded_expected.extend(insert_retired(
+                    &mut embedded_with,
+                    &["storage", "limits", key],
+                    value,
+                ));
+            }
+            let loaded_without: EmbeddedEngineConfig =
+                toml::from_str(&toml::to_string(&embedded_without).unwrap()).unwrap();
+            let loaded_with: EmbeddedEngineConfig =
+                toml::from_str(&toml::to_string(&embedded_with).unwrap())
+                    .expect("retired keys parse with any value");
+            prop_assert!(loaded_with.validate().is_ok());
+            prop_assert!(loaded_without.retired_settings().is_empty());
+            prop_assert_eq!(loaded_with.retired_settings(), embedded_expected);
+            let mut cleared = loaded_with;
+            cleared.server.capacity.dsql = DsqlCapacityConfig::default();
+            match &mut cleared.storage {
+                EmbeddedStorageConfig::ManagedDsql(config) => {
+                    config.limits = EmbeddedDsqlLimits::default();
+                }
+                EmbeddedStorageConfig::ExistingDsql(config) => {
+                    config.limits = EmbeddedDsqlLimits::default();
+                }
+                EmbeddedStorageConfig::InMemory => {}
+            }
+            prop_assert_eq!(cleared, loaded_without);
         }
     }
 

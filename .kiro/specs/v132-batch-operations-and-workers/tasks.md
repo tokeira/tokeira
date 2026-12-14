@@ -134,6 +134,17 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `TestClientMiscTestSuite` 22 / 0 / 0; every test the recorded `1.32.0` run failed
       now passes. Ledger rows added under "Batch operations checkpoint" in
       `docs/readiness/conformance.md`.
+    - The [advanced visibility checkpoint](../../../docs/readiness/conformance.md#advanced-visibility-checkpoint)
+      repeated all six workflow batch suites once. Every `…/VisibilityQuery`
+      case passed, as it did in each of three runs on `6ef121a6` with fork
+      `af21f04b`. All six suites passed again on `52a5b45e`.
+    - In the separate [query converter run](../../../docs/readiness/conformance.md#query-converter-after-the-merge-of-main)
+      on `52a5b45e`, `TestAdminBatchRefreshWorkflowTasksTestSuite` gave
+      0 / 7 / 0 excluding the parent. Its `…/TestStartAdminBatchOperation_RefreshWorkflowTasks_WithVisibilityQuery`
+      failed at `AdminService.StartAdminBatchOperation` after a successful
+      visibility count (`tests/admin_batch_refresh_workflow_tasks_test.go:110-132 @ v1.32.0`).
+      The [functional test order](../../../docs/readiness/functional-test-order.md#out-of-public-scope--do-not-run)
+      lists the suite under “Admin / DLQ / internal task” outside public scope.
 
 - [x] 2. Worker registry
   - [x] 2.1 Classify system workers at ingest

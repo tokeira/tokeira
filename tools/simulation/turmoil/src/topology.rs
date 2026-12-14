@@ -109,7 +109,6 @@ const CLUSTER_DURATION: Duration = Duration::from_secs(600);
 /// Bytes buffered in each direction of a node's in-memory pipe.
 const PIPE_BUFFER: usize = 64 * 1024;
 const PLACEMENT_INTERVAL: Duration = Duration::from_secs(1);
-const BUDGET_INTERVAL: Duration = Duration::from_secs(5);
 /// Simulated host name of the cluster generation the two nodes replace. It
 /// serves nothing; its name only labels the leases it holds.
 const PREVIOUS_GENERATION: &str = "previous-generation";
@@ -262,7 +261,6 @@ pub fn cluster(seed: u64) -> anyhow::Result<Run> {
         serve_controller(
             controller_store.clone().with_clock(Arc::new(SimClock)),
             previous,
-            incarnation(seed, CONTROLLER, start),
             Arc::clone(&nodes_started),
         )
     });
@@ -330,7 +328,6 @@ fn single_node_config() -> TokeiraConfig {
 async fn serve_controller(
     store: InMemoryStore,
     previous: Option<IncarnationId>,
-    allocator: IncarnationId,
     nodes_started: Arc<Semaphore>,
 ) -> Result<(), Box<dyn Error>> {
     let config = ControllerConfig {
@@ -356,7 +353,6 @@ async fn serve_controller(
     let control: Arc<dyn ControlRepository> = Arc::new(store);
     let state = PlacementControllerState::new(config, leases, control);
     tokio::spawn(placement_loop(state.clone()));
-    tokio::spawn(budget_loop(state.clone(), allocator));
 
     let router =
         Arc::new(ConnectPlacementController::new(state)).register(connectrpc::Router::new());
@@ -397,21 +393,6 @@ async fn placement_loop(state: PlacementControllerState) {
                 }
             }
             Err(error) => tracing::warn!(%error, "placement loop could not advance the generation"),
-        }
-    }
-}
-
-/// `run_budget_loop` in `apps/tokeira-controller`.
-async fn budget_loop(state: PlacementControllerState, allocator: IncarnationId) {
-    let mut ticker = tokio::time::interval(BUDGET_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticker.tick().await;
-        if let Err(error) = state
-            .allocate_and_publish_connection_budgets(allocator)
-            .await
-        {
-            tracing::warn!(%error, "budget loop could not allocate budgets");
         }
     }
 }

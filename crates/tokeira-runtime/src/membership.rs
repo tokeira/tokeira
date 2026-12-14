@@ -3,7 +3,7 @@
 //! Owns the runtime node's relationship with the placement controller: it
 //! registers the node, sends periodic heartbeats describing owned bundles and
 //! lane pressure, and applies the directives the controller streams back
-//! (desired placement, connection budget, drain, routing). This is the runtime's
+//! (desired placement, drain, routing). This is the runtime's
 //! only voice in cluster membership — the controller decides placement, this
 //! client enacts it locally.
 //!
@@ -17,26 +17,23 @@
 //!   or relinquishing a bundle is delegated to one runtime lifecycle unit: local
 //!   [`ShardOwner`] state is only made active after the lease store confirms the
 //!   acquire and durable recovery completes.
-//! - **A connection budget share holds until the next directive.** A budget
-//!   directive carries an expiry, but a stream drop, a failed reconnect or an
-//!   expiry changes nothing: the node keeps its last share and warns once when
-//!   the share passes `valid_until`. Shares kept through a controller outage
-//!   sum to no more than the budget they came from, whereas collapsing every
-//!   node to one connection would take the fleet's capacity with the
-//!   controller.
+//! - **A connection budget directive changes nothing.** How many DSQL
+//!   connections a node holds is decided by the fleet's connection ledger and
+//!   the node's process limits, not by the controller. A controller of an
+//!   earlier version may still send the directive; it is logged at debug level
+//!   and dropped, so mixed versions keep working.
 //! - **Reconnect backs off exponentially** between `reconnect_base_delay` and
 //!   `reconnect_max_delay` so a flapping controller does not amplify into a
 //!   reconnect storm.
 
 use std::{
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
     time::Duration as StdDuration,
 };
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 use tokeira_proto::connect::tokeira::internal::controller::v1::{
     self as pb, LanePressure, PlacementControllerClient, RuntimeHeartbeat,
     RuntimeMembershipRequest, RuntimeRegistration, controller_directive,
@@ -112,7 +109,7 @@ pub trait MembershipShardLifecycle: Send + Sync + std::fmt::Debug {
 
     /// Snapshot this node's load for one heartbeat. Connection headroom is
     /// supplied by the caller because the connection reservoir is owned
-    /// outside the runtime (see [`ConnectionBudgetApplier`]).
+    /// outside the runtime (see [`ConnectionHeadroom`]).
     fn heartbeat_inputs(
         &self,
         available_connections: u32,
@@ -131,19 +128,9 @@ pub struct MembershipClient {
     shard_lifecycle: Arc<dyn MembershipShardLifecycle>,
     shard_owner: Arc<RwLock<ShardOwner>>,
     drain: Arc<RuntimeDrain>,
-    budget_applier: Arc<dyn ConnectionBudgetApplier>,
-    last_budget_valid_until: Arc<Mutex<Option<BudgetExpiry>>>,
+    headroom: Arc<dyn ConnectionHeadroom>,
     /// `None` in production: each stream dials the endpoint afresh.
     controller_connection: Option<ControllerConnection>,
-}
-
-/// Tracks when the last connection budget directive expires.
-#[derive(Clone, Debug)]
-struct BudgetExpiry {
-    seconds: i64,
-    /// Set once the share has been reported stale, so a long outage warns
-    /// once per share rather than on every reconnect attempt.
-    stale_reported: bool,
 }
 
 impl Clone for MembershipClient {
@@ -153,8 +140,7 @@ impl Clone for MembershipClient {
             shard_lifecycle: Arc::clone(&self.shard_lifecycle),
             shard_owner: Arc::clone(&self.shard_owner),
             drain: Arc::clone(&self.drain),
-            budget_applier: Arc::clone(&self.budget_applier),
-            last_budget_valid_until: Arc::clone(&self.last_budget_valid_until),
+            headroom: Arc::clone(&self.headroom),
             controller_connection: self.controller_connection.clone(),
         }
     }
@@ -175,15 +161,14 @@ impl MembershipClient {
         shard_lifecycle: Arc<dyn MembershipShardLifecycle>,
         shard_owner: Arc<RwLock<ShardOwner>>,
         drain: Arc<RuntimeDrain>,
-        budget_applier: Arc<dyn ConnectionBudgetApplier>,
+        headroom: Arc<dyn ConnectionHeadroom>,
     ) -> Self {
         Self {
             config,
             shard_lifecycle,
             shard_owner,
             drain,
-            budget_applier,
-            last_budget_valid_until: Arc::new(Mutex::new(None)),
+            headroom,
             controller_connection: None,
         }
     }
@@ -198,10 +183,6 @@ impl MembershipClient {
 
     /// Run the membership stream until `shutdown` fires, reconnecting with
     /// exponential backoff on transient stream failures.
-    ///
-    /// A stream drop or a failed reconnect keeps the last applied connection
-    /// budget, even past its `valid_until`, and warns once when it goes stale
-    /// (see [`report_stale_budget`](Self::report_stale_budget)).
     pub async fn run(self, shutdown: CancellationToken) -> Result<()> {
         let mut backoff = self.config.reconnect_base_delay;
         loop {
@@ -212,7 +193,6 @@ impl MembershipClient {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     tracing::warn!(%error, "membership stream disconnected; reconnecting");
-                    self.report_stale_budget();
                 }
             }
             tokio::select! {
@@ -332,7 +312,7 @@ impl MembershipClient {
 
     fn load_snapshot(&self) -> HeartbeatInputs {
         self.shard_lifecycle.heartbeat_inputs(
-            self.budget_applier.available_connections(),
+            self.headroom.available_connections(),
             // There is no per-node creation-rate limiter to measure: the
             // distributed reservoir draws tokens from the cluster-shared
             // DynamoDB bucket, so a node cannot know its own share of the
@@ -512,17 +492,9 @@ impl MembershipClient {
                 )
                 .await
             }
-            Some(Directive::ConnectionBudget(budget)) => {
-                self.apply_connection_budget(
-                    budget.rate_per_second,
-                    budget.capacity,
-                    budget.max_reservoir_size,
-                    budget
-                        .valid_until
-                        .is_set()
-                        .then_some(budget.valid_until.seconds),
-                )
-                .await
+            Some(Directive::ConnectionBudget(_)) => {
+                ignore_connection_budget();
+                Ok(())
             }
             Some(Directive::Drain(_)) => self.apply_drain().await,
             Some(Directive::RoutingUpdate(_)) | None => Ok(()),
@@ -540,17 +512,9 @@ impl MembershipClient {
                 )
                 .await
             }
-            Some(controller_directive::Directive::ConnectionBudget(budget)) => {
-                self.apply_connection_budget(
-                    budget.rate_per_second,
-                    budget.capacity,
-                    budget.max_reservoir_size,
-                    budget
-                        .valid_until
-                        .is_set()
-                        .then_some(budget.valid_until.seconds),
-                )
-                .await
+            Some(controller_directive::Directive::ConnectionBudget(_)) => {
+                ignore_connection_budget();
+                Ok(())
             }
             Some(controller_directive::Directive::Drain(_)) => self.apply_drain().await,
             Some(controller_directive::Directive::RoutingUpdate(_)) | None => Ok(()),
@@ -571,57 +535,6 @@ impl MembershipClient {
                 .await?;
         }
         Ok(())
-    }
-
-    async fn apply_connection_budget(
-        &self,
-        rate_per_second: f64,
-        capacity: u64,
-        max_reservoir_size: u32,
-        valid_until_seconds: Option<i64>,
-    ) -> Result<()> {
-        *self
-            .last_budget_valid_until
-            .lock()
-            .expect("last_budget_valid_until lock poisoned") =
-            valid_until_seconds.map(|seconds| BudgetExpiry {
-                seconds,
-                stale_reported: false,
-            });
-        self.budget_applier
-            .apply_budget(rate_per_second, capacity, max_reservoir_size)
-            .await
-    }
-
-    /// Warn, once per directive, that the last connection budget share has
-    /// passed its `valid_until` without a new directive. Returns whether it
-    /// warned.
-    ///
-    /// The share is kept, not replaced. The controller divided the cluster's
-    /// connections among the nodes it budgeted, so shares kept through its
-    /// outage sum to no more than that budget; capping each node at one
-    /// connection instead would leave the fleet unable to serve until the
-    /// controller returns. Nodes that start during the outage run at their
-    /// configured target and can push the fleet past the budget, and DSQL
-    /// refuses the excess.
-    pub fn report_stale_budget(&self) -> bool {
-        let mut guard = self
-            .last_budget_valid_until
-            .lock()
-            .expect("last_budget_valid_until lock poisoned");
-        let Some(expiry) = guard.as_mut() else {
-            return false;
-        };
-        if expiry.stale_reported || !budget_valid_until_expired(Some(expiry.seconds)) {
-            return false;
-        }
-        expiry.stale_reported = true;
-        tracing::warn!(
-            valid_until = expiry.seconds,
-            "the connection budget share passed its valid_until without a new directive from \
-             the placement controller; keeping it until the next directive"
-        );
-        true
     }
 
     /// Enact a controller-initiated drain (Req 8.2): stop admitting new
@@ -650,104 +563,47 @@ impl MembershipClient {
         self.record_drain_progress(&self.load_snapshot());
         Ok(())
     }
-
-    /// Whether the most recently applied connection budget has passed its
-    /// `valid_until` deadline.
-    ///
-    /// Returns `false` when no budget carried an expiry (the budget is open-ended).
-    /// An unparseable deadline is treated as expired (`true`) — failing safe by
-    /// re-requesting a budget rather than honouring an unreadable one.
-    pub fn last_budget_expired(&self) -> bool {
-        let guard = self
-            .last_budget_valid_until
-            .lock()
-            .expect("last_budget_valid_until lock poisoned");
-        match &*guard {
-            None => false,
-            Some(expiry) => {
-                let Ok(deadline) = OffsetDateTime::from_unix_timestamp(expiry.seconds) else {
-                    return true;
-                };
-                deadline < OffsetDateTime::now_utc()
-            }
-        }
-    }
 }
 
-/// Runtime boundary for controller-provided DSQL connection budgets.
+/// Log a connection budget directive and drop it.
 ///
-/// Implemented by whatever component owns the connection reservoir/rate limiter.
-/// Keeping it a trait lets `membership` apply budgets without depending on the
-/// connection-management internals, and lets tests record applied budgets.
-#[async_trait]
-pub trait ConnectionBudgetApplier: Send + Sync + std::fmt::Debug {
-    /// Apply a controller-issued budget: this node's share of the cluster's
-    /// connection rate (`rate_per_second`) and of its connections
-    /// (`capacity`), and an absolute ceiling on its reservoir
-    /// (`max_reservoir_size`). Async because applying one recomputes the
-    /// connection director's class budgets.
-    async fn apply_budget(
-        &self,
-        rate_per_second: f64,
-        capacity: u64,
-        max_reservoir_size: u32,
-    ) -> Result<()>;
+/// A controller of an earlier version sends one on every budget interval, so
+/// the log stays at debug level. Nothing else happens: the fleet's connection
+/// ledger and the node's process limits decide how many connections it holds.
+fn ignore_connection_budget() {
+    tracing::debug!(
+        "ignored a connection budget directive from the placement controller; the connection \
+         ledger decides this node's connections"
+    );
+}
 
+/// The node's spare DSQL connections, as the heartbeat reports them.
+///
+/// Implemented by whatever owns the connection reservoir, which lives outside
+/// the runtime; tests supply a fixed count.
+pub trait ConnectionHeadroom: Send + Sync + std::fmt::Debug {
     /// Warm connections this node could hand to new work right now, reported
     /// in heartbeats so the controller's aggregate headroom reflects the
     /// reservoirs rather than a placeholder zero.
     fn available_connections(&self) -> u32;
 }
 
-/// Whether a `valid_until` Unix-second deadline lies in the past.
-///
-/// `None` means no expiry was set, so the budget is not expired. A deadline that
-/// cannot be represented as a timestamp is treated as expired — fail safe rather
-/// than trust an unreadable value. Free-function form for callers that hold only
-/// the raw seconds (e.g. directive parsing) rather than a [`MembershipClient`].
-pub fn budget_valid_until_expired(valid_until_seconds: Option<i64>) -> bool {
-    let Some(seconds) = valid_until_seconds else {
-        return false;
-    };
-    let Ok(deadline) = OffsetDateTime::from_unix_timestamp(seconds) else {
-        return true;
-    };
-    deadline < OffsetDateTime::now_utc()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use buffa::{Message, view::MessageView};
+    use time::OffsetDateTime;
     use tokeira_storage::{InMemoryStore, LeaseOutcome, LeaseRepository};
 
     use super::*;
 
     #[derive(Debug, Default)]
-    struct RecordingBudgetApplier {
-        calls: Mutex<Vec<(f64, u64, u32)>>,
+    struct FixedHeadroom {
         available: AtomicUsize,
     }
 
-    #[async_trait]
-    impl ConnectionBudgetApplier for RecordingBudgetApplier {
-        async fn apply_budget(
-            &self,
-            rate_per_second: f64,
-            capacity: u64,
-            max_reservoir_size: u32,
-        ) -> Result<()> {
-            self.calls.lock().expect("calls lock poisoned").push((
-                rate_per_second,
-                capacity,
-                max_reservoir_size,
-            ));
-            Ok(())
-        }
-
+    impl ConnectionHeadroom for FixedHeadroom {
         fn available_connections(&self) -> u32 {
             self.available.load(Ordering::Acquire) as u32
         }
@@ -839,16 +695,13 @@ mod tests {
         }
     }
 
-    fn client(
-        store: Arc<InMemoryStore>,
-        budget_applier: Arc<RecordingBudgetApplier>,
-    ) -> MembershipClient {
-        client_with_lifecycle(store, budget_applier).0
+    fn client(store: Arc<InMemoryStore>, headroom: Arc<FixedHeadroom>) -> MembershipClient {
+        client_with_lifecycle(store, headroom).0
     }
 
     fn client_with_lifecycle(
         store: Arc<InMemoryStore>,
-        budget_applier: Arc<RecordingBudgetApplier>,
+        headroom: Arc<FixedHeadroom>,
     ) -> (MembershipClient, Arc<TestShardLifecycle>) {
         let config = config();
         let shard_owner = Arc::new(RwLock::new(ShardOwner::new(4)));
@@ -865,7 +718,7 @@ mod tests {
             Arc::clone(&shard_lifecycle) as Arc<dyn MembershipShardLifecycle>,
             shard_owner,
             Arc::new(RuntimeDrain::default()),
-            budget_applier,
+            headroom,
         );
         (client, shard_lifecycle)
     }
@@ -873,8 +726,8 @@ mod tests {
     #[test]
     fn registration_message_includes_runtime_identity() {
         let store = Arc::new(InMemoryStore::default());
-        let budget = Arc::new(RecordingBudgetApplier::default());
-        let client = client(store, budget);
+        let headroom = Arc::new(FixedHeadroom::default());
+        let client = client(store, headroom);
         let registration = client.registration_message();
 
         assert_eq!(registration.node_id, client.config.node_id.to_string());
@@ -888,8 +741,8 @@ mod tests {
     #[tokio::test]
     async fn desired_placement_acquires_and_relinquishes_with_identity_and_endpoint() {
         let store = Arc::new(InMemoryStore::default());
-        let budget = Arc::new(RecordingBudgetApplier::default());
-        let client = client(Arc::clone(&store), budget);
+        let headroom = Arc::new(FixedHeadroom::default());
+        let client = client(Arc::clone(&store), headroom);
         client
             .handle_directive(pb::ControllerDirective {
                 directive: Some(controller_directive::Directive::DesiredPlacement(
@@ -935,37 +788,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_budget_and_drain_directives_update_runtime_state() {
+    async fn a_budget_directive_changes_nothing_and_a_drain_directive_drains() {
         let store = Arc::new(InMemoryStore::default());
-        let budget = Arc::new(RecordingBudgetApplier::default());
-        let client = client(store, Arc::clone(&budget));
+        let headroom = Arc::new(FixedHeadroom::default());
+        let client = client(store, headroom);
+        let before = client.heartbeat_message();
 
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         client
-            .handle_directive(pb::ControllerDirective {
-                directive: Some(controller_directive::Directive::ConnectionBudget(
-                    pb::ConnectionBudgetDirective {
-                        rate_per_second: 10.0,
-                        capacity: 20,
-                        max_reservoir_size: 3,
-                        valid_until: buffa_types::google::protobuf::Timestamp {
-                            seconds: OffsetDateTime::now_utc().unix_timestamp() + 60,
-                            nanos: 0,
-                            ..Default::default()
-                        }
-                        .into(),
-                        ..Default::default()
-                    }
-                    .into(),
-                )),
-                ..Default::default()
-            })
+            .handle_directive(budget_directive(10.0, 20, 3, Some(now + 60)))
             .await
             .unwrap();
-        assert_eq!(
-            budget.calls.lock().expect("calls lock poisoned").as_slice(),
-            &[(10.0, 20, 3)]
-        );
-        assert!(!client.last_budget_expired());
+        assert_eq!(client.heartbeat_message(), before);
+        assert_eq!(client.drain.state(), RuntimeDrainState::Active);
 
         client
             .handle_directive(pb::ControllerDirective {
@@ -982,8 +817,8 @@ mod tests {
     #[tokio::test]
     async fn drain_directive_relinquishes_owned_bundles_and_reports_safe() {
         let store = Arc::new(InMemoryStore::default());
-        let budget = Arc::new(RecordingBudgetApplier::default());
-        let client = client(Arc::clone(&store), budget);
+        let headroom = Arc::new(FixedHeadroom::default());
+        let client = client(Arc::clone(&store), headroom);
         client
             .handle_directive(pb::ControllerDirective {
                 directive: Some(controller_directive::Directive::DesiredPlacement(
@@ -1031,8 +866,8 @@ mod tests {
     #[test]
     fn heartbeat_reports_owned_bundles_and_drain_state() {
         let store = Arc::new(InMemoryStore::default());
-        let budget = Arc::new(RecordingBudgetApplier::default());
-        let client = client(store, budget);
+        let headroom = Arc::new(FixedHeadroom::default());
+        let client = client(store, headroom);
         client
             .shard_owner
             .write()
@@ -1072,11 +907,11 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_reports_the_reservoir_headroom_the_budget_applier_sees() {
+    fn heartbeat_reports_the_reservoir_headroom() {
         let store = Arc::new(InMemoryStore::default());
-        let budget = Arc::new(RecordingBudgetApplier::default());
-        budget.available.store(12, Ordering::Release);
-        let client = client(store, budget);
+        let headroom = Arc::new(FixedHeadroom::default());
+        headroom.available.store(12, Ordering::Release);
+        let client = client(store, headroom);
 
         let heartbeat = client.heartbeat_message();
 
@@ -1087,8 +922,8 @@ mod tests {
     #[tokio::test]
     async fn drain_stays_draining_until_in_flight_work_clears() {
         let store = Arc::new(InMemoryStore::default());
-        let budget = Arc::new(RecordingBudgetApplier::default());
-        let (client, lifecycle) = client_with_lifecycle(store, budget);
+        let headroom = Arc::new(FixedHeadroom::default());
+        let (client, lifecycle) = client_with_lifecycle(store, headroom);
         lifecycle.pending_wft_replies.store(1, Ordering::Release);
 
         client
@@ -1121,34 +956,6 @@ mod tests {
         assert_eq!(client.drain.state(), RuntimeDrainState::SafeToTerminate);
     }
 
-    #[tokio::test]
-    async fn a_stale_budget_share_is_reported_once_and_a_new_directive_rearms_it() {
-        let store = Arc::new(InMemoryStore::default());
-        let budget = Arc::new(RecordingBudgetApplier::default());
-        let client = client(store, Arc::clone(&budget));
-        assert!(!client.report_stale_budget(), "no directive yet");
-
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        client
-            .handle_directive(budget_directive(10.0, 20, 30, Some(now - 1)))
-            .await
-            .unwrap();
-        assert!(client.report_stale_budget());
-        assert!(!client.report_stale_budget(), "warned once");
-
-        client
-            .handle_directive(budget_directive(10.0, 20, 30, Some(now + 600)))
-            .await
-            .unwrap();
-        assert!(!client.report_stale_budget(), "the new share is current");
-        client
-            .handle_directive(budget_directive(10.0, 20, 30, Some(now - 1)))
-            .await
-            .unwrap();
-        assert!(client.report_stale_budget());
-        assert_eq!(budget.calls.lock().expect("calls lock poisoned").len(), 3);
-    }
-
     fn budget_directive(
         rate_per_second: f64,
         capacity: u64,
@@ -1176,37 +983,6 @@ mod tests {
         }
     }
 
-    /// The reservoir side of a budget, as the DSQL director applies it: the
-    /// target is `max(5, min(configured, max_reservoir_size, capacity))` and
-    /// the rate share becomes the fallback rate.
-    #[derive(Debug)]
-    struct ReservoirModel {
-        configured: u64,
-        applied: Mutex<(u64, Option<f64>)>,
-    }
-
-    #[async_trait]
-    impl ConnectionBudgetApplier for ReservoirModel {
-        async fn apply_budget(
-            &self,
-            rate_per_second: f64,
-            capacity: u64,
-            max_reservoir_size: u32,
-        ) -> Result<()> {
-            let target = self
-                .configured
-                .min(u64::from(max_reservoir_size))
-                .min(capacity)
-                .max(5);
-            *self.applied.lock().expect("applied lock poisoned") = (target, Some(rate_per_second));
-            Ok(())
-        }
-
-        fn available_connections(&self) -> u32 {
-            0
-        }
-    }
-
     #[derive(Clone, Debug)]
     enum BudgetEvent {
         Directive {
@@ -1216,17 +992,20 @@ mod tests {
             /// Seconds from now; negative is a share already past its expiry.
             valid_for: Option<i64>,
         },
-        /// A stream drop or a failed reconnect.
-        StreamLost,
+        /// The same directive, as the zero-copy view the stream decodes.
+        Viewed {
+            capacity: u64,
+            max_reservoir_size: u32,
+        },
     }
 
     fn budget_event() -> impl proptest::strategy::Strategy<Value = BudgetEvent> {
         use proptest::prelude::*;
         prop_oneof![
             (
-                0.5f64..200.0,
-                0u64..400,
-                0u32..10_000,
+                0.0f64..10_000.0,
+                any::<u64>(),
+                any::<u32>(),
                 proptest::option::of(-3_600i64..3_600)
             )
                 .prop_map(
@@ -1239,41 +1018,30 @@ mod tests {
                         }
                     }
                 ),
-            Just(BudgetEvent::StreamLost),
+            (any::<u64>(), any::<u32>()).prop_map(|(capacity, max_reservoir_size)| {
+                BudgetEvent::Viewed {
+                    capacity,
+                    max_reservoir_size,
+                }
+            }),
         ]
     }
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(100))]
 
-        // Feature: shard-placement-membership, Property 8: A connection budget share holds until the next directive
+        // Feature: dsql-healthy-connections, Property 2: Directives have no effect
         #[test]
-        fn a_budget_share_holds_until_the_next_directive(
-            configured in 5u64..200,
+        fn directives_have_no_effect(
+            available in 0usize..10_000,
             events in proptest::collection::vec(budget_event(), 1..40),
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            let model = Arc::new(ReservoirModel {
-                configured,
-                applied: Mutex::new((configured, None)),
-            });
-            let config = config();
-            let shard_owner = Arc::new(RwLock::new(ShardOwner::new(4)));
-            let client = MembershipClient::new(
-                config.clone(),
-                Arc::new(TestShardLifecycle {
-                    store: Arc::new(InMemoryStore::default()),
-                    shard_owner: Arc::clone(&shard_owner),
-                    owner_identity: config.owner_identity(),
-                    node_endpoint: config.node_endpoint.as_authority(),
-                    inflight_transitions: AtomicUsize::new(0),
-                    pending_wft_replies: AtomicUsize::new(0),
-                }),
-                shard_owner,
-                Arc::new(RuntimeDrain::default()),
-                Arc::clone(&model) as Arc<dyn ConnectionBudgetApplier>,
-            );
-            let mut expected = (configured, None);
+            let store = Arc::new(InMemoryStore::default());
+            let headroom = Arc::new(FixedHeadroom::default());
+            headroom.available.store(available, Ordering::Release);
+            let (client, lifecycle) = client_with_lifecycle(Arc::clone(&store), headroom);
+            let with_none = client.heartbeat_message();
             for event in events {
                 match event {
                     BudgetEvent::Directive {
@@ -1291,19 +1059,31 @@ mod tests {
                                 valid_for.map(|seconds| now + seconds),
                             )))
                             .unwrap();
-                        let target = configured
-                            .min(u64::from(max_reservoir_size))
-                            .min(capacity)
-                            .max(5);
-                        expected = (target, Some(rate_per_second));
                     }
-                    BudgetEvent::StreamLost => {
-                        client.report_stale_budget();
+                    BudgetEvent::Viewed {
+                        capacity,
+                        max_reservoir_size,
+                    } => {
+                        let encoded = budget_directive(1.0, capacity, max_reservoir_size, None)
+                            .encode_to_vec();
+                        let view = pb::ControllerDirectiveView::decode_view(&encoded).unwrap();
+                        runtime.block_on(client.handle_directive_view(&view)).unwrap();
                     }
                 }
-                let applied = *model.applied.lock().expect("applied lock poisoned");
-                proptest::prop_assert_eq!(applied, expected);
+                // The heartbeat carries everything the node reports of its
+                // connections, shards and drain; none of it moves.
+                proptest::prop_assert_eq!(client.heartbeat_message(), with_none.clone());
+                proptest::prop_assert_eq!(client.drain.state(), RuntimeDrainState::Active);
+                let owned = lifecycle
+                    .shard_owner
+                    .read()
+                    .expect("shard_owner lock poisoned")
+                    .owned_shards()
+                    .count();
+                proptest::prop_assert_eq!(owned, 0);
             }
+            let leases = runtime.block_on(store.list_bundle_leases()).unwrap();
+            proptest::prop_assert!(leases.iter().all(|lease| lease.owner_node_id.is_none()));
         }
     }
 }

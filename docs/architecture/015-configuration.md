@@ -122,10 +122,11 @@ Examples:
 - min / max edge tasks,
 - min / max projection tasks,
 - reserved host classes,
-- DSQL budget envelope,
 - storage retention targets.
 
 This class is important because auto-tune must still operate inside explicit business and cost limits.
+
+DSQL connections are not part of the envelope. The engine manages them itself: a fleet-wide connection ledger and each process's own limits decide how many connections each node holds, within the cluster's quotas ([060-connection-management](060-connection-management.md)). No setting gives a connection count, rate or burst.
 
 ### 4. Emergency override
 
@@ -238,11 +239,6 @@ max_signal_payload_bytes = 4194304
 target_workflow_starts_per_second = 5000
 target_p99_wft_latency_ms = 25
 
-[capacity.dsql]
-max_connections = 10000
-connection_rate_per_second = 100
-burst_capacity = 1000
-
 [emergency]
 # Break-glass only — uncomment during incidents
 # disable_stickiness = true
@@ -253,13 +249,15 @@ burst_capacity = 1000
 
 `start_admission` decides whether the engine refuses new-run starts while it is overloaded. In `on`, the default, it does. In `shadow` it works out the same limit and only reports what it would refuse. In `off` it reads no load signals and refuses nothing. It takes no rate or threshold: the limit follows the engine's own measurements ([055-admission-control](055-admission-control.md), *Start admission*). Any value other than `on` is logged as an emergency override at startup.
 
+There is no `[capacity.dsql]` table: the engine manages its DSQL connections itself. Its keys, `max_connections`, `connection_rate_per_second` and `burst_capacity`, are still accepted, so a file written for an earlier release loads. They are ignored, no value of one is refused, and `tokeirad` logs one warning at startup for each one set. The same holds for the embedded engine's `storage.limits` fields (`max_connections`, `concurrent_connection_creations`, `connection_rate_per_second`, `connection_burst`) and for the placement controller's `dsql_connection_rate_budget`, `dsql_connection_capacity_budget`, `budget_interval_secs` and `membership.budget_directive_validity_secs`. The controller no longer budgets connections among nodes.
+
 What is intentionally **absent**:
 
 - shard count,
 - queue partitions,
 - poller counts,
 - sticky timeouts,
-- connection-pool sizes beyond the DSQL envelope,
+- DSQL connection counts, rates and bursts,
 - projector concurrency,
 - retry knobs,
 - lane count,
@@ -278,6 +276,7 @@ Key implementation details:
 - `GET /config` on the observability HTTP server returns the effective config as JSON with sensitive fields (`endpoint`, `arn`) redacted.
 - `RuntimeConfig` (lane count, scanner intervals, backlog thresholds, timeout configs) is `Default`-only — not exposed in TOML. These are mechanical settings owned by auto-tune.
 - Emergency overrides are logged as warnings at startup.
+- Retired keys are accepted, ignored and logged as warnings at startup, one for each key set. `TokeiraConfig::retired_settings` names them; the process logs them once its logging is installed.
 
 See `.kiro/specs/configuration-foundation/` for the full spec.
 

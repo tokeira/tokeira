@@ -429,17 +429,17 @@ where
     /// handle.
     ///
     /// The client streams registration and heartbeats to the controller and
-    /// applies the directives it receives (placement, connection budget, drain).
-    /// Placement delegates back to this runtime so acquisition includes lease
-    /// renewal, durable recovery, and activation; budget and drain state use the
-    /// supplied collaborators. It runs until `shutdown` is cancelled. Available
+    /// applies the directives it receives (placement, drain). Placement
+    /// delegates back to this runtime so acquisition includes lease renewal,
+    /// durable recovery, and activation; `headroom` supplies the connection
+    /// count the heartbeat reports. It runs until `shutdown` is cancelled. Available
     /// only when the repository is also a [`LeaseRepository`], since acting on
     /// placement directives requires lease operations. `controller_connection`
     /// is `None` in production; see [`crate::ControllerConnection`].
     pub fn spawn_membership_client(
         self: &Arc<Self>,
         config: MembershipConfig,
-        budget_applier: Arc<dyn ConnectionBudgetApplier>,
+        headroom: Arc<dyn ConnectionHeadroom>,
         controller_connection: Option<crate::ControllerConnection>,
         shutdown: CancellationToken,
     ) -> tokio::task::JoinHandle<Result<()>> {
@@ -448,7 +448,7 @@ where
             Arc::clone(self) as Arc<dyn MembershipShardLifecycle>,
             self.shard_owner.clone(),
             self.runtime_drain.clone(),
-            budget_applier,
+            headroom,
         );
         if let Some(connection) = controller_connection {
             client = client.with_controller_connection(connection);
@@ -523,19 +523,9 @@ mod tests {
     use super::*;
 
     #[derive(Debug)]
-    struct NoopBudgetApplier;
+    struct NoHeadroom;
 
-    #[async_trait::async_trait]
-    impl ConnectionBudgetApplier for NoopBudgetApplier {
-        async fn apply_budget(
-            &self,
-            _rate_per_second: f64,
-            _capacity: u64,
-            _max_reservoir_size: u32,
-        ) -> Result<()> {
-            Ok(())
-        }
-
+    impl ConnectionHeadroom for NoHeadroom {
         fn available_connections(&self) -> u32 {
             0
         }
@@ -582,7 +572,7 @@ mod tests {
             Arc::clone(&runtime) as Arc<dyn MembershipShardLifecycle>,
             Arc::clone(&runtime.shard_owner),
             Arc::clone(&runtime.runtime_drain),
-            Arc::new(NoopBudgetApplier),
+            Arc::new(NoHeadroom),
         );
         (runtime, client)
     }

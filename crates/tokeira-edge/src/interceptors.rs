@@ -1,12 +1,20 @@
-//! The edge's authentication / authorization / observability seam.
+//! The single admission point for every public RPC.
 //!
-//! Domain services use [`EdgeInterceptors::begin`] or its worker variants to
-//! admit a request. A namespace name must fit the byte limit before the edge
-//! authenticates the caller. Only authorized callers can observe whether a
-//! supplied name resolves. The returned [`EdgeContext`] carries the caller
-//! and request id through the handler so it can reuse that admission.
+//! [`EdgeInterceptors::begin`] and its variants check the namespace name's byte
+//! length, authenticate the caller, then authorize the requested [`Action`].
+//! For a named worker reply, admission next decodes the task token. Only then
+//! does the edge resolve the supplied name and check namespace state where
+//! required. A worker reply that omits the name needs its token first to
+//! identify the authorization target
+//! (`common/rpc/interceptor/namespace_validator.go:111-155,202-217,233-257`,
+//! `service/frontend/fx.go:294-305` and
+//! `common/authorization/interceptor.go:135-184 @ v1.32.0`).
 //!
-//! [`Action`] names that intent at the API level (e.g. `StartWorkflowExecution`,
+//! The handler keeps the returned [`EdgeContext`] and its request ID throughout
+//! the call. Reusing that context binds translation and dispatch to the same
+//! caller and namespace.
+//!
+//! [`Action`] names the caller's intent at the API level (e.g. `StartWorkflowExecution`,
 //! `OperatorWrite`), deliberately decoupled from internal implementation detail so
 //! an authorizer reasons about what the caller is trying to do. The default
 //! interceptor is permissive (a deployment supplies a real authorizer); the
@@ -43,6 +51,10 @@ use crate::{
 pub enum Action {
     GetWorkflowExecutionHistory,
     StartWorkflowExecution,
+    /// Update-with-Start has its own write permission even though its first
+    /// operation supplies the routing key (`common/api/metadata.go:126` and
+    /// `common/rpc/interceptor/routing_key_extractor.go:122-149 @ v1.32.0`).
+    ExecuteMultiOperation,
     SignalWorkflowExecution,
     PollWorkflowTaskQueue,
     RespondWorkflowTaskCompleted,
@@ -93,6 +105,9 @@ pub enum Action {
     QueryWorkflow,
     UpdateWorkflowExecution,
     PollWorkflowExecutionUpdate,
+    /// A client read, including when time skipping is disabled
+    /// (common/api/metadata.go:148 @ v1.32.0).
+    PollWorkflowExecutionTimeSkipping,
     UpdateWorkflowExecutionOptions,
     DescribeNamespace,
     ListNamespaces,
@@ -131,6 +146,32 @@ pub enum Action {
     RequestCancelActivityExecution,
     TerminateActivityExecution,
     DeleteActivityExecution,
+    // Schedules, Worker Deployments and task-queue configuration act on the
+    // namespace store directly from the gRPC adapter. Custom authorizers and
+    // metrics need the original method even when handlers share a store
+    // (`common/authorization/interceptor.go:160-171 @ v1.32.0`).
+    CreateSchedule,
+    DescribeSchedule,
+    UpdateSchedule,
+    PatchSchedule,
+    ListScheduleMatchingTimes,
+    DeleteSchedule,
+    ListSchedules,
+    CountSchedules,
+    DescribeWorkerDeploymentVersion,
+    SetWorkerDeploymentCurrentVersion,
+    DescribeWorkerDeployment,
+    DeleteWorkerDeployment,
+    DeleteWorkerDeploymentVersion,
+    SetWorkerDeploymentRampingVersion,
+    ListWorkerDeployments,
+    CreateWorkerDeployment,
+    CreateWorkerDeploymentVersion,
+    UpdateWorkerDeploymentVersionComputeConfig,
+    ValidateWorkerDeploymentVersionComputeConfig,
+    UpdateWorkerDeploymentVersionMetadata,
+    SetWorkerDeploymentManager,
+    UpdateTaskQueueConfig,
     DescribeMutableState,
     HealthRead,
 }
@@ -140,6 +181,7 @@ impl Action {
     pub const ALL: &'static [Self] = &[
         Self::GetWorkflowExecutionHistory,
         Self::StartWorkflowExecution,
+        Self::ExecuteMultiOperation,
         Self::SignalWorkflowExecution,
         Self::PollWorkflowTaskQueue,
         Self::RespondWorkflowTaskCompleted,
@@ -184,6 +226,7 @@ impl Action {
         Self::QueryWorkflow,
         Self::UpdateWorkflowExecution,
         Self::PollWorkflowExecutionUpdate,
+        Self::PollWorkflowExecutionTimeSkipping,
         Self::UpdateWorkflowExecutionOptions,
         Self::DescribeNamespace,
         Self::ListNamespaces,
@@ -222,6 +265,28 @@ impl Action {
         Self::RequestCancelActivityExecution,
         Self::TerminateActivityExecution,
         Self::DeleteActivityExecution,
+        Self::CreateSchedule,
+        Self::DescribeSchedule,
+        Self::UpdateSchedule,
+        Self::PatchSchedule,
+        Self::ListScheduleMatchingTimes,
+        Self::DeleteSchedule,
+        Self::ListSchedules,
+        Self::CountSchedules,
+        Self::DescribeWorkerDeploymentVersion,
+        Self::SetWorkerDeploymentCurrentVersion,
+        Self::DescribeWorkerDeployment,
+        Self::DeleteWorkerDeployment,
+        Self::DeleteWorkerDeploymentVersion,
+        Self::SetWorkerDeploymentRampingVersion,
+        Self::ListWorkerDeployments,
+        Self::CreateWorkerDeployment,
+        Self::CreateWorkerDeploymentVersion,
+        Self::UpdateWorkerDeploymentVersionComputeConfig,
+        Self::ValidateWorkerDeploymentVersionComputeConfig,
+        Self::UpdateWorkerDeploymentVersionMetadata,
+        Self::SetWorkerDeploymentManager,
+        Self::UpdateTaskQueueConfig,
         Self::DescribeMutableState,
         Self::HealthRead,
     ];
@@ -231,6 +296,7 @@ impl Action {
         match self {
             Action::GetWorkflowExecutionHistory => "get_workflow_execution_history",
             Action::StartWorkflowExecution => "start_workflow_execution",
+            Action::ExecuteMultiOperation => "execute_multi_operation",
             Action::SignalWorkflowExecution => "signal_workflow_execution",
             Action::PollWorkflowTaskQueue => "poll_workflow_task_queue",
             Action::RespondWorkflowTaskCompleted => "respond_workflow_task_completed",
@@ -275,6 +341,7 @@ impl Action {
             Action::QueryWorkflow => "query_workflow",
             Action::UpdateWorkflowExecution => "update_workflow_execution",
             Action::PollWorkflowExecutionUpdate => "poll_workflow_execution_update",
+            Action::PollWorkflowExecutionTimeSkipping => "poll_workflow_execution_time_skipping",
             Action::UpdateWorkflowExecutionOptions => "update_workflow_execution_options",
             Action::DescribeNamespace => "describe_namespace",
             Action::ListNamespaces => "list_namespaces",
@@ -313,6 +380,34 @@ impl Action {
             Action::RequestCancelActivityExecution => "request_cancel_activity_execution",
             Action::TerminateActivityExecution => "terminate_activity_execution",
             Action::DeleteActivityExecution => "delete_activity_execution",
+            Action::CreateSchedule => "create_schedule",
+            Action::DescribeSchedule => "describe_schedule",
+            Action::UpdateSchedule => "update_schedule",
+            Action::PatchSchedule => "patch_schedule",
+            Action::ListScheduleMatchingTimes => "list_schedule_matching_times",
+            Action::DeleteSchedule => "delete_schedule",
+            Action::ListSchedules => "list_schedules",
+            Action::CountSchedules => "count_schedules",
+            Action::DescribeWorkerDeploymentVersion => "describe_worker_deployment_version",
+            Action::SetWorkerDeploymentCurrentVersion => "set_worker_deployment_current_version",
+            Action::DescribeWorkerDeployment => "describe_worker_deployment",
+            Action::DeleteWorkerDeployment => "delete_worker_deployment",
+            Action::DeleteWorkerDeploymentVersion => "delete_worker_deployment_version",
+            Action::SetWorkerDeploymentRampingVersion => "set_worker_deployment_ramping_version",
+            Action::ListWorkerDeployments => "list_worker_deployments",
+            Action::CreateWorkerDeployment => "create_worker_deployment",
+            Action::CreateWorkerDeploymentVersion => "create_worker_deployment_version",
+            Action::UpdateWorkerDeploymentVersionComputeConfig => {
+                "update_worker_deployment_version_compute_config"
+            }
+            Action::ValidateWorkerDeploymentVersionComputeConfig => {
+                "validate_worker_deployment_version_compute_config"
+            }
+            Action::UpdateWorkerDeploymentVersionMetadata => {
+                "update_worker_deployment_version_metadata"
+            }
+            Action::SetWorkerDeploymentManager => "set_worker_deployment_manager",
+            Action::UpdateTaskQueueConfig => "update_task_queue_config",
             Action::DescribeMutableState => "describe_mutable_state",
             Action::HealthRead => "health_read",
         }
@@ -339,6 +434,7 @@ impl Action {
             }
             Action::GetWorkflowExecutionHistory => "GetWorkflowExecutionHistory",
             Action::StartWorkflowExecution => "StartWorkflowExecution",
+            Action::ExecuteMultiOperation => "ExecuteMultiOperation",
             Action::SignalWorkflowExecution => "SignalWorkflowExecution",
             Action::PollWorkflowTaskQueue => "PollWorkflowTaskQueue",
             Action::RespondWorkflowTaskCompleted => "RespondWorkflowTaskCompleted",
@@ -383,6 +479,7 @@ impl Action {
             Action::QueryWorkflow => "QueryWorkflow",
             Action::UpdateWorkflowExecution => "UpdateWorkflowExecution",
             Action::PollWorkflowExecutionUpdate => "PollWorkflowExecutionUpdate",
+            Action::PollWorkflowExecutionTimeSkipping => "PollWorkflowExecutionTimeSkipping",
             Action::UpdateWorkflowExecutionOptions => "UpdateWorkflowExecutionOptions",
             Action::DescribeNamespace => "DescribeNamespace",
             Action::ListNamespaces => "ListNamespaces",
@@ -409,6 +506,34 @@ impl Action {
             Action::RequestCancelActivityExecution => "RequestCancelActivityExecution",
             Action::TerminateActivityExecution => "TerminateActivityExecution",
             Action::DeleteActivityExecution => "DeleteActivityExecution",
+            Action::CreateSchedule => "CreateSchedule",
+            Action::DescribeSchedule => "DescribeSchedule",
+            Action::UpdateSchedule => "UpdateSchedule",
+            Action::PatchSchedule => "PatchSchedule",
+            Action::ListScheduleMatchingTimes => "ListScheduleMatchingTimes",
+            Action::DeleteSchedule => "DeleteSchedule",
+            Action::ListSchedules => "ListSchedules",
+            Action::CountSchedules => "CountSchedules",
+            Action::DescribeWorkerDeploymentVersion => "DescribeWorkerDeploymentVersion",
+            Action::SetWorkerDeploymentCurrentVersion => "SetWorkerDeploymentCurrentVersion",
+            Action::DescribeWorkerDeployment => "DescribeWorkerDeployment",
+            Action::DeleteWorkerDeployment => "DeleteWorkerDeployment",
+            Action::DeleteWorkerDeploymentVersion => "DeleteWorkerDeploymentVersion",
+            Action::SetWorkerDeploymentRampingVersion => "SetWorkerDeploymentRampingVersion",
+            Action::ListWorkerDeployments => "ListWorkerDeployments",
+            Action::CreateWorkerDeployment => "CreateWorkerDeployment",
+            Action::CreateWorkerDeploymentVersion => "CreateWorkerDeploymentVersion",
+            Action::UpdateWorkerDeploymentVersionComputeConfig => {
+                "UpdateWorkerDeploymentVersionComputeConfig"
+            }
+            Action::ValidateWorkerDeploymentVersionComputeConfig => {
+                "ValidateWorkerDeploymentVersionComputeConfig"
+            }
+            Action::UpdateWorkerDeploymentVersionMetadata => {
+                "UpdateWorkerDeploymentVersionMetadata"
+            }
+            Action::SetWorkerDeploymentManager => "SetWorkerDeploymentManager",
+            Action::UpdateTaskQueueConfig => "UpdateTaskQueueConfig",
         };
         let service = if matches!(
             self,
@@ -473,6 +598,9 @@ impl Action {
                 }
                 "StartWorkflowExecution" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution"
+                }
+                "ExecuteMultiOperation" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation"
                 }
                 "SignalWorkflowExecution" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution"
@@ -596,6 +724,9 @@ impl Action {
                 "PollWorkflowExecutionUpdate" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionUpdate"
                 }
+                "PollWorkflowExecutionTimeSkipping" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionTimeSkipping"
+                }
                 "UpdateWorkflowExecutionOptions" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecutionOptions"
                 }
@@ -672,15 +803,76 @@ impl Action {
                 "DeleteActivityExecution" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/DeleteActivityExecution"
                 }
+                "CreateSchedule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CreateSchedule"
+                }
+                "DescribeSchedule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeSchedule"
+                }
+                "UpdateSchedule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateSchedule"
+                }
+                "PatchSchedule" => "/temporal.api.workflowservice.v1.WorkflowService/PatchSchedule",
+                "ListScheduleMatchingTimes" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListScheduleMatchingTimes"
+                }
+                "DeleteSchedule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteSchedule"
+                }
+                "ListSchedules" => "/temporal.api.workflowservice.v1.WorkflowService/ListSchedules",
+                "CountSchedules" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CountSchedules"
+                }
+                "DescribeWorkerDeploymentVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkerDeploymentVersion"
+                }
+                "SetWorkerDeploymentCurrentVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentCurrentVersion"
+                }
+                "DescribeWorkerDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkerDeployment"
+                }
+                "DeleteWorkerDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeployment"
+                }
+                "DeleteWorkerDeploymentVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeploymentVersion"
+                }
+                "SetWorkerDeploymentRampingVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentRampingVersion"
+                }
+                "ListWorkerDeployments" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListWorkerDeployments"
+                }
+                "CreateWorkerDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CreateWorkerDeployment"
+                }
+                "CreateWorkerDeploymentVersion" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CreateWorkerDeploymentVersion"
+                }
+                "UpdateWorkerDeploymentVersionComputeConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerDeploymentVersionComputeConfig"
+                }
+                "ValidateWorkerDeploymentVersionComputeConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ValidateWorkerDeploymentVersionComputeConfig"
+                }
+                "UpdateWorkerDeploymentVersionMetadata" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerDeploymentVersionMetadata"
+                }
+                "SetWorkerDeploymentManager" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentManager"
+                }
+                "UpdateTaskQueueConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateTaskQueueConfig"
+                }
                 _ => unreachable!("workflow action must have a workflow method"),
             },
         }
     }
 
-    /// The namespace states that accept this call. A call that starts new work
-    /// needs a registered namespace; every other call that reaches the state
-    /// check also accepts a deprecated one, `UpdateNamespace` included
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 359-379 @ v1.31.0`).
+    /// Only the two explicit start methods require a registered namespace.
+    /// `ExecuteMultiOperation` accepts a deprecated one even when it starts a run
+    /// (`common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
     /// The Nexus HTTP dispatch checks the state itself, after it authorizes.
     #[must_use]
     pub const fn allowed_namespace_states(self) -> &'static [NamespaceState] {
@@ -692,7 +884,8 @@ impl Action {
         }
     }
 
-    /// Authorization metadata verified against `common/api/metadata.go @ v1.31.0`.
+    /// Authorization metadata from `common/api/metadata.go:126,148-149 @ v1.32.0`
+    /// for Update-with-Start, the time-skipping poll and batch start.
     pub const fn classification(self) -> CallClassification {
         let (scope, access) = match self {
             Action::HealthRead
@@ -718,6 +911,7 @@ impl Action {
             | Action::CountActivityExecutions
             | Action::QueryWorkflow
             | Action::PollWorkflowExecutionUpdate
+            | Action::PollWorkflowExecutionTimeSkipping
             | Action::DescribeNamespace
             | Action::DescribeTaskQueue
             | Action::ListTaskQueuePartitions
@@ -729,7 +923,15 @@ impl Action {
             | Action::ListWorkers
             | Action::CountWorkers
             | Action::DescribeActivityExecution
-            | Action::PollActivityExecution => (Scope::Namespace, Access::ReadOnly),
+            | Action::PollActivityExecution
+            | Action::DescribeSchedule
+            | Action::ListScheduleMatchingTimes
+            | Action::ListSchedules
+            | Action::CountSchedules
+            | Action::DescribeWorkerDeploymentVersion
+            | Action::DescribeWorkerDeployment
+            | Action::ValidateWorkerDeploymentVersionComputeConfig
+            | Action::ListWorkerDeployments => (Scope::Namespace, Access::ReadOnly),
             Action::RegisterNamespace
             | Action::UpdateNamespace
             | Action::DeprecateNamespace
@@ -737,6 +939,7 @@ impl Action {
             | Action::RemoveSearchAttributes
             | Action::DeleteNamespace => (Scope::Namespace, Access::Admin),
             Action::StartWorkflowExecution
+            | Action::ExecuteMultiOperation
             | Action::SignalWorkflowExecution
             | Action::PollWorkflowTaskQueue
             | Action::RespondWorkflowTaskCompleted
@@ -780,7 +983,21 @@ impl Action {
             | Action::StartActivityExecution
             | Action::RequestCancelActivityExecution
             | Action::TerminateActivityExecution
-            | Action::DeleteActivityExecution => (Scope::Namespace, Access::Write),
+            | Action::DeleteActivityExecution
+            | Action::CreateSchedule
+            | Action::UpdateSchedule
+            | Action::PatchSchedule
+            | Action::DeleteSchedule
+            | Action::SetWorkerDeploymentCurrentVersion
+            | Action::SetWorkerDeploymentRampingVersion
+            | Action::SetWorkerDeploymentManager
+            | Action::CreateWorkerDeployment
+            | Action::DeleteWorkerDeployment
+            | Action::CreateWorkerDeploymentVersion
+            | Action::UpdateWorkerDeploymentVersionComputeConfig
+            | Action::DeleteWorkerDeploymentVersion
+            | Action::UpdateWorkerDeploymentVersionMetadata
+            | Action::UpdateTaskQueueConfig => (Scope::Namespace, Access::Write),
         };
         CallClassification { scope, access }
     }
@@ -817,6 +1034,7 @@ impl Action {
             Self::DescribeNamespace => Some(WorkerOperation::DescribeNamespace),
             Self::GetWorkflowExecutionHistory
             | Self::StartWorkflowExecution
+            | Self::ExecuteMultiOperation
             | Self::SignalWorkflowExecution
             | Self::DescribeWorkflowExecution
             | Self::ListWorkflowExecutions
@@ -847,6 +1065,7 @@ impl Action {
             | Self::QueryWorkflow
             | Self::UpdateWorkflowExecution
             | Self::PollWorkflowExecutionUpdate
+            | Self::PollWorkflowExecutionTimeSkipping
             | Self::UpdateWorkflowExecutionOptions
             | Self::ListNamespaces
             | Self::RegisterNamespace
@@ -883,6 +1102,28 @@ impl Action {
             | Self::RequestCancelActivityExecution
             | Self::TerminateActivityExecution
             | Self::DeleteActivityExecution
+            | Self::CreateSchedule
+            | Self::DescribeSchedule
+            | Self::UpdateSchedule
+            | Self::PatchSchedule
+            | Self::ListScheduleMatchingTimes
+            | Self::DeleteSchedule
+            | Self::ListSchedules
+            | Self::CountSchedules
+            | Self::DescribeWorkerDeploymentVersion
+            | Self::SetWorkerDeploymentCurrentVersion
+            | Self::DescribeWorkerDeployment
+            | Self::DeleteWorkerDeployment
+            | Self::DeleteWorkerDeploymentVersion
+            | Self::SetWorkerDeploymentRampingVersion
+            | Self::ListWorkerDeployments
+            | Self::CreateWorkerDeployment
+            | Self::CreateWorkerDeploymentVersion
+            | Self::UpdateWorkerDeploymentVersionComputeConfig
+            | Self::ValidateWorkerDeploymentVersionComputeConfig
+            | Self::UpdateWorkerDeploymentVersionMetadata
+            | Self::SetWorkerDeploymentManager
+            | Self::UpdateTaskQueueConfig
             | Self::DescribeMutableState
             | Self::HealthRead => None,
         }
@@ -1362,11 +1603,8 @@ impl EdgeInterceptors {
         .map(|(context, ())| context)
     }
 
-    /// [`Self::begin`] for a call that is authorized as `action` but whose own
-    /// API accepts `allowed` namespace states. `ExecuteMultiOperation` is
-    /// authorized as its start leg, yet v1.31.0 names only the two start calls
-    /// as registered-only, so the composition accepts a deprecated namespace
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
+    /// Like [`Self::begin`] with an explicit set of allowed namespace states.
+    /// Prefer the method's own states when admitting a public RPC.
     pub async fn begin_accepting_states(
         &self,
         headers: &HeaderMap,
@@ -1486,7 +1724,8 @@ impl EdgeInterceptors {
         };
 
         // Keep lookup behind authorization so denied callers cannot probe
-        // namespace existence (service/frontend/fx.go:297-305 @ v1.32.0).
+        // namespace existence (`service/frontend/fx.go:297-305` and
+        // `common/authorization/interceptor.go:160-184,322-329 @ v1.32.0`).
         let authorization = match worker {
             Some(worker) => {
                 self.authenticator
@@ -2077,6 +2316,136 @@ mod tests {
                 access: Access::Admin,
             }
         );
+    }
+
+    /// `common/api/metadata.go:126,133-140,148-149,167-179,189 @ v1.32.0`.
+    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 25] = [
+        (
+            Action::ExecuteMultiOperation,
+            "ExecuteMultiOperation",
+            Access::Write,
+        ),
+        (
+            Action::StartBatchOperation,
+            "StartBatchOperation",
+            Access::Write,
+        ),
+        (
+            Action::PollWorkflowExecutionTimeSkipping,
+            "PollWorkflowExecutionTimeSkipping",
+            Access::ReadOnly,
+        ),
+        (Action::CreateSchedule, "CreateSchedule", Access::Write),
+        (
+            Action::DescribeSchedule,
+            "DescribeSchedule",
+            Access::ReadOnly,
+        ),
+        (Action::UpdateSchedule, "UpdateSchedule", Access::Write),
+        (Action::PatchSchedule, "PatchSchedule", Access::Write),
+        (
+            Action::ListScheduleMatchingTimes,
+            "ListScheduleMatchingTimes",
+            Access::ReadOnly,
+        ),
+        (Action::DeleteSchedule, "DeleteSchedule", Access::Write),
+        (Action::ListSchedules, "ListSchedules", Access::ReadOnly),
+        (Action::CountSchedules, "CountSchedules", Access::ReadOnly),
+        (
+            Action::DescribeWorkerDeploymentVersion,
+            "DescribeWorkerDeploymentVersion",
+            Access::ReadOnly,
+        ),
+        (
+            Action::SetWorkerDeploymentCurrentVersion,
+            "SetWorkerDeploymentCurrentVersion",
+            Access::Write,
+        ),
+        (
+            Action::DescribeWorkerDeployment,
+            "DescribeWorkerDeployment",
+            Access::ReadOnly,
+        ),
+        (
+            Action::DeleteWorkerDeployment,
+            "DeleteWorkerDeployment",
+            Access::Write,
+        ),
+        (
+            Action::DeleteWorkerDeploymentVersion,
+            "DeleteWorkerDeploymentVersion",
+            Access::Write,
+        ),
+        (
+            Action::SetWorkerDeploymentRampingVersion,
+            "SetWorkerDeploymentRampingVersion",
+            Access::Write,
+        ),
+        (
+            Action::ListWorkerDeployments,
+            "ListWorkerDeployments",
+            Access::ReadOnly,
+        ),
+        (
+            Action::CreateWorkerDeployment,
+            "CreateWorkerDeployment",
+            Access::Write,
+        ),
+        (
+            Action::CreateWorkerDeploymentVersion,
+            "CreateWorkerDeploymentVersion",
+            Access::Write,
+        ),
+        (
+            Action::UpdateWorkerDeploymentVersionComputeConfig,
+            "UpdateWorkerDeploymentVersionComputeConfig",
+            Access::Write,
+        ),
+        (
+            Action::ValidateWorkerDeploymentVersionComputeConfig,
+            "ValidateWorkerDeploymentVersionComputeConfig",
+            Access::ReadOnly,
+        ),
+        (
+            Action::UpdateWorkerDeploymentVersionMetadata,
+            "UpdateWorkerDeploymentVersionMetadata",
+            Access::Write,
+        ),
+        (
+            Action::SetWorkerDeploymentManager,
+            "SetWorkerDeploymentManager",
+            Access::Write,
+        ),
+        (
+            Action::UpdateTaskQueueConfig,
+            "UpdateTaskQueueConfig",
+            Access::Write,
+        ),
+    ];
+
+    #[test]
+    fn namespace_store_actions_carry_their_own_upstream_names() {
+        for (action, method, access) in NAMESPACE_STORE_ACTIONS {
+            assert_eq!(
+                action.api_name(),
+                format!("/temporal.api.workflowservice.v1.WorkflowService/{method}"),
+                "{action:?}"
+            );
+            assert_eq!(
+                action.classification(),
+                CallClassification {
+                    scope: Scope::Namespace,
+                    access,
+                },
+                "{action:?}"
+            );
+            assert_eq!(action.worker_operation(), None, "{action:?}");
+            assert_eq!(
+                action.allowed_namespace_states(),
+                NAMESPACE_STATES_DEFAULT,
+                "{action:?}"
+            );
+        }
     }
 
     #[test]
@@ -2691,12 +3060,11 @@ mod tests {
             "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
         );
 
-        // A call authorized as a start may carry its own API's states.
-        edge.begin_accepting_states(
+        edge.begin(
             &HeaderMap::new(),
             Some("deprecated"),
-            Action::StartWorkflowExecution,
-            NAMESPACE_STATES_DEFAULT,
+            Action::ExecuteMultiOperation,
+            false,
         )
         .await
         .expect("the composition accepts a deprecated namespace");

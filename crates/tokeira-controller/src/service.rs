@@ -7,10 +7,8 @@
 
 use std::sync::Arc;
 
-use tokeira_observability::{ControllerCasOutcomeLabel, OutcomeLabel};
-use tokeira_storage::{
-    BudgetAllocationResult, ControlRepository, GenerationAdvanceResult, LeaseRepository,
-};
+use tokeira_observability::ControllerCasOutcomeLabel;
+use tokeira_storage::{ControlRepository, GenerationAdvanceResult, LeaseRepository};
 use tokeira_types::{IncarnationId, PlacementConfig, RoutingSnapshot};
 use tonic::Status;
 
@@ -19,13 +17,16 @@ use crate::{
     membership::{ControllerDirective, NodeDrainState},
     metrics,
     placement::{
-        ConnectionBudgetDirective, DesiredPlacementDirective, compute_connection_budget,
-        compute_desired_placement, compute_routing_snapshot, empty_previous_snapshot,
+        DesiredPlacementDirective, compute_desired_placement, compute_routing_snapshot,
+        empty_previous_snapshot,
     },
 };
 
 /// Shared controller state used by the served Connect/gRPC implementation and
-/// its periodic placement and budget loops.
+/// its periodic placement loop.
+///
+/// The controller budgets no DSQL connections: the engine manages them itself,
+/// so no connection-budget directive is ever queued on a membership stream.
 #[derive(Clone)]
 pub struct PlacementControllerState {
     pub config: ControllerConfig,
@@ -95,52 +96,6 @@ impl PlacementControllerState {
         }
     }
 
-    pub async fn allocate_connection_budgets(
-        &self,
-        allocator_id: IncarnationId,
-    ) -> Result<Vec<(IncarnationId, ConnectionBudgetDirective)>, Status> {
-        let version = match self.generation.current_budget_version().await {
-            Ok(version) => version,
-            Err(err) => {
-                metrics::record_budget_allocation(OutcomeLabel::Error);
-                return Err(Status::internal(err.to_string()));
-            }
-        };
-        let allocation = match self
-            .generation
-            .allocate_budget(
-                version,
-                allocator_id,
-                self.config.dsql_connection_rate_budget,
-                self.config.dsql_connection_capacity_budget,
-            )
-            .await
-        {
-            Ok(allocation) => allocation,
-            Err(err) => {
-                metrics::record_budget_allocation(OutcomeLabel::Error);
-                return Err(Status::internal(err.to_string()));
-            }
-        };
-        match allocation {
-            BudgetAllocationResult::Allocated { .. } => {
-                metrics::record_budget_allocation(OutcomeLabel::Success);
-                let nodes = self.membership.read().await.active_node_ids_sorted();
-                Ok(compute_connection_budget(
-                    self.config.dsql_connection_rate_budget,
-                    self.config.dsql_connection_capacity_budget,
-                    &nodes,
-                    self.config.budget_directive_validity,
-                    self.config.dsql_connection_capacity_budget as u32,
-                ))
-            }
-            BudgetAllocationResult::Conflict { .. } => {
-                metrics::record_budget_allocation(OutcomeLabel::Conflict);
-                Ok(Vec::new())
-            }
-        }
-    }
-
     /// Compute desired placement from durable lease truth and publish one
     /// directive to every connected active runtime.
     ///
@@ -167,37 +122,16 @@ impl PlacementControllerState {
         Ok(send_directives(outbound).await)
     }
 
-    /// Allocate the cluster-wide connection budget through the controller CAS
-    /// and publish the resulting per-node shares to live runtime streams.
-    pub async fn allocate_and_publish_connection_budgets(
-        &self,
-        allocator_id: IncarnationId,
-    ) -> Result<usize, Status> {
-        let budgets = self.allocate_connection_budgets(allocator_id).await?;
-        let outbound = {
-            let membership = self.membership.read().await;
-            budgets
-                .into_iter()
-                .filter_map(|(node_id, directive)| {
-                    membership
-                        .directive_sender(node_id)
-                        .map(|sender| (sender, ControllerDirective::ConnectionBudget(directive)))
-                })
-                .collect::<Vec<_>>()
-        };
-        Ok(send_directives(outbound).await)
-    }
-
-    /// Queue the required placement and connection-budget baseline for a newly
-    /// registered runtime before its response stream is returned.
+    /// Queue the required placement baseline for a newly registered runtime
+    /// before its response stream is returned.
     ///
     /// A node the coordinator already holds under drain gets the drain again
     /// instead of a baseline: drain is level-triggered, so an incarnation that
-    /// reopens its stream mid-drain must neither acquire bundles nor be counted
-    /// in budget allocation. Registration reset its membership state to
-    /// `Active`; it is put back to `Draining` here. The placement loop may run
-    /// in the short window between the two, which is benign: any acquire it
-    /// sends is undone by the drain that follows on the same stream.
+    /// reopens its stream mid-drain must not acquire bundles. Registration
+    /// reset its membership state to `Active`; it is put back to `Draining`
+    /// here. The placement loop may run in the short window between the two,
+    /// which is benign: any acquire it sends is undone by the drain that
+    /// follows on the same stream.
     pub(crate) async fn publish_initial_directives(
         &self,
         node_id: IncarnationId,
@@ -230,26 +164,10 @@ impl PlacementControllerState {
                 .unwrap_or_else(empty_desired_placement);
             (sender, desired)
         };
-        let budget = self
-            .allocate_connection_budgets(node_id)
-            .await?
-            .into_iter()
-            .find_map(|(candidate, budget)| (candidate == node_id).then_some(budget))
-            .ok_or_else(|| {
-                Status::aborted(
-                    "connection-budget allocation lost its CAS; retry the membership stream",
-                )
-            })?;
-
         sender
             .send(ControllerDirective::DesiredPlacement(desired))
             .await
-            .map_err(|_| Status::internal("membership directive stream closed"))?;
-        sender
-            .send(ControllerDirective::ConnectionBudget(budget))
-            .await
-            .map_err(|_| Status::internal("membership directive stream closed"))?;
-        Ok(())
+            .map_err(|_| Status::internal("membership directive stream closed"))
     }
 
     /// Mark a node draining and deliver the drain directive on its membership
@@ -348,7 +266,6 @@ fn empty_desired_placement() -> DesiredPlacementDirective {
 mod tests {
     use std::sync::Arc;
 
-    use time::OffsetDateTime;
     use tokeira_storage::{ControlRepository, InMemoryStore, LeaseRepository};
     use tokeira_types::ShardId;
 
@@ -362,8 +279,6 @@ mod tests {
                 bundle_count: 4,
                 partition_count: 16,
                 shard_count: 4,
-                dsql_connection_rate_budget: 10.0,
-                dsql_connection_capacity_budget: 11,
                 ..ControllerConfig::default()
             },
             Arc::clone(&store) as Arc<dyn LeaseRepository>,
@@ -418,7 +333,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_open_queues_placement_then_budget() {
+    async fn stream_open_queues_placement_and_no_connection_budget() {
         let state = state();
         let node_id = IncarnationId::new();
         let mut rx = register_with_directives(&state, node_id).await;
@@ -432,43 +347,8 @@ mod tests {
             desired.acquire_bundles,
             vec![ShardId(0), ShardId(1), ShardId(2), ShardId(3)]
         );
-        let ControllerDirective::ConnectionBudget(budget) = rx.recv().await.unwrap() else {
-            panic!("budget must be the second stream directive");
-        };
-        assert_eq!(budget.rate_per_second, 10.0);
-        assert_eq!(budget.capacity, 11);
-    }
-
-    #[tokio::test]
-    async fn connection_budget_allocation_uses_cas_and_sorted_nodes() {
-        let state = state();
-        let node_a = IncarnationId::new();
-        let node_b = IncarnationId::new();
-        {
-            let mut membership = state.membership.write().await;
-            for node_id in [node_b, node_a] {
-                membership.register_node(
-                    crate::RuntimeRegistration {
-                        node_id,
-                        host: "127.0.0.1".to_owned(),
-                        port: 7000,
-                        zone: None,
-                        version: "v".to_owned(),
-                        build_id: "b".to_owned(),
-                    },
-                    RuntimeHeartbeat::empty(),
-                    None,
-                );
-            }
-        }
-
-        let budgets = state.allocate_connection_budgets(node_a).await.unwrap();
-
-        assert_eq!(budgets.len(), 2);
-        assert_eq!(budgets[0].1.rate_per_second, 5.0);
-        assert_eq!(budgets[0].1.capacity, 6);
-        assert_eq!(budgets[1].1.capacity, 5);
-        assert!(budgets[0].1.valid_until > OffsetDateTime::now_utc());
+        // The baseline is placement alone.
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -485,16 +365,9 @@ mod tests {
             Some(NodeDrainState::Draining)
         );
         assert_eq!(state.publish_desired_placements().await.unwrap(), 0);
-        assert_eq!(
-            state
-                .allocate_and_publish_connection_budgets(node_id)
-                .await
-                .unwrap(),
-            0
-        );
 
         // A stream reopened by the draining incarnation gets the drain again,
-        // never a placement or budget baseline.
+        // never a placement baseline.
         let mut reopened = register_with_directives(&state, node_id).await;
         state.publish_initial_directives(node_id).await.unwrap();
         assert_eq!(reopened.recv().await, Some(ControllerDirective::Drain));
@@ -502,7 +375,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn periodic_loops_publish_fresh_placement_and_budgets() {
+    async fn placement_loop_publishes_fresh_placement() {
         let state = state();
         let node_id = IncarnationId::new();
         let mut rx = register_with_directives(&state, node_id).await;
@@ -511,18 +384,6 @@ mod tests {
         assert!(matches!(
             rx.recv().await,
             Some(ControllerDirective::DesiredPlacement(_))
-        ));
-
-        assert_eq!(
-            state
-                .allocate_and_publish_connection_budgets(node_id)
-                .await
-                .unwrap(),
-            1
-        );
-        assert!(matches!(
-            rx.recv().await,
-            Some(ControllerDirective::ConnectionBudget(_))
         ));
     }
 }

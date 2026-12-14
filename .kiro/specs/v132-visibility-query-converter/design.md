@@ -2,15 +2,12 @@
 
 ## Overview
 
-Tokeira replaces its substring-splitting visibility filter with a small SQL-subset
-parser whose accepted language, field resolution, value typing and refusal texts follow
-Temporal `1.32.0`'s default (unified) query converter
-(`common/persistence/visibility/store/query/converter.go @ v1.32.0`). The parser
-produces the `FilterExpr` tree and `GroupByField` the projection already evaluates, so
-the DSQL and in-memory stores keep their evaluation code. `GROUP BY` moves from the
-edge into the same parser. `TemporalNamespaceDivision` becomes, on the public workflow
-endpoints, the stored attribute a start request sets, with the default
-`TemporalNamespaceDivision IS NULL` condition `1.32.0` adds.
+Tokeira parses the whole visibility query in the projection. The converter
+returns a filter and an optional grouping field. For example, a workflow count
+with `GROUP BY TemporalNamespaceDivision` includes all divisions. Without a
+reference to that field the filter includes `TemporalNamespaceDivision IS NULL`,
+as in Temporal's default converter
+(`common/persistence/visibility/store/query/converter.go:196-232,292-303,507-509 @ v1.32.0`).
 
 The change is a read-path change in `crates/tokeira-projection` with a thin edge
 follow-through. It adds no crate, no dependency, no configuration option, no kernel
@@ -25,10 +22,10 @@ code, no history event and no storage migration.
 - `chasm-extension-visibility` owns the embedder `ComponentQuery`; it keeps its
   `archetype` and division reading (requirements, Requirement 9).
 - `api-conformance-visibility-legacy` owns the legacy open/closed/scan translations in
-  `crates/tokeira-edge/src/grpc/translate.rs:3972-4135`; their output strings now pass
-  through this parser.
+  `crates/tokeira-edge/src/grpc/translate.rs`. Their output strings pass through
+  this parser.
 - `v132-lifecycle-fidelity` owns `compile_schedule_filter`
-  (`crates/tokeira-projection/src/filter.rs:178`). This design does not touch it.
+  (`crates/tokeira-projection/src/filter.rs:378`). It parses schedule filters separately.
 
 ### Non-goals
 
@@ -48,7 +45,7 @@ code, no history event and no storage migration.
 | `1.32.0` mechanism | Tokeira mechanism | Effect on the query |
 |---|---|---|
 | Temporal parses MySQL syntax before converting expressions (`common/persistence/visibility/store/query/converter.go:238-254,326-354 @ v1.32.0`). | One recursive-descent parser builds the expression tree used by the converter. | Both stores use the same grammar and field validation. |
-| Store columns per search attribute in `executions_visibility`; a missing value is SQL `NULL`. | One attribute-value table per type joined by `attr_id` (`projection-visibility`); a missing value is the absence of a row. | Today absence acts as `NULL` only for a single positive comparison and scalar `!=`; both stores negate a two-valued match for `NOT` and `NOT STARTS_WITH`, and treat `KeywordList`/`Text` `!=` as "no matching value", so they return runs with no value (requirements, "Current Tokeira behaviour"). This design moves both stores to SQL's three-valued logic (Property 8). |
+| A missing search attribute is SQL `NULL` in `executions_visibility`. | A missing attribute has no cell for the current run version. | Both stores preserve SQL's three-valued logic. For example, `NOT (CustomKeywordField = 'x')` excludes a run with no value for the field. |
 | Temporal supplies a default division only when the query omits it (`common/persistence/visibility/store/query/converter.go:201-232,507-509 @ v1.32.0`). | Tokeira applies the endpoint's archetype after conversion in `query_service.rs`. | A division predicate can narrow the result. It cannot make an activity appear in a workflow response or a workflow in an activity response. |
 | `GROUP BY` is part of the converted query; the SQL list statement ignores it (`postgresql/query_converter.go:127-181`). | Same: the parser returns the group field; list ignores it, count uses it. | Direct match. |
 
@@ -62,10 +59,9 @@ History is authority (`AGENTS.md` §3): nothing here writes; the converter reads
 projection rows that are derived from committed transitions. The kernel is untouched
 (`AGENTS.md` §2). Storage: no migration and no schema change; the design reads the
 predefined `TemporalNamespaceDivision` attribute rows the projection already writes for
-start-time search attributes (`crates/tokeira-projection/src/system_attrs.rs:162-165`
-registers it as a predefined `Keyword`). Task 1.1 verifies those rows exist; if a start's
-division is not stored today, the work stops and is reported, because storing it would
-be a storage change outside this spec.
+start-time search attributes. The test `a_start_requests_division_is_stored_and_queryable`
+in `crates/tokeira-projection/src/filter/query/tests.rs` checks the predefined
+`Keyword` and the results of equality and `IS NULL` queries.
 
 ### Flow
 
@@ -73,7 +69,7 @@ be a storage change outside this spec.
 flowchart LR
   E[edge translate.rs<br/>query string as received] --> Q[query_service.rs<br/>list / count / activities]
   Q --> P[query_parser.rs<br/>tokens → syntax tree<br/>refusal texts]
-  P --> R[filter.rs<br/>resolve fields per QuerySurface<br/>type values · division rule]
+  P --> R[filter/query.rs<br/>resolve fields per QuerySurface<br/>type values · division rule]
   R --> C[CompiledQuery<br/>CompiledFilter + GroupByField]
   C --> S[(VisibilityStore<br/>DSQL / memory)]
   CQ[component_query.rs] --> P
@@ -114,9 +110,9 @@ only: no registry, no types.
 The parser's private types (`Token`, the syntax-tree enum) are local to the module and
 are not part of any interface.
 
-### 2. Compiler — `crates/tokeira-projection/src/filter.rs`
+### 2. Compiler — `crates/tokeira-projection/src/filter/query.rs`
 
-`compile_filter` becomes:
+The endpoint supplies the query surface.
 
 ```rust
 pub async fn compile_query<S: VisibilityStore + ?Sized>(
@@ -124,17 +120,15 @@ pub async fn compile_query<S: VisibilityStore + ?Sized>(
     namespace_id: NamespaceId,
     store: &S,
     surface: QuerySurface,
-) -> Result<CompiledQuery, CompileError>;
+) -> Result<CompiledQuery>;
 
 pub enum QuerySurface { Workflow, Activity(ArchetypeId), Component }
 
 pub struct CompiledQuery { pub filter: CompiledFilter, pub group_by: Option<GroupByField> }
 ```
 
-`QuerySurface` and `CompiledQuery` are the only new named types on the interface.
-`CompileError` is the existing split between `InvalidVisibilityQuery` (a refusal) and
-`AttributeLookupError` (the registry was unreachable, surfaced as `UNAVAILABLE`, never as
-a refusal; `filter.rs:21-24`).
+The public query service maps `QueryRefusal` to `InvalidVisibilityQuery` and
+passes registry errors through unchanged (`query_service.rs:41-52`).
 
 Steps, in the order requirements Requirement 1.5 fixes:
 
@@ -148,11 +142,10 @@ Steps, in the order requirements Requirement 1.5 fixes:
 4. Resolution follows `ResolveSearchAttributeAlias` (`resolve.go:13-85 @ v1.32.0`):
    registered custom name (when `is_banned_predefined_search_attribute` and the reserved
    names do not exclude it); on `QuerySurface::Activity`, the archetype's aliases
-   (`ActivityId` → business id, `ActivityType` → type column) from the archetype's
-   registered visibility mapper rather than the global `match` at `filter.rs:373,384`;
+   (`ActivityId` → business id, `ActivityType` → type column) in `activity_alias`;
    the system and predefined names; `ScheduleId`/`TemporalScheduleId` → `WorkflowId`;
    the `Temporal` prefix toggled. The `archetype` name and the
-   `TemporalNamespaceDivision` → archetype-column mapping (`filter.rs:340-350,364`)
+   `TemporalNamespaceDivision` → archetype-column mapping in `resolve_field`
    apply only on `QuerySurface::Component`.
 5. Values follow `validateValueType` (`converter.go:650-721 @ v1.32.0`) with the two
    field-specific readers: `ExecutionStatus` accepts the short name, the full enum name,
@@ -177,20 +170,19 @@ Steps, in the order requirements Requirement 1.5 fixes:
 
 ### 3. Query service — `crates/tokeira-projection/src/query_service.rs`
 
-- `list_workflows`, `count_workflows`, `list_activities`, `count_activities` call
-  `compile_query` with their surface and take `group_by` from the result;
-  `parse_group_by` (`query_service.rs:249-287`) is deleted.
-- List and Scan ignore `group_by` after it validated (requirements Requirement 6.8).
+- The workflow and activity endpoints call `compile_public_query` with their
+  surface. Counts use the validated `group_by` field. List and Scan use only
+  the filter.
 - The default division condition has a DSQL cost. It compiles to
   `NOT EXISTS (SELECT 1 FROM execution_visibility_attr_cell idx WHERE <same run and
   version> AND idx.attr_id = <division>)` (`compile_is_null`,
-  `crates/tokeira-projection/src/dsql_store.rs:1464-1477`), one primary-key probe per
+  `crates/tokeira-projection/src/dsql_store.rs:1550-1563`), one primary-key probe per
   candidate run unless the planner turns it into an anti-join over the division's few
   cells (`idx_execution_visibility_attr_cell_lookup` leads with `namespace_id, attr_id`,
   `crates/tokeira-storage/migrations/V089__idx_execution_visibility_attr_cell_lookup.sql`).
-  It also makes every workflow-surface filter non-empty, so the unfiltered
-  `GROUP BY ExecutionStatus` rollup arm (`query_service.rs:94-102`) no longer matches
-  and that count would fall back to a scan of every run in the namespace.
+  The default condition makes the filter non-empty even for
+  `GROUP BY ExecutionStatus` alone. The query service passes that filter to
+  the store so it can account for divided runs (`query_service.rs:71-93`).
 - The compiler derives the division's attribute id rather than reading the
   registry. DSQL attribute ids are a hash of the namespace and the name
   (`deterministic_attr_id`, `crates/tokeira-projection/src/dsql_store.rs`), and
@@ -198,22 +190,18 @@ Steps, in the order requirements Requirement 1.5 fixes:
   namespace that never registered the division has no cell with that id, so the
   condition excludes nothing. A registry read would add a round trip to every
   workflow-surface list and count.
-- The workflow surface keeps that rollup answer without a storage change: the rollup
-  count for each status minus a grouped count of the runs that have a division, read
-  through the division attribute's lookup index. The difference counts exactly the
-  runs the rollup counts that have no division.
-  Making the rollup itself skip divided runs would change what the rollup stores and is
-  out of scope.
+- For each status, DSQL subtracts the count of runs with a division from the
+  rollup total. The two counts share a snapshot because `default_status_sql`
+  reads both in one statement (`dsql_store.rs:2174-2214`). Only cells for
+  the current run version contribute to the subtraction.
   On DSQL with 8,000 runs and three keyword attributes per run, adding the
   condition costs 2–4% on a list and 9–12% on a count. The status count also
   subtracts runs with a division from each status total. Its extra cost grows
   from 21% with no divided runs to 73% with 80. The full rule stands.
-- The `WorkflowType` and `TaskQueue` rollup arms (`query_service.rs:103-120,189-198`)
-  become unreachable from the public endpoints, because the converter refuses those
-  `GROUP BY` fields.
-- `InvalidVisibilityQuery`'s `Display` becomes `invalid query: {0}`, so the edge's
-  existing `BadRequest` mapping (`crates/tokeira-edge/src/errors.rs:598-602`) emits the
-  full refusal unchanged.
+- The converter rejects `GROUP BY WorkflowType` and `GROUP BY TaskQueue`
+  before the store reads any counts.
+- `InvalidVisibilityQuery` displays `invalid query: {0}`. The edge's `BadRequest`
+  mapping (`crates/tokeira-edge/src/errors.rs:606-608`) preserves that text.
 
 ### 4. Grouped counts — `crates/tokeira-projection/src/dsql_store.rs`, `memory.rs`
 
@@ -230,19 +218,16 @@ Steps, in the order requirements Requirement 1.5 fixes:
 ### 5. Edge — `crates/tokeira-edge/src/grpc/translate.rs`
 
 - `count_request_to_edge` and `count_activity_request_to_edge` pass the query string
-  unchanged; `split_count_group_by` (`translate.rs:4149-4180`) is deleted, and the
-  `group_by` field leaves `CountWorkflowExecutionsRequest` and
-  `CountActivityExecutionsRequest` in `crates/tokeira-projection/src/visibility_api.rs`.
-- `count_response_to_proto` (`translate.rs:4992-5009`) already encodes each group value
-  as a Keyword payload; unchanged.
+  intact, including any `GROUP BY` clause (`translate.rs:4236-4243,4261-4268`).
+- `count_response_to_proto` (`translate.rs:5077-5094`) encodes each group value
+  as a Keyword payload.
 - The edge stays a thin translator (`crates/tokeira-edge/AGENTS.md`): it parses no query.
 
 ### 6. Component query — `crates/tokeira-projection/src/component_query.rs`
 
-Calls `compile_query(…, QuerySurface::Component)`, ignores `group_by`, and
-keeps mapping a refusal to `ComponentQueryError::InvalidQuery`. Its message gains the
-`invalid query: ` prefix; that surface is Tokeira's own, and its tests assert the
-variant, not the text (`component_query/tests.rs:182`).
+The component query calls `compile_query(…, QuerySurface::Component)` and
+ignores `group_by`. Its tests check both the `ComponentQueryError::InvalidQuery`
+variant and the message including `invalid query: ` (`component_query/tests.rs:180-191`).
 `ExecutionStatus` on this surface is the archetype's own status keyword, so it is
 read as a plain `Keyword` without the workflow-status reader, as the activity
 archetype's status alias is (`chasm/lib/activity/activity.go:81 @ v1.32.0`).
@@ -274,7 +259,10 @@ upgrade restarts; the changelog says so.
 | `TestCountGroupByNamespaceDivision` | Accepted with `count = 10`, including 6 in `""` and 4 in `es-functional-division`. |
 
 `TestAdvancedVisibilitySuite` and `TestAdvancedVisibilitySuiteLegacy` each pass
-both leaves in the [advanced visibility checkpoint](../../../docs/readiness/conformance.md#advanced-visibility-checkpoint).
+both leaves in the [advanced visibility checkpoint](../../../docs/readiness/conformance.md#advanced-visibility-checkpoint)
+and all three [query converter runs](../../../docs/readiness/conformance.md#query-converter-after-the-merge-of-main).
+Both use the same converter. The harness labels the legacy entrypoint's
+`false` override `TOKEIRA_CONFIG_TEST_UNHONOURED`.
 
 ## Correctness Properties
 

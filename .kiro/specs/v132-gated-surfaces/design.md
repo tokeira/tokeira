@@ -54,12 +54,45 @@ which it records as reported. Tokeira serves both.
 
 ### Group A — time skipping
 
-**One refusal seam.** `crates/tokeira-proto/src/conversions/mod.rs` gains one variant,
-`ProtoConversionError::Unimplemented(String)`, mapped to `Status::unimplemented` by
-`proto_conversion_status` (`crates/tokeira-edge/src/grpc/errors.rs:588`). Today every
-translation fault is `INVALID_ARGUMENT`; this is the smallest change that lets a
-translator return `1.32.0`'s `UNIMPLEMENTED` at the right point in its order. The edge
-module gains one function:
+**Admission.** The edge checks the namespace name's byte length before
+authentication. For example, a poll with a 1,001-byte name returns
+`INVALID_ARGUMENT` without calling policy
+(`service/frontend/fx.go:294-305,679-684`, `common/dynamicconfig/constants.go:494-496`,
+`common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0`).
+For names within the limit, the edge authenticates the caller and authorizes
+the full method and request namespace. A denial returns `PERMISSION_DENIED`
+without a namespace read. For an allowed caller, the edge resolves the name
+and checks namespace state before the handler checks the request. For example,
+a poll without an execution in the unknown namespace `missing` returns
+`PERMISSION_DENIED` for a denied caller and `NOT_FOUND` for an allowed caller
+(`service/frontend/fx.go:294-305`, `common/authorization/interceptor.go:160-184,322-329`,
+`common/rpc/interceptor/namespace_validator.go:202-217,315-320 @ v1.32.0`).
+
+`admit_namespace_request` uses `WorkflowService::admit_request` and
+`EdgeInterceptors::begin`. All three methods accept registered and deprecated
+namespaces. The poll requires read access and the other two require write access
+(`common/api/metadata.go:126,148-149`,
+`common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
+The handlers reuse the admitted namespace wherever the frontend needs its ID.
+
+- `PollWorkflowExecutionTimeSkipping` checks the execution and then the gate.
+  The disabled response precedes the fast-forward ID check
+  (`service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`).
+- `ExecuteMultiOperation` checks for exactly `[Start, Update]` before validating
+  both operations. The first operation supplies the routing key. Both operations
+  use the outer call's admitted context, including when a failed update leaves
+  the start's search attributes to check
+  (`common/rpc/interceptor/routing_key_extractor.go:122-149`,
+  `service/frontend/workflow_handler.go:764-783,817-839,857-864 @ v1.32.0`).
+- `StartBatchOperation` runs the start checks in
+  `.kiro/specs/v132-batch-operations-and-workers/requirements.md` before checking
+  for a config in an options update or a post-reset options update. Dispatch
+  uses the admitted caller and namespace even when there is no config
+  (`service/frontend/workflow_handler.go:5745-5798,5828-5849 @ v1.32.0`).
+
+**Shared refusal.** `proto_conversion_status` maps
+`ProtoConversionError::Unimplemented(String)` to `Status::unimplemented`.
+The translators share the following check.
 
 ```rust
 /// `validateAndPopulateTimeSkippingConfig` with the gate off: any config that is
@@ -69,17 +102,14 @@ fn refuse_time_skipping(config: Option<&proto_common::TimeSkippingConfig>)
     -> Result<(), ProtoConversionError>;
 ```
 
-It replaces `time_skipping_requests_behavior` and `reject_behavioral_time_skipping`
-(`translate.rs:395-414`). Call sites:
-
 | Call | Place in order | Tokeira seam |
 |---|---|---|
 | Start | last of the start translator's checks, after links | `translate.rs:1928-1990` (`own` closure) |
-| Update-with-start | the start leg's translation; the multi-operation handler already shapes a leg fault into `MultiOperationExecutionFailure` with the other leg `ABORTED` | `translate.rs:8330-8331`; the status code must be the leg's `UNIMPLEMENTED` |
+| Update-with-start | after admission and the operation list check, during start translation | `multi_operation_request_to_edge_with_identities` preserves the start's `UNIMPLEMENTED` and reports `ABORTED` for an otherwise valid update |
 | Signal-with-start | after the search-attribute, priority and link checks, inside the `after_search_attributes` ordering; no longer deferred to the runtime | `translate.rs:5895-5915` |
 | Options update | after the priority fault, before returning the edge request | `translate.rs:1688-1717` |
 | Reset | a first pass over every post-reset `update_workflow_options` operation, before the existing per-operation loop | `translate.rs:5745-5781` |
-| Batch | in the options and reset arms, after the presence checks and before the reducer's faults | `crates/tokeira-edge/src/translate/batch.rs:143-185` |
+| Batch | after admission and batch validation, before per-target checks | `crates/tokeira-edge/src/translate/batch.rs` preserves the frontend refusal for both options and reset batches |
 
 The runtime's deferred signal-with-start refusal (`own_refusal`) loses its
 time-skipping use. If nothing else feeds it, the field is removed.
@@ -101,12 +131,13 @@ options update meets the same fault, as `1.32.0` does. The test at `request_vali
 `time_skipping_config.*` paths from its "accepted and unused" list and gains a refusal
 case.
 
-**Poll RPC.** The deferred stub at `workflow_service.rs:3715-3722` becomes a handler:
+**Poll RPC.** An admitted poll follows the handler's order even when
+`fast_forward_id` is empty (`service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`).
 
 ```text
-poll_workflow_execution_time_skipping(req):
-    validate_execution(req.workflow_execution)   // translate.rs:2885-2905
-    resolve_namespace_id(req.namespace)          // workflow_service.rs:292
+poll_workflow_execution_time_skipping(headers, req):
+    admit_namespace_request(headers, req.namespace, PollWorkflowExecutionTimeSkipping, true)
+    validate_execution(req.workflow_execution)
     return Status::unimplemented(TIME_SKIPPING_NOT_ENABLED)
 ```
 
@@ -263,17 +294,23 @@ the bridge between the specification and a machine-checkable guarantee.*
 
 *For any* start, signal-with-start, update-with-start, options-update, reset or batch
 request, generated with or without a `time_skipping_config` (empty or populated) and
-with or without one earlier fault from that call's documented order, the answer is
-the earlier fault when there is one. Otherwise it is Time_Skipping_Refusal when a
-config is present, and today's translation when none is.
+with or without one earlier fault from that call's documented order, the earliest
+fault wins. For `ExecuteMultiOperation` and `StartBatchOperation`, a denial under
+the full method name ends the call before a namespace read or handler check.
+For an allowed call, a namespace error precedes the operation list check,
+either operation's fault and batch validation. Batch validation precedes the
+refusal for both options and reset batches. A present config yields
+Time_Skipping_Refusal at its check. An absent config passes that check.
 
 **Validates: Requirements 1.1–1.5, 3.1–3.4**
 
-### Property 2: The poll answers in three steps
+### Property 2: Admission precedes execution and the gate
 
-*For any* `PollWorkflowExecutionTimeSkippingRequest`, the answer is the first
-execution fault if there is one, otherwise the namespace fault if the namespace is
-unknown, otherwise Time_Skipping_Refusal, whatever `fast_forward_id` holds.
+*For any* `PollWorkflowExecutionTimeSkippingRequest` with a namespace name within
+the byte limit and an authenticated caller, policy receives the full poll method
+and request namespace once. Denial yields `PERMISSION_DENIED` with
+no namespace read. For an allowed caller the first namespace fault wins, then
+an execution fault, then Time_Skipping_Refusal, whatever `fast_forward_id` holds.
 
 **Validates: Requirements 2.1–2.3**
 

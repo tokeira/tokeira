@@ -1,6 +1,6 @@
 # Implementation Plan
 
-Admission depends only on the time-skipping handlers. Every task cites the
+Worker config uses the same admission path as the time-skipping poll. Every task cites the
 requirement it implements, and every design property has a required property-based
 test task. Corpus checkpoints run the named suites on
 `tokeira/conformance-v1.32.0` three times against `tokeirad` built with
@@ -122,7 +122,7 @@ test task. Corpus checkpoints run the named suites on
     - Replace the two deferred stubs with the stock refusals. Move their matrix
       entries to this spec.
     - _Requirements: 8.1, 8.2, 8.3_
-    - DONE. Both handlers return the disabled command's name before validation.
+    - DONE. Both handlers return the disabled command's name before command validation.
       The compatibility matrix records these refusals under this spec.
   - [x] 2.6 Ledger and documentation
     - Keep every key of the Contract Policy table as a pinned behavioural constant
@@ -224,6 +224,13 @@ test task. Corpus checkpoints run the named suites on
     - DONE. The edge build, Clippy, documentation, method table tests,
       admission tests and `behavioural_ledger_matches_evidence` pass.
 
+- [x] 5. Admit `FetchWorkerConfig` and `UpdateWorkerConfig` before the disabled
+  command check.
+  - _Requirements: 8.1, 8.2, 8.4, 8.5_
+  - DONE. Both handlers authorize their own method and check the namespace.
+    In-process gRPC and HTTP tests cover overlong names, denied callers,
+    missing namespaces and the disabled command replies.
+
 ## Task Dependency Graph
 
 ```mermaid
@@ -231,4 +238,6 @@ graph TD
     A["1. Time skipping"] --> B["2. Completion pagination, capabilities, worker config"]
     B --> C["3. Event markers and reported causes"]
     A --> D["4. Admit the poll, batch start and Update-with-Start"]
+    B --> E["5. Admit both worker config calls"]
+    D --> E
 ```

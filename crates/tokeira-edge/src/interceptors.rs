@@ -93,6 +93,12 @@ pub enum Action {
     /// Count live workers with the same namespace read access as listing
     /// (common/api/metadata.go:186-187 @ v1.32.0).
     CountWorkers,
+    /// Fetch requires namespace read access even with worker commands disabled
+    /// (common/api/metadata.go:190 @ v1.32.0).
+    FetchWorkerConfig,
+    /// Update requires namespace write access even with worker commands disabled
+    /// (common/api/metadata.go:191 @ v1.32.0).
+    UpdateWorkerConfig,
     PollNexusTaskQueue,
     RespondNexusTaskCompleted,
     RespondNexusTaskFailed,
@@ -214,6 +220,8 @@ impl Action {
         Self::DescribeWorker,
         Self::ListWorkers,
         Self::CountWorkers,
+        Self::FetchWorkerConfig,
+        Self::UpdateWorkerConfig,
         Self::PollNexusTaskQueue,
         Self::RespondNexusTaskCompleted,
         Self::RespondNexusTaskFailed,
@@ -329,6 +337,8 @@ impl Action {
             Action::DescribeWorker => "describe_worker",
             Action::ListWorkers => "list_workers",
             Action::CountWorkers => "count_workers",
+            Action::FetchWorkerConfig => "fetch_worker_config",
+            Action::UpdateWorkerConfig => "update_worker_config",
             Action::PollNexusTaskQueue => "poll_nexus_task_queue",
             Action::RespondNexusTaskCompleted => "respond_nexus_task_completed",
             Action::RespondNexusTaskFailed => "respond_nexus_task_failed",
@@ -467,6 +477,8 @@ impl Action {
             Action::DescribeWorker => "DescribeWorker",
             Action::ListWorkers => "ListWorkers",
             Action::CountWorkers => "CountWorkers",
+            Action::FetchWorkerConfig => "FetchWorkerConfig",
+            Action::UpdateWorkerConfig => "UpdateWorkerConfig",
             Action::PollNexusTaskQueue => "PollNexusTaskQueue",
             Action::RespondNexusTaskCompleted => "RespondNexusTaskCompleted",
             Action::RespondNexusTaskFailed => "RespondNexusTaskFailed",
@@ -690,6 +702,12 @@ impl Action {
                 }
                 "ListWorkers" => "/temporal.api.workflowservice.v1.WorkflowService/ListWorkers",
                 "CountWorkers" => "/temporal.api.workflowservice.v1.WorkflowService/CountWorkers",
+                "FetchWorkerConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/FetchWorkerConfig"
+                }
+                "UpdateWorkerConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerConfig"
+                }
                 "PollNexusTaskQueue" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue"
                 }
@@ -922,6 +940,7 @@ impl Action {
             | Action::DescribeWorker
             | Action::ListWorkers
             | Action::CountWorkers
+            | Action::FetchWorkerConfig
             | Action::DescribeActivityExecution
             | Action::PollActivityExecution
             | Action::DescribeSchedule
@@ -963,6 +982,7 @@ impl Action {
             | Action::WorkflowRulesWrite
             | Action::RecordWorkerHeartbeat
             | Action::ShutdownWorker
+            | Action::UpdateWorkerConfig
             | Action::PollNexusTaskQueue
             | Action::RespondNexusTaskCompleted
             | Action::RespondNexusTaskFailed
@@ -1057,6 +1077,8 @@ impl Action {
             | Self::DescribeWorker
             | Self::ListWorkers
             | Self::CountWorkers
+            | Self::FetchWorkerConfig
+            | Self::UpdateWorkerConfig
             | Self::RecordActivityTaskHeartbeatById
             | Self::TerminateWorkflowExecution
             | Self::RequestCancelWorkflowExecution
@@ -2318,8 +2340,18 @@ mod tests {
         );
     }
 
-    /// `common/api/metadata.go:126,133-140,148-149,167-179,189 @ v1.32.0`.
-    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 25] = [
+    /// `common/api/metadata.go:126,133-140,148-149,167-179,189-191 @ v1.32.0`.
+    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 27] = [
+        (
+            Action::FetchWorkerConfig,
+            "FetchWorkerConfig",
+            Access::ReadOnly,
+        ),
+        (
+            Action::UpdateWorkerConfig,
+            "UpdateWorkerConfig",
+            Access::Write,
+        ),
         (
             Action::ExecuteMultiOperation,
             "ExecuteMultiOperation",

@@ -181,12 +181,25 @@ are available. Worker commands and completion pagination are disabled
 `common/dynamicconfig/constants.go:387-401,983-987,1808-1813,1821-1826,3622-3626 @ v1.32.0`).
 `crates/tokeira-edge/tests/capability_policy.rs` pins these answers.
 
-**Worker config.** Worker commands are disabled. For example, an empty
-`FetchWorkerConfig` returns `UNIMPLEMENTED` with
-`FetchWorkerConfig command is not enabled.` before validation. The update
-refusal names `UpdateWorkerConfig` instead. The compatibility matrix records
-these refusals under this spec
-(`service/frontend/workflow_handler.go:7491-7503 @ v1.32.0`).
+**Worker config.** Both calls pass namespace admission before the disabled
+command check. For example, an update in the unknown namespace `missing`
+returns `PERMISSION_DENIED` to a denied caller and `NOT_FOUND` to an allowed
+caller. The gRPC handlers use `admit_namespace_request` to check the name's
+byte length, authenticate, authorize the method once and check namespace
+state. `FetchWorkerConfig` requires namespace read access and
+`UpdateWorkerConfig` requires write access. Both accept registered and
+deprecated namespaces (`service/frontend/fx.go:294-305`,
+`common/api/metadata.go:190-191`,
+`common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
+Both HTTP POST bindings for each call reach the same handlers
+(`proto/upstream/temporal/api/workflowservice/v1/service.proto:1598-1606,1616-1624`,
+`service/frontend/http_api_server.go:397-399,440-447 @ v1.32.0`).
+
+An admitted call returns `UNIMPLEMENTED` with the command's name before any
+worker lookup or command validation. For example, an update that names only a
+registered namespace returns `UpdateWorkerConfig command is not enabled.`
+The check for a missing `worker_config` follows the disabled command check
+(`service/frontend/workflow_handler.go:7491-7517 @ v1.32.0`).
 
 **Activity control queues.** Tokeira leaves the worker control queue out of
 activity state because the only consumer, worker command dispatch, is disabled.
@@ -369,11 +382,12 @@ encoded events, with empty markers and no metadata for the previous layout.
   edge and runtime through the in-memory store. Kernel tests cover Property 5.
   `tokeira-storage` codec tests cover Property 6, with batches encoded in both
   layouts and the frozen fixtures.
-- Unit tests pin each exact text: Time_Skipping_Refusal, the partial-update text, the
-  pagination text with the namespace name, the two worker-config texts, the multi-op
-  failure shape and the limit constant.
-- In-process gRPC tests pin both disabled worker commands. A gRPC
-  round-trip test in `apps/tokeirad/tests/grpc_roundtrip.rs` sends a start-timer
+- Unit tests pin Time_Skipping_Refusal, the partial-update text, the pagination
+  text with the namespace name, the multi-op failure shape and the limit constant.
+- In-process gRPC and HTTP tests in
+  `crates/tokeira-edge/tests/grpc_new_endpoints/namespace_call_authorization.rs`
+  check the method, namespace reads and exact refusal text for both worker config calls.
+- A gRPC round-trip test in `apps/tokeirad/tests/grpc_roundtrip.rs` sends a start-timer
   command with markers and metadata and reads them back from history. It also
   reads back failure causes 38 and 7 from separate runs.
 - Corpus: the suites and leaves of Requirement 11.

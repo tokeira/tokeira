@@ -4092,13 +4092,21 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         Err(Status::unimplemented(translate::TIME_SKIPPING_NOT_ENABLED))
     }
 
-    // The disabled gate precedes request validation for both commands
-    // (service/frontend/workflow_handler.go:7491-7503 and
-    // common/dynamicconfig/constants.go:3622-3626 @ v1.32.0).
+    // Both commands reach the disabled gate only after namespace admission
+    // (service/frontend/fx.go:294-305, service/frontend/workflow_handler.go:7491-7503
+    // and common/dynamicconfig/constants.go:3622-3626 @ v1.32.0).
     async fn fetch_worker_config(
         &self,
-        _request: Request<workflowservice::FetchWorkerConfigRequest>,
+        request: Request<workflowservice::FetchWorkerConfigRequest>,
     ) -> Result<Response<workflowservice::FetchWorkerConfigResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.admit_namespace_request(
+            &headers,
+            &request.get_ref().namespace,
+            Action::FetchWorkerConfig,
+            false,
+        )
+        .await?;
         Err(Status::unimplemented(
             "FetchWorkerConfig command is not enabled.",
         ))
@@ -4106,8 +4114,18 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
 
     async fn update_worker_config(
         &self,
-        _request: Request<workflowservice::UpdateWorkerConfigRequest>,
+        request: Request<workflowservice::UpdateWorkerConfigRequest>,
     ) -> Result<Response<workflowservice::UpdateWorkerConfigResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.admit_namespace_request(
+            &headers,
+            &request.get_ref().namespace,
+            Action::UpdateWorkerConfig,
+            false,
+        )
+        .await?;
+        // A missing worker_config matters only when commands are enabled
+        // (service/frontend/workflow_handler.go:7501-7510 @ v1.32.0).
         Err(Status::unimplemented(
             "UpdateWorkerConfig command is not enabled.",
         ))
@@ -6955,26 +6973,6 @@ mod tests {
             .expect_err("v1.31.0 leaves TriggerWorkflowRule unimplemented");
         assert_eq!(status.code(), tonic::Code::Unimplemented);
         assert_eq!(status.message(), "method TriggerWorkflowRule not supported");
-    }
-
-    #[tokio::test]
-    async fn disabled_worker_commands_precede_request_validation() {
-        let (grpc, _broker) = versioning_test_service();
-        let fetch = grpc
-            .fetch_worker_config(Request::new(Default::default()))
-            .await
-            .unwrap_err();
-        assert_eq!(fetch.code(), tonic::Code::Unimplemented);
-        assert_eq!(fetch.message(), "FetchWorkerConfig command is not enabled.");
-        let update = grpc
-            .update_worker_config(Request::new(Default::default()))
-            .await
-            .unwrap_err();
-        assert_eq!(update.code(), tonic::Code::Unimplemented);
-        assert_eq!(
-            update.message(),
-            "UpdateWorkerConfig command is not enabled."
-        );
     }
 
     fn nexus_test_service(

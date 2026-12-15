@@ -240,6 +240,27 @@ fn cancel_transport_failure(
 }
 
 impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
+    async fn stop_nexus_delivery(
+        &self,
+        row: &OperationRow,
+        pending: &PendingNexusOperation,
+        acquisition: &Attempt,
+        owner: &Arc<RwLock<ShardOwner>>,
+    ) -> Result<()> {
+        self.source_outcome(
+            row,
+            Command::NexusDeliveryStopped {
+                operation_id: pending.operation_id.clone(),
+                incarnation: row.incarnation,
+                now: self.clock.now(),
+            },
+            acquisition,
+            owner,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(super) async fn drive_nexus(
         &self,
         row: OperationRow,
@@ -277,6 +298,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .find(|operation| operation.scheduled_event_id == row.incarnation.key.initiating_event)
             .cloned()
             .ok_or(RecoveryError::Obsolete)?;
+        // Storage failure or a lease lapse can interrupt the original
+        // write. A saturated acquisition must only retry that write.
+        if acquisition.nexus_stop_pending() {
+            return self
+                .stop_nexus_delivery(&row, &pending, &acquisition, owner)
+                .await;
+        }
         if let Some(delivery) = delivery {
             return self
                 .expire_worker_delivery(delivery, &pending, source.namespace_id, owner)
@@ -671,15 +699,23 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             )
                             .await;
 
-                            start_resolution(
+                            match start_resolution(
                                 self.identities.as_ref(),
                                 &pending,
                                 start_result,
                                 self.clock.now(),
-                            )
-                            .inspect_err(|_| {
-                                acquisition.retry_nexus_conversion(self.identities.as_ref())
-                            })?
+                            ) {
+                                Ok(resolution) => resolution,
+                                Err(error) => {
+                                    if acquisition.retry_nexus_conversion(self.identities.as_ref())
+                                    {
+                                        return self
+                                            .stop_nexus_delivery(row, &pending, acquisition, owner)
+                                            .await;
+                                    }
+                                    return Err(error);
+                                }
+                            }
                         }
                         EndpointTarget::Worker {
                             namespace_id,
@@ -922,9 +958,17 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     }) => cancellation_failure_outcome(
                         self.identities.as_ref(),
                         &pending,
-                        external_handler_failure(&error_type, failure.as_ref()).inspect_err(
-                            |_| acquisition.retry_nexus_conversion(self.identities.as_ref()),
-                        )?,
+                        match external_handler_failure(&error_type, failure.as_ref()) {
+                            Ok(failure) => failure,
+                            Err(error) => {
+                                if acquisition.retry_nexus_conversion(self.identities.as_ref()) {
+                                    return self
+                                        .stop_nexus_delivery(row, &pending, acquisition, owner)
+                                        .await;
+                                }
+                                return Err(error);
+                            }
+                        },
                         retryable,
                         now,
                     ),
@@ -1100,6 +1144,7 @@ mod tests {
 
     fn pending() -> PendingNexusOperation {
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: "operation".into(),
             endpoint: "endpoint".into(),
             service: "service".into(),

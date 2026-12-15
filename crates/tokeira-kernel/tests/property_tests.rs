@@ -659,6 +659,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
     state.pending_nexus_operations.insert(
         operation_id.into(),
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: operation_id.into(),
             scheduled_event_id: 12,
             endpoint: "endpoint".into(),

@@ -3937,6 +3937,7 @@ pub(crate) mod tests {
 
         let scheduled_at = OffsetDateTime::now_utc() - Duration::seconds(10);
         let base = PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: "op".to_string(),
             scheduled_event_id: 11,
             endpoint: "ep".to_string(),

@@ -3122,6 +3122,7 @@ fn command_type_name(command: &Command) -> &'static str {
             "ExternalCancelResolved"
         }
         Command::NexusOperationResolved(_) => "NexusOperationResolved",
+        Command::NexusDeliveryStopped { .. } => "NexusDeliveryStopped",
         Command::NexusOperationRetry(_) => "NexusOperationRetry",
         Command::NexusCancellationAttempted(_) => "NexusCancellationAttempted",
         Command::NexusCancellationRetry(_) => "NexusCancellationRetry",
@@ -5945,6 +5946,7 @@ mod tests {
                         state.pending_nexus_operations.insert(
                             "op".into(),
                             tokeira_kernel::PendingNexusOperation {
+                                delivery_stopped: false,
                                 operation_id: "op".into(),
                                 scheduled_event_id: 2,
                                 endpoint: "billing".into(),

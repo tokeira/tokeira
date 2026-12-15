@@ -168,6 +168,16 @@ pub enum Command {
     /// when a transient failure leaves the task running until timeout.
     /// An explicit worker failure instead preserves them for redelivery.
     WorkflowTaskCompletionFailed(WorkflowTaskFailedRequest),
+    /// History exhausted conversion retries for one invocation. The
+    /// operation remains pending for its independent timeout or callback.
+    NexusDeliveryStopped {
+        /// Source operation whose handler answered.
+        operation_id: String,
+        /// The exact start or cancellation that exhausted retries.
+        incarnation: crate::OperationIncarnation,
+        /// Runtime observation time for the fenced transition.
+        now: OffsetDateTime,
+    },
 }
 
 /// Source-event fields needed on external resolution history, hydrated by runtime

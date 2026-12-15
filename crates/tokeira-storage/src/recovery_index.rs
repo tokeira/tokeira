@@ -457,6 +457,7 @@ mod tests {
 
     fn nexus_operation(operation_id: &str, with_timeout: bool) -> PendingNexusOperation {
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: operation_id.to_owned(),
             scheduled_event_id: 42,
             endpoint: "endpoint".to_owned(),
@@ -641,6 +642,15 @@ mod tests {
             .pending_nexus_operations
             .insert("later".to_owned(), later);
 
+        let mut stopped = nexus_operation("stopped", true);
+        stopped.delivery_stopped = true;
+        state
+            .pending_nexus_operations
+            .insert("stopped".to_owned(), stopped);
+        assert_eq!(
+            recovery_entries(&state).nexus_timeouts[0].operation_id,
+            "stopped"
+        );
         let deliveries = reconstructible_nexus_deliveries(&state, fixed_now());
 
         assert_eq!(deliveries.len(), 1);

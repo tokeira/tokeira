@@ -14,11 +14,12 @@ use tokeira_kernel::{
     NexusCancellationAttemptOutcome, NexusCancellationAttemptedRequest,
     NexusCancellationRetryRequest, NexusCompletionOutcome, NexusOperationCancellationState,
     NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
-    ParentClosePolicy, PauseActivityRequest, PauseInfo, PauseWorkflowRequest,
-    PendingExternalCancel, PendingExternalSignal, PendingNexusOperation, PendingUpdate,
-    PendingWorkflowTask, Reject, ReplayContext, ResetActivityRequest, ResetRequest, RetryState,
-    SearchAttributesPatch, SignalRequest, SignalWithStartRequest, StartDeploymentTransitionRequest,
-    StartRequest, StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
+    OperationIncarnation, OperationKey, OperationKind, ParentClosePolicy, PauseActivityRequest,
+    PauseInfo, PauseWorkflowRequest, PendingExternalCancel, PendingExternalSignal,
+    PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Reject, ReplayContext,
+    ResetActivityRequest, ResetRequest, RetryState, SearchAttributesPatch, SignalRequest,
+    SignalWithStartRequest, StartDeploymentTransitionRequest, StartRequest,
+    StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
     TimerDueRequest, TimerState, Transition, UnpauseActivityRequest, UnpauseWorkflowRequest,
     UpdateActivityOptionsRequest, UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest,
     VersioningBehavior, VersioningOverride, VersioningOverrideChange,
@@ -1013,6 +1014,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
     state.pending_nexus_operations.insert(
         operation_id.into(),
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: operation_id.into(),
             scheduled_event_id: 12,
             endpoint: "endpoint".into(),
@@ -9365,12 +9367,142 @@ fn nexus_operation_retry_keeps_last_result_until_the_next_attempt_completes() {
     }
 }
 
+fn delivery_stop(state: &WorkflowState, attempt: u32) -> Command {
+    let op = &state.pending_nexus_operations["op-1"];
+    Command::NexusDeliveryStopped {
+        operation_id: op.operation_id.clone(),
+        incarnation: OperationIncarnation {
+            key: OperationKey {
+                source_run: state.run_key,
+                kind: if op.started {
+                    OperationKind::NexusCancel
+                } else {
+                    OperationKind::NexusStart
+                },
+                initiating_event: op.scheduled_event_id,
+            },
+            requested_event: op.cancellation.as_ref().map_or(0, |c| c.requested_event_id),
+            attempt,
+        },
+        now: now(),
+    }
+}
+
+proptest::proptest! {
+    // A stop applies only to the current delivery and preserves every public pending field.
+    // Feature: v132-nexus, Property 17
+    #[test]
+    fn nexus_stop_only_withdraws_the_matching_delivery(attempt in 0u32..1000, cancel in proptest::bool::ANY) {
+        let mut state = if cancel {
+            complete_wft_with_nexus_cancel(with_started_nexus_operation(make_open_state_with_started_wft(), "op-1")).next_state
+        } else {
+            with_pending_nexus_operation(make_open_state(), "op-1")
+        };
+        let op = state.pending_nexus_operations.get_mut("op-1").unwrap();
+        if let Some(c) = &mut op.cancellation {
+            c.attempt = attempt;
+        } else {
+            op.attempt = attempt;
+            if attempt > 0 {
+                op.last_attempt_complete_time = Some(now());
+                op.last_attempt_failure = Some(Payload::new("last handler failure"));
+            }
+        }
+        let stop = delivery_stop(&state, attempt);
+        let wrong = delivery_stop(&state, attempt + 1);
+        proptest::prop_assert!(kernel().apply(LoadedRun::Existing(state.clone()), wrong).is_err());
+        let stopped = kernel().apply(LoadedRun::Existing(state.clone()), stop.clone()).unwrap();
+        proptest::prop_assert!(stopped.history_events.is_empty());
+        proptest::prop_assert!(stopped.dispatch_ops.is_empty());
+        state.pending_nexus_operations.get_mut("op-1").unwrap().delivery_stopped = true;
+        proptest::prop_assert_eq!(&stopped.next_state.pending_nexus_operations, &state.pending_nexus_operations);
+        proptest::prop_assert!(kernel().apply(LoadedRun::Existing(stopped.next_state), stop).is_err());
+    }
+}
+
+#[test]
+fn stopped_nexus_start_accepts_cancel_and_completion_before_start() {
+    let state = with_pending_nexus_operation(make_open_state_with_started_wft(), "op-1");
+    let stop = delivery_stop(&state, 0);
+    let stopped = kernel().apply(LoadedRun::Existing(state), stop).unwrap();
+    let requested = complete_wft_with_nexus_cancel(stopped.next_state);
+    let op = &requested.next_state.pending_nexus_operations["op-1"];
+    assert!(op.delivery_stopped);
+    assert_eq!(
+        op.cancellation.as_ref().unwrap().state,
+        NexusOperationCancellationState::Unspecified
+    );
+    assert!(
+        !requested
+            .dispatch_ops
+            .iter()
+            .any(|op| matches!(op, DispatchOp::CancelNexusOperation { .. }))
+    );
+    let resolve = |resolution, expected_attempt| {
+        kernel().apply(
+            LoadedRun::Existing(requested.next_state.clone()),
+            Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                operation_id: "op-1".into(),
+                scheduled_event_id: 12,
+                expected_attempt,
+                resolution,
+                now: now(),
+            }),
+        )
+    };
+    assert!(
+        resolve(
+            NexusResolution::Started {
+                operation_token: "late".into(),
+                links: vec![],
+            },
+            Some(0)
+        )
+        .is_err()
+    );
+    let completed = resolve(
+        NexusResolution::CompletionReceived {
+            namespace_id: None,
+            workflow_id: None,
+            start_links: vec![],
+            start_time: None,
+            operation_token: "callback".into(),
+            outcome: NexusCompletionOutcome::Succeeded {
+                result: Payloads::default(),
+            },
+        },
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        completed.history_events[0].kind,
+        HistoryEventKind::NexusOperationStarted { .. }
+    ));
+    assert!(matches!(
+        completed.history_events[1].kind,
+        HistoryEventKind::NexusOperationCompleted { .. }
+    ));
+    assert!(completed.next_state.pending_nexus_operations.is_empty());
+    for timeout_type in [
+        NexusTimeoutType::ScheduleToStart,
+        NexusTimeoutType::ScheduleToClose,
+    ] {
+        let timeout = resolve(NexusResolution::TimedOut { timeout_type }, None).unwrap();
+        assert!(matches!(
+            timeout.history_events[0].kind,
+            HistoryEventKind::NexusOperationTimedOut { .. }
+        ));
+        assert!(timeout.next_state.pending_nexus_operations.is_empty());
+    }
+}
+
 #[test]
 fn nexus_attempt_time_round_trips_in_json_without_changing_positional_bytes() {
     let mut state = with_pending_nexus_operation(make_open_state(), "op-1");
     let op = state.pending_nexus_operations.get_mut("op-1").unwrap();
     let positional = postcard::to_allocvec(op).unwrap();
     op.last_attempt_complete_time = Some(now());
+    op.delivery_stopped = true;
     assert_eq!(postcard::to_allocvec(op).unwrap(), positional);
     let mut json = serde_json::to_value(&*op).unwrap();
     assert_eq!(

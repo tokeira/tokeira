@@ -2203,6 +2203,7 @@ mod tests {
 
                 let mut t = start_transition(run_key);
                 let nexus_op = PendingNexusOperation {
+                    delivery_stopped: false,
                     operation_id: "nop-1".into(),
                     scheduled_event_id: 42,
                     endpoint: "ep".into(),

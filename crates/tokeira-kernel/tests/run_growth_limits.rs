@@ -414,6 +414,7 @@ fn a_nexus_operation_result_schedules_its_task_at_close() {
     state.pending_nexus_operations.insert(
         "operation".into(),
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: "operation".into(),
             scheduled_event_id: 12,
             endpoint: "endpoint".into(),

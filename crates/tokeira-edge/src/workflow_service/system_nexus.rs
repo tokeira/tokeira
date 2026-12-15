@@ -608,6 +608,7 @@ mod tests {
     fn pending(request: &Request) -> PendingNexusOperation {
         let attrs = schedule(request);
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: RunId::new().0.to_string(),
             scheduled_event_id: 5,
             endpoint: attrs.endpoint,

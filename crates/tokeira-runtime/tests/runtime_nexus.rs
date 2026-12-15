@@ -30,10 +30,10 @@ use tokeira_runtime::{
     NexusTimeoutScannerConfig, SYSTEM_CALLBACK_URL, TimerScannerConfig, TokeiraRuntime,
     WorkflowTimeoutScannerConfig,
 };
-use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
+use tokeira_storage::{CommitResult, InMemoryStore, LeaseRepository, RunRepository, ScanBound};
 use tokeira_types::{
     ExecutionRef, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId, RunId, RunKey,
-    SearchAttributes, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
+    SearchAttributes, ShardId, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
 };
 use tokio::{runtime::Runtime, sync::Barrier};
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -87,6 +87,7 @@ struct MockNexusClient {
 struct MockNexusClientState {
     start_result: NexusStartResult,
     cancel_ok: bool,
+    cancel_failure: Option<tokeira_runtime::NexusHttpFailureBody>,
     deadline: Option<&'static str>,
     timeouts: Vec<NexusRequestOptions>,
     start_trace_headers: Vec<Vec<KeyValue>>,
@@ -108,6 +109,7 @@ impl MockNexusClient {
             state: Arc::new(Mutex::new(MockNexusClientState {
                 start_result,
                 cancel_ok,
+                cancel_failure: None,
                 deadline: None,
                 timeouts: Vec::new(),
                 start_trace_headers: Vec::new(),
@@ -208,6 +210,13 @@ impl NexusHttpClient for MockNexusClient {
                 "context deadline exceeded".into(),
             )
             .into());
+        }
+        if let Some(failure) = &state.cancel_failure {
+            return Ok(NexusCancelResult::HandlerError {
+                error_type: "INTERNAL".into(),
+                failure: Some(failure.clone()),
+                retryable: true,
+            });
         }
         if state.cancel_ok {
             Ok(NexusCancelResult::Succeeded)
@@ -843,6 +852,312 @@ async fn invalid_http_value_backs_off_before_external_or_worker_delivery() -> Re
                 .await
                 .is_none()
         );
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct NexusClock(Mutex<OffsetDateTime>);
+
+impl tokeira_clock::Clock for NexusClock {
+    fn now(&self) -> OffsetDateTime {
+        *self.0.lock().unwrap()
+    }
+}
+
+fn nexus_owner(
+    store: Arc<InMemoryStore>,
+    ns: NamespaceId,
+    owner: &str,
+    clock: Arc<NexusClock>,
+) -> TokeiraRuntime<InMemoryStore> {
+    TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
+        store,
+        1,
+        LaneConfig {
+            controller_managed_placement: true,
+            ..Default::default()
+        },
+        TimerScannerConfig::default(),
+        WorkflowTimeoutScannerConfig::default(),
+        ActivityTimeoutScannerConfig::default(),
+        NexusTimeoutScannerConfig::default(),
+        worker_registry(ns),
+        Arc::new(tokeira_runtime::NoopNexusHttpClient),
+        NexusCompletionDeps::default(),
+        1,
+        owner.into(),
+        "127.0.0.1:0".into(),
+        false,
+        Some(Arc::new(CallbackNamespaces)),
+        clock,
+    )
+}
+
+async fn fail_worker_conversions(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    ns: NamespaceId,
+    failures: std::ops::RangeInclusive<usize>,
+) -> Result<()> {
+    let broker = runtime.nexus_task_broker();
+    for failure in failures {
+        if failure > 10 {
+            tokio::time::advance(std::time::Duration::from_secs(181)).await;
+        }
+        let task = broker
+            .poll(ns, TaskQueueName("nexus-q".into()), NEXUS_TASK_WAIT)
+            .await
+            .unwrap_or_else(|| panic!("missing invocation {failure}"));
+        let Some(NexusTaskCorrelation::Workflow {
+            authority: Some(authority),
+            attempt,
+            ..
+        }) = broker.consume(&task.token.task_id).await
+        else {
+            panic!("missing workflow delivery")
+        };
+        assert_eq!(attempt.generation, 0);
+        let committed = runtime
+            .resolve_nexus_worker_result(
+                authority,
+                tokeira_runtime::NexusWorkerResult::ConversionFailed,
+            )
+            .await?;
+        assert_eq!(committed, failure == 70);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<()> {
+    let clock = Arc::new(NexusClock(Mutex::new(OffsetDateTime::now_utc())));
+    let store = Arc::new(InMemoryStore::with_shard_count(1).with_clock(clock.clone()));
+    let ns = NamespaceId::new();
+    let home = ShardId(0);
+    let first = nexus_owner(store.clone(), ns, "first", clock.clone());
+    let epoch = first.acquire_shard(home).await?;
+    let run = applied_state(
+        &first
+            .start_workflow(start_request(ns, WorkflowId("conversion".into()), "start"))
+            .await?,
+    )
+    .run_key;
+    finish_task(&first, ns, vec![external_operation()]).await?;
+    *clock.0.lock().unwrap() = OffsetDateTime::now_utc();
+    let history = store.read_history(run, 0, 64).await?;
+    fail_worker_conversions(&first, ns, 1..=69).await?;
+    first.relinquish_shard(home).await;
+    store.relinquish_bundle(home, "first".into(), epoch).await?;
+
+    let second = nexus_owner(store.clone(), ns, "second", clock.clone());
+    let epoch = second.acquire_shard(home).await?;
+    fail_worker_conversions(&second, ns, 1..=69).await?;
+    assert_eq!(
+        store
+            .renew_bundle(home, "second".into(), epoch, "127.0.0.1:0".into())
+            .await?,
+        tokeira_storage::LeaseOutcome::Renewed { epoch }
+    );
+    fail_worker_conversions(&second, ns, 70..=70).await?;
+    let broker = second.nexus_task_broker();
+    let queue = TaskQueueName("nexus-q".into());
+    assert_eq!(store.read_history(run, 0, 64).await?, history);
+    let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+        panic!("missing run")
+    };
+    let op = &state.pending_nexus_operations["op"];
+    assert!(op.delivery_stopped);
+    assert!(!op.started);
+    assert_eq!(op.attempt, 0);
+    assert!(op.last_attempt_failure.is_none() && op.next_attempt_at.is_none());
+    assert!(
+        store
+            .read_operation_page(
+                home,
+                tokeira_kernel::OperationKind::NexusStart,
+                ScanBound::Capture,
+                None,
+                1
+            )
+            .await?
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .renew_bundle(home, "second".into(), epoch, "127.0.0.1:0".into())
+            .await?,
+        tokeira_storage::LeaseOutcome::Renewed { epoch }
+    );
+    assert!(
+        broker
+            .poll(ns, queue.clone(), NEXUS_TASK_WAIT)
+            .await
+            .is_none()
+    );
+    second.relinquish_shard(home).await;
+    store
+        .relinquish_bundle(home, "second".into(), epoch)
+        .await?;
+
+    let restored =
+        Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await?)?.with_clock(clock.clone()));
+    tokeira_storage::prepare_execution_placement(restored.as_ref()).await?;
+    for (storage, restart) in [(store.clone(), false), (restored, true)] {
+        let next = nexus_owner(storage.clone(), ns, "next", clock.clone());
+        next.acquire_shard(home).await?;
+        assert!(
+            storage
+                .read_operation_page(
+                    home,
+                    tokeira_kernel::OperationKind::NexusStart,
+                    ScanBound::Capture,
+                    None,
+                    1
+                )
+                .await?
+                .rows
+                .is_empty()
+        );
+        assert!(
+            next.nexus_task_broker()
+                .poll(ns, queue.clone(), NEXUS_TASK_WAIT)
+                .await
+                .is_none()
+        );
+        assert_eq!(storage.read_history(run, 0, 64).await?, history);
+        if restart {
+            *clock.0.lock().unwrap() = op.scheduled_at + time::Duration::seconds(31);
+            tokio::time::advance(std::time::Duration::from_secs(31)).await;
+            assert!(
+                next.nexus_task_broker()
+                    .poll(ns, queue.clone(), NEXUS_TASK_WAIT)
+                    .await
+                    .is_none()
+            );
+            assert!(nexus_history_has_timeout(&storage, run, "op").await?);
+        } else {
+            assert!(
+                next.resolve_nexus_operation(
+                    run,
+                    op.operation_id.clone(),
+                    op.scheduled_event_id,
+                    None,
+                    NexusResolution::CompletionReceived {
+                        namespace_id: Some(ns),
+                        workflow_id: Some(state.workflow_id.clone()),
+                        operation_token: "async".into(),
+                        start_time: None,
+                        start_links: Vec::new(),
+                        outcome: NexusCompletionOutcome::Succeeded {
+                            result: Payloads::default()
+                        },
+                    }
+                )
+                .await?
+            );
+        }
+        let tokeira_kernel::LoadedRun::Existing(state) = storage.load_run(run).await? else {
+            panic!("missing run")
+        };
+        assert!(state.pending_nexus_operations.is_empty());
+        next.relinquish_shard(home).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_http_answers_stop_only_the_current_delivery() -> Result<()> {
+    let malformed = tokeira_runtime::NexusHttpFailureBody::from_completion(
+        br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#,
+    )?;
+    for cancel in [false, true] {
+        let store = Arc::new(InMemoryStore::default());
+        let ns = NamespaceId::new();
+        let client = Arc::new(MockNexusClient::new(
+            if cancel {
+                NexusStartResult::AsyncAccepted {
+                    operation_token: "async".into(),
+                    links: vec![],
+                }
+            } else {
+                NexusStartResult::SyncFailed {
+                    failure: malformed.clone(),
+                }
+            },
+            false,
+        ));
+        client.state.lock().unwrap().cancel_failure = Some(malformed.clone());
+        let runtime = runtime_with_nexus(store.clone(), client.clone());
+        let run = applied_state(
+            &runtime
+                .start_workflow(start_request(
+                    ns,
+                    WorkflowId("http-conversion".into()),
+                    "start",
+                ))
+                .await?,
+        )
+        .run_key;
+        let mut command = external_operation();
+        if let WorkflowCommand::ScheduleNexusOperation {
+            start_to_close_timeout,
+            ..
+        } = &mut command
+        {
+            *start_to_close_timeout = None;
+        }
+        finish_task(&runtime, ns, vec![command]).await?;
+        if cancel {
+            let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+                panic!("missing run")
+            };
+            let scheduled_event_id = state.pending_nexus_operations["op"].scheduled_event_id;
+            finish_task(
+                &runtime,
+                ns,
+                vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+            )
+            .await?;
+        }
+        let history = store.read_history(run, 0, 64).await?;
+        let kind = if cancel {
+            tokeira_kernel::OperationKind::NexusCancel
+        } else {
+            tokeira_kernel::OperationKind::NexusStart
+        };
+        let calls = || {
+            if cancel {
+                client.snapshot().1
+            } else {
+                client.snapshot().0
+            }
+        };
+        for expected in 1..=70 {
+            if expected > 10 {
+                tokio::time::advance(std::time::Duration::from_secs(181)).await;
+            }
+            tokio::time::timeout(NEXUS_TASK_WAIT, async {
+                while calls() < expected {
+                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
+        assert!(
+            store
+                .read_operation_page(ShardId(0), kind, ScanBound::Capture, None, 1)
+                .await?
+                .rows
+                .is_empty()
+        );
+        tokio::time::advance(std::time::Duration::from_secs(181)).await;
+        assert_eq!(calls(), 70);
+        assert_eq!(store.read_history(run, 0, 64).await?, history);
+        let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+            panic!("missing run")
+        };
+        assert!(state.pending_nexus_operations["op"].delivery_stopped);
     }
     Ok(())
 }

@@ -55,8 +55,8 @@
 //!
 //! # The envelope versions
 //!
-//! TKW5 adds required section 11 for completed Nexus starts. Only a run with
-//! at least one such timestamp needs it. Other runs use TKW4. Both protect
+//! TKW5 requires section 11 for Nexus start completion times and stopped
+//! deliveries. Other runs use TKW4. Both protect
 //! required activity-start receipts from older writers that would drop them. It also reads TKW3, TKWS and TKW2;
 //! each released envelope version freezes its positional layout. TKW3 and TKW4 both interpret
 //! an absent outbound section as empty prepared metadata. TKWS/TKW2 still mean
@@ -117,7 +117,7 @@ mod outbound_tests;
 
 use activity_receipts::validate_activity_receipts;
 
-/// A TKW4 reader would discard the Nexus attempt times on rewrite.
+/// A TKW4 reader would discard Nexus attempt times and stops on rewrite.
 const NEXUS_ATTEMPT_ENVELOPE: u32 = 0x544B_5735;
 
 /// Default envelope (`"TKW4"`). Older writers must not drop required activity-start receipts.
@@ -186,19 +186,21 @@ pub const ACTIVITY_PAUSE_IDS_SECTION: u32 = 9;
 /// (update id, request id, encoded callbacks). Older readers skip this tag.
 pub const HELD_UPDATE_CALLBACKS_SECTION: u32 = 10;
 
-// Frozen Vec<(operation id, scheduled event id, completion time)> in id order.
+// A time vector followed, only for stopped deliveries, by a nonempty
+// vector of (id, schedule). Keeping both in one required section makes
+// a time-only decoder reject the extra bytes instead of dropping a stop.
 // The schedule id prevents assigning a stale observation to a reused id.
-const NEXUS_ATTEMPT_TIMES_SECTION: u32 = 11;
+const NEXUS_ATTEMPTS_SECTION: u32 = 11;
 
-pub(crate) fn has_nexus_attempt_times(state: &WorkflowState) -> bool {
+pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
     state
         .pending_nexus_operations
         .values()
-        .any(|op| op.last_attempt_complete_time.is_some())
+        .any(|op| op.last_attempt_complete_time.is_some() || op.delivery_stopped)
 }
 
 fn state_envelope(state: &WorkflowState) -> u32 {
-    if has_nexus_attempt_times(state) {
+    if has_nexus_attempt_extension(state) {
         NEXUS_ATTEMPT_ENVELOPE
     } else {
         WORKFLOW_STATE_ENVELOPE_VERSION
@@ -483,11 +485,11 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
         state.outbound.get_or_insert_with(Default::default);
         validate_outbound_state(&state)?;
     }
-    if (version == NEXUS_ATTEMPT_ENVELOPE) != has_nexus_attempt_times(&state) {
+    if (version == NEXUS_ATTEMPT_ENVELOPE) != has_nexus_attempt_extension(&state) {
         return Err(StateExtensionError {
             kind: WORKFLOW_STATE_KIND,
             run_key,
-            defect: "Nexus attempt times and TKW5 envelope disagree",
+            defect: "Nexus attempt extension and TKW5 envelope disagree",
         }
         .into());
     }
@@ -658,10 +660,21 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
                 .map(|at| (id, op.scheduled_event_id, at))
         })
         .collect();
-    if !times.is_empty() {
+    let stops: Vec<_> = state
+        .pending_nexus_operations
+        .iter()
+        .filter(|(_, op)| op.delivery_stopped)
+        .map(|(id, op)| (id, op.scheduled_event_id))
+        .collect();
+    if !times.is_empty() || !stops.is_empty() {
+        let payload = if stops.is_empty() {
+            postcard::to_allocvec(&times)?
+        } else {
+            postcard::to_allocvec(&(times, stops))?
+        };
         sections.push(ExtensionSection {
-            tag: NEXUS_ATTEMPT_TIMES_SECTION,
-            payload: postcard::to_allocvec(&times)?,
+            tag: NEXUS_ATTEMPTS_SECTION,
+            payload,
         });
     }
     encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
@@ -760,10 +773,15 @@ pub(crate) fn apply_state_extension(
                     activity.pause_request_id = request_id;
                 }
             }
-            NEXUS_ATTEMPT_TIMES_SECTION => {
-                let times = decode_exact::<Vec<(String, i64, OffsetDateTime)>>(&section.payload)
-                    .ok_or("undecodable Nexus attempt times")?;
-                if times.is_empty() || !times.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            NEXUS_ATTEMPTS_SECTION => {
+                let (times, tail) =
+                    postcard::take_from_bytes::<Vec<(String, i64, OffsetDateTime)>>(
+                        &section.payload,
+                    )
+                    .map_err(|_| "undecodable Nexus attempt times")?;
+                if (times.is_empty() && tail.is_empty())
+                    || !times.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                {
                     return Err("empty, unordered or duplicate Nexus attempt times");
                 }
                 for (id, scheduled, at) in times {
@@ -773,6 +791,21 @@ pub(crate) fn apply_state_extension(
                         .filter(|op| op.scheduled_event_id == scheduled)
                         .ok_or("Nexus attempt time without its pending schedule")?;
                     op.last_attempt_complete_time = Some(at);
+                }
+                if !tail.is_empty() {
+                    let stops = decode_exact::<Vec<(String, i64)>>(tail)
+                        .ok_or("undecodable Nexus delivery stops")?;
+                    if stops.is_empty() || !stops.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                        return Err("empty, unordered or duplicate Nexus delivery stops");
+                    }
+                    for (id, scheduled) in stops {
+                        let op = state
+                            .pending_nexus_operations
+                            .get_mut(&id)
+                            .filter(|op| op.scheduled_event_id == scheduled)
+                            .ok_or("Nexus delivery stop without its pending schedule")?;
+                        op.delivery_stopped = true;
+                    }
                 }
             }
             // A later release's section: its data is safe to drop by rule.
@@ -1104,6 +1137,7 @@ mod tests {
         state.pending_nexus_operations.insert(
             "op".into(),
             tokeira_kernel::PendingNexusOperation {
+                delivery_stopped: false,
                 operation_id: "op".into(),
                 scheduled_event_id: 7,
                 endpoint: "e".into(),
@@ -1189,6 +1223,38 @@ mod tests {
             state
         );
         assert_eq!(encode_workflow_state(&state).unwrap(), frozen_old);
+
+        state
+            .pending_nexus_operations
+            .get_mut("op")
+            .unwrap()
+            .delivery_stopped = true;
+        let stopped = unhex(&format!("b5{POSITIONAL}d8aeada205010b060001026f700e"));
+        assert_eq!(encode_workflow_state(&state).unwrap(), stopped);
+        assert_eq!(workflow_state_encoded_len(&state).unwrap(), stopped.len());
+        assert_eq!(decode_workflow_state(run_key(), &stopped).unwrap(), state);
+        assert!(apply_state_extension(&mut wrong_schedule, &stopped[old.len()..]).is_err());
+        let mut wrong_version = stopped.clone();
+        wrong_version[0] = old[0];
+        assert!(decode_workflow_state(run_key(), &wrong_version).is_err());
+        state
+            .pending_nexus_operations
+            .get_mut("op")
+            .unwrap()
+            .last_attempt_complete_time = Some(at(0));
+        let both = unhex(&format!(
+            "b5{POSITIONAL}d8aeada205010b1501026f700ece1fbe02160d140000000001026f700e"
+        ));
+        assert_eq!(encode_workflow_state(&state).unwrap(), both);
+        assert_eq!(decode_workflow_state(run_key(), &both).unwrap(), state);
+        for tail in ["00", "01026f70", "02026f700e026f700e", "01026f700e00"] {
+            let section = ExtensionSection {
+                tag: NEXUS_ATTEMPTS_SECTION,
+                payload: unhex(&format!("00{tail}")),
+            };
+            let extension = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &[section]).unwrap();
+            assert!(apply_state_extension(&mut state.clone(), &extension).is_err());
+        }
     }
 
     #[test]
@@ -2871,7 +2937,7 @@ mod tests {
             state in arb_state(),
             // Unknown optional sections must survive framing checks.
             unknown in proptest::collection::btree_map(
-                (NEXUS_ATTEMPT_TIMES_SECTION + 1)..64,
+                (NEXUS_ATTEMPTS_SECTION + 1)..64,
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

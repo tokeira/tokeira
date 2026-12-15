@@ -889,7 +889,7 @@ async fn describe_and_remote_start_keep_the_last_completed_attempt_on_retry() {
         case.sender.submit(case.source, retry).await.unwrap(),
         CommitResult::Applied { .. }
     ));
-    let LoadedRun::Existing(state) = case.store.load_run(case.source).await.unwrap() else {
+    let LoadedRun::Existing(mut state) = case.store.load_run(case.source).await.unwrap() else {
         panic!("missing retry")
     };
     let operations = crate::translate::describe_pending_nexus_operations(&state);
@@ -910,6 +910,16 @@ async fn describe_and_remote_start_keep_the_last_completed_attempt_on_retry() {
             seconds: completed.unix_timestamp(),
             nanos: completed.nanosecond() as i32,
         })
+    );
+    state
+        .pending_nexus_operations
+        .get_mut(&case.op.operation_id)
+        .unwrap()
+        .delivery_stopped = true;
+    let stopped = crate::translate::describe_pending_nexus_operations(&state);
+    assert_eq!(
+        crate::grpc::translate::pending_nexus_operation_to_proto(&stopped[0]),
+        info
     );
     let mut pass = case.sender.manual_passes().outbound;
     pass.run_once().await;

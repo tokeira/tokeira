@@ -913,7 +913,7 @@ impl InMemoryStore {
         }
         if found != snapshot_version(&state) {
             return Err(SnapshotError::Extension(
-                "Nexus attempt times and snapshot version disagree",
+                "Nexus attempt extension and snapshot version disagree",
             ));
         }
         for (key, bytes) in &state.retained_runs {
@@ -993,7 +993,7 @@ fn snapshot_version(store: &StoreState) -> u32 {
     if store
         .runs
         .values()
-        .any(crate::codec::has_nexus_attempt_times)
+        .any(crate::codec::has_nexus_attempt_extension)
     {
         SNAPSHOT_WITH_NEXUS_TIMES
     } else {
@@ -1001,7 +1001,7 @@ fn snapshot_version(store: &StoreState) -> u32 {
     }
 }
 
-/// Default snapshot format for runs without stored Nexus attempt times.
+/// Default snapshot format for runs without Nexus attempt times or stops.
 ///
 /// Bump on ANY change to the snapshot document or a type reachable from it. Old
 /// snapshots are refused with [`SnapshotError::VersionMismatch`], never
@@ -9022,6 +9022,7 @@ mod tests {
         run.pending_nexus_operations.insert(
             "op".into(),
             tokeira_kernel::PendingNexusOperation {
+                delivery_stopped: false,
                 operation_id: "op".into(),
                 scheduled_event_id: 7,
                 endpoint: "e".into(),
@@ -9082,6 +9083,29 @@ mod tests {
         );
         new[0] = 8;
         assert!(InMemoryStore::from_snapshot(&new).is_err());
+        {
+            let mut inner = store.inner.lock().await;
+            let op = inner
+                .runs
+                .get_mut(&key)
+                .unwrap()
+                .pending_nexus_operations
+                .get_mut("op")
+                .unwrap();
+            op.last_attempt_complete_time = None;
+            op.started = false;
+            op.started_at = None;
+            op.delivery_stopped = true;
+        }
+        let mut stopped = store.snapshot().await.unwrap();
+        assert_eq!(stopped[0], 9);
+        let restored = InMemoryStore::from_snapshot(&stopped).unwrap();
+        assert!(
+            restored.inner.lock().await.runs[&key].pending_nexus_operations["op"].delivery_stopped
+        );
+        assert_eq!(restored.snapshot().await.unwrap(), stopped);
+        stopped[0] = 8;
+        assert!(InMemoryStore::from_snapshot(&stopped).is_err());
     }
 
     #[test]

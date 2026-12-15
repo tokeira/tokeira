@@ -450,6 +450,11 @@ impl BasicKernel {
             Command::NexusOperationResolved(req) => {
                 self.apply_nexus_operation_resolved(loaded, req)
             }
+            Command::NexusDeliveryStopped {
+                operation_id,
+                incarnation,
+                now,
+            } => self.apply_nexus_delivery_stopped(loaded, operation_id, incarnation, now),
             Command::NexusOperationRetry(req) => self.apply_nexus_operation_retry(loaded, req),
             Command::NexusCancellationAttempted(req) => {
                 self.apply_nexus_cancellation_attempted(loaded, req)
@@ -3222,6 +3227,62 @@ impl BasicKernel {
         builder.finish()
     }
 
+    fn apply_nexus_delivery_stopped(
+        &self,
+        loaded: LoadedRun,
+        operation_id: String,
+        incarnation: crate::OperationIncarnation,
+        now: OffsetDateTime,
+    ) -> Result<Transition, Reject> {
+        let state = expect_open(loaded)?;
+        let mut builder = TransitionBuilder::new(state, now, None);
+        let op = builder
+            .state
+            .pending_nexus_operations
+            .get_mut(&operation_id)
+            .ok_or_else(|| Reject::UnknownNexusOperation(operation_id.clone()))?;
+        if incarnation.key.source_run != builder.state.run_key
+            || incarnation.key.initiating_event != op.scheduled_event_id
+        {
+            return Err(Reject::StaleNexusResolution {
+                operation_id,
+                expected_scheduled_event_id: op.scheduled_event_id,
+            });
+        }
+        // A start reply can race acceptance and the first cancellation.
+        // Both may have attempt zero, so fence the phase and request too.
+        let (kind, request, attempt) = if op.started {
+            let cancel = op
+                .cancellation
+                .as_ref()
+                .filter(|c| c.state == NexusOperationCancellationState::Scheduled)
+                .ok_or_else(|| Reject::NexusCancellationNotScheduled(operation_id.clone()))?;
+            (
+                crate::OperationKind::NexusCancel,
+                cancel.requested_event_id,
+                cancel.attempt,
+            )
+        } else {
+            (crate::OperationKind::NexusStart, 0, op.attempt)
+        };
+        if op.delivery_stopped
+            || op.next_attempt_at.is_some()
+            || incarnation.key.kind != kind
+            || incarnation.requested_event != request
+            || incarnation.attempt != attempt
+        {
+            return Err(Reject::StaleNexusAttempt {
+                operation_id,
+                expected_attempt: attempt,
+            });
+        }
+        // DLQ disposition belongs to the delivery. No start attempt
+        // completed and no workflow event is due
+        // (service/history/queues/executable.go:367-384,402-421 @ v1.32.0).
+        op.delivery_stopped = true;
+        builder.finish()
+    }
+
     /// Record a Nexus operation lifecycle event (started, completed,
     /// failed, canceled, timed out). Only terminal resolutions remove
     /// the operation from the pending set and wake the workflow.
@@ -3244,13 +3305,26 @@ impl BasicKernel {
             });
         }
 
-        // A scheduled-event fence alone cannot distinguish retries of the same
-        // operation. Start outcomes must still name the in-flight generation;
-        // callbacks and timeouts are independently authorized operation outcomes.
-        // See components/nexusoperations/tasks.go @ v1.31.0 (InvocationTask.Validate).
-        if let Some(attempt) = req.expected_attempt
-            && (attempt != pending.attempt || pending.next_attempt_at.is_some() || pending.started)
-        {
+        // A stopped delivery may still race a callback or timer. Neither
+        // uses the invocation generation (components/nexusoperations/tasks.go:50-63,98-103
+        // and components/nexusoperations/completion.go:199-223 @ v1.32.0).
+        let invalid_delivery = match req.expected_attempt {
+            Some(attempt) => {
+                pending.delivery_stopped
+                    || attempt != pending.attempt
+                    || pending.next_attempt_at.is_some()
+                    || pending.started
+            }
+            None => {
+                pending.delivery_stopped
+                    && !matches!(
+                        req.resolution,
+                        NexusResolution::CompletionReceived { .. }
+                            | NexusResolution::TimedOut { .. }
+                    )
+            }
+        };
+        if invalid_delivery {
             return Err(Reject::StaleNexusAttempt {
                 operation_id: req.operation_id,
                 expected_attempt: pending.attempt,
@@ -3593,7 +3667,9 @@ impl BasicKernel {
                 expected_requested_event_id: cancellation.requested_event_id,
             });
         }
-        if cancellation.state != NexusOperationCancellationState::Scheduled {
+        if pending.delivery_stopped
+            || cancellation.state != NexusOperationCancellationState::Scheduled
+        {
             return Err(Reject::NexusCancellationNotScheduled(req.operation_id));
         }
         if cancellation.attempt != req.expected_attempt {
@@ -5114,6 +5190,7 @@ impl BasicKernel {
                 state.pending_nexus_operations.insert(
                     operation_id.clone(),
                     PendingNexusOperation {
+                        delivery_stopped: false,
                         operation_id: operation_id.clone(),
                         scheduled_event_id: event.event_id,
                         endpoint: endpoint.clone(),
@@ -7152,6 +7229,7 @@ fn apply_workflow_command(
             builder.state.pending_nexus_operations.insert(
                 operation_id.clone(),
                 PendingNexusOperation {
+                    delivery_stopped: false,
                     operation_id: operation_id.clone(),
                     scheduled_event_id,
                     endpoint: endpoint.clone(),

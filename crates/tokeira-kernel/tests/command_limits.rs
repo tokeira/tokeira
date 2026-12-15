@@ -931,6 +931,7 @@ fn an_oversized_protocol_message_terminates_before_it_is_processed() {
 
 fn pending_nexus_operation(index: usize) -> PendingNexusOperation {
     PendingNexusOperation {
+        delivery_stopped: false,
         operation_id: format!("pending-{index}"),
         scheduled_event_id: 12,
         endpoint: "endpoint".into(),

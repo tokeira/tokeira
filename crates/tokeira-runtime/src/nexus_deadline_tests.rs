@@ -9,6 +9,7 @@ use super::*;
 
 fn operation(now: OffsetDateTime) -> PendingNexusOperation {
     PendingNexusOperation {
+        delivery_stopped: false,
         operation_id: "operation".into(),
         scheduled_event_id: 5,
         endpoint: String::new(),
@@ -58,7 +59,10 @@ fn nexus_due_matches_inclusive_evaluator_and_disabled_unknown_overflow() {
         let due = nexus_timeout_due_at(&entry(&op)).unwrap();
         assert_eq!(due, now + Duration::seconds(5));
         assert!(evaluate_nexus_timeout(&op, due - Duration::NANOSECOND).is_none());
-        assert!(evaluate_nexus_timeout(&op, due).is_some());
+        let timeout = evaluate_nexus_timeout(&op, due).unwrap();
+        op.delivery_stopped = true;
+        assert_eq!(nexus_timeout_due_at(&entry(&op)), Some(due));
+        assert_eq!(evaluate_nexus_timeout(&op, due), Some(timeout));
         if kind == 1 {
             op.started = true;
             assert_eq!(nexus_timeout_due_at(&entry(&op)), None);

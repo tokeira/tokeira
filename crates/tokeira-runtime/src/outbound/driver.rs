@@ -39,10 +39,11 @@ pub(crate) mod tests;
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_PER_HOME: usize = 8;
 const VISITS_PER_PASS: usize = 16;
-// Eight descriptors can fill every slot on a home. Even a parked backlog
-// costs at most 16 * 8 per discovery pass (tick or wake). Publications
-// and conversion retries can wake the driver between ticks.
+// One descriptor per free home slot. A visit that skips work can
+// spend the remainder on a second page. Even with only one slot per
+// visit, a whole rotation of sixteen visits needs at most 16 * 7 extra.
 const ROWS_PER_VISIT: usize = MAX_PER_HOME;
+const FOLLOW_ON_ALLOWANCE: usize = VISITS_PER_PASS * (ROWS_PER_VISIT - 1);
 const RETRY_SLOTS: usize = 4096;
 const TICK: Duration = Duration::from_millis(100);
 
@@ -108,11 +109,8 @@ struct NexusRetries {
     // Count distinct incarnations seen since the second most recent
     // complete scan ended, or since acquisition until two scans finish.
     gates: BTreeMap<Key, ConversionRetry>,
-    // A page-size hint under the same lock as the gates. Looking for a
-    // parked gate on every visit would make discovery scan the whole map.
-    has_parked: bool,
-    // Only conversion retries request a targeted read. Index these under
-    // the same lock so finding a deadline never walks parked operations.
+    // Reply holds have a due time too, but only a conversion retry
+    // needs a targeted read.
     deadlines: BTreeSet<(Instant, Key)>,
 }
 
@@ -128,12 +126,12 @@ struct ConversionRetry {
 // unexpected errors and attempts the write on the next execution
 // (service/history/queues/executable.go:574-581,613-623,367-384,402-421
 // and common/dynamicconfig/constants.go:2860-2869 @ v1.32.0). Conversion
-// leaves history unchanged, so park only this acquisition's delivery.
-// A timeout or callback can still resolve the operation.
+// leaves history unchanged. The counter lives on the acquisition and
+// only the final stop is committed to the pending operation.
 const MAX_CONVERSION_FAILURES: u32 = 70;
 
 impl ConversionRetry {
-    fn parked(&self) -> bool {
+    fn stop_pending(&self) -> bool {
         self.failures >= MAX_CONVERSION_FAILURES
     }
 }
@@ -145,7 +143,7 @@ impl NexusStream {
                 .state()
                 .gates
                 .get(&key)
-                .is_some_and(|gate| gate.due.is_some() || gate.parked())
+                .is_some_and(|gate| gate.due.is_some())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, NexusRetries> {
@@ -157,10 +155,8 @@ impl NexusRetries {
     fn finish_scan(&mut self) {
         // An insertion behind the cursor or beyond the captured bound
         // must survive until a complete scan has missed it.
-        self.has_parked = false;
         self.gates.retain(|key, gate| {
             if std::mem::take(&mut gate.seen_in_scan) {
-                self.has_parked |= gate.parked();
                 return true;
             }
             if let Some(due) = gate.due {
@@ -174,11 +170,9 @@ impl NexusRetries {
         // A conversion retry supersedes the ordinary completion delay,
         // including the immediate retries before the first backoff.
         let gate = self.gates.get(&key);
-        gate.is_none_or(|gate| !gate.parked())
-            && gate
-                .and_then(|gate| gate.due)
-                .or(cooldown)
-                .is_none_or(|due| due <= Instant::now())
+        gate.and_then(|gate| gate.due)
+            .or(cooldown)
+            .is_none_or(|due| due <= Instant::now())
     }
 
     fn admit(&mut self, key: Key, after: PageStart) {
@@ -217,7 +211,28 @@ impl Attempt {
         })
     }
 
-    pub(crate) fn retry_nexus_conversion(&self, identities: &dyn tokeira_types::IdentitySource) {
+    /// Once the counter reaches the limit, even a failed fenced write
+    /// may retry only the stop. Reusing the ordinary cooldown for that
+    /// write avoids hot looping if storage is unavailable.
+    pub(crate) fn nexus_stop_pending(&self) -> bool {
+        self.nexus_retry.as_ref().is_some_and(|retry| {
+            retry.retries.upgrade().is_some_and(|retries| {
+                retries
+                    .lock()
+                    .expect("Nexus retry lock poisoned")
+                    .gates
+                    .get(&retry.key)
+                    .is_some_and(ConversionRetry::stop_pending)
+            })
+        })
+    }
+
+    /// Return true when the caller must commit the stop. Earlier failures
+    /// arm only an acquisition-local timer and leave the attempt unchanged.
+    pub(crate) fn retry_nexus_conversion(
+        &self,
+        identities: &dyn tokeira_types::IdentitySource,
+    ) -> bool {
         if let Some(retry) = &self.nexus_retry
             // An accepted reply can finish conversion while renewal is
             // publishing a new deadline. Counting it authorizes no delivery.
@@ -225,22 +240,17 @@ impl Attempt {
             && let Some(retries) = retry.retries.upgrade()
         {
             let mut state = retries.lock().expect("Nexus retry lock poisoned");
-            let NexusRetries {
-                gates,
-                deadlines,
-                has_parked,
-            } = &mut *state;
+            let NexusRetries { gates, deadlines } = &mut *state;
             let Some(gate) = gates.get_mut(&retry.key) else {
-                return;
+                return false;
             };
             if let Some(due) = gate.due.take() {
                 deadlines.remove(&(due, retry.key));
             }
             retry.changed.mark(retry.stream);
             gate.failures = gate.failures.saturating_add(1);
-            if gate.parked() {
-                *has_parked = true;
-                return;
+            if gate.stop_pending() {
+                return true;
             }
             let due =
                 Instant::now() + crate::nexus::conversion_retry_delay(identities, gate.failures);
@@ -251,6 +261,7 @@ impl Attempt {
                 wake.notify_one();
             }
         }
+        false
     }
 
     // Consuming the route and classifying a reply straddle awaits. Hold
@@ -277,7 +288,7 @@ impl Attempt {
                 state
                     .gates
                     .get(&retry.key)
-                    .is_none_or(|gate| gate.due.is_some() || gate.parked())
+                    .is_none_or(|gate| gate.due.is_some() || gate.stop_pending())
             })
         })
     }
@@ -491,6 +502,7 @@ struct Discovery {
     offsets: BTreeMap<ShardId, usize>,
     home: Option<ShardId>,
     within: usize,
+    follow_on_remaining: usize,
 }
 
 impl Discovery {
@@ -583,7 +595,7 @@ enum DiscoveryPass {
 }
 
 enum PageRead {
-    Discovery(DiscoveryPass),
+    Discovery,
     FollowOn(usize),
     Targeted(Cursor),
     Conversion(Key),
@@ -1006,6 +1018,11 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
     }
 
     async fn visit_streams(&mut self, pass: DiscoveryPass) {
+        // Wakes advance the same rotation as ticks. Restricting second
+        // pages to tick passes can permanently exclude alternating homes.
+        if matches!(pass, DiscoveryPass::Tick) {
+            self.discovery.follow_on_remaining = FOLLOW_ON_ALLOWANCE;
+        }
         let mut follow_ons = Vec::new();
         for _ in 0..self.discovery.visit_budget() {
             if self.tasks.len() >= MAX_IN_FLIGHT || self.cancel.is_cancelled() {
@@ -1014,7 +1031,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             let Some(stream) = self.discovery.next() else {
                 break;
             };
-            if let Some(limit) = self.read_page(stream, PageRead::Discovery(pass)).await {
+            if let Some(limit) = self.read_page(stream, PageRead::Discovery).await {
                 follow_ons.push((stream, limit));
             }
         }
@@ -1028,11 +1045,15 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             {
                 break;
             }
+            let limit = limit.min(self.discovery.follow_on_remaining);
+            if limit == 0 {
+                break;
+            }
+            self.discovery.follow_on_remaining -= limit;
             self.read_page(stream, PageRead::FollowOn(limit)).await;
         }
     }
 
-    // Only a tick can spend the rest of the visit on a second page.
     // Recheck capacity because other streams get their first reads first.
     async fn read_page(&mut self, stream: Stream, read: PageRead) -> Option<usize> {
         let Self {
@@ -1060,22 +1081,11 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         }
         let attempt = Attempt::capture(owner, stream.0)?;
         let mut slots = remaining.min(MAX_IN_FLIGHT - tasks.len());
-        let periodic = matches!(read, PageRead::Discovery(DiscoveryPass::Tick));
+        let first_page = matches!(read, PageRead::Discovery);
         let follow_on = matches!(read, PageRead::FollowOn(_));
-        let scanning = matches!(read, PageRead::Discovery(_)) || follow_on;
+        let scanning = first_page || follow_on;
         let limit = match read {
             PageRead::FollowOn(budget) => budget,
-            // With parked work a tick can spend the budget in one DSQL
-            // transaction. Wakes have no second page to save, so keep
-            // their reads proportional to available admission.
-            PageRead::Discovery(DiscoveryPass::Tick)
-                if slots < ROWS_PER_VISIT
-                    && nexus.get(&stream).is_some_and(|state| {
-                        !state.cancel.is_cancelled() && state.state().has_parked
-                    }) =>
-            {
-                ROWS_PER_VISIT
-            }
             _ => slots,
         };
         let mut targeted;
@@ -1092,7 +1102,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 targeted = cursor;
                 &mut targeted
             }
-            PageRead::Discovery(_) | PageRead::FollowOn(_) => {
+            PageRead::Discovery | PageRead::FollowOn(_) => {
                 &mut discovery
                     .streams
                     .get_mut(&stream)
@@ -1158,9 +1168,6 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 && let Some(gate) = retries.state().gates.get_mut(&key)
             {
                 gate.seen_in_scan = true;
-                if gate.parked() {
-                    continue;
-                }
             }
             if let Work::Operation(row) = &work {
                 let remaining = row.due_at - observed_at;
@@ -1253,7 +1260,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         }
         // If a full page left slots unused it necessarily skipped work,
         // regardless of whether a timer, a busy key or a gate held it back.
-        (periodic && full_page && slots != 0 && limit < ROWS_PER_VISIT)
+        (first_page && full_page && slots != 0 && limit < ROWS_PER_VISIT)
             .then_some(ROWS_PER_VISIT - limit)
     }
 

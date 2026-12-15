@@ -21,6 +21,7 @@ proptest! {
             let mut transition = BasicKernel.apply(LoadedRun::Absent, Command::Start(start)).unwrap();
             let scheduled_at = OffsetDateTime::now_utc() + Duration::days(1);
             transition.next_state.pending_nexus_operations.insert("operation".into(), PendingNexusOperation {
+                delivery_stopped: false,
                 operation_id: "operation".into(), scheduled_event_id: 12, endpoint: "worker".into(),
                 service: "service".into(), operation: "operation".into(), input: Payloads::default(),
                 schedule_to_close_timeout: None, schedule_to_start_timeout: None, start_to_close_timeout: None,

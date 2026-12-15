@@ -284,15 +284,30 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
 
   - [x] 6.14 Preserve Nexus conversion retries and worker replies under load.
     - _Requirements: 11.4, 14.16, 14.25–14.28_
-    - DONE. Tests cover dispatch across namespaces with parked operations, backoff at capacity, ownership changes, cancel responses, unanswered workers, repeated and mixed-case handler fields and callbacks after completion or close.
+    - DONE. Tests cover dispatch across namespaces with stopped operations, backoff at capacity, ownership changes, cancel responses, unanswered workers, repeated and mixed-case handler fields and callbacks after completion or close.
 
   - [x] 6.15 Check typed HTTP and worker errors, bound discovery reads and preserve conversion retries through lease renewal.
     - _Requirements: 14.25–14.27_
-    - DONE. Tests cover repeated operation states, deep typed errors, read limits with and without parked starts, signal delivery and retry on another shard, replies during lease renewal and indexed deadlines at capacity.
+    - DONE. Tests cover repeated operation states, deep typed errors, read limits with and without stopped starts, signal delivery and retry on another shard, replies during lease renewal and indexed deadlines at capacity.
 
-  - [x] 6.16 Bound each discovery pass and reserve follow-on pages for periodic ticks.
+  - [x] 6.16 Bound each discovery pass and share follow-on reads across ticks and wakes.
     - _Requirements: 14.27_
-    - DONE. Paused-time tests cover wake bursts, skipped work, parked starts, partial rotations and the 128-descriptor limit across sixteen visits.
+    - DONE. Paused-time tests cover wake bursts, skipped work, stopped starts, partial rotations and the 128-descriptor limit across sixteen visits.
+
+- [x] 7. Keep a Nexus delivery stopped through recovery
+  - DONE. Only the pending record carries the stop. Discovery shares its follow-on allowance between ticks and wakes.
+  - [x] 7.1 Store the stop with the pending operation and omit its delivery from derived work.
+    - _Requirements: 15.1, 15.3, 15.7_
+    - DONE. Frozen bytes cover both envelopes, with and without attempt times. Snapshot tests cover restart and rejection of a mismatched version.
+  - [x] 7.2 Fence the stop and generate matching, repeated and superseded outcomes for Property 17.
+    - _Requirements: 15.1, 15.2, 15.3, 15.4, 15.5, 15.6_
+    - DONE. Tests cover start and cancellation attempts, takeover, renewal, timeout, cancellation before start and completion callbacks.
+  - [x] 7.3 Share the follow-on allowance and check discovery after recovery.
+    - _Requirements: 15.3, 15.8_
+    - DONE. Paused-time tests cover alternating passes, coalesced wakes and a first visit behind stopped starts. Intent and publication cursors preserve their bounds.
+  - [x] 7.4 Check the delivery and recovery paths for assumptions about stopped starts.
+    - _Requirements: 15.3, 15.4, 15.6_
+    - DONE. Worker capacity estimates exclude stopped deliveries. Timeout reconstruction still reads the pending record.
 
 ## Task Dependency Graph
 
@@ -303,7 +318,8 @@ flowchart LR
   G1 --> G4[4 registry]
   G2 --> G5[5 system operation delivery]
   G5 --> G6[6 operation timeouts]
-  G6 --> G4
+  G6 --> G7[7 stored delivery stops]
+  G7 --> G4
   G2 --> G4
   G3 --> G4
 ```

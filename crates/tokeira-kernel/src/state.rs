@@ -1293,32 +1293,31 @@ pub enum NexusOperationCancellationState {
     Failed,
 }
 
-mod nexus_attempt_time {
+mod nexus_extension {
     //! A standalone JSON round trip has no state extension. Postcard stores
     //! a zero-byte unit in the frozen layout and restores the actual value
     //! from the required versioned extension.
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use time::OffsetDateTime;
 
-    pub(super) fn serialize<S: Serializer>(
-        time: &Option<OffsetDateTime>,
+    pub(super) fn serialize<S: Serializer, T: Serialize>(
+        value: &T,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
-            time.serialize(serializer)
+            value.serialize(serializer)
         } else {
             serializer.serialize_unit()
         }
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(super) fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
         deserializer: D,
-    ) -> Result<Option<OffsetDateTime>, D::Error> {
+    ) -> Result<T, D::Error> {
         if deserializer.is_human_readable() {
-            Option::deserialize(deserializer)
+            T::deserialize(deserializer)
         } else {
-            <()>::deserialize(deserializer).map(|()| None)
+            <()>::deserialize(deserializer).map(|()| T::default())
         }
     }
 }
@@ -1327,6 +1326,12 @@ mod nexus_attempt_time {
 /// yet reached a terminal state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PendingNexusOperation {
+    /// Suppress the current invocation after repeated conversion errors.
+    /// Start and cancellation are eligible in disjoint phases, so they
+    /// share this flag. Neither stop changes Describe or the operation timers
+    /// (service/history/queues/executable.go:367-384,613-623 @ v1.32.0).
+    #[serde(default, with = "nexus_extension")]
+    pub delivery_stopped: bool,
     /// Operation identifier.
     pub operation_id: String,
     /// Event ID of the `NexusOperationScheduled` event.
@@ -1359,7 +1364,7 @@ pub struct PendingNexusOperation {
     #[serde(default)]
     pub attempt: u32,
     /// Completion of the latest start attempt, retained across redispatch.
-    #[serde(default, with = "nexus_attempt_time")]
+    #[serde(default, with = "nexus_extension")]
     pub last_attempt_complete_time: Option<OffsetDateTime>,
     /// Describe pairs the direct failure with its completion time even while
     /// the next start is in flight. A new failed attempt replaces it and

@@ -410,6 +410,7 @@ mod system_nexus {
         start.next_state.pending_nexus_operations.insert(
             operation_id.clone(),
             PendingNexusOperation {
+                delivery_stopped: false,
                 operation_id: operation_id.clone(),
                 scheduled_event_id: 5,
                 endpoint: SYSTEM_NEXUS_ENDPOINT.into(),

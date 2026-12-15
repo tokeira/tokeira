@@ -968,12 +968,6 @@ impl NexusDeliveryAuthority {
         }
     }
 
-    /// Requeue a reply rejected by history under the original acquisition.
-    /// The operation generation and its durable timeout remain unchanged.
-    pub fn retry_conversion(&self, identities: &dyn tokeira_types::IdentitySource) {
-        self.attempt.retry_nexus_conversion(identities);
-    }
-
     // Poll and reply race on the monotonic clock. Project that same interval
     // onto the dispatch wall clock so rediscovery lag never shifts backoff
     // (components/nexusoperations/statemachine.go:276-288,626-638 @ v1.32.0).
@@ -1020,6 +1014,9 @@ impl Eq for NexusDeliveryAuthority {}
 /// the edge translates only the response payload.
 #[derive(Clone, Debug)]
 pub enum NexusWorkerResult {
+    /// Matching accepted the reply but history could not convert it.
+    /// Retry the same delivery or commit its stop without recording a call.
+    ConversionFailed,
     /// Outcome of a StartOperation invocation.
     Start(NexusResolution),
     /// Outcome of cancellation delivery, independent of operation completion.

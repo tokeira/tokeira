@@ -1008,11 +1008,10 @@ that retries cannot give a handler more time than the operation has left.
     operation's attempt count, failure and retry time unchanged. For example,
     an unknown field in encoded handler attributes leaves Describe unchanged.
     After ten consecutive errors the next delivery waits for the history task
-    backoff. After 70 the driver SHALL stop sending that task for the rest
-    of the acquisition. Other deliveries SHALL NOT reset its failure count,
+    backoff. Other deliveries SHALL NOT reset its failure count,
     cancel its delay or release a worker's reply hold. THE driver SHALL
     continue dispatching other eligible starts and cancellations. For example,
-    5,000 parked starts in one namespace leave a start in another namespace
+    5,000 stopped starts in one namespace leave a start in another namespace
     eligible for delivery
     (`common/nexus/failure.go:231-259`,
     `components/nexusoperations/executors.go:339-345,565-576,861-868`,
@@ -1025,3 +1024,34 @@ that retries cannot give a handler more time than the operation has left.
     (`service/matching/matching_engine.go:2710-2717`,
     `service/frontend/nexus_handler.go:702-709` and
     `components/nexusoperations/executors.go:897-916 @ v1.32.0`).
+
+### Requirement 15: Stop delivery when history cannot record the answer
+
+As an operator, I want a stopped Nexus delivery to stay
+stopped through ownership changes so that recovery does not call the
+handler again.
+
+#### Acceptance Criteria
+
+1. WHEN history cannot convert the answer to the same start or cancellation
+   for the 70th time, THE runtime SHALL commit a stop for that delivery under
+   the original ownership and attempt fences. For example, the 70th malformed
+   start answer removes the start from discovery.
+2. WHILE the count is below 70, THE runtime SHALL retain it only for the
+   current acquisition. For example, renewal keeps 69 failures and takeover
+   starts at zero.
+3. WHILE the stop is present, THE engine SHALL exclude the delivery from
+   discovery and reconstruction, including after restart or takeover.
+4. WHEN a delivery stops, THE engine SHALL preserve history and the public
+   operation and cancellation state. For example, a first start stays
+   scheduled with no completed attempts, failure or next attempt time.
+5. WHILE the start is stopped, THE engine SHALL keep a cancellation request
+   pending without sending it to the handler.
+6. WHEN an applicable timeout fires or a valid completion arrives, THE engine
+   SHALL resolve the operation and remove the stop with the pending record.
+7. WHERE no stop is present, THE store SHALL preserve the encoded run and
+   snapshot layouts, including the representation of attempt times.
+8. WHEN ticks and wakes alternate, THE driver SHALL allow either pass to spend
+   the shared allowance of 112 follow-on descriptors per tick interval.
+   For example, a wake with one free slot can read seven more descriptors
+   after skipping one future start, while the allowance lasts.

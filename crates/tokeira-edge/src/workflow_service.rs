@@ -3210,6 +3210,22 @@ impl WorkflowService {
         .await
     }
 
+    async fn nexus_conversion_failed(&self, delivery: tokeira_runtime::NexusDeliveryAuthority) {
+        // Matching already accepted the reply. A failed stop write is
+        // retried by discovery and cannot change the worker acknowledgement
+        // (service/matching/matching_engine.go:2803-2826 @ v1.32.0).
+        if let Err(error) = self
+            .runtime
+            .resolve_nexus_worker_result(
+                delivery,
+                tokeira_runtime::NexusWorkerResult::ConversionFailed,
+            )
+            .await
+        {
+            tracing::warn!(%error, "could not store Nexus delivery stop, discovery will retry");
+        }
+    }
+
     pub async fn respond_nexus_task_completed(
         &self,
         headers: &HeaderMap,
@@ -3415,7 +3431,7 @@ impl WorkflowService {
                     Err(error) => {
                         let Some(failure) = error.attempt_failure(false) else {
                             if let Some(delivery) = authority {
-                                delivery.retry_conversion(self.identities().as_ref());
+                                self.nexus_conversion_failed(delivery).await;
                             }
                             return Ok(());
                         };
@@ -3605,7 +3621,7 @@ impl WorkflowService {
                     Err(error) => {
                         let Some(failure) = error.attempt_failure(true) else {
                             if let Some(delivery) = authority {
-                                delivery.retry_conversion(self.identities().as_ref());
+                                self.nexus_conversion_failed(delivery).await;
                             }
                             return Ok(());
                         };

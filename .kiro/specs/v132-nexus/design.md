@@ -882,60 +882,113 @@ example, the first delayed retry waits about 2.075 to 2.594 seconds
 `service/history/queues/executable.go:94-98,244,574,723-739,795-840`,
 `common/util.go:69-71,250-256` and `common/backoff/retrypolicy.go:153-184 @ v1.32.0`).
 
-**Decision on repeated conversion failures.** After 70 unexpected errors
-Temporal marks the task for its dead-letter queue with stock settings.
-The next execution attempts the write
-(`service/history/queues/executable.go:367-384,402-421,574-581,613-623` and
-`common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`). Tokeira stops
-sending that task for the rest of the acquisition. A conversion error
-leaves workflow history unchanged, so the count belongs to the delivery
-task. Storing the stop in a derived queue would lose it on reconstruction.
-A new acquisition starts a fresh count. A timeout or valid callback can
-still resolve the operation.
+### Stopping a delivery when history cannot convert its answer
 
-Discovery reads at most 128 descriptors per discovery pass (tick or wake).
-It visits at most sixteen distinct streams, even when it resumes partway
-through a home. Each visit can read eight descriptors, enough to fill
-every delivery slot on the shard. A publication or conversion retry can
-wake the driver between ticks. A wake reads just one page per visit,
-limited to the free slots.
+The 70th conversion error stops delivery across restart and takeover.
+For example, after 70 malformed start answers a new owner finds the
+operation pending but has no start to send. Takeover after 69 errors
+gives the new owner a fresh count. Renewal keeps the same count.
 
-On a tick the first page also asks for the free slots, unless the stream
-already holds a parked operation. In that case it asks for eight to avoid
-a second DSQL transaction. If a full first page leaves slots free, the
-driver can spend the balance of the eight on one follow-on page. For
-example, with one slot free, a start due tomorrow can cost one read of
-one descriptor and a second read of seven. A cooldown, busy key or
-unaccepted intent can also leave room. The follow-on waits for all first
-pages and yields to due deadlines. If capacity runs out, the cursor
-resumes immediately before the first eligible descriptor left undelivered.
-The pending counter records every read except the follow-on, including
-targeted and conversion reads. Each of those deadline reads uses a
-single page limited to the free slots.
+**Decision on persistence.** Temporal counts unexpected errors on the
+queue executable. With the default settings it marks that executable at
+70 and writes the task to the cluster's dead-letter queue on the next
+execution, without invoking the handler
+(`service/history/queues/executable.go:142,367-384,402-421,574-581,613-623`
+and `common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`).
+Tokeira commits the stop as soon as it counts the 70th error. Its queues
+are reconstructible, so a queue entry alone would lose the stop during
+recovery. Only the count before the stop lives in memory.
 
-In a second with T ticks and W wake passes, discovery reads at most
-`128 × (T + W)` descriptors, with or without parked operations. At the
-default 100 ms interval, ten ticks give `1,280 + 128 × W` descriptors
-per second, including at most 1,120 on follow-on pages. There is no
-fixed limit on W. With no parked operations and no skips, each descriptor
-uses one delivery slot, at most 32 per pass or `320 + 32 × W` per second
-at ten ticks. Deadline reads are separate from discovery.
+The runtime counts HTTP and accepted worker replies on the original
+acquisition. It submits `NexusDeliveryStopped` through the same fenced
+lane as a retryable attempt failure. The lane checks the lease and the
+source operation. The kernel checks the run, schedule, start or
+cancellation phase, cancellation request and completed attempt count.
+A late result cannot stop a replacement delivery. An interrupted write
+leaves only the write eligible for retry on that acquisition. Once
+matching accepts the reply, the worker still receives success.
 
-Each stream gets one visit per rotation. With a free slot and full
-eight-descriptor visits, a start after P parked starts takes
-`ceil((P + 1) / 8)` visits from the beginning of the range. A start
-committed behind the cursor can wait for the rest of the current scan,
-an empty read to close it and a scan from the beginning. Allowing up to
-P parked starts in each scan gives a conservative worst case of
-`ceil(P / 8) + 1 + ceil((P + 1) / 8)` visits, about `2 × P / 8`.
+The transition sets `PendingNexusOperation.delivery_stopped` without
+appending history, completing an attempt or waking the workflow. Before
+a start only the invocation can be delivered. After a start only the
+cancellation can be delivered. One flag therefore covers both cases.
+`derive_operations` omits that delivery, so the normal operation comparison
+deletes its descriptor on commit. Recovery and validation of an already
+read descriptor use the same derivation. Worker capacity estimates also
+exclude the stopped delivery.
 
-For example, an otherwise idle driver with sixteen homes and eight
-streams per home needs eight passes per rotation. At one tick every
-100 ms and no wakes, each visit is 0.8 seconds apart. With 100,000
-parked starts, one scan takes about 12,500 visits or 2.8 hours. Allow
-25,002 visits or about 5.6 hours for a start behind the cursor.
-These estimates assume reads finish within the interval. Lost capacity,
-missed ticks or deadlines that preempt a follow-on can extend the wait.
+Describe keeps the scheduled state and the last recorded attempt,
+completion time and failure. A scheduled retry has no next attempt time.
+For example, a first start shows zero completed attempts in the workflow
+HSM. CHASM counts the scheduled invocation as attempt one. Neither adds
+the 70 conversion errors to that number
+(`components/nexusoperations/statemachine.go:50-63,91-95,259-265`,
+`service/history/api/describeworkflow/api.go:706-735,748-767`,
+`chasm/lib/nexusoperation/operation_statemachine.go:18-27,88-99`,
+`chasm/lib/nexusoperation/operation.go:529-548,687-717` and
+`chasm/lib/workflow/nexus_methods.go:289-318 @ v1.32.0`).
+
+A cancellation requested before start waits for the operation token.
+A matching completion can supply the missing start and resolve the operation
+in the same transition (`components/nexusoperations/statemachine.go:364-380,428-449`,
+`components/nexusoperations/completion.go:199-223` and
+`chasm/lib/nexusoperation/operation.go:173-203,254-285 @ v1.32.0`).
+Schedule-to-close remains active. Schedule-to-start applies until start,
+and start-to-close applies after start, including during a stopped
+cancellation. Timeout recovery reads the pending operation independently
+of delivery. A terminal outcome removes the flag with the operation
+(`components/nexusoperations/tasks.go:50-63,261-276,315-325` and
+`chasm/lib/nexusoperation/operation_tasks.go:308-330,349-356,390-397 @ v1.32.0`).
+
+### Discovery on ticks and wakes
+
+Discovery reads at most 128 descriptors per pass. It visits at most
+sixteen distinct streams, even when it resumes partway through a home.
+Each visit can read eight descriptors, enough to fill every delivery slot
+on the shard. A publication or conversion retry can wake the driver
+between ticks. Both kinds of pass advance the same rotation.
+
+The first page asks for the free slots. If a full page leaves slots free,
+a follow-on can use the balance of the eight. For example, with one slot
+free, a start due tomorrow can cost one read of one descriptor and a second
+read of seven. A cooldown, busy key or unaccepted intent can also leave
+room. Each tick replaces the unused allowance with 112 descriptors,
+enough for sixteen visits with seven descriptors left each. Any pass can
+spend that allowance until the next tick. A wake can therefore serve a
+home that always falls between ticks. A burst of wakes cannot replenish
+the allowance.
+
+Follow-ons wait for all first pages and yield to due deadlines. If
+capacity runs out, the cursor resumes immediately before the first
+eligible descriptor left undelivered. The pending counter records every
+read except the follow-on, including targeted and conversion reads.
+Each deadline read uses one page limited to free slots.
+
+With T ticks and W wake passes, discovery reads at most
+`128 × (T + W)` descriptors. At ten ticks per second this gives
+`1,280 + 128 × W`, including at most 1,120 follow-on descriptors across
+those ten intervals. W counts passes after notification coalescing and
+has no fixed limit. With no skips, each descriptor uses a delivery slot,
+at most 32 per pass or `320 + 32 × W` at ten ticks. Deadline reads are
+separate.
+
+Stopped deliveries cost zero descriptors. With sixteen homes, eight
+streams each and sixteen visits per pass, a rotation takes eight passes.
+With a free slot, no other work and ten timely ticks per second, even
+100,000 stopped starts leave a new start eligible on the first visit,
+within 0.8 seconds. If an existing captured range must first return an
+empty page, allow two visits or 1.6 seconds.
+
+For P other skips, full eight-descriptor visits take
+`ceil((P + 1) / 8)` visits from the beginning. With up to P skips per
+scan, a start behind the cursor can take
+`ceil(P / 8) + 1 + ceil((P + 1) / 8)` visits, including an empty read.
+A wake can advance the rotation but arrive after the shared allowance
+is spent. With only one slot and no follow-ons, allow P + 1 visits from
+the beginning or 2P + 2 behind the cursor. For example, 100 future starts
+can take 13 full visits or 101 single-descriptor visits. These figures
+assume capacity on each visit and a stable range of skips. Lost capacity,
+missed ticks and deadlines that preempt follow-ons can extend the wait.
 
 A temporary lease lapse suspends dispatch. The driver drops the discovery
 cursor and ordinary cooldowns for the inactive shard. Renewal of the same
@@ -947,7 +1000,7 @@ old replies.
 
 Each acquisition keeps one entry per observed Nexus start or cancellation,
 keyed by operation, request and attempt. The deadline index has at most
-one timer per entry and none for parked tasks. A worker can install a
+one timer per entry. A stop needs no conversion timer. A worker can install a
 hold after dispatch returns, so its route refers to the same entry.
 Each complete scan removes entries unseen since the preceding scan ended
 and clears the marks on the others. A partial scan, failed read or read
@@ -1110,11 +1163,17 @@ becomes `62000ms` after half a second. A malformed value passes through
 
 `PendingNexusOperation.last_attempt_complete_time` lives outside the
 positional layout. TKW5 requires section 11 with triples of operation id,
-scheduled event id and completion time in operation id order. A mismatched
-schedule, duplicate id or missing section fails decoding. Writers choose
-TKW5 only while a pending start has a stored time. Without one they write
-TKW4. Memory snapshots use version 9 only when they contain these times,
-otherwise version 8. An older record without the field gives no completion
+scheduled event id and completion time in operation id order. When any
+delivery is stopped, a second vector follows with the stopped operation
+ids and scheduled event ids in the same order. For example, a stopped
+first start alone has an empty time vector and one stop. A mismatched
+schedule, duplicate id, missing section or empty stop vector fails decoding.
+Both stores select TKW5 for a run with either a time or a stop. Other
+runs use TKW4. Memory snapshots use version 9 when any run has either
+value and version 8 otherwise. The previous release cannot read a TKW5
+run or a version 9 snapshot. A reader supporting only the time vector
+rejects the trailing stop data. Without stops the bytes are unchanged.
+An older record without the field gives no completion
 time in Describe. Jitter makes inference from the retry time unreliable.
 
 Rescheduling clears only the next attempt time. Describe retains the
@@ -1122,7 +1181,7 @@ previous failure and its completion time together until the next start
 completes. For example, accepting the retry asynchronously updates the
 time and clears the failure (`components/nexusoperations/statemachine.go:91-95,259-288,364-368`
 and `service/history/api/describeworkflow/api.go:759-765 @ v1.32.0`).
-JSON includes the time directly. System Nexus delivery sends a reference
+JSON includes the time and stop directly. System Nexus delivery sends a reference
 and the receiver reloads the operation from the source run.
 
 A cancellation with a handler failure selects TKH3 for its batch.
@@ -1315,6 +1374,15 @@ schedule-to-close and a positive schedule-to-close bounds both secondary
 timeouts. History, pending state and dispatch agree on all three durations.
 
 **Validates: Requirements 14.1, 14.2, 14.3**
+
+### Property 17: Only the matching delivery stops
+
+For any completed attempt count on a scheduled start or cancellation,
+stopping the matching delivery preserves every public pending field and
+emits no history or dispatch. A different attempt or repeated stop is
+rejected.
+
+**Validates: Requirements 15.1, 15.3, 15.4**
 
 ## Error Handling
 

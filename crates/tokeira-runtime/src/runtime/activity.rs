@@ -1717,12 +1717,23 @@ where
 
     /// Persist a worker outcome using the acquisition that published its task.
     /// A stale, expired or consumed incarnation is acknowledged without changing
-    /// history; a transient repository error leaves discovery responsible for retry.
+    /// history. A conversion error returns false until the stop commits.
+    /// Discovery retries a failed write under the original acquisition.
     pub async fn resolve_nexus_worker_result(
         &self,
         authority: crate::NexusDeliveryAuthority,
         result: crate::NexusWorkerResult,
     ) -> Result<bool> {
+        // Count a consumed reply even during a temporary lease lapse.
+        // Only a valid acquisition can commit. On renewal the same
+        // acquisition retries the stop without calling the handler.
+        if matches!(result, crate::NexusWorkerResult::ConversionFailed)
+            && !authority
+                .attempt
+                .retry_nexus_conversion(self.identities.as_ref())
+        {
+            return Ok(false);
+        }
         if !authority.active() {
             return Ok(false);
         }
@@ -1746,6 +1757,11 @@ where
             return Ok(false);
         };
         let command = match (row.incarnation.key.kind, result) {
+            (_, crate::NexusWorkerResult::ConversionFailed) => Command::NexusDeliveryStopped {
+                operation_id: pending.operation_id.clone(),
+                incarnation: row.incarnation,
+                now: self.clock.now(),
+            },
             (
                 tokeira_kernel::OperationKind::NexusStart,
                 crate::NexusWorkerResult::Start(resolution),

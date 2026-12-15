@@ -3662,6 +3662,16 @@ impl WorkerDeploymentRepository for InMemoryStore {
         Ok(DeploymentCasResult::Applied { token })
     }
 
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        let store = self.inner.lock().await;
+        Ok(store
+            .worker_deployments
+            .keys()
+            .filter(|key| key.namespace_id == namespace_id)
+            .take(limit)
+            .count())
+    }
+
     async fn list_deployments(
         &self,
         namespace_id: NamespaceId,
@@ -4339,6 +4349,10 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(other_result, DeploymentCasResult::Applied { .. }));
+
+        assert_eq!(store.count_deployments(namespace_id, 0).await.unwrap(), 0);
+        assert_eq!(store.count_deployments(namespace_id, 3).await.unwrap(), 3);
+        assert_eq!(store.count_deployments(namespace_id, 6).await.unwrap(), 5);
 
         let mut after = None;
         let mut seen = Vec::new();

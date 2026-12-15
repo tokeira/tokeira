@@ -118,7 +118,7 @@ async fn deployment_limit_precedes_update_validation_only_for_new_names() {
             .await
             .unwrap_err(),
     ] {
-        assert_eq!(error, RegistryError::DeploymentLimitReached);
+        assert_eq!(error, RegistryError::DeploymentLimitReached(100));
         assert_eq!(
             error.to_string(),
             "reached maximum deployments in namespace (100)"
@@ -144,6 +144,110 @@ async fn deployment_limit_precedes_update_validation_only_for_new_names() {
     current.namespace_id = NamespaceId::new();
     current.conflict_token = None;
     registry.set_current_version(current).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_polls_count_only_bounded_keys_and_read_no_deployment_documents() {
+    let (registry, _, store) = racing_registries();
+    store.pause_next_read.store(false, Ordering::Relaxed);
+    let ns = NamespaceId::new();
+    for index in 0..=MAX_DEPLOYMENTS_PER_NAMESPACE {
+        let name = DeploymentName(format!("a-{index}"));
+        store
+            .inner
+            .put_deployment(auto_created_deployment(ns, &name, registry.now()), None)
+            .await
+            .unwrap();
+    }
+    for _ in 0..3 {
+        assert_eq!(
+            registry
+                .register_polled_deployment(poll(ns, "C"))
+                .await
+                .unwrap_err(),
+            RegistryError::DeploymentLimitReached(MAX_DEPLOYMENTS_PER_NAMESPACE)
+        );
+    }
+    assert_eq!(
+        store.counted_keys.load(Ordering::Relaxed),
+        3 * MAX_DEPLOYMENTS_PER_NAMESPACE
+    );
+    assert_eq!(store.documents.load(Ordering::Relaxed), 0);
+    assert_eq!(store.reads.load(Ordering::Relaxed), 6);
+    assert_eq!(store.writes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn racing_same_name_retries_at_capacity_and_beyond_the_counted_keys() {
+    for over_capacity in [false, true] {
+        let (contender, winner, store) = racing_registries();
+        let ns = NamespaceId::new();
+        for index in 1..MAX_DEPLOYMENTS_PER_NAMESPACE {
+            winner
+                .create_deployment(create_cmd(ns, &format!("a-{index}"), "seed"))
+                .await
+                .unwrap();
+        }
+        let request = create_cmd(ns, "z", "shared");
+        let (result, created) = tokio::join!(contender.create_deployment(request.clone()), async {
+            store.captured.notified().await;
+            let created = winner.create_deployment(request).await.unwrap();
+            if over_capacity {
+                let extra =
+                    auto_created_deployment(ns, &DeploymentName("a-0".into()), winner.now());
+                assert!(matches!(
+                    store.inner.put_deployment(extra, None).await.unwrap(),
+                    DeploymentCasResult::Applied { .. }
+                ));
+            }
+            store.resume.notify_one();
+            created
+        });
+        assert_eq!(result.unwrap(), created);
+        assert_eq!(
+            store.counted_keys.load(Ordering::Relaxed),
+            MAX_DEPLOYMENTS_PER_NAMESPACE
+        );
+        assert_eq!(store.writes.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(feature = "conformance")]
+#[tokio::test]
+async fn deployment_limit_tracks_live_overrides_and_reports_the_limit_used() {
+    crate::conformance::install_registry_reads();
+    let overrides = tokeira_conformance::overrides();
+    overrides.reset();
+    overrides
+        .set("matching.maxDeployments", OverrideValue::Int(1))
+        .unwrap();
+    let (registry, _) = registry_with_store();
+    let ns = NamespaceId::new();
+    registry
+        .create_deployment(create_cmd(ns, "first", "start"))
+        .await
+        .unwrap();
+    let refused = registry
+        .register_polled_deployment(poll(ns, "C"))
+        .await
+        .unwrap_err();
+    overrides
+        .set("matching.maxDeployments", OverrideValue::Int(1000))
+        .unwrap();
+    assert_eq!(
+        refused.to_string(),
+        "reached maximum deployments in namespace (1)"
+    );
+    registry
+        .register_polled_deployment(poll(ns, "C"))
+        .await
+        .unwrap();
+    assert_eq!(max_deployments_per_namespace(), 1000);
+    overrides.reset();
+    assert_eq!(
+        max_deployments_per_namespace(),
+        MAX_DEPLOYMENTS_PER_NAMESPACE
+    );
 }
 
 #[tokio::test]
@@ -217,6 +321,69 @@ async fn failed_queue_checks_keep_the_new_version_without_routing_to_it() {
         assert_eq!(attempt().await, error);
         assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), after);
     }
+}
+
+#[tokio::test]
+async fn failed_queue_check_keeps_the_eviction_and_lists_the_new_version() {
+    let (registry, store) = registry_with_store();
+    let ns = NamespaceId::new();
+    let key = deployment_key(ns, "d");
+    registry
+        .register_polled_deployment(poll(ns, "C"))
+        .await
+        .unwrap();
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("C"), None))
+        .await
+        .unwrap();
+    seed_open_pinned_workflow(&store, ns, "d", "C", "q", "pressure").await;
+    let mut before = store.load_deployment(&key).await.unwrap().unwrap();
+    for index in 1..MAX_VERSIONS_PER_DEPLOYMENT {
+        let mut version = stored_version(&format!("old-{index}"));
+        version.create_time += Duration::seconds(i64::try_from(index).unwrap());
+        before.versions.insert(version.build_id.clone(), version);
+    }
+    let expected = before.conflict_token;
+    assert!(matches!(
+        store
+            .put_deployment(before.clone(), Some(expected))
+            .await
+            .unwrap(),
+        DeploymentCasResult::Applied { .. }
+    ));
+    let registry = registry_for_store_at(store.clone(), registry.now() + Duration::minutes(2));
+    let mut cmd = set_ramping_cmd(ns, "d", Some("new"), 10.0, None);
+    cmd.allow_no_pollers = true;
+    cmd.ignore_missing_task_queues = false;
+    let error = registry.set_ramping_version(cmd).await.unwrap_err();
+    assert!(
+        matches!(error, RegistryError::FailedPrecondition(text) if text.contains("missing active task queues"))
+    );
+
+    let mut after = store.load_deployment(&key).await.unwrap().unwrap();
+    assert_eq!(after.routing_config, before.routing_config);
+    assert_eq!(after.queue_routing, before.queue_routing);
+    assert_eq!(after.last_modifier_identity, before.last_modifier_identity);
+    assert_eq!(after.versions.len(), MAX_VERSIONS_PER_DEPLOYMENT);
+    let added = after.versions.remove(&BuildId("new".into())).unwrap();
+    assert_eq!(added.status, WorkerDeploymentVersionStatus::Created);
+    before.versions.remove(&BuildId("old-1".into())).unwrap();
+    assert_eq!(after.versions, before.versions);
+
+    let listed = registry
+        .list_deployments(list_cmd(ns, 1, String::new()))
+        .await
+        .unwrap();
+    let latest = listed.deployments[0]
+        .versions
+        .iter()
+        .max_by_key(|v| v.record.create_time)
+        .unwrap();
+    assert_eq!(latest.build_id, added.build_id);
+    assert_eq!(
+        latest.record.status,
+        WorkerDeploymentVersionStatus::Inactive
+    );
 }
 
 fn racing_registries() -> (

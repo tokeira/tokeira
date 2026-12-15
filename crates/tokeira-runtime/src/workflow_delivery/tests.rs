@@ -167,6 +167,9 @@ impl WorkerDeploymentRepository for RegistryStore {
     ) -> Result<DeploymentCasResult> {
         self.repo.delete_deployment(key, expected).await
     }
+    async fn count_deployments(&self, namespace: NamespaceId, limit: usize) -> Result<usize> {
+        self.repo.count_deployments(namespace, limit).await
+    }
     async fn list_deployments(
         &self,
         namespace: NamespaceId,

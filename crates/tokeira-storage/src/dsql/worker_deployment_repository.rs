@@ -255,6 +255,31 @@ impl WorkerDeploymentRepository for DsqlWorkerDeploymentRepository {
         .await
     }
 
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        in_operation(
+            tracing::debug_span!("dsql.worker_deployment.count_deployments"),
+            async move {
+                let limit = i64::try_from(limit)?;
+                let mut permit = self.director.acquire(DbClass::Read).await?;
+                // Bound the input to COUNT so an overfull namespace still costs
+                // at most the admission limit in matching primary keys. Polls
+                // must never fetch the other deployments' record_data here.
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM (
+                        SELECT 1 FROM worker_deployments
+                        WHERE namespace_id = $1 LIMIT $2
+                     ) AS deployments",
+                )
+                .bind(namespace_id.0)
+                .bind(limit)
+                .fetch_one(permit.connection()?)
+                .await?;
+                Ok(usize::try_from(count)?)
+            },
+        )
+        .await
+    }
+
     async fn list_deployments(
         &self,
         namespace_id: NamespaceId,
@@ -681,6 +706,10 @@ mod tests {
             .put_deployment(sample_deployment(other_namespace_id, "alpha"), None)
             .await?;
         assert!(matches!(result, DeploymentCasResult::Applied { .. }));
+
+        assert_eq!(repository.count_deployments(namespace_id, 0).await?, 0);
+        assert_eq!(repository.count_deployments(namespace_id, 3).await?, 3);
+        assert_eq!(repository.count_deployments(namespace_id, 6).await?, 5);
 
         let mut after = None;
         let mut seen = Vec::new();

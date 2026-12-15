@@ -961,6 +961,11 @@ pub trait WorkerDeploymentRepository: Send + Sync {
         expected: ConflictToken,
     ) -> Result<DeploymentCasResult>;
 
+    /// Return the number of deployments in the namespace, capped at `limit`.
+    /// Admission needs only the keys, even when version metadata is large.
+    /// The count reserves no name or slot for a later conditional write.
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize>;
+
     /// List deployment records in deterministic name order after an optional cursor.
     async fn list_deployments(
         &self,
@@ -4046,6 +4051,10 @@ where
         limit: usize,
     ) -> Result<Vec<StoredWorkerDeployment>> {
         (**self).list_deployments(namespace_id, after, limit).await
+    }
+
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        (**self).count_deployments(namespace_id, limit).await
     }
 
     async fn list_all_for_namespace(

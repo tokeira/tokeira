@@ -692,7 +692,7 @@ mod tests {
             prop_assert_eq!(encoded, SOURCE_SNAPSHOT);
         }
 
-        // Every drift mutation is rejected, including retired keys still present in the bridge.
+        // Every drift mutation is rejected, including override mismatches for retired keys.
         // Feature: configuration-policy, Property 4: classification-ledger exactness
         // Feature: temporal-v1.32-compatibility, Property 8: denominator exactness at v1.32.0
         #[test]
@@ -716,9 +716,11 @@ mod tests {
                 12 => ledger.removed_settings.push(ledger.removed_settings[0].clone()),
                 13 => ledger.removed_settings[0].removed_in = None,
                 14 => {
-                    let entry = ledger.removed_settings.iter_mut()
-                        .find(|entry| entry.conformance_override == ConformanceOverrideDisposition::Wired).unwrap();
-                    entry.conformance_override = ConformanceOverrideDisposition::None;
+                    let entry = &mut ledger.removed_settings[0];
+                    entry.conformance_override = match entry.conformance_override {
+                        ConformanceOverrideDisposition::None => ConformanceOverrideDisposition::Wired,
+                        _ => ConformanceOverrideDisposition::None,
+                    };
                 }
                 15 => conformance.push(ConformanceKey {
                     key: "unknown.bridge.key".to_owned(),

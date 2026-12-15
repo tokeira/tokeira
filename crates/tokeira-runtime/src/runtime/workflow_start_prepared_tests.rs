@@ -270,6 +270,11 @@ impl WorkerDeploymentRepository for GatedDeployments {
         self.repo.delete_deployment(key, expected).await
     }
 
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        self.read_gate().await;
+        self.repo.count_deployments(namespace_id, limit).await
+    }
+
     async fn list_deployments(
         &self,
         namespace_id: NamespaceId,

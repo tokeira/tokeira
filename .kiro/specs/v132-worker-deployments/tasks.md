@@ -219,6 +219,11 @@ built with `--features conformance`.
       queue checks, namespace capacity and races with a poll or another
       routing request. The edge test checks the limit detail and headers.
     - _Requirements: 10.5–10.7, 10.9–10.10_
+  - [x] 3.12 Bound deployment counts and match resource exhaustion headers
+    - DONE. Tests cover read cost, same-name retries at and above capacity,
+      the conformance override, every typed refusal's gRPC headers and
+      the eviction and List result after a rejected ramp.
+    - _Requirements: 10.9–10.10_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence
   - [ ] 4.1 Property test: Property 8 — registry answers without per-version processes

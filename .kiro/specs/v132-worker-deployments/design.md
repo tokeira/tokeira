@@ -305,11 +305,34 @@ the namespace limit before starting a deployment. At 100 deployments a
 new name returns `RESOURCE_EXHAUSTED` with
 `reached maximum deployments in namespace (100)`, cause
 `WORKER_DEPLOYMENT_LIMITS` and scope `NAMESPACE`. An existing deployment
-can still register a version. The check counts at most 100 deployments
-and precedes the conditional write, so concurrent starts under different
-names can both observe room
+can still register a version. The check precedes the conditional write,
+so concurrent starts under different names can both observe room
 (`common/dynamicconfig/constants.go:1518-1522` and
 `service/worker/workerdeployment/client.go:376-382,398-403,1184-1202,1521-1535,1566-1584 @ v1.32.0`).
+
+Admission needs only a count up to the namespace limit. DSQL limits the
+input to the count using the namespace prefix of the primary key. The
+in-memory store counts matching keys up to the same bound. Neither reads
+other deployments' versions, queues or metadata on each rejected poll.
+At capacity the registry looks up the requested name once more. If a
+concurrent creator won, the caller retries against that deployment, even
+if the name sorts beyond the first 100. For example, two creates of
+`z` with the same request ID return the winner's token even when another
+start takes the namespace to 101 deployments.
+
+Production uses 100. Conformance builds read `matching.maxDeployments`
+on each admission attempt and report the limit used in the error. For
+example, the versioning suite sets the limit to 1,000
+(`tests/versioning_3_test.go:75-77 @ v1.32.0`).
+
+The gRPC headers use Go's short strings for every typed resource
+exhaustion error. For example, the deployment limit sends
+`X-Resource-Exhausted-Cause` with `WorkerDeploymentLimits` and
+`X-Resource-Exhausted-Scope` with `Namespace`. A start refused under load
+sends `SystemOverloaded` and `System`. The trailers carry the numeric
+cause and scope in `ResourceExhaustedFailure`
+(`common/rpc/interceptor/frontend_service_error.go:16-20,40-50 @ v1.32.0`
+and `enums/v1/failed_cause.pb.go:566-596,644-656` in go.temporal.io/api v1.63.5).
 
 With `allow_no_pollers`, a missing deployment starts with unversioned
 current, no ramp, an empty modifier and its own conflict token. The registry
@@ -351,6 +374,18 @@ wins that write, the retry checks the queues again before returning an error
 `service/worker/workerdeployment/workflow.go:650-657,678-693,869-888,946-965,1031-1049,1371-1406`,
 `service/worker/workerdeployment/activities.go:293-300` and
 `service/worker/workerdeployment/client.go:1431,1720-1724,1831-1845 @ v1.32.0`).
+
+**List timing decision.** Tokeira lists the committed version immediately.
+For example, if R is the newest version after a failed queue check,
+`ListWorkerDeployments` shows R as latest while C stays current. Temporal
+reads the latest summary from the visibility memo. Adding R does not
+refresh that memo, and the failed check returns before the routing update
+would refresh it. List can therefore show the previous version until a
+later memo update reaches visibility. This lag is transient and has no
+defined ordering against a caller's next List. Reading the same document
+as Describe avoids inventing a delay or storing a second summary
+(`service/worker/workerdeployment/client.go:729-743,760-785` and
+`service/worker/workerdeployment/workflow.go:678-693,946-970,1031-1049,1371-1406,1531-1537,1795-1804,1832-1838 @ v1.32.0`).
 
 Deletion by a non-manager succeeds for an absent version. A current or
 ramping version returns `FAILED_PRECONDITION` with “cannot be deleted
@@ -1038,6 +1073,7 @@ iteration, whose order is unspecified.
 
 | Spec and criterion | New wording |
 |--------------------|-------------|
+| `worker-deployments` Req 1.1, 2.16 and the `CreateWorkerDeployment` error column for `deployment_name` | At the namespace limit, explicit creation and first poll registration of a new name return `RESOURCE_EXHAUSTED` and create nothing. Existing names still allow registration and idempotent create retries (`service/worker/workerdeployment/client.go:1194-1202,1525-1535 @ v1.32.0`). |
 | `worker-deployments` Req 3.1, 3.4, 3.7, 4.1, 4.5, 4.8 and Property 5 | Only changes to current, ramp or percentage advance routing. A modifier-only write checks and replaces the token without changing routing or its timestamps (`service/worker/workerdeployment/workflow.go:895-897,964-965,1410-1412,1531-1532 @ v1.32.0`). |
 | `worker-deployments` Property 6 | An exact repeat returns the existing token before conflict validation. A token mismatch rejects the update but keeps a deployment started for it (`service/worker/workerdeployment/workflow.go:796-804,1250-1258,1303-1310` and `service/history/api/multioperation/api.go:344-374 @ v1.32.0`). |
 | `worker-deployments` Property 7 | A failed queue check preserves the version started by a current or ramp request and leaves routing unchanged (`service/worker/workerdeployment/workflow.go:869-888,946-965,1031-1049,1371-1406 @ v1.32.0`). |

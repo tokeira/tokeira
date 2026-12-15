@@ -6,7 +6,7 @@
 //! SQLx failures propagate from that delete's commit (line 230) and the read's
 //! snapshot commit (line 151). Policy/deployment reads likewise propagate SQLx
 //! (dsql/task_queue_config.rs:116–132;
-//! dsql/worker_deployment_repository.rs:84–100,270–298,319–331).
+//! dsql/worker_deployment_repository.rs:84–100,263–277,295–323,344–356).
 
 use super::{
     super::{ResourceKey, StoreAccess, StoreOutcome, WriteDomain},
@@ -203,6 +203,21 @@ impl<R: WorkerDeploymentRepository> WorkerDeploymentRepository for HookedReposit
             self.inner.delete_deployment(key, expected),
             deployment_outcome,
             faults::deployment,
+        )
+        .await
+    }
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        let call = self.call(
+            "WorkerDeploymentRepository",
+            "count_deployments",
+            StoreAccess::Read,
+            vec![ResourceKey::Namespace(namespace_id)],
+        )?;
+        self.invoke(
+            call,
+            self.inner.count_deployments(namespace_id, limit),
+            outcomes::applied,
+            faults::raw,
         )
         .await
     }

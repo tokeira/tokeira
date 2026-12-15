@@ -98,6 +98,19 @@ const UNVERSIONED_VERSION_SENTINEL: &str = "__unversioned__";
 const AUTO_CREATE_REQUEST_ID_PREFIX: &str = "_auto_create_";
 
 #[cfg(not(feature = "conformance"))]
+fn max_deployments_per_namespace() -> usize {
+    MAX_DEPLOYMENTS_PER_NAMESPACE
+}
+
+#[cfg(feature = "conformance")]
+fn max_deployments_per_namespace() -> usize {
+    crate::conformance::reads()
+        .get_i64("matching.maxDeployments")
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(MAX_DEPLOYMENTS_PER_NAMESPACE)
+}
+
+#[cfg(not(feature = "conformance"))]
 fn max_versions_per_deployment() -> usize {
     MAX_VERSIONS_PER_DEPLOYMENT
 }
@@ -2589,16 +2602,30 @@ impl DeploymentRegistry {
         expected: Option<ConflictToken>,
     ) -> Result<DeploymentCasResult, RegistryError> {
         if expected.is_none() {
-            let deployments = self
+            let limit = max_deployments_per_namespace();
+            let count = self
                 .repository
-                .list_deployments(record.namespace_id, None, MAX_DEPLOYMENTS_PER_NAMESPACE)
+                .count_deployments(record.namespace_id, limit)
                 .await
                 .map_err(RegistryError::from_storage_error)?;
-            if deployments.len() >= MAX_DEPLOYMENTS_PER_NAMESPACE {
-                if deployments.iter().any(|other| other.name == record.name) {
+            if count >= limit {
+                // A competing start can sort beyond the counted keys when
+                // several names fill the last slot. Check this name exactly
+                // so the retry can apply the winner's idempotency rules.
+                let key = DeploymentKey {
+                    namespace_id: record.namespace_id,
+                    deployment_name: record.name,
+                };
+                if self
+                    .repository
+                    .load_deployment(&key)
+                    .await
+                    .map_err(RegistryError::from_storage_error)?
+                    .is_some()
+                {
                     return Ok(DeploymentCasResult::AlreadyExists);
                 }
-                return Err(RegistryError::DeploymentLimitReached);
+                return Err(RegistryError::DeploymentLimitReached(limit));
             }
         }
         self.repository
@@ -3147,10 +3174,11 @@ pub enum RegistryError {
     NotFoundMessage(String),
     #[error("worker deployment precondition failed: {0}")]
     FailedPrecondition(String),
-    /// Deployment admission has a namespace-scoped gRPC detail that
-    /// contention in the registry's retry loop must never produce.
-    #[error("reached maximum deployments in namespace ({MAX_DEPLOYMENTS_PER_NAMESPACE})")]
-    DeploymentLimitReached,
+    /// Carry the limit observed at refusal so a conformance override change
+    /// cannot alter the error in transit. Only deployment admission gets
+    /// this namespace-scoped detail, never contention in the retry loop.
+    #[error("reached maximum deployments in namespace ({0})")]
+    DeploymentLimitReached(usize),
     #[error("{0}")]
     ResourceExhausted(String),
     #[error("invalid worker deployment argument: {0}")]
@@ -5222,7 +5250,7 @@ mod tests {
             RegistryError::NotFound => RegistryErrorKind::NotFound,
             RegistryError::NotFoundMessage(_) => RegistryErrorKind::NotFound,
             RegistryError::FailedPrecondition(_) => RegistryErrorKind::FailedPrecondition,
-            RegistryError::DeploymentLimitReached | RegistryError::ResourceExhausted(_) => {
+            RegistryError::DeploymentLimitReached(_) | RegistryError::ResourceExhausted(_) => {
                 RegistryErrorKind::ResourceExhausted
             }
             RegistryError::InvalidArgument(_) => RegistryErrorKind::InvalidArgument,
@@ -7964,6 +7992,8 @@ mod tests {
     struct ReactivationStore {
         inner: Arc<InMemoryStore>,
         reads: AtomicUsize,
+        counted_keys: AtomicUsize,
+        documents: AtomicUsize,
         listings: AtomicUsize,
         allow_writes: bool,
         pause_listing: AtomicBool,
@@ -7990,6 +8020,8 @@ mod tests {
                 self.resume.notified().await;
             }
             let snapshot = self.inner.load_deployment(key).await?;
+            self.documents
+                .fetch_add(usize::from(snapshot.is_some()), Ordering::Relaxed);
             if self.pause_next_read.swap(false, Ordering::Relaxed) {
                 self.captured.notify_one();
                 self.resume.notified().await;
@@ -8021,15 +8053,28 @@ mod tests {
             self.inner.delete_deployment(key, expected).await
         }
 
+        async fn count_deployments(
+            &self,
+            namespace_id: NamespaceId,
+            limit: usize,
+        ) -> anyhow::Result<usize> {
+            let count = self.inner.count_deployments(namespace_id, limit).await?;
+            self.counted_keys.fetch_add(count, Ordering::Relaxed);
+            Ok(count)
+        }
+
         async fn list_deployments(
             &self,
             namespace_id: NamespaceId,
             after: Option<&DeploymentName>,
             limit: usize,
         ) -> anyhow::Result<Vec<StoredWorkerDeployment>> {
-            self.inner
+            let records = self
+                .inner
                 .list_deployments(namespace_id, after, limit)
-                .await
+                .await?;
+            self.documents.fetch_add(records.len(), Ordering::Relaxed);
+            Ok(records)
         }
 
         async fn list_all_for_namespace(
@@ -8038,6 +8083,7 @@ mod tests {
         ) -> anyhow::Result<Vec<StoredWorkerDeployment>> {
             self.listings.fetch_add(1, Ordering::Relaxed);
             let records = self.inner.list_all_for_namespace(namespace_id).await?;
+            self.documents.fetch_add(records.len(), Ordering::Relaxed);
             if self.pause_listing.swap(false, Ordering::Relaxed) {
                 self.captured.notify_one();
                 self.resume.notified().await;

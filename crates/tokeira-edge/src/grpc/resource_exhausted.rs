@@ -2,11 +2,10 @@
 //!
 //! On every `RESOURCE_EXHAUSTED` error that carries a cause and scope, v1.32.0's
 //! frontend adds the response headers `X-Resource-Exhausted-Cause` and
-//! `X-Resource-Exhausted-Scope`, each the enum value's name, such as
-//! `RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW` and `RESOURCE_EXHAUSTED_SCOPE_NAMESPACE`
-//! (`NewFrontendServiceErrorInterceptor`,
-//! `common/rpc/interceptor/frontend_service_error.go:15-55`, installed in
-//! `service/frontend/fx.go:291 @ v1.32.0`). The interceptor sets them with
+//! `X-Resource-Exhausted-Scope`, using Go's short enum strings, such as
+//! `BusyWorkflow` and `Namespace` (`enums/v1/failed_cause.pb.go:566-596,644-656`
+//! in go.temporal.io/api v1.63.5, `common/rpc/interceptor/frontend_service_error.go:16-20,45-49`
+//! and `service/frontend/fx.go:291 @ v1.32.0`). The interceptor sets them with
 //! `grpc.SetHeader`, so grpc-go sends them in a header frame of their own ahead of the
 //! trailers that carry the status, and a caller reads them as headers, not trailers
 //! (`internal/transport/http2_server.go`, `WriteStatus`, in google.golang.org/grpc
@@ -42,6 +41,11 @@ pub(crate) const CAUSE_HEADER: &str = "x-resource-exhausted-cause";
 
 /// The response header that names a resource-exhausted answer's scope.
 pub(crate) const SCOPE_HEADER: &str = "x-resource-exhausted-scope";
+
+/// System Nexus uses this same wire value to distinguish a retryable overload
+/// from a namespace limit (common/util.go:204-209,338-345 @ v1.32.0 and
+/// enums/v1/failed_cause.pb.go:644-656 in go.temporal.io/api v1.63.5).
+pub(crate) const SYSTEM_SCOPE: &str = "System";
 
 /// The headers of a gRPC answer that belong in its trailers.
 const STATUS_HEADERS: [&str; 3] = ["grpc-status", "grpc-message", "grpc-status-details-bin"];
@@ -127,9 +131,11 @@ fn split_status(response: Response<Body>) -> Response<Body> {
 mod tests {
     use std::convert::Infallible;
 
-    use tonic::{Code, Status, codegen::Body as _, metadata::MetadataMap};
+    use tokeira_runtime::RegistryError;
+    use tonic::{Code, Status, codegen::Body as _};
 
     use super::*;
+    use crate::{errors::EdgeError, grpc::runtime_adapter::registry_error_to_edge};
 
     fn grpc_request(path: &str) -> Request<Body> {
         Request::builder()
@@ -153,22 +159,49 @@ mod tests {
         })
     }
 
-    fn exhausted() -> Status {
-        let mut metadata = MetadataMap::new();
-        metadata.insert(
-            CAUSE_HEADER,
-            "RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW".parse().unwrap(),
-        );
-        metadata.insert(
-            SCOPE_HEADER,
-            "RESOURCE_EXHAUSTED_SCOPE_NAMESPACE".parse().unwrap(),
-        );
-        Status::with_metadata(Code::ResourceExhausted, "busy", metadata)
-    }
-
     #[tokio::test]
     async fn cause_and_scope_are_headers_and_the_status_is_in_the_trailers() {
-        let mut service = ResourceExhaustedHeadersLayer.layer(answering(exhausted()));
+        for (error, cause, scope) in [
+            (
+                EdgeError::ConcurrentLimitExceeded("updates".into()),
+                "ConcurrentLimit",
+                "Namespace",
+            ),
+            (EdgeError::TooManyLongPolls, "ConcurrentLimit", "Namespace"),
+            (EdgeError::WorkflowBusy, "BusyWorkflow", "Namespace"),
+            (EdgeError::WorkflowClosing, "BusyWorkflow", "Namespace"),
+            (
+                EdgeError::ConsistentQueryBufferExceeded,
+                "BusyWorkflow",
+                "Namespace",
+            ),
+            (
+                EdgeError::LaneOverloaded("busy".into()),
+                "SystemOverloaded",
+                "System",
+            ),
+            (
+                EdgeError::StartRefusedForLoad("busy".into()),
+                "SystemOverloaded",
+                "System",
+            ),
+            (
+                EdgeError::PersistenceLimitExceeded,
+                "PersistenceLimit",
+                "System",
+            ),
+            (
+                registry_error_to_edge(RegistryError::DeploymentLimitReached(100)),
+                "WorkerDeploymentLimits",
+                "Namespace",
+            ),
+        ] {
+            assert_exhausted_response(error.into(), cause, scope).await;
+        }
+    }
+
+    async fn assert_exhausted_response(expected: Status, cause: &str, scope: &str) {
+        let mut service = ResourceExhaustedHeadersLayer.layer(answering(expected.clone()));
         let response = service
             .call(grpc_request(
                 "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution",
@@ -177,14 +210,8 @@ mod tests {
             .unwrap();
         let (parts, body) = response.into_parts();
         assert_eq!(body.size_hint().exact(), None, "no content-length is sent");
-        assert_eq!(
-            parts.headers[CAUSE_HEADER],
-            "RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW"
-        );
-        assert_eq!(
-            parts.headers[SCOPE_HEADER],
-            "RESOURCE_EXHAUSTED_SCOPE_NAMESPACE"
-        );
+        assert_eq!(parts.headers[CAUSE_HEADER], cause);
+        assert_eq!(parts.headers[SCOPE_HEADER], scope);
         assert!(!parts.headers.contains_key("grpc-status"));
         let trailers = body
             .collect()
@@ -195,8 +222,10 @@ mod tests {
             .expect("trailers");
         let status = Status::from_header_map(&trailers).expect("status in the trailers");
         assert_eq!(status.code(), Code::ResourceExhausted);
-        assert_eq!(status.message(), "busy");
+        assert_eq!(status.message(), expected.message());
+        assert_eq!(status.details(), expected.details());
         assert!(!trailers.contains_key(CAUSE_HEADER));
+        assert!(!trailers.contains_key(SCOPE_HEADER));
     }
 
     #[tokio::test]
@@ -212,7 +241,8 @@ mod tests {
         assert!(response.headers().contains_key("grpc-status"));
         assert!(!response.headers().contains_key(CAUSE_HEADER));
 
-        let mut internal = ResourceExhaustedHeadersLayer.layer(answering(exhausted()));
+        let mut internal =
+            ResourceExhaustedHeadersLayer.layer(answering(EdgeError::WorkflowBusy.into()));
         let response = internal
             .call(grpc_request("/tokeira.Internal/Offer"))
             .await

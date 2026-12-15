@@ -7,6 +7,7 @@ use tokeira_proto::{
         },
         errordetails::v1::{
             NamespaceAlreadyExistsFailure, NamespaceInvalidStateFailure, PermissionDeniedFailure,
+            ResourceExhaustedFailure,
         },
     },
 };
@@ -17,7 +18,7 @@ use tonic::{
 
 use tokeira_storage::NamespaceState;
 
-use super::resource_exhausted::{CAUSE_HEADER, SCOPE_HEADER};
+use super::resource_exhausted::{CAUSE_HEADER, SCOPE_HEADER, SYSTEM_SCOPE};
 use crate::errors::{EdgeError, namespace_invalid_state_message};
 
 impl From<EdgeError> for Status {
@@ -358,21 +359,11 @@ fn busy_workflow_resource_exhausted_status(message: String) -> Status {
 /// The namespace's deployment limit is distinct from exhausted CAS retries.
 /// service/worker/workerdeployment/client.go:398-403,1531-1534 @ v1.32.0
 pub(super) fn deployment_limit_status(message: String) -> Status {
-    let mut status = resource_exhausted_status(
+    resource_exhausted_status(
         ResourceExhaustedCause::WorkerDeploymentLimits,
         ResourceExhaustedScope::Namespace,
         message,
-    );
-    // The frontend calls String() on both enums. Go spells these names
-    // differently from the proto constants (enums/v1/failed_cause.pb.go:590-591,648-649
-    // in go.temporal.io/api v1.63.5, common/rpc/interceptor/frontend_service_error.go:45-49 @ v1.32.0).
-    let headers = status.metadata_mut();
-    headers.insert(
-        CAUSE_HEADER,
-        MetadataValue::from_static("WorkerDeploymentLimits"),
-    );
-    headers.insert(SCOPE_HEADER, MetadataValue::from_static("Namespace"));
-    status
+    )
 }
 
 /// Build a RESOURCE_EXHAUSTED status carrying a `ResourceExhaustedFailure`
@@ -384,9 +375,6 @@ fn resource_exhausted_status(
     scope: ResourceExhaustedScope,
     message: String,
 ) -> Status {
-    use prost::Message as _;
-    use tokeira_proto::public::temporal::api::errordetails::v1::ResourceExhaustedFailure;
-
     let failure = ResourceExhaustedFailure {
         cause: cause as i32,
         scope: scope as i32,
@@ -401,16 +389,32 @@ fn resource_exhausted_status(
         message: message.clone(),
         details: vec![detail],
     };
-    // v1.32.0 names the cause and scope in response headers too; the server's
-    // `ResourceExhaustedHeadersLayer` sends these two entries as headers ahead of the
-    // status (`common/rpc/interceptor/frontend_service_error.go:45-49 @ v1.32.0`).
+    // The frontend calls Go's String() on both enums. Prost's as_str_name()
+    // gives the longer proto identifiers. Keep the mapping exhaustive so a
+    // new cause requires checking its public spelling.
+    // common/rpc/interceptor/frontend_service_error.go:16-20,45-49 @ v1.32.0
+    // enums/v1/failed_cause.pb.go:566-596,644-656 in go.temporal.io/api v1.63.5
+    let cause = match cause {
+        ResourceExhaustedCause::Unspecified => "Unspecified",
+        ResourceExhaustedCause::RpsLimit => "RpsLimit",
+        ResourceExhaustedCause::ConcurrentLimit => "ConcurrentLimit",
+        ResourceExhaustedCause::SystemOverloaded => "SystemOverloaded",
+        ResourceExhaustedCause::PersistenceLimit => "PersistenceLimit",
+        ResourceExhaustedCause::BusyWorkflow => "BusyWorkflow",
+        ResourceExhaustedCause::ApsLimit => "ApsLimit",
+        ResourceExhaustedCause::PersistenceStorageLimit => "PersistenceStorageLimit",
+        ResourceExhaustedCause::CircuitBreakerOpen => "CircuitBreakerOpen",
+        ResourceExhaustedCause::OpsLimit => "OpsLimit",
+        ResourceExhaustedCause::WorkerDeploymentLimits => "WorkerDeploymentLimits",
+    };
+    let scope = match scope {
+        ResourceExhaustedScope::Unspecified => "Unspecified",
+        ResourceExhaustedScope::Namespace => "Namespace",
+        ResourceExhaustedScope::System => SYSTEM_SCOPE,
+    };
     let mut metadata = MetadataMap::new();
-    for (key, value) in [
-        (CAUSE_HEADER, cause.as_str_name()),
-        (SCOPE_HEADER, scope.as_str_name()),
-    ] {
-        metadata.insert(key, MetadataValue::from_static(value));
-    }
+    metadata.insert(CAUSE_HEADER, MetadataValue::from_static(cause));
+    metadata.insert(SCOPE_HEADER, MetadataValue::from_static(scope));
     Status::with_details_and_metadata(
         Code::ResourceExhausted,
         message,
@@ -627,13 +631,13 @@ pub fn proto_conversion_status(err: ProtoConversionError) -> Status {
 mod tests {
     use super::*;
     use crate::grpc::runtime_adapter::registry_error_to_edge;
-    use tokeira_proto::public::temporal::api::errordetails::v1::ResourceExhaustedFailure;
     use tokeira_runtime::RegistryError;
     use tonic::Code;
 
     #[test]
     fn deployment_limit_reports_namespace_scope_and_worker_deployment_cause() {
-        let status: Status = registry_error_to_edge(RegistryError::DeploymentLimitReached).into();
+        let status: Status =
+            registry_error_to_edge(RegistryError::DeploymentLimitReached(100)).into();
         assert_eq!(status.code(), Code::ResourceExhausted);
         assert_eq!(
             status.message(),
@@ -899,12 +903,9 @@ mod tests {
         // (`common/rpc/interceptor/frontend_service_error.go:45-49 @ v1.32.0`).
         assert_eq!(
             status.metadata().get(CAUSE_HEADER).unwrap(),
-            "RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT"
+            "ConcurrentLimit"
         );
-        assert_eq!(
-            status.metadata().get(SCOPE_HEADER).unwrap(),
-            "RESOURCE_EXHAUSTED_SCOPE_NAMESPACE"
-        );
+        assert_eq!(status.metadata().get(SCOPE_HEADER).unwrap(), "Namespace");
     }
 
     #[test]

@@ -6270,10 +6270,10 @@
       "temporal_key": "matching.maxDeployments",
       "temporal_default": "100",
       "temporal_scope": "Namespace",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "Production admits up to 100 worker deployments per namespace. Conformance tests can override this limit.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:1518 @ v1.32.0",
         ".kiro/specs/configuration-policy/requirements.md"

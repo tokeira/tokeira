@@ -331,10 +331,14 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::TaskQueueDuration,
         disposition: Disposition::Wired,
     },
-    // Worker Deployment admission and drainage are runtime-registry policy. The
-    // v1.31.0 corpus overrides these limits/intervals to exercise boundary and
-    // lifecycle behavior without changing the production defaults
-    // (`common/dynamicconfig/constants.go:492-503,1380-1396 @ v1.31.0`).
+    // The versioning suite shares a namespace across many deployments and
+    // needs room beyond the production default of 100.
+    // tests/versioning_3_test.go:75-77, common/dynamicconfig/constants.go:1518-1522 @ v1.32.0
+    KeySpec {
+        key: "matching.maxDeployments",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
     KeySpec {
         key: "matching.maxVersionsInDeployment",
         value_type: ValueType::Int,
@@ -787,6 +791,7 @@ mod tests {
         "system.enableCrossNamespaceCommands",
     ];
     const WORKER_DEPLOYMENT_KEYS: &[(&str, ValueType)] = &[
+        ("matching.maxDeployments", ValueType::Int),
         ("matching.maxVersionsInDeployment", ValueType::Int),
         ("matching.maxTaskQueuesInDeploymentVersion", ValueType::Int),
         ("matching.PollerHistoryTTL", ValueType::Duration),

@@ -970,3 +970,49 @@ while workers register so I can change routing without racing their polls.
 6. IF a record has no separate public token, THEN THE registry SHALL
    return and accept that record's generation. A version-only write SHALL
    preserve that value across restart.
+
+### Requirement 18: Moving to unversioned workers
+
+**User Story** As an operator, I want to unset the current version so that
+unpinned workflows can continue on unversioned workers.
+
+#### Acceptance Criteria
+
+1. WHEN a non-speculative workflow task starts on a different deployment
+   from the unpinned workflow's effective deployment, THE runtime SHALL
+   start or replace the transition with the poller's target. For example,
+   after current is unset, an unversioned worker starts a task for a run on
+   v1 and the transition targets unversioned workers
+   (`service/history/api/recordworkflowtaskstarted/api.go:151-205 @ v1.32.0`).
+2. WHEN a different activity poller matches the unpinned workflow queue's
+   target, including when both are unversioned, THE runtime SHALL commit
+   the transition and ensure a workflow task exists before refusing the
+   activity start. WHILE a transition is pending, THE runtime SHALL refuse
+   further activity starts in the same way
+   (`service/history/api/recordactivitytaskstarted/api.go:71-91,198-248 @ v1.32.0`).
+3. WHILE a workflow is pinned, THE runtime SHALL leave its deployment
+   unchanged on a poll from a different deployment
+   (`service/history/api/recordactivitytaskstarted/api.go:204-207` and
+   `service/history/workflow/mutable_state_impl.go:9741-9748 @ v1.32.0`).
+4. WHEN a transition starts, THE kernel SHALL clear sticky affinity and
+   replace delivery of an unstarted non-speculative workflow task. WHILE
+   the target is unversioned, THE kernel SHALL use auto-upgrade behavior
+   with no effective deployment, including after snapshot recovery
+   (`service/history/workflow/mutable_state_impl.go:9761-9789,9861-9892` and
+   `service/history/workflow/util.go:180-189,216-225 @ v1.32.0`).
+5. WHILE the transition targets unversioned workers, THE service SHALL
+   return a present `version_transition` in Describe with no
+   `deployment_version` and with `version` set to `__unversioned__`
+   (`service/frontend/workflow_handler.go:3335` and
+   `common/worker_versioning/worker_versioning.go:42,1124-1129,1210-1215 @ v1.32.0`).
+6. WHEN a workflow task completes, THE kernel SHALL close a pending
+   transition and reschedule waiting activities only if the completing
+   worker matches its latest target. WHEN an unversioned worker completes
+   with unspecified behavior, THE kernel SHALL clear the reported version
+   in live execution and replay
+   (`service/history/workflow/workflow_task_state_machine.go:1337-1405 @ v1.32.0`).
+7. WHEN a workflow task completes with effective auto-upgrade behavior,
+   THE kernel SHALL release any exact eager start route so the next task
+   can reach unversioned workers
+   (`service/history/worker_versioning_util.go:200-211` and
+   `common/worker_versioning/worker_versioning.go:268-285 @ v1.32.0`).

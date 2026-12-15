@@ -4259,8 +4259,9 @@ fn validate_supplied_conflict_token(
     supplied: Option<ConflictToken>,
     current: ConflictToken,
 ) -> Result<(), RegistryError> {
-    // Exact repeats have already returned. An omitted token leaves only
-    // the repository generation to fence concurrent writers.
+    // Setters bypass this check for exact repeats. Deletes also call
+    // this helper. An omitted token leaves only the repository generation
+    // to fence concurrent writers.
     // service/worker/workerdeployment/workflow.go:796-804,1250-1256,1305-1310 @ v1.32.0
     if supplied.is_some_and(|token| token != current) {
         Err(RegistryError::FailedPrecondition(

@@ -1,10 +1,14 @@
 //! Completion-owned task contracts through real persistence and timeout recovery.
 
 use super::{discovery_tests::stop, *};
+use crate::{RegisterPolledDeployment, SetCurrent};
 use tokeira_kernel::{
     CompletionWorkflowTaskStart, StickySpec, UpdateProtocolBody, WorkflowCommand, WorkflowTaskType,
 };
-use tokeira_storage::{InMemoryStore, WorkflowDiscoveryRange, WorkflowDispatchRouting};
+use tokeira_storage::{
+    BuildId as StoredBuildId, DeploymentName, DeploymentTaskQueueType, InMemoryStore,
+    WorkflowDiscoveryRange, WorkflowDispatchRouting,
+};
 use tokeira_types::TaskQueueName;
 
 pub(super) async fn fixture() -> (
@@ -791,12 +795,13 @@ async fn failed_completion_never_returns_inline_work() {
 async fn completion_inline_scope_denial_leaves_task_for_authorized_poll() {
     let store = Arc::new(InMemoryStore::default());
     let runtime = TokeiraRuntime::new(
-        store,
+        store.clone(),
         1,
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-    );
+    )
+    .with_worker_deployment_repository(store);
     let mut start = tests::sample_start_request(None, None);
     start.deployment = Some(tokeira_types::DeploymentId("workers".into()));
     start.build_id = Some(tokeira_types::BuildId("build".into()));
@@ -807,6 +812,32 @@ async fn completion_inline_scope_denial_leaves_task_for_authorized_poll() {
         deployment: start.deployment.clone(),
         build_id: start.build_id.clone(),
     };
+    let registry = runtime.deployment_registry().unwrap();
+    let deployment_name = DeploymentName("workers".into());
+    let build_id = StoredBuildId("build".into());
+    registry
+        .register_polled_deployment(RegisterPolledDeployment {
+            namespace_id: queue.namespace_id,
+            deployment_name: deployment_name.clone(),
+            build_id: build_id.clone(),
+            task_queue: queue.task_queue.0.clone(),
+            task_queue_type: DeploymentTaskQueueType::Workflow,
+            identity: "a".into(),
+        })
+        .await
+        .unwrap();
+    registry
+        .set_current_version(SetCurrent {
+            namespace_id: queue.namespace_id,
+            deployment_name,
+            build_id: Some(build_id),
+            conflict_token: None,
+            identity: "operator".into(),
+            allow_no_pollers: false,
+            ignore_missing_task_queues: false,
+        })
+        .await
+        .unwrap();
     runtime.start_workflow(start).await.unwrap();
     let first = runtime
         .poll_workflow_task(

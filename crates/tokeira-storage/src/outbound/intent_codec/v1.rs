@@ -209,7 +209,9 @@ impl From<VersioningV1> for WorkflowVersioningInfo {
             behavior: old.behavior,
             deployment_version: old.deployment_version,
             versioning_override: old.versioning_override.map(Into::into),
-            version_transition: old.version_transition,
+            version_transition: old
+                .version_transition
+                .map(tokeira_kernel::VersionTarget::Deployment),
             revision_number: old.revision_number,
             continue_as_new_initial_versioning_behavior: old
                 .continue_as_new_initial_versioning_behavior,

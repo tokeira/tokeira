@@ -639,7 +639,7 @@ fn an_override_and_a_transition_leave_the_list() {
     run.completion(Some(version("v0")), VersioningBehavior::AutoUpgrade, 2048);
     run.apply(Command::StartDeploymentTransition(
         StartDeploymentTransitionRequest {
-            target: version("v8"),
+            target: tokeira_kernel::VersionTarget::Deployment(version("v8")),
             revision_number: 1,
             now: now(),
         },
@@ -650,7 +650,7 @@ fn an_override_and_a_transition_leave_the_list() {
             .versioning_info
             .as_ref()
             .and_then(|info| info.version_transition.clone()),
-        Some(version("v8"))
+        Some(tokeira_kernel::VersionTarget::Deployment(version("v8")))
     );
     assert_eq!(run.list(), Some(&vec!["d:v0".to_owned()]));
 }

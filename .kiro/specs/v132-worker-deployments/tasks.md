@@ -295,6 +295,24 @@ built with `--features conformance`.
       keep revisions per selected target, test the four root permits
       and document the start delay during a refresh.
     - _Requirements: 2.14, 16.4, 16.14, 16.17_
+  - [x] 4.6e Persist transitions to unversioned workers
+    - DONE. The kernel and both start commands distinguish an absent
+      transition from an unversioned target. Snapshot tests cover the
+      marker, conflicting targets and the positional layout.
+    - _Requirements: 18.1, 18.2, 18.4_
+  - [x] 4.6f Route and describe a move to unversioned workers
+    - DONE. Tests cover unsetting current after ordinary and eager starts,
+      both poll paths, pins, refused activity starts, Describe, waiting
+      activities and replay.
+    - _Requirements: 18.1–18.7_
+  - [x] 4.6g Property test for replacement transitions (Property 14)
+    - DONE. Vary the build, revision and direction. Only completion on
+      the latest target releases the activities.
+    - _Requirements: 18.4, 18.6_
+  - [x] 4.6h Check conditional routing updates during registration
+    - DONE. A setter retries after losing its write to registration.
+      A paused clock exercises the full registration refusal delay.
+    - _Requirements: 16.6, 17.4, 17.5_
   - [ ] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
     and `TestWorkerDeploymentSuite` clean or classified three times; Ledger rows
@@ -379,8 +397,9 @@ built with `--features conformance`.
   "3.6": ["3.2"], "3.7": ["3.6"], "3.8": ["3.7"], "3.9": ["3.7"], "3.10": ["3.9"],
   "4.1": [], "4.2": [], "4.3": ["3.2"], "4.4": ["3.7"], "4.5": ["4.4"],
   "4.6": ["4.3"], "4.6a": ["1.6f", "4.4"],
-  "4.6b": ["1.6e"], "4.6c": ["4.6b"], "4.6d": ["4.6a"],
-  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6c", "4.6d"],
+  "4.6b": ["3.6"], "4.6c": ["4.6b"], "4.6d": ["4.6a"],
+  "4.6e": ["4.6a"], "4.6f": ["4.6e"], "4.6g": ["4.6e"], "4.6h": ["4.6b"],
+  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6c", "4.6d", "4.6f", "4.6g", "4.6h"],
   "5.1": [], "5.2": ["5.1"], "5.3": [], "5.4": ["5.2", "5.3"], "5.5": ["5.4"],
   "5.6": ["5.2"], "5.7": ["5.4", "5.5", "5.6"], "5.8": ["5.4"],
   "5.9": ["4.7", "5.7", "5.8"]
@@ -393,7 +412,7 @@ built with `--features conformance`.
   completion transitions. It uses the existing activity stamp. The two override
   forms, the optional child override, the two lineage revisions and the start
   request field follow the design. No transition kind is added.
-- Stored data follows design § Data models. Section 13 holds notification revisions. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
+- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
 - The release note states the runs a rollback can no longer read (design § Data models).
 - Group 5 touches no kernel code and no history: the provider check result is advisory
   controller state (design § Compute status).

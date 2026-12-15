@@ -2040,14 +2040,10 @@ impl BasicKernel {
 
     /// Start a Worker Deployment transition and ensure a WFT exists to observe it.
     ///
-    /// This mirrors the activity-start coupling in Temporal v1.31.0
-    /// `service/history/api/recordactivitytaskstarted/api.go:75`, where a
-    /// transition-triggering activity start mutates mutable state and requests
-    /// `CreateWorkflowTask`, and
-    /// `service/history/workflow/mutable_state_impl.go:9060`, where
-    /// `StartDeploymentTransition` reschedules pending WFTs. The runtime owns
-    /// the live routing decision; this command only applies that decision in the
-    /// deterministic kernel.
+    /// A redirect rejects the activity. Without a replacement workflow task
+    /// the transition could then wait forever for a completion.
+    /// service/history/api/recordactivitytaskstarted/api.go:71-91 and
+    /// service/history/workflow/mutable_state_impl.go:9770-9778,9861-9892 @ v1.32.0
     fn apply_start_deployment_transition(
         &self,
         loaded: LoadedRun,
@@ -2066,7 +2062,7 @@ impl BasicKernel {
         if builder.state.pending_workflow_task.is_none() {
             builder.schedule_workflow_task();
         } else {
-            builder.redispatch_pending_workflow_task_for_transition(&req.target);
+            builder.redispatch_pending_workflow_task_for_transition(req.target.deployment());
         }
         builder.finish()
     }
@@ -9014,15 +9010,15 @@ impl TransitionBuilder {
 
     /// Fence and regenerate delivery for an unstarted WFT after its deployment target changes.
     ///
-    /// Temporal v1.31.0 bumps `WorkflowTaskStamp` and regenerates the scheduling
-    /// task without changing history (`mutable_state_impl.go:9178-9212`).
+    /// Temporal bumps `WorkflowTaskStamp` and regenerates the scheduling task
+    /// without changing history (service/history/workflow/mutable_state_impl.go:9861-9892 @ v1.32.0).
     /// Tokeira's broker token is `logical_seq`, so advancing that internal value
     /// makes any already-offered task stale while the replacement effect carries
     /// the same history schedule id and attempt. The effect remains declarative:
     /// only the runtime performs the eventual queue write.
     fn redispatch_pending_workflow_task_for_transition(
         &mut self,
-        target: &crate::state::WorkerDeploymentVersionRef,
+        target: Option<&crate::state::WorkerDeploymentVersionRef>,
     ) {
         let Some(mut pending) = self.state.pending_workflow_task.clone() else {
             return;
@@ -9044,8 +9040,8 @@ impl TransitionBuilder {
                 namespace_id: self.state.namespace_id,
                 task_queue: self.state.task_queue.clone(),
                 task_kind: tokeira_types::TaskKind::Workflow,
-                deployment: Some(DeploymentId(target.deployment_name.clone())),
-                build_id: Some(BuildId(target.build_id.clone())),
+                deployment: target.map(|version| DeploymentId(version.deployment_name.clone())),
+                build_id: target.map(|version| BuildId(version.build_id.clone())),
             },
             logical_seq,
             sticky_preferred: None,

@@ -550,6 +550,40 @@ fn racing_registries() -> (
 }
 
 #[tokio::test]
+async fn setter_retries_with_the_described_token_after_registration_wins_the_write() {
+    let (contender, winner, store) = racing_registries();
+    let ns = NamespaceId::new();
+    let key = deployment_key(ns, "d");
+    winner
+        .register_polled_deployment(poll(ns, "C"))
+        .await
+        .unwrap();
+    let token = winner
+        .describe_deployment(key.clone())
+        .await
+        .unwrap()
+        .conflict_token;
+    let command = set_current_cmd(ns, "d", Some("C"), Some(token));
+    let (result, ()) = tokio::join!(contender.set_current_version(command), async {
+        store.captured.notified().await;
+        winner
+            .register_polled_deployment(poll(ns, "other"))
+            .await
+            .unwrap();
+        let registered = store.inner.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(registered.public_conflict_token(), token);
+        assert_ne!(registered.conflict_token, token);
+        store.resume.notify_one();
+    });
+    let updated = result.unwrap();
+    assert_eq!(store.writes.load(Ordering::Relaxed), 2);
+    let current = store.inner.load_deployment(&key).await.unwrap().unwrap();
+    assert!(current.versions.contains_key(&BuildId("other".into())));
+    assert_ne!(updated.conflict_token, token);
+    assert_eq!(current.public_conflict_token(), updated.conflict_token);
+}
+
+#[tokio::test]
 async fn concurrent_registrations_retry_on_generation_even_with_the_same_public_token() {
     let (contender, winner, store) = racing_registries();
     let ns = NamespaceId::new();

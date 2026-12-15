@@ -15,8 +15,8 @@ use crate::{
     event::{ActivityResolution, EventGroupMarker, HistoryEventKind},
     state::{
         ActivityState, CompletionCallback, ContinueAsNewVersioningBehavior, Link,
-        OnConflictOptions, ParentClosePolicy, Priority, UserMetadata, VersioningBehavior,
-        VersioningOverride, WorkerDeploymentVersionRef, WorkflowVersioningInfo,
+        OnConflictOptions, ParentClosePolicy, Priority, UserMetadata, VersionTarget,
+        VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef, WorkflowVersioningInfo,
     },
 };
 
@@ -1382,7 +1382,7 @@ pub struct StartWorkflowTaskRequest {
     /// Thresholds in force at this start.
     pub advice_policy: ContinueAsNewAdvicePolicy,
     /// If set, the worker's deployment version differs from the run's effective version.
-    pub deployment_transition: Option<WorkerDeploymentVersionRef>,
+    pub deployment_transition: Option<VersionTarget>,
     /// Routing revision attached to the deployment transition decision.
     pub deployment_transition_revision_number: Option<i64>,
     /// Queue from which the runtime delivered this task.
@@ -1438,8 +1438,8 @@ pub struct StickySpec {
 /// (`service/history/api/recordactivitytaskstarted/api.go:75 @ v1.31.0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StartDeploymentTransitionRequest {
-    /// Target Worker Deployment Version chosen by runtime routing.
-    pub target: WorkerDeploymentVersionRef,
+    /// The poller's target, including a move to unversioned workers.
+    pub target: VersionTarget,
     /// Routing revision that justified this transition.
     ///
     /// This is the activity dispatch revision, not a freshly-loaded registry

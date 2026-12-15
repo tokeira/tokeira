@@ -1,0 +1,5 @@
+kind: fixed
+body: Unpinned workflows can move to unversioned workers. Earlier builds ignore the pending move, can start activities during it and drop the marker on rewrite.
+time: 2026-12-15T21:22:29+00:00
+custom:
+    Slice: 1be27218-6049-4ac9-a0c8-03027ed8b1a8

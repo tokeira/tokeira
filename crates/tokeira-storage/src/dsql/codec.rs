@@ -106,13 +106,14 @@ pub fn decode_priority(bytes: &[u8]) -> Result<Priority> {
     decode(bytes)
 }
 
-// Version 1 consumes the entire routing payload. Appending a token to it
-// would make earlier readers reject the whole namespace listing.
+// Only an unreleased intermediate build requires an exact version 1
+// payload. A separate version lets it skip the suffix and keep listing
+// the namespace when a public token is present.
 const DEPLOYMENT_TOKEN_VERSION: u8 = 2;
 
-/// Keep the frozen prefix and use the original routing suffix whenever the
-/// public token equals the write generation. Earlier readers ignore version 2
-/// and reconstruct routing from the prefix until they rewrite the record.
+/// A separate public token always selects version 2. Without one, routes
+/// use version 1 and a record without routes keeps just the frozen prefix.
+/// Earlier readers reconstruct routing from the prefix for unknown versions.
 pub fn encode_worker_deployment(record: &StoredWorkerDeployment) -> Result<Vec<u8>> {
     let routes = (!record.queue_routing.is_empty())
         .then(|| crate::api::QueueRoutingTable::pack(record))

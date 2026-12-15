@@ -139,8 +139,8 @@ async fn four_root_refusals_release_permits_on_cancellation_timeout_and_shutdown
     assert_eq!(TokioInstant::now(), short);
     assert_eq!(store.reads.load(Ordering::Relaxed), 5);
     store.fail_next_read.store(true, Ordering::Relaxed);
-    let expired = tokio::time::timeout(StdDuration::from_secs(1), fifth).await;
-    assert!(expired.is_err());
+    tokio::time::advance(StdDuration::from_secs(5)).await;
+    assert_eq!(fifth.await, Err(RegistryError::DeploymentVersionNotReady));
     let mut replacement = refuse();
     let mut queued = refuse();
     std::future::poll_fn(|cx| {
@@ -154,7 +154,7 @@ async fn four_root_refusals_release_permits_on_cancellation_timeout_and_shutdown
     for pending in held.into_iter().chain([replacement, queued]) {
         assert_eq!(pending.await, Err(RegistryError::RegistrationCancelled));
     }
-    assert_eq!(start.elapsed(), StdDuration::from_secs(2));
+    assert_eq!(start.elapsed(), StdDuration::from_secs(6));
     assert!(registry.registrations.lock().unwrap().is_empty());
 }
 

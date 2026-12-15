@@ -36,7 +36,7 @@ use tokeira_kernel::{
         CallbackTrigger as KernelCallbackTrigger, CompletionCallback as KernelCompletionCallback,
         ContinueAsNewVersioningBehavior, Link as KernelLink,
         LinkWorkflowEventReference as KernelLinkWorkflowEventReference, Priority as KernelPriority,
-        VersioningBehavior, VersioningOverride as KernelVersioningOverride,
+        VersionTarget, VersioningBehavior, VersioningOverride as KernelVersioningOverride,
         WorkerDeploymentVersionRef,
     },
 };
@@ -7781,16 +7781,20 @@ fn described_versioning_override(value: &KernelVersioningOverride) -> workflow::
 }
 
 fn deployment_version_transition_from_edge(
-    value: &WorkerDeploymentVersionRef,
+    value: &VersionTarget,
 ) -> workflow::DeploymentVersionTransition {
-    // DescribeWorkflowExecution backfills both the v0.31 dot-form string and
-    // the structured replacement even though mutable state stores only the
-    // structured field (`common/testing/testvars/test_vars.go:276-282` and
-    // `service/history/workflow/mutable_state_impl.go:9084-9088 @ v1.31.0`).
+    // Describe backfills the old string even for a present transition
+    // without a structured version (service/frontend/workflow_handler.go:3335,
+    // common/worker_versioning/worker_versioning.go:42,1124-1129,1210-1215 @ v1.32.0).
     #[allow(deprecated)]
     workflow::DeploymentVersionTransition {
-        version: format!("{}.{}", value.deployment_name, value.build_id),
-        deployment_version: Some(worker_deployment_version_ref_to_proto(value)),
+        version: value.deployment().map_or_else(
+            || "__unversioned__".into(),
+            |version| format!("{}.{}", version.deployment_name, version.build_id),
+        ),
+        deployment_version: value
+            .deployment()
+            .map(worker_deployment_version_ref_to_proto),
     }
 }
 
@@ -12488,7 +12492,10 @@ mod tests {
             arb_versioning_behavior(),
             proptest::option::of(arb_worker_deployment_version_ref()),
             arb_versioning_override(),
-            proptest::option::of(arb_worker_deployment_version_ref()),
+            proptest::option::of(prop_oneof![
+                Just(VersionTarget::Unversioned),
+                arb_worker_deployment_version_ref().prop_map(VersionTarget::Deployment),
+            ]),
             0i64..1_000_000,
             arb_continue_as_new_behavior(),
         )
@@ -12686,11 +12693,16 @@ mod tests {
     #[allow(deprecated)]
     fn assert_optional_deployment_transition(
         actual: Option<&workflow::DeploymentVersionTransition>,
-        expected: Option<&WorkerDeploymentVersionRef>,
+        expected: Option<&VersionTarget>,
     ) -> Result<(), TestCaseError> {
         match (actual, expected) {
             (None, None) => Ok(()),
-            (Some(actual), Some(expected)) => {
+            (Some(actual), Some(VersionTarget::Unversioned)) => {
+                prop_assert_eq!(&actual.version, "__unversioned__");
+                prop_assert!(actual.deployment_version.is_none());
+                Ok(())
+            }
+            (Some(actual), Some(VersionTarget::Deployment(expected))) => {
                 prop_assert_eq!(
                     &actual.version,
                     &format!("{}.{}", expected.deployment_name, expected.build_id)

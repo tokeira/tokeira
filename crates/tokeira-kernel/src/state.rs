@@ -473,7 +473,7 @@ impl WorkflowState {
     pub fn effective_deployment(&self) -> Option<&WorkerDeploymentVersionRef> {
         let info = self.versioning_info.as_ref()?;
         if let Some(transition) = &info.version_transition {
-            return Some(transition);
+            return transition.deployment();
         }
         if let Some(version) = self
             .versioning_override()
@@ -510,15 +510,12 @@ impl WorkflowState {
         }
     }
 
-    /// Start an in-flight transition toward a new Worker Deployment Version.
-    ///
-    /// Mirrors v1.31.0 `MutableState.StartDeploymentTransition`
-    /// (`service/history/workflow/mutable_state_impl.go @ v1.31.0`). Pinned runs
-    /// cannot transition — a pinned workflow must stay on its version, so a
-    /// differing poller's task is dropped by the caller rather than moved.
+    /// Replace any pending target with the poller's target, including unversioned.
+    /// The caller compares deployments first. A pin rejects the move before
+    /// stickiness or delivery can change (service/history/workflow/mutable_state_impl.go:9741-9789 @ v1.32.0).
     pub fn start_version_transition(
         &mut self,
-        target: WorkerDeploymentVersionRef,
+        target: VersionTarget,
         revision_number: i64,
     ) -> Result<(), VersionTransitionError> {
         if self.effective_behavior() == VersioningBehavior::Pinned {
@@ -648,8 +645,10 @@ impl WorkflowState {
         // different build leaves the transition open and cannot release them.
         // service/history/workflow/workflow_task_state_machine.go:1341-1355,1391-1405
         // and service/history/workflow/mutable_state_impl.go:9825-9856 @ v1.32.0
-        let completed_transition =
-            info.version_transition.is_some() && info.version_transition == deployment_version;
+        let completed_transition = info
+            .version_transition
+            .as_ref()
+            .is_some_and(|target| target.deployment() == deployment_version.as_ref());
         if completed_transition {
             info.version_transition = None;
         }
@@ -674,8 +673,16 @@ impl WorkflowState {
         // An unversioned worker that reports a deployment name still records it.
         self.worker_deployment_name = worker_deployment_name;
         self.compact_versioning_info();
+        let effective_behavior = self.effective_behavior();
+        // An eager first task can have an exact start route even without a
+        // pin. Retaining it bypasses matching when current is later unset.
+        // service/history/worker_versioning_util.go:200-211 and
+        // common/worker_versioning/worker_versioning.go:268-285 @ v1.32.0
+        if effective_behavior == VersioningBehavior::AutoUpgrade {
+            self.release_start_route();
+        }
         completed_transition
-            || self.effective_behavior() != previous_behavior
+            || effective_behavior != previous_behavior
             || self.effective_deployment() != previous.as_ref()
     }
 
@@ -806,11 +813,8 @@ impl WorkflowState {
         // A pin replaced by a move to the same build still loses its exact
         // start route. Otherwise that route bypasses live routing even after
         // the move clears (service/history/workflow/workflow_task_state_machine.go:1382-1390
-        // and service/history/workflow/util.go:180-206 @ v1.32.0). A legacy
-        // assignment has no deployment and keeps its build.
-        if self.deployment.take().is_some() {
-            self.build_id = None;
-        }
+        // and service/history/workflow/util.go:180-206 @ v1.32.0).
+        self.release_start_route();
         if self.effective_behavior() == behavior && self.effective_deployment() == previous.as_ref()
         {
             return false;
@@ -820,6 +824,13 @@ impl WorkflowState {
         }
         self.sticky = None;
         true
+    }
+
+    fn release_start_route(&mut self) {
+        // A legacy build assignment has no deployment and survives the move.
+        if self.deployment.take().is_some() {
+            self.build_id = None;
+        }
     }
 
     fn compact_versioning_info(&mut self) {
@@ -1528,9 +1539,12 @@ pub struct WorkflowVersioningInfo {
     pub deployment_version: Option<WorkerDeploymentVersionRef>,
     /// Execution-scoped override with precedence over behavior.
     pub versioning_override: Option<VersioningOverride>,
-    /// In-flight transition target while a task is moving to a new version.
-    pub version_transition: Option<WorkerDeploymentVersionRef>,
-    /// Monotonic routing-decision counter used as a dispatch staleness fence.
+    /// A present target can itself be unversioned. The positional snapshot
+    /// holds only named targets. Storage restores the other case from section 12.
+    #[serde(with = "transition_version")]
+    pub version_transition: Option<VersionTarget>,
+    /// Dispatch revision of the current directive. Moving to the default
+    /// queue can reset it to zero (service/matching/task_queue_partition_manager.go:2139,2215,2263-2267 @ v1.32.0).
     pub revision_number: i64,
     /// Continue-as-new behavior for the first task of this run and retries.
     pub continue_as_new_initial_versioning_behavior: ContinueAsNewVersioningBehavior,
@@ -1599,7 +1613,33 @@ pub struct WorkerDeploymentVersionRef {
     pub build_id: String,
 }
 
-/// Version target retained by per-run notification lineage.
+mod transition_version {
+    //! Keep the frozen optional version in positional state and history.
+    //! A pending move belongs to the run and never passes to a successor.
+    use super::{VersionTarget, WorkerDeploymentVersionRef};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        target: &Option<VersionTarget>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        target
+            .as_ref()
+            .and_then(VersionTarget::deployment)
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<VersionTarget>, D::Error> {
+        Ok(
+            Option::<WorkerDeploymentVersionRef>::deserialize(deserializer)?
+                .map(VersionTarget::Deployment),
+        )
+    }
+}
+
+/// Version target retained by transitions and per-run notification lineage.
 ///
 /// `Option<VersionTarget>` is intentionally two-layered: `None` means no
 /// observation exists, while `Some(Unversioned)` preserves a present Temporal
@@ -1613,6 +1653,15 @@ pub enum VersionTarget {
 }
 
 impl VersionTarget {
+    /// The effective deployment of a present target. An unversioned target
+    /// masks the previous deployment even though it has no version of its own.
+    pub fn deployment(&self) -> Option<&WorkerDeploymentVersionRef> {
+        match self {
+            Self::Deployment(version) => Some(version),
+            Self::Unversioned => None,
+        }
+    }
+
     /// Convert a runtime-resolved routing target into its durable lineage form.
     pub fn from_deployment(version: Option<WorkerDeploymentVersionRef>) -> Self {
         version.map_or(Self::Unversioned, Self::Deployment)
@@ -2049,7 +2098,7 @@ pub(crate) mod tests {
             .versioning_info
             .as_mut()
             .expect("versioning info")
-            .version_transition = Some(transition_version.clone());
+            .version_transition = Some(VersionTarget::Deployment(transition_version.clone()));
         assert_eq!(state.effective_behavior(), VersioningBehavior::AutoUpgrade);
         assert_eq!(state.effective_deployment(), Some(&transition_version));
     }
@@ -2123,7 +2172,7 @@ pub(crate) mod tests {
         });
         let before = state.clone();
 
-        let result = state.start_version_transition(target_version, 12);
+        let result = state.start_version_transition(VersionTarget::Deployment(target_version), 12);
 
         assert_eq!(
             result,
@@ -2160,13 +2209,16 @@ pub(crate) mod tests {
         state.workflow_task_attempt = 5;
 
         state
-            .start_version_transition(target_version.clone(), 42)
+            .start_version_transition(VersionTarget::Deployment(target_version.clone()), 42)
             .expect("unpinned workflow can transition");
 
         let info = state
             .versioning_info
             .expect("transition creates versioning info");
-        assert_eq!(info.version_transition, Some(target_version));
+        assert_eq!(
+            info.version_transition,
+            Some(VersionTarget::Deployment(target_version))
+        );
         assert_eq!(info.revision_number, 42);
         assert_eq!(state.sticky, None);
         let pending = state.pending_workflow_task.expect("pending workflow task");
@@ -2198,7 +2250,7 @@ pub(crate) mod tests {
         state.workflow_task_attempt = 5;
 
         state
-            .start_version_transition(target_version.clone(), 42)
+            .start_version_transition(VersionTarget::Deployment(target_version.clone()), 42)
             .expect("unpinned workflow can transition");
 
         let pending = state.pending_workflow_task.expect("pending workflow task");
@@ -2249,7 +2301,7 @@ pub(crate) mod tests {
             behavior: VersioningBehavior::AutoUpgrade,
             deployment_version: None,
             versioning_override: None,
-            version_transition: Some(transition_version.clone()),
+            version_transition: Some(VersionTarget::Deployment(transition_version.clone())),
             revision_number: 9,
             continue_as_new_initial_versioning_behavior:
                 ContinueAsNewVersioningBehavior::Unspecified,
@@ -2262,7 +2314,10 @@ pub(crate) mod tests {
             Some("deployment".into()),
         );
         let info = state.versioning_info.as_ref().expect("versioning info");
-        assert_eq!(info.version_transition, Some(transition_version.clone()));
+        assert_eq!(
+            info.version_transition,
+            Some(VersionTarget::Deployment(transition_version.clone()))
+        );
         assert_eq!(info.deployment_version, Some(other_version));
         assert_eq!(state.effective_deployment(), Some(&transition_version));
 

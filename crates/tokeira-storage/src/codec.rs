@@ -63,6 +63,11 @@
 //! unknown start request. Section 7 has its own frozen representation, independent
 //! of the runtime's queue and receipt types.
 //!
+//! Section 12 ([`UNVERSIONED_TRANSITION_SECTION`]) marks a transition whose
+//! target has no deployment. An earlier reader sees no transition and
+//! drops the marker on rewrite. The next differing poll on a reader that
+//! knows the marker can initiate the move again.
+//!
 //! Section 13 ([`TARGET_REVISIONS_SECTION`]) keeps a notification and a decline
 //! ordered across restarts, along with the operand needed if a pending
 //! start materializes later. A missing section means three zeros.
@@ -194,6 +199,9 @@ pub const HELD_UPDATE_CALLBACKS_SECTION: u32 = 10;
 // a time-only decoder reject the extra bytes instead of dropping a stop.
 // The schedule id prevents assigning a stale observation to a reused id.
 const NEXUS_ATTEMPTS_SECTION: u32 = 11;
+
+/// Empty payload. Named transitions retain their positional version.
+pub const UNVERSIONED_TRANSITION_SECTION: u32 = 12;
 
 /// Notification revisions for the last notification, the decline and the
 /// pending start, in that order. Older writers may discard all three on
@@ -700,6 +708,14 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload,
         });
     }
+    if state.versioning_info.as_ref().is_some_and(|info| {
+        info.version_transition == Some(tokeira_kernel::VersionTarget::Unversioned)
+    }) {
+        sections.push(ExtensionSection {
+            tag: UNVERSIONED_TRANSITION_SECTION,
+            payload: Vec::new(),
+        });
+    }
     if let Some(revisions) = target_revisions(state) {
         sections.push(ExtensionSection {
             tag: TARGET_REVISIONS_SECTION,
@@ -836,6 +852,18 @@ pub(crate) fn apply_state_extension(
                         op.delivery_stopped = true;
                     }
                 }
+            }
+            UNVERSIONED_TRANSITION_SECTION => {
+                let info = state
+                    .versioning_info
+                    .as_mut()
+                    .ok_or("unversioned transition without versioning info")?;
+                // A named target and the marker would disagree about where
+                // work may start. Reject the snapshot before routing from it.
+                if !section.payload.is_empty() || info.version_transition.is_some() {
+                    return Err("invalid unversioned transition marker");
+                }
+                info.version_transition = Some(tokeira_kernel::VersionTarget::Unversioned);
             }
             TARGET_REVISIONS_SECTION => {
                 let (notified, declined, pending) =
@@ -1349,15 +1377,27 @@ mod tests {
                 attached_completion_callbacks: vec![vec![0, 255], vec![]],
             }],
         );
-        // A TKW5 run with both existing sections must still read at zero
-        // revisions. A pending inline start adds only the section 13 tuple.
-        let prefix = postcard::to_allocvec(&(NEXUS_ATTEMPT_ENVELOPE, &held)).unwrap();
-        for (revision, count, suffix) in [(0, "02", ""), (-1, "03", "0d03000001")] {
+        // A pending move inserts the empty marker (0c00) between Nexus
+        // attempts and the revision tuple without changing either payload.
+        for (revision, moving, count, suffix) in [
+            (0, false, "02", ""),
+            (-1, false, "03", "0d03000001"),
+            (-1, true, "04", "0c000d03000001"),
+        ] {
+            let mut held = held.clone();
+            if moving {
+                held.versioning_info = Some(WorkflowVersioningInfo {
+                    behavior: VersioningBehavior::AutoUpgrade,
+                    deployment_version: Some(version("v1")),
+                    version_transition: Some(VersionTarget::Unversioned),
+                    ..Default::default()
+                });
+            }
+            let mut frozen = postcard::to_allocvec(&(NEXUS_ATTEMPT_ENVELOPE, &held)).unwrap();
             held.pending_workflow_task
                 .as_mut()
                 .unwrap()
                 .target_revision_number = revision;
-            let mut frozen = prefix.clone();
             frozen.extend(unhex(&format!(
                 "d8aeada205{count}0a0d0101750101750172020200ff000b1501026f700ece1fbe02160d140000000001026f700e{suffix}"
             )));
@@ -1870,6 +1910,50 @@ mod tests {
                 .target_revision_number = revision;
             assert_eq!(encode_workflow_state(&state).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn unversioned_transition_preserves_the_positional_state() {
+        let mut state = layout_state();
+        state.versioning_info = Some(WorkflowVersioningInfo {
+            behavior: VersioningBehavior::AutoUpgrade,
+            deployment_version: Some(version("v1")),
+            ..Default::default()
+        });
+        let old = positional_encoding(&state);
+        assert_eq!(decode_workflow_state(run_key(), &old).unwrap(), state);
+        state
+            .start_version_transition(VersionTarget::Unversioned, 0)
+            .unwrap();
+        let bytes = encode_workflow_state(&state).unwrap();
+        let marker = bytes.strip_prefix(old.as_slice()).unwrap();
+        assert_eq!(marker, &[216, 174, 173, 162, 5, 1, 12, 0]);
+        assert_eq!(workflow_state_encoded_len(&state).unwrap(), bytes.len());
+        assert_eq!(positional_encoding(&positional_decode(&bytes)), old);
+        assert_eq!(decode_workflow_state(run_key(), &bytes).unwrap(), state);
+
+        state
+            .start_version_transition(VersionTarget::Deployment(version("v2")), 0)
+            .unwrap();
+        let frozen = [
+            2, 1, 1, b'd', 2, b'v', b'1', 0, 1, 1, b'd', 2, b'v', b'2', 0, 0, 0, 0, 0, 0,
+        ];
+        let info = state.versioning_info.as_ref().unwrap();
+        assert_eq!(postcard::to_allocvec(info).unwrap(), frozen);
+        assert_eq!(
+            postcard::from_bytes::<WorkflowVersioningInfo>(&frozen).unwrap(),
+            *info
+        );
+        let mut named = positional_encoding(&state);
+        assert_eq!(encode_workflow_state(&state).unwrap(), named);
+        assert_eq!(decode_workflow_state(run_key(), &named).unwrap(), state);
+        named.extend_from_slice(marker);
+        assert!(decode_workflow_state(run_key(), &named).is_err());
+        assert!(apply_state_extension(&mut layout_state(), marker).is_err());
+        let mut nonempty = bytes;
+        *nonempty.last_mut().unwrap() = 1;
+        nonempty.push(0);
+        assert!(decode_workflow_state(run_key(), &nonempty).is_err());
     }
 
     #[test]

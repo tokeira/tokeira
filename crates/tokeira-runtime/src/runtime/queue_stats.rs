@@ -698,7 +698,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(actual.build_id.as_ref().map(|v| v.0.as_str()), expected);
-                assert_eq!(revision, 2);
+                assert_eq!(revision, if expected.is_some() { 2 } else { 0 });
             }
         }
         store

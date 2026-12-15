@@ -20,9 +20,9 @@ use crate::successor::{
 };
 use prost::Message as _;
 use tokeira_kernel::{
-    ContinueAsNewVersioningBehavior, RetryContinuation, RetryState, VersioningBehavior,
-    VersioningOverride, WorkerDeploymentVersionRef, WorkflowTaskCompletionLimits,
-    WorkflowVersioningInfo,
+    ContinueAsNewVersioningBehavior, RetryContinuation, RetryState, VersionTarget,
+    VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef,
+    WorkflowTaskCompletionLimits, WorkflowVersioningInfo,
 };
 use tokeira_observability::OutcomeLabel;
 use tokeira_proto::failure::{Failure, TimeoutFailureInfo, failure::FailureInfo};
@@ -50,7 +50,7 @@ pub(crate) struct ResolvedWorkflowTaskTarget {
 struct PolledWorkflowTaskTarget {
     home: ShardId,
     resolved: ResolvedWorkflowTaskTarget,
-    deployment_transition: Option<WorkerDeploymentVersionRef>,
+    deployment_transition: Option<VersionTarget>,
     /// Current/Ramping target offered for SDK notification, distinct from a
     /// pinned effective dispatch destination.
     routing_target: Option<WorkerDeploymentVersionRef>,
@@ -391,18 +391,17 @@ pub(crate) fn resolve_workflow_task_target_version(
         };
     };
 
-    if let Some(transition) = &info.version_transition {
-        return ResolvedWorkflowTaskTarget {
-            deployment_version: Some(transition.clone()),
-            revision_number: info.revision_number,
-            pinned: false,
-        };
-    }
-
-    if info.versioning_override.is_none()
-        && let Some(initial_target) = inherited_auto_upgrade_target(routing_config, state)
+    // A transition takes precedence over any override, but its directive
+    // is still auto-upgrade. Matching can therefore redirect the next
+    // task again, including when the current version is unset.
+    // service/history/workflow/util.go:180-189,216-225 and
+    // service/matching/task_queue_partition_manager.go:2214-2230,2263-2267,2355-2374 @ v1.32.0
+    if info.version_transition.is_some()
+        || (info.versioning_override.is_none()
+            && state.previous_started_event_id == 0
+            && info.behavior == VersioningBehavior::AutoUpgrade)
     {
-        return initial_target;
+        return auto_upgrade_target(routing_config, state, info.revision_number);
     }
 
     // An unknown pin has pinned behavior but no override target. In that
@@ -668,62 +667,35 @@ pub(crate) fn use_ramping_version(state: &WorkflowState) -> bool {
         })
 }
 
-/// Resolve the first WFT target for inherited AutoUpgrade state.
-///
-/// Ordinary AutoUpgrade uses the routing target unless its revision is older
-/// than the inherited source revision within the same Deployment; retaining the
-/// source in that one case prevents bounce-back while task-queue routing
-/// converges (service/matching/task_queue_partition_manager.go:2355-2374 @ v1.32.0).
-/// The initial ramp directive survives retries until the first successful
-/// completion (service/history/workflow/mutable_state_impl.go:9805-9820 @ v1.32.0).
-fn inherited_auto_upgrade_target(
+/// A newer directive within the same deployment keeps a pending move
+/// or inherited first task from bouncing back while queue routing catches up.
+/// An unversioned queue always uses the default worker pool. The first
+/// task's ramp directive survives retries until a successful completion.
+/// service/matching/task_queue_partition_manager.go:2156-2166,2214-2230,2355-2374
+/// and service/history/workflow/mutable_state_impl.go:9805-9820 @ v1.32.0
+fn auto_upgrade_target(
     routing_config: &StoredRoutingConfig,
     state: &WorkflowState,
-) -> Option<ResolvedWorkflowTaskTarget> {
-    let info = state.versioning_info.as_ref()?;
-    if state.previous_started_event_id != 0 || info.behavior != VersioningBehavior::AutoUpgrade {
-        return None;
+    directive_revision: i64,
+) -> ResolvedWorkflowTaskTarget {
+    let force_ramp = use_ramping_version(state);
+    let (target, revision_number) =
+        directive_target_with_revision(routing_config, &state.workflow_id, force_ramp);
+    if !force_ramp
+        && let (Some(source), Some(destination)) = (state.effective_deployment(), &target)
+        && source.deployment_name == destination.deployment_name
+        && revision_number < directive_revision
+    {
+        return ResolvedWorkflowTaskTarget {
+            deployment_version: Some(source.clone()),
+            revision_number: directive_revision,
+            pinned: false,
+        };
     }
-    if use_ramping_version(state) {
-        let (target, revision_number) =
-            directive_target_with_revision(routing_config, &state.workflow_id, true);
-        return Some(ResolvedWorkflowTaskTarget {
-            deployment_version: target,
-            revision_number,
-            pinned: false,
-        });
-    }
-
-    let (routing_target, routing_revision) =
-        routing_config_target_with_revision(routing_config, &state.workflow_id);
-    let Some(routing_target) = routing_target else {
-        // With no Current/Ramping target, v1.31.0's matching path falls back to
-        // the default unversioned queue rather than forcing the inherited
-        // source (`getPhysicalQueuesForAdd`, task_queue_partition_manager.go
-        // @ v1.31.0).
-        return Some(ResolvedWorkflowTaskTarget {
-            deployment_version: None,
-            revision_number: routing_revision,
-            pinned: false,
-        });
-    };
-    let source = info.deployment_version.clone();
-    let routing_target_wins = source.as_ref().is_none_or(|source| {
-        routing_target.deployment_name != source.deployment_name
-            || routing_revision >= info.revision_number
-    });
-    if routing_target_wins {
-        Some(ResolvedWorkflowTaskTarget {
-            deployment_version: Some(routing_target),
-            revision_number: routing_revision,
-            pinned: false,
-        })
-    } else {
-        Some(ResolvedWorkflowTaskTarget {
-            deployment_version: source,
-            revision_number: info.revision_number,
-            pinned: false,
-        })
+    ResolvedWorkflowTaskTarget {
+        deployment_version: target,
+        revision_number,
+        pinned: false,
     }
 }
 
@@ -778,6 +750,9 @@ pub(crate) async fn route_activity_task_queue(
         None => {
             queue.deployment = None;
             queue.build_id = None;
+            // Matching leaves the default queue's dispatch revision at zero
+            // (service/matching/task_queue_partition_manager.go:2139,2215,2263-2267 @ v1.32.0).
+            return Ok((queue, 0));
         }
     }
     Ok((queue, revision))
@@ -792,8 +767,8 @@ fn version_key_to_ref(version: &WorkerDeploymentVersionKey) -> WorkerDeploymentV
 
 /// Reconstruct the worker deployment version from the Matching queue key.
 ///
-/// Unversioned pollers intentionally return `None`; they may start work but
-/// cannot prove a target deployment for a version transition.
+/// A missing deployment participates in comparisons, including a move
+/// away from a named version (common/worker_versioning/worker_versioning.go:192-218 @ v1.32.0).
 pub(super) fn poller_deployment_version(queue: &QueueKey) -> Option<WorkerDeploymentVersionRef> {
     Some(WorkerDeploymentVersionRef {
         deployment_name: queue.deployment.as_ref()?.0.clone(),
@@ -804,33 +779,25 @@ pub(super) fn poller_deployment_version(queue: &QueueKey) -> Option<WorkerDeploy
 /// Decide whether a polled workflow task should start a deployment-version
 /// transition toward the poller's version.
 ///
-/// Mirrors v1.31.0 `recordworkflowtaskstarted/api.go @ v1.31.0`: a transition
-/// starts whenever the polling worker's deployment differs from the workflow's
-/// *effective* deployment (`!pollerDeployment.Equal(wfDeployment)`). We do NOT
-/// additionally require the poller to equal the freshly-resolved routing target
-/// — Matching already chose this poller when it dispatched the task, and
-/// re-deriving the routing target here would suppress a legitimate transition
-/// when the routing config advanced between dispatch and start (the staleness
-/// window the dispatch revision number guards). Pinned runs never transition;
-/// `start_version_transition` itself rejects them
-/// (`ErrPinnedWorkflowCannotTransition`), and we also short-circuit on the
-/// resolved-target pin so a pinned run is never offered a transition.
+/// Matching already chose the poller. Comparing it to a fresh routing
+/// target could miss a move when routing changed between dispatch and
+/// start. Compare the poller to the workflow's effective deployment,
+/// including when either side is unversioned.
+/// service/history/api/recordworkflowtaskstarted/api.go:151-205 @ v1.32.0
 fn transition_for_polled_workflow_task(
     state: &WorkflowState,
     target: &ResolvedWorkflowTaskTarget,
     queue: &QueueKey,
     speculative: bool,
-) -> Option<WorkerDeploymentVersionRef> {
-    // A speculative start is transactionally a no-op in v1.31.0: its worker-
-    // deployment transition may be computed, but is applied only if completion
-    // later materializes the speculative task (`recordworkflowtaskstarted/api.go:
-    // 178-197 @ v1.31.0`). Tokeira expresses that observable contract by
-    // withholding the transition operand from the pure start transition.
+) -> Option<VersionTarget> {
+    // A speculative start persists no transition. Its completion can still
+    // change deployment (service/history/api/recordworkflowtaskstarted/api.go:180-191 @ v1.32.0).
     if speculative || target.pinned {
         return None;
     }
-    let poller_version = poller_deployment_version(queue)?;
-    (state.effective_deployment() != Some(&poller_version)).then_some(poller_version)
+    let poller_version = poller_deployment_version(queue);
+    (state.effective_deployment() != poller_version.as_ref())
+        .then(|| VersionTarget::from_deployment(poller_version))
 }
 
 impl<R> TokeiraRuntime<R>
@@ -2120,10 +2087,12 @@ where
             transition_deployment = target
                 .deployment_transition
                 .as_ref()
+                .and_then(VersionTarget::deployment)
                 .map(|version| version.deployment_name.as_str()),
             transition_build_id = target
                 .deployment_transition
                 .as_ref()
+                .and_then(VersionTarget::deployment)
                 .map(|version| version.build_id.as_str()),
             revision_number = target.resolved.revision_number,
             pinned = target.resolved.pinned,
@@ -2138,10 +2107,15 @@ where
             history_size_bytes: target.history_size_bytes,
             advice_policy,
             deployment_transition: target.deployment_transition.clone(),
-            deployment_transition_revision_number: target
-                .deployment_transition
-                .as_ref()
-                .map(|_| target.resolved.revision_number),
+            // The default queue dispatches at revision zero even when
+            // the notification target carries a routing revision.
+            // service/matching/task_queue_partition_manager.go:2139,2214-2230,2263-2267 @ v1.32.0
+            deployment_transition_revision_number: target.deployment_transition.as_ref().map(
+                |target_version| match target_version {
+                    VersionTarget::Unversioned => 0,
+                    VersionTarget::Deployment(_) => target.resolved.revision_number,
+                },
+            ),
             target_version_changed_enabled: advice_policy.target_version_changed_enabled,
             target_revision_number: target.target_revision_number,
             target_deployment_version: target.routing_target,
@@ -4543,7 +4517,7 @@ pub(crate) mod tests {
                 versioning_override: Some(VersioningOverride::Pinned {
                     version: override_version,
                 }),
-                version_transition: Some(transition_version),
+                version_transition: Some(VersionTarget::Deployment(transition_version)),
                 revision_number: 7,
                 continue_as_new_initial_versioning_behavior:
                     ContinueAsNewVersioningBehavior::Unspecified,
@@ -4611,11 +4585,6 @@ pub(crate) mod tests {
         workflow_id: &WorkflowId,
     ) -> ResolvedWorkflowTaskTarget {
         match case {
-            VersioningCase::Transition => ResolvedWorkflowTaskTarget {
-                deployment_version: Some(version_ref("deployment", "transition")),
-                revision_number: 7,
-                pinned: false,
-            },
             VersioningCase::OverridePinned => ResolvedWorkflowTaskTarget {
                 deployment_version: Some(version_ref("deployment", "override")),
                 revision_number: 8,
@@ -4626,7 +4595,8 @@ pub(crate) mod tests {
                 revision_number: 10,
                 pinned: true,
             },
-            VersioningCase::OverrideAutoUpgrade
+            VersioningCase::Transition
+            | VersioningCase::OverrideAutoUpgrade
             | VersioningCase::BehaviorAutoUpgrade
             | VersioningCase::Unversioned => {
                 let (deployment_version, revision_number) =
@@ -4660,7 +4630,10 @@ pub(crate) mod tests {
                 &workflow_queue(Some("deployment"), Some("current")),
                 false,
             ),
-            Some(version_ref("deployment", "current"))
+            Some(VersionTarget::Deployment(version_ref(
+                "deployment",
+                "current"
+            )))
         );
         assert_eq!(
             transition_for_polled_workflow_task(
@@ -4669,10 +4642,11 @@ pub(crate) mod tests {
                 &workflow_queue(Some("deployment"), Some("stale")),
                 false,
             ),
-            Some(version_ref("deployment", "stale"))
+            Some(VersionTarget::Deployment(version_ref(
+                "deployment",
+                "stale"
+            )))
         );
-        // An unversioned poller (no deployment/build_id) cannot start a
-        // transition.
         assert_eq!(
             transition_for_polled_workflow_task(
                 &state,
@@ -4707,6 +4681,15 @@ pub(crate) mod tests {
             }),
         );
         let target = resolve_workflow_task_target_version(&routing, &already_effective);
+        assert_eq!(
+            transition_for_polled_workflow_task(
+                &already_effective,
+                &target,
+                &workflow_queue(None, None),
+                false
+            ),
+            Some(VersionTarget::Unversioned)
+        );
         // Poller already equals the run's effective deployment: no transition.
         assert_eq!(
             transition_for_polled_workflow_task(
@@ -4737,11 +4720,51 @@ pub(crate) mod tests {
             transition_for_polled_workflow_task(
                 &pinned,
                 &target,
-                &workflow_queue(Some("deployment"), Some("current")),
+                &workflow_queue(None, None),
                 false,
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_new_queue_target_can_replace_a_pending_unversioned_transition_or_the_reverse() {
+        let mut state = open_state(
+            "workflow".into(),
+            info_for_case(&VersioningCase::Transition),
+        );
+        let current = version_ref("deployment", "current");
+        let mut routing = routing_config(Some(version_key("deployment", "current")), None, 0.0);
+        routing.current_version_revision_number = 6;
+        assert_eq!(
+            resolve_workflow_task_target_version(&routing, &state).deployment_version,
+            Some(version_ref("deployment", "transition"))
+        );
+        for (config, queue, expected) in [
+            (
+                StoredRoutingConfig::default(),
+                workflow_queue(None, None),
+                VersionTarget::Unversioned,
+            ),
+            (
+                routing,
+                workflow_queue(Some("deployment"), Some("current")),
+                VersionTarget::Deployment(current),
+            ),
+        ] {
+            let resolved = resolve_workflow_task_target_version(&config, &state);
+            assert_eq!(resolved.deployment_version.as_ref(), expected.deployment());
+            let target =
+                transition_for_polled_workflow_task(&state, &resolved, &queue, false).unwrap();
+            assert_eq!(target, expected);
+            state
+                .start_version_transition(target, resolved.revision_number)
+                .unwrap();
+            assert_eq!(state.effective_deployment(), expected.deployment());
+            assert!(
+                transition_for_polled_workflow_task(&state, &resolved, &queue, false).is_none()
+            );
+        }
     }
 
     #[test]

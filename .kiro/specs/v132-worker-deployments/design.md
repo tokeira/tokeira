@@ -503,15 +503,18 @@ Each retry reloads both values. Create and the setters return the result
 of that attempt so a concurrent writer cannot replace the response token.
 
 DSQL suffix version 2 holds eight token bytes and an optional version 1
-routing table. A reader of version 1 requires an exact payload, so the
-writer uses version 2 only when the public token differs. An earlier build
+routing table. Only an unreleased intermediate build requires an exact
+version 1 payload. A separate token selects version 2. Without a separate
+token, routes select version 1 and a record without routes has no suffix.
+An earlier build
 ignores the entire unknown suffix, reconstructs routing from deployment
 fields and drops the token and any retained deliveries on rewrite.
 Embedded snapshots keep the tokens in a separate section 7 keyed by
 deployment, so a reader of section 6 can keep the deliveries. An earlier
 writer drops section 7 on rewrite. In either store the public token then
-defaults to the record generation. A client holding the separate token can
-get one mismatch and should Describe again before retrying.
+defaults to the record generation. During a rolling upgrade, nodes can
+return different tokens for the same record and reject mismatches, so
+finish the rollout before relying on tokens and Describe again before retrying.
 
 #### Version routing times
 
@@ -600,7 +603,7 @@ pin an unversioned notification target at 6. Temporal returns 6 for the pin
 but leaves `TaskDispatchRevisionNumber` at zero on an unpinned default
 queue. Tokeira keeps the selected revision with the target internally so
 the pin check cannot lose it. An auto-upgrade successor sends no notification,
-and an unversioned poll supplies no named transition to carry that revision
+and a transition to unversioned workers stores dispatch revision zero
 (`service/matching/task_queue_partition_manager.go:2139,2156-2172,2198-2209,2214-2230,2263-2267,2349`,
 `service/history/api/recordworkflowtaskstarted/api.go:163-174` and
 `service/history/workflow/workflow_task_state_machine.go:509-518 @ v1.32.0`).
@@ -1205,6 +1208,77 @@ whose queue selects A
 (`service/matching/task_queue_partition_manager.go:2156-2172,2198-2209` and
 `service/history/api/recordactivitytaskstarted/api.go:198-234,315-342 @ v1.32.0`).
 
+### Moving to unversioned workers
+
+Unsetting current lets an unpinned workflow move to unversioned workers.
+For example, a workflow reports v1. After current is unset, an unversioned
+worker starts its next task. Describe still shows v1 as the reported version
+and shows the pending move separately.
+
+An eager task can have an exact start route. When completion establishes
+auto-upgrade behavior, the kernel releases that route so later tasks follow
+the queue. Otherwise unsetting current could leave the run on v1. A pinned
+run keeps its route. A legacy build assignment has no deployment and
+keeps its build ID
+(`service/history/worker_versioning_util.go:200-211` and
+`common/worker_versioning/worker_versioning.go:268-296 @ v1.32.0`).
+
+| Target in the kernel and start commands | Effective deployment | Describe `version_transition` |
+|---|---|---|
+| No transition | Resolve the override and reported version | Absent |
+| `Some(VersionTarget::Deployment(v))` | v | Structured version and `deployment.build` |
+| `Some(VersionTarget::Unversioned)` | None | No structured version and `version = "__unversioned__"` |
+
+The transition message and its deployment version have independent presence
+(`proto/upstream/temporal/api/workflow/v1/message.proto:229,264-271`).
+History clones the stored information. The frontend fills in the legacy
+string on a present transition, including one without a version
+(`service/history/api/describeworkflow/api.go:140`,
+`service/frontend/workflow_handler.go:3335` and
+`common/worker_versioning/worker_versioning.go:42,1124-1129,1210-1215 @ v1.32.0`).
+
+A pending move uses auto-upgrade behavior. Matching can therefore send the
+next task to a different worker if current changes again. A newer directive
+wins over an older queue revision within the same named deployment. When
+the queue selects unversioned workers, the default queue supplies dispatch
+revision zero. A non-speculative start compares the actual poller with the
+effective deployment and replaces the target after marking the task started.
+This leaves that task running. A pin prevents the move
+(`service/history/workflow/util.go:180-189,216-225`,
+`service/matching/task_queue_partition_manager.go:2139,2156-2166,2214-2230,2263-2267,2355-2374`
+and `service/history/api/recordworkflowtaskstarted/api.go:151-205 @ v1.32.0`).
+
+A different activity worker can start the same move if the workflow queue
+also selects that worker. Two absent versions match. An independent
+unversioned activity leaves a workflow whose queue selects v1 on v1.
+The runtime commits the move under the run's fence, clears sticky affinity,
+replaces an unstarted normal task or schedules a missing task, and drops the
+activity offer. It also drops later offers during the move. Both refusals
+correspond to `ActivityStartDuringTransition` in history and produce no
+activity start for the worker
+(`service/history/api/recordactivitytaskstarted/api.go:71-91,198-248`,
+`service/history/workflow/mutable_state_impl.go:9741-9792,9861-9892`
+and `service/matching/matching_engine.go:1067-1083 @ v1.32.0`).
+
+Only completion on the latest target ends the transition. An unversioned
+completion with unspecified behavior clears the reported deployment.
+The kernel refreshes waiting activities even when the move returns to its
+source. A snapshot carries the pending move. History records the completion,
+so replay applies the worker's reported version and behavior without
+inferring the poller from the queue's notification target
+(`service/history/workflow/mutable_state_rebuilder.go:233-263`,
+`service/history/workflow/workflow_task_state_machine.go:204-253,1337-1405`
+and `service/history/workflow/mutable_state_impl.go:9825-9856 @ v1.32.0`).
+
+The positional version stays optional. An empty workflow-state section 12
+marks a pending move to unversioned workers. A nonempty marker, a marker
+without versioning information or a marker beside a named transition is
+invalid. Earlier builds ignore the marker, see no pending move and drop the
+marker on rewrite. They can start activities during the move. If the run
+still reports v1, the next unversioned start on a build that understands
+the marker can start the move again. The workflow-state envelope, history
+bytes and database schema stay unchanged.
+
 ## Existing criteria this spec changes
 
 | Spec and criterion | New wording |
@@ -1367,10 +1441,20 @@ the token and stored record after each attempt.
 
 **Validates: Requirements 17.1, 17.2, 17.3, 17.4**
 
+### Property 14: Completing a replacement transition
+
+*For any* named version and routing revision, after replacing a transition
+between that version and unversioned workers in either direction, the
+kernel SHALL keep the new target through a completion on the displaced
+target and release waiting activities exactly once on the matching completion.
+
+**Validates: Requirements 18.4, 18.6**
+
 ## Data models
 
 | Stored data | Change | How existing blobs read | How an older release reads new blobs |
 |-------------|--------|-------------------------|--------------------------------------|
+| Unversioned transition | Empty workflow-state section 12 | The positional version determines whether a transition exists | Sees no transition and drops the marker on rewrite |
 | Deployment conflict token | Optional generation in DSQL suffix version 2 or snapshot section 7 | Use the record generation | Ignores and drops the extension on rewrite. DSQL readers also skip the routing table in version 2. |
 | Task queue routing | Versioned map by name and type after the deployment record or in a snapshot extension | Start from the deployment fields and membership | Ignores the map and drops it on rewrite |
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | unchanged: no old blob holds them | fails loudly on a run that holds one; reads every other run |

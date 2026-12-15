@@ -1225,7 +1225,7 @@ fn arb_workflow_versioning_info() -> impl Strategy<Value = WorkflowVersioningInf
                 behavior,
                 deployment_version,
                 versioning_override,
-                version_transition,
+                version_transition: version_transition.map(VersionTarget::Deployment),
                 revision_number,
                 continue_as_new_initial_versioning_behavior,
                 ..WorkflowVersioningInfo::default()
@@ -8504,22 +8504,20 @@ fn reference_target_version_observation(
         return false;
     }
 
-    let effective_deployment =
-        info.version_transition
-            .clone()
-            .or_else(|| match &info.versioning_override {
-                Some(
-                    VersioningOverride::Pinned { version }
-                    | VersioningOverride::OneTime { target: version },
-                ) => Some(version.clone()),
-                Some(
-                    VersioningOverride::AutoUpgrade | VersioningOverride::PinnedUnrecognised { .. },
-                )
-                | None => (effective_behavior != VersioningBehavior::Unspecified)
-                    .then(|| info.deployment_version.clone())
-                    .flatten(),
-            });
-    let effective_target = VersionTarget::from_deployment(effective_deployment);
+    let effective_target = info.version_transition.clone().unwrap_or_else(|| {
+        VersionTarget::from_deployment(match &info.versioning_override {
+            Some(
+                VersioningOverride::Pinned { version }
+                | VersioningOverride::OneTime { target: version },
+            ) => Some(version.clone()),
+            Some(
+                VersioningOverride::AutoUpgrade | VersioningOverride::PinnedUnrecognised { .. },
+            )
+            | None => (effective_behavior != VersioningBehavior::Unspecified)
+                .then(|| info.deployment_version.clone())
+                .flatten(),
+        })
+    });
     let routing_target = VersionTarget::from_deployment(target_deployment_version);
 
     // Ordered cases from service/history/workflow/workflow_task_state_machine.go:492-541,883-887 @ v1.32.0.
@@ -8548,6 +8546,44 @@ fn reference_target_version_observation(
 }
 
 proptest! {
+    // Feature: v132-worker-deployments, Property 14
+    // Only a completion on the latest target releases activities after a reversal.
+    #[test]
+    fn replacing_an_unversioned_transition_only_completes_on_the_latest_target(
+        version in arb_worker_deployment_version_ref(),
+        unversioned_first in any::<bool>(),
+        revision in 1i64..i64::MAX,
+    ) {
+        let mut state = make_open_state(fixed_now());
+        let named = VersionTarget::Deployment(version.clone());
+        let (first, last) = if unversioned_first {
+            state.apply_wft_versioning(VersioningBehavior::AutoUpgrade, Some(version), None);
+            (VersionTarget::Unversioned, named)
+        } else {
+            (named, VersionTarget::Unversioned)
+        };
+        state.start_version_transition(first.clone(), revision).unwrap();
+        state.start_version_transition(last.clone(), revision + 1).unwrap();
+        let complete = |state: &mut WorkflowState, target: &VersionTarget| {
+            let behavior = if target.deployment().is_none() {
+                VersioningBehavior::Unspecified
+            } else {
+                VersioningBehavior::AutoUpgrade
+            };
+            state.apply_wft_versioning(behavior, target.deployment().cloned(), None)
+        };
+        prop_assert!(!complete(&mut state, &first));
+        prop_assert_eq!(state.effective_deployment(), last.deployment());
+        prop_assert_eq!(state.effective_behavior(), VersioningBehavior::AutoUpgrade);
+        let info = state.versioning_info.as_ref().unwrap();
+        prop_assert_eq!(info.version_transition.as_ref(), Some(&last));
+        prop_assert_eq!(info.revision_number, revision + 1);
+        prop_assert!(complete(&mut state, &last));
+        prop_assert!(state.versioning_info.as_ref().unwrap().version_transition.is_none());
+        prop_assert_eq!(state.effective_deployment(), last.deployment());
+        prop_assert!(!complete(&mut state, &last));
+    }
+
     // Feature: v132-worker-deployments, Property 6: notification revision order
     // Both lineage entries and the started flag agree with the ordered model for every observation.
     #[test]
@@ -8561,7 +8597,7 @@ proptest! {
             1 => arb_worker_deployment_version_ref().prop_map(|target| Some(VersioningOverride::OneTime { target })),
             1 => arb_worker_deployment_version_ref().prop_map(|version| Some(VersioningOverride::PinnedUnrecognised { version, behavior: 42 })),
         ],
-        version_transition in prop::option::weighted(0.1, arb_worker_deployment_version_ref()),
+        version_transition in arb_version_target_lineage(),
         mut routing_target in prop::option::of(arb_worker_deployment_version_ref()),
         on_target in any::<bool>(),
         last_notified in arb_version_target_lineage(),

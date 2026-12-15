@@ -1473,10 +1473,12 @@ pub(crate) fn run_completion_inline_cases(
                                 LoadedRun::Existing(state.clone()),
                                 Command::StartDeploymentTransition(
                                     tokeira_kernel::StartDeploymentTransitionRequest {
-                                        target: tokeira_kernel::WorkerDeploymentVersionRef {
-                                            deployment_name: "workers".into(),
-                                            build_id: "next".into(),
-                                        },
+                                        target: tokeira_kernel::VersionTarget::Deployment(
+                                            tokeira_kernel::WorkerDeploymentVersionRef {
+                                                deployment_name: "workers".into(),
+                                                build_id: "next".into(),
+                                            },
+                                        ),
                                         revision_number: 1,
                                         now: OffsetDateTime::UNIX_EPOCH,
                                     },

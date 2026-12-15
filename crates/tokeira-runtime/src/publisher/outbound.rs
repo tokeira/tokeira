@@ -17,6 +17,7 @@ mod close;
 mod delivery;
 mod external;
 mod nexus;
+mod system_nexus;
 
 impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     /// Rebuild disposable tracking from a fully published snapshot under the
@@ -230,7 +231,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         .ok_or_else(|| {
                             crate::NotShardOwner::local(home, tokeira_types::ShardEpoch::ZERO)
                         })?;
-                    let outcome = transport.deliver(reference).await?;
+                    let outcome = transport.deliver(reference, None).await?;
                     source_attempt.validate(owner)?;
                     return self.observe_remote_outcome(run, home, outcome).await;
                 }
@@ -255,6 +256,10 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     RecoveryError::Obsolete
                 );
                 Ok(CommitResult::Applied { new_state: state })
+            }
+            crate::OutboundDeliveryOutcome::SystemFailure(_)
+            | crate::OutboundDeliveryOutcome::DuplicateVerified { .. } => {
+                anyhow::bail!("unexpected system Nexus answer")
             }
             crate::OutboundDeliveryOutcome::Terminal(cause) => {
                 Err(crate::KernelRejected(match cause {

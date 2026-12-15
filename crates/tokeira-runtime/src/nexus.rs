@@ -77,6 +77,15 @@ pub const SYSTEM_CALLBACK_URL: &str = "temporal://system";
 /// (chasm/lib/callback/request.go:98-102 @ v1.32.0).
 pub const NEXUS_CALLBACK_PATH: &str = "/nexus/callback";
 
+/// A single invocation can spend at most the destination request timeout,
+/// even on an operation with no deadline (components/nexusoperations/config.go:15-19
+/// and chasm/lib/nexusoperation/config.go:68-72 @ v1.32.0).
+pub const NEXUS_REQUEST_TIMEOUT: Duration = Duration::seconds(10);
+/// The namespace minimum applies before selecting HTTP or history
+/// (components/nexusoperations/config.go:21-26 and
+/// chasm/lib/nexusoperation/task_handler_base.go:116-122 @ v1.32.0).
+pub(crate) const NEXUS_MIN_REQUEST_TIMEOUT: Duration = Duration::milliseconds(1500);
+
 /// Default Nexus-operation invocation retry policy (config-as-constant), mirroring
 /// v1.31.0's component default `RetryPolicy`
 /// (`components/nexusoperations/config.go:134-210 @ v1.31.0`):
@@ -647,13 +656,33 @@ impl NexusEndpointStore for InMemoryNexusEndpointStore {
 /// signal-with-start path. Only a committed caller operation can invoke it.
 #[async_trait]
 pub trait SystemNexusHandler: Send + Sync {
-    /// Return a terminal resolution for a service answer. Infrastructure
-    /// errors leave the caller pending for rediscovery with the same request ID.
+    /// Decode the admitted operation to derive its placement without taking
+    /// a workflow id from a peer.
+    fn target(
+        &self,
+        namespace: &str,
+        pending: &PendingNexusOperation,
+    ) -> Result<tokeira_types::WorkflowId, crate::SystemNexusFailure>;
+
+    /// Apply only at the target home, carrying the source guard to the lane.
+    /// Return the effective run and whether this call created it.
     async fn execute(
         &self,
         namespace_id: NamespaceId,
         caller: Link,
         pending: &PendingNexusOperation,
+        delivery: crate::SystemNexusDelivery,
+    ) -> Result<(tokeira_types::RunId, bool), crate::OutboundDeliveryOutcome>;
+
+    /// Build the linked result or classify the service answer at the source.
+    fn resolve(
+        &self,
+        namespace: &str,
+        pending: &PendingNexusOperation,
+        answer: Result<
+            (tokeira_types::WorkflowId, tokeira_types::RunId, bool),
+            crate::SystemNexusFailure,
+        >,
     ) -> Result<NexusResolution>;
 }
 

@@ -15,6 +15,12 @@ use tokeira_types::{BundleId, IncarnationId, RunKey, ShardEpoch};
 
 use crate::shard::ShardOwner;
 
+/// History bounds a service status before a caller prefixes the error type.
+/// Internal calls must respect the same byte limit as network replies
+/// (common/dynamicconfig/constants.go:3561-3564, service/history/fx.go:248-257
+/// and common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0).
+pub const MAX_SERVICE_ERROR_MESSAGE_BYTES: usize = 4_000;
+
 /// A heartbeat-only completion committed its timeout and successor. This is an
 /// error response after durable success, never a pre-commit rejection
 /// (respondworkflowtaskcompleted/api.go:731-737 @ v1.31.0).

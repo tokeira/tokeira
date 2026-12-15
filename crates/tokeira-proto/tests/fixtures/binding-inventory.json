@@ -2267,6 +2267,10 @@
           {
             "name": "OUTBOUND_DELIVERY_PHASE_CHILD_RESULT",
             "number": 6
+          },
+          {
+            "name": "OUTBOUND_DELIVERY_PHASE_SYSTEM_NEXUS",
+            "number": 7
           }
         ]
       },
@@ -4982,6 +4986,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".temporal.api.replication.v1.ClusterReplicationConfig"
+      },
+      {
+        "field": "code",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SystemNexusFailure",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_INT32",
+        "type_name": ""
       },
       {
         "field": "command_index",
@@ -14298,6 +14312,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.version.v1.Alert",
         "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "message",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SystemNexusFailure",
+        "number": 2,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
@@ -26134,6 +26158,36 @@
         "type_name": ""
       },
       {
+        "field": "system_call_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.OutboundDeliveryRequest",
+        "number": 11,
+        "oneof": 2,
+        "proto3_optional": true,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "system_failure",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.OutboundDeliveryResponse",
+        "number": 6,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.SystemNexusFailure"
+      },
+      {
+        "field": "system_resource_exhausted",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.SystemNexusFailure",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BOOL",
+        "type_name": ""
+      },
+      {
         "field": "target",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.nexus.v1.EndpointSpec",
@@ -32454,7 +32508,8 @@
       "tokeira.internal.runtime.v1.StartActivityTaskRequest",
       "tokeira.internal.runtime.v1.StartActivityTaskResponse",
       "tokeira.internal.runtime.v1.StartWorkflowTaskRequest",
-      "tokeira.internal.runtime.v1.StartWorkflowTaskResponse"
+      "tokeira.internal.runtime.v1.StartWorkflowTaskResponse",
+      "tokeira.internal.runtime.v1.SystemNexusFailure"
     ],
     "services": [
       {

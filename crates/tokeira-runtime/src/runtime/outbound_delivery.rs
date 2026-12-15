@@ -60,6 +60,12 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let Some(attempt) = Attempt::capture(&self.shard_owner, reference.destination_home) else {
             return OutboundDeliveryOutcome::NotOwner;
         };
+        if reference.phase.system_call_id().is_some() {
+            return self
+                .outbound_publisher
+                .receive_system(&reference, attempt, &self.shard_owner)
+                .await;
+        }
         match self
             .outbound_publisher
             .receive_outbound(&reference, attempt, &self.shard_owner)

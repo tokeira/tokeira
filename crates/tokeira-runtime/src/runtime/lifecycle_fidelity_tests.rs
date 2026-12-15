@@ -637,13 +637,38 @@ proptest! {
             let mut request = signal_start(&deletion_start_request());
             request.request.request_id = RequestId(id);
             request.conflict_policy = WorkflowIdConflictPolicy::UseExisting;
-            runtime.signal_with_start_workflow(request.clone()).await.unwrap();
+            assert!(matches!(runtime.signal_with_start_workflow_for_client(request.clone()).await.unwrap(),
+                SignalWithStartResult::Started { run_id, .. } if run_id == request.run_id));
             let before = repo.read_history(request.run_key, 0, 100).await.unwrap();
-            runtime.signal_with_start_workflow(request.clone()).await.unwrap();
+            assert!(matches!(runtime.signal_with_start_workflow_for_client(request.clone()).await.unwrap(),
+                SignalWithStartResult::Signaled { run_id, .. } if run_id == request.run_id));
             let after = repo.read_history(request.run_key, 0, 100).await.unwrap();
             assert_eq!(before, after);
         });
     }
+}
+
+#[tokio::test]
+async fn signal_with_start_history_rejects_fail_even_with_the_same_request_id() {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut request = signal_start(&deletion_start_request());
+    request.request.request_id = RequestId("same-id".into());
+    request.conflict_policy = WorkflowIdConflictPolicy::Fail;
+    let first = request.run_id;
+    let key = request.run_key;
+    runtime
+        .signal_with_start_workflow(request.clone())
+        .await
+        .unwrap();
+    let before = repo.read_history(key, 0, 100).await.unwrap();
+    request.run_id = RunId::new();
+    request.run_key = RunKey::derive(request.namespace_id, &request.workflow_id, request.run_id);
+    assert!(
+        matches!(runtime.signal_with_start_workflow(request).await.unwrap(),
+        SignalWithStartResult::Rejected { run_id, reason: StartRejectReason::ConflictPolicyFail, .. } if run_id == first)
+    );
+    assert_eq!(before, repo.read_history(key, 0, 100).await.unwrap());
 }
 
 /// A start is deduplicated against a request ID that an earlier start attached

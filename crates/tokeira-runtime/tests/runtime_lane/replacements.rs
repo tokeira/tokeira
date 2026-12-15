@@ -379,7 +379,10 @@ async fn replacement_signal_same_attempt_resubmission_does_not_repeat_it() -> Re
     assert!(
         matches!(&history[1].kind, HistoryEventKind::WorkflowExecutionSignaled { signal_name, .. } if signal_name == "sig")
     );
-    caller.signal_with_start_workflow(next.clone()).await?;
+    assert!(matches!(
+        caller.signal_with_start_workflow(next.clone()).await?,
+        SignalWithStartResult::Signaled { run_id, .. } if run_id == next.run_id
+    ));
     assert_eq!(
         repo.inner.read_history(next.run_key, 0, 100).await?,
         history

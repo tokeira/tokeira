@@ -17,7 +17,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokeira_kernel::deadline_after;
 
 use super::*;
-use crate::admission::{StartCall, StartRefusedForLoad};
+use crate::{
+    admission::{StartCall, StartRefusedForLoad},
+    lane::OutboundSubmission,
+    outbound::delivery::{committed_by_attempt, system_request_record},
+};
 
 /// Temporal v1.31.0's eager-workflow-start compatibility value is enabled by
 /// default. Keeping it pinned avoids an operator setting changing API behaviour
@@ -152,10 +156,10 @@ where
         };
         let result = match replacement {
             Some(incumbent) => {
-                Box::pin(self.replace_running_run(incumbent, command, reserve_poller)).await?
+                Box::pin(self.replace_running_run(incumbent, command, reserve_poller, None)).await?
             }
             None => {
-                self.submit_start(request.run_key, command, reserve_poller)
+                self.submit_start(request.run_key, command, reserve_poller, None)
                     .await?
             }
         };
@@ -1108,7 +1112,7 @@ where
         &self,
         request: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult> {
-        self.signal_with_start_body(request, None).await
+        self.signal_with_start_body(request, None, None).await
     }
 
     /// Apply the client start limit only if this call needs a new run.
@@ -1117,16 +1121,47 @@ where
         &self,
         request: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult> {
-        self.signal_with_start_body(request, Some(StartCall::SignalWithStartWorkflowExecution))
-            .await
+        self.signal_with_start_body(
+            request,
+            Some(StartCall::SignalWithStartWorkflowExecution),
+            None,
+        )
+        .await
+    }
+
+    /// Use the same conflict, admission and replacement rules as the workflow
+    /// service, but keep both acquisitions through every lane submission.
+    pub async fn signal_with_start_for_system(
+        &self,
+        mut request: SignalWithStartRequest,
+        delivery: crate::SystemNexusDelivery,
+    ) -> Result<SignalWithStartResult> {
+        let run = delivery.run_id;
+        anyhow::ensure!(
+            delivery.proposed == RunKey::derive(request.namespace_id, &request.workflow_id, run)
+                && request.request.request_id == delivery.request_id,
+            "system Nexus target changed during translation"
+        );
+        request.run_id = run;
+        request.run_key = delivery.proposed;
+        request.first_execution_run_id = Some(run);
+        request.original_execution_run_id = Some(run);
+        self.signal_with_start_body(
+            request,
+            Some(StartCall::SignalWithStartWorkflowExecution),
+            Some(delivery.submission),
+        )
+        .await
     }
 
     async fn signal_with_start_body(
         &self,
         mut request: SignalWithStartRequest,
         start_call: Option<StartCall>,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<SignalWithStartResult> {
         let mut admitted = false;
+        let mut duplicate_signal = None;
         apply_client_cron_signal_backoff(&mut request)?;
         const MAX_RESOLUTION_ATTEMPTS: usize = 5;
         for _ in 0..MAX_RESOLUTION_ATTEMPTS {
@@ -1140,6 +1175,39 @@ where
                     Some(request.run_key),
                 )
                 .await?;
+            // A retransmission can find this call's own start. Every other
+            // call must resolve policy again, even on the same attempt. A
+            // duplicate signal must have passed validation on this running
+            // target (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-66,319-339
+            // and service/history/api/workflow_id_dedup.go:48-76,98-105 @ v1.32.0).
+            if let Some(submission) = &outbound
+                && let Some(record) = system_request_record(
+                    self.repo.as_ref(),
+                    request.namespace_id,
+                    &request.workflow_id,
+                    &request.request.request_id,
+                )
+                .await?
+                && ((record.run_key == request.run_key
+                    && committed_by_attempt(&record, submission.authority))
+                    || matches!(resolution, ConflictResolution::UseExisting { run_key, .. }
+                        if run_key == record.run_key && duplicate_signal == Some(run_key)))
+            {
+                let run_id = record.run_id;
+                let run_key = record.run_key;
+                let Some(first_execution_run_id) = self
+                    .pick_lane(run_key)
+                    .observe_system_request(record, request.run_key, submission.clone())
+                    .await?
+                else {
+                    continue;
+                };
+                return Ok(SignalWithStartResult::Signaled {
+                    run_key,
+                    run_id,
+                    first_execution_run_id,
+                });
+            }
             let incumbent = match resolution {
                 ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => None,
                 ConflictResolution::TerminateAndStart { run_key } => Some(run_key),
@@ -1149,7 +1217,7 @@ where
                     first_execution_run_id,
                 } => {
                     // Refusals precede request-id deduplication for this signal
-                    // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:273-300 @ v1.31.0).
+                    // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:319-339 @ v1.32.0).
                     let result = self
                         .signal_run(
                             ExecutionRef {
@@ -1167,9 +1235,14 @@ where
                             },
                             DuplicateOrder::AfterRefusals,
                             None,
+                            outbound.clone(),
                         )
                         .await?;
                     match result {
+                        CommitResult::Duplicate if outbound.is_some() => {
+                            duplicate_signal = Some(run_key);
+                            continue;
+                        }
                         CommitResult::Applied { .. } | CommitResult::Duplicate => {
                             return Ok(SignalWithStartResult::Signaled {
                                 run_key,
@@ -1205,7 +1278,15 @@ where
                     first_execution_run_id,
                     ..
                 } => {
-                    return Ok(SignalWithStartResult::Started {
+                    // Public TERMINATE_EXISTING proposes a fresh run, so it cannot match its own proposal here.
+                    // A system reply always requires the guarded observation
+                    // above. A public resubmission or a losing create reports
+                    // the winning run without claiming a start
+                    // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-66,290-304,333-339 @ v1.32.0).
+                    if outbound.is_some() {
+                        continue;
+                    }
+                    return Ok(SignalWithStartResult::Signaled {
                         run_key,
                         run_id,
                         first_execution_run_id,
@@ -1216,11 +1297,34 @@ where
             let command = Command::SignalWithStart(request.clone());
             let result = match incumbent {
                 Some(run_key) => {
-                    Box::pin(self.replace_running_run(run_key, command, false)).await?
+                    Box::pin(self.replace_running_run(run_key, command, false, outbound.clone()))
+                        .await?
                 }
-                None => self.submit(request.run_key, command).await?,
+                None => {
+                    match self
+                        .submit_start(request.run_key, command, false, outbound.clone())
+                        .await
+                    {
+                        // Both deliveries can select absence before the first
+                        // reaches the lane. Re-enter guarded verification when
+                        // the second finds the proposed run already there.
+                        Err(error)
+                            if outbound.is_some()
+                                && matches!(
+                                    error.downcast_ref::<crate::KernelRejected>(),
+                                    Some(crate::KernelRejected(
+                                        tokeira_kernel::Reject::RunAlreadyExists
+                                    ))
+                                ) =>
+                        {
+                            continue;
+                        }
+                        result => result?,
+                    }
+                }
             };
             match result {
+                CommitResult::Duplicate if outbound.is_some() => continue,
                 CommitResult::Applied { .. } | CommitResult::Duplicate => {
                     return Ok(SignalWithStartResult::Started {
                         run_key: request.run_key,
@@ -1254,8 +1358,14 @@ where
         execution: ExecutionRef,
         request: SignalRequest,
     ) -> Result<CommitResult> {
-        self.signal_run(execution, request, DuplicateOrder::BeforeRefusals, None)
-            .await
+        self.signal_run(
+            execution,
+            request,
+            DuplicateOrder::BeforeRefusals,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Deliver a client's signal as [`signal_workflow`](Self::signal_workflow)
@@ -1272,6 +1382,7 @@ where
             request,
             DuplicateOrder::BeforeRefusals,
             Some(reservation),
+            None,
         )
         .await
     }
@@ -1289,6 +1400,7 @@ where
         request: SignalRequest,
         order: DuplicateOrder,
         reservation: Option<SubmitReservation>,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<CommitResult> {
         let run_key = self
             .repo
@@ -1357,7 +1469,7 @@ where
             }
         }
         match self
-            .submit_reserved(run_key, Command::Signal(request), reservation)
+            .submit_reserved(run_key, Command::Signal(request), reservation, outbound)
             .await
         {
             Err(error)
@@ -1889,8 +2001,8 @@ where
     /// check uses `find_latest_run`; both reload the run because the pointer can
     /// race a just-closed run, and the status read must come from authoritative
     /// state, not the index. Signal-with-start restricts deduplication to the
-    /// same attempt: a new call replaces again even with the same request id
-    /// (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:57-174,260-266 @ v1.31.0).
+    /// same proposed run: a new call replaces again even with the same request id
+    /// (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-75,117-140,290-304 @ v1.32.0).
     async fn resolve_conflict(
         &self,
         namespace_id: NamespaceId,
@@ -2072,7 +2184,8 @@ where
 /// its create loses a race does it read the winning run's whole request-ID map
 /// and answer `started = false` for an ID found there (`:291-305`). What is
 /// recognised here is the call's own run, already committed under its own
-/// start request ID, which v1.32.0 reports as started (`:287-290`). Any other
+/// start request ID. A resubmission returns the winning run with
+/// `started = false` (`:290-304`). Any other
 /// run is left to the policies: the call signals it with the same request ID,
 /// and the record the run's start or attach wrote for that ID answers the
 /// signal as a duplicate, so no second signal is delivered and the answer is
@@ -2119,6 +2232,7 @@ where
         incumbent: RunKey,
         command: Command,
         reserve_poller: bool,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<CommitResult> {
         let (new_key, new_id, request) = match &command {
             Command::Start(start) => (start.run_key, start.run_id, &start.request),
@@ -2149,11 +2263,13 @@ where
                 Command::Terminate(terminate),
                 command.clone(),
                 reserve_poller,
+                outbound.clone(),
             )
             .await
         {
             Err(error) if error.is::<ReplacementSizeFallback>() => {
-                self.submit_start(new_key, command, reserve_poller).await
+                self.submit_start(new_key, command, reserve_poller, outbound)
+                    .await
             }
             result => result,
         }
@@ -2825,7 +2941,7 @@ enum DuplicateOrder {
     /// v1.31.0`).
     BeforeRefusals,
     /// The refusals stand, as for SignalWithStart's signal to a running run
-    /// (`signal_with_start_workflow.go:273-300 @ v1.31.0`).
+    /// (`signal_with_start_workflow.go:319-339 @ v1.32.0`).
     AfterRefusals,
 }
 

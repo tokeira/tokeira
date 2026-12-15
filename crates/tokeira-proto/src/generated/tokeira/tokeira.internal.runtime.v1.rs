@@ -1272,6 +1272,13 @@ pub struct OutboundDeliveryRequest {
     pub source_owner: ::prost::alloc::string::String,
     #[prost(uint64, tag = "10")]
     pub source_epoch: u64,
+    /// A transport retry keeps this UUID. Re-executing the invocation after
+    /// a failed result save needs a fresh proposal even at the same attempt.
+    /// All versions must derive system_run_id identically from the operation
+    /// UUID, attempt and call UUID. A mismatch makes the receiver reject every
+    /// delivery as Obsolete, so an untimed operation retries forever.
+    #[prost(bytes = "vec", optional, tag = "11")]
+    pub system_call_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(oneof = "outbound_delivery_request::Reference", tags = "2, 3")]
     pub reference: ::core::option::Option<outbound_delivery_request::Reference>,
 }
@@ -1285,6 +1292,19 @@ pub mod outbound_delivery_request {
         Intent(super::OutboundIntentReference),
     }
 }
+/// Preserve the typed service error separately from transport status. The
+/// source owns the operation deadline and decides whether another attempt fits.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SystemNexusFailure {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: ::prost::alloc::string::String,
+    /// Only system-scoped ResourceExhausted permits a history client retry.
+    /// An absent scope gives no evidence that the error was system-wide.
+    #[prost(bool, tag = "3")]
+    pub system_resource_exhausted: bool,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OutboundDeliveryResponse {
     #[prost(enumeration = "OutboundDeliveryOutcome", tag = "1")]
@@ -1297,6 +1317,8 @@ pub struct OutboundDeliveryResponse {
     pub terminal_cause: ::core::option::Option<i32>,
     #[prost(bytes = "vec", optional, tag = "5")]
     pub reset_redirect_run_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(message, optional, tag = "6")]
+    pub system_failure: ::core::option::Option<SystemNexusFailure>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -1308,6 +1330,10 @@ pub enum OutboundDeliveryPhase {
     External = 4,
     ParentClose = 5,
     ChildResult = 6,
+    /// Phase 7 is frozen. Receivers that recognize it treat any reference
+    /// decode failure as terminal. Incompatible contents require a new phase
+    /// so older owners can decline it without failing the operation.
+    SystemNexus = 7,
 }
 impl OutboundDeliveryPhase {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1323,6 +1349,7 @@ impl OutboundDeliveryPhase {
             Self::External => "OUTBOUND_DELIVERY_PHASE_EXTERNAL",
             Self::ParentClose => "OUTBOUND_DELIVERY_PHASE_PARENT_CLOSE",
             Self::ChildResult => "OUTBOUND_DELIVERY_PHASE_CHILD_RESULT",
+            Self::SystemNexus => "OUTBOUND_DELIVERY_PHASE_SYSTEM_NEXUS",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1335,6 +1362,7 @@ impl OutboundDeliveryPhase {
             "OUTBOUND_DELIVERY_PHASE_EXTERNAL" => Some(Self::External),
             "OUTBOUND_DELIVERY_PHASE_PARENT_CLOSE" => Some(Self::ParentClose),
             "OUTBOUND_DELIVERY_PHASE_CHILD_RESULT" => Some(Self::ChildResult),
+            "OUTBOUND_DELIVERY_PHASE_SYSTEM_NEXUS" => Some(Self::SystemNexus),
             _ => None,
         }
     }

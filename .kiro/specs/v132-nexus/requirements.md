@@ -390,8 +390,8 @@ sees the target's run and the link between the two workflows.
 #### Acceptance Criteria
 
 1. WHEN a scheduled operation names System_Endpoint, THE operation SHALL be run inside
-   the engine and never sent over HTTP (`components/nexusoperations/executors.go:272-274,
-   1112 @ v1.32.0`).
+   the engine without calling an external HTTP handler
+   (`components/nexusoperations/executors.go:272-276,1119-1144 @ v1.32.0`).
 2. WHEN SWS_Operation runs, THE engine SHALL perform `SignalWithStartWorkflowExecution`
    in the caller's namespace with the operation's request id as `request_id` and the
    caller's `NexusOperationScheduled` event link as the request's link
@@ -416,11 +416,11 @@ sees the target's run and the link between the two workflows.
 6. THE target workflow SHALL receive the backlink and request id that a direct
    `SignalWithStartWorkflowExecution` with the same link gives it (`v132-lifecycle-fidelity` Requirements on
    signal links and request ids apply unchanged).
-7. WHEN the service returns Canceled, Unknown, Unavailable, DeadlineExceeded,
+7. WHEN the history client returns Canceled, Unknown, Unavailable, DeadlineExceeded,
    ResourceExhausted, Aborted or Internal and a retry fits the deadline, THE
    engine SHALL record the failed attempt, its server failure and the next
-   attempt time without emitting a terminal event. For example, a target owned
-   by another node returns Unavailable and retries with backoff subject to the
+   attempt time without emitting a terminal event. For example, a target whose owner
+   is unavailable returns Unavailable and retries with backoff subject to the
    operation timeouts (`common/util.go:766-790` and
    `components/nexusoperations/executors.go:530-575,1050-1061 @ v1.32.0`).
 8. WHEN a system operation carries an unparseable cron schedule, THE engine
@@ -612,10 +612,6 @@ with each skip cited, so that the Ledger shows exactly what Tokeira answers.
    - `TestCallbacksSuite{HSM,CHASM}/TestScheduledCallbackTokenMigration_LegacyWriteEnvelopeRead`:
      it decodes Temporal's internal completion token (`tests/callbacks_test.go:78-183
      @ v1.32.0`);
-   - `TestNexusEndpointsCommonSuite` and `TestNexusEndpointsMatchingSuite`: they read
-     Temporal's persistence and MatchingService endpoint tables
-     (`tests/nexus_endpoint_test.go @ v1.32.0`); `TestNexusEndpointsOperatorSuite`
-     keeps the public coverage;
    - `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite` and
      `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`: each
      enables a gate that is off in stock (Out of scope).
@@ -721,3 +717,84 @@ operation so that I can find that execution even when its completion arrives fir
    THE route SHALL accept HTTP dates in IMF-fixdate, RFC 850 and asctime format
    and return HTTP 400 for a malformed value. Empty and absent headers supply no
    start time (`common/nexus/nexusrpc/completion.go:237-242 @ v1.32.0`).
+
+### Requirement 13: Delivery to the target owner
+
+**User Story:** As a workflow author, I want SWS_Operation to reach a workflow
+on any node so that placement does not change the answer.
+
+#### Acceptance Criteria
+
+1. WHEN another node owns the target, THE source SHALL send the committed
+   operation reference to that owner over authenticated internal delivery
+   (`components/nexusoperations/executors.go:1119-1144` and
+   `client/history/client_gen.go:1310-1327 @ v1.32.0`). For example, a caller
+   on one node can start a workflow on a second node and receive its run id.
+2. WHEN the receiver handles the reference, THE receiver SHALL derive the
+   request and target from the pending system operation and validate both
+   execution homes, the source lease and the destination acquisition.
+3. WHEN the engine repeats an invocation after a failed result save, THE
+   receiver SHALL apply conflict and reuse policies to the current target
+   even if the attempt number is unchanged. For example, TERMINATE_EXISTING
+   replaces the run the first call started and returns `started: true`.
+   USE_EXISTING signals a replacement that a client started in between
+   (`components/nexusoperations/executors.go:271-276,339-345,411-423`,
+   `chasm/lib/nexusoperation/operation_tasks.go:190-212`,
+   `service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-75,86-96,117-145,319-339`
+   and `service/history/api/workflow_id_dedup.go:48-76,98-105,123-133 @ v1.32.0`).
+4. WHEN the target answers, THE source SHALL apply the local success and
+   service failure rules of Requirement 5 under the original source fence.
+5. IF the call still fails after any history client retry because placement changed,
+   transport failed before the deadline or a peer reported a live attempt
+   obsolete or refused an unknown phase, THEN THE source SHALL record an
+   unavailable attempt with backoff subject to the caller's deadline.
+   Without a timeout, retries continue until delivery can proceed.
+6. IF the operation is no longer pending at that attempt, THEN THE engine
+   SHALL discard the reference without another effect or resolution.
+7. IF a receiver understands the system phase but the reference is malformed,
+   THEN THE receiver SHALL return a terminal `InvalidArgument` service failure.
+8. WHEN the running target already records the operation's request id as a
+   signal and conflict policy is unspecified or USE_EXISTING, THE engine SHALL
+   return its run id and signal link with `started: false` without sending
+   another signal. This applies even when a client supplied that id
+   (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-66,319-339 @ v1.32.0`).
+9. WHEN the caller starts a new attempt, THE engine SHALL apply conflict
+   policy to the running target and reuse policy to a closed target. For
+   example, after a lost reply, TERMINATE_EXISTING replaces the running
+   target and REJECT_DUPLICATE refuses a closed target even with the same id
+   (`service/history/api/workflow_id_dedup.go:48-76,98-105,123-133,183-190 @ v1.32.0`).
+10. WHEN invoking a local or remote system operation, THE caller SHALL
+    cap the ten-second request timeout by the time left on its clock for
+    a positive schedule-to-start timeout, otherwise a positive schedule-to-close
+    timeout. IF less than 1.5 seconds remain, THEN THE caller SHALL record
+    `NexusOperationTimedOut` for that timeout type without invoking history.
+    For example, one second leaves the target untouched and exactly 1.5 seconds
+    permits the call (`components/nexusoperations/config.go:15-26`,
+    `components/nexusoperations/executors.go:220-230,253-276,555-557`,
+    `chasm/lib/nexusoperation/operation_tasks.go:115-126,147-148`,
+    `chasm/lib/nexusoperation/task_handler_base.go:116-122` and
+    `chasm/lib/nexusoperation/task_handler_helpers.go:283-293 @ v1.32.0`).
+11. WHEN an admitted history call reaches its request deadline, THE caller
+    SHALL apply the service failure rules to
+    `DeadlineExceeded: context deadline exceeded`
+    (`common/rpc/grpc.go:114-125`, `common/serviceerror/convert.go:56` and
+    `components/nexusoperations/executors.go:535-540,1050-1061 @ v1.32.0`).
+12. WHEN the transport resends the same call, THE receiver SHALL verify its
+    committed start or duplicate signal on the target lane under both leases
+    and the source attempt. A retry that finds its winning start returns
+    the same run id and signal link with `started: false`
+    (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:290-304,319-339 @ v1.32.0`).
+13. WHEN a local or remote history call encounters a transient error and
+    the retry fits the original deadline, THE caller SHALL resend the same
+    reference once before recording the result. For example, an Internal
+    error followed by success records only completion. Two such errors
+    record one failed attempt if operation backoff fits
+    (`common/resource/fx.go:328-333`, `common/util.go:45-46,179-180,338-377`,
+    `client/history/retryable_client_gen.go:974-986` and
+    `common/backoff/retry.go:63-101 @ v1.32.0`).
+14. IF the source cannot read the record to verify a successful reply,
+    THEN THE operation SHALL remain pending at the same attempt. For
+    example, a read timeout after a start leaves attempt zero eligible for
+    another invocation with no recorded failure, just like a failed save
+    (`components/nexusoperations/executors.go:339-345` and
+    `chasm/lib/nexusoperation/operation_tasks.go:61-68,199-212 @ v1.32.0`).

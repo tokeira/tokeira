@@ -84,7 +84,7 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - DONE. The edge checks reserved inputs and the live registry in command order
       only for complete replies. Tests cover a missing endpoint and a search
       attribute registry timeout with the same commands on a page and a complete reply.
-  - [x] 2.4 Run SWS_Operation in-process
+  - [x] 2.4 Run SWS_Operation on the target owner
     - New System_Endpoint arm in the outbound publisher: gate re-check, request
       rewrite, the runtime's signal-with-start, fenced resolution with the encoded
       response and the handler link; service errors as `startOnHistoryService` builds
@@ -102,10 +102,10 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - DONE. The execution gate and both template keys are wired. The configuration page matches.
   - [x] 2.7 Property tests: Property 6, Property 7, Property 8
     - Tags: `… Property 6: system-endpoint command refusal order`, `… Property 7:
-      unregistered endpoint at command time`, `… Property 8: SWS_Operation is
-      idempotent across retries`
+      unregistered endpoint at command time`, `… Property 8: SWS_Operation deduplicates
+      a signal on the running target`
     - _Requirements: 4.1–4.7, 5.2, 5.3, 6.1_
-    - DONE. Generated cases cover refusal order, endpoint membership and retry identity.
+    - DONE. Generated cases cover refusal order, endpoint membership and fenced USE_EXISTING retries that preserve the run id and link with `started: false`.
   - [x] 2.8 Deliver external operation callbacks
     - Expand both template keys, send the callback token and check the namespace.
       Retry a closed run's callback against the current run under the request and
@@ -210,8 +210,7 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
 - [ ] 4. Registry and Ledger
   - [ ] 4.1 Registry_Skips, each with its cited reason: the `CrossTree` and
     `AfterFrameworkFlip` leaves, `TestNexusOperationSystemEndpoint`, the token-migration
-    leaves, `TestNexusEndpointsCommonSuite`, `TestNexusEndpointsMatchingSuite`,
-    `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite`, and
+    leaves, `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite`, and
     `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`.
     - _Requirements: 10.2_
   - [ ] 4.2 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM`,
@@ -222,6 +221,21 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     Ledger row updated.
     - _Requirements: 10.4_
 
+- [x] 5. Deliver system operations to the target owner
+  - DONE. The target and caller commit independently under their respective fences.
+  - [x] 5.1 Extend authenticated delivery and verify both leases and the stored request.
+    - _Requirements: 13.1, 13.2, 13.3, 13.12_
+    - DONE. Each invocation gets a new proposal. The target lane verifies transport retries under both leases and the pending attempt behind earlier commands.
+  - [x] 5.2 Resolve local and remote answers identically, including mixed versions.
+    - _Requirements: 13.4, 13.5, 13.6, 13.7, 13.8, 13.9, 13.10, 13.11, 13.12, 13.13, 13.14_
+    - DONE. The caller applies the request minimum and deadline on both paths and preserves typed service failures, including DeadlineExceeded. Invalid references fail at a receiver that understands the phase. A transient error can retry inside the call. A verification read error leaves the same attempt pending.
+  - [x] 5.3 Check two owners, stale leases, duplicate replies and the old decoder.
+    Generate outcomes and repeats for Property 15 and check for stale routing assumptions.
+    - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7, 13.8, 13.9, 13.10, 13.11, 13.12, 13.13, 13.14_
+    - DONE. Two owners exercise concurrent delivery, lease loss, a superseded attempt, clock skew, lost replies, client id reuse and mixed versions over the authenticated channel.
+      Generated retries verify one signal per request id on each run.
+      Local and remote tests cover failed saves, replacement, reuse, signal deduplication, the request minimum and deadline. Public resubmission leaves history unchanged. Tests cover transient failures, a failed verification read and the separate peer deadlines.
+
 ## Task Dependency Graph
 
 ```mermaid
@@ -229,6 +243,8 @@ flowchart LR
   G1[1 callbacks] --> G2[2 reserved endpoint]
   G2 --> G3[3 refusals, metrics, update callbacks]
   G1 --> G4[4 registry]
+  G2 --> G5[5 system operation delivery]
+  G5 --> G4
   G2 --> G4
   G3 --> G4
 ```

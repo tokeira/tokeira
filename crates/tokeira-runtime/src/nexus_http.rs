@@ -33,9 +33,10 @@ use url::Url;
 use crate::{
     go_quote::go_quote_bytes,
     nexus::{
-        CompletionDeliveryOutcome, NEXUS_OPERATION_STATE_HEADER, NEXUS_OPERATION_TOKEN_HEADER,
-        NexusCancelResult, NexusCompletion, NexusCompletionClient, NexusHttpClient,
-        NexusHttpFailureBody, NexusStartCallback, NexusStartResult, TEMPORAL_CALLBACK_TOKEN_HEADER,
+        CompletionDeliveryOutcome, NEXUS_MIN_REQUEST_TIMEOUT, NEXUS_OPERATION_STATE_HEADER,
+        NEXUS_OPERATION_TOKEN_HEADER, NEXUS_REQUEST_TIMEOUT, NexusCancelResult, NexusCompletion,
+        NexusCompletionClient, NexusHttpClient, NexusHttpFailureBody, NexusStartCallback,
+        NexusStartResult, TEMPORAL_CALLBACK_TOKEN_HEADER,
     },
 };
 
@@ -50,13 +51,6 @@ const HEADER_LINK: &str = "nexus-link";
 /// `FormatDuration` = "<ms>ms".
 const HEADER_REQUEST_TIMEOUT: &str = "Request-Timeout";
 
-/// Timeout for a single Nexus start/cancel request, pinned to v1.31.0's
-/// `component.nexusoperations.request.timeout` default (`components/nexusoperations/config.go:15-18
-/// @ v1.31.0`). Config-as-constant: promoted to real config only if it becomes deployment policy.
-const NEXUS_REQUEST_TIMEOUT: Duration = Duration::seconds(10);
-/// Minimum remaining budget below which a request is not made: a non-retryable timeout is
-/// returned instead of dispatching (v1.31.0 `MinRequestTimeout`, `config.go:20-24 @ v1.31.0`).
-const NEXUS_MIN_REQUEST_TIMEOUT: Duration = Duration::milliseconds(1500);
 /// Maximum Nexus response-body and successful-result payload size. Temporal caps the raw
 /// response at `MaxNexusAPIRequestBodyBytes`, then applies the namespace blob-size error
 /// limit to the decoded public protobuf `Payload`; both defaults are 2 MiB in v1.31.0

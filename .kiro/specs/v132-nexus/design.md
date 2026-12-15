@@ -48,7 +48,7 @@ below keeps the observable answer and says how.
 |---|---|---|
 | The frontend's `callback.Validator` checks callbacks before history is called (`service/frontend/workflow_handler.go:682-686 @ v1.32.0`) | `validate_completion_callbacks` in the edge's request translation (`crates/tokeira-edge/src/grpc/translate.rs:524-537`) | Both run before any transition is proposed and refuse with the same status and text |
 | The history service's command handler looks up the endpoint registry while it handles `ScheduleNexusOperation` (`components/nexusoperations/workflow/commands.go:53-109 @ v1.32.0`) | The edge resolves each command's endpoint before it proposes the workflow-task completion, and replaces a refused command with the sentinel `WorkflowCommand::InvalidNexusOperation`; the kernel checks the sentinel after the task token and earlier commands | The kernel stays pure (§2), and the failure is authored atomically with the workflow-task reschedule, exactly as `InvalidSearchAttributes` and `InvalidDuration` already do (`crates/tokeira-kernel/src/command.rs:2478-2493`) |
-| The system endpoint's operations run in the history service through `StartNexusOperation` (`components/nexusoperations/executors.go:1112`; `service/history/handler.go:2543 @ v1.32.0`) | The runtime's outbound Nexus publisher runs SWS_Operation in-process through the same signal-with-start path the edge's `SignalWithStartWorkflowExecution` uses, then resolves the caller's operation with `Command::NexusOperationResolved` | History is authority (§3): the target's signal-with-start is one transition on the target run, the caller's resolution one transition on the caller run; the operation's request id makes the first idempotent, so a crash between the two retries to the same answer |
+| The system endpoint's operations run in the history service through `StartNexusOperation` (`components/nexusoperations/executors.go:1112`; `service/history/handler.go:2543 @ v1.32.0`) | The runtime's outbound Nexus publisher routes SWS_Operation to the target owner through the same signal-with-start path the edge's `SignalWithStartWorkflowExecution` uses, then resolves the caller's operation with `Command::NexusOperationResolved` | The target effect and caller resolution commit separately. A repeated invocation applies policy to the current target. A transport retry keeps the original proposal |
 | A CHASM callback component chooses internal or outbound delivery by URL (`chasm/lib/callback/component.go:96-110`; `chasm/lib/callback/request.go:105-118 @ v1.32.0`) | The runtime's callback firing already resolves System_Callback_URL to the local completion listener (`crates/tokeira-runtime/src/publisher.rs:117`) | Delivery is chosen by the URL alone in both |
 | Callbacks for a sent update wait in memory on the update object until acceptance (`service/history/workflow/update/update.go:411-433 @ v1.32.0`) | They wait in the run's state extension, keyed by admitted update id | Each accepting transition has the same ordered requests after a reload. The extension lets the lane commit these requests under the run's fence without depending on a process-local waiter |
 | HSM and CHASM implementations behind rollout flags | One implementation | The corpus's two modes ask the same public questions; Tokeira gives one answer |
@@ -68,7 +68,7 @@ flowchart LR
     U[update attachment events]
   end
   subgraph Runtime
-    P[outbound Nexus publisher] -->|SystemEndpoint| SWS[in-process signal-with-start]
+    P[outbound Nexus publisher] -->|SystemEndpoint| SWS[signal-with-start on the target owner]
     P -->|worker target| URL[temporal://system callback URL]
     P -->|not registered| NF[NOT_FOUND failure]
   end
@@ -321,7 +321,8 @@ the pending operation limit against authoritative state.
 ### SWS_Operation execution (Requirement 5)
 
 In `outbound/nexus.rs`, before the endpoint registry is consulted, an operation whose
-endpoint is System_Endpoint calls the shared workflow service in process:
+endpoint is System_Endpoint uses the shared workflow service on the target owner.
+The caller first checks the request timeout as described in Requirement 13.
 
 1. Re-read SWS_Gate; off → resolve the operation failed with the refusal text.
 2. Decode the scheduled input, set `namespace` to the caller's, `request_id` to the
@@ -335,7 +336,7 @@ endpoint is System_Endpoint calls the shared workflow service in process:
 4. Success → `NexusOperationResolved` with a completed resolution whose result encodes
    the `SignalWithStartWorkflowExecutionResponse` (`run_id`, `started`, `signal_link`)
    and whose handler link names the target's signal event.
-5. A retryable service error records `AttemptFailed` with the server failure,
+5. A retryable error returned by the history client records `AttemptFailed` with the server failure,
    incremented attempt count and next time from the operation retry policy.
    Canceled, Unknown, Unavailable, DeadlineExceeded, ResourceExhausted, Aborted
    and Internal retry. Other codes and retries at or past schedule-to-close
@@ -345,21 +346,167 @@ endpoint is System_Endpoint calls the shared workflow service in process:
    the non-retryable server failure `Unimplemented: SignalWithStart operation is disabled`
    (`components/nexusoperations/executors.go:1026-1028,1050-1060 @ v1.32.0`).
 
-A target owned by another node gives `RemoteRouteUnsupported`, mapped to
-Unavailable. Each attempt is recorded and retried with backoff subject to the
-operation timeouts. Temporal routes the request to the target shard
-(`components/nexusoperations/executors.go:1129-1144 @ v1.32.0`). Tokeira requires
-local ownership because the internal delivery service has no authenticated
-system start operation. The public RPC would change authorization and the
-proposed run ID used for replay.
+### Routing to the target owner (Requirement 13)
 
-The outbound publisher already holds an `Attempt` and an owner lease for the caller run,
-so step 4 or 5 is fenced like every other resolution. If the process dies after step 3,
-the retry repeats step 3 with the same request id, the target run answers from its
-request-id record without a second signal, and step 4 writes the same result. Using
-the operation UUID as the proposed target run ID also preserves `started` on a
-retry. The shared service is held weakly so the registry cannot keep its own
-runtime alive.
+A system operation follows the workflow it names. For example, if node A
+owns the caller and node B owns the target, A sends B a reference and B
+returns the target run id. Only A can resolve the caller. Temporal routes
+the processed input through the history client by shard
+(`components/nexusoperations/executors.go:1119-1144` and
+`client/history/client_gen.go:1310-1327 @ v1.32.0`). Tokeira uses the
+authenticated OutboundDelivery service because the target needs the source
+lease and committed operation in its transaction. The public RPC requires
+client credentials and chooses a fresh run id.
+
+| Field in `proto/tokeira/internal/runtime/v1/command.proto` | Rule and effect |
+|---|---|
+| `phase`, `operation` | Phase 7 accepts only NexusStart (5), the scheduled event, zero requested event and the recorded attempt. An intent or current-run condition is invalid. Phase 7 is frozen because a recognized but malformed reference fails the operation. Incompatible changes require a new phase. |
+| `source_run_key`, `source_home`, `source_owner`, `source_epoch` | Reload the pending system operation. Check its home and lease in the target transaction. Lost ownership cannot authorize a write. |
+| `system_call_id` | Require a nonzero UUID for a system request and reject it on other phases. The caller keeps this id only for transport retries of one call. |
+| `destination_run_key`, `destination_home` | Recompute the proposed run key from namespace, workflow id, operation UUID, attempt and call UUID, and the home from namespace and workflow id. Refuse a mismatch. Only the active owner executes. |
+| `outcome`, `target_run_id`, `target_transition_seq` | Applied and verified duplicate identify the effective run and the request's first committed sequence. Check both against the target request record. Applied also requires the exact outbound origin. |
+| `system_failure` | A terminal or retryable service answer carries the gRPC code and typed failure text. The `system_resource_exhausted` flag is valid only for ResourceExhausted. An absent flag gives no system scope. The source applies the same client retry, backoff and deadline as for local execution. External causes and redirects are invalid. |
+| Obsolete, not-owner and retryable outcomes | After any client retry, the source records an unavailable attempt with backoff if its operation and attempt are still current. A retired attempt cannot commit a resolution. |
+
+The operation UUID is the signal request id on every attempt. The receiver
+derives it and the caller link from the committed operation
+(`chasm/lib/workflow/nexus_service.go:79-113 @ v1.32.0`). The target lane commits
+starts, signals and replacements under both leases and the pending attempt.
+The source rechecks its acquisition and the pending attempt when it commits
+the resolution. The registry holds the service weakly so it cannot keep its
+own runtime alive.
+
+**Decision on the proposed run id.** Each invocation gets a fresh proposal.
+Temporal generates a new run id in history when a start is needed
+(`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:86-96 @ v1.32.0`).
+Tokeira allocates a call UUID at the source and derives the proposed run id
+from it, the operation UUID and the pending attempt. This lets the receiver
+check the proposed key against committed input. All versions must derive
+the same key or every delivery is refused as obsolete. A transport retry carries
+the same UUID, so it cannot replace the run it just started. Only the
+matching proposal and exact outbound origin prove that start. A concurrent
+create that finds its winner returns the run id and signal link with
+`started: false` (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:290-304`
+and `chasm/lib/workflow/nexus_service.go:47-57 @ v1.32.0`).
+
+A failed save leaves the invocation pending. A storage error reading the
+proof of a successful reply also leaves it pending. Recording an unavailable
+attempt would attribute a local read error to history. Running it again calls history
+again, even at the same attempt number. For example, TERMINATE_EXISTING
+can replace the first call's run and USE_EXISTING can signal a new run
+created by a client. Both executors return the save error to the task
+processor (`components/nexusoperations/executors.go:271-276,339-345,411-423`,
+`chasm/lib/nexusoperation/operation_tasks.go:190-212` and
+`chasm/lib/nexusoperation/invocation.go:201-231 @ v1.32.0`).
+The same policy rules apply on a new attempt after backoff.
+
+| Target and policy | Answer |
+|---|---|
+| Running, unspecified or USE_EXISTING | Validate the signal. If the run already records its request id, skip the signal even if a client sent it. Return the run id and signal link with `started: false`. Otherwise signal the run and return the same fields. |
+| Running, TERMINATE_EXISTING | Terminate the current run and start a fresh run with the signal. Return the new run id with `started: true`. |
+| Transport retry after a lost TERMINATE_EXISTING reply | **Decision.** Tokeira reuses the call id. If the first send started a run, the resend verifies that start and returns its run id and signal link with `started: false`. Temporal history generates a fresh run id on each call. Within the minimum reuse interval, namespace-scoped ResourceExhausted (BUSY_WORKFLOW) records a failed attempt. Once the interval has elapsed, history replaces the run again (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:87,117-139`, `service/history/api/workflow_id_dedup.go:104-105,183-204` and `components/nexusoperations/executors.go:535-540,565-576 @ v1.32.0`). Reusing the id reports the start the caller requested. A lost reply alone cannot cause a failed attempt or an extra replacement based on resend timing. |
+| Running, FAIL | History returns WorkflowExecutionAlreadyStarted. The system operation validator rejects explicit FAIL before history. |
+| Closed | Apply reuse policy. ALLOW_DUPLICATE starts a fresh run. ALLOW_DUPLICATE_FAILED_ONLY requires an unsuccessful close. REJECT_DUPLICATE returns WorkflowExecutionAlreadyStarted. |
+
+Temporal records the signal id at creation and checks it on the running
+signal path. Replacement and closed-run reuse have their own checks
+(`service/history/api/create_workflow_util.go:76-78`,
+`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-75,117-145,319-339`,
+`service/history/api/workflow_id_dedup.go:48-76,98-105,123-133,183-190`,
+`chasm/lib/workflow/nexus_service.go:113-115` and
+`chasm/lib/workflow/validator.go:197-208 @ v1.32.0`).
+
+Duplicate verification joins the target run's lane behind earlier commands.
+It reads the run after dequeue and commits a no-op under both leases and
+the pending attempt. An outside write or serialization conflict causes
+a fresh read within the lane's retry limit. If the selected run closes
+before verification, the invocation resolves policy again. Only a transport
+retry that proves its own start can observe that start after close. An error
+ends the current lane drain so a lost lease stops the batch.
+
+The source sets the same deadline for local execution, peer delivery and
+its own wait. Both executors start with ten seconds, subtract elapsed time
+from a positive schedule-to-start timeout or otherwise a positive
+schedule-to-close timeout, and take the smaller duration. Schedule-to-start
+is capped by schedule-to-close, which is itself capped by a positive run
+timeout. The caller applies those bounds to its invocation copy so they
+also hold for untrimmed stored durations
+(`components/nexusoperations/workflow/commands.go:193-218` and
+`chasm/lib/workflow/nexus_commands.go:186-211 @ v1.32.0`).
+A budget below 1.5 seconds records
+an immediate timeout of the selected type without calling history. Exactly
+1.5 seconds permits the call. A fast receiver clock cannot expire the
+caller's operation (`components/nexusoperations/config.go:15-26`,
+`components/nexusoperations/executors.go:220-230,253-276,555-557`,
+`chasm/lib/nexusoperation/config.go:68-79`,
+`chasm/lib/nexusoperation/operation_tasks.go:115-126,147-148`,
+`chasm/lib/nexusoperation/task_handler_base.go:116-122` and
+`chasm/lib/nexusoperation/task_handler_helpers.go:283-293 @ v1.32.0`).
+
+The authenticated peer gate allows up to five seconds for decoding and
+ordinary outbound delivery. An authenticated peer can hold a slot for up
+to ten seconds from admission because a decodable system reference grants
+the longer gRPC timeout before semantic validation. A system call to a
+hung target can hold the shared permits twice as long as an ordinary phase.
+A missing or malformed timeout gives either phase five seconds.
+
+Both executors call the retryable history client
+(`components/nexusoperations/executors.go:58-78,1129-1144`,
+`chasm/lib/nexusoperation/task_handler_base.go:51-65,116-122`,
+`chasm/lib/nexusoperation/invocation.go:181-198,216-231`,
+`common/resource/fx.go:324-333` and
+`client/history/retryable_client_gen.go:974-986 @ v1.32.0`).
+The client can resend once within the same deadline. A lost reply, an
+unavailable owner, Internal and Unavailable use a 50 ms base delay.
+Namespace handover is excluded. Only system-wide ResourceExhausted
+uses the one-second throttle delay. Namespace and unscoped exhaustion
+pass straight to the operation. The call UUID supplies jitter from
+80% up to but excluding 100% of the base delay. If the delay does not
+fit, the caller keeps the first failure. A second send gets only the
+remaining time. For example, with 20 ms left an Internal error returns
+immediately. With a second left, a successful resend completes the
+operation without a failed attempt
+(`common/util.go:45-46,130-131,179-180,192-209,338-377`,
+`common/dynamicconfig/constants.go:154-156`,
+`common/backoff/retry.go:15-24,63-101` and
+`common/backoff/retrypolicy.go:141-145,173-184 @ v1.32.0`).
+
+A request that expires during execution yields the history service failure
+`DeadlineExceeded: context deadline exceeded`. The caller applies the same
+backoff and operation deadline as for other retryable service errors
+(`common/rpc/grpc.go:114-125`, `common/serviceerror/convert.go:56`,
+`components/nexusoperations/executors.go:535-540,565-576,1050-1061` and
+`chasm/lib/nexusoperation/task_handler_helpers.go:235-249 @ v1.32.0`).
+The receiver requires the caller to have committed the end of backoff, since the
+attempt number is the same before and after that transition. A peer's
+obsolete answer cannot bypass backoff while the source still has work.
+
+During a rolling upgrade, a target owner that cannot decode phase 7
+returns `InvalidArgument` with exactly `malformed outbound reference`.
+Only this code and text on the system phase identify that decoder.
+Other transport errors except deadlines also count as unavailable
+attempts. A receiver that recognizes the phase rejects invalid fields
+with `InvalidArgument: invalid system Nexus delivery reference` in
+`system_failure`. A service `InvalidArgument` ends the operation.
+If the upgrade outlasts the timeout, the operation fails. With no
+schedule-to-close or run timeout, it retries until the target's owner is
+upgraded. A positive run timeout bounds schedule-to-close, and the
+configured cap defaults to unlimited
+(`components/nexusoperations/workflow/commands.go:193-204`,
+`chasm/lib/workflow/nexus_commands.go:186-197` and
+`components/nexusoperations/config.go:106-112 @ v1.32.0`).
+
+Service failures retain their type. For example, a local internal error
+records `Internal: …` and a placement failure records `Unavailable: …`.
+The bounded transport diagnostic goes to the server log.
+
+The history service limits the status message to 4,000 bytes before the
+executor adds the error type (`service/history/fx.go:248-257`,
+`common/dynamicconfig/constants.go:3561-3564`,
+`common/rpc/interceptor/service_error_interceptor.go:54-63` and
+`components/nexusoperations/executors.go:1050-1061 @ v1.32.0`). The same
+UTF-8 truncation on both paths leaves room for the type and fields in the
+4 KiB peer reply.
 
 ### Endpoint-not-found at execution time (Requirement 6.2, 6.3)
 
@@ -516,7 +663,6 @@ marked *replay* are recorded by the replay task before their fix lands.
 | `…/TestNexusOperationAsyncStandaloneActivityCompletionBeforeStart` | HSM skipped, no CHASM result in the replay | The completion path drops the activity link before synthesizing the start (`tests/nexus_workflow_test.go:824-892 @ v1.32.0`) | 12.2 |
 | `…/TestNexusOperationAsyncFailure` | fail in both modes | The handler posts to an empty callback URL. An external failure also needs Nexus JSON decoding | 11.1, 11.3 |
 | `…/TestNexusOperationAsyncCompletionAfterReset` | fail in both modes | The handler posts to an empty callback URL. The original token identifies the run closed by reset | 11.1, 11.3 |
-| `TestNexusEndpoints{Common,Matching}Suite` | fail | internal tables | 10.2 |
 | `TestNexusStandaloneTestSuite` | 69 fail | gate enabled | 10.2 |
 | `TestNexusWorkflowUpdateTestSuite`, `TestUpdateSameRequestIDDeduplicatesCallbacks` | fail | gate enabled | 10.2 |
 
@@ -587,11 +733,11 @@ when it is transient and the only new event is the workflow-task failure.
 
 **Validates: Requirements 6.1**
 
-### Property 8: SWS_Operation is idempotent across retries
+### Property 8: SWS_Operation deduplicates a signal on the running target
 
-*For any* SWS_Operation and any crash point between the target's commit and the
-caller's resolution, re-running the operation produces exactly one signal on the target
-run and a caller result equal to the one an uninterrupted run produces.
+*For any* SWS_Operation using USE_EXISTING and any number of retries on
+the same running target, the target SHALL record one signal for that id.
+The repeat returns the same run id and signal link with `started: false`.
 
 **Validates: Requirements 5.2, 5.3**
 
@@ -652,6 +798,18 @@ keeps the transition time and carries no links.
 fields, validation succeeds and a TOML round-trip preserves the exact template.
 
 **Validates: Requirements 11.5, 11.6**
+
+### Property 15: System delivery preserves the local answer
+
+*For any* target state, service outcome and number of deliveries, the target
+SHALL record at most one signal per request id on each run and the source SHALL record
+the same result, failure or retry as local execution. A retired source
+attempt SHALL leave both runs unchanged. A final peer refusal of a live
+attempt SHALL result in backoff or a terminal answer. A successful resend
+SHALL leave no failed attempt. A failed verification read SHALL leave the
+same attempt pending.
+
+**Validates: Requirements 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7, 13.8, 13.9, 13.10, 13.11, 13.12, 13.13, 13.14**
 
 ## Error Handling
 

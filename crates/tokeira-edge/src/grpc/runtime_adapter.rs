@@ -156,6 +156,16 @@ where
             .await
     }
 
+    async fn signal_with_start_for_system(
+        &self,
+        req: tokeira_kernel::SignalWithStartRequest,
+        delivery: tokeira_runtime::SystemNexusDelivery,
+    ) -> Result<SignalWithStartResult> {
+        self.runtime
+            .signal_with_start_for_system(req, delivery)
+            .await
+    }
+
     async fn signal_workflow(
         &self,
         run_key: tokeira_types::RunKey,

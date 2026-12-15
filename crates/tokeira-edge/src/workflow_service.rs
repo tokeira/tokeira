@@ -661,6 +661,16 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         req: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult>;
 
+    /// Only a hydrated operation can supply the delivery guard. A runtime
+    /// without fenced delivery must never fall back to the public start.
+    async fn signal_with_start_for_system(
+        &self,
+        _req: SignalWithStartRequest,
+        _delivery: tokeira_runtime::SystemNexusDelivery,
+    ) -> Result<SignalWithStartResult> {
+        anyhow::bail!("system Nexus delivery unavailable")
+    }
+
     async fn signal_workflow(
         &self,
         run_key: RunKey,
@@ -7631,6 +7641,7 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: SignalWithStartWorkflowExecutionRequest,
     ) -> EdgeResult<SignalWithStartWorkflowExecutionResponse> {
+        let mut req = req;
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
             headers,
@@ -7648,7 +7659,20 @@ impl WorkflowService {
                     )
                     .await?;
 
-                self.signal_with_start_admitted(&ctx, req, None).await
+                ensure_local(
+                    self.router
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
+                        .await?,
+                )?;
+                let (internal, pinned) = self.prepare_signal_with_start(&ctx, &mut req).await?;
+                let signal_request_id = internal.request.request_id.0.clone();
+                let outcome = self
+                    .runtime
+                    .signal_with_start_workflow(internal)
+                    .await
+                    .map_err(EdgeError::from)?;
+                self.finish_signal_with_start(&ctx, &req, pinned, signal_request_id, outcome)
+                    .await
             },
         )
         .await
@@ -7658,18 +7682,11 @@ impl WorkflowService {
     // The system endpoint has no client headers to authenticate. Its
     // namespace and request ID are bound to the admitted caller operation
     // (chasm/lib/workflow/nexus_service.go:35-42,86-108 @ v1.32.0).
-    async fn signal_with_start_admitted(
+    async fn prepare_signal_with_start(
         &self,
         ctx: &EdgeContext,
-        req: SignalWithStartWorkflowExecutionRequest,
-        nexus_run: Option<tokeira_types::RunId>,
-    ) -> EdgeResult<SignalWithStartWorkflowExecutionResponse> {
-        ensure_local(
-            self.router
-                .route_workflow(ctx.namespace_id()?, &req.workflow_id)
-                .await?,
-        )?;
-        let mut req = req;
+        req: &mut SignalWithStartWorkflowExecutionRequest,
+    ) -> EdgeResult<(SignalWithStartRequest, Option<(String, String)>)> {
         if let Some(attributes) = self
             .admit_start_search_attributes(
                 ctx.namespace_id()?,
@@ -7680,21 +7697,12 @@ impl WorkflowService {
         {
             req.search_attributes = attributes;
         }
-        let mut internal = to_internal::signal_with_start_request_with_identities(
+        let internal = to_internal::signal_with_start_request_with_identities(
             req.clone(),
             ctx,
             self.clock().now(),
             self.identities().as_ref(),
         )?;
-        // Rediscovery must propose the same run. The runtime distinguishes
-        // a retry of its own create from a signal to an existing run by
-        // that run key (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:287-305 @ v1.32.0).
-        if let Some(run) = nexus_run {
-            internal.run_id = run;
-            internal.first_execution_run_id = Some(run);
-            internal.original_execution_run_id = Some(run);
-            internal.run_key = RunKey::derive(internal.namespace_id, &internal.workflow_id, run);
-        }
         // History's order: the override's pinned version against the
         // task queue, then the signal's size
         // (service/history/api/signalwithstartworkflow/api.go:74;
@@ -7712,12 +7720,17 @@ impl WorkflowService {
         if let Some(fault) = req.signal_refusal.clone() {
             return Err(EdgeError::BadRequest(fault));
         }
-        let signal_request_id = internal.request.request_id.0.clone();
-        let outcome = self
-            .runtime
-            .signal_with_start_workflow(internal)
-            .await
-            .map_err(EdgeError::from)?;
+        Ok((internal, pinned))
+    }
+
+    async fn finish_signal_with_start(
+        &self,
+        ctx: &EdgeContext,
+        req: &SignalWithStartWorkflowExecutionRequest,
+        pinned: Option<(String, String)>,
+        signal_request_id: String,
+        outcome: SignalWithStartResult,
+    ) -> EdgeResult<SignalWithStartWorkflowExecutionResponse> {
         // Only a run this call started reactivates its pinned
         // version, not a running workflow it signalled
         // (service/history/api/signalwithstartworkflow/api.go:92-94

@@ -124,7 +124,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         &self,
         row: &OperationRow,
         source: &tokeira_kernel::WorkflowState,
-        pending: PendingNexusOperation,
+        mut pending: PendingNexusOperation,
         originator_version: Option<WorkerDeploymentVersionRef>,
         acquisition: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
@@ -174,9 +174,21 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         // if the caller loses ownership before source_outcome can commit
         // (components/nexusoperations/executors.go:274-276,1118-1145 @ v1.32.0).
         let resolution = if endpoint_name == SYSTEM_NEXUS_ENDPOINT {
-            self.nexus_registry
-                .system()?
-                .execute(source.namespace_id, caller().await?, &pending)
+            // Temporal trims both timeouts at scheduling. Apply the same
+            // bounds to the invocation copy so a stored untrimmed duration
+            // cannot extend the call or its retry window
+            // (components/nexusoperations/workflow/commands.go:193-218 and
+            // chasm/lib/workflow/nexus_commands.go:186-211 @ v1.32.0).
+            let close = pending
+                .schedule_to_close_timeout
+                .filter(|d| d.is_positive());
+            let run = source.workflow_run_timeout.filter(|d| d.is_positive());
+            if let Some(limit) = close.into_iter().chain(run).min() {
+                pending.schedule_to_close_timeout = Some(limit);
+                pending.schedule_to_start_timeout =
+                    pending.schedule_to_start_timeout.map(|d| d.min(limit));
+            }
+            self.invoke_system(row, source.namespace_id, &pending, acquisition, owner)
                 .await?
         } else {
             match self.nexus_registry.resolve(&endpoint_name) {

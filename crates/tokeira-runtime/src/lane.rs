@@ -56,9 +56,11 @@ use tokeira_observability::{
     ChannelTraceContext, ErrorBiasedSamplingReason, NotShardOwnerOperationLabel, RetryOutcomeLabel,
     mark_error_biased_sample,
 };
-use tokeira_storage::{CommitResult, PairCommitResult, RunRepository, metrics as storage_metrics};
+use tokeira_storage::{
+    CommitResult, PairCommitResult, RequestRecord, RunRepository, metrics as storage_metrics,
+};
 use tokeira_types::{
-    NamespaceId, QueueKey, RunKey, ShardId, TaskKind, WorkflowId, execution_home_bundle,
+    NamespaceId, QueueKey, RunId, RunKey, ShardId, TaskKind, WorkflowId, execution_home_bundle,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::Instrument;
@@ -236,11 +238,20 @@ struct OutboundMetadataRequest {
     reply: oneshot::Sender<Result<CommitResult>>,
 }
 
+#[derive(Debug)]
+struct SystemObservation {
+    record: RequestRecord,
+    proposed: RunKey,
+    submission: OutboundSubmission,
+    reply: oneshot::Sender<Result<Option<RunId>>>,
+}
+
 /// One unit of work in a run's queue. Outbound metadata commits share the
 /// run's queue so they apply in arrival order with the run's commands.
 enum LaneItem {
     Command(LaneMessage),
     OutboundMetadata(OutboundMetadataRequest),
+    SystemObservation(Box<SystemObservation>),
 }
 
 impl std::fmt::Debug for LaneItem {
@@ -251,6 +262,10 @@ impl std::fmt::Debug for LaneItem {
                 .field("run_key", &message.run_key)
                 .field("command", &command_type_name(&message.command))
                 .finish_non_exhaustive(),
+            Self::SystemObservation(request) => formatter
+                .debug_tuple("SystemObservation")
+                .field(&request.record.run_key)
+                .finish(),
             Self::OutboundMetadata(request) => formatter
                 .debug_tuple("OutboundMetadata")
                 .field(request)
@@ -359,7 +374,7 @@ impl SubmitReservation {
         command: Command,
         reserve_poller: bool,
     ) -> Result<CommitResult> {
-        self.submit_checked_start(command, reserve_poller, None)
+        self.submit_checked_start(command, reserve_poller, None, None)
             .await
     }
 
@@ -371,6 +386,7 @@ impl SubmitReservation {
         command: Command,
         replacement: Command,
         reserve_poller: bool,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<(CommitResult, Option<Box<tokeira_kernel::WorkflowState>>)> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let (replacement_tx, replacement_rx) = oneshot::channel();
@@ -378,6 +394,7 @@ impl SubmitReservation {
         message.reserve_poller = reserve_poller;
         message.replacement = Some(Box::new(replacement));
         message.replacement_reply = Some(replacement_tx);
+        message.outbound = outbound;
         self.enqueue(LaneItem::Command(message));
         let result = reply_rx.await??;
         Ok((result, replacement_rx.await?))
@@ -389,11 +406,13 @@ impl SubmitReservation {
         command: Command,
         reserve_poller: bool,
         check: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<CommitResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, self.run_key, command, reply_tx);
         message.reserve_poller = reserve_poller;
         message.workflow_start = check;
+        message.outbound = outbound;
         self.enqueue(LaneItem::Command(message));
         reply_rx.await?
     }
@@ -506,6 +525,26 @@ impl LaneHandle {
         );
         message.activity_check = Some(ActivityCheck::Response(check));
         self.send(message, received).await
+    }
+
+    /// Queue verification behind earlier commands on this run. The lane
+    /// reads the image after dequeue so its own writes cannot consume the
+    /// observation's OCC budget. A closed target needs policy resolution.
+    pub(crate) async fn observe_system_request(
+        &self,
+        record: RequestRecord,
+        proposed: RunKey,
+        submission: OutboundSubmission,
+    ) -> Result<Option<RunId>> {
+        let (reply, received) = oneshot::channel();
+        self.reserve(record.run_key)?
+            .enqueue(LaneItem::SystemObservation(Box::new(SystemObservation {
+                record,
+                proposed,
+                submission,
+                reply,
+            })));
+        received.await?
     }
 
     /// Persist runtime observations without inventing kernel commands or history.
@@ -1314,6 +1353,78 @@ where
     slot
 }
 
+/// Confirm the recorded request without appending history. An outside
+/// writer can still invalidate the target sequence. Keep the same leases
+/// and pending attempt through every reload and guarded no-op.
+pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
+    repo: &R,
+    owner: &Arc<RwLock<ShardOwner>>,
+    record: &RequestRecord,
+    proposed: RunKey,
+    submission: &OutboundSubmission,
+    max_occ_retries: u32,
+) -> Result<Option<RunId>> {
+    let home = submission.attempt.acquisition.shard_id;
+    submission.attempt.validate(owner)?;
+    let _permit = crate::serving_gate::admit(owner, home).await?;
+    let mut retries = 0;
+    loop {
+        submission.attempt.validate(owner)?;
+        let LoadedRun::Existing(target) = repo.load_outbound_source(record.run_key).await? else {
+            anyhow::bail!("system Nexus target unavailable")
+        };
+        anyhow::ensure!(
+            target.namespace_id == record.namespace_id
+                && target.workflow_id == record.workflow_id
+                && target.run_id == record.run_id
+                && target.transition_seq >= record.first_seen_transition_seq,
+            "system Nexus target record mismatch"
+        );
+        // Only a retransmission can observe its own successful start after
+        // close. A new invocation must apply reuse policy, even when this
+        // attempt recorded the signal (service/history/api/workflow_id_dedup.go:48-76 @ v1.32.0).
+        if !target.status.is_open()
+            && !(record.run_key == proposed
+                && crate::outbound::delivery::committed_by_attempt(record, submission.authority))
+        {
+            return Ok(None);
+        }
+        let first = target.first_execution_run_id.unwrap_or(target.run_id);
+        let observation = Box::new(tokeira_kernel::Transition {
+            expected_seq: target.transition_seq,
+            next_state: target,
+            history_events: Default::default(),
+            event_principals: Default::default(),
+            request_dedupe_ops: Default::default(),
+            activity_ops: Default::default(),
+            timer_ops: Default::default(),
+            dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
+        });
+        submission.attempt.validate(owner)?;
+        let result = single_commit(
+            repo,
+            record.run_key,
+            home,
+            observation,
+            Some(submission),
+            submission.attempt.fence.clone(),
+        )
+        .await
+        .map_err(|error| crate::errors::lease_loss(error, owner))?;
+        match result {
+            CommitResult::Applied { .. } => {
+                submission.attempt.validate(owner)?;
+                return Ok(Some(first));
+            }
+            CommitResult::Conflict { .. } if retries < max_occ_retries => retries += 1,
+            _ => anyhow::bail!("system Nexus target observation conflicted"),
+        }
+    }
+}
+
 /// Commit an outbound metadata transition; returns whether it committed.
 async fn commit_outbound_metadata<R: RunRepository, C: ActivationCache>(
     repo: &R,
@@ -1413,7 +1524,7 @@ where
     let next = state.queues.pop_ready()?;
     match state.queues.take_next(next)? {
         LaneItem::Command(message) => Some(message),
-        LaneItem::OutboundMetadata(_) => None,
+        LaneItem::OutboundMetadata(_) | LaneItem::SystemObservation(_) => None,
     }
 }
 
@@ -1460,6 +1571,23 @@ async fn run_activation_with_cache<K, R, P, C>(
         drained += 1;
         let mut message = match item {
             LaneItem::Command(message) => message,
+            LaneItem::SystemObservation(request) => {
+                let result = verify_system_target(
+                    repo,
+                    shard_owner,
+                    &request.record,
+                    request.proposed,
+                    &request.submission,
+                    config.max_occ_retries,
+                )
+                .await;
+                let failed = result.is_err();
+                let _ = request.reply.send(result);
+                if failed {
+                    break;
+                }
+                continue;
+            }
             LaneItem::OutboundMetadata(request) => {
                 if commit_outbound_metadata(repo, shard_owner, cache, request).await {
                     continue;

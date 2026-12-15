@@ -1231,9 +1231,12 @@ ids and scheduled event ids in the same order. For example, a stopped
 first start alone has an empty time vector and one stop. A mismatched
 schedule, duplicate id, missing section or empty stop vector fails decoding.
 Both stores select TKW5 for a run with either a time or a stop. Other
-runs use TKW4. Memory snapshots use version 9 when any run has either
-value and version 8 otherwise. The previous release cannot read a TKW5
-run or a version 9 snapshot. A reader supporting only the time vector
+runs use TKW4. Memory snapshots use version 9 for a time or stop, a routing
+revision, a TKH3 event in history or the transition audit, or a successor
+recipe. Other snapshots use version 8. Version 9 requires the extension
+frame even when empty, so losing the trailer cannot silently resume a
+stopped delivery. The previous release cannot read a TKW5 run or a version 9
+snapshot. A reader supporting only the time vector
 rejects the trailing stop data. Without stops the bytes are unchanged.
 An older record without the field gives no completion
 time in Describe. Jitter makes inference from the retry time unreliable.
@@ -1254,8 +1257,8 @@ layout. The public event is `NexusOperationCanceled` with field 2 populated
 The caller reads the recorded wrapper even after the pending operation
 is gone. A cancellation without a recorded failure retains its operation
 identity so the edge can supply the generic cancellation. Caller headers already
-fit TKH2. A batch without failures on cancellations, event markers or user
-metadata keeps TKH2 bytes and History Size.
+fit TKH2. A batch without failures on cancellations, event markers, command
+metadata, child overrides or routing revisions keeps TKH2 bytes and History Size.
 
 The callback URL, token, start time and links use the transport and command types.
 The existing history events carry the resulting links and event time.

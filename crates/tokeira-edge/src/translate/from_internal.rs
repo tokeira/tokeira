@@ -174,6 +174,7 @@ fn poll_history(
                 target_worker_deployment_version_changed: started
                     .target_worker_deployment_version_changed,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         });

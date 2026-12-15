@@ -427,7 +427,7 @@ pub(super) fn model_writes(
     let mut model = TransactionModel::default();
     model.delete(deletes);
     for row in intents {
-        let bytes = postcard::to_allocvec(&(1_u32, &row.payload))?;
+        let bytes = crate::outbound::intent_codec::encode(&row.payload)?;
         let parts = crate::value_parts::split(&bytes);
         model.write(&[
             parts.first.len(),

@@ -1290,16 +1290,13 @@ permits a later reactivation. Failures and non-pinned/no-change inputs never rea
 
 ### Property 22: Target-change notification state machine
 
-*For any* notification-enable value, effective behavior, optional override, effective
-Version target, routing-config Version target (including unversioned), last-notified
-target, and declined target, applying a workflow-task-start transition matches the
-v1.31.0 reference model: disabled and unversioned/AutoUpgrade executions never notify;
-an override suppresses notification and clears both lineage values; an effective target
-equal to the routing target suppresses notification and clears both lineage values; a
-target equal to the declined target suppresses notification without changing that
-decline; every other pinned target difference emits true, stores that target as
-last-notified, and clears the prior decline. Repeating the transition with identical
-inputs is deterministic, and concrete/unversioned/absent targets remain distinct.
+*For any* routing answer, notification setting, effective behavior, override
+and recorded targets with their revisions, the next lineage and started flag
+match the ordered decision in
+[v132-worker-deployments Property 6](../v132-worker-deployments/design.md#property-6-notification-revision-order).
+Its reference-model and replay tests cover this property. A stale match preserves
+the lineage, and a decline suppresses answers at or below its revision even
+when the target differs (`service/history/workflow/workflow_task_state_machine.go:492-541,883-887 @ v1.32.0`).
 
 **Validates: Requirements 15.2, 15.3, 15.4, 15.5, 15.6, 15.7, 15.8, 15.9, 15.10, 15.11, 15.30, 15.31, 15.32**
 

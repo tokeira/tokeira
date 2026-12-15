@@ -695,7 +695,7 @@ pub struct StartRequest {
     ///
     /// Registry and task-queue membership reads happen before this request is
     /// constructed; the kernel only records and applies the concrete result.
-    #[serde(default)]
+    #[serde(default, with = "crate::state::versioning_with_revisions")]
     pub inherited_versioning_info: Option<WorkflowVersioningInfo>,
 }
 
@@ -1346,17 +1346,23 @@ pub struct ContinueAsNewAdvicePolicy {
     /// `TOO_MANY_UPDATES` when in-flight plus completed updates reach this
     /// value; `0` disables the reason (`registry.go:497-500 @ v1.31.0`).
     pub total_updates_suggest_threshold: u32,
+    /// Namespace notification setting for starts that bypass matching.
+    /// Inline, eager and synthetic reset starts still evaluate the target
+    /// flag (service/history/workflow/workflow_task_state_machine.go:883-887 @ v1.32.0).
+    pub target_version_changed_enabled: bool,
 }
 
 impl ContinueAsNewAdvicePolicy {
     /// The v1.31.0 defaults: 4 MiB, 4096 events, and ceil(2000 × 0.9) = 1800
     /// updates (`common/dynamicconfig/constants.go:370-375, 412-417, 2299-2308
-    /// @ v1.31.0`). The runtime pins these as the policy it hands to every
-    /// start; the kernel itself never consults them.
+    /// @ v1.31.0`). The kernel also reads the notification setting when a
+    /// task starts without matching. It defaults to enabled
+    /// (`common/dynamicconfig/constants.go:1020-1024 @ v1.32.0`).
     pub const V1_31_0: Self = Self {
         history_size_threshold_bytes: 4 * 1024 * 1024,
         history_count_threshold: 4 * 1024,
         total_updates_suggest_threshold: 1800,
+        target_version_changed_enabled: true,
     };
 }
 
@@ -1390,6 +1396,10 @@ pub struct StartWorkflowTaskRequest {
     /// Runtime resolves the conformance policy before kernel invocation.
     #[serde(default)]
     pub target_version_changed_enabled: bool,
+    /// Revision selected with the routing target, even on pinned dispatch.
+    /// Starts that bypass matching pass -1.
+    #[serde(default)]
+    pub target_revision_number: i64,
     /// Current/Ramping routing target offered to the workflow. `None` means
     /// the resolved unversioned target.
     #[serde(default)]
@@ -2506,7 +2516,7 @@ pub enum WorkflowCommand {
         initial_versioning_behavior: ContinueAsNewVersioningBehavior,
         /// Concrete successor decision prepared by runtime before completion.
         /// The kernel commits it with the predecessor close event.
-        #[serde(default)]
+        #[serde(default, with = "crate::state::versioning_with_revisions")]
         successor_versioning_info: Option<WorkflowVersioningInfo>,
     },
     /// Cancel the workflow (cooperative cancellation

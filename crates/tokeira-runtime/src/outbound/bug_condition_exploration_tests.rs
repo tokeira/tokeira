@@ -269,6 +269,7 @@ impl Fixture {
                         polled_task_queue: start.task_queue.clone(),
                         now: start.now,
                         target_version_changed_enabled: false,
+                        target_revision_number: 0,
                         target_deployment_version: None,
                     }),
                 )

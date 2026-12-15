@@ -198,6 +198,7 @@ impl Run {
             deployment_transition: None,
             deployment_transition_revision_number: None,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             polled_task_queue: TaskQueueName("queue".into()),
             now: now(),
@@ -594,6 +595,7 @@ fn a_dropped_speculative_completion_leaves_the_list() {
         attempt: 1,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
     });
     run.state.next_workflow_task_seq = logical_seq.next();

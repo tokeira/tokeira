@@ -65,6 +65,7 @@ async fn start_task(repo: &InMemoryStore, state: WorkflowState, backlinks: bool)
         polled_task_queue: state.task_queue.clone(),
         now: state.started_at,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
     };
     commit_command(

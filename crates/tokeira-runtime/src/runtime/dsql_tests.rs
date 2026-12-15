@@ -954,6 +954,7 @@ async fn child_release_fixture_complete(
             polled_task_queue: start.task_queue.clone(),
             now: OffsetDateTime::now_utc(),
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         }),
     )

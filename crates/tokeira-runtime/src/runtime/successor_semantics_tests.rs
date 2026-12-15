@@ -166,6 +166,7 @@ async fn start_task_on(
                 polled_task_queue: request.task_queue.clone(),
                 now: request.now + Duration::milliseconds(1),
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version,
             }),
         )

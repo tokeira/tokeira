@@ -1033,26 +1033,36 @@ placement on another Version.
    config before submitting the transition.
 2. WHEN the runtime submits a workflow-task-start transition, THE runtime SHALL pass the
    resolved Version target to the pure kernel as transition input.
-3. WHERE target-change notification is enabled, WHEN a pinned workflow without an
-   override has an effective Version different from a target it has not declined, THE
-   kernel SHALL set `target_worker_deployment_version_changed` true on the resulting
-   `WorkflowTaskStarted` event.
+3. WHEN a workflow task starts, THE kernel SHALL set
+   `target_worker_deployment_version_changed` true exactly when notification is
+   enabled, the effective behavior is pinned and a last-notified target remains
+   after the revision decision in 15.10.
 4. WHEN the kernel notifies a workflow of a Version target, THE kernel SHALL set the
    next state's last-notified target to that Version target in the same transition.
-5. WHEN an execution-scoped versioning override is active at workflow-task start, THE
-   kernel SHALL set `target_worker_deployment_version_changed` false.
-6. WHEN an execution-scoped versioning override is active at workflow-task start, THE
-   kernel SHALL clear stale target-notification lineage from the next state.
+5. WHERE target-change notification is enabled and the effective behavior is
+   versioned, WHEN an execution-scoped versioning override is active at workflow-task
+   start, THE kernel SHALL set `target_worker_deployment_version_changed` false.
+6. WHERE target-change notification is enabled and the effective behavior is
+   versioned, WHEN an execution-scoped versioning override is active at workflow-task
+   start, THE kernel SHALL clear both target-notification lineage entries.
 7. WHEN an AutoUpgrade workflow task starts, THE kernel SHALL set
    `target_worker_deployment_version_changed` false.
-8. WHEN a pinned workflow's effective Version equals the resolved Version target, THE
-   kernel SHALL set `target_worker_deployment_version_changed` false.
-9. WHEN a pinned workflow's effective Version equals the resolved Version target, THE
-   kernel SHALL clear stale target-notification lineage from the next state.
-10. WHEN a pinned workflow's resolved Version target equals its declined target, THE
-    kernel SHALL set `target_worker_deployment_version_changed` false.
+8. WHERE notification is enabled for a pinned workflow without an override,
+   WHEN its effective Version matches the routing target at a revision at least
+   as high as both recorded revisions, THE kernel SHALL clear both lineage entries
+   and set `target_worker_deployment_version_changed` false.
+9. WHERE notification is enabled for a pinned workflow without an override,
+   WHEN a matching target has a revision below either recorded revision, THE
+   kernel SHALL preserve both lineage entries and report the flag from 15.3.
+   For example, a match at revision 6 keeps a notification at revision 7.
+10. WHERE target-change notification is enabled and the effective behavior is
+    versioned, THE kernel SHALL apply the ordered decision in
+    [v132-worker-deployments Requirement 7.3](../v132-worker-deployments/requirements.md#requirement-7-revision-based-target-change-notification).
+    A decline suppresses an answer at or below its routing revision, even when
+    the answer names a different target. A stale match cannot clear the lineage.
 11. THE target-notification lineage SHALL distinguish no recorded target, the
-    unversioned target, and a concrete Deployment Version.
+    unversioned target, and a concrete Deployment Version, and SHALL record the
+    Routing_Revision of each last-notified and declined target.
 12. WHEN history serialization encounters a `WorkflowTaskStarted` transition, THE Edge
     SHALL emit the transition's `target_worker_deployment_version_changed` value on the
     public history event.

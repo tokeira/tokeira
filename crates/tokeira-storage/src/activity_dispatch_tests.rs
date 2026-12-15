@@ -1336,6 +1336,7 @@ pub(crate) fn eager_completion_cases(backend: &impl Backend, runtime: &tokio::ru
                                 polled_task_queue: state.task_queue.clone(),
                                 now: OffsetDateTime::UNIX_EPOCH,
                                 target_version_changed_enabled: false,
+                                target_revision_number: 0,
                                 target_deployment_version: None,
                             },
                         ),

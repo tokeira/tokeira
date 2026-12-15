@@ -69,6 +69,7 @@ mod tests {
             history_size_threshold_bytes: 4 * 1024 * 1024,
             history_count_threshold: 4096,
             total_updates_suggest_threshold: 1800,
+            target_version_changed_enabled: true,
         }
     }
 

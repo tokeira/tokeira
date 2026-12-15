@@ -2814,11 +2814,16 @@ pub fn set_worker_deployment_current_version_response_from_edge(
 ) -> workflowservice::SetWorkerDeploymentCurrentVersionResponse {
     workflowservice::SetWorkerDeploymentCurrentVersionResponse {
         conflict_token: conflict_token_to_proto(outcome.conflict_token),
+        // The previous version string survives even a no-change response.
+        // A nil current is the unversioned sentinel, while an unset ramp
+        // below has an empty string and zero percentage.
+        // service/frontend/workflow_handler.go:4084-4105,4129-4151,4162-4167 and
+        // service/worker/workerdeployment/client.go:905-913,1022-1033 @ v1.32.0
         previous_version: outcome
             .previous_current_version
             .as_ref()
             .map(|build_id| version_string(&outcome.deployment.name, build_id))
-            .unwrap_or_default(),
+            .unwrap_or_else(|| UNVERSIONED_VERSION_ID.to_string()),
         previous_deployment_version: outcome.previous_current_version.as_ref().map(|build_id| {
             worker_deployment_version_from_parts(&outcome.deployment.name, build_id)
         }),
@@ -2835,7 +2840,13 @@ pub fn set_worker_deployment_ramping_version_response_from_edge(
             .previous_ramping_version
             .as_ref()
             .map(|build_id| version_string(&outcome.deployment.name, build_id))
-            .unwrap_or_default(),
+            .unwrap_or_else(|| {
+                if outcome.previous_ramping_percentage > 0.0 {
+                    UNVERSIONED_VERSION_ID.to_string()
+                } else {
+                    String::new()
+                }
+            }),
         previous_percentage: outcome.previous_ramping_percentage,
         previous_deployment_version: outcome.previous_ramping_version.as_ref().map(|build_id| {
             worker_deployment_version_from_parts(&outcome.deployment.name, build_id)
@@ -9606,6 +9617,49 @@ mod tests {
     use tokeira_kernel::state::WorkflowVersioningInfo;
     use tokeira_proto::public::temporal::api::{filter::v1 as filter, taskqueue::v1 as taskqueue};
     use tokeira_types::RunKey;
+
+    #[test]
+    #[allow(deprecated)] // Both version representations are part of the setter responses.
+    fn repeated_unversioned_routes_preserve_the_token_and_previous_version() {
+        let conflict_token = ConflictToken::from_generation(7);
+        let deployment = DeploymentView {
+            namespace_id: NamespaceId::new(),
+            name: DeploymentName("d".into()),
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            routing_config: StoredRoutingConfig::default(),
+            last_modifier_identity: "operator".into(),
+            manager_identity: None,
+            routing_config_update_state: RoutingConfigUpdateState::Completed,
+            versions: Vec::new(),
+            conflict_token,
+        };
+        let current =
+            set_worker_deployment_current_version_response_from_edge(&SetCurrentOutcome {
+                conflict_token,
+                deployment: deployment.clone(),
+                previous_current_version: None,
+                previous_ramping_version: None,
+            });
+        assert_eq!(
+            current.conflict_token,
+            conflict_token_to_proto(conflict_token)
+        );
+        assert_eq!(current.previous_version, "__unversioned__");
+        assert!(current.previous_deployment_version.is_none());
+        for (percentage, previous) in [(0.0, ""), (10.0, "__unversioned__")] {
+            let ramp =
+                set_worker_deployment_ramping_version_response_from_edge(&SetRampingOutcome {
+                    conflict_token,
+                    deployment: deployment.clone(),
+                    previous_ramping_version: None,
+                    previous_ramping_percentage: percentage,
+                });
+            assert_eq!(ramp.conflict_token, current.conflict_token);
+            assert_eq!(ramp.previous_version, previous);
+            assert!(ramp.previous_deployment_version.is_none());
+            assert_eq!(ramp.previous_percentage, percentage);
+        }
+    }
 
     #[test]
     fn synthetic_continued_as_new_omits_the_original_commands_annotations() {

@@ -13,6 +13,7 @@ fn start(state: WorkflowState, at: OffsetDateTime) -> WorkflowState {
         deployment_transition: None,
         deployment_transition_revision_number: None,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         polled_task_queue: state.current_workflow_task_queue().clone(),
         now: at,

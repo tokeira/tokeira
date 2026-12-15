@@ -43,12 +43,11 @@ stated so it is not mistaken for an oversight.
 4. **Storage** (`crates/tokeira-storage/AGENTS.md`). Run state, history batches and
    the deployment document are postcard blobs, which are positional
    (`crates/tokeira-storage/src/codec.rs:1-45`; `crates/tokeira-storage/src/dsql/codec.rs:58-72`).
-   A field appended to a stored struct leaves older blobs short, so this design adds
-   stored data only in the three ways the codec allows, listed in § Data models:
-   enum variants appended at the end, a state-extension section whose absence means
-   the `1.31.0` behaviour, and the child override on the initiated event, which follows
-   the umbrella's shared rule for stored history (`.kiro/specs/temporal-v1.32-compatibility/design.md` § Stored history across the delta specs): it joins the one new
-   history-batch envelope version shared with `v132-gated-surfaces`. The worker-compute
+   Routing revisions use state section 13. History uses TKH3 for a child
+   override or a revision needed for replay. Command annotations and Nexus
+   cancellation failures share that layout. The shared
+   encoding rules are in `.kiro/specs/temporal-v1.32-compatibility/design.md`
+   under Stored history across the delta specs. The worker-compute
    controller record, which is not run state, gains the provider check result as a
    value written after the record, under the record's own `format_version`
    (§ Compute status). No table, column or migration is added.
@@ -251,22 +250,104 @@ target fails the workflow task with
 
 ### Target-change notification
 
-The notification lineage gains a revision for each of its two targets
-(`last_notified_target_version` and `declined_target_version_upgrade`,
-`state.rs:1387`). The two revisions are held outside `WorkflowState`'s positional
-layout, in one new state-extension section (`codec.rs:13-40`): a reader without the
-section reads both revisions as `0`, which is exactly the `1.31.0` lineage, so the
-section meets the codec's rule that its absence leaves behaviour as it was.
+The runtime sends the target and its routing revision together. A workflow
+pinned to b1 can receive a task on b1 and learn that the queue routes to b2 at
+revision 7. The selected current or ramping answer supplies its own revision.
+Absent and legacy answers keep zero even if another target has advanced.
+Legacy assigned-build dispatch also uses zero. A modern directive takes
+precedence over a retained build assignment
+(`common/worker_versioning/worker_versioning.go:268-295,844-870,899-907,917-934,1039-1066`,
+`service/matching/task_queue_partition_manager.go:2214-2229,2325-2349`,
+`service/matching/task_queue_partition_manager.go:2156-2166,2198-2209` and
+`service/history/api/recordworkflowtaskstarted/api.go:163-174 @ v1.32.0`).
 
-`StartWorkflowTaskRequest` gains `target_revision_number: i64`. The runtime fills it
-from the routing answer it already resolves (`crates/tokeira-runtime/src/runtime/workflow_task.rs:2085-2099`);
-the inline start (`crates/tokeira-kernel/src/kernel.rs:9140-9153`), the eager start
-and the reset's synthetic start pass `-1` with the notification setting in force.
-`apply_target_version_observation` (`state.rs:537-582`) implements the six-step order
-of Requirement 7.3. The history serializer writes the declined revision into
-`DeclinedTargetVersionUpgrade.revision_number`
-(`crates/tokeira-edge/src/translate/history_serializer.rs:2190-2202`). An older stored
-run reads revision `0`, which is what `1.31.0` stored.
+Only a routing change advances the deployment revision. Repeating the same
+target, ramp percentage if applicable and modifier returns the existing
+token and previous values before checking the conflict token or manager.
+A different modifier must pass both checks and changes only the identity
+and token. For example,
+if a pin declined C at revision 5, another operator setting C again leaves
+the next task's notification flag false. Promoting the ramp, including a
+ramp to unversioned workers, clears it in the same revision
+(`service/worker/workerdeployment/workflow.go:795-824,895-938,964-965,1303-1320,1410-1447,1531-1532`
+and `service/worker/workerdeployment/client.go:905-913,1022-1033 @ v1.32.0`).
+
+Tokeira derives the queue's revision from its registered versions and the
+deployment's current routing fields. The registry records queue names and
+types without a delivery revision (`crates/tokeira-storage/src/api.rs:641-646`).
+A queue that serves one target uses that target's revision. This avoids
+notifying a pin when a ramp starts only on other queues. If the queue serves
+both targets and both have nonzero revisions, both answers use the deployment
+revision.
+
+An unversioned ramp follows the current version's queues. Unsetting it
+delivers the new configuration through the current version, so the current
+answer keeps that new revision. For example, a workflow outside a 10%
+unversioned ramp declines C at revision 6. When the ramp is unset at 7,
+the next task reports C at 7 and sets the target-change flag
+(`service/worker/workerdeployment/workflow.go:934-941,981-1005,1063-1072`,
+`service/worker/workerdeployment/version_workflow.go:1345-1369,1440-1466` and
+`service/history/workflow/workflow_task_state_machine.go:527-541,883-887 @ v1.32.0`).
+
+Membership gives the exact revision when the queue was registered before
+the last configuration delivered to it and no configuration reached it
+through a target that has since left routing. A replaced or unset versioned
+ramp and a demoted current can also deliver configurations. The registry
+cannot reconstruct those deliveries or the timing of registration. When
+a ramp moves from unversioned to R, only R sends the update. A queue still
+assigned to C alone can retain the earlier unversioned ramp if it is inactive
+or the caller sets `ignore_missing_task_queues`. The registry has no record
+of that earlier ramp
+(`service/worker/workerdeployment/workflow.go:728-741,996-999,1035-1049,1063-1072,1081-1098,1120-1126,1480-1495`,
+`service/worker/workerdeployment/version_workflow.go:190-219,1531-1552` and
+`service/worker/workerdeployment/client.go:1901-1923,1950-1954,1983-1992 @ v1.32.0`).
+
+For example, C is current at revision 5 and the first ramp to R starts at
+10% at revision 6. With the default asynchronous propagation, R sends the
+full configuration to its registered queues. Of the queues already registered,
+one served by both versions sees C and R at 6. One served only by C keeps C at 5.
+A queue served only by R sees R at 6 and an absent current answer at zero.
+DescribeWorkerDeployment reports 6. With synchronous propagation, version
+data carries no routing revision and the answers use zero
+(`common/dynamicconfig/constants.go:1499-1503`,
+`service/worker/workerdeployment/fx.go:26-36,123-127`,
+`service/worker/workerdeployment/workflow.go:893-896,920-938,1057-1072`,
+`service/worker/workerdeployment/version_workflow.go:913-933,1344-1373`,
+`service/matching/matching_engine.go:2314-2323` and
+`common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1048 @ v1.32.0`).
+
+An inline, eager or synthetic reset start uses the current notification
+setting and revision `-1`. When notification is enabled and the effective
+behavior is versioned, a pending override clears both observations.
+With notification enabled and no override, a pin already notified at revision 7
+still reports the change inline. The kernel tests the flag after the ordered
+decision (`service/history/workflow/workflow_task_state_machine.go:492-541,883-887`,
+`service/history/api/respondworkflowtaskcompleted/api.go:624-635,751-762`,
+`service/history/api/create_workflow_util.go:107-118` and
+`service/history/ndc/workflow_resetter.go:601-613 @ v1.32.0`).
+
+A continue-as-new successor declines a target only if it inherits the pin.
+It takes the last notification and its revision, or the previous decline when
+there is no notification. A retry or cron successor copies the decline from the
+original started event into its own started event. Only a continued execution
+with an inherited pin also keeps that decline in state. For example, a run
+that switches to auto-upgrade and retries reports its original decline at
+revision 7, but a later pin can notify at revision 7. An unversioned decline
+has a revision even though its deployment version is absent
+(`service/history/workflow/mutable_state_impl.go:2669-2683,2735,2852-2866,3148-3161`,
+`service/history/workflow/retry.go:116-127,215-243,298-301` and
+`service/history/historybuilder/event_factory.go:80-86 @ v1.32.0`).
+
+A task start records its revision only when using zero instead would change
+either lineage entry or the started flag. For example, an on-target answer
+at revision 7 with no prior observations needs no revision. An inline or
+synthetic reset start on that pin writes TKH3. For example, a signal arrives
+while a worker on current build b1 is running a task pinned to b1. Taking the
+next task inline records `-1` because zero would notify the workflow of an
+unversioned target. A started task keeps that operand until its event can
+be recorded, including across a restart. A failed attempt clears all
+per-start target fields before retry. Section 13 is absent
+when the two lineage revisions and the pending operand are zero.
 
 ### Child start in the runtime
 
@@ -548,12 +629,19 @@ unchanged: the records come from the same `list_all_for_namespace` call.
 
 | Spec and criterion | New wording |
 |--------------------|-------------|
+| `worker-deployments` Req 3.1, 3.4, 3.7, 4.1, 4.5, 4.8 and Properties 5–6 | Only changes to current, ramp or percentage advance routing. An exact repeat returns the existing token before conflict validation. A modifier-only write checks and replaces the token without changing routing or its timestamps. |
 | `worker-deployments` Req 14.2 | The membership cache holds 10,000 entries. Waiters share a failed read and a new admission retries. |
 | `worker-deployments` Req 14.3 | Reactivation defaults on for eligible starts, child starts, post-reset overrides and committed options changes. Options use the merged target and the request's eligibility. |
 | `worker-deployments` Req 14.4 | One move per drain. A successful attempt covers observations only through the deployment generation it read or stored. |
 | `worker-deployments` Req 14.5 | Adds `PinnedUnrecognised` and a deleted target to the no-change list. |
-| `worker-deployments` Req 15.10 | Replaced by Requirement 7.3 of this spec: the declined check compares revisions, not versions. |
+| `worker-deployments` Req 15.3 | An enabled pin reports the notification remaining after the revision decision. |
+| `worker-deployments` Req 15.5 | An override suppresses the flag when notification is enabled and the effective behavior is versioned. |
+| `worker-deployments` Req 15.6 | Under the same conditions an override clears both lineage entries. |
+| `worker-deployments` Req 15.8 | A match at or above both revisions clears both entries and the flag. |
+| `worker-deployments` Req 15.9 | A stale match preserves both entries and the flag follows the remaining notification. |
+| `worker-deployments` Req 15.10 | Requirement 7.3 orders the decision by revision. |
 | `worker-deployments` Req 15.11 | The lineage also records the Routing_Revision of each target. |
+| `worker-deployments` Property 22 | Property 6 covers revision order and replay of the started flag and lineage. |
 | `edge-worker-versioning-transport` one-time interim | The interim legacy-field reading of `one_time` is removed. |
 
 ## Correctness Properties
@@ -678,26 +766,52 @@ is empty when there is none.
 |-------------|--------|-------------------------|--------------------------------------|
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | unchanged: no old blob holds them | fails loudly on a run that holds one; reads every other run |
 | `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
-| Notification revisions | one new state-extension section | section absent: both revisions `0` | ignores the section, as the codec allows |
-| `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in the shared TKH3 envelope | TKHB and TKH2 decode the frozen event layout with no override. A batch needs TKH3 for a child override, command metadata, markers or a Nexus cancellation with a recorded failure. Every other batch keeps its TKH2 bytes and History Size. | A release without TKH3 rejects the batch with `BlobFormatError`. |
+| `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2 before publication. |
+| Embedded snapshot | Version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch`. |
+| Notification revisions | Section 13 holds the last notification, decline and pending start revisions. | A missing section means zero for each revision. Sections 10 and 11 hold update callbacks and Nexus attempts respectively. | Ignores section 13 and drops it on rewrite. |
+| Workflow task start, execution start and continue-as-new close | TKH3 carries the replay revision on a task start and lineage revisions with execution versioning information. | TKHB and TKH2 supply zero. A recorded notification at zero survives replay even after a different decline at zero. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
+| `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in TKH3 | TKHB and TKH2 supply no override. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | `StartChildWorkflow` command | Optional override or validation error | Only the event is stored. | The event's rollback rule applies. |
 | `WorkerComputeControllerRecord` | `provider_check` written after the record; `format_version` `2` | version `1`: no result, so the check is due at once | reads the record and ignores the trailing result; drops it on rewrite |
 
-The unreleased TKH3 layout includes an option tag for every V2 child initiation,
-even when the override is absent. Databases containing TKH3 child initiations
-written by a build without this field are incompatible. For example, a TKH3
-child initiation carrying only command metadata in that layout cannot be decoded
-by this build. TKHB and TKH2 child initiations use their frozen layouts.
+A batch needs TKH3 for a nonzero lineage revision, a task revision whose
+replacement by zero changes the outcome, an explicit child override, a
+command marker, command metadata or a Nexus cancellation with a recorded
+failure. All other batches keep TKH2 bytes and History Size.
+
+Each TKH3 task start includes a revision. Each present execution versioning
+value on a start or continue-as-new close includes two revisions. Each V2 child
+initiation includes an option tag for the override. For example, a task start
+at revision 9 and a Nexus cancellation failure share a single TKH3 batch.
+
+A memory snapshot uses version 9 when any run needs section 11 or 13, either
+history or the transition audit needs a TKH3 event, or an intent holds a
+successor recipe. Otherwise it uses version 8. Both event collections use
+the same layout. For example, a plain task start in a version 8 snapshot
+has no annotation or revision fields. With a pending successor, the same
+start uses the TKH3 layout in version 9. The successor embeds its notification
+setting and inherited revisions without a separate version tag. Version 9
+always includes the snapshot extension frame, even if empty, so a truncated
+snapshot cannot silently lose a Nexus delivery stop.
 
 Reactivation adds no stored data (§ Reactivation). The provider check result is
 controller state, not run state or history, so the umbrella's rule for stored history
 does not apply to it.
 
-**Rollback.** After a rollback to the previous release, a run that holds a one-time or
-unrecognised pinned override in its state or history fails loudly with a postcard decode
-error, and a run with a batch holding a child start that carried an explicit override is
-refused with `BlobFormatError`. A controller record keeps its provider check until the
-previous release rewrites it; then the summary reports `compute_status` unset until the
-next check after the release returns. The notification-revision section is dropped when the
-previous release rewrites a run, which falls back to the `1.31.0` behaviour. Every other
-run reads as before. The release note says so.
+**Rollback.** A release without TKH3 rejects batches containing worker deployment fields with
+`BlobFormatError`, including during a rolling upgrade. This includes routine
+inline and synthetic reset starts on a pinned run when zero would notify
+the workflow of an unversioned target. Even a pin to the current build can
+therefore leave history an older node cannot read.
+A reader unaware of section 13 ignores it and drops its revisions on rewrite.
+For example, a decline at revision 7 then reads at zero. A release without a
+one-time or unrecognised pinned override variant rejects it in state or history.
+
+A v0.9.1 node can still process parent close, child result, child release
+and close batch intents. It refuses version 2 successor intents on decode
+or version validation. Drain those successors before rollback. Otherwise a
+closed predecessor can retain its successor reservation until a compatible
+node publishes the run.
+A reader limited to version 8 cannot restore a version 9 snapshot. A controller
+record keeps its provider check until the previous release rewrites it. The
+summary then reports `compute_status` unset until the next check.

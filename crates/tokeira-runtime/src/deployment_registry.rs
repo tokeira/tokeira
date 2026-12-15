@@ -1309,7 +1309,7 @@ impl DeploymentRegistry {
                 .map_err(RegistryError::from_storage_error)
                 .map(|record| {
                     record
-                        .map(|record| record.routing_config)
+                        .map(|record| workflow_queue_routing(record, task_queue))
                         .unwrap_or_default()
                 });
         }
@@ -1323,14 +1323,13 @@ impl DeploymentRegistry {
         Ok(deployments
             .into_iter()
             .find(|deployment| {
-                deployment.versions.values().any(|version| {
-                    version.polled_task_queues.iter().any(|polled| {
-                        polled.name == task_queue
-                            && polled.task_queue_type == DeploymentTaskQueueType::Workflow
-                    })
-                })
+                deployment_has_task_queue(
+                    deployment,
+                    task_queue_family_name(task_queue),
+                    DeploymentTaskQueueType::Workflow,
+                )
             })
-            .map(|deployment| deployment.routing_config)
+            .map(|deployment| workflow_queue_routing(deployment, task_queue))
             .unwrap_or_default())
     }
 
@@ -1691,6 +1690,8 @@ impl DeploymentRegistry {
         .map(|_| ())
     }
 
+    /// Promote a target and clear its ramp atomically. Repeating the same
+    /// target and modifier returns the existing token, even on a stale retry.
     pub async fn set_current_version(
         &self,
         cmd: SetCurrent,
@@ -1701,119 +1702,71 @@ impl DeploymentRegistry {
         };
         let max_versions = max_versions_per_deployment();
         let poller_window = active_poller_window();
-        let registry = self;
-        let cmd = &cmd;
-        let commit = self
-            .mutate_deployment_async(&key, move |loaded, now| async move {
-                let synthesized;
-                let record = match loaded.as_ref() {
-                    Some(record) => {
-                        validate_supplied_conflict_token(
-                            cmd.conflict_token,
-                            record.conflict_token,
-                        )?;
-                        validate_manager_identity(record, &cmd.identity)?;
-                        record
-                    }
-                    None => {
-                        if !cmd.allow_no_pollers {
-                            return Err(RegistryError::NotFoundMessage(format!(
-                                "no Worker Deployment found with name '{}'; \
-                                 does your Worker Deployment have pollers?",
-                                cmd.deployment_name.0
-                            )));
-                        }
-                        synthesized = synthesized_no_pollers_deployment(
-                            cmd.namespace_id,
-                            &cmd.deployment_name,
+        let target = routing_version_key(&cmd.deployment_name, cmd.build_id.as_ref())?;
+        let (deployment, previous) = self
+            .mutate_routing(
+                &key,
+                &cmd.identity,
+                cmd.conflict_token,
+                cmd.allow_no_pollers,
+                |config| config.current_version != target,
+                async |mut next, now| {
+                    if let Some(target) = &target {
+                        ensure_version_available(
+                            &mut next,
+                            target,
+                            cmd.allow_no_pollers,
                             &cmd.identity,
                             now,
-                        );
-                        &synthesized
-                    }
-                };
-
-                let target = routing_version_key(&cmd.deployment_name, cmd.build_id.as_ref())?;
-                let previous_current = record.routing_config.current_version.clone();
-                let previous_current_version = previous_current
-                    .as_ref()
-                    .map(|version| version.build_id.clone());
-                let previous_ramping_version = record
-                    .routing_config
-                    .ramping_version
-                    .as_ref()
-                    .map(|version| version.build_id.clone());
-
-                let mut next = record.clone();
-                if let Some(target) = &target {
-                    ensure_version_available(
-                        &mut next,
-                        target,
-                        cmd.allow_no_pollers,
-                        &cmd.identity,
-                        now,
-                        max_versions,
-                        self.worker_registry(),
-                        poller_window,
-                    )?;
-                    if !cmd.ignore_missing_task_queues {
-                        registry
-                            .validate_missing_task_queues(
+                            max_versions,
+                            self.worker_registry(),
+                            poller_window,
+                        )?;
+                        if !cmd.ignore_missing_task_queues {
+                            self.validate_missing_task_queues(
                                 &next,
-                                previous_current.as_ref(),
+                                next.routing_config.current_version.as_ref(),
                                 target,
                                 MissingTaskQueueGuard::Current,
                                 now,
                             )
                             .await?;
+                        }
                     }
-                }
-                record_deployment_modifier(&mut next, &cmd.identity);
-                next.routing_config.current_version = target.clone();
-                next.routing_config.current_version_changed_time = Some(now);
-                next.routing_config.revision_number += 1;
-                next.routing_config.current_version_revision_number =
-                    next.routing_config.revision_number;
-                // Promoting the version that is currently ramping to Current implicitly
-                // unsets the ramp: a version cannot be both Current and Ramping. Required
-                // side effect per the `SetWorkerDeploymentCurrentVersion` RPC doc comment
-                // and v1.31.0. Guard on `target.is_some()` so setting an *unversioned*
-                // current (target None) with no existing ramp does not spuriously match
-                // `None == None` and stamp the ramp-changed timestamps.
-                if target.is_some() && next.routing_config.ramping_version == target {
-                    next.routing_config.ramping_version = None;
-                    next.routing_config.ramping_to_unversioned = false;
-                    next.routing_config.ramping_version_percentage = 0.0;
-                    next.routing_config.ramping_version_changed_time = Some(now);
-                    next.routing_config.ramping_version_percentage_changed_time = Some(now);
-                    next.routing_config.ramping_version_revision_number =
+                    next.routing_config.current_version = target.clone();
+                    next.routing_config.current_version_changed_time = Some(now);
+                    next.routing_config.revision_number += 1;
+                    next.routing_config.current_version_revision_number =
                         next.routing_config.revision_number;
-                }
-                refresh_version_routing_state(&mut next, now);
-                Ok(RegistryMutation::Put(
-                    next,
-                    (previous_current_version, previous_ramping_version),
-                ))
-            })
+                    // Promotion clears the ramp in this same revision. The unversioned
+                    // sentinel also promotes, whereas an unset ramp has no target.
+                    // service/worker/workerdeployment/workflow.go:1433-1447 @ v1.32.0
+                    if next.routing_config.ramping_version == target
+                        && (target.is_some() || next.routing_config.ramping_to_unversioned)
+                    {
+                        next.routing_config.ramping_version = None;
+                        next.routing_config.ramping_to_unversioned = false;
+                        next.routing_config.ramping_version_percentage = 0.0;
+                        next.routing_config.ramping_version_changed_time = Some(now);
+                        next.routing_config.ramping_version_percentage_changed_time = Some(now);
+                        next.routing_config.ramping_version_revision_number =
+                            next.routing_config.revision_number;
+                    }
+                    Ok(next)
+                },
+            )
             .await?;
 
-        // Do NOT synchronously recompute drainage here. A version demoted out of
-        // Current/Ramping is marked `Draining` by `refresh_version_routing_state`;
-        // v1.31.0 only transitions `Draining → Drained` later, via the version entity
-        // workflow's delayed drainage check / `sync-drainage-status` signal
-        // (`version_workflow.go:119 @ v1.31.0`), never synchronously at the routing
-        // change. Recomputing here (with no open-pinned workflows just after demotion)
-        // would prematurely report `Drained`.
-        let deployment = self.describe_deployment(key).await?;
-        let (previous_current_version, previous_ramping_version) = commit.value;
         Ok(SetCurrentOutcome {
             conflict_token: deployment.conflict_token,
             deployment,
-            previous_current_version,
-            previous_ramping_version,
+            previous_current_version: previous.current_version.map(|v| v.build_id),
+            previous_ramping_version: previous.ramping_version.map(|v| v.build_id),
         })
     }
 
+    /// Change the ramp target or percentage. A new modifier alone rotates
+    /// the token without advancing the revision seen by pinned workflows.
     pub async fn set_ramping_version(
         &self,
         cmd: SetRamping,
@@ -1830,137 +1783,102 @@ impl DeploymentRegistry {
         };
         let max_versions = max_versions_per_deployment();
         let poller_window = active_poller_window();
-        let registry = self;
-        let cmd = &cmd;
-        let commit = self
-            .mutate_deployment_async(&key, move |loaded, now| async move {
-                let synthesized;
-                let record = match loaded.as_ref() {
-                    Some(record) => {
-                        validate_supplied_conflict_token(
-                            cmd.conflict_token,
-                            record.conflict_token,
-                        )?;
-                        validate_manager_identity(record, &cmd.identity)?;
-                        record
+        let target = routing_version_key(&cmd.deployment_name, cmd.build_id.as_ref())?;
+        // An empty build ID clears the ramp at zero and targets unversioned
+        // workers at a positive percentage.
+        // service/frontend/workflow_handler.go:4129-4151 @ v1.32.0
+        let to_unversioned = target.is_none() && cmd.ramping_percentage > 0.0;
+        let ramping_changed = |config: &StoredRoutingConfig| {
+            config.ramping_version != target || config.ramping_to_unversioned != to_unversioned
+        };
+        let (deployment, previous) = self
+            .mutate_routing(
+                &key,
+                &cmd.identity,
+                cmd.conflict_token,
+                cmd.allow_no_pollers,
+                |config| {
+                    ramping_changed(config)
+                        || config.ramping_version_percentage != cmd.ramping_percentage
+                },
+                async |mut next, now| {
+                    let ramping_changed = ramping_changed(&next.routing_config);
+                    if target == next.routing_config.current_version
+                        && let Some(version) = target.as_ref()
+                    {
+                        return Err(RegistryError::FailedPrecondition(format!(
+                            "requested ramping version {} is already current",
+                            format_legacy_version_string(
+                                &version.deployment_name,
+                                &version.build_id
+                            )
+                        )));
                     }
-                    None => {
-                        if !cmd.allow_no_pollers {
-                            return Err(RegistryError::NotFoundMessage(format!(
-                                "no Worker Deployment found with name '{}'; \
-                                 does your Worker Deployment have pollers?",
-                                cmd.deployment_name.0
-                            )));
-                        }
-                        synthesized = synthesized_no_pollers_deployment(
-                            cmd.namespace_id,
-                            &cmd.deployment_name,
+                    if to_unversioned && next.routing_config.current_version.is_none() {
+                        return Err(RegistryError::FailedPrecondition(format!(
+                            "requested ramping version {UNVERSIONED_VERSION_SENTINEL} is already current"
+                        )));
+                    }
+
+                    if let Some(target) = &target {
+                        ensure_version_available(
+                            &mut next,
+                            target,
+                            cmd.allow_no_pollers,
                             &cmd.identity,
                             now,
-                        );
-                        &synthesized
+                            max_versions,
+                            self.worker_registry(),
+                            poller_window,
+                        )?;
+                        // Percentage changes retain the same queues.
+                        // service/worker/workerdeployment/workflow.go:1031-1038 @ v1.32.0
+                        if ramping_changed && !cmd.ignore_missing_task_queues {
+                            self.validate_missing_task_queues(
+                                    &next,
+                                    next.routing_config.current_version.as_ref(),
+                                    target,
+                                    MissingTaskQueueGuard::Ramping,
+                                    now,
+                                )
+                                .await?;
+                        }
                     }
-                };
-
-                let target = routing_version_key(&cmd.deployment_name, cmd.build_id.as_ref())?;
-                // A nil target with a non-zero percentage is a ramp to *unversioned*
-                // workers (distinct from "no ramp", which is a nil target at 0%). v1.31.0
-                // derives this from an empty build id + percentage > 0
-                // (`workflow_handler.go:4018 @ v1.31.0`).
-                let to_unversioned = target.is_none() && cmd.ramping_percentage > 0.0;
-                // A ramping version must differ from Current. v1.31.0 rejects ramp ==
-                // current with FAILED_PRECONDITION (`workflow.go:764 @ v1.31.0`), naming
-                // the version; unversioned ramp collides with an unversioned (nil) current.
-                if target == record.routing_config.current_version
-                    && let Some(version) = target.as_ref()
-                {
-                    return Err(RegistryError::FailedPrecondition(format!(
-                        "requested ramping version {} is already current",
-                        format_legacy_version_string(
-                            &version.deployment_name,
-                            &version.build_id
-                        )
-                    )));
-                }
-                if to_unversioned && record.routing_config.current_version.is_none() {
-                    return Err(RegistryError::FailedPrecondition(format!(
-                        "requested ramping version {UNVERSIONED_VERSION_SENTINEL} is already current"
-                    )));
-                }
-
-                let previous_ramping_version = record
-                    .routing_config
-                    .ramping_version
-                    .as_ref()
-                    .map(|version| version.build_id.clone());
-                let previous_ramping_percentage = record.routing_config.ramping_version_percentage;
-
-                let mut next = record.clone();
-                let ramping_changed = next.routing_config.ramping_version != target
-                    || next.routing_config.ramping_to_unversioned != to_unversioned;
-                if let Some(target) = &target {
-                    ensure_version_available(
-                        &mut next,
-                        target,
-                        cmd.allow_no_pollers,
-                        &cmd.identity,
-                        now,
-                        max_versions,
-                        self.worker_registry(),
-                        poller_window,
-                    )?;
-                    // The missing-task-queue guard runs only when the ramping version
-                    // actually changes (a percentage-only adjustment keeps the same
-                    // version) and compares against Current, per the
-                    // `ignore_missing_task_queues` proto comment and v1.31.0.
-                    if ramping_changed && !cmd.ignore_missing_task_queues {
-                        registry
-                            .validate_missing_task_queues(
-                                &next,
-                                next.routing_config.current_version.as_ref(),
-                                target,
-                                MissingTaskQueueGuard::Ramping,
-                                now,
-                            )
-                            .await?;
+                    let unset_unversioned = next.routing_config.ramping_to_unversioned
+                        && target.is_none()
+                        && !to_unversioned;
+                    next.routing_config.ramping_version = target.clone();
+                    next.routing_config.ramping_to_unversioned = to_unversioned;
+                    next.routing_config.ramping_version_percentage = cmd.ramping_percentage;
+                    if ramping_changed {
+                        next.routing_config.ramping_version_changed_time = Some(now);
                     }
-                }
-                record_deployment_modifier(&mut next, &cmd.identity);
-                // Stamp the changed-times independently: a caller may shift only the
-                // percentage, only the version, or both, and each timestamp tracks its own
-                // field's last change.
-                let percentage_changed =
-                    next.routing_config.ramping_version_percentage != cmd.ramping_percentage;
-                next.routing_config.ramping_version = target;
-                next.routing_config.ramping_to_unversioned = to_unversioned;
-                next.routing_config.ramping_version_percentage = cmd.ramping_percentage;
-                if ramping_changed {
-                    next.routing_config.ramping_version_changed_time = Some(now);
-                }
-                if percentage_changed {
+                    // Matching orders ramps by the percentage timestamp, even when
+                    // the same percentage moves to a different target.
+                    // service/worker/workerdeployment/workflow.go:899-929 and
+                    // common/worker_versioning/worker_versioning.go:1027-1035 @ v1.32.0
                     next.routing_config.ramping_version_percentage_changed_time = Some(now);
-                }
-                next.routing_config.revision_number += 1;
-                next.routing_config.ramping_version_revision_number =
-                    next.routing_config.revision_number;
-                refresh_version_routing_state(&mut next, now);
-                Ok(RegistryMutation::Put(
-                    next,
-                    (previous_ramping_version, previous_ramping_percentage),
-                ))
-            })
+                    next.routing_config.revision_number += 1;
+                    next.routing_config.ramping_version_revision_number =
+                        next.routing_config.revision_number;
+                    // Unsetting an unversioned ramp sends this revision to all
+                    // queues of the current version. Moving the ramp to a build
+                    // sends it through that build, which can serve fewer queues.
+                    // service/worker/workerdeployment/workflow.go:996-1005,1063-1072,1090-1094,1120-1126 @ v1.32.0
+                    if unset_unversioned {
+                        next.routing_config.current_version_revision_number =
+                            next.routing_config.revision_number;
+                    }
+                    Ok(next)
+                },
+            )
             .await?;
 
-        // See the note in `set_current_version`: drainage transitions to `Drained`
-        // are delayed (entity-workflow drainage check / `sync-drainage-status` signal),
-        // never synchronous at the routing change. A demoted version stays `Draining`.
-        let deployment = self.describe_deployment(key).await?;
-        let (previous_ramping_version, previous_ramping_percentage) = commit.value;
         Ok(SetRampingOutcome {
             conflict_token: deployment.conflict_token,
             deployment,
-            previous_ramping_version,
-            previous_ramping_percentage,
+            previous_ramping_version: previous.ramping_version.map(|v| v.build_id),
+            previous_ramping_percentage: previous.ramping_version_percentage,
         })
     }
 
@@ -2413,20 +2331,29 @@ impl DeploymentRegistry {
         ))
     }
 
-    /// Async counterpart to [`Self::mutate_deployment`] for preconditions derived
-    /// from other durable repository state.
+    /// Return both sides of the routing decision from the same CAS attempt.
+    /// A subsequent Describe could return another writer's token or commit a
+    /// drainage refresh even on an exact repeat. Demoted versions stay Draining
+    /// until the delayed drainage check.
     ///
-    /// The validator receives an owned snapshot so it may await without borrowing a
-    /// stack-local load. A lost deployment CAS still reloads and reruns the complete
-    /// validator, including its durable-state reads, before attempting another write.
-    async fn mutate_deployment_async<T, F, Fut>(
+    /// Exact repeats succeed with the observed token before the stale-token check.
+    /// In asynchronous mode a different modifier still needs authorization and
+    /// a fresh token, but a new routing revision would notify pins a second time.
+    /// service/worker/workerdeployment/workflow.go:795-804,895-897,964-965,
+    /// 1303-1310,1410-1412,1531-1532 and
+    /// service/worker/workerdeployment/client.go:905-913,1022-1033 @ v1.32.0
+    async fn mutate_routing<F, Fut>(
         &self,
         key: &DeploymentKey,
-        mut validate: F,
-    ) -> Result<RegistryCommit<T>, RegistryError>
+        identity: &str,
+        supplied_token: Option<ConflictToken>,
+        allow_no_pollers: bool,
+        changes_route: impl Fn(&StoredRoutingConfig) -> bool,
+        mut apply: F,
+    ) -> Result<(DeploymentView, StoredRoutingConfig), RegistryError>
     where
-        F: FnMut(Option<StoredWorkerDeployment>, OffsetDateTime) -> Fut,
-        Fut: Future<Output = Result<RegistryMutation<T>, RegistryError>>,
+        F: FnMut(StoredWorkerDeployment, OffsetDateTime) -> Fut,
+        Fut: Future<Output = Result<StoredWorkerDeployment, RegistryError>>,
     {
         for _ in 0..MAX_CAS_ATTEMPTS {
             let loaded = self
@@ -2436,35 +2363,54 @@ impl DeploymentRegistry {
                 .map_err(RegistryError::from_storage_error)?;
             let expected = loaded.as_ref().map(|record| record.conflict_token);
             let now = self.now();
-
-            match validate(loaded, now).await? {
-                RegistryMutation::Unchanged(value) => {
-                    return Ok(RegistryCommit {
-                        conflict_token: expected,
-                        value,
-                    });
+            let mut next = match loaded {
+                Some(record) => record,
+                None if allow_no_pollers => synthesized_no_pollers_deployment(
+                    key.namespace_id,
+                    &key.deployment_name,
+                    identity,
+                    now,
+                ),
+                None => {
+                    return Err(RegistryError::NotFoundMessage(format!(
+                        "no Worker Deployment found with name '{}'; \
+                     does your Worker Deployment have pollers?",
+                        key.deployment_name.0
+                    )));
                 }
-                RegistryMutation::Put(record, value) => {
-                    match self
-                        .repository
-                        .put_deployment(record, expected)
-                        .await
-                        .map_err(RegistryError::from_storage_error)?
-                    {
-                        DeploymentCasResult::Applied { token } => {
-                            return Ok(RegistryCommit {
-                                conflict_token: Some(token),
-                                value,
-                            });
-                        }
-                        // The deployment snapshot and every external precondition are
-                        // one validation unit. Re-read both after a lost CAS rather than
-                        // applying a decision made against stale routing state.
-                        DeploymentCasResult::Conflict
-                        | DeploymentCasResult::NotFound
-                        | DeploymentCasResult::AlreadyExists => continue,
-                    }
+            };
+            let previous = next.routing_config.clone();
+            let changed = changes_route(&previous);
+            if let Some(token) = expected {
+                if !changed && next.last_modifier_identity == identity {
+                    return Ok((deployment_view(&next), previous));
                 }
+                validate_supplied_conflict_token(supplied_token, token)?;
+                validate_manager_identity(&next, identity)?;
+            }
+            // An empty identity also replaces the previous modifier.
+            // service/worker/workerdeployment/workflow.go:964-965,1531-1532 @ v1.32.0
+            identity.clone_into(&mut next.last_modifier_identity);
+            if changed {
+                next = apply(next, now).await?;
+                refresh_version_routing_state(&mut next, now);
+            }
+            let mut view = deployment_view(&next);
+            match self
+                .repository
+                .put_deployment(next, expected)
+                .await
+                .map_err(RegistryError::from_storage_error)?
+            {
+                DeploymentCasResult::Applied { token } => {
+                    view.conflict_token = token;
+                    return Ok((view, previous));
+                }
+                // A competing writer can turn a change into a repeat. Recheck
+                // the route, token, authorization and queue guards together.
+                DeploymentCasResult::Conflict
+                | DeploymentCasResult::NotFound
+                | DeploymentCasResult::AlreadyExists => continue,
             }
         }
 
@@ -3370,6 +3316,79 @@ fn validate_compute_config_shape(compute_config: &ComputeConfig) -> Result<(), R
     crate::worker_compute::validate_compute_config(compute_config)
         .map(|_| ())
         .map_err(|error| RegistryError::InvalidArgument(error.to_string()))
+}
+
+/// Resolve the workflow queue's targets and their revisions from one registry
+/// read. The deployment-wide revision returned by Describe stays unchanged.
+pub(crate) fn workflow_queue_routing(
+    deployment: StoredWorkerDeployment,
+    task_queue: &str,
+) -> StoredRoutingConfig {
+    let task_queue = task_queue_family_name(task_queue);
+    let serves = |key: &WorkerDeploymentVersionKey| {
+        deployment
+            .versions
+            .get(&key.build_id)
+            .is_some_and(|version| {
+                version.polled_task_queues.iter().any(|queue| {
+                    queue.name == task_queue
+                        && queue.task_queue_type == DeploymentTaskQueueType::Workflow
+                })
+            })
+    };
+    let mut config = deployment.routing_config;
+    // A version outside the queue cannot supply a target, even if another
+    // version delivered a config naming it. In particular an absent current
+    // answer on a ramp-only queue has revision zero.
+    // common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0
+    if config
+        .current_version
+        .as_ref()
+        .is_some_and(|key| !serves(key))
+    {
+        config.current_version = None;
+        config.current_version_revision_number = 0;
+    }
+    // The current version delivers an unversioned ramp. A displaced
+    // versioned ramp also sends the configuration to its queues, but the
+    // registry can infer delivery only for the current version's queues.
+    // service/worker/workerdeployment/workflow.go:1063-1072,1081-1098,1120-1121 @ v1.32.0
+    if config
+        .ramping_version
+        .as_ref()
+        .is_some_and(|key| !serves(key))
+        || (config.ramping_to_unversioned && config.current_version.is_none())
+    {
+        config.ramping_version = None;
+        config.ramping_to_unversioned = false;
+        config.ramping_version_percentage = 0.0;
+        config.ramping_version_revision_number = 0;
+    }
+    // Matching keeps the newest configuration delivered to this queue.
+    // Membership alone (tokeira-storage/src/api.rs:641-646) gives the exact
+    // revision if the queue registered before its last configuration
+    // arrived and no configuration reached it through a target that has
+    // since left routing. Shared queues receive updates through either target.
+    // service/matching/matching_engine.go:2314-2323 and
+    // common/worker_versioning/worker_versioning.go:899-907,917-934 @ v1.32.0
+    //
+    // Registration, a replaced or unset versioned ramp, or a demoted
+    // current can deliver a revision we cannot infer. Moving an unversioned
+    // ramp to R sends only through R. A queue still served only by C
+    // (inactive or allowed by ignore_missing_task_queues) can retain the
+    // old ramp, which the registry no longer records.
+    // service/worker/workerdeployment/workflow.go:728-741,996-999,1035-1049,1063-1072,
+    // 1081-1098,1120-1126,1480-1495,
+    // service/worker/workerdeployment/version_workflow.go:190-219,789-794,1531-1552 and
+    // service/worker/workerdeployment/client.go:1901-1923,1950-1954,1983-1992 @ v1.32.0
+    if config.current_version_revision_number != 0
+        && config.ramping_version_revision_number != 0
+        && (config.ramping_version.is_some() || config.ramping_to_unversioned)
+    {
+        config.current_version_revision_number = config.revision_number;
+        config.ramping_version_revision_number = config.revision_number;
+    }
+    config
 }
 
 fn deployment_has_task_queue(
@@ -6231,9 +6250,8 @@ mod tests {
             })?;
         }
 
-        // Feature: worker-deployments, Property 5: set-current/set-ramping evolve the
-        // routing config per v1.31.0 (revision bump, ramp-unset-on-promote, ramp != current,
-        // fresh token + previous_* values).
+        // Feature: worker-deployments, Property 5
+        // Only a changed route advances the revision, including promotion in one write.
         #[test]
         fn property_routing_config_state_machine(
             ops in proptest::collection::vec(arb_routing_op(), 1..80),
@@ -6294,15 +6312,11 @@ mod tests {
                                 result.previous_ramping_version.map(|build| build.0),
                                 previous_ramping.clone()
                             );
-                            current = target.clone();
-                            revision += 1;
-                            // Promoting a versioned target equal to the current ramping
-                            // version unsets the ramp. An unversioned current (target
-                            // None) never matches and leaves an unversioned ramp
-                            // (ramping_version None at percentage > 0) intact, so the
-                            // model must guard on `target.is_some()` to mirror
-                            // `set_current_version` (workflow.go @ v1.31.0).
-                            if target.is_some() && ramping == target {
+                            if current != target {
+                                revision += 1;
+                            }
+                            current = target;
+                            if ramping == current && (ramping.is_some() || ramp_percentage > 0.0) {
                                 ramping = None;
                                 ramp_percentage = 0.0;
                             }
@@ -6384,9 +6398,11 @@ mod tests {
                                 previous_ramping
                             );
                             prop_assert_eq!(result.previous_ramping_percentage, previous_percentage);
-                            ramping = target.clone();
+                            if ramping != target || ramp_percentage != percentage {
+                                revision += 1;
+                            }
+                            ramping = target;
                             ramp_percentage = percentage;
-                            revision += 1;
                             prop_assert_eq!(
                                 result
                                     .deployment
@@ -7675,6 +7691,30 @@ mod tests {
         );
     }
 
+    fn fill_pending_membership_slots(
+        registry: &DeploymentRegistry,
+        namespace: NamespaceId,
+    ) -> VersionKey {
+        let key = VersionKey {
+            namespace_id: namespace,
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        };
+        {
+            let mut cache = registry.membership_cache.lock().unwrap();
+            for i in 0..VERSION_MEMBERSHIP_CACHE_MAX_SIZE {
+                let lookup = cache.observe(
+                    &key,
+                    &format!("pending-{i}"),
+                    registry.now(),
+                    version_membership_cache_ttl(),
+                );
+                assert!(matches!(lookup, MembershipLookup::Read(_)));
+            }
+        }
+        key
+    }
+
     fn detach_pending_queue(registry: &DeploymentRegistry, namespace_id: NamespaceId) {
         let key = VersionKey {
             namespace_id,
@@ -7688,6 +7728,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reactivation_uses_the_admitted_generation_when_a_replacement_read_finishes_first() {
+        assert_reactivation_after_replacement(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uncached_start_reactivates_its_own_generation_after_a_newer_cache_entry() {
+        assert_reactivation_after_replacement(true).await;
+    }
+
+    async fn assert_reactivation_after_replacement(all_pending: bool) {
         let namespace = NamespaceId::new();
         let (registry, store, _, shutdown) = reactivation_fixture(namespace).await;
         let setup = registry_for_store_at(store.inner.clone(), registry.now());
@@ -7703,6 +7752,7 @@ mod tests {
             .await
             .unwrap();
         let before = store.inner.load_deployment(&key).await.unwrap().unwrap();
+        let full = all_pending.then(|| fill_pending_membership_slots(&registry, namespace));
         store.pause_before_read.store(true, Ordering::Relaxed);
         let observer = registry.clone();
         let first = tokio::spawn(async move {
@@ -7711,7 +7761,14 @@ mod tests {
                 .await
         });
         store.captured.notified().await;
-        detach_pending_queue(&registry, namespace);
+        if let Some(version) = &full {
+            let mut cache = registry.membership_cache.lock().unwrap();
+            assert_eq!(cache.entries, VERSION_MEMBERSHIP_CACHE_MAX_SIZE);
+            assert!(!cache.versions[version].queues.contains_key("q"));
+            cache.remove_queue(version, "pending-0");
+        } else {
+            detach_pending_queue(&registry, namespace);
+        }
         let second = registry
             .validate_pinned_workflow_version(namespace, "q", "d", "b")
             .await
@@ -7741,6 +7798,13 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            registry
+                .validate_pinned_workflow_version(namespace, "q", "d", "b")
+                .await
+                .unwrap(),
+            VersionReactivation::Skip
+        );
         store.resume.notify_one();
         let first = first.await.unwrap().unwrap();
         assert_eq!(
@@ -7839,23 +7903,7 @@ mod tests {
     async fn pinned_membership_reads_without_caching_when_every_slot_is_pending() {
         let namespace = NamespaceId::new();
         let (registry, store, _, _) = reactivation_fixture(namespace).await;
-        let key = VersionKey {
-            namespace_id: namespace,
-            deployment_name: "d".into(),
-            build_id: "b".into(),
-        };
-        {
-            let mut cache = registry.membership_cache.lock().unwrap();
-            for i in 0..VERSION_MEMBERSHIP_CACHE_MAX_SIZE {
-                let lookup = cache.observe(
-                    &key,
-                    &format!("pending-{i}"),
-                    registry.now(),
-                    version_membership_cache_ttl(),
-                );
-                assert!(matches!(lookup, MembershipLookup::Read(_)));
-            }
-        }
+        let key = fill_pending_membership_slots(&registry, namespace);
         for _ in 0..2 {
             let admitted = registry
                 .validate_pinned_workflow_version(namespace, "q", "d", "b")
@@ -8413,6 +8461,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ramp_move_and_unversioned_promotion_each_advance_routing_once() {
+        let store = Arc::new(InMemoryStore::default());
+        let clock = Arc::new(AdjustableClock(Mutex::new(OffsetDateTime::UNIX_EPOCH)));
+        let registry =
+            DeploymentRegistry::with_clock(store, WorkerRegistry::default(), clock.clone());
+        let ns = NamespaceId::new();
+        let mut current = set_current_cmd(ns, "d", Some("C"), None);
+        current.allow_no_pollers = true;
+        registry.set_current_version(current).await.unwrap();
+        let mut ramp = set_ramping_cmd(ns, "d", Some("R"), 10.0, None);
+        ramp.allow_no_pollers = true;
+        let first = registry.set_ramping_version(ramp.clone()).await.unwrap();
+
+        clock.advance(Duration::seconds(1));
+        ramp.ramping_percentage = 20.0;
+        let adjusted = registry.set_ramping_version(ramp.clone()).await.unwrap();
+        let config = &adjusted.deployment.routing_config;
+        assert_eq!(config.revision_number, 3);
+        assert_eq!(
+            config.ramping_version_changed_time,
+            first.deployment.routing_config.ramping_version_changed_time
+        );
+        assert_eq!(
+            config.ramping_version_percentage_changed_time,
+            Some(clock.now())
+        );
+
+        clock.advance(Duration::seconds(1));
+        ramp.build_id = None;
+        let moved = registry.set_ramping_version(ramp).await.unwrap();
+        let config = &moved.deployment.routing_config;
+        assert!(config.ramping_to_unversioned);
+        assert_eq!(config.revision_number, 4);
+        assert_eq!(config.current_version_revision_number, 1);
+        assert_eq!(config.ramping_version_revision_number, 4);
+        assert_eq!(config.ramping_version_changed_time, Some(clock.now()));
+        assert_eq!(
+            config.ramping_version_percentage_changed_time,
+            Some(clock.now())
+        );
+
+        clock.advance(Duration::seconds(1));
+        let promoted = registry
+            .set_current_version(set_current_cmd(ns, "d", None, None))
+            .await
+            .unwrap();
+        let config = &promoted.deployment.routing_config;
+        assert_eq!(config.revision_number, 5);
+        assert_eq!(config.current_version_revision_number, 5);
+        assert_eq!(config.ramping_version_revision_number, 5);
+        assert_eq!(config.current_version, None);
+        assert!(!config.ramping_to_unversioned);
+        assert_eq!(config.ramping_version_percentage, 0.0);
+        assert_eq!(config.current_version_changed_time, Some(clock.now()));
+        assert_eq!(config.ramping_version_changed_time, Some(clock.now()));
+        assert_eq!(
+            config.ramping_version_percentage_changed_time,
+            Some(clock.now())
+        );
+
+        clock.advance(Duration::seconds(1));
+        let repeat = registry
+            .set_current_version(set_current_cmd(ns, "d", None, Some(moved.conflict_token)))
+            .await
+            .unwrap();
+        assert_eq!(repeat.deployment, promoted.deployment);
+        let unset = registry
+            .set_ramping_version(set_ramping_cmd(
+                ns,
+                "d",
+                None,
+                0.0,
+                Some(moved.conflict_token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unset.deployment, promoted.deployment);
+        let mut stale = set_current_cmd(ns, "d", None, Some(moved.conflict_token));
+        stale.identity = "other".into();
+        assert!(matches!(
+            registry.set_current_version(stale).await,
+            Err(RegistryError::FailedPrecondition(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn set_current_updates_routing_status_revision_and_unsets_matching_ramp() {
         let (registry, _) = registry_with_store();
         let namespace_id = NamespaceId::new();
@@ -8934,6 +9068,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn modifier_only_writes_require_the_deployment_manager() {
+        let (registry, store) = registry_with_store();
+        let ns = NamespaceId::new();
+        let key = deployment_key(ns, "d");
+        let mut current = set_current_cmd(ns, "d", Some("C"), None);
+        current.allow_no_pollers = true;
+        registry.set_current_version(current.clone()).await.unwrap();
+        let mut ramp = set_ramping_cmd(ns, "d", Some("R"), 10.0, None);
+        ramp.allow_no_pollers = true;
+        registry.set_ramping_version(ramp.clone()).await.unwrap();
+        let manager = registry
+            .set_manager(set_manager_cmd(
+                ns,
+                "d",
+                Some(NewManagerIdentity::ManagerIdentity("manager".into())),
+                None,
+                "operator-a",
+            ))
+            .await
+            .unwrap();
+        let before = store.load_deployment(&key).await.unwrap().unwrap();
+        let token = manager.conflict_token;
+        current.conflict_token = Some(token);
+        ramp.conflict_token = Some(token);
+        assert_eq!(
+            registry
+                .set_current_version(current.clone())
+                .await
+                .unwrap()
+                .conflict_token,
+            token
+        );
+        assert_eq!(
+            registry
+                .set_ramping_version(ramp.clone())
+                .await
+                .unwrap()
+                .conflict_token,
+            token
+        );
+
+        current.identity = "operator-b".into();
+        ramp.identity = "operator-b".into();
+        let mismatch = RegistryError::FailedPrecondition(
+            "ManagerIdentity 'manager' is set and does not match user identity 'operator-b'; \
+             to proceed, set your own identity as the ManagerIdentity, remove the \
+             ManagerIdentity, or wait for the other client to do so"
+                .into(),
+        );
+        assert_eq!(
+            registry.set_current_version(current).await.unwrap_err(),
+            mismatch
+        );
+        assert_eq!(
+            registry.set_ramping_version(ramp).await.unwrap_err(),
+            mismatch
+        );
+        assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn manager_identity_gates_current_ramping_and_delete_version_only() {
         let (registry, _) = registry_with_store();
         let namespace_id = NamespaceId::new();
@@ -9030,7 +9225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_paths_record_non_empty_identity_without_clearing_on_empty_identity() {
+    async fn routing_records_even_an_empty_modifier_identity() {
         let (registry, _) = registry_with_store();
         let namespace_id = NamespaceId::new();
         registry
@@ -9075,7 +9270,7 @@ mod tests {
             .set_current_version(empty_identity_current)
             .await
             .unwrap();
-        assert_eq!(current.deployment.last_modifier_identity, "version-creator");
+        assert_eq!(current.deployment.last_modifier_identity, "");
 
         let mut operator_current = set_current_cmd(
             namespace_id,

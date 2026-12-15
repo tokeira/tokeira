@@ -11078,6 +11078,7 @@ async fn append_transient_suffix(
                 target_worker_deployment_version_changed: pending
                     .target_worker_deployment_version_changed,
                 target_version_changed_enabled: pending.target_version_changed_enabled,
+                target_revision_number: pending.target_revision_number,
                 target_deployment_version: pending.target_deployment_version.clone(),
             },
         });

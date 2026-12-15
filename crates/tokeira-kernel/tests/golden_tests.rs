@@ -408,6 +408,7 @@ fn replay_history_reconstructs_workflow_task_lifecycle() {
                 suggest_continue_as_new: false,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         ),
@@ -676,6 +677,7 @@ fn make_open_state_with_pending_wft() -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -696,6 +698,7 @@ fn make_open_state_with_started_wft() -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -1162,6 +1165,56 @@ fn pinned_start_records_worker_deployment_name_for_live_state_and_replay() {
         .unwrap();
     assert_eq!(replayed.worker_deployment_name.as_deref(), Some("payments"));
     assert_eq!(replayed.effective_deployment(), Some(&version));
+}
+
+#[test]
+fn replay_preserves_a_revision_zero_notification_after_a_different_decline() {
+    let mut request = make_start_request();
+    request.continued_execution_run_id = Some(RunId::new());
+    request.inherited_versioning_info = Some(WorkflowVersioningInfo {
+        behavior: VersioningBehavior::Pinned,
+        deployment_version: Some(WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "pin".into(),
+        }),
+        declined_target_version_upgrade: Some(tokeira_kernel::VersionTarget::Unversioned),
+        ..Default::default()
+    });
+    let context = replay_context_from_start(&request);
+    let mut events = kernel()
+        .apply(LoadedRun::Absent, Command::Start(request))
+        .unwrap()
+        .history_events;
+    let target = WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: "new".into(),
+    };
+    events.push(history_event(
+        3,
+        now(),
+        HistoryEventKind::WorkflowTaskStarted {
+            logical_seq: LogicalTaskSeq::ONE,
+            scheduled_event_id: 2,
+            attempt: 1,
+            identity: WorkerIdentity("worker".into()),
+            request_id: "legacy".into(),
+            history_size_bytes: 0,
+            suggest_continue_as_new: false,
+            suggest_continue_as_new_reasons: Vec::new(),
+            target_worker_deployment_version_changed: true,
+            target_version_changed_enabled: true,
+            target_revision_number: 0,
+            target_deployment_version: Some(target.clone()),
+        },
+    ));
+    let replayed = kernel().replay_history_prefix(context, &events).unwrap();
+    let info = replayed.versioning_info.unwrap();
+    assert_eq!(
+        info.last_notified_target_version,
+        Some(tokeira_kernel::VersionTarget::Deployment(target))
+    );
+    assert_eq!(info.last_notified_revision, 0);
+    assert_eq!(info.declined_target_version_upgrade, None);
 }
 
 #[test]
@@ -2682,6 +2735,7 @@ fn wft_failed_paused_workflow_no_redispatch() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -2729,6 +2783,7 @@ fn wft_timed_out_paused_workflow_no_redispatch() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -2767,6 +2822,7 @@ fn wft_completed_paused_workflow_no_force_wft() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -3435,6 +3491,7 @@ fn workflow_task_started_with_sticky() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue:sticky".into()),
                 now: now(),
@@ -3473,6 +3530,7 @@ fn workflow_task_started_with_deployment_transition_keeps_started_wft_running() 
                 deployment_transition: Some(target.clone()),
                 deployment_transition_revision_number: Some(42),
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -4864,6 +4922,7 @@ fn reject_wft_started_no_pending() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -4887,6 +4946,7 @@ fn reject_wft_started_seq_mismatch() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -4919,6 +4979,7 @@ fn reject_wft_started_already_started() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -6107,6 +6168,7 @@ fn workflow_property_and_search_attribute_patches_record_merge_and_replay() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -6290,6 +6352,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: true,
         target_version_changed_enabled: true,
+        target_revision_number: 37,
         target_deployment_version: Some(notification_target.clone()),
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 10, // virtual: last_event_id (9) + 1
@@ -6362,6 +6425,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
     let HistoryEventKind::WorkflowTaskStarted {
         target_worker_deployment_version_changed,
         target_version_changed_enabled,
+        target_revision_number,
         target_deployment_version,
         ..
     } = &started.kind
@@ -6370,6 +6434,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
     };
     assert!(*target_worker_deployment_version_changed);
     assert!(*target_version_changed_enabled);
+    assert_eq!(*target_revision_number, 37);
     assert_eq!(target_deployment_version, &Some(notification_target));
     let completed = transition
         .history_events
@@ -6556,6 +6621,7 @@ fn cancel_then_cancel_workflow_e2e() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -6573,6 +6639,7 @@ fn cancel_then_cancel_workflow_e2e() {
             schedule_to_start_deadline: None,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             logical_seq: LogicalTaskSeq(4),
             scheduled_event_id: 11,
@@ -9992,6 +10059,7 @@ fn golden_message_too_large_terminate_history() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -10163,6 +10231,7 @@ fn start_pending_task(state: WorkflowState) -> Transition {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -11044,6 +11113,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
             task_type: tokeira_kernel::WorkflowTaskType::Normal,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
         3,
@@ -11061,6 +11131,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
             polled_task_queue: TaskQueueName("queue".into()),
             now: now(),
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
         2,
@@ -11077,6 +11148,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
             suggest_continue_as_new: false,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
         3,
@@ -11413,6 +11485,7 @@ fn child_completion_while_retry_started_buffers() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 10,
@@ -11664,6 +11737,55 @@ fn completion_without_return_converts_update_only_followup_to_normal() {
         tokeira_kernel::WorkflowTaskType::Normal,
         "ReturnNewWorkflowTask=false cannot bypass task generation"
     );
+}
+
+#[test]
+fn inline_start_preserves_outstanding_notification_and_applies_current_policy() {
+    for enabled in [false, true] {
+        let mut state = make_open_state_with_started_wft();
+        let pin = WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "b1".into(),
+        };
+        state.versioning_info = Some(WorkflowVersioningInfo {
+            behavior: VersioningBehavior::Pinned,
+            deployment_version: Some(pin.clone()),
+            last_notified_target_version: Some(tokeira_kernel::VersionTarget::Unversioned),
+            last_notified_revision: 9,
+            ..Default::default()
+        });
+        let mut request = speculative_completion_request(&state, Vec::new());
+        request.force_new_workflow_task = true;
+        request.versioning_behavior = VersioningBehavior::Pinned;
+        request.deployment_version = Some(pin);
+        request.inline_workflow_task = Some(tokeira_kernel::CompletionWorkflowTaskStart {
+            scope: None,
+            history_size_bytes: 0,
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy {
+                target_version_changed_enabled: enabled,
+                ..tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0
+            },
+        });
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        let info = completed.next_state.versioning_info.unwrap();
+        assert_eq!(info.last_notified_revision, 9);
+        assert_eq!(
+            info.last_notified_target_version,
+            Some(tokeira_kernel::VersionTarget::Unversioned)
+        );
+        let started = completed.next_state.pending_workflow_task.unwrap();
+        assert!(started.started_event_id.is_some());
+        assert_eq!(started.target_version_changed_enabled, enabled);
+        assert_eq!(started.target_worker_deployment_version_changed, enabled);
+        assert!(completed.history_events.iter().any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskStarted {
+            target_worker_deployment_version_changed, target_version_changed_enabled, ..
+        } if target_worker_deployment_version_changed == enabled && target_version_changed_enabled == enabled)));
+    }
 }
 
 #[test]

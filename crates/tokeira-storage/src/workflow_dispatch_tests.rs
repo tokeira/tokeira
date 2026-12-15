@@ -1420,6 +1420,7 @@ pub(crate) fn run_completion_inline_cases(
                                     polled_task_queue: state.task_queue.clone(),
                                     now: OffsetDateTime::UNIX_EPOCH,
                                     target_version_changed_enabled: false,
+                                    target_revision_number: 0,
                                     target_deployment_version: None,
                                 },
                             ),

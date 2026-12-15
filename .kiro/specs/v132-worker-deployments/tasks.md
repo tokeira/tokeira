@@ -149,23 +149,31 @@ built with `--features conformance`.
       queue cache bound, read failures and exclusions.
     - _Requirements: 6.1–6.7_
 
-- [ ] 3. Revision-based target-change notification
-  - [ ] 3.1 Lineage revisions and the start request
+- [x] 3. Revision-based target-change notification
+  - DONE. Pinned workflows keep outstanding notifications across stale and inline starts.
+  - [x] 3.1 Lineage revisions and the start request
+    - DONE. Routed starts use the selected revision. Other starts use `-1` with the current setting.
+      State section 13 and snapshot version 9 retain the revisions. Frozen
+      fixtures cover TKHB, TKH2, the shared TKH3 layout and snapshot 8.
     - Add the two revision fields and `target_revision_number`; the runtime fills it
       from the routing answer; inline, eager and reset starts pass `-1` with the
       setting in force.
     - _Requirements: 7.1, 7.2_
-  - [ ] 3.2 Six-step decision and the started flag
+  - [x] 3.2 Six-step decision and the started flag
+    - DONE. The kernel applies override precedence and revision ordering before computing the flag.
     - _Requirements: 7.3, 7.4, 2.10_
-  - [ ] 3.3 `DeclinedTargetVersionUpgrade.revision_number` on the successor's
+  - [x] 3.3 `DeclinedTargetVersionUpgrade.revision_number` on the successor's
     started event.
+    - DONE. Retry and cron publish the started decline. State retains it only with an inherited pin.
     - _Requirements: 7.2_
-  - [ ] 3.4 Property test: Property 6 — notification revision order
+  - [x] 3.4 Property test: Property 6 — notification revision order
+    - DONE. Generated starts check both targets, revisions and flag against the model and replay.
     - Reference model: `workflow_task_state_machine.go:491-541, 883-887 @ v1.32.0`.
     - Tag: `// Feature: v132-worker-deployments, Property 6: notification revision order`
     - _Requirements: 7.1, 7.3, 7.4_
-  - [ ] 3.5 Amend `.kiro/specs/worker-deployments/requirements.md` Requirement 15 per
+  - [x] 3.5 Amend `.kiro/specs/worker-deployments/requirements.md` Requirement 15 per
     the design table.
+    - DONE. The matching and decline rules use routing revisions. Property 22 points to the revision tests.
     - _Requirements: 7.3_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence
@@ -298,7 +306,7 @@ built with `--features conformance`.
   completion transitions. It uses the existing activity stamp. The two override
   forms, the optional child override, the two lineage revisions and the start
   request field follow the design. No transition kind is added.
-- Stored data changes only as design § Data models states: appended override variants, one state-extension section, and the child override in the shared history-batch envelope version of the umbrella's § Stored history across the delta specs, written only for batches that need it. Whichever of this spec and `v132-gated-surfaces` lands first introduces that version and its frozen decoder; the other adds its field to it. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. There is no DDL and no registry layout change.
+- Stored data follows design § Data models. Section 13 holds notification revisions. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. There is no DDL and no registry layout change.
 - The release note states the runs a rollback can no longer read (design § Data models).
 - Group 5 touches no kernel code and no history: the provider check result is advisory
   controller state (design § Compute status).

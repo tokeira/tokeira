@@ -102,6 +102,7 @@ impl Fixture {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: offer.queue.task_queue,
                 now: at(seconds),

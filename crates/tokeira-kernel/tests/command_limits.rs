@@ -133,6 +133,7 @@ fn started(mut state: WorkflowState) -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(30),
         scheduled_event_id: 13,

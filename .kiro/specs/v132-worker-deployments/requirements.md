@@ -126,12 +126,13 @@ under its name (§ "Request-check differences for the delta specs").
   a retry with a reserved child identity (`crates/tokeira-runtime/src/publisher/outbound/child.rs`).
 - **Reactivation.** The registry checks eligibility at admission and checks status
   again on each conditional write (`crates/tokeira-runtime/src/deployment_registry.rs`).
-- **Target-change lineage has no revision**: `VersionTarget` is a version or
-  unversioned (`state.rs:1430-1444`); `apply_target_version_observation` compares
-  versions only (`state.rs:537-582`); the inline task start passes
-  `target_version_changed_enabled: false` (`crates/tokeira-kernel/src/kernel.rs:9140-9153`);
-  `DeclinedTargetVersionUpgrade.revision_number` is always `0`
-  (`crates/tokeira-edge/src/translate/history_serializer.rs:2190-2202`).
+- **Target-change lineage.** The kernel compares the routing revision with
+  the last notification and decline. For example, an inline task with revision
+  `-1` keeps an outstanding notification. The successor's started event carries
+  the revision of the decline (`crates/tokeira-kernel/src/state.rs` and
+  `crates/tokeira-edge/src/translate/history_serializer.rs`). State section 13
+  and snapshot version 9 preserve revisions across restarts. Version 8
+  reads with zero revisions. Nexus attempts use section 11.
 - **Poll and completion checks.** The edge checks VERSIONED options and the
   runtime checks the worker against the started task before applying commands.
 - **Compute status** is always unset (`translate.rs:3327`). No provider check exists:
@@ -256,7 +257,7 @@ by the behavior its new worker reports.
    reset run SHALL carry the Pending override
    (`tests/versioning_3_one_time_override_test.go:438-501`).
 10. WHILE a One_Time_Override is Pending, target-change notification SHALL treat the
-    run as having an override (Requirement 7.4).
+    run as having an override (Requirement 7.3 step 1).
 11. WHEN a run starts with a One_Time_Override or replaces its start pin with one,
     THE runtime SHALL use the target only while the move is pending. For example,
     with current build b2, a pin to b1 can become a one-time move to b1. If b1

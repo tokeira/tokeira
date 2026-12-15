@@ -16,6 +16,7 @@ use tokeira_kernel::{
 use tokeira_types::{NamespaceId, RunId, RunKey, ShardId, TransitionSeq, WorkflowId};
 
 pub(crate) mod close_batch;
+pub(crate) mod intent_codec;
 pub(crate) mod preparation;
 pub(crate) mod successor;
 pub use preparation::{PreparationToken, PublicationResult, RunPreparation};

@@ -859,8 +859,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 ),
                 declined_target_version_upgrade: versioning_info
                     .as_ref()
-                    .and_then(|info| info.declined_target_version_upgrade.as_ref())
-                    .map(declined_target_version_to_proto),
+                    .and_then(declined_target_version_to_proto),
                 ..Default::default()
             },
         ),
@@ -1057,6 +1056,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             suggest_continue_as_new_reasons,
             target_worker_deployment_version_changed,
             target_version_changed_enabled: _,
+            target_revision_number: _,
             target_deployment_version: _,
         } => Attributes::WorkflowTaskStartedEventAttributes(
             history::WorkflowTaskStartedEventAttributes {
@@ -2273,16 +2273,18 @@ fn inherited_auto_upgrade_info(
 }
 
 fn declined_target_version_to_proto(
-    target: &VersionTarget,
-) -> history::DeclinedTargetVersionUpgrade {
-    let deployment_version = match target {
+    info: &WorkflowVersioningInfo,
+) -> Option<history::DeclinedTargetVersionUpgrade> {
+    // A present wrapper can decline unversioned routing. It still carries
+    // the revision (service/history/workflow/mutable_state_impl.go:2859-2865 @ v1.32.0).
+    let deployment_version = match info.declined_target_version_upgrade.as_ref()? {
         VersionTarget::Unversioned => None,
         VersionTarget::Deployment(version) => Some(deployment_version_to_proto(version)),
     };
-    history::DeclinedTargetVersionUpgrade {
+    Some(history::DeclinedTargetVersionUpgrade {
         deployment_version,
-        revision_number: 0,
-    }
+        revision_number: info.declined_revision,
+    })
 }
 
 fn continue_as_new_versioning_behavior_i32(value: ContinueAsNewVersioningBehavior) -> i32 {
@@ -2750,6 +2752,7 @@ mod tests {
                     suggest_continue_as_new: false,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 }
             }),
@@ -3194,6 +3197,7 @@ mod tests {
                     suggest_continue_as_new_reasons: reasons.clone(),
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 },
             };
@@ -3488,6 +3492,7 @@ mod tests {
                 suggest_continue_as_new: false,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         };
@@ -5058,7 +5063,8 @@ mod tests {
                 revision_number,
                 continue_as_new_initial_versioning_behavior: initial_behavior,
                 last_notified_target_version: last_notified,
-                declined_target_version_upgrade: declined,
+                declined_revision: if declined.is_some() { 12 } else { 0 },
+                declined_target_version_upgrade: declined.clone(),
                 ..WorkflowVersioningInfo::default()
             };
             let start_event = HistoryEvent {
@@ -5075,7 +5081,7 @@ mod tests {
                     search_attributes: SearchAttributes::default(),
                     request_id: "start".into(),
                     identity: "client".into(),
-                    continued_execution_run_id: None,
+                    continued_execution_run_id: Some(RunId::new()),
                     first_execution_run_id: None,
                     retry_policy: None,
                     initiator: None,
@@ -5131,6 +5137,10 @@ mod tests {
             let before_start = kernel
                 .replay_history_prefix(replay_context.clone(), &prefix)
                 .unwrap();
+            prop_assert_eq!(
+                before_start.versioning_info.as_ref().and_then(|info| info.declined_target_version_upgrade.as_ref()),
+                declined.as_ref().filter(|_| inheritance_case == 1)
+            );
             let started = kernel
                 .apply(
                     tokeira_kernel::LoadedRun::Existing(before_start),
@@ -5143,6 +5153,7 @@ mod tests {
                         deployment_transition: None,
                         deployment_transition_revision_number: None,
                         target_version_changed_enabled: notification_enabled,
+                        target_revision_number: 13,
                         target_deployment_version: routing_target,
                         polled_task_queue: TaskQueueName("queue".into()),
                         now: happened_at,
@@ -5184,6 +5195,12 @@ mod tests {
                 inheritance_case == 2
             );
             prop_assert_eq!(start_attrs.versioning_override.is_some(), override_case != 0);
+            prop_assert_eq!(start_attrs.declined_target_version_upgrade.as_ref().map(|d| d.revision_number), declined.as_ref().map(|_| 12));
+            prop_assert_eq!(start_attrs.declined_target_version_upgrade.and_then(|d| d.deployment_version),
+                match declined {
+                    Some(VersionTarget::Deployment(version)) => Some(deployment_version_to_proto(&version)),
+                    _ => None,
+                });
 
             let wft_proto = history_event_to_proto(&started.history_events[0]);
             let Attributes::WorkflowTaskStartedEventAttributes(wft_attrs) =

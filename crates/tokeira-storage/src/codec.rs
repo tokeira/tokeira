@@ -12,17 +12,15 @@
 //!
 //! # History batches
 //!
-//! TKHB and TKH2 use the frozen event layout in `history_v2`. TKH3 uses the
-//! kernel layout with command markers, metadata, child overrides and explicit
-//! Nexus cancellation failures. One event needing TKH3 promotes the entire
-//! batch. All other batches keep TKH2 bytes and History Size.
-//! Older readers reject TKH3 before reading an event.
+//! TKHB and TKH2 use the frozen three-field event in `history_v2`. TKH3
+//! carries command annotations, Nexus cancellation failures, child overrides
+//! and routing revisions. A single event that needs TKH3 selects it for the
+//! whole batch. Other batches keep their TKH2 bytes and History Size.
 //!
 //! Append event variants to both kind definitions in the same order. New
-//! discriminants are self-identifying. For fields on existing events, append
-//! to the unreleased TKH3 layout and extend `requires_v3` and the fixtures.
-//! Preserve the old shape in `history_v2`. Once TKH3 ships, freeze its layout
-//! too and use another magic for any further positional change.
+//! discriminants are self-identifying. Add positional fields to TKH3 until
+//! it ships, extending `requires_v3` and the frozen fixtures together. Once
+//! released, freeze that layout too before changing any field boundaries.
 //!
 //! # The state extension
 //!
@@ -65,6 +63,9 @@
 //! unknown start request. Section 7 has its own frozen representation, independent
 //! of the runtime's queue and receipt types.
 //!
+//! Section 13 ([`TARGET_REVISIONS_SECTION`]) keeps a notification and a decline
+//! ordered across restarts, along with the operand needed if a pending
+//! start materializes later. A missing section means three zeros.
 //! Section [`ACTIVITY_HEARTBEAT_SECTION`] holds each activity's last heartbeat time, and
 //! section [`SIGNAL_COUNT_SECTION`] the run's signal count (signal-update-limits,
 //! criterion 2.8). A reader without the count treats the run as having recorded no
@@ -112,6 +113,7 @@ mod activity_receipts;
 #[cfg(test)]
 mod activity_start_tests;
 mod history_v2;
+pub(crate) use history_v2::Event as SnapshotEventV8;
 #[cfg(test)]
 mod outbound_tests;
 
@@ -132,7 +134,8 @@ pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 /// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// History with command markers, metadata, a child override or a Nexus cancellation failure (`"TKH3"`).
+/// Shared envelope for command annotations, Nexus cancellation failures,
+/// child overrides and routing revisions (`"TKH3"`).
 pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
 
 /// Default envelope for batches that fit the frozen event layout (`"TKH2"`).
@@ -192,11 +195,31 @@ pub const HELD_UPDATE_CALLBACKS_SECTION: u32 = 10;
 // The schedule id prevents assigning a stale observation to a reused id.
 const NEXUS_ATTEMPTS_SECTION: u32 = 11;
 
+/// Notification revisions for the last notification, the decline and the
+/// pending start, in that order. Older writers may discard all three on
+/// rewrite. The dispatch revision is stored independently.
+pub const TARGET_REVISIONS_SECTION: u32 = 13;
+
 pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
     state
         .pending_nexus_operations
         .values()
         .any(|op| op.last_attempt_complete_time.is_some() || op.delivery_stopped)
+}
+
+/// A snapshot must protect exactly the revisions written in section 13.
+/// An unstarted retry may still have a stale operand that is never stored.
+pub(crate) fn target_revisions(state: &WorkflowState) -> Option<(i64, i64, i64)> {
+    let (notified, declined) = state.versioning_info.as_ref().map_or((0, 0), |info| {
+        (info.last_notified_revision, info.declined_revision)
+    });
+    let pending = state
+        .pending_workflow_task
+        .as_ref()
+        .filter(|task| task.started_event_id.is_some())
+        .map_or(0, |task| task.target_revision_number);
+    let revisions = (notified, declined, pending);
+    (revisions != (0, 0, 0)).then_some(revisions)
 }
 
 fn state_envelope(state: &WorkflowState) -> u32 {
@@ -677,6 +700,12 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload,
         });
     }
+    if let Some(revisions) = target_revisions(state) {
+        sections.push(ExtensionSection {
+            tag: TARGET_REVISIONS_SECTION,
+            payload: postcard::to_allocvec(&revisions)?,
+        });
+    }
     encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
 }
 
@@ -808,6 +837,35 @@ pub(crate) fn apply_state_extension(
                     }
                 }
             }
+            TARGET_REVISIONS_SECTION => {
+                let (notified, declined, pending) =
+                    decode_exact::<(i64, i64, i64)>(&section.payload)
+                        .ok_or("undecodable target revisions")?;
+                if notified < 0 || declined < 0 || pending < -1 {
+                    return Err("invalid target revision");
+                }
+                if notified != 0 || declined != 0 {
+                    let info = state
+                        .versioning_info
+                        .as_mut()
+                        .ok_or("target revisions without versioning info")?;
+                    if (notified != 0 && info.last_notified_target_version.is_none())
+                        || (declined != 0 && info.declined_target_version_upgrade.is_none())
+                    {
+                        return Err("target revision without its target");
+                    }
+                    info.last_notified_revision = notified;
+                    info.declined_revision = declined;
+                }
+                if pending != 0 {
+                    let task = state
+                        .pending_workflow_task
+                        .as_mut()
+                        .filter(|task| task.started_event_id.is_some())
+                        .ok_or("target revision without a started task")?;
+                    task.target_revision_number = pending;
+                }
+            }
             // A later release's section: its data is safe to drop by rule.
             _ => {}
         }
@@ -912,14 +970,36 @@ pub fn encode_history_events(events: &[HistoryEvent]) -> Result<Vec<u8>> {
     }
 }
 
-fn requires_v3(event: &HistoryEvent) -> bool {
+/// Snapshot 8 embeds the same frozen events as TKH2. Both writers must
+/// switch layouts before discarding any field needed for replay.
+pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
     !event.event_group_markers.is_empty()
         || event.user_metadata.is_some()
-        || event.kind.child_versioning_override().is_some()
         || matches!(
             event.kind,
             tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
         )
+        || event.kind.child_versioning_override().is_some()
+        || match &event.kind {
+            tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
+                target_revision_number,
+                ..
+            } => *target_revision_number != 0,
+            tokeira_kernel::HistoryEventKind::WorkflowExecutionStarted {
+                versioning_info, ..
+            }
+            | tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV2 {
+                versioning_info,
+                ..
+            }
+            | tokeira_kernel::HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                successor_versioning_info: versioning_info,
+                ..
+            } => versioning_info.as_ref().is_some_and(|info| {
+                info.last_notified_revision != 0 || info.declined_revision != 0
+            }),
+            _ => false,
+        }
 }
 
 /// Deserialize a committed history batch.
@@ -944,8 +1024,9 @@ pub fn decode_history_events(run_key: RunKey, bytes: &[u8]) -> Result<Vec<Histor
     }
 }
 
-// A late annotation, cancellation failure or child override promotes the
-// whole prefix. Keep both sizes so splitting needs no rescan.
+// A late annotation or revision changes the size of earlier starts, even
+// ones with zero revisions. Keep both sizes until the split so each new
+// batch can select its own envelope without rescanning.
 #[derive(Clone, Copy)]
 struct EventBytes {
     v2: Option<usize>,
@@ -1098,18 +1179,28 @@ mod tests {
     use proptest::prelude::*;
     use time::{Duration, OffsetDateTime};
     use tokeira_kernel::{
-        ActivityPauseInfo, ActivityState, EventGroupMarker, HistoryEventKind, PendingWorkflowTask,
-        Priority, TimerState, UserMetadata, WorkflowTaskFailedCause, WorkflowTaskProblem,
-        WorkflowTaskType,
+        ActivityPauseInfo, ActivityState, BasicKernel, Command, CompletionWorkflowTaskStart,
+        ContinueAsNewAdvicePolicy, EventGroupMarker, HistoryEventKind, Kernel, LoadedRun,
+        PendingWorkflowTask, Priority, SignalRequest, StartWorkflowTaskRequest, TimerState,
+        Transition, UserMetadata, VersionTarget, VersioningBehavior, WorkerDeploymentVersionRef,
+        WorkflowTaskFailedCause, WorkflowTaskFailedRequest, WorkflowTaskProblem, WorkflowTaskType,
+        WorkflowVersioningInfo,
     };
     use tokeira_types::{
         BuildId, DeploymentId, ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId,
-        Payload, Payloads, RetryPolicy, RunId, SearchAttributes, TaskQueueName, TransitionSeq,
-        WorkerIdentity, WorkflowId, WorkflowType,
+        Payload, Payloads, RequestContext, RetryPolicy, RunId, SearchAttributes, TaskQueueName,
+        TransitionSeq, WorkerIdentity, WorkflowId, WorkflowType,
     };
     use uuid::Uuid;
 
     use super::*;
+    use crate::{
+        InMemoryStore, RunRepository, WriteFence,
+        memory::{
+            projection_accumulator_tests::applied, successor_tests::start_request,
+            used_deployment_versions_tests::completion,
+        },
+    };
 
     fn run_key() -> RunKey {
         RunKey(Uuid::from_u128(7))
@@ -1248,6 +1339,32 @@ mod tests {
         ));
         assert_eq!(encode_workflow_state(&state).unwrap(), both);
         assert_eq!(decode_workflow_state(run_key(), &both).unwrap(), state);
+        let mut held = state.clone();
+        held.admitted_updates.insert("u".into());
+        held.held_update_callbacks.insert(
+            "u".into(),
+            vec![tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: "r".into(),
+                attached_completion_callbacks: vec![vec![0, 255], vec![]],
+            }],
+        );
+        // A TKW5 run with both existing sections must still read at zero
+        // revisions. A pending inline start adds only the section 13 tuple.
+        let prefix = postcard::to_allocvec(&(NEXUS_ATTEMPT_ENVELOPE, &held)).unwrap();
+        for (revision, count, suffix) in [(0, "02", ""), (-1, "03", "0d03000001")] {
+            held.pending_workflow_task
+                .as_mut()
+                .unwrap()
+                .target_revision_number = revision;
+            let mut frozen = prefix.clone();
+            frozen.extend(unhex(&format!(
+                "d8aeada205{count}0a0d0101750101750172020200ff000b1501026f700ece1fbe02160d140000000001026f700e{suffix}"
+            )));
+            assert_eq!(decode_workflow_state(run_key(), &frozen).unwrap(), held);
+            assert_eq!(encode_workflow_state(&held).unwrap(), frozen);
+            assert_eq!(workflow_state_encoded_len(&held).unwrap(), frozen.len());
+        }
         for tail in ["00", "01026f70", "02026f700e026f700e", "01026f700e00"] {
             let section = ExtensionSection {
                 tag: NEXUS_ATTEMPTS_SECTION,
@@ -1506,6 +1623,386 @@ mod tests {
         );
     }
 
+    fn version(build: &str) -> WorkerDeploymentVersionRef {
+        WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: build.into(),
+        }
+    }
+
+    fn pinned_start(notified: Option<VersionTarget>, revision: i64) -> Transition {
+        let mut state = layout_state();
+        state.run_key = RunKey::derive(state.namespace_id, &state.workflow_id, state.run_id);
+        state.started_at = OffsetDateTime::UNIX_EPOCH;
+        let mut previous = state.clone();
+        previous.run_id = RunId(Uuid::from_u128(10));
+        let mut request = start_request(&state, &previous, 0);
+        request.inherited_versioning_info = Some(WorkflowVersioningInfo {
+            behavior: VersioningBehavior::Pinned,
+            deployment_version: Some(version("b1")),
+            last_notified_target_version: notified,
+            last_notified_revision: revision,
+            ..Default::default()
+        });
+        BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(request))
+            .unwrap()
+    }
+
+    fn start_task(
+        state: WorkflowState,
+        target: Option<WorkerDeploymentVersionRef>,
+        revision: i64,
+    ) -> Transition {
+        let request = StartWorkflowTaskRequest {
+            logical_seq: state.pending_workflow_task.as_ref().unwrap().logical_seq,
+            worker_identity: WorkerIdentity("w".into()),
+            request_id: "r".into(),
+            history_size_bytes: 0,
+            advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+            deployment_transition: None,
+            deployment_transition_revision_number: None,
+            polled_task_queue: state.task_queue.clone(),
+            now: state.started_at,
+            target_version_changed_enabled: true,
+            target_revision_number: revision,
+            target_deployment_version: target,
+        };
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskStarted(request),
+            )
+            .unwrap()
+    }
+
+    fn revision_section(state: &WorkflowState) -> Option<(i64, i64, i64)> {
+        let bytes = encode_state_extension(state).unwrap();
+        if bytes.is_empty() {
+            return None;
+        }
+        decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &bytes)
+            .unwrap()
+            .iter()
+            .find(|section| section.tag == TARGET_REVISIONS_SECTION)
+            .map(|section| postcard::from_bytes(&section.payload).unwrap())
+    }
+
+    #[test]
+    fn equivalent_pinned_starts_keep_exact_tkh2_bytes() {
+        for (prior, target, revision, expected) in [
+            (
+                None,
+                Some(version("b1")),
+                7,
+                "b290ada2050106e41e010000000000000008010401017701720000000001010164026231",
+            ),
+            (
+                Some(VersionTarget::Unversioned),
+                None,
+                -1,
+                "b290ada2050106e41e01000000000000000801040101770172000000010100",
+            ),
+        ] {
+            let start = start_task(pinned_start(prior, 0).next_state, target, revision);
+            let bytes = encode_history_events(&start.history_events).unwrap();
+            assert_eq!(hex(&bytes), expected);
+            assert_eq!(
+                history_batch_encoded_len(&start.history_events).unwrap(),
+                bytes.len() as i64
+            );
+            assert_eq!(revision_section(&start.next_state), None);
+        }
+        let repeated = start_task(
+            pinned_start(Some(VersionTarget::Unversioned), 7).next_state,
+            None,
+            7,
+        );
+        assert_eq!(
+            hex(&encode_history_events(&repeated.history_events).unwrap()),
+            "b290ada2050106e41e01000000000000000801040101770172000000010100"
+        );
+        assert_eq!(revision_section(&repeated.next_state), Some((7, 0, 0)));
+    }
+
+    #[test]
+    fn inline_start_after_a_signal_on_the_current_pin_requires_tkh3() {
+        let first = start_task(pinned_start(None, 0).next_state, Some(version("b1")), 7);
+        let now = first.next_state.started_at;
+        let signaled = BasicKernel
+            .apply(
+                LoadedRun::Existing(first.next_state),
+                Command::Signal(SignalRequest {
+                    signal_name: "wake".into(),
+                    input: Payloads::default(),
+                    header: None,
+                    links: vec![],
+                    request: RequestContext::unattributed(now),
+                    now,
+                }),
+            )
+            .unwrap();
+        let state = signaled.next_state;
+        assert_eq!(state.buffered_events.len(), 1);
+        let mut request = completion(
+            &state,
+            Some(version("b1")),
+            VersioningBehavior::Pinned,
+            vec![],
+        );
+        request.inline_workflow_task = Some(CompletionWorkflowTaskStart {
+            scope: None,
+            history_size_bytes: 0,
+            advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+        });
+        let completed = BasicKernel
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        let events = &completed.history_events;
+        assert!(events.iter().any(|event| matches!(
+            event.kind,
+            HistoryEventKind::WorkflowTaskStarted {
+                target_revision_number: -1,
+                target_deployment_version: None,
+                target_worker_deployment_version_changed: false,
+                ..
+            }
+        )));
+        assert_eq!(events.iter().filter(|event| requires_v3(event)).count(), 1);
+        let bytes = encode_history_events(events).unwrap();
+        let key = completed.next_state.run_key;
+        assert_eq!(
+            decode_history_events(key, &bytes).unwrap(),
+            events.as_slice()
+        );
+        let previous = [
+            HISTORY_BATCH_ENVELOPE_VERSION,
+            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
+        ];
+        let error =
+            envelope_payload("history_batch.events_data", &previous, key, &bytes).unwrap_err();
+        assert_eq!(
+            error.downcast::<BlobFormatError>().unwrap().observed,
+            HISTORY_BATCH_V3
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_pinned_start_round_trips_through_hot_state_and_snapshot() {
+        for (revision, target, notified) in [(7, Some(version("b2")), 7), (-1, None, 0)] {
+            let store = InMemoryStore::default();
+            let start = pinned_start(None, 0);
+            let key = start.next_state.run_key;
+            let state = applied(
+                store
+                    .commit_transition(key, start, WriteFence::Unfenced)
+                    .await
+                    .unwrap(),
+            );
+            let task = start_task(state, target, revision);
+            assert!(requires_v3(&task.history_events[0]));
+            assert_eq!(
+                revision_section(&task.next_state),
+                Some((notified, 0, revision))
+            );
+            let state = applied(
+                store
+                    .commit_transition(key, task, WriteFence::Unfenced)
+                    .await
+                    .unwrap(),
+            );
+            let store = InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap();
+            assert_eq!(
+                store.load_run(key).await.unwrap(),
+                LoadedRun::Existing(state.clone())
+            );
+            let pending = state.pending_workflow_task.as_ref().unwrap();
+            let failure = WorkflowTaskFailedRequest {
+                logical_seq: pending.logical_seq,
+                started_event_id: pending.started_event_id.unwrap(),
+                failure_cause: WorkflowTaskFailedCause::NonDeterminismError,
+                failure_details: None,
+                worker_identity: WorkerIdentity("w".into()),
+                request: tokeira_types::RequestContext::unattributed(state.started_at),
+                now: state.started_at,
+                reset_reapply: vec![],
+                history_size_bytes: 0,
+                advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+                terminate_reason: None,
+            };
+            let failed = BasicKernel
+                .apply(
+                    LoadedRun::Existing(state),
+                    Command::WorkflowTaskFailed(failure),
+                )
+                .unwrap();
+            let mut state = applied(
+                store
+                    .commit_transition(key, failed, WriteFence::Unfenced)
+                    .await
+                    .unwrap(),
+            );
+            let retry = state.pending_workflow_task.as_ref().unwrap();
+            assert_eq!(retry.attempt, 2);
+            assert_eq!((retry.started_event_id, retry.started_at), (None, None));
+            assert!(!retry.target_worker_deployment_version_changed);
+            assert!(!retry.target_version_changed_enabled);
+            assert_eq!(retry.target_revision_number, 0);
+            assert_eq!(retry.target_deployment_version, None);
+            assert_eq!(
+                revision_section(&state),
+                (notified != 0).then_some((notified, 0, 0))
+            );
+            let bytes = encode_workflow_state(&state).unwrap();
+            assert_eq!(decode_workflow_state(key, &bytes).unwrap(), state);
+            let restored = InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap();
+            assert_eq!(
+                restored.load_run(key).await.unwrap(),
+                LoadedRun::Existing(state.clone())
+            );
+            state
+                .pending_workflow_task
+                .as_mut()
+                .unwrap()
+                .target_revision_number = revision;
+            assert_eq!(encode_workflow_state(&state).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn target_revisions_preserve_the_positional_state() {
+        let mut state = layout_state();
+        state.versioning_info = Some(tokeira_kernel::WorkflowVersioningInfo {
+            last_notified_target_version: Some(tokeira_kernel::VersionTarget::Unversioned),
+            declined_target_version_upgrade: Some(tokeira_kernel::VersionTarget::Unversioned),
+            ..Default::default()
+        });
+        let old = positional_encoding(&state);
+        assert_eq!(encode_workflow_state(&state).unwrap(), old);
+        assert_eq!(decode_workflow_state(run_key(), &old).unwrap(), state);
+        let info = state.versioning_info.as_mut().unwrap();
+        info.last_notified_revision = 7;
+        info.declined_revision = 4;
+        state
+            .pending_workflow_task
+            .as_mut()
+            .unwrap()
+            .target_revision_number = -1;
+        let bytes = encode_workflow_state(&state).unwrap();
+        assert_eq!(
+            bytes.strip_prefix(old.as_slice()).unwrap(),
+            // Tag 10 belongs to held callbacks. The revision tuple uses 13.
+            &[216, 174, 173, 162, 5, 1, 13, 3, 14, 8, 1]
+        );
+        assert_eq!(decode_workflow_state(run_key(), &bytes).unwrap(), state);
+        assert_eq!(workflow_state_encoded_len(&state).unwrap(), bytes.len());
+        assert_eq!(positional_encoding(&positional_decode(&bytes)), old);
+        let mut bad = bytes;
+        *bad.last_mut().unwrap() = 3;
+        assert!(
+            decode_workflow_state(run_key(), &bad)
+                .unwrap_err()
+                .downcast::<StateExtensionError>()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn frozen_tkh3_starts_and_annotations_before_a_nexus_failure_keep_their_offsets() {
+        // The shared TKH3 fixture includes the decline (7) and task revision
+        // (9) before the annotations. A missing slot shifts the next event.
+        let bytes = unhex(concat!(
+            "b390ada20503",
+            "02e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e00000000",
+            "04e41e0100000000000000080102010000000000010112000100010000",
+            "06e41e010000000000000045026f700e0301020300000000",
+        ));
+        let batch = decode_history_events(run_key(), &bytes).unwrap();
+        assert!(
+            matches!(&batch[0].kind, HistoryEventKind::WorkflowExecutionStartedV2 {
+            versioning_info: Some(info), ..
+        } if info.declined_revision == 7 && info.declined_target_version_upgrade == Some(VersionTarget::Unversioned))
+        );
+        assert!(matches!(
+            batch[1].kind,
+            HistoryEventKind::WorkflowTaskStarted {
+                target_revision_number: 9,
+                ..
+            }
+        ));
+        assert_eq!(batch[1].event_group_markers, [EventGroupMarker::Unset]);
+        assert_eq!(batch[1].user_metadata, Some(UserMetadata::default()));
+        assert!(
+            matches!(&batch[2].kind, HistoryEventKind::NexusOperationCanceledWithFailure { failure, .. } if failure.data == [1, 2, 3])
+        );
+        assert_eq!(encode_history_events(&batch).unwrap(), bytes);
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            bytes.len() as i64
+        );
+    }
+
+    #[test]
+    fn target_revisions_select_the_shared_history_envelope() {
+        // Frozen TKH2 start with an unversioned decline, followed by a
+        // task start. TKH3 assigns revisions 7 and 9 to the two observations.
+        let old = unhex(
+            "b290ada2050202e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000004e41e0100000000000000080102010000000000010100",
+        );
+        // The revision fixture uses the shared TKH3 magic (b3).
+        let revised = unhex(
+            "b390ada2050202e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e0000000004e41e0100000000000000080102010000000000010112000000",
+        );
+        let mut batch = decode_history_events(run_key(), &old).unwrap();
+        assert_eq!(encode_history_events(&batch).unwrap(), old);
+        let HistoryEventKind::WorkflowExecutionStartedV2 {
+            versioning_info: Some(info),
+            ..
+        } = &mut batch[0].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            info.declined_target_version_upgrade,
+            Some(tokeira_kernel::VersionTarget::Unversioned)
+        );
+        assert_eq!(
+            (info.last_notified_revision, info.declined_revision),
+            (0, 0)
+        );
+        info.declined_revision = 7;
+        assert!(requires_v3(&batch[0]));
+        let HistoryEventKind::WorkflowTaskStarted {
+            target_revision_number,
+            ..
+        } = &mut batch[1].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(*target_revision_number, 0);
+        *target_revision_number = 9;
+        assert!(requires_v3(&batch[1]));
+        assert_eq!(encode_history_events(&batch).unwrap(), revised);
+        assert_eq!(decode_history_events(run_key(), &revised).unwrap(), batch);
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            revised.len() as i64
+        );
+        let previous = [
+            HISTORY_BATCH_ENVELOPE_VERSION,
+            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
+        ];
+        let error = envelope_payload("history_batch.events_data", &previous, run_key(), &revised)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast::<BlobFormatError>().unwrap().observed,
+            HISTORY_BATCH_V3
+        );
+    }
+
     #[test]
     fn child_override_selects_the_shared_history_envelope() {
         // Hand-encoded from the three-field Event and Kind definition in
@@ -1519,6 +2016,7 @@ mod tests {
             \0\0\0\0\0\0\x14\0\0\0\0\0\x02\
             \x04\xe4\x1e\x01\0\0\0\0\0\0\0\
             \x07\x02\x07queue-2\x14\0\x01";
+        // The child option also uses the shared TKH3 magic (179). TKH2 ends at the reuse policy.
         const OVERRIDDEN: &[u8] = &[
             179, 144, 173, 162, 5, 2, 2, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 59, 2, 1, 99, 1, 119, 1,
             113, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0,
@@ -1591,7 +2089,7 @@ mod tests {
             HISTORY_BATCH_V3
         );
 
-        // Both sides of a reset split still require TKH3 independently.
+        // Splitting isolates the child override from the TKH3 cancellation.
         new[1].kind = HistoryEventKind::NexusOperationCanceledWithFailure {
             operation_id: "op".into(),
             scheduled_event_id: 7,
@@ -1904,6 +2402,7 @@ mod tests {
                 attempt: 1,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             }),
             previous_started_event_id: 3,
@@ -2088,7 +2587,14 @@ mod tests {
             .collect()
     }
 
-    fn without_times(mut state: WorkflowState) -> WorkflowState {
+    fn without_times_or_revisions(mut state: WorkflowState) -> WorkflowState {
+        if let Some(info) = state.versioning_info.as_mut() {
+            info.last_notified_revision = 0;
+            info.declined_revision = 0;
+        }
+        if let Some(task) = state.pending_workflow_task.as_mut() {
+            task.target_revision_number = 0;
+        }
         for activity in state.activities.values_mut() {
             activity.last_heartbeat_at = None;
         }
@@ -2115,26 +2621,47 @@ mod tests {
         bytes
     }
 
-    /// States whose activities carry any combination of heartbeat times, with
-    /// nanosecond precision.
+    /// Exercise heartbeat times and all three revisions together so section
+    /// framing, signed operands and positional compatibility are tested jointly.
     fn arb_state() -> impl Strategy<Value = WorkflowState> {
-        proptest::collection::btree_map(
-            "[a-z]{1,8}",
-            proptest::option::of(-86_400_000_000_000i64..86_400_000_000_000),
-            0..5,
+        let revision = prop_oneof![Just(0i64), 1..=i64::MAX];
+        (
+            proptest::collection::btree_map(
+                "[a-z]{1,8}",
+                proptest::option::of(-86_400_000_000_000i64..86_400_000_000_000),
+                0..5,
+            ),
+            revision.clone(),
+            revision.clone(),
+            prop_oneof![Just(-1i64), revision],
         )
-        .prop_map(|activities| {
-            let mut state = layout_state();
-            state.activities = activities
-                .into_iter()
-                .map(|(activity_id, time)| {
-                    let mut entry = activity(&activity_id);
-                    entry.last_heartbeat_at = time.map(at);
-                    (activity_id, entry)
-                })
-                .collect();
-            state
-        })
+            .prop_map(|(activities, notified, declined, pending)| {
+                let mut state = layout_state();
+                state.versioning_info = Some(WorkflowVersioningInfo {
+                    behavior: VersioningBehavior::Pinned,
+                    last_notified_target_version: (notified != 0)
+                        .then_some(VersionTarget::Unversioned),
+                    last_notified_revision: notified,
+                    declined_target_version_upgrade: (declined != 0)
+                        .then_some(VersionTarget::Unversioned),
+                    declined_revision: declined,
+                    ..Default::default()
+                });
+                state
+                    .pending_workflow_task
+                    .as_mut()
+                    .unwrap()
+                    .target_revision_number = pending;
+                state.activities = activities
+                    .into_iter()
+                    .map(|(activity_id, time)| {
+                        let mut entry = activity(&activity_id);
+                        entry.last_heartbeat_at = time.map(at);
+                        (activity_id, entry)
+                    })
+                    .collect();
+                state
+            })
     }
 
     /// One way to make the bytes after a state not a well-formed extension.
@@ -2947,7 +3474,7 @@ mod tests {
         // unchanged
         #[test]
         fn property_without_times_the_bytes_are_unchanged(state in arb_state()) {
-            let state = without_times(state);
+            let state = without_times_or_revisions(state);
             let encoded = encode_workflow_state(&state).expect("encodes");
             prop_assert_eq!(&encoded, &positional_encoding(&state));
             prop_assert_eq!(decode_workflow_state(run_key(), &encoded).expect("decodes"), state);
@@ -2958,7 +3485,7 @@ mod tests {
         #[test]
         fn property_positional_payload_is_unchanged(state in arb_state()) {
             let encoded = encode_workflow_state(&state).expect("encodes");
-            let mut positional = without_times(state);
+            let mut positional = without_times_or_revisions(state);
             positional.outbound = None;
             prop_assert_eq!(positional_decode(&encoded), positional);
         }
@@ -2971,7 +3498,7 @@ mod tests {
             let encoded = encode_workflow_state(&state).expect("encodes");
             prop_assert_eq!(decode_workflow_state(run_key(), &encoded).expect("decodes"), state.clone());
             // A reader without the count sees the state as having recorded none.
-            let mut without_count = without_times(state);
+            let mut without_count = without_times_or_revisions(state);
             without_count.signal_count = 0;
             without_count.outbound = None;
             prop_assert_eq!(positional_decode(&encoded), without_count);
@@ -3002,7 +3529,7 @@ mod tests {
                     .any(|section| section.tag == HISTORY_ADMITTED_UPDATES_SECTION);
             prop_assert_eq!(written, !history.is_empty());
             // A reader without the section sees the run holding none.
-            let mut without = without_times(state);
+            let mut without = without_times_or_revisions(state);
             without.history_admitted_updates.clear();
             without.outbound = None;
             prop_assert_eq!(positional_decode(&encoded), without);
@@ -3033,7 +3560,7 @@ mod tests {
             let mut without = state.clone();
             without.completed_updates.clear();
             without.outbound = None;
-            prop_assert_eq!(positional_decode(&encoded), without_times(without));
+            prop_assert_eq!(positional_decode(&encoded), without_times_or_revisions(without));
         }
 
         // Feature: activity-heartbeat-time, Property 4: Malformed extensions are
@@ -3059,7 +3586,7 @@ mod tests {
             state in arb_state(),
             // Unknown optional sections must survive framing checks.
             unknown in proptest::collection::btree_map(
-                (NEXUS_ATTEMPTS_SECTION + 1)..64,
+                (TARGET_REVISIONS_SECTION + 1)..64,
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),
@@ -3078,13 +3605,18 @@ mod tests {
             if !entries.is_empty() {
                 sections.push(heartbeat_section(&entries));
             }
+            let known = encode_state_extension(&state).unwrap();
+            if !known.is_empty() {
+                sections.extend(decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &known).unwrap()
+                    .into_iter().filter(|section| section.tag == TARGET_REVISIONS_SECTION));
+            }
             sections.extend(unknown.into_iter().map(|(tag, payload)| ExtensionSection {
                 tag,
                 payload,
             }));
             let extension = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
                 .expect("encodes");
-            let bytes = with_extension(&without_times(state.clone()), &extension);
+            let bytes = with_extension(&without_times_or_revisions(state.clone()), &extension);
             prop_assert_eq!(decode_workflow_state(run_key(), &bytes).expect("decodes"), state);
         }
     }

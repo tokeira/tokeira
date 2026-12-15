@@ -514,6 +514,7 @@ impl BasicKernel {
             links,
             priority,
             versioning_info,
+            continued_execution_run_id,
             worker_deployment_name,
             request_id,
             ..
@@ -543,6 +544,7 @@ impl BasicKernel {
             links,
             priority,
             versioning_info,
+            continued_execution_run_id,
             worker_deployment_name,
             request_id,
             ..
@@ -569,7 +571,10 @@ impl BasicKernel {
             task_queue: task_queue.clone(),
             deployment: ctx.deployment,
             build_id: ctx.build_id,
-            versioning_info: versioning_info.clone(),
+            versioning_info: initial_state_versioning(
+                versioning_info.clone(),
+                *continued_execution_run_id,
+            ),
             worker_deployment_name: worker_deployment_name.clone(),
             status: ExecutionStatus::Running,
             transition_seq: TransitionSeq::ZERO,
@@ -712,7 +717,10 @@ impl BasicKernel {
             task_queue: req.task_queue.clone(),
             deployment: req.deployment.clone(),
             build_id: req.build_id.clone(),
-            versioning_info: initial_versioning_info.clone(),
+            versioning_info: initial_state_versioning(
+                initial_versioning_info.clone(),
+                req.continued_execution_run_id,
+            ),
             worker_deployment_name: initial_worker_deployment_name.clone(),
             status: ExecutionStatus::Running,
             transition_seq: TransitionSeq::ZERO,
@@ -2343,6 +2351,7 @@ impl BasicKernel {
                         target_worker_deployment_version_changed: pending
                             .target_worker_deployment_version_changed,
                         target_version_changed_enabled: pending.target_version_changed_enabled,
+                        target_revision_number: pending.target_revision_number,
                         target_deployment_version: pending.target_deployment_version.clone(),
                     },
                 );
@@ -3912,6 +3921,7 @@ impl BasicKernel {
                     target_worker_deployment_version_changed: pending
                         .target_worker_deployment_version_changed,
                     target_version_changed_enabled: pending.target_version_changed_enabled,
+                    target_revision_number: pending.target_revision_number,
                     target_deployment_version: pending.target_deployment_version.clone(),
                 },
             );
@@ -3939,6 +3949,11 @@ impl BasicKernel {
                 builder.state.completed_update_count,
                 req.advice_policy,
             );
+            // The fork can inherit a notification even though the synthetic
+            // start bypasses matching (service/history/ndc/workflow_resetter.go:601-613 @ v1.32.0).
+            let enabled = req.advice_policy.target_version_changed_enabled;
+            let (changed, target_revision_number) =
+                builder.state.apply_start_target(enabled, None, -1);
             let started = builder.emit_at(
                 req.now,
                 HistoryEventKind::WorkflowTaskStarted {
@@ -3950,10 +3965,10 @@ impl BasicKernel {
                     history_size_bytes: advice.history_size_bytes,
                     suggest_continue_as_new: advice.suggest_continue_as_new,
                     suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
-                    target_worker_deployment_version_changed: pending
-                        .target_worker_deployment_version_changed,
-                    target_version_changed_enabled: pending.target_version_changed_enabled,
-                    target_deployment_version: pending.target_deployment_version.clone(),
+                    target_worker_deployment_version_changed: changed,
+                    target_version_changed_enabled: enabled,
+                    target_revision_number,
+                    target_deployment_version: None,
                 },
             );
             let current = builder
@@ -4346,6 +4361,7 @@ impl BasicKernel {
                 .expect("validated pending workflow task must still exist");
             current.started_event_id = None;
             current.started_at = None;
+            current.clear_start_target();
             // A failed attempt starts a fresh scheduling/heartbeat window even
             // when its Scheduled event is suppressed
             // (workflow_task_state_machine.go:357-391 @ v1.31.0).
@@ -4760,6 +4776,7 @@ impl BasicKernel {
                     schedule_to_start_deadline: None,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                     advice: RecordedAdvice::default(),
                     logical_seq: *logical_seq,
@@ -4783,12 +4800,25 @@ impl BasicKernel {
                 suggest_continue_as_new_reasons,
                 target_worker_deployment_version_changed,
                 target_version_changed_enabled,
+                target_revision_number,
                 target_deployment_version,
                 ..
             } => {
+                // A legacy start could notify a different target at revision
+                // zero despite a decline at zero. The recorded flag is
+                // authoritative for that history, even after the rule changed.
+                if *target_worker_deployment_version_changed
+                    && *target_revision_number == 0
+                    && let Some(info) = state.versioning_info.as_mut()
+                    && info.declined_revision == 0
+                    && info.last_notified_target_version.is_none()
+                {
+                    info.declined_target_version_upgrade = None;
+                }
                 let replayed_decision = state.apply_target_version_observation(
                     *target_version_changed_enabled,
                     target_deployment_version.clone(),
+                    *target_revision_number,
                 );
                 debug_assert_eq!(
                     replayed_decision, *target_worker_deployment_version_changed,
@@ -4804,6 +4834,7 @@ impl BasicKernel {
                     target_worker_deployment_version_changed:
                         *target_worker_deployment_version_changed,
                     target_version_changed_enabled: *target_version_changed_enabled,
+                    target_revision_number: *target_revision_number,
                     target_deployment_version: target_deployment_version.clone(),
                     // Rebuild copies the recorded Advice; it never recomputes it
                     // and reads no thresholds (`mutable_state_rebuilder.go:235-239
@@ -4902,6 +4933,7 @@ impl BasicKernel {
                         schedule_to_start_deadline: None,
                         target_worker_deployment_version_changed: false,
                         target_version_changed_enabled: false,
+                        target_revision_number: 0,
                         target_deployment_version: None,
                         logical_seq: *logical_seq,
                         scheduled_event_id: *scheduled_event_id,
@@ -4953,6 +4985,7 @@ impl BasicKernel {
                     schedule_to_start_deadline: None,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                     logical_seq: *logical_seq,
                     scheduled_event_id: *scheduled_event_id,
@@ -5539,10 +5572,33 @@ fn combined_initial_versioning_info(
     let mut info = inherited.unwrap_or_default();
     if let Some(versioning_override) = versioning_override {
         // The runtime has already checked cross-task-queue membership. The
-        // explicit start override remains the highest-precedence input, while
-        // the inherited source/revision and decline remain durable lineage
-        // (`mutable_state_impl.go:2485-2630 @ v1.31.0`).
+        // explicit override takes precedence without replacing the inherited
+        // fields on the started event (service/history/historybuilder/event_factory.go:80-86 @ v1.32.0).
         info.versioning_override = Some(versioning_override);
+    }
+    Some(info)
+}
+
+// Both retry and cron publish the original decline, but only a continued
+// execution with an inherited pin may suppress future notifications. Apply
+// the same gate during replay so repinning cannot revive an old decline.
+// service/history/workflow/retry.go:215-243,298-301 and
+// service/history/workflow/mutable_state_impl.go:3148-3161 @ v1.32.0
+fn initial_state_versioning(
+    info: Option<WorkflowVersioningInfo>,
+    continued_execution_run_id: Option<RunId>,
+) -> Option<WorkflowVersioningInfo> {
+    let mut info = info?;
+    if info.declined_target_version_upgrade.is_some()
+        && (continued_execution_run_id.is_none()
+            || info.behavior != VersioningBehavior::Pinned
+            || info.deployment_version.is_none())
+    {
+        info.declined_target_version_upgrade = None;
+        info.declined_revision = 0;
+        if info == WorkflowVersioningInfo::default() {
+            return None;
+        }
     }
     Some(info)
 }
@@ -8825,6 +8881,7 @@ impl TransitionBuilder {
                 target_worker_deployment_version_changed: pending
                     .target_worker_deployment_version_changed,
                 target_version_changed_enabled: pending.target_version_changed_enabled,
+                target_revision_number: pending.target_revision_number,
                 target_deployment_version: pending.target_deployment_version.clone(),
             },
         );
@@ -8980,9 +9037,7 @@ impl TransitionBuilder {
         };
         self.state.wft_stamp = self.state.wft_stamp.saturating_add(1);
         pending.logical_seq = logical_seq;
-        pending.target_worker_deployment_version_changed = false;
-        pending.target_version_changed_enabled = false;
-        pending.target_deployment_version = None;
+        pending.clear_start_target();
         self.state.pending_workflow_task = Some(pending);
         self.dispatch_ops.push(DispatchOp::EnqueueWorkflowTask {
             queue: QueueKey {
@@ -9162,6 +9217,7 @@ impl TransitionBuilder {
             schedule_to_start_deadline,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             // Cleared at schedule so the next start recomputes it
             // (workflow_task_state_machine.go:98-99, 158-159 @ v1.31.0).
@@ -9213,10 +9269,12 @@ impl TransitionBuilder {
 
         let target_version_changed_enabled = req.target_version_changed_enabled;
         let target_deployment_version = req.target_deployment_version.clone();
-        let target_worker_deployment_version_changed = self.state.apply_target_version_observation(
-            target_version_changed_enabled,
-            target_deployment_version.clone(),
-        );
+        let (target_worker_deployment_version_changed, target_revision_number) =
+            self.state.apply_start_target(
+                target_version_changed_enabled,
+                target_deployment_version.clone(),
+                req.target_revision_number,
+            );
         let attempt = pending.attempt.max(1);
         // The count operand is the id the next event would receive at this
         // moment (`GetNextEventID()`, workflow_task_state_machine.go:1452 @
@@ -9272,6 +9330,7 @@ impl TransitionBuilder {
                 suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
                 target_worker_deployment_version_changed,
                 target_version_changed_enabled,
+                target_revision_number,
                 target_deployment_version: target_deployment_version.clone(),
             });
             (scheduled, started)
@@ -9287,6 +9346,7 @@ impl TransitionBuilder {
                 suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
                 target_worker_deployment_version_changed,
                 target_version_changed_enabled,
+                target_revision_number,
                 target_deployment_version: target_deployment_version.clone(),
             });
             (pending.scheduled_event_id, started)
@@ -9303,6 +9363,7 @@ impl TransitionBuilder {
         current.attempt = self.state.workflow_task_attempt;
         current.target_worker_deployment_version_changed = target_worker_deployment_version_changed;
         current.target_version_changed_enabled = target_version_changed_enabled;
+        current.target_revision_number = target_revision_number;
         current.target_deployment_version = target_deployment_version;
         // Recorded so a suppressed start's later materialization or synthesis
         // carries exactly this decision (Requirement 2.6).
@@ -9402,6 +9463,7 @@ impl TransitionBuilder {
                         target_worker_deployment_version_changed: pending
                             .target_worker_deployment_version_changed,
                         target_version_changed_enabled: pending.target_version_changed_enabled,
+                        target_revision_number: pending.target_revision_number,
                         target_deployment_version: pending.target_deployment_version.clone(),
                     },
                 );
@@ -9727,7 +9789,10 @@ impl TransitionBuilder {
             deployment_transition_revision_number: None,
             polled_task_queue: queue.task_queue,
             now: self.now,
-            target_version_changed_enabled: false,
+            // Inline delivery has no matching answer, but a previous
+            // notification may still be outstanding (service/history/api/respondworkflowtaskcompleted/api.go:624-635,751-762 @ v1.32.0).
+            target_version_changed_enabled: inline.advice_policy.target_version_changed_enabled,
+            target_revision_number: -1,
             // Inline starts take their legacy build from the completing
             // worker's versioned stamp (service/history/api/respondworkflowtaskcompleted/api.go:744-762 @ v1.32.0).
             target_deployment_version: worker_version
@@ -9783,6 +9848,10 @@ impl TransitionBuilder {
                 deployment_name: String::new(),
                 build_id: id.0.clone(),
             });
+        // An eager first task bypasses matching (service/history/api/create_workflow_util.go:107-118 @ v1.32.0).
+        let enabled = advice_policy.target_version_changed_enabled;
+        let (changed, target_revision_number) =
+            self.state.apply_start_target(enabled, target.clone(), -1);
         let started_event_id = self.emit(HistoryEventKind::WorkflowTaskStarted {
             logical_seq: pending.logical_seq,
             scheduled_event_id: pending.scheduled_event_id,
@@ -9792,8 +9861,9 @@ impl TransitionBuilder {
             history_size_bytes: advice.history_size_bytes,
             suggest_continue_as_new: advice.suggest_continue_as_new,
             suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
-            target_worker_deployment_version_changed: false,
-            target_version_changed_enabled: false,
+            target_worker_deployment_version_changed: changed,
+            target_version_changed_enabled: enabled,
+            target_revision_number,
             target_deployment_version: target.clone(),
         });
         let current = self
@@ -9804,6 +9874,9 @@ impl TransitionBuilder {
         current.started_event_id = Some(started_event_id);
         current.started_at = Some(self.now);
         current.attempt = attempt;
+        current.target_worker_deployment_version_changed = changed;
+        current.target_version_changed_enabled = enabled;
+        current.target_revision_number = target_revision_number;
         current.target_deployment_version = target;
         current.advice = advice;
     }

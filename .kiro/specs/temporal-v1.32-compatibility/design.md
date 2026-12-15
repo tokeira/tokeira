@@ -519,9 +519,11 @@ it owns; this spec only records the citations (Target State).
 
 ## Stored history across the delta specs
 
-Three delta specs change what a run's stored history holds. `v132-nexus` adds an event
-kind. `v132-worker-deployments` adds the child workflow's `versioning_override` to the
-existing start-child initiated event. `v132-gated-surfaces` adds event-group markers and
+Three delta specs change what a run's stored history holds. `v132-nexus` records a
+Nexus cancellation failure. `v132-worker-deployments` adds the child workflow's
+`versioning_override`, the workflow task start's routing revision and the notification
+and decline revisions on execution start and continue-as-new.
+`v132-gated-surfaces` adds event-group markers and
 command `user_metadata` to every event a command records. History batches are postcard,
 which is positional, read through a versioned envelope
 (`crates/tokeira-storage/src/codec.rs:1-45, 106-113, 694-704`). Every delta spec that
@@ -541,13 +543,11 @@ changes stored history follows these four rules, so the campaign has one mechani
    version, adds its field to the same version and extends its fixtures. Once a release
    has shipped it, the next field introduces another version, with its own frozen
    decoder.
-3. **The new version is written only for a batch that needs it**: a batch in which some
-   event holds a value the current layout cannot express, such as a marker, command user
-   metadata, or a child override. Every other batch is written in the current layout
-   under the current magic, and the reader accepts both. So a run that uses none of the
-   new fields stays readable by the previous release, and its History Size does not
-   change. Example: a workflow whose SDK never sends markers or a child override writes
-   exactly the bytes it writes today.
+3. **The new version is written only for a batch that needs it.** TKH3 carries
+   event-group markers, command user metadata, Nexus cancellation failures, child
+   overrides and nonzero routing revisions. The frozen decoder reads TKHB and TKH2.
+   Every batch that needs none of these fields keeps its TKH2 bytes and History Size. For example, a task start at revision zero fits TKH2 on its own.
+   A child override in the same batch selects TKH3 for both events.
 4. **Rollback.** Each spec states which runs a rollback to the previous release can no
    longer read, and the release note says so. The previous release refuses a batch under
    the new magic with `BlobFormatError`, and fails on a batch holding an appended variant

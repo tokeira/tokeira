@@ -1024,40 +1024,55 @@ pub enum NexusWorkerResult {
     Cancel(tokeira_kernel::NexusCancellationAttemptOutcome),
 }
 
-// Allow the error one quarter of a service message, leaving room for the
-// namespace, workflow ID and operation ID alongside it. A handler can
-// otherwise supply a whole failure's worth of text for each pending stop.
-const STOP_ERROR_BYTES: usize = crate::MAX_SERVICE_ERROR_MESSAGE_BYTES / 4;
+/// Reserve the rest of the service message for the namespace, workflow ID
+/// and operation ID. A handler can otherwise supply a whole failure's worth
+/// of text for each pending stop.
+pub(crate) const STOP_ERROR_BYTES: usize = crate::MAX_SERVICE_ERROR_MESSAGE_BYTES / 4;
+
+/// The marker counts toward [`STOP_ERROR_BYTES`] so the marked text fits on retry.
+pub(crate) const STOP_ERROR_MARKER: &str = "... <truncated>";
 
 /// Format the error chain for a Nexus delivery stop. Both worker and HTTP
 /// replies use this bound so a retry retains only the marked UTF-8 prefix.
+/// Applying this function to its own output leaves it unchanged. The edge
+/// formats worker errors before the runtime bounds them again for retries.
 /// Temporal logs the full error (service/history/queues/executable.go:614-620 @ v1.32.0).
 pub fn nexus_conversion_diagnostic(error: &dyn fmt::Display) -> String {
-    struct Diagnostic(String);
+    #[derive(Default)]
+    struct Diagnostic {
+        text: String,
+        truncated: bool,
+    }
 
     impl fmt::Write for Diagnostic {
         fn write_str(&mut self, text: &str) -> fmt::Result {
-            let remaining = STOP_ERROR_BYTES - self.0.len();
+            if self.truncated {
+                return Err(fmt::Error);
+            }
+            let remaining = STOP_ERROR_BYTES - self.text.len();
             if text.len() > remaining {
-                self.0
+                self.truncated = true;
+                self.text
                     .push_str(&text[..text.floor_char_boundary(remaining)]);
                 return Err(fmt::Error);
             }
-            self.0.push_str(text);
+            self.text.push_str(text);
             Ok(())
         }
     }
 
-    let mut diagnostic = Diagnostic(String::new());
-    if write!(diagnostic, "{error:#}").is_err() {
-        const MARKER: &str = "... <truncated>";
+    let mut diagnostic = Diagnostic::default();
+    // A Display implementation can swallow the writer's error or return
+    // its own. Only the writer knows whether any text exceeded the bound.
+    let _ = write!(diagnostic, "{error:#}");
+    if diagnostic.truncated {
         let end = diagnostic
-            .0
-            .floor_char_boundary(STOP_ERROR_BYTES - MARKER.len());
-        diagnostic.0.truncate(end);
-        diagnostic.0.push_str(MARKER);
+            .text
+            .floor_char_boundary(STOP_ERROR_BYTES - STOP_ERROR_MARKER.len());
+        diagnostic.text.truncate(end);
+        diagnostic.text.push_str(STOP_ERROR_MARKER);
     }
-    diagnostic.0
+    diagnostic.text
 }
 
 /// An opaque, versioned JSON token for an asynchronous completion. The
@@ -3777,10 +3792,34 @@ mod tests {
         let long = anyhow!("{exact}界").context("invalid");
         let text = nexus_conversion_diagnostic(&long);
         assert!(text.len() <= STOP_ERROR_BYTES);
-        let prefix = text.strip_suffix("... <truncated>").unwrap();
+        let prefix = text.strip_suffix(STOP_ERROR_MARKER).unwrap();
         assert!(prefix.starts_with("invalid: é"));
         assert!(format!("{long:#}").starts_with(prefix));
         assert!(text.len() >= STOP_ERROR_BYTES - 1);
+        assert_eq!(nexus_conversion_diagnostic(&text), text);
+    }
+
+    #[test]
+    fn nexus_conversion_diagnostic_marks_overflow_even_if_display_ignores_it() {
+        let long = "x".repeat(STOP_ERROR_BYTES + 1);
+        let error = fmt::from_fn(|f| {
+            let _ = f.write_str(&long);
+            Ok(())
+        });
+        let prefix = &long[..STOP_ERROR_BYTES - STOP_ERROR_MARKER.len()];
+        assert_eq!(
+            nexus_conversion_diagnostic(&error),
+            format!("{prefix}{STOP_ERROR_MARKER}")
+        );
+    }
+
+    #[test]
+    fn nexus_conversion_diagnostic_leaves_a_display_error_unmarked() {
+        let error = fmt::from_fn(|f| {
+            f.write_str("invalid reply")?;
+            Err(fmt::Error)
+        });
+        assert_eq!(nexus_conversion_diagnostic(&error), "invalid reply");
     }
 
     #[derive(Debug, Serialize, Deserialize, PartialEq)]

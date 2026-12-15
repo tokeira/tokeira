@@ -119,6 +119,8 @@ struct ConversionRetry {
     // At the limit only the stop write may retry, even if the diagnostic
     // is absent. Neither reply holds nor delivery depend on retaining text.
     failures: u32,
+    // Keep the bounded diagnostic so a retried stop write can still log
+    // the cause after the original reply has been dropped.
     stop_error: Option<Arc<str>>,
     due: Option<Instant>,
     after: PageStart,
@@ -215,9 +217,9 @@ impl Attempt {
         })
     }
 
-    /// Once the counter reaches the limit, even a failed fenced write
-    /// may retry only the stop. Reusing the ordinary cooldown for that
-    /// write avoids hot looping if storage is unavailable.
+    /// A pending stop returns the failure count even if the diagnostic
+    /// is absent. Only the stop write can retry, using the ordinary
+    /// cooldown to avoid hot looping if storage is unavailable.
     pub(crate) fn nexus_stop(&self) -> Option<(u32, Option<Arc<str>>)> {
         let retry = self.nexus_retry.as_ref()?;
         let retries = retry.retries.upgrade()?;

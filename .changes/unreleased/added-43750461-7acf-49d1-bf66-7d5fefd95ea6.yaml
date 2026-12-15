@@ -1,5 +1,5 @@
 kind: added
-body: When repeated conversion failures stop a Nexus delivery, an error log identifies the run and operation. A counter tracks stops by namespace and method.
+body: When conversion failures stop a Nexus delivery, the error log lists the run, operation and up to 1,000 bytes of the last error. A counter tracks stops by namespace and method.
 time: 2026-12-15T21:43:22+00:00
 custom:
     Slice: 43750461-7acf-49d1-bf66-7d5fefd95ea6

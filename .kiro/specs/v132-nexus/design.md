@@ -1265,6 +1265,26 @@ The existing history events carry the resulting links and event time.
 Baseline: `../temporal-v1.32-compatibility/reference/outcomes-v1.32.0.json`. Causes
 marked *replay* are recorded by the replay task before their fix lands.
 
+The baseline records failures for all 69 entries in `TestNexusStandaloneTestSuite`
+and all 16 in `TestNexusWorkflowUpdateTestSuite`. These totals include the
+suites and parent tests. The fork's skip registry leaves
+[two standalone cases and six update cases](requirements.md#cases-that-run-with-the-gates-off)
+to run with the gates off. The checkpoint corpus runs confirm all eight
+expected passes.
+
+List and count check the namespace before the standalone gate
+(`common/rpc/interceptor/namespace_validator.go:202-217,315-320 @ v1.32.0`).
+Five update cases share a handler that checks the response link and can
+return the outcome directly without a registered callback
+(`tests/nexus_workflow_update_test.go:112-143` and
+`service/history/api/updateworkflow/api.go:282-312 @ v1.32.0`).
+When the acceptance event includes the request, it carries the caller's
+request ID and callbacks
+(`service/history/workflow/update/update.go:635-647` and
+`service/history/historybuilder/event_factory.go:432-447 @ v1.32.0`).
+The [update contract](../v132-lifecycle-fidelity/requirements.md) covers
+the response link and the accepted request in Requirements 4 and 20.
+
 | Suite / leaf | Baseline | Cause | Requirement |
 |---|---|---|---|
 | `TestCallbacksSuite{HSM,CHASM}/TestWorkflowCallbacks_InvalidArgument/{url_not_configured,https_required}` | fail | rules under the old key | 1.1 |
@@ -1284,8 +1304,16 @@ marked *replay* are recorded by the replay task before their fix lands.
 | `…/TestNexusOperationAsyncStandaloneActivityCompletionBeforeStart` | HSM skipped, no CHASM result in the replay | The completion path drops the activity link before synthesizing the start (`tests/nexus_workflow_test.go:824-892 @ v1.32.0`) | 12.2 |
 | `…/TestNexusOperationAsyncFailure` | fail in both modes | The handler posts to an empty callback URL. An external failure also needs Nexus JSON decoding | 11.1, 11.3 |
 | `…/TestNexusOperationAsyncCompletionAfterReset` | fail in both modes | The handler posts to an empty callback URL. The original token identifies the run closed by reset | 11.1, 11.3 |
-| `TestNexusStandaloneTestSuite` except list and count `NamespaceNotFound` | 69 fail | operations or validation behind Standalone_Gate | 10.2 |
-| Nine `TestNexusWorkflowUpdateTestSuite` methods and `TestUpdateSameRequestIDDeduplicatesCallbacks` | fail | require registered callbacks for delivery or describe | 10.2 |
+| `TestNexusStandaloneTestSuite/TestListStandaloneNexusOperation/NamespaceNotFound` | fail | List returns `UNIMPLEMENTED` before looking up the namespace | 7.1, 10.2, 10.3 |
+| `…/TestCountStandaloneNexusOperation/NamespaceNotFound` | fail | Count returns `UNIMPLEMENTED` before looking up the namespace | 7.1, 10.2, 10.3 |
+| Other `TestNexusStandaloneTestSuite` leaves | fail | Require an operation or validation behind Standalone_Gate | 10.2 |
+| `TestNexusWorkflowUpdateTestSuite/TestWorkflowUpdateAsyncNexusOperation` | fail | The update response lacks the acceptance link and the accepted request omits the callbacks | 10.2, 10.3 |
+| `…/TestWorkflowUpdateCallbackAfterResetCompletedUpdate` | fail | The missing acceptance link prevents the handler from returning the completed result after reset | 10.2, 10.3 |
+| `…/TestWorkflowUpdateSyncReturnForCompletedWorkflow` | fail | The missing acceptance link prevents the handler from returning the result after workflow completion | 10.2, 10.3 |
+| `…/TestWorkflowUpdateCallbackOnFailedUpdate` | fail | The missing response link prevents the handler from returning the update failure | 10.2, 10.3 |
+| `…/TestWorkflowUpdateCallbackOnRejectedUpdate` | fail | The response lacks the workflow link with reason `Update rejected` | 10.2, 10.3 |
+| `…/TestWorkflowUpdateRequestIDInAcceptedEvent` | fail | The accepted request omits the caller's request ID | 10.2, 10.3 |
+| Other nine `TestNexusWorkflowUpdateTestSuite` methods and `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks` | fail | Require registered callbacks for delivery or describe | 10.2 |
 
 ## Correctness Properties
 

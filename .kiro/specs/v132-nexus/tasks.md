@@ -220,8 +220,9 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     because it counts registered callbacks.
     - _Requirements: 10.2_
     - DONE. The 40 names in the fork's `tests/testcore/tokeira_conformance_skip.go`
-      match its audit for these cases. The [eight cases that run with the gates off](requirements.md#cases-that-run-with-the-gates-off)
-      include both list and count `NamespaceNotFound` cases and six update methods.
+      match its audit for these cases. The checkpoint corpus runs confirm
+      the [eight expected passes with the gates off](requirements.md#cases-that-run-with-the-gates-off).
+      The replay signatures give the cause of each baseline failure.
   - [ ] 4.2 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM`,
     `TestNexusWorkflowTestSuiteHSM`, `TestNexusWorkflowTestSuiteCHASM`,
     `TestNexusEndpointsCommonSuite`, `TestNexusEndpointsMatchingSuite`,
@@ -320,7 +321,9 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 15.8, 15.9_
     - DONE. Tests check the error and counter on start and cancel, a
       failed write followed by a successful retry, the count through
-      recovery and the allowance after short and empty reads.
+      recovery and the allowance after short and empty reads. The bounded
+      error keeps its text on a second formatting pass. Only overflow
+      adds the truncation marker.
 
 ## Task Dependency Graph
 

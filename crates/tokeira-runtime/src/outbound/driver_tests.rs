@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::{
+    nexus::{STOP_ERROR_BYTES, STOP_ERROR_MARKER},
     runtime::repair_tests::{OutboundRead, Repo},
     test_clock::TestClock,
 };
@@ -1742,7 +1743,7 @@ async fn lease_renewal_retries_an_interrupted_stop_write() {
         .get_mut(&key)
         .unwrap()
         .failures = MAX_CONVERSION_FAILURES - 1;
-    let prefix = "x".repeat(1_000 - "... <truncated>".len() - 1);
+    let prefix = "x".repeat(STOP_ERROR_BYTES - STOP_ERROR_MARKER.len() - 1);
     delivery.attempt.retry_nexus_conversion(
         &tokeira_types::RandomIdentities,
         &format!("{prefix}界 followed by more handler text"),
@@ -1764,7 +1765,7 @@ async fn lease_renewal_retries_an_interrupted_stop_write() {
         retry.attempt.nexus_stop(),
         Some((
             MAX_CONVERSION_FAILURES,
-            Some(format!("{prefix}... <truncated>").into())
+            Some(format!("{prefix}{STOP_ERROR_MARKER}").into())
         ))
     );
     pass.nexus[&stream]

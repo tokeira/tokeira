@@ -1760,9 +1760,11 @@ async fn run_activation_with_cache<K, R, P, C>(
                             // The invocation's completed attempts stay unchanged
                             // while history retries conversion of the reply.
                             let (unexpected_error_attempts, error) = nexus_stop.unzip();
-                            // If storage commits but returns an error, the retry
-                            // finds the delivery already stopped. That loses the
-                            // log and count, but cannot double-count a stop.
+                            // If storage commits but returns an error, the log
+                            // and count can be lost. The delivery_stopped guard
+                            // in apply_nexus_delivery_stopped rejects a second
+                            // stop, preventing a double count
+                            // (crates/tokeira-kernel/src/kernel.rs:3268-3278).
                             tracing::error!(
                                 namespace,
                                 namespace_id = %new_state.namespace_id.0,

@@ -626,7 +626,7 @@ with each skip cited, so that the Ledger shows exactly what Tokeira answers.
 1. THE HSM and CHASM modes of a suite SHALL get the same answers from Tokeira, which
    has one implementation of callbacks and Nexus operations; a mode switch SHALL change
    nothing observable.
-2. THE corpus SHALL run [eight cases with the gates off](#cases-that-run-with-the-gates-off).
+2. THE corpus SHALL pass [eight cases with the gates off](#cases-that-run-with-the-gates-off).
    THE fork SHALL record the following Registry_Skips in `tests/testcore/tokeira_conformance_skip.go`.
    - In `TestNexusWorkflowTestSuiteHSM`, the three `CrossTree` methods check
      internal tree placement on cancellation or reset. The `AfterFrameworkFlip`
@@ -1113,14 +1113,14 @@ handler again.
 9. WHEN storage confirms a newly committed stop, THE runtime SHALL log one
    error with the namespace, workflow ID, run ID, operation ID, start or cancel,
    completed attempt count, conversion failure count and last conversion error
-   if available. THE runtime SHALL
-   keep and log at most 1,000 bytes of that error, ending a shortened value
-   at a UTF-8 character boundary with `... <truncated>` inside the limit. The message SHALL
-   explain that the operation stays pending until it completes, times out
-   or is canceled, or the run is reset. THE runtime SHALL count one stop by
-   namespace and method only. For example, if the first write fails and the
-   retry commits, only the retry produces the error log and increments the
-   counter. Temporal logs and counts the terminal task failure when the
+   if available. THE runtime SHALL keep and log at most 1,000 bytes of that
+   error, ending a shortened value at a UTF-8 character boundary with
+   `... <truncated>` inside the limit. The message SHALL explain that the
+   operation stays pending until it completes, times out or is canceled,
+   or the run is reset. THE runtime SHALL count one stop by namespace and
+   method only. For example, if the first write fails and the retry commits,
+   only the retry produces the error log and increments the counter.
+   Temporal logs and counts the terminal task failure when the
    unexpected error count reaches the limit
    (`service/history/queues/executable.go:229-234,574-582,614-620` and
    `service/history/tasks/utils.go:31-39 @ v1.32.0`).

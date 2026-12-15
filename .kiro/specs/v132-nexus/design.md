@@ -804,6 +804,16 @@ A malformed typed response records a retryable `CallError` attempt. For
 example, the client rejects a numeric handler type or an array of operation
 error details even inside a worker's legacy cause. A handler response
 prefixes the diagnostic with `failed to convert Failure to error: `.
+The first mistyped handler field in document order determines the diagnostic.
+For example, `{"type":"a","RetryableOverride":1,"type":2}` names
+`retryableOverride`, and `{"type":1,"type":"x"}` names `type`. The runtime
+reads each top-level member of the original details, decodes escaped names
+and matches them without regard to case. A map alone would lose repeated
+members. Each valid value replaces the preceding value. A JSON null clears
+the optional retry override and leaves a string unchanged
+(`common/nexus/nexusrpc/failure_converter.go:27-39,137-148 @ v1.32.0` and
+`encoding/json/decode.go:248-252,666-703,737-738,767-770,897-908` in Go 1.26.8).
+
 Invalid JSON in a worker's top-level legacy details returns `INVALID_ARGUMENT`
 before matching consumes the task. Invalid nested JSON prevents the
 frontend from writing the response and gives the client a retryable
@@ -816,6 +826,21 @@ frontend from writing the response and gives the client a retryable
 `common/nexus/nexusrpc/client.go:98-133,346-355` and
 `components/nexusoperations/executors.go:561-576,861-868,1062-1089 @ v1.32.0`).
 
+**Decision on JSON limits.** Tokeira keeps the JSON decoder's finite number
+range and recursion limit of 128. For example, a handler detail containing
+`1e400` or 129 nested arrays fails decoding. Using the same decoder for
+admission and conversion prevents rounding an out-of-range number to a
+different value and bounds stack use when parsing and dropping untrusted
+trees. Temporal can preserve these values as raw JSON. Go checks the number
+syntax and permits up to 10,000 levels of nesting. It skips unknown fields
+without converting their numbers (`common/nexus/nexusrpc/client.go:89-95`,
+`common/nexus/nexusrpc/failure_converter.go:134-142 @ v1.32.0` and
+`encoding/json/stream.go:261-278`, `encoding/json/scanner.go:148,179-185,466-494`,
+`encoding/json/decode.go:363-399` in Go 1.26.8). Tokeira treats these values
+as undecodable JSON. Top-level legacy worker details fail admission, nested
+worker details give `INTERNAL`, a handler response falls back to the HTTP
+status and a callback receives HTTP 400.
+
 History conversion errors leave the operation pending without recording an
 attempt. For example, an unknown field in a handler's encoded payload or
 its external payload details fails history conversion. A Temporal failure's
@@ -825,13 +850,15 @@ and `components/nexusoperations/completion.go:61-73 @ v1.32.0`).
 The frontend checks the callback's SDK error before history lookup.
 The lane checks the running state, operation, scheduled event and request
 identity before converting the failure. For example, invalid encoded
-attributes receive HTTP 404 on a stale operation and HTTP 400 with
-`BAD_REQUEST` and message `bad request` on a live match. A worker whose
+attributes receive HTTP 404 after completion or on a closed run without
+a matching reset, and HTTP 400 with `BAD_REQUEST` and message `bad request`
+on a live match. A worker whose
 reply matching has accepted receives success even if conversion fails
 (`common/nexus/nexusrpc/completion.go:257-291`,
 `service/frontend/nexus_completion_http_handler.go:236-249,336-351`,
-`components/nexusoperations/completion.go:61-73,199-222,238-247`,
-`common/nexus/failure.go:338-348`, `common/nexus/nexusrpc/server.go:137-139`
+`components/nexusoperations/completion.go:61-73,199-247`,
+`service/history/hsm/tree.go:495-511`, `service/history/consts/const.go:51`,
+`common/nexus/failure.go:338-348,391-398`, `common/nexus/nexusrpc/server.go:137-149`
 and `service/matching/matching_engine.go:2803-2826 @ v1.32.0`).
 
 History retries the same start or cancellation task after a conversion
@@ -851,11 +878,33 @@ example, the first delayed retry waits about 2.075 to 2.594 seconds
 Temporal sends the task to its dead-letter queue with stock settings
 (`service/history/queues/executable.go:367-384,574-581,613-623` and
 `common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`). Tokeira stops
-sending that task while the driver retains its retry entry. The driver
-keeps this count in its bounded retry cache because a delivery failure
-does not change workflow history. Losing the entry or changing owners
-allows rediscovery to start the count again. A timeout or a valid callback
-can still resolve the operation.
+sending that task for the rest of the acquisition. The count belongs to
+the delivery task because a conversion error leaves workflow history
+unchanged. A new acquisition starts a fresh count and respects the ordinary
+delivery delay. A timeout or valid callback can still resolve the operation.
+
+Parked operations and unanswered workers cannot block new deliveries.
+For example, after 5,000 starts in one namespace reach the limit, a start
+in another namespace can dispatch as soon as discovery reaches it. Each
+acquisition keeps one entry per discovered pending Nexus start or cancellation,
+keyed by operation, request and attempt. It holds the failure count, retry
+time and worker reply hold. The deadline index has at most one timer per
+entry and no timers for parked tasks. A worker can install a hold after
+dispatch returns, so its route refers to the same entry until the operation
+leaves discovery or ownership changes. A complete scan that misses an
+incarnation retires its entry. A partial scan, failed read or read for a
+single deadline cannot establish absence. This bounds memory by the durable
+pending operations observed since the last complete scan, including those
+awaiting confirmation of removal.
+
+The ordinary cooldown table and its eviction index each hold at most 4,096
+entries across all outbound deliveries. Every completion records its delay.
+When the table is full the driver evicts the settled entry with the earliest
+deadline, or the earliest retry if all entries are failures. A delivery in
+progress carries its failure count within the existing admission limit.
+For example, a failed delivery waits two seconds even if the table is full
+when it finishes. Repeated failures double the delay up to 64 seconds.
+Cooldown capacity never decides whether a new operation may dispatch.
 
 **Decision on depth.** Tokeira allows 90 failures plus a root handler
 so the entire workflow task can be decoded. For example, 45 Nexus failures
@@ -905,6 +954,14 @@ commit. It emits no cancellation failure event
 `components/nexusoperations/executors.go:308-315,529-576,858-895,962-1021,1050-1089`,
 `components/nexusoperations/statemachine.go:276-288,626-638` and
 `components/nexusoperations/config.go:122-132,189-196 @ v1.32.0`).
+
+A completed worker response acknowledges a cancellation request. For example,
+a start response to a cancel task completes the request once and leaves the
+operation pending. Matching distinguishes the response from a failure or a
+timeout. The cancel handler accepts the response without inspecting its
+variant (`service/matching/matching_engine.go:2710-2717`,
+`service/frontend/nexus_handler.go:702-709` and
+`components/nexusoperations/executors.go:897-916 @ v1.32.0`).
 
 Worker dispatch uses the disposable delivery deadline. Matching reserves one
 second of the call budget for the reply. A ten-second call leaves at most

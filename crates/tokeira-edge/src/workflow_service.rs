@@ -38,10 +38,7 @@ use tokeira_kernel::{
 use tokeira_proto::{
     conversions::ProtoConversionError,
     enums::TaskQueueType,
-    public::temporal::api::{
-        nexus::v1::response::Variant as NexusResponseVariant,
-        rules::v1::{WorkflowRule, WorkflowRuleSpec},
-    },
+    public::temporal::api::rules::v1::{WorkflowRule, WorkflowRuleSpec},
 };
 use tokeira_runtime::{
     ActivityTokenResolutionError, AdmittedUpdateRequest, BatchActivityOptionsPatch, BatchError,
@@ -3303,25 +3300,17 @@ impl WorkflowService {
                 let (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority) =
                     route;
 
-                let tags = crate::translate::nexus::nexus_completed_outbound_tags(&response);
                 if task_kind == NexusWorkflowTaskKind::CancelOperation {
-                    if !matches!(
-                        response.variant.as_ref(),
-                        Some(NexusResponseVariant::CancelOperation(_))
-                    ) {
-                        return Err(EdgeError::BadRequest(
-                            "cancel operation task requires a cancel operation response"
-                                .to_string(),
-                        ));
-                    }
-                    if let Some(tags) = tags {
-                        tokeira_runtime::metrics::record_nexus_outbound_request(
-                            &req.namespace,
-                            tags.method,
-                            tags.failure_source,
-                            &tags.outcome,
-                        );
-                    }
+                    // Matching distinguishes a response from a failure or timeout.
+                    // Cancel succeeds for any response, even one carrying a start
+                    // variant (service/matching/matching_engine.go:2710-2717 and
+                    // service/frontend/nexus_handler.go:702-709 @ v1.32.0).
+                    tokeira_runtime::metrics::record_nexus_outbound_request(
+                        &req.namespace,
+                        "CancelOperation",
+                        crate::translate::nexus::FAILURE_SOURCE_UNKNOWN,
+                        "successful",
+                    );
                     let pending =
                         match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
                             LoadedRun::Existing(state) => {
@@ -3399,6 +3388,7 @@ impl WorkflowService {
                 // components/nexusoperations/executors.go:561-576 @ v1.32.0).
                 // A cancel acknowledgement on a start delivery also has
                 // no start variant (service/frontend/nexus_handler.go:488-490,560-564 @ v1.32.0).
+                let tags = crate::translate::nexus::nexus_completed_outbound_tags(&response);
                 let converted =
                     crate::translate::nexus::proto_response_to_resolution(response, &op_ctx)
                         .and_then(|resolution| {
@@ -16027,7 +16017,7 @@ mod tests {
         }
     }
 
-    async fn terminate_run(
+    pub(super) async fn terminate_run(
         runtime: &TokeiraRuntime<InMemoryStore>,
         execution: &ExecutionRef,
     ) -> Result<()> {

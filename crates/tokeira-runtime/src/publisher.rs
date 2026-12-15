@@ -1147,7 +1147,7 @@ fn http_failure_node(
         failure.failure_info = Some(
             failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
                 failure_proto::NexusHandlerFailureInfo {
-                    r#type: error_type.to_owned(),
+                    r#type: error_type,
                     retry_behavior: match retry_override {
                         Some(true) => NexusHandlerErrorRetryBehavior::Retryable as i32,
                         Some(false) => NexusHandlerErrorRetryBehavior::NonRetryable as i32,

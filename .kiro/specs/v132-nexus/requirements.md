@@ -651,8 +651,10 @@ complete a pending operation even when its caller has been reset.
    error, THEN THE frontend SHALL return HTTP 400 before history lookup.
    IF the operation is missing or the request does not match, THEN THE frontend
    SHALL return HTTP 404 before history converts the cause. For example, invalid
-   encoded attributes give HTTP 404 for a completed operation and HTTP 400 for
-   its pending counterpart.
+   encoded attributes give HTTP 404 for a completed operation or a closed run
+   without a matching reset, and HTTP 400 for a pending operation on an open run
+   (`service/history/hsm/tree.go:495-511`, `service/history/consts/const.go:51`
+   and `components/nexusoperations/completion.go:199-247 @ v1.32.0`).
    WHEN a canceled completion supplies a failure, THE caller SHALL receive
    the cancellation message, stack and cause inside the operation failure
    (`common/nexus/nexusrpc/completion.go:256-291`, `common/nexus/failure.go:192-287`,
@@ -974,7 +976,13 @@ that retries cannot give a handler more time than the operation has left.
     `nexus/api.go:15-26` in Nexus SDK Go v0.6.0).
 25. IF the client cannot decode a typed handler or operation error, THEN THE
     engine SHALL record a retryable `CallError` attempt, including for a worker
-    reply. For example, a nested handler type of `1` fails the call.
+    reply. THE client SHALL check each occurrence of `type` and
+    `retryableOverride` in document order, ignoring case, and name the first
+    mistyped field in the diagnostic. For example, `{"Type":1,"type":"x"}`
+    reports `type` and `{"type":"a","RetryableOverride":1,"type":2}` reports
+    `retryableOverride` (`common/nexus/nexusrpc/failure_converter.go:27-39,137-148
+    @ v1.32.0` and `encoding/json/decode.go:248-252,666-703,737-738,767-770`
+    in Go 1.26.8).
     IF the frontend cannot marshal a worker's nested details or receives no
     start outcome, THEN THE engine SHALL record a retryable `INTERNAL` attempt
     (`service/frontend/nexus_handler.go:488-526,560-564,812-829`,
@@ -999,8 +1007,20 @@ that retries cannot give a handler more time than the operation has left.
     operation's attempt count, failure and retry time unchanged. For example,
     an unknown field in encoded handler attributes leaves Describe unchanged.
     After ten consecutive errors the next delivery waits for the history task
-    backoff. After 70 the driver stops sending that task while it retains the
-    retry state (`common/nexus/failure.go:231-259`,
+    backoff. After 70 the driver SHALL stop sending that task for the rest
+    of the acquisition. Other deliveries SHALL NOT reset its failure count,
+    cancel its delay or release a worker's reply hold. THE driver SHALL
+    continue dispatching other eligible starts and cancellations. For example,
+    5,000 parked starts in one namespace leave a start in another namespace
+    eligible for delivery
+    (`common/nexus/failure.go:231-259`,
     `components/nexusoperations/executors.go:339-345,565-576,861-868`,
     `service/history/queues/executable.go:574-581,613-623,723-739,795-840` and
     `common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`).
+28. WHEN matching accepts a completed response to a cancel task, THE engine
+    SHALL record a successful cancellation request regardless of the response
+    variant. For example, a start response acknowledges the cancellation
+    request and leaves the operation pending
+    (`service/matching/matching_engine.go:2710-2717`,
+    `service/frontend/nexus_handler.go:702-709` and
+    `components/nexusoperations/executors.go:897-916 @ v1.32.0`).

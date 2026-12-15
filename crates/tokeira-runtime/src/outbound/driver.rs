@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 
@@ -46,34 +46,98 @@ pub(crate) struct Attempt {
     pub(crate) nexus_retry: Option<NexusRetry>,
 }
 
-// A worker can answer after its delivery future has left the pool. Share
-// only the disposable retry timer with that reply, scoped to one driver
-// key (including request and generation) and one acquisition. The existing
-// RETRY_SLOTS bound also limits timers for retired operations.
+// A worker can reply after the delivery future has completed. Its handle
+// refers only to the acquisition that published it. Dropping that stream
+// detaches even an unanswered route from the next owner's counters.
 #[derive(Clone, Debug)]
 pub(crate) struct NexusRetry {
-    cancel: CancellationToken,
+    key: Key,
     wake: Option<Arc<tokio::sync::Notify>>,
-    state: Arc<std::sync::Mutex<ConversionRetry>>,
+    retries: Weak<Mutex<NexusRetries>>,
 }
 
 #[derive(Debug, Default)]
+struct NexusStream {
+    cancel: CancellationToken,
+    retries: Arc<Mutex<NexusRetries>>,
+}
+
+#[derive(Debug, Default)]
+struct NexusRetries {
+    // At most one entry per discovered pending incarnation, reclaimed by
+    // a full scan. A parked task must never consume another task's slot.
+    gates: BTreeMap<Key, ConversionRetry>,
+    // Only conversion retries request a targeted read. Index these under
+    // the same lock so finding a deadline never walks parked operations.
+    deadlines: BTreeSet<(Instant, Key)>,
+}
+
+#[derive(Debug)]
 struct ConversionRetry {
     failures: u32,
     due: Option<Instant>,
-    pending: bool,
+    after: PageStart,
+    seen_in_scan: bool,
 }
 
 // Temporal sends the task to the DLQ instead of invoking the handler
-// again. We have no durable task queue. Park this incarnation while the
-// retry entry lives, leaving timeouts and callbacks independent
+// again. We have no durable task queue. Park this incarnation for the
+// acquisition, leaving timeouts and callbacks independent
 // (service/history/queues/executable.go:367-384,574-581,613-623 and
 // common/dynamicconfig/constants.go:2860-2869 @ v1.32.0).
 const MAX_CONVERSION_FAILURES: u32 = 70;
 
-impl NexusRetry {
-    fn state(&self) -> std::sync::MutexGuard<'_, ConversionRetry> {
-        self.state.lock().expect("Nexus retry lock poisoned")
+impl NexusStream {
+    fn state(&self) -> std::sync::MutexGuard<'_, NexusRetries> {
+        self.retries.lock().expect("Nexus retry lock poisoned")
+    }
+}
+
+impl NexusRetries {
+    fn finish_scan(&mut self) {
+        // An insertion behind the cursor or beyond the captured bound
+        // must survive until a complete scan has missed it.
+        self.gates.retain(|key, gate| {
+            if std::mem::take(&mut gate.seen_in_scan) {
+                return true;
+            }
+            if let Some(due) = gate.due {
+                self.deadlines.remove(&(due, *key));
+            }
+            false
+        });
+    }
+
+    fn admit(&mut self, key: Key, after: PageStart, cooldown: Option<Instant>) -> bool {
+        let gate = self.gates.entry(key).or_insert(ConversionRetry {
+            failures: 0,
+            due: None,
+            after,
+            seen_in_scan: true,
+        });
+        // A conversion retry supersedes the ordinary completion delay,
+        // including the immediate retries before the first backoff.
+        if gate.failures >= MAX_CONVERSION_FAILURES
+            || gate
+                .due
+                .or(cooldown)
+                .is_some_and(|due| due > Instant::now())
+        {
+            return false;
+        }
+        if let Some(due) = gate.due.take() {
+            self.deadlines.remove(&(due, key));
+        }
+        gate.after = after;
+        true
+    }
+
+    fn consume_deadline(&mut self, key: Key) -> Option<PageStart> {
+        let gate = self.gates.get(&key)?;
+        // A late reply can replace the selected timer before the read.
+        // Leave any newer deadline armed for its own turn.
+        let due = gate.due?;
+        (due <= Instant::now() && self.deadlines.remove(&(due, key))).then_some(gate.after)
     }
 }
 
@@ -94,13 +158,24 @@ impl Attempt {
     pub(crate) fn retry_nexus_conversion(&self, identities: &dyn tokeira_types::IdentitySource) {
         if let Some(retry) = &self.nexus_retry
             && self.acquisition.valid()
+            && let Some(retries) = retry.retries.upgrade()
         {
-            let mut state = retry.state();
-            state.failures = state.failures.saturating_add(1);
-            state.due = Some(
-                Instant::now() + crate::nexus::conversion_retry_delay(identities, state.failures),
-            );
-            state.pending = true;
+            let mut state = retries.lock().expect("Nexus retry lock poisoned");
+            let NexusRetries { gates, deadlines } = &mut *state;
+            let Some(gate) = gates.get_mut(&retry.key) else {
+                return;
+            };
+            if let Some(due) = gate.due.take() {
+                deadlines.remove(&(due, retry.key));
+            }
+            gate.failures = gate.failures.saturating_add(1);
+            if gate.failures >= MAX_CONVERSION_FAILURES {
+                return;
+            }
+            let due =
+                Instant::now() + crate::nexus::conversion_retry_delay(identities, gate.failures);
+            gate.due = Some(due);
+            deadlines.insert((due, retry.key));
             drop(state);
             if let Some(wake) = &retry.wake {
                 wake.notify_one();
@@ -112,15 +187,27 @@ impl Attempt {
     // rediscovery until the original request deadline if that work is
     // interrupted. An explicit retry supersedes the hold.
     pub(crate) fn hold_nexus_reply(&self, until: Instant) {
-        if let Some(retry) = &self.nexus_retry {
-            retry.state().due = Some(until);
+        if let Some(retry) = &self.nexus_retry
+            && let Some(retries) = retry.retries.upgrade()
+        {
+            let mut state = retries.lock().expect("Nexus retry lock poisoned");
+            if let Some(gate) = state.gates.get_mut(&retry.key)
+                && let Some(due) = gate.due.replace(until)
+            {
+                state.deadlines.remove(&(due, retry.key));
+            }
         }
     }
 
     pub(crate) fn nexus_reply_pending(&self) -> bool {
-        self.nexus_retry
-            .as_ref()
-            .is_some_and(|retry| retry.state().due.is_some())
+        self.nexus_retry.as_ref().is_some_and(|retry| {
+            retry.retries.upgrade().is_none_or(|retries| {
+                let state = retries.lock().expect("Nexus retry lock poisoned");
+                state.gates.get(&retry.key).is_none_or(|gate| {
+                    gate.due.is_some() || gate.failures >= MAX_CONVERSION_FAILURES
+                })
+            })
+        })
     }
 
     pub(crate) fn validate(&self, owner: &Arc<RwLock<ShardOwner>>) -> Result<()> {
@@ -404,7 +491,6 @@ struct RowDeadline {
 
 #[derive(Debug)]
 struct Retry {
-    nexus: Option<NexusRetry>,
     failures: u32,
     due: Instant,
     after: PageStart,
@@ -414,21 +500,30 @@ struct Retry {
     pending: bool,
 }
 
-impl Retry {
-    fn schedule(&self) -> Option<(Instant, bool)> {
-        if let Some(retry) = &self.nexus {
-            if retry.cancel.is_cancelled() {
-                return Some((Instant::now(), false));
-            }
-            let state = retry.state();
-            if state.failures >= MAX_CONVERSION_FAILURES {
-                return None;
-            }
-            if let Some(due) = state.due {
-                return Some((due, state.pending));
-            }
+// Ordinary cooldowns are disposable. Index settled entries first, then
+// the earliest deadline, so recording a failure never has to scan the
+// table or inspect a worker's reply state.
+#[derive(Default)]
+struct Cooldowns {
+    entries: BTreeMap<Key, Retry>,
+    eviction: BTreeSet<(bool, Instant, Key)>,
+}
+
+impl Cooldowns {
+    fn remove(&mut self, key: Key) -> Option<Retry> {
+        let retry = self.entries.remove(&key)?;
+        self.eviction.remove(&(retry.failures != 0, retry.due, key));
+        Some(retry)
+    }
+
+    fn insert(&mut self, key: Key, retry: Retry) {
+        self.remove(key);
+        if self.entries.len() == RETRY_SLOTS {
+            let (_, _, victim) = self.eviction.pop_first().expect("full cooldown index");
+            self.entries.remove(&victim);
         }
-        Some((self.due, self.pending))
+        self.eviction.insert((retry.failures != 0, retry.due, key));
+        self.entries.insert(key, retry);
     }
 }
 
@@ -436,6 +531,7 @@ impl Retry {
 enum DeadlineSource {
     Row(Stream),
     Retry(Key),
+    Conversion(Stream, Key),
 }
 
 /// One runtime-owned worker pool; shutdown cancels attempts, never obligations.
@@ -494,10 +590,11 @@ pub(crate) struct OutboundPass<R, E> {
     clock: Arc<dyn Clock>,
     discovery: Discovery,
     tasks: JoinSet<Result<()>>,
-    task_keys: HashMap<Id, (Key, Stream, PageStart, Option<NexusRetry>)>,
+    task_keys: HashMap<Id, (Key, Stream, PageStart, u32)>,
     home_in_flight: BTreeMap<ShardId, usize>,
     busy: BTreeSet<Key>,
-    retry: BTreeMap<Key, Retry>,
+    retry: Cooldowns,
+    nexus: BTreeMap<Stream, NexusStream>,
     row_deadlines: BTreeMap<Stream, RowDeadline>,
     shutdown: Option<crate::RuntimeShutdownHandle>,
 }
@@ -523,7 +620,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             task_keys: HashMap::new(),
             home_in_flight: BTreeMap::new(),
             busy: BTreeSet::new(),
-            retry: BTreeMap::new(),
+            retry: Cooldowns::default(),
+            nexus: BTreeMap::new(),
             row_deadlines: BTreeMap::new(),
             shutdown,
         }
@@ -535,6 +633,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             home_in_flight,
             row_deadlines,
             retry,
+            nexus,
             ..
         } = self;
         (tasks.len() < MAX_IN_FLIGHT)
@@ -547,15 +646,37 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     .map(|(stream, row)| (row.due, DeadlineSource::Row(*stream)))
                     .chain(
                         retry
+                            .entries
                             .iter()
                             .filter(|(key, retry)| {
-                                !self.busy.contains(key) && available(retry.stream.0)
+                                retry.pending
+                                    && !self.busy.contains(key)
+                                    && available(retry.stream.0)
                             })
                             .filter_map(|(key, retry)| {
-                                let (due, pending) = retry.schedule()?;
-                                pending.then_some((due, DeadlineSource::Retry(*key)))
+                                if let Some(stream) = nexus.get(&retry.stream)
+                                    && !stream.cancel.is_cancelled()
+                                    && stream.state().gates.get(key).is_some_and(|gate| {
+                                        gate.due.is_some()
+                                            || gate.failures >= MAX_CONVERSION_FAILURES
+                                    })
+                                {
+                                    return None;
+                                }
+                                Some((retry.due, DeadlineSource::Retry(*key)))
                             }),
                     )
+                    .chain(nexus.iter().filter_map(|(stream, retries)| {
+                        if !available(stream.0) || retries.cancel.is_cancelled() {
+                            return None;
+                        }
+                        retries
+                            .state()
+                            .deadlines
+                            .iter()
+                            .find(|(_, key)| !self.busy.contains(key))
+                            .map(|&(due, key)| (due, DeadlineSource::Conversion(*stream, key)))
+                    }))
                     .min_by_key(|(due, _)| *due)
             })
             .flatten()
@@ -588,7 +709,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         };
         crate::metrics::record_outbound_attempt(outcome);
         let failed = outcome == "retrying" || outcome == "blocked_by_data";
-        if let Some((key, stream, after, nexus)) = task_keys.remove(&id) {
+        if let Some((key, stream, after, prior_failures)) = task_keys.remove(&id) {
             let home = stream.0;
             let count = home_in_flight
                 .get_mut(&home)
@@ -599,22 +720,16 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             }
             busy.remove(&key);
             let failures = if failed {
-                retry
-                    .get(&key)
-                    .map_or(1, |retry| retry.failures.saturating_add(1).min(6))
+                prior_failures.saturating_add(1).min(6)
             } else {
                 0
             };
-            if retry.len() >= RETRY_SLOTS {
-                retry.pop_first();
-            }
             let due = Instant::now() + Duration::from_secs(1 << failures);
             // Settled rows are normally gone. Retain their cooldown for
             // stale discovery snapshots, but leave any recheck to the tick.
             retry.insert(
                 key,
                 Retry {
-                    nexus,
                     failures,
                     stream,
                     due,
@@ -641,23 +756,37 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             home_in_flight,
             busy,
             retry,
+            nexus,
             row_deadlines,
             shutdown,
         } = self;
         if deadline_read.is_none() {
             discovery.refresh(owner, executor.operation_kinds());
             row_deadlines.retain(|stream, _| discovery.streams.contains_key(stream));
-            retry.retain(|_, retry| discovery.streams.contains_key(&retry.stream));
+            retry.entries.retain(|key, entry| {
+                let active = discovery.streams.contains_key(&entry.stream);
+                if !active {
+                    retry
+                        .eviction
+                        .remove(&(entry.failures != 0, entry.due, *key));
+                }
+                active
+            });
+            nexus.retain(|stream, state| {
+                discovery.streams.contains_key(stream) && !state.cancel.is_cancelled()
+            });
         }
         let mut targeted = match deadline_read {
             Some(DeadlineSource::Row(stream)) => row_deadlines
                 .remove(&stream)
                 .map(|row| (stream, row.after.cursor())),
-            Some(DeadlineSource::Retry(key)) => retry.get_mut(&key).map(|retry| {
+            Some(DeadlineSource::Conversion(stream, key)) => nexus
+                .get(&stream)
+                .filter(|state| !state.cancel.is_cancelled())
+                .and_then(|retries| retries.state().consume_deadline(key))
+                .map(|after| (stream, after.cursor())),
+            Some(DeadlineSource::Retry(key)) => retry.entries.get_mut(&key).map(|retry| {
                 retry.pending = false;
-                if let Some(nexus) = &retry.nexus {
-                    nexus.state().pending = false;
-                }
                 (retry.stream, retry.after.cursor())
             }),
             None => None,
@@ -712,6 +841,25 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 continue;
             };
             crate::metrics::record_outbound_pending(page.len());
+            let nexus_stream = matches!(
+                stream.1,
+                StreamKind::Operation(OperationKind::NexusStart | OperationKind::NexusCancel)
+            );
+            // A deadline read may race reacquisition between refreshes.
+            // Detach old replies without discarding the ordinary cooldown.
+            if nexus_stream
+                && nexus
+                    .get(&stream)
+                    .is_some_and(|state| state.cancel.is_cancelled())
+            {
+                nexus.remove(&stream);
+            }
+            if deadline_read.is_none()
+                && page.is_empty()
+                && let Some(retries) = nexus.get(&stream)
+            {
+                retries.state().finish_scan();
+            }
             // One wall/monotonic anchor per page keeps equal due times tied in
             // key order. Per-row clock sampling could choose a later row and
             // leave earlier equal-deadline rows outside the targeted page.
@@ -722,6 +870,12 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 preceding = PageStart::after(&work);
                 if matches!(&work, Work::Intent(row) if !executor.accepts_intent(row.key.kind)) {
                     continue;
+                }
+                let key = work.key();
+                if let Some(retries) = nexus.get(&stream)
+                    && let Some(gate) = retries.state().gates.get_mut(&key)
+                {
+                    gate.seen_in_scan = true;
                 }
                 if let Work::Operation(row) = &work {
                     let remaining = row.due_at - observed_at;
@@ -748,42 +902,31 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                         continue;
                     }
                 }
-                let key = work.key();
-                if busy.contains(&key)
-                    || retry.get(&key).is_some_and(|retry| {
-                        retry.schedule().is_none_or(|(due, _)| due > Instant::now())
-                    })
-                {
+                if busy.contains(&key) {
                     continue;
                 }
+                let cooldown = retry.entries.get(&key).map(|retry| retry.due);
                 let executor = executor.clone();
                 let mut attempt = attempt.clone();
-                if matches!(
-                    stream.1,
-                    StreamKind::Operation(OperationKind::NexusStart | OperationKind::NexusCancel)
-                ) {
-                    let nexus = retry
-                        .get(&key)
-                        .and_then(|gate| gate.nexus.clone())
-                        .filter(|nexus| !nexus.cancel.is_cancelled())
-                        .unwrap_or_else(|| NexusRetry {
-                            cancel: attempt.acquisition.cancel.clone(),
-                            wake: executor.wakeup(),
-                            state: Default::default(),
-                        });
-                    {
-                        let mut state = nexus.state();
-                        if state.due.is_some_and(|due| due > Instant::now())
-                            || state.failures >= MAX_CONVERSION_FAILURES
-                        {
-                            continue;
-                        }
-                        state.due = None;
-                        state.pending = false;
+                if nexus_stream {
+                    let retries = nexus.entry(stream).or_insert_with(|| NexusStream {
+                        cancel: attempt.acquisition.cancel.clone(),
+                        retries: Default::default(),
+                    });
+                    if !retries.state().admit(key, after, cooldown) {
+                        continue;
                     }
-                    attempt.nexus_retry = Some(nexus);
+                    attempt.nexus_retry = Some(NexusRetry {
+                        key,
+                        wake: executor.wakeup(),
+                        retries: Arc::downgrade(&retries.retries),
+                    });
+                } else if cooldown.is_some_and(|due| due > Instant::now()) {
+                    continue;
                 }
-                let nexus = attempt.nexus_retry.clone();
+                // The busy set fences rediscovery. Keep the count with the
+                // attempt so eviction during delivery cannot reset backoff.
+                let prior_failures = retry.remove(key).map_or(0, |retry| retry.failures);
                 let token = cancel.clone();
                 let span = tracing::info_span!("runtime.outbound", tokeira.home = stream.0.0, ?key);
                 let future = async move {
@@ -800,7 +943,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     tasks.spawn(future)
                 };
                 busy.insert(key);
-                task_keys.insert(handle.id(), (key, stream, after, nexus));
+                task_keys.insert(handle.id(), (key, stream, after, prior_failures));
                 *home_in_flight.entry(stream.0).or_default() += 1;
             }
         }

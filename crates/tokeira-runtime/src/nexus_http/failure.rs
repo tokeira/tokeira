@@ -75,7 +75,7 @@ const CALLBACK_JSON: &[u8] = b"json/nexus-completion";
 /// service/frontend/nexus_completion_http_handler.go:328-351 @ v1.32.0).
 pub fn admit_nexus_completion_failure(bytes: &[u8]) -> Result<Payload> {
     if crate::NexusCompletionFailureBody::decode(bytes).is_err() {
-        let body: NexusHttpFailureBody = serde_json::from_slice(bytes)?;
+        let body = NexusHttpFailureBody::from_http(bytes)?;
         body.validate_error_types()?;
     }
     Ok(Payload {
@@ -125,8 +125,8 @@ pub fn nexus_completion_cause(
 }
 
 impl NexusHttpFailureBody {
-    // Preserve the handler's raw details only where they can appear in a
-    // generic payload. Typed failures use the parsed fields for conversion.
+    // Typed handler fields depend on member order and duplicates. Opaque
+    // failures also preserve the original spelling for the history payload.
     pub(super) fn from_http(bytes: &[u8]) -> Result<Self> {
         let mut body: Self = serde_json::from_slice(bytes)?;
         // An overlong wire chain must still pass client classification.
@@ -264,21 +264,63 @@ impl NexusHttpFailureBody {
         Ok(value)
     }
 
-    pub(crate) fn handler_fields(&self) -> Result<(&str, Option<bool>)> {
+    pub(crate) fn handler_fields(&self) -> Result<(String, Option<bool>)> {
         let details = self.typed_details("HandlerError")?;
-        let kind = match &details["type"] {
-            Value::Null => "",
-            value => value
-                .as_str()
-                .ok_or_else(|| field_error("HandlerError", "type", value, "string"))?,
+        let mut kind = String::new();
+        let mut retry = None;
+        // The SDK decodes into a string and a *bool. A null clears only
+        // the pointer. Both names have only ASCII case equivalents under
+        // Go's simple folding (common/nexus/nexusrpc/failure_converter.go:27-39,137-148
+        // @ v1.32.0 and encoding/json/decode.go:699-703,897-908 in Go 1.26.8).
+        let mut field = |name: &str, value: &Value| -> Result<()> {
+            if name.eq_ignore_ascii_case("type") && !value.is_null() {
+                kind = value
+                    .as_str()
+                    .ok_or_else(|| field_error("HandlerError", "type", value, "string"))?
+                    .to_owned();
+            } else if name.eq_ignore_ascii_case("retryableOverride") {
+                retry = match value {
+                    Value::Null => None,
+                    Value::Bool(value) => Some(*value),
+                    _ => {
+                        return Err(field_error(
+                            "HandlerError",
+                            "retryableOverride",
+                            value,
+                            "bool",
+                        ));
+                    }
+                };
+            }
+            Ok(())
         };
-        let retry =
-            match &details["retryableOverride"] {
-                Value::Null => None,
-                value => Some(value.as_bool().ok_or_else(|| {
-                    field_error("HandlerError", "retryableOverride", value, "bool")
-                })?),
-            };
+        if let Some(mut rest) = self
+            .raw_details
+            .as_deref()
+            .and_then(|json| json.as_bytes().trim_ascii_start().strip_prefix(b"{"))
+        {
+            // A Value map loses repeated members and their order. Go keeps
+            // the first type error even when a later value is valid
+            // (encoding/json/decode.go:248-252,666-685,737-738,767-770 in Go 1.26.8).
+            while !rest.trim_ascii_start().starts_with(b"}") {
+                rest = rest.trim_ascii_start();
+                let name = take_key(&mut rest)?;
+                let value = take_value(&mut rest)?;
+                if name.eq_ignore_ascii_case("type")
+                    || name.eq_ignore_ascii_case("retryableOverride")
+                {
+                    field(&name, &serde_json::from_slice(value)?)?;
+                }
+                rest = rest.trim_ascii_start();
+                if let Some(next) = rest.strip_prefix(b",") {
+                    rest = next;
+                }
+            }
+        } else if let Some(members) = details.as_object() {
+            for (name, value) in members {
+                field(name, value)?;
+            }
+        }
         Ok((kind, retry))
     }
 
@@ -356,6 +398,25 @@ fn field_error(name: &str, field: &str, value: &Value, target: &str) -> anyhow::
     )
 }
 
+fn take_key(rest: &mut &[u8]) -> Result<String> {
+    let mut keys = Deserializer::from_slice(rest).into_iter::<String>();
+    let key = keys.next().context("missing Nexus failure key")??;
+    *rest = rest[keys.byte_offset()..]
+        .trim_ascii_start()
+        .strip_prefix(b":")
+        .context("missing Nexus failure value")?
+        .trim_ascii_start();
+    Ok(key)
+}
+
+fn take_value<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let mut values = Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
+    values.next().context("missing Nexus failure value")??;
+    let (value, tail) = rest.split_at(values.byte_offset());
+    *rest = tail;
+    Ok(value)
+}
+
 // Serde has validated the structure. Descend directly through cause keys,
 // retaining the parent's index for details appearing *after* a cause. Each
 // other value is skipped once, even if every ancestor precedes a large leaf.
@@ -377,13 +438,7 @@ fn retain_raw_details(body: &mut NexusHttpFailureBody, bytes: &[u8]) -> Result<(
             depth -= 1;
             rest = tail;
         } else {
-            let mut keys = Deserializer::from_slice(rest).into_iter::<String>();
-            let key = keys.next().context("missing Nexus failure key")??;
-            rest = rest[keys.byte_offset()..]
-                .trim_ascii_start()
-                .strip_prefix(b":")
-                .context("missing Nexus failure value")?
-                .trim_ascii_start();
+            let key = take_key(&mut rest)?;
             if key == "cause"
                 && let Some(child) = rest.strip_prefix(b"{")
             {
@@ -392,13 +447,10 @@ fn retain_raw_details(body: &mut NexusHttpFailureBody, bytes: &[u8]) -> Result<(
                 details.push(None);
                 continue;
             }
-            let mut values = Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
-            values.next().context("missing Nexus failure value")??;
-            let (value, tail) = rest.split_at(values.byte_offset());
+            let value = take_value(&mut rest)?;
             if key == "details" {
                 details[depth] = Some(std::str::from_utf8(value)?.to_owned());
             }
-            rest = tail;
         }
         rest = rest.trim_ascii_start();
         if let Some(next) = rest.strip_prefix(b",") {
@@ -419,6 +471,91 @@ fn retain_raw_details(body: &mut NexusHttpFailureBody, bytes: &[u8]) -> Result<(
 #[cfg(test)]
 thread_local! {
     static RAW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn handler_type_errors_follow_wire_order_for_http_and_worker_replies() {
+    for (raw, field) in [
+        (
+            r#"{"retryableOverride":1,"type":2}"#,
+            "retryableOverride of type bool",
+        ),
+        (
+            r#"{"RetryableOverride":1,"type":2}"#,
+            "retryableOverride of type bool",
+        ),
+        (r#"{"Type":2}"#, "type of type string"),
+        (r#"{"type":1,"type":"x"}"#, "type of type string"),
+        (
+            r#"{"type":"a","retryableOverride":1,"type":2}"#,
+            "retryableOverride of type bool",
+        ),
+        (
+            r#"{"retryableOverride":1,"retryableOverride":true}"#,
+            "retryableOverride of type bool",
+        ),
+        (r#"{"type":2,"retryableOverride":1}"#, "type of type string"),
+        (
+            r#"{"x":{"type":1}, "retryable\u004fverride":1, "type":2}"#,
+            "retryableOverride of type bool",
+        ),
+    ] {
+        let message = format!(
+            "failed to deserialize HandlerError: json: cannot unmarshal number into Go struct field serializedHandlerError.{field}"
+        );
+        let body = format!(r#"{{"metadata":{{"type":"nexus.HandlerError"}},"details":{raw}}}"#);
+        let http = NexusHttpFailureBody::from_http(body.as_bytes()).unwrap();
+        assert_eq!(
+            admit_nexus_completion_failure(body.as_bytes())
+                .unwrap_err()
+                .to_string(),
+            message
+        );
+        assert_eq!(
+            http.validate_error_types().unwrap_err().to_string(),
+            message
+        );
+        let worker = nexus_v1::Failure {
+            metadata: [("type".into(), "nexus.HandlerError".into())].into(),
+            details: raw.as_bytes().to_vec(),
+            ..Default::default()
+        };
+        let error = NexusHttpFailureBody::from_worker(&worker).unwrap_err();
+        assert!(matches!(error, NexusWorkerFailureError::Client(text) if text == message));
+    }
+}
+
+#[test]
+fn handler_fields_apply_valid_duplicates_in_order_with_go_null_semantics() {
+    for (raw, kind, retry) in [
+        (
+            r#"{"type":"a","TyPE":"b","RETRYABLEOVERRIDE":false}"#,
+            "b",
+            Some(false),
+        ),
+        (
+            r#"{"TYPE":"a","TYPE":null,"retryableOverride":false,"RetryableOverride":null}"#,
+            "a",
+            None,
+        ),
+        (
+            r#"{"nested":[{"Type":2}],"t\u0059pe":"x","retryableOverride":true}"#,
+            "x",
+            Some(true),
+        ),
+    ] {
+        let body = format!(r#"{{"metadata":{{"type":"nexus.HandlerError"}},"details":{raw}}}"#);
+        let http = NexusHttpFailureBody::from_http(body.as_bytes()).unwrap();
+        let worker = NexusHttpFailureBody::from_worker(&nexus_v1::Failure {
+            metadata: [("type".into(), "nexus.HandlerError".into())].into(),
+            details: raw.as_bytes().to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
+        for parsed in [http, worker] {
+            assert_eq!(parsed.handler_fields().unwrap(), (kind.to_owned(), retry));
+        }
+    }
 }
 
 #[test]

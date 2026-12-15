@@ -547,7 +547,9 @@ mod tests {
     use tokeira_proto::{
         common::WorkflowType,
         enums::{CommandType, EventType},
-        public::temporal::api::nexus::v1 as nexus_v1,
+        public::temporal::api::{
+            command::v1::RequestCancelNexusOperationCommandAttributes, nexus::v1 as nexus_v1,
+        },
         taskqueue::TaskQueue,
         workflowservice::{
             RespondWorkflowTaskCompletedRequest, SignalWithStartWorkflowExecutionResponse,
@@ -561,7 +563,7 @@ mod tests {
         ExecutionRef, QueueKey, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId,
     };
 
-    use super::super::tests::{update_test_service, update_test_service_with_nexus};
+    use super::super::tests::{terminate_run, update_test_service, update_test_service_with_nexus};
     use crate::{
         grpc::workflow_service::WorkflowServiceGrpc,
         nexus_http::{
@@ -1053,8 +1055,50 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn async_completion_before_start_accepts_the_reply_only_until_its_deadline() {
+    async fn complete_nexus_commands(
+        service: &WorkflowService,
+        runtime: &tokeira_runtime::TokeiraRuntime<tokeira_storage::InMemoryStore>,
+        commands: Vec<Command>,
+    ) -> tokeira_types::RunKey {
+        let ns = tokeira_types::DEFAULT_NAMESPACE_ID;
+        let task = runtime
+            .poll_workflow_task(
+                QueueKey {
+                    namespace_id: ns,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        WorkflowServiceGrpc::new(service.clone())
+            .respond_workflow_task_completed(tonic::Request::new(
+                RespondWorkflowTaskCompletedRequest {
+                    namespace: "default".into(),
+                    identity: "worker".into(),
+                    task_token: crate::task_token::encode(task.token, ns).unwrap(),
+                    commands,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        task.run_key
+    }
+
+    async fn schedule_worker_operations(
+        names: &[&str],
+    ) -> (
+        WorkflowService,
+        Arc<tokeira_runtime::TokeiraRuntime<tokeira_storage::InMemoryStore>>,
+        NexusHttpHandler,
+        tokeira_types::RunKey,
+    ) {
         let store = Arc::new(InMemoryNexusEndpointStore::new());
         let endpoint = "handler";
         store
@@ -1071,26 +1115,11 @@ mod tests {
                 0,
             )
             .unwrap();
-        let (mut service, runtime, ns, _, _) =
+        let (mut service, runtime, _, _, _) =
             update_test_service_with_nexus(NexusEndpointRegistry::new(store.clone()))
                 .await
                 .unwrap();
         service.nexus_broker = runtime.nexus_task_broker();
-        let task = runtime
-            .poll_workflow_task(
-                QueueKey {
-                    namespace_id: ns,
-                    task_queue: TaskQueueName("queue-a".into()),
-                    task_kind: TaskKind::Workflow,
-                    deployment: None,
-                    build_id: None,
-                },
-                WorkerIdentity("worker".into()),
-                std::time::Duration::from_secs(1),
-            )
-            .await
-            .unwrap()
-            .unwrap();
         let schedule = |name: &str| Command {
             command_type: CommandType::ScheduleNexusOperation as i32,
             attributes: Some(Attributes::ScheduleNexusOperationCommandAttributes(
@@ -1103,18 +1132,12 @@ mod tests {
             )),
             ..Default::default()
         };
-        WorkflowServiceGrpc::new(service.clone())
-            .respond_workflow_task_completed(tonic::Request::new(
-                RespondWorkflowTaskCompletedRequest {
-                    namespace: "default".into(),
-                    identity: "worker".into(),
-                    task_token: crate::task_token::encode(task.token, ns).unwrap(),
-                    commands: vec![schedule("early"), schedule("late"), schedule("cancel")],
-                    ..Default::default()
-                },
-            ))
-            .await
-            .unwrap();
+        let run_key = complete_nexus_commands(
+            &service,
+            &runtime,
+            names.iter().map(|name| schedule(name)).collect(),
+        )
+        .await;
         let handler = NexusHttpHandler::new(
             service.namespaces.clone(),
             store,
@@ -1123,9 +1146,99 @@ mod tests {
             Arc::new(StartDuringAdmission(runtime.clone())),
         )
         .with_completion_service(Arc::new(service.clone()));
+        (service, runtime, handler, run_key)
+    }
+
+    fn async_start_reply(
+        token: tokeira_runtime::NexusTaskToken,
+    ) -> tokeira_proto::workflowservice::RespondNexusTaskCompletedRequest {
+        tokeira_proto::workflowservice::RespondNexusTaskCompletedRequest {
+            namespace: "default".into(),
+            identity: "worker".into(),
+            task_token: token.encode().unwrap(),
+            response: Some(nexus_v1::Response {
+                variant: Some(nexus_v1::response::Variant::StartOperation(
+                    nexus_v1::StartOperationResponse {
+                        variant: Some(nexus_v1::start_operation_response::Variant::AsyncSuccess(
+                            nexus_v1::start_operation_response::Async {
+                                operation_token: "ignored".into(),
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                )),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_task_accepts_a_start_response_and_completes_once() {
+        let (service, runtime, _, run_key) = schedule_worker_operations(&["cancel-me"]).await;
+        let ns = tokeira_types::DEFAULT_NAMESPACE_ID;
+        let grpc = WorkflowServiceGrpc::new(service.clone());
+        let broker = runtime.nexus_task_broker();
+        let poll = || {
+            broker.poll(
+                ns,
+                TaskQueueName("handler-queue".into()),
+                std::time::Duration::from_secs(2),
+            )
+        };
+        let start = poll().await.unwrap();
+        let tokeira_runtime::NexusTaskRequest::StartOperation {
+            callback_token: Some(encoded),
+            ..
+        } = start.request
+        else {
+            panic!()
+        };
+        let scheduled_event_id = tokeira_runtime::NexusCompletionToken::decode(&encoded)
+            .unwrap()
+            .scheduled_event_id;
+        grpc.respond_nexus_task_completed(tonic::Request::new(async_start_reply(start.token)))
+            .await
+            .unwrap();
+        let command = Command {
+            command_type: CommandType::RequestCancelNexusOperation as i32,
+            attributes: Some(Attributes::RequestCancelNexusOperationCommandAttributes(
+                RequestCancelNexusOperationCommandAttributes { scheduled_event_id },
+            )),
+            ..Default::default()
+        };
+        complete_nexus_commands(&service, &runtime, vec![command]).await;
+        let cancel = poll().await.unwrap();
+        assert!(matches!(
+            cancel.request,
+            tokeira_runtime::NexusTaskRequest::CancelOperation { .. }
+        ));
+        let reply = async_start_reply(cancel.token);
+        grpc.respond_nexus_task_completed(tonic::Request::new(reply.clone()))
+            .await
+            .unwrap();
+        let repeated = grpc
+            .respond_nexus_task_completed(tonic::Request::new(reply))
+            .await
+            .unwrap_err();
+        assert_eq!(repeated.code(), Code::NotFound);
+        let history = service.repo.read_history_to_end(run_key, 0).await.unwrap();
+        let completed = history.iter().filter(|event| {
+            matches!(event.kind, HistoryEventKind::NexusOperationCancelRequestCompleted {
+                scheduled_event_id: id, ..
+            } if id == scheduled_event_id)
+        });
+        assert_eq!(completed.count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn async_completion_before_start_accepts_the_reply_only_until_its_deadline() {
+        let (service, runtime, handler, run_key) =
+            schedule_worker_operations(&["early", "late", "cancel", "closed"]).await;
+        let ns = tokeira_types::DEFAULT_NAMESPACE_ID;
         let mut late_reply = None;
         let grpc = WorkflowServiceGrpc::new(service.clone());
-        for _ in 0..3 {
+        let mut closed = None;
+        for _ in 0..4 {
             let delivery = runtime
                 .nexus_task_broker()
                 .poll(
@@ -1161,6 +1274,14 @@ mod tests {
                 body_too_large: false,
                 body_read_failed: false,
             };
+            let invalid = br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#;
+            if operation == "closed" {
+                post.headers
+                    .push(("Nexus-Operation-State".into(), "failed".into()));
+                post.body = invalid.to_vec();
+                closed = Some(post);
+                continue;
+            }
             if operation == "early" {
                 post.headers.extend([
                     ("Nexus-Operation-Token".into(), "activity".into()),
@@ -1174,7 +1295,7 @@ mod tests {
                     .push(("Nexus-Operation-Token".into(), "canceled-token".into()));
                 post.headers
                     .push(("Nexus-Operation-State".into(), "canceled".into()));
-                post.body = br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#.to_vec();
+                post.body = invalid.to_vec();
                 let mut stale = post.clone();
                 let mut wrong = token.clone();
                 wrong.operation_id = "other".into();
@@ -1200,50 +1321,27 @@ mod tests {
             }
             let response = handler.handle(post.clone()).await;
             assert_eq!(response.status, 200, "{response:?}");
-            assert_eq!(handler.handle(post).await.status, 404);
-            let reply = tokeira_proto::workflowservice::RespondNexusTaskCompletedRequest {
-                namespace: "default".into(),
-                identity: "worker".into(),
-                task_token: delivery.token.encode().unwrap(),
-                response: Some(nexus_v1::Response {
-                    variant: Some(nexus_v1::response::Variant::StartOperation(
-                        nexus_v1::StartOperationResponse {
-                            variant: Some(
-                                nexus_v1::start_operation_response::Variant::AsyncSuccess(
-                                    nexus_v1::start_operation_response::Async {
-                                        operation_token: "ignored".into(),
-                                        ..Default::default()
-                                    },
-                                ),
-                            ),
-                        },
-                    )),
-                }),
-                ..Default::default()
-            };
+            assert_eq!(handler.handle(post.clone()).await.status, 404);
+            if operation == "cancel" {
+                post.body = invalid.to_vec();
+                assert_eq!(handler.handle(post).await.status, 404);
+            }
+            let reply = async_start_reply(delivery.token);
             if operation == "early" {
-                let before = service
-                    .repo
-                    .read_history_to_end(task.run_key, 0)
-                    .await
-                    .unwrap();
+                let before = service.repo.read_history_to_end(run_key, 0).await.unwrap();
                 assert!(before.iter().any(|event| matches!(
                     event.kind,
                     HistoryEventKind::NexusOperationCompleted { .. }
                 )));
-                let state = service.repo.load_run(task.run_key).await.unwrap();
+                let state = service.repo.load_run(run_key).await.unwrap();
                 grpc.respond_nexus_task_completed(tonic::Request::new(reply))
                     .await
                     .unwrap();
                 assert_eq!(
-                    service
-                        .repo
-                        .read_history_to_end(task.run_key, 0)
-                        .await
-                        .unwrap(),
+                    service.repo.read_history_to_end(run_key, 0).await.unwrap(),
                     before
                 );
-                assert_eq!(service.repo.load_run(task.run_key).await.unwrap(), state);
+                assert_eq!(service.repo.load_run(run_key).await.unwrap(), state);
             } else if operation == "late" {
                 late_reply = Some(reply);
             }
@@ -1255,14 +1353,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), Code::NotFound);
         assert_eq!(status.message(), "Nexus task not found or already expired");
-        let history = service
-            .repo
-            .read_history_to_end(task.run_key, 0)
-            .await
-            .unwrap();
+        let history = service.repo.read_history_to_end(run_key, 0).await.unwrap();
         let encoded = tokeira_storage::codec::encode_history_events(&history).unwrap();
-        let history =
-            tokeira_storage::codec::decode_history_events(task.run_key, &encoded).unwrap();
+        let history = tokeira_storage::codec::decode_history_events(run_key, &encoded).unwrap();
         let canceled = history
             .iter()
             .find(|event| {
@@ -1311,6 +1404,20 @@ mod tests {
             matches!(failed.failure_info, Some(FailureInfo::NexusOperationExecutionFailureInfo(info))
             if info.operation_token == "accepted")
         );
+
+        let closed = closed.unwrap();
+        assert_eq!(handler.handle(closed.clone()).await.status, 400);
+        terminate_run(
+            &runtime,
+            &ExecutionRef {
+                namespace_id: ns,
+                workflow_id: WorkflowId("update-edge-workflow".into()),
+                run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(handler.handle(closed).await.status, 404);
     }
 
     #[tokio::test]

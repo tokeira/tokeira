@@ -451,7 +451,7 @@ pub(crate) fn handler_response(
         if f.metadata_value("type") == Some("nexus.HandlerError") {
             let (kind, retry_override) = f.handler_fields()?;
             let retryable = retry_override.unwrap_or(!matches!(
-                kind,
+                kind.as_str(),
                 "BAD_REQUEST"
                     | "UNAUTHENTICATED"
                     | "UNAUTHORIZED"
@@ -459,7 +459,7 @@ pub(crate) fn handler_response(
                     | "NOT_IMPLEMENTED"
                     | "CONFLICT"
             ));
-            return Ok((kind.into(), failure, retryable));
+            return Ok((kind, failure, retryable));
         }
     }
     let Some(default) = mapped_handler_error_retryable(status.as_u16()) else {
@@ -782,7 +782,7 @@ fn completion_error_detail(status: u16, content_type: Option<&str>, body: &str) 
 
     if mapped_handler_error_retryable(status).is_some() {
         if is_json
-            && let Ok(failure) = serde_json::from_str::<NexusHttpFailureBody>(body)
+            && let Ok(failure) = NexusHttpFailureBody::from_http(body.as_bytes())
             && failure.metadata_value("type") == Some("nexus.HandlerError")
         {
             let error_type = failure
@@ -790,7 +790,7 @@ fn completion_error_detail(status: u16, content_type: Option<&str>, body: &str) 
                 .ok()
                 .map(|(kind, _)| kind)
                 .filter(|value| !value.is_empty())
-                .unwrap_or(mapped_type);
+                .unwrap_or_else(|| mapped_type.to_owned());
             let mut detail = format!("handler error ({error_type})");
             if !failure.message.is_empty() {
                 detail.push_str(": ");

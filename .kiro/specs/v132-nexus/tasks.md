@@ -282,6 +282,10 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 11.4, 14.24–14.27_
     - DONE. Tests cover worker errors, task retry timing, callback lookup order, one-pass details extraction, handler depth and the encoded terminal batch.
 
+  - [x] 6.14 Preserve Nexus conversion retries and worker replies under load.
+    - _Requirements: 11.4, 14.16, 14.25–14.28_
+    - DONE. Tests cover dispatch across namespaces with parked operations, backoff at capacity, ownership changes, cancel responses, unanswered workers, repeated and mixed-case handler fields and callbacks after completion or close.
+
 ## Task Dependency Graph
 
 ```mermaid

@@ -1500,6 +1500,15 @@ async fn worker_expiry_losing_to_a_new_incarnation_retires_only_the_old_delivery
 
 #[tokio::test(start_paused = true)]
 async fn unpolled_worker_backs_off_after_one_read_per_attempt() {
+    assert_worker_timeout(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn polled_worker_without_a_reply_records_an_upstream_timeout() {
+    assert_worker_timeout(true).await;
+}
+
+async fn assert_worker_timeout(poll: bool) {
     for cancel in [false, true] {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let _metrics = metrics::set_default_local_recorder(&recorder);
@@ -1510,6 +1519,20 @@ async fn unpolled_worker_backs_off_after_one_read_per_attempt() {
         let broker = runtime.nexus_task_broker();
         assert_eq!(broker.route_counts().await, (1, 1));
         assert_eq!(fixture.repo.single_event_reads.load(Ordering::SeqCst), 1);
+        let task = if poll {
+            Some(
+                broker
+                    .poll(
+                        ns,
+                        TaskQueueName("worker".into()),
+                        std::time::Duration::ZERO,
+                    )
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         let deadline = fixture.source.now + Duration::seconds(9);
         *clock.0.lock().unwrap() = deadline + Duration::milliseconds(750);
         tokio::time::advance(std::time::Duration::from_secs(9)).await;
@@ -1523,6 +1546,9 @@ async fn unpolled_worker_backs_off_after_one_read_per_attempt() {
                 .await
                 .is_none()
         );
+        if let Some(task) = task {
+            assert!(broker.consume(&task.token.task_id).await.is_none());
+        }
         let _runtime = Fixture::advance_after_restart(runtime).await;
         let source = state(&fixture.repo, fixture.source.run_key).await;
         let op = &source.pending_nexus_operations["operation"];

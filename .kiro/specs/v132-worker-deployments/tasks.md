@@ -223,6 +223,9 @@ built with `--features conformance`.
     - DONE. Tests cover read cost, same-name retries at and above capacity,
       the conformance override, every typed refusal's gRPC headers and
       the eviction and List result after a rejected ramp.
+    - DONE. Paused-clock tests cover registration waits, cancellation and
+      the per-queue version limit. Registry and gRPC tests cover queue
+      types at capacity, a zero queue limit and masked routing failures.
     - _Requirements: 10.9–10.10_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence

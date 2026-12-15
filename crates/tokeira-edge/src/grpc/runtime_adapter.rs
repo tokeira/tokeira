@@ -1146,7 +1146,7 @@ where
 
     async fn register_polled_deployment(&self, req: RegisterPolledDeployment) -> EdgeResult<()> {
         self.worker_deployment_registry()?
-            .register_polled_deployment(req)
+            .ensure_poll_registered(req)
             .await
             .map_err(registry_error_to_edge)
     }
@@ -1239,9 +1239,19 @@ pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
         RegistryError::NotFound => EdgeError::NotFound("worker deployment not found".to_string()),
         RegistryError::NotFoundMessage(message) => EdgeError::NotFound(message),
         RegistryError::FailedPrecondition(message) => EdgeError::FailedPrecondition(message),
-        // Matching passes deployment limits through to the poller with their
-        // original cause and message, even when it masks other registration errors.
-        // service/matching/physical_task_queue_manager.go:820-838 @ v1.32.0
+        RegistryError::DeploymentVersionNotReady => {
+            EdgeError::ServiceUnavailable(error.to_string())
+        }
+        RegistryError::RegistrationCancelled => {
+            EdgeError::ForwardedStatus(Box::new(tonic::Status::cancelled(error.to_string())))
+        }
+        RegistryError::Internal(message) => {
+            crate::workflow_service::masked_internal_error(&message, "worker deployment routing")
+        }
+        // Explicit version creation and worker registration share the
+        // namespace-scoped deployment cause and the workflow's message.
+        // service/worker/workerdeployment/client.go:383-404,1361-1367 and
+        // service/matching/physical_task_queue_manager.go:809-817,828-838 @ v1.32.0
         RegistryError::DeploymentLimitReached(_) | RegistryError::RegistrationLimitReached(_) => {
             EdgeError::ForwardedStatus(Box::new(super::errors::deployment_limit_status(
                 error.to_string(),

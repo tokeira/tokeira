@@ -2941,6 +2941,7 @@ const VERSION_NOT_IN_QUEUE: &str = "Pinned version 'absent-deployment:build' is 
 struct DeploymentWrites {
     store: Arc<InMemoryStore>,
     fail_listing: AtomicBool,
+    fail_registration: AtomicBool,
     writes: AtomicUsize,
     draining: Notify,
     stall: bool,
@@ -2949,6 +2950,9 @@ struct DeploymentWrites {
 #[async_trait]
 impl WorkerDeploymentRepository for DeploymentWrites {
     async fn load_deployment(&self, key: &DeploymentKey) -> Result<Option<StoredWorkerDeployment>> {
+        if self.fail_registration.load(Ordering::Relaxed) {
+            anyhow::bail!("deployment storage failed");
+        }
         self.store.load_deployment(key).await
     }
 
@@ -3014,6 +3018,7 @@ async fn observe_deployment_writes(
     let writes = Arc::new(DeploymentWrites {
         store: store.clone(),
         fail_listing: AtomicBool::new(false),
+        fail_registration: AtomicBool::new(false),
         writes: AtomicUsize::new(0),
         draining: Notify::new(),
         stall,
@@ -3137,8 +3142,7 @@ async fn deployment_queues() -> (WorkflowServiceGrpc, Arc<InMemoryStore>) {
     (grpc, writes.store.clone())
 }
 
-#[tokio::test(start_paused = true)]
-async fn first_poll_reports_version_and_task_queue_limits() {
+async fn full_deployment() -> (WorkflowServiceGrpc, Arc<InMemoryStore>, DeploymentKey) {
     let (grpc, store) = deployment_queues().await;
     let key = DeploymentKey {
         namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
@@ -3171,29 +3175,56 @@ async fn first_poll_reports_version_and_task_queue_limits() {
         DeploymentCasResult::Applied { .. }
     ));
 
-    for (build, message) in [
+    (grpc, store, key)
+}
+
+fn deployment_poll(build: &str, queue: &str) -> Request<PollWorkflowTaskQueueRequest> {
+    worker_poll(PollWorkflowTaskQueueRequest {
+        namespace: "default".into(),
+        task_queue: Some(TaskQueue {
+            name: queue.into(),
+            ..Default::default()
+        }),
+        identity: build.into(),
+        deployment_options: Some(worker_deployment_options("d", build)),
+        ..Default::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_poll_reports_version_and_task_queue_limits() {
+    let (grpc, store, key) = full_deployment().await;
+    let mut record = store.load_deployment(&key).await.unwrap().unwrap();
+    for name in ["one", "two"] {
+        record.name = DeploymentName(name.into());
+        assert!(matches!(
+            store.put_deployment(record.clone(), None).await.unwrap(),
+            DeploymentCasResult::Applied { .. }
+        ));
+    }
+    for (build, queue, message) in [
         (
+            "extra",
             "extra",
             "cannot add version d.extra since maximum number of versions (100) have been registered in the deployment",
         ),
         (
             "b2",
+            "extra",
             "cannot add task queue extra since maximum number of task queues (100) have been registered in deployment",
         ),
+        (
+            "extra",
+            QUEUE,
+            "exceeding maximum number of Deployment Versions in this task queue (limit = 200)",
+        ),
     ] {
+        let start = tokio::time::Instant::now();
         let status = grpc
-            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
-                namespace: "default".into(),
-                task_queue: Some(TaskQueue {
-                    name: "extra".into(),
-                    ..Default::default()
-                }),
-                identity: build.into(),
-                deployment_options: Some(worker_deployment_options("d", build)),
-                ..Default::default()
-            }))
+            .poll_workflow_task_queue(deployment_poll(build, queue))
             .await
             .unwrap_err();
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
         assert_eq!(status.code(), Code::ResourceExhausted);
         assert_eq!(status.message(), message);
         assert_eq!(
@@ -3226,6 +3257,79 @@ async fn first_poll_reports_version_and_task_queue_limits() {
         );
         assert_eq!(failure.scope(), enums::ResourceExhaustedScope::Namespace);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_without_pollers_masks_version_capacity_as_internal() {
+    let (grpc, store, key) = full_deployment().await;
+    let before = store.load_deployment(&key).await.unwrap().unwrap();
+    let start = tokio::time::Instant::now();
+    let current = grpc
+        .set_worker_deployment_current_version(Request::new(
+            workflowservice::SetWorkerDeploymentCurrentVersionRequest {
+                namespace: "default".into(),
+                deployment_name: "d".into(),
+                build_id: "extra".into(),
+                allow_no_pollers: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    let ramping = grpc
+        .set_worker_deployment_ramping_version(Request::new(
+            workflowservice::SetWorkerDeploymentRampingVersionRequest {
+                namespace: "default".into(),
+                deployment_name: "d".into(),
+                build_id: "extra".into(),
+                percentage: 25.0,
+                allow_no_pollers: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    let message = b"cannot add version d.extra since maximum number of versions (100) have been registered in the deployment";
+    let expected = format!(
+        "something went wrong, please retry ({:08x})",
+        tokeira_runtime::fingerprint32(message)
+    );
+    for status in [current, ramping] {
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), expected);
+        assert!(status.details().is_empty());
+        assert!(!status.metadata().contains_key("x-resource-exhausted-cause"));
+    }
+    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_deadline_releases_the_queue_and_other_failures_are_unavailable() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    writes.fail_registration.store(true, Ordering::Relaxed);
+    let mut short = deployment_poll("new", QUEUE);
+    short.set_timeout(std::time::Duration::from_secs(3));
+    let start = tokio::time::Instant::now();
+    let (first, next) = tokio::join!(
+        biased;
+        async {
+            let error = grpc.poll_workflow_task_queue(short).await.unwrap_err();
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(3));
+            error
+        },
+        grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
+    );
+    assert_eq!(first.code(), Code::DeadlineExceeded);
+    assert_eq!(first.message(), "context deadline exceeded");
+    let error = next.unwrap_err();
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(8));
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(
+        error.message(),
+        "task queue is not ready to process polls from this deployment version, try again shortly"
+    );
+    assert!(error.details().is_empty());
 }
 
 async fn deployment_queues_observed(stall: bool) -> (WorkflowServiceGrpc, Arc<DeploymentWrites>) {

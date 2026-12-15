@@ -310,20 +310,40 @@ so concurrent starts under different names can both observe room
 (`common/dynamicconfig/constants.go:1518-1522` and
 `service/worker/workerdeployment/client.go:376-382,398-403,1184-1202,1521-1535,1566-1584 @ v1.32.0`).
 
-Admission needs only a count up to the namespace limit. DSQL limits the
-input to the count using the namespace prefix of the primary key. The
-in-memory store counts matching keys up to the same bound. Neither reads
-other deployments' versions, queues or metadata on each rejected poll.
+Counting deployments needs only the keys up to the namespace limit.
+DSQL limits the input to the count using the namespace prefix of the
+primary key. The in-memory store counts matching keys up to the same
+bound. Neither count reads deployment documents.
+
+Matching checks the queue before asking the deployment to register a
+worker. It uses the routing snapshot to count versions across deployments
+for one queue family and type. At 200 versions it lets the deployment try
+to evict a version. At 201 it refuses a new member. An existing member can
+still poll (`common/dynamicconfig/constants.go:1528-1533`,
+`common/worker_versioning/worker_versioning.go:401-417,462-476` and
+`service/matching/physical_task_queue_manager.go:758-817 @ v1.32.0`).
+
+**Decision on cancellation during registration.** A refused poll holds its
+physical queue's registration lock for five seconds. Temporal sleeps for
+the full interval once the hold starts. Tokeira releases the lock if the
+request ends or the runtime shuts down, so a departed caller cannot delay
+a live poll or keep shutdown waiting. For example, a three-second RPC
+deadline ends the hold after three seconds. Other queues can register
+throughout (`service/matching/physical_task_queue_manager.go:52,771-786,802-838`
+and `service/matching/task_queue_partition_manager.go:749-757,2026-2037 @ v1.32.0`).
 
 **Decision for concurrent starts with the same name.** At capacity Tokeira
 checks the name again and always retries against a concurrent winner.
 The retry needs no new slot and preserves idempotency even if the name
 sorts beyond the counted keys. Temporal checks the name before counting
 deployments in visibility. If two callers see the name as absent, the
-second can hit the limit if the count includes the winner or succeed if
-it does not. Tokeira chooses the latter outcome
-(`service/worker/workerdeployment/client.go:1184-1202,1521-1534,1566-1584` and
-`service/worker/workerdeployment/util.go:269-270,424-432 @ v1.32.0`).
+second can hit the limit when the count includes the winner. If the count
+misses the winner and admits the second create, the same request ID
+succeeds and a different request ID returns `ALREADY_EXISTS`. Tokeira
+applies that request ID check whenever it finds the winner
+(`service/worker/workerdeployment/client.go:1184-1202,1253-1254,1521-1534,1566-1584`,
+`service/worker/workerdeployment/util.go:269-270,424-432` and
+`service/worker/workerdeployment/workflow.go:510-517 @ v1.32.0`).
 For example, two creates of `z` with the same request ID return the
 winner's token even when another start takes the namespace to 101 deployments.
 

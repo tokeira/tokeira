@@ -20,6 +20,8 @@
 //! (`service/history/api/multioperation/api.go:344-374` and
 //! `service/worker/workerdeployment/workflow.go:869-888,946-957,1031-1049,1371-1406 @ v1.32.0`).
 
+mod registration;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
@@ -698,6 +700,7 @@ pub struct DeploymentRegistry {
     clock: Arc<dyn Clock>,
     membership_cache: Arc<Mutex<MembershipCache>>,
     routing_cache: Arc<Mutex<RoutingCache>>,
+    registrations: Arc<registration::Registrations>,
     worker_compute_reconcile_sink: Arc<Mutex<Arc<dyn WorkerComputeReconcileSink>>>,
 }
 
@@ -732,6 +735,7 @@ impl DeploymentRegistry {
             clock,
             membership_cache: Arc::default(),
             routing_cache: Arc::default(),
+            registrations: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
@@ -766,6 +770,7 @@ impl DeploymentRegistry {
             clock,
             membership_cache: Arc::default(),
             routing_cache: Arc::default(),
+            registrations: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
@@ -1248,38 +1253,31 @@ impl DeploymentRegistry {
         self.describe_deployment(key).await
     }
 
-    /// Lazily register the deployment and version implied by a versioned worker
-    /// poll, idempotently.
-    ///
-    /// v1.31.0 creates a Worker Deployment (and its Version) the first time a
-    /// versioned worker polls a task queue: matching forwards the poll to the
-    /// deployment/version entity workflows, which are created on demand with a
-    /// create request id carrying `AUTO_CREATE_REQUEST_ID_PREFIX`
-    /// (`service/worker/workerdeployment/client.go:1230 @ v1.31.0`). Tokeira holds
-    /// the registry as durable single-document state rather than entity workflows
-    /// (see module docs), so this method performs the same lazy registration over
-    /// the CAS-guarded record. A re-poll that finds the deployment, version, and
-    /// task queue already present is an `Unchanged` no-op so steady-state polling
-    /// does not churn the conflict token.
-    ///
-    /// An unversioned poll (empty deployment name or build id) registers nothing.
+    /// Apply the deployment client's registration under the deployment CAS.
+    /// Matching calls [`Self::ensure_poll_registered`] for the queue-wide check
+    /// and poll pacing. An exact repeat never advances the conflict token.
     pub async fn register_polled_deployment(
         &self,
+        cmd: RegisterPolledDeployment,
+    ) -> Result<(), RegistryError> {
+        self.register_worker(cmd, max_task_queue_families_per_version())
+            .await
+    }
+
+    async fn register_worker(
+        &self,
         mut cmd: RegisterPolledDeployment,
+        max_task_queue_families: usize,
     ) -> Result<(), RegistryError> {
         if cmd.deployment_name.0.is_empty() || cmd.build_id.0.is_empty() {
             return Ok(());
         }
-        // Partition RPC names identify physical queues, but Deployment Version
-        // membership is recorded at task-queue-family granularity. Concurrent
-        // polls of `/_sys/<family>/<partition>` must therefore collapse onto the
-        // root name (`tqid.PartitionFromProto` and `RegisterTaskQueueWorker @
-        // v1.31.0`).
+        // The client receives a family name even when a worker polled a partition.
+        // service/matching/physical_task_queue_manager.go:820-822 @ v1.32.0
         cmd.task_queue = task_queue_family_name(&cmd.task_queue).to_string();
         let key = cmd.key();
         let auto_request_id = format!("{AUTO_CREATE_REQUEST_ID_PREFIX}{}", cmd.deployment_name.0);
         let max_versions = max_versions_per_deployment();
-        let max_task_queue_families = max_task_queue_families_per_version();
         let poller_window = active_poller_window();
         self.mutate_deployment(&key, |loaded, now| {
             let task_queue = VersionTaskQueue {
@@ -1289,26 +1287,8 @@ impl DeploymentRegistry {
             let mut next = loaded.cloned().unwrap_or_else(|| {
                 auto_created_deployment(cmd.namespace_id, &cmd.deployment_name, now)
             });
-            if let Some(version) = next.versions.get_mut(&cmd.build_id) {
-                let family_exists = version
-                    .polled_task_queues
-                    .iter()
-                    .any(|registered| registered.name == task_queue.name);
-                if !family_exists && task_queue_family_count(version) >= max_task_queue_families {
-                    return Err(task_queue_limit_error(
-                        &cmd.task_queue,
-                        max_task_queue_families,
-                    ));
-                }
-                // A repeat poll must not refresh a queue skipped by an intervening ramp.
-                // service/worker/workerdeployment/version_workflow.go:774-790 @ v1.32.0
-                if !version.polled_task_queues.insert(task_queue.clone()) {
-                    return Ok(RegistryMutation::Unchanged(()));
-                }
-                if version.status == WorkerDeploymentVersionStatus::Created {
-                    version.status = WorkerDeploymentVersionStatus::Inactive;
-                }
-            } else {
+            let new_version = !next.versions.contains_key(&cmd.build_id);
+            if new_version {
                 if next.versions.len() >= max_versions
                     && !try_delete_oldest_eligible_version(
                         &mut next,
@@ -1321,16 +1301,36 @@ impl DeploymentRegistry {
                         version_limit_message(&cmd.deployment_name, &cmd.build_id, max_versions),
                     ));
                 }
-                if max_task_queue_families == 0 {
-                    return Err(task_queue_limit_error(
-                        &cmd.task_queue,
-                        max_task_queue_families,
-                    ));
-                }
                 next.versions.insert(
                     cmd.build_id.clone(),
-                    auto_polled_version(&cmd, now, task_queue.clone(), &auto_request_id),
+                    auto_polled_version(&cmd, now, &auto_request_id),
                 );
+            }
+            let version = next
+                .versions
+                .get_mut(&cmd.build_id)
+                .expect("version admitted");
+            // Only an exact repeat bypasses capacity. Refreshing its route
+            // could deliver a ramp that deliberately skipped this queue.
+            // service/worker/workerdeployment/version_workflow.go:694-705,774-790 @ v1.32.0
+            if version.polled_task_queues.contains(&task_queue) {
+                return Ok(RegistryMutation::Unchanged(Ok(())));
+            }
+            if task_queue_family_count(version) >= max_task_queue_families {
+                let error = task_queue_limit_error(&cmd.task_queue, max_task_queue_families);
+                // The deployment adds an inactive version before its queue validator
+                // runs. At zero capacity that start (including any eviction) survives.
+                // Report the refusal only after the conditional write wins.
+                // service/worker/workerdeployment/workflow.go:678-693,720-750 @ v1.32.0
+                return if new_version {
+                    Ok(RegistryMutation::Put(next, Err(error)))
+                } else {
+                    Err(error)
+                };
+            }
+            version.polled_task_queues.insert(task_queue.clone());
+            if version.status == WorkerDeploymentVersionStatus::Created {
+                version.status = WorkerDeploymentVersionStatus::Inactive;
             }
             // Even an inactive build delivers the full configuration on first
             // registration. The CAS retry reads it again if routing wins the race.
@@ -1338,10 +1338,10 @@ impl DeploymentRegistry {
             // service/worker/workerdeployment/version_workflow.go:1531-1552 @ v1.32.0
             next.queue_routing
                 .insert(task_queue, delivered_route(&next.routing_config));
-            Ok(RegistryMutation::Put(next, ()))
+            Ok(RegistryMutation::Put(next, Ok(())))
         })
-        .await
-        .map(|_| ())
+        .await?
+        .value
     }
 
     /// Apply a drainage-status update for one version, mirroring the
@@ -3181,6 +3181,18 @@ pub enum RegistryError {
     /// service/worker/workerdeployment/client.go:383-404,1365-1367 @ v1.32.0
     #[error("{0}")]
     RegistrationLimitReached(String),
+    /// Matching conceals failures from the worker deployment client other than limits.
+    /// service/matching/physical_task_queue_manager.go:119,823-838 @ v1.32.0
+    #[error(
+        "task queue is not ready to process polls from this deployment version, try again shortly"
+    )]
+    DeploymentVersionNotReady,
+    /// Shutdown cancels waiters and held polls without another registration attempt.
+    #[error("context canceled")]
+    RegistrationCancelled,
+    /// An update failure whose message must be masked at the frontend.
+    #[error("{0}")]
+    Internal(String),
     #[error("{0}")]
     ResourceExhausted(String),
     #[error("invalid worker deployment argument: {0}")]
@@ -3468,10 +3480,13 @@ fn create_routing_version(
             active_poller_window(),
         )
     {
-        // Routing handles update failures before registration failures, so a
-        // version started by a routing change does not get the poller's cause.
+        // Both routing updates handle the workflow failure as INTERNAL before
+        // the client can classify it as a registration limit. The frontend
+        // needs the original message to compute the public error hash.
+        // service/worker/workerdeployment/workflow.go:874-876,1375-1377,
+        // service/worker/workerdeployment/util.go:340-364 and
         // service/worker/workerdeployment/client.go:406-414,914-917,1034-1037 @ v1.32.0
-        return Err(RegistryError::ResourceExhausted(version_limit_message(
+        return Err(RegistryError::Internal(version_limit_message(
             &version.deployment_name,
             &version.build_id,
             max_versions,
@@ -4232,14 +4247,12 @@ fn auto_created_deployment(
 fn auto_polled_version(
     cmd: &RegisterPolledDeployment,
     now: OffsetDateTime,
-    task_queue: VersionTaskQueue,
     auto_request_id: &str,
 ) -> StoredVersion {
     StoredVersion {
         build_id: cmd.build_id.clone(),
-        // A poller has arrived, so the version is INACTIVE (exists, has pollers, not
-        // routing), not CREATED (which means "created via API, no poller seen yet")
-        // — `WorkerDeploymentVersionStatus` doc @ API v1.62.11.
+        // Even a refused first queue leaves this summary inactive.
+        // service/worker/workerdeployment/workflow.go:687-691,721-750 @ v1.32.0
         status: WorkerDeploymentVersionStatus::Inactive,
         create_time: now,
         routing_changed_time: None,
@@ -4254,7 +4267,7 @@ fn auto_polled_version(
         compute_config: ComputeConfig::default(),
         // service/worker/workerdeployment/client.go:1604-1610,2033-2037 @ v1.32.0
         last_modifier_identity: String::new(),
-        polled_task_queues: BTreeSet::from([task_queue]),
+        polled_task_queues: BTreeSet::new(),
         create_request_ids: BTreeSet::from([auto_request_id.to_string()]),
         compute_config_request_ids: BTreeSet::new(),
     }
@@ -4335,6 +4348,7 @@ fn decode_page_token(token: &str) -> Option<DeploymentName> {
 #[cfg(test)]
 mod tests {
     mod queue_routing;
+    mod registration;
     mod routing_updates;
 
     use std::{
@@ -5197,6 +5211,9 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum RegistryErrorKind {
+        Internal,
+        DeploymentVersionNotReady,
+        RegistrationCancelled,
         RoutingUnavailable,
         RoutingTimedOut,
         AlreadyExists,
@@ -5252,6 +5269,11 @@ mod tests {
 
     fn registry_error_kind(error: &RegistryError) -> RegistryErrorKind {
         match error {
+            RegistryError::Internal(_) => RegistryErrorKind::Internal,
+            RegistryError::DeploymentVersionNotReady => {
+                RegistryErrorKind::DeploymentVersionNotReady
+            }
+            RegistryError::RegistrationCancelled => RegistryErrorKind::RegistrationCancelled,
             RegistryError::RoutingUnavailable => RegistryErrorKind::RoutingUnavailable,
             RegistryError::RoutingTimedOut => RegistryErrorKind::RoutingTimedOut,
             RegistryError::AlreadyExists => RegistryErrorKind::AlreadyExists,
@@ -7871,7 +7893,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poll_registration_enforces_task_queue_family_limit_without_double_counting_types() {
+    async fn poll_registration_at_family_capacity_accepts_only_an_existing_name_and_type() {
         let (registry, store) = registry_with_store();
         let namespace_id = NamespaceId::new();
         registry
@@ -7900,32 +7922,39 @@ mod tests {
         }
         store.put_deployment(record, Some(expected)).await.unwrap();
 
+        let full = store.load_deployment(&key).await.unwrap().unwrap();
         registry
             .register_polled_deployment(register_polled_cmd(
                 namespace_id,
                 "deployment-a",
                 "build-a",
                 "queue-0",
-                DeploymentTaskQueueType::Activity,
-            ))
-            .await
-            .unwrap();
-        let exhausted = registry
-            .register_polled_deployment(register_polled_cmd(
-                namespace_id,
-                "deployment-a",
-                "build-a",
-                "queue-over-limit",
                 DeploymentTaskQueueType::Workflow,
             ))
             .await
-            .unwrap_err();
-        assert_eq!(
-            exhausted,
-            RegistryError::RegistrationLimitReached(
-                "cannot add task queue queue-over-limit since maximum number of task queues (100) have been registered in deployment".to_string()
-            )
-        );
+            .unwrap();
+        for (name, kind) in [
+            ("queue-0", DeploymentTaskQueueType::Activity),
+            ("queue-over-limit", DeploymentTaskQueueType::Workflow),
+        ] {
+            let exhausted = registry
+                .register_polled_deployment(register_polled_cmd(
+                    namespace_id,
+                    "deployment-a",
+                    "build-a",
+                    name,
+                    kind,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                exhausted,
+                RegistryError::RegistrationLimitReached(format!(
+                    "cannot add task queue {name} since maximum number of task queues (100) have been registered in deployment"
+                ))
+            );
+        }
+        assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), full);
     }
 
     #[tokio::test]

@@ -3182,16 +3182,19 @@ impl WorkflowService {
                 if let (Some(worker_deployments), Some(version)) =
                     (self.worker_deployments.as_ref(), req.deployment.as_ref())
                 {
-                    worker_deployments
-                        .register_polled_deployment(RegisterPolledDeployment {
+                    register_poll_with_deadline(
+                        worker_deployments.as_ref(),
+                        req.caller_deadline,
+                        RegisterPolledDeployment {
                             namespace_id,
                             deployment_name: DeploymentName(version.deployment_name.clone()),
                             build_id: tokeira_storage::BuildId(version.build_id.clone()),
                             task_queue: req.task_queue.clone(),
                             task_queue_type: DeploymentTaskQueueType::Nexus,
                             identity: req.worker_identity.clone(),
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                 }
                 let (_, task_queue) =
                     crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
@@ -5836,26 +5839,26 @@ impl WorkflowService {
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
                 );
-                // A versioned poll is admitted only after its deployment/version/task
-                // queue registration commits. v1.31.0 returns the registration limit
-                // failure to the poller (`physical_task_queue_manager.go:768-786`), so
-                // treating this as best-effort would silently violate the public limit.
-                // Unversioned polls carry no deployment/build id and skip registration.
+                // Registration must finish before matching can hand out a task.
+                // service/matching/physical_task_queue_manager.go:499-510 @ v1.32.0
                 if let (Some(worker_deployments), Some(deployment), Some(build_id)) = (
                     self.worker_deployments.as_ref(),
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
                 ) {
-                    worker_deployments
-                        .register_polled_deployment(RegisterPolledDeployment {
+                    register_poll_with_deadline(
+                        worker_deployments.as_ref(),
+                        req.caller_deadline,
+                        RegisterPolledDeployment {
                             namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
                             task_queue: req.task_queue.clone(),
                             task_queue_type: DeploymentTaskQueueType::Workflow,
                             identity: req.worker_identity.clone(),
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                 }
                 let forwarded_decorations = Arc::new(std::sync::Mutex::new(None));
                 let forwarding = crate::grpc::workflow_dispatch::ForwardedPoll {
@@ -8435,25 +8438,24 @@ impl WorkflowService {
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
                 );
-                // Activity polls use the same authoritative admission as workflow
-                // polls. Both task types are recorded, while the configured capacity
-                // counts distinct task-queue family names (`version_workflow.go:625-642
-                // @ v1.31.0`).
                 if let (Some(worker_deployments), Some(deployment), Some(build_id)) = (
                     self.worker_deployments.as_ref(),
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
                 ) {
-                    worker_deployments
-                        .register_polled_deployment(RegisterPolledDeployment {
+                    register_poll_with_deadline(
+                        worker_deployments.as_ref(),
+                        req.caller_deadline,
+                        RegisterPolledDeployment {
                             namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
                             task_queue: req.task_queue.clone(),
                             task_queue_type: DeploymentTaskQueueType::Activity,
                             identity: req.worker_identity.clone(),
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                 }
                 let forwarding = crate::grpc::activity_dispatch::ForwardedActivityPoll {
                     headers: self.interceptors.forwarding_headers(headers),
@@ -11434,16 +11436,42 @@ struct PinnedReactivation {
     reactivation: VersionReactivation,
 }
 
-// Backend diagnostics can contain storage identities. The hash correlates the
-// masked error with its server log without changing the classified status
-// (`common/rpc/interceptor/mask_internal_error.go` and `common/util.go @ v1.31.0`).
+// Dropping the registration future releases its queue even when the caller
+// expires while waiting behind a refused poll. Use the RPC deadline here,
+// since the shorter broker wait reserves time for returning an empty poll.
+// service/matching/physical_task_queue_manager.go:771-786,823-838 @ v1.32.0
+async fn register_poll_with_deadline(
+    deployments: &dyn WorkerDeploymentRuntimeApi,
+    deadline: Option<tokio::time::Instant>,
+    request: RegisterPolledDeployment,
+) -> EdgeResult<()> {
+    let registration = deployments.register_polled_deployment(request);
+    match deadline {
+        None => registration.await,
+        Some(deadline) => tokio::time::timeout_at(deadline, registration)
+            .await
+            .map_err(|_| {
+                EdgeError::ForwardedStatus(Box::new(tonic::Status::deadline_exceeded(
+                    crate::grpc::deadline::DEADLINE_EXCEEDED_MESSAGE,
+                )))
+            })?,
+    }
+}
+
+/// Keep backend diagnostics in the server log. The caller can identify the
+/// failure by the same hash the frontend computes from the original message.
+/// common/dynamicconfig/constants.go:864-868,
+/// common/rpc/interceptor/mask_internal_error.go:21,67-87 and
+/// common/util.go:409-414 @ v1.32.0
+pub(crate) fn masked_internal_error(message: &str, operation: &str) -> EdgeError {
+    let hash = format!("{:08x}", tokeira_runtime::fingerprint32(message.as_bytes()));
+    tracing::warn!(%message, %hash, "{operation} failed");
+    EdgeError::Internal(format!("something went wrong, please retry ({hash})"))
+}
+
 fn public_start_error(error: EdgeError) -> EdgeError {
     match error {
-        EdgeError::Internal(message) => {
-            let hash = format!("{:08x}", tokeira_runtime::fingerprint32(message.as_bytes()));
-            tracing::warn!(%message, %hash, "workflow start failed");
-            EdgeError::Internal(format!("something went wrong, please retry ({hash})"))
-        }
+        EdgeError::Internal(message) => masked_internal_error(&message, "workflow start"),
         error => error,
     }
 }

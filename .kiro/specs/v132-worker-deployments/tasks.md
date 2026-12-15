@@ -200,7 +200,10 @@ built with `--features conformance`.
     - DONE. Tests cover sparse traffic, slow refreshes, cancelled readers,
       detached results, local promotions, descriptions with and without
       deadlines, bounded Nexus waits, recent polls on enqueue and each
-      new selection, and watcher exit when the last task expires.
+      new selection, and watcher exit when the last task expires. They
+      also check dispatch during a slow read after promotion, visibility
+      across nodes, retry timing after a detached failure or an expired
+      request, and idle eviction after initialization from a detached read.
     - _Requirements: 16.14, 16.15, 16.17_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence

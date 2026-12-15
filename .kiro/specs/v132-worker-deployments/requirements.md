@@ -817,20 +817,28 @@ so that traffic and pinned workflow notifications agree.
     ramp. The warning identifies the namespace, deployment and number of queues.
 14. WHEN workflow, activity or Nexus dispatch reads routing, THE registry SHALL
     share one complete namespace listing for one second from completion.
-    WHILE a refresh is in progress or a retry is pending, THE registry
-    SHALL serve other callers the last complete, valid answer for a
-    namespace used within five minutes or held by a reader. For example,
-    two requests a minute apart can both reach C during an outage.
-    IF a read fails or its caller leaves before completion, THEN THE
-    registry SHALL wait one second before the next shared attempt, even
-    if a write detached the read, unless a newer attempt has taken over.
-    WHEN a local write succeeds, THE registry SHALL invalidate the listing
-    for new callers and allow one shared read immediately. Callers already
-    waiting on a read can finish with its answer.
-    IF the new read fails, THEN THE workflow root SHALL return a retryable
-    error. A partition that fetches from a parent SHALL keep the latest
-    complete delivery in read start order, including a detached success
-    (`service/matching/user_data_manager.go:164-176,193-214,328-350,426-437,560-576`,
+    WHILE a refresh runs or a retry is pending, THE registry SHALL serve
+    other callers the latest complete delivery in read start order for a
+    namespace used within five minutes or held by a reader, subject to the
+    workflow root rule below. A completed initializer alone cannot extend
+    that time. For example, two requests a minute apart can both reach C
+    during an outage.
+    WHEN a local write succeeds, THE registry SHALL clear the retry delay
+    and detach the current read so the next caller with time left can
+    start a shared read. Callers already waiting can finish with the old
+    answer. IF the current read fails or its owner leaves before completion,
+    THEN THE registry SHALL delay the next attempt by one second. A detached
+    read cannot set this delay. IF a caller has no time left, THEN THE
+    registry SHALL time out that caller without starting a read.
+    WHEN a workflow root caller arrives after a local write, THE registry
+    SHALL require a listing started after that write or return a retryable
+    error. WHILE that listing is pending or failing, THE registry SHALL
+    let other partitions use their latest complete delivery immediately,
+    including a detached success. For example, after promotion from C to R,
+    activity and Nexus queues can still dispatch to C while a workflow root
+    waits for R
+    (`service/matching/user_data_manager.go:164-176,193-214,265-275,314-350,560-576`,
+    `service/matching/task_queue_partition_manager.go:2451-2457`,
     `common/dynamicconfig/constants.go:1320-1324 @ v1.32.0`).
 15. WHEN the routing delivered to a waiting Nexus task's queue changes, THE
     broker SHALL select again within the original attempt deadline and keep

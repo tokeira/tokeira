@@ -362,44 +362,57 @@ setting cannot change routing propagation. Concurrent requests share one
 read. An applied local write or deletion invalidates the listing and
 wakes waiting Nexus work. A failed conditional write does neither.
 
-**Local writes.** A successful write allows one immediate shared read.
-A dispatch already reading C can finish with C. A dispatch arriving after
-promotion to R needs a read started after promotion. During the retry
-interval the workflow root cannot use C, even if the failure came from
-a detached read. It returns a retryable error, leaving
-durable work pending. Matching installs the write under the lock used
-to read routing on the workflow root
-(`service/matching/user_data_manager.go:193-214,517-520,560-576` and
-`service/matching/task_queue_partition_manager.go:2144-2156,2451-2457 @ v1.32.0`).
-Tokeira reads a complete namespace because one deployment write cannot
-establish which other deployments serve the queue. Control-plane
-validation and the workflow start fence read durable state directly.
+**Local writes.** A successful write clears the retry delay and detaches
+any pending read. The next caller with time left can start a shared read
+and waits for its result. When a delivery is already available, only
+workflow root callers join that wait. The root is the workflow partition
+named for the queue family. For example, workflow queue `q` is the root
+for `/_sys/q/1` and for activity and Nexus queue `q`
+(`common/tqid/task_queue_id.go:18-19,276-278,394-396,440-445`
+and `service/matching/user_data_manager.go:164-176,258-275 @ v1.32.0`).
 
-Other partitions can use their last complete delivery when propagation
-fails. Matching fetches from a parent for non-root workflow partitions,
-activity queues and Nexus queues. A fetch error leaves the loaded data
-in place (`service/matching/user_data_manager.go:164-176,265-275,314-350,357-367 @ v1.32.0`).
-For example, after C, a read delivers D to its callers while a second
-write promotes R. If the read after promotion fails, those partitions
-can still use D. The registry orders successful answers by read start
-time so a late C cannot replace D. A write cancels the earlier read's
-notification token. Its answer can advance the fallback but cannot count
-as fresh or redirect waiting Nexus tasks.
+After promotion from C to R, a dispatch already reading C can finish with C.
+A new workflow root caller needs a read started after promotion. Other
+callers can use C immediately while that read runs. If a read of D starts
+after the read of C but before promotion to R, it can still deliver D to
+those partitions. The registry orders deliveries by read start so a late C
+cannot replace D. A write cancels the earlier read's notification token,
+so its answer cannot count as fresh or redirect waiting Nexus tasks.
 
-**Refresh and retry.** While one caller refreshes a valid delivery, other
-callers can use it immediately. For example, C still serves requests
-during the first slow refresh after expiry. Matching reads loaded data
-and retains it on refresh errors. A parent fetch runs outside the lock,
-while the workflow root holds its lock during a database refresh
-(`service/matching/user_data_manager.go:193-203,314-350,420-437 @ v1.32.0`).
-Tokeira keeps the namespace scan outside the lock for every queue type
-so a slow refresh cannot stall all queues sharing that listing.
+**Decision during storage outages.** Tokeira requires a complete namespace
+listing to propagate a local write. Other nodes can change which deployments
+serve the same queue. Patching one deployment into a cached listing could
+therefore combine routing decisions that never held together. If storage
+becomes unavailable after promotion, activity, Nexus and non-root workflow
+queues can keep routing to C for the entire outage while in use. The workflow
+root returns errors when reads time out or fail and during the retry delay,
+leaving durable work pending. Control-plane validation and the workflow
+start fence read durable state directly.
 
-The registry logs each failed read once. Failure or cancellation starts
-a one-second wait before the next attempt, even for a read detached by
-a write. A newer attempt owns its own retry time. The reader publishes
-the retry time before waking its callers, so a series of short deadlines
-cannot start a series of reads. Matching shares partition initialization
+In Temporal the workflow root is the only writer. It installs R in memory
+under the lock used to read routing. Other partitions keep serving their
+loaded data while fetching from a parent over a matching RPC. The loaded
+root can send R without another successful storage read
+(`service/matching/user_data_manager.go:164-176,193-214,258-275,314-350,464-471,517-520,560-576,595-625,861-865`
+and `service/matching/task_queue_partition_manager.go:2144-2156,2451-2457 @ v1.32.0`).
+
+**Decision for writes on other nodes.** Tokeira keeps the namespace scan
+outside the lock so a slow refresh cannot stall every queue sharing the
+listing. A write on another node does not invalidate this node's listing.
+Even the workflow root here can therefore serve C after another node
+promotes R, through a hanging refresh of up to one minute and each
+one-second retry delay until a successful refresh sees R. Temporal's
+single workflow root sees its own writes and holds its lock during a
+database refresh (`service/matching/user_data_manager.go:193-203,420-437,464-471,560-576 @ v1.32.0`).
+
+**Refresh and retry.** The registry logs each failed read once. Only
+failure or cancellation of the current read starts a one-second delay.
+For example, a read detached by promotion cannot delay the next read
+or change its retry time. A caller with no time left starts no read.
+Once a caller starts a read, even a short deadline can cancel it. The
+reader publishes the retry time before waking its callers so a series of
+short deadlines cannot start a series of reads. Matching shares partition
+initialization
 (`service/matching/matching_engine.go:462-483,526-535` and
 `service/matching/task_queue_partition_manager.go:236-247,487-493 @ v1.32.0`).
 Tokeira uses the same one-second interval for successful and failed DSQL
@@ -408,8 +421,10 @@ reads to bound namespace scans independently of the number of callers.
 The registry keeps one complete listing per namespace used in the last
 five minutes, plus namespaces with readers or watchers holding the answer
 or waiting on a load. For example, traffic a minute apart keeps C available
-through repeated failures. The next routing read sweeps idle entries at
-most once a second. With no traffic the cache cannot grow.
+through repeated failures. A completed initializer releases its reference
+to the delivery so it cannot keep an idle namespace alive. The next routing
+read sweeps idle entries at most once a second. With no traffic the cache
+cannot grow.
 Five minutes is matching's default idle timeout. Activity resets the timer
 and expiry of the default queue unloads the partition
 (`common/dynamicconfig/constants.go:1320-1324`,

@@ -1,0 +1,5 @@
+kind: fixed
+body: Activity, Nexus and non-root workflow queues keep dispatching on their latest routing while a refresh after a local deployment write is pending.
+time: 2026-12-15T15:44:08+00:00
+custom:
+    Slice: c24c22a5-85f1-476f-bfc8-73122ecdb254

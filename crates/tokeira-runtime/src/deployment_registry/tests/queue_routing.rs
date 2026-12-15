@@ -921,7 +921,7 @@ async fn changed_ramp_on_the_same_nexus_build_repeats_demand_without_a_recent_po
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_detached_read_paces_the_next_attempt() {
+async fn failed_detached_read_leaves_the_post_write_attempt_available() {
     let store = Arc::new(ReactivationStore {
         allow_writes: true,
         ..Default::default()
@@ -937,12 +937,43 @@ async fn failed_detached_read_paces_the_next_attempt() {
     });
     first.unwrap_err();
     store.fail_listing.store(false, Ordering::Relaxed);
-    tokio::time::advance(StdDuration::from_millis(999)).await;
-    registry.routing_snapshot(ns).await.unwrap_err();
-    assert_eq!(store.listings.load(Ordering::Relaxed), 1);
-    tokio::time::advance(StdDuration::from_millis(1)).await;
-    registry.routing_snapshot(ns).await.unwrap();
+    answer(&registry, ns, "q").await;
     assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn detached_fallback_in_an_initializer_expires_after_idle_timeout() {
+    let store = Arc::new(ReactivationStore {
+        allow_writes: true,
+        ..Default::default()
+    });
+    let ns = NamespaceId::new();
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let reader = registry.clone();
+    let detached = tokio::spawn(async move { reader.routing_snapshot(ns).await.unwrap() });
+    store.captured.notified().await;
+    register(&registry, ns, &[("C", "q")]).await;
+    store.fail_listing.store(true, Ordering::Relaxed);
+    let (fallback, ()) = tokio::join!(
+        biased;
+        registry.wait_for_routing(ns, MATCHING_CALL_TIMEOUT),
+        async {
+            assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+            store.fail_listing.store(false, Ordering::Relaxed);
+            store.resume.notify_one();
+            assert!(detached.await.unwrap().invalidated());
+            store.fail_listing.store(true, Ordering::Relaxed);
+        }
+    );
+    assert!(fallback.unwrap().invalidated());
+    assert_eq!(store.listings.load(Ordering::Relaxed), 3);
+    tokio::time::advance(ROUTING_IDLE_TIMEOUT).await;
+    assert_eq!(
+        registry.routing_snapshot(ns).await.unwrap_err(),
+        RegistryError::RoutingUnavailable
+    );
+    assert_eq!(store.listings.load(Ordering::Relaxed), 4);
 }
 
 async fn promotion_fixture() -> (DeploymentRegistry, Arc<ReactivationStore>, NamespaceId) {
@@ -977,6 +1008,104 @@ async fn promotion_fixture() -> (DeploymentRegistry, Arc<ReactivationStore>, Nam
 }
 
 #[tokio::test(start_paused = true)]
+async fn expired_http_request_leaves_the_post_write_attempt_available() {
+    let (registry, store, ns) = promotion_fixture().await;
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+        .await
+        .unwrap();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let broker = routing_broker(&registry);
+    let queue = TaskQueueName("q".into());
+    broker
+        .publish_http(
+            ns,
+            queue,
+            "expired".into(),
+            http_request(registry.now(), Duration::ZERO),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(broker.route_counts().await, (0, 0));
+    assert_eq!(store.listings.load(Ordering::Relaxed), 1);
+    store.pause_listing.store(false, Ordering::Relaxed);
+    let current = answer(&registry, ns, "q").await.current_version.unwrap();
+    assert_eq!(current.build_id.0, "R");
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_workflow_root_joins_a_hanging_post_write_refresh() {
+    let (registry, store, ns) = promotion_fixture().await;
+    let broker = routing_broker(&registry);
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+        .await
+        .unwrap();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (root, ()) = tokio::join!(answer(&registry, ns, "q"), async {
+        store.captured.notified().await;
+        tokio::time::timeout(StdDuration::ZERO, async {
+            let activity = registry
+                .activity_task_routing_config(ns, "q", None)
+                .await
+                .unwrap();
+            assert_eq!(activity.current_version.unwrap().build_id.0, "C");
+            let child = answer(&registry, ns, "/_sys/q/1").await;
+            assert_eq!(child.current_version.unwrap().build_id.0, "C");
+            let queue = TaskQueueName("q".into());
+            let nexus = broker.dispatch_queue(ns, queue.clone()).await.unwrap();
+            assert_eq!(nexus.key.build_id.unwrap().0, "C");
+            let lease = broker
+                .publish_http(
+                    ns,
+                    queue,
+                    "waiting".into(),
+                    http_request(registry.now(), Duration::SECOND),
+                )
+                .await
+                .unwrap();
+            lease.cancel().await;
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(StdDuration::ZERO, answer(&registry, ns, "q"))
+            .await
+            .unwrap_err();
+        assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+        store.resume.notify_one();
+    });
+    assert_eq!(root.current_version.unwrap().build_id.0, "R");
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_promotion_reaches_the_root_after_a_hanging_refresh_and_retry() {
+    let (registry, store, ns) = promotion_fixture().await;
+    let remote = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    remote
+        .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+        .await
+        .unwrap();
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let start = tokio::time::Instant::now();
+    let (refresh, ()) = tokio::join!(registry.routing_snapshot(ns), async {
+        store.captured.notified().await;
+        let root = answer(&registry, ns, "q").await;
+        assert_eq!(root.current_version.unwrap().build_id.0, "C");
+    });
+    assert_eq!(refresh.unwrap_err(), RegistryError::RoutingTimedOut);
+    assert_eq!(start.elapsed(), MATCHING_CALL_TIMEOUT);
+    let root = answer(&registry, ns, "q").await;
+    assert_eq!(root.current_version.unwrap().build_id.0, "C");
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    let root = answer(&registry, ns, "q").await;
+    assert_eq!(root.current_version.unwrap().build_id.0, "R");
+    assert_eq!(store.listings.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(start_paused = true)]
 async fn detached_success_advances_parent_fallback_but_cannot_route_the_workflow_root() {
     let (registry, store, ns) = promotion_fixture().await;
     registry
@@ -987,7 +1116,7 @@ async fn detached_success_advances_parent_fallback_but_cannot_route_the_workflow
     let (first, joined, ()) = tokio::join!(
         biased;
         registry.routing_snapshot(ns),
-        registry.routing_snapshot(ns),
+        registry.routing_from(ns, RoutingSource::WorkflowRoot),
         async {
             store.captured.notified().await;
             registry.set_current_version(set_current_cmd(ns, "d", Some("R"), None)).await.unwrap();
@@ -1053,7 +1182,7 @@ async fn detached_success_advances_parent_fallback_but_cannot_route_the_workflow
 }
 
 #[tokio::test(start_paused = true)]
-async fn promotion_clears_a_failed_refresh_once_and_new_callers_join_the_post_write_read() {
+async fn promotion_clears_a_failed_refresh_once_and_workflow_roots_share_the_retry() {
     let (registry, store, ns) = promotion_fixture().await;
     tokio::time::advance(ROUTING_CACHE_TTL).await;
     store.fail_listing.store(true, Ordering::Relaxed);

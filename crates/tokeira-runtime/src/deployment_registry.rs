@@ -480,18 +480,17 @@ impl Drop for RoutingLoad<'_> {
             {
                 entry.last_good = Some(snapshot.clone());
             }
-            // Only a newer attempt can supersede this one's pacing. A write
-            // alone can detach a read that subsequently fails or is dropped.
-            if entry.last_admitted == self.sequence {
+            // A write clears the load before a replacement is admitted.
+            // A detached failure or cancellation must neither restore the
+            // old delay in that gap nor set a delay for a newer read.
+            if entry.load.is_some() && entry.last_admitted == self.sequence {
                 entry.load = None;
                 entry.idle_until = Some(now + ROUTING_IDLE_TIMEOUT);
-                match &self.snapshot {
-                    None => entry.retry_at = Some(now + ROUTING_CACHE_TTL),
-                    Some(snapshot) if !snapshot.invalidated() => {
-                        entry.retry_at = None;
-                        entry.initializing = None;
-                    }
-                    Some(_) => {}
+                if self.snapshot.is_some() {
+                    entry.retry_at = None;
+                    entry.initializing = None;
+                } else {
+                    entry.retry_at = Some(now + ROUTING_CACHE_TTL);
                 }
             }
         }
@@ -513,10 +512,11 @@ struct NamespaceRouting {
 
 impl NamespaceRouting {
     fn fallback(&self, source: RoutingSource) -> Option<Arc<RoutingSnapshot>> {
-        // The workflow root installs a successful write under the same lock
-        // used by dispatch. Partitions fetching from a parent keep their
-        // previous delivery if propagation fails.
-        // service/matching/user_data_manager.go:193-214,328-350,517-520,560-576,
+        // Matching installs writes at the workflow root and serves children
+        // from memory. We need a complete listing because another node can
+        // change which deployments serve a queue. Only children can keep
+        // using pre-write routing while storage prevents propagation.
+        // service/matching/user_data_manager.go:193-214,314-350,517-520,560-576,595-625,
         // service/matching/task_queue_partition_manager.go:2144-2156,2451-2457 @ v1.32.0
         self.last_good
             .as_ref()
@@ -564,7 +564,7 @@ impl RoutingSnapshot {
     }
 
     /// Cancellation is sticky, including a write between selection and
-    /// enqueue. A remote write is visible on the next timed refresh.
+    /// enqueue. A remote write needs a successful timed refresh.
     pub(crate) async fn changed(&self) {
         tokio::select! {
             _ = self.invalidated.cancelled() => {}
@@ -1380,15 +1380,21 @@ impl DeploymentRegistry {
                     .fallback(source)
                     .ok_or(RegistryError::RoutingUnavailable);
             }
-            // Only the refresher waits on storage while a delivery remains
-            // valid. A local write requires a new attempt before fallback.
             if let Some(snapshot) = &entry.last_good
+                && now < snapshot.expires
                 && !snapshot.invalidated()
-                && (now < snapshot.expires || entry.load.is_some())
             {
                 return Ok(snapshot.clone());
             }
             if let Some(load) = &entry.load {
+                // A parent fetch runs alongside dispatch. Even after a local
+                // write, only the workflow root must wait for a replacement
+                // when a previous delivery exists.
+                // service/matching/user_data_manager.go:164-176,258-275,314-350,
+                // service/matching/task_queue_partition_manager.go:2451-2457 @ v1.32.0
+                if let Some(snapshot) = entry.fallback(source) {
+                    return Ok(snapshot);
+                }
                 (load.clone(), None)
             } else {
                 // Order by admission so a late Nexus enqueue cannot undo
@@ -1442,7 +1448,8 @@ impl DeploymentRegistry {
     /// Non-owning partitions wait for their parent's first successful read.
     /// All callers share one retry timer and initializer. Dropping the caller
     /// driving it hands that role to another waiter without extending its
-    /// deadline or leaving a background retry running.
+    /// deadline or leaving a background retry running. A caller with no
+    /// budget cannot consume the first attempt after a local write.
     /// service/matching/user_data_manager.go:164-176,265-267,320-341,357-367,
     /// service/matching/task_queue_partition_manager.go:236-247,487-493 @ v1.32.0
     pub(crate) async fn wait_for_routing(
@@ -1450,6 +1457,11 @@ impl DeploymentRegistry {
         namespace_id: NamespaceId,
         budget: std::time::Duration,
     ) -> Result<Arc<RoutingSnapshot>, tokio::time::error::Elapsed> {
+        if budget.is_zero() {
+            // Tokio polls the inner future even at an expired deadline.
+            // Produce Elapsed without polling a query and then dropping it.
+            return tokio::time::timeout(budget, std::future::pending()).await;
+        }
         tokio::time::timeout(
             budget.min(MATCHING_CALL_TIMEOUT),
             self.initialize_routing(namespace_id),
@@ -1475,7 +1487,7 @@ impl DeploymentRegistry {
             }
             entry.initializing.get_or_insert_default().clone()
         };
-        initializing
+        let snapshot = initializing
             .get_or_init(|| async {
                 loop {
                     let retry_at = self
@@ -1496,7 +1508,24 @@ impl DeploymentRegistry {
                 }
             })
             .await
-            .clone()
+            .clone();
+        // A failed retry can finish initialization with a detached success.
+        // The cell would then hold a second reference to last_good forever,
+        // looking like an active reader to the idle sweep. A write may have
+        // installed a different initializer while we waited.
+        let mut cache = self
+            .routing_cache
+            .lock()
+            .expect("routing cache lock poisoned");
+        if let Some(entry) = cache.namespaces.get_mut(&namespace_id)
+            && entry
+                .initializing
+                .as_ref()
+                .is_some_and(|cell| Arc::ptr_eq(cell, &initializing))
+        {
+            entry.initializing = None;
+        }
+        snapshot
     }
 
     fn invalidate_routing(&self, namespace_id: NamespaceId) {
@@ -1505,8 +1534,8 @@ impl DeploymentRegistry {
             .lock()
             .expect("routing cache lock poisoned");
         if let Some(entry) = cache.namespaces.get_mut(&namespace_id) {
-            // Allow one shared attempt immediately after an applied write.
-            // Its readers cannot join a load that predates the write.
+            // The next caller can start a shared read without inheriting
+            // a delay or joining a load that predates the write.
             entry.retry_at = None;
             entry.invalidated.cancel();
             entry.invalidated = CancellationToken::new();

@@ -351,7 +351,7 @@ mod tests {
     use crate::{
         ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, StoredRoutingConfig,
         StoredWorkerDeployment, WorkerDeploymentRepository,
-        dsql::{DsqlPoolConfig, DsqlStore, ReservoirConfig},
+        dsql::{DsqlPoolConfig, DsqlStore, ReservoirConfig, codec},
     };
 
     fn fixed_now() -> OffsetDateTime {
@@ -363,6 +363,7 @@ mod tests {
             namespace_id,
             name: DeploymentName(name.to_owned()),
             create_time: fixed_now(),
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig::default(),
             last_modifier_identity: "tester".to_owned(),
             manager_identity: None,
@@ -378,6 +379,197 @@ mod tests {
             namespace_id,
             deployment_name: DeploymentName(name.to_owned()),
         }
+    }
+
+    fn member(build: &str) -> crate::StoredVersion {
+        crate::StoredVersion {
+            build_id: crate::BuildId(build.into()),
+            status: crate::WorkerDeploymentVersionStatus::Inactive,
+            create_time: fixed_now(),
+            routing_changed_time: None,
+            current_since_time: None,
+            ramping_since_time: None,
+            first_activation_time: None,
+            last_current_time: None,
+            last_deactivation_time: None,
+            ramp_percentage: 0.0,
+            drainage_info: None,
+            metadata: Default::default(),
+            compute_config: Default::default(),
+            last_modifier_identity: "worker".into(),
+            polled_task_queues: BTreeSet::new(),
+            create_request_ids: BTreeSet::from([format!("auto-create-{build}")]),
+            compute_config_request_ids: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn queue_routing_default_membership_limit_fits_one_dsql_value() {
+        let mut record = sample_deployment(NamespaceId::new(), "orders");
+        record.routing_config.revision_number = 100;
+        // Maximum cardinality under the registry defaults, disjoint families
+        // on each build, three types per family and a distinct delivery per build.
+        for i in 0..100 {
+            let mut version = member(&format!("orders-release-build-{i:03}"));
+            let route = crate::StoredQueueRouting {
+                revision_number: i + 1,
+                current: Some(version.build_id.clone()),
+                current_changed_time: Some(fixed_now()),
+                ramping: Some(crate::BuildId(format!(
+                    "orders-release-build-{:03}",
+                    (i + 1) % 100
+                ))),
+                ramp_percentage: 30.0,
+                ramp_percentage_changed_time: Some(fixed_now()),
+            };
+            for family in 0..100 {
+                for task_queue_type in [
+                    crate::DeploymentTaskQueueType::Workflow,
+                    crate::DeploymentTaskQueueType::Activity,
+                    crate::DeploymentTaskQueueType::Nexus,
+                ] {
+                    let key = crate::VersionTaskQueue {
+                        name: format!("orders-fulfillment-queue-{i:02}-{family:03}"),
+                        task_queue_type,
+                    };
+                    assert_eq!(key.name.len(), 31);
+                    version.polled_task_queues.insert(key.clone());
+                    record.queue_routing.insert(key, route.clone());
+                }
+            }
+            record.versions.insert(version.build_id.clone(), version);
+        }
+        assert_eq!(record.queue_routing.len(), 30_000);
+        let prefix = postcard::to_allocvec(&record).unwrap().len();
+        let bytes = codec::encode_worker_deployment(&record).unwrap();
+        assert_eq!(codec::decode_worker_deployment(&bytes).unwrap(), record);
+        assert_eq!(
+            (
+                prefix,
+                bytes.len(),
+                crate::write_budget::DSQL_MAX_VALUE_BYTES - bytes.len()
+            ),
+            (1_002_382, 1_040_524, 8_052)
+        );
+        record.last_modifier_identity.push_str(&"x".repeat(8_051));
+        assert_eq!(
+            codec::encode_worker_deployment(&record).unwrap().len(),
+            crate::write_budget::DSQL_MAX_VALUE_BYTES
+        );
+        record.last_modifier_identity.push('x');
+        assert!(
+            codec::encode_worker_deployment(&record)
+                .unwrap_err()
+                .to_string()
+                .contains("orders")
+        );
+    }
+
+    #[test]
+    fn queue_routing_refuses_oversized_values_before_sql() {
+        let mut record = sample_deployment(NamespaceId::new(), "orders");
+        record.last_modifier_identity = "x".repeat(crate::write_budget::DSQL_MAX_VALUE_BYTES);
+        let err = codec::encode_worker_deployment(&record)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("orders") && err.contains("1048576") && err.contains("split task queues"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn queue_routing_indices_cover_the_sorted_union_and_distinguish_legacy_values() {
+        let mut record = sample_deployment(NamespaceId::new(), "orders");
+        let mut first = member("C");
+        for (i, task_queue_type) in [
+            crate::DeploymentTaskQueueType::Workflow,
+            crate::DeploymentTaskQueueType::Activity,
+            crate::DeploymentTaskQueueType::Nexus,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = crate::VersionTaskQueue {
+                name: "same".into(),
+                task_queue_type,
+            };
+            first.polled_task_queues.insert(key.clone());
+            if i != 1 {
+                record.queue_routing.insert(
+                    key,
+                    crate::StoredQueueRouting {
+                        revision_number: 7,
+                        ramp_percentage: i as f32,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let mut second = member("R");
+        second
+            .polled_task_queues
+            .clone_from(&first.polled_task_queues);
+        for version in [first, second] {
+            record.versions.insert(version.build_id.clone(), version);
+        }
+        let bytes = codec::encode_worker_deployment(&record).unwrap();
+        assert_eq!(codec::decode_worker_deployment(&bytes).unwrap(), record);
+        let (_, suffix) = postcard::take_from_bytes::<StoredWorkerDeployment>(&bytes).unwrap();
+        assert_eq!(&suffix[suffix.len() - 4..], &[3, 1, 0, 2]);
+        for invalid in [[3, 1, 0, 3], [3, 1, 0, 1], [3, 2, 1, 0], [2, 1, 0, 2]] {
+            let mut corrupt = bytes.clone();
+            let start = corrupt.len() - 4;
+            corrupt[start..].copy_from_slice(&invalid);
+            assert!(
+                codec::decode_worker_deployment(&corrupt)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("orders")
+            );
+        }
+        record.versions.clear();
+        assert!(codec::encode_worker_deployment(&record).is_err());
+    }
+
+    #[test]
+    fn queue_routing_keeps_the_legacy_deployment_prefix() {
+        let mut record = sample_deployment(NamespaceId::new(), "orders");
+        record.routing_config.revision_number = 9;
+        let mut version = member("C");
+        version.polled_task_queues.insert(crate::VersionTaskQueue {
+            name: "shipping".into(),
+            task_queue_type: crate::DeploymentTaskQueueType::Activity,
+        });
+        record.versions.insert(version.build_id.clone(), version);
+        let legacy = postcard::to_allocvec(&record).unwrap();
+        assert_eq!(codec::decode_worker_deployment(&legacy).unwrap(), record);
+        let old_view = record.clone();
+        record.queue_routing.insert(
+            crate::VersionTaskQueue {
+                name: "shipping".into(),
+                task_queue_type: crate::DeploymentTaskQueueType::Activity,
+            },
+            crate::StoredQueueRouting {
+                revision_number: 8,
+                current: Some(crate::BuildId("C".into())),
+                current_changed_time: Some(fixed_now()),
+                ramping: None,
+                ramp_percentage: 30.0,
+                ramp_percentage_changed_time: Some(fixed_now()),
+            },
+        );
+        let bytes = codec::encode_worker_deployment(&record).unwrap();
+        assert!(bytes.starts_with(&legacy));
+        assert_eq!(codec::decode_worker_deployment(&bytes).unwrap(), record);
+        let earlier_reader = postcard::from_bytes::<StoredWorkerDeployment>(&bytes).unwrap();
+        assert_eq!(earlier_reader, old_view);
+        assert_eq!(postcard::to_allocvec(&earlier_reader).unwrap(), legacy);
+        let error = codec::decode_worker_deployment(&bytes[..bytes.len() - 1]).unwrap_err();
+        assert!(error.to_string().contains("orders"));
+        let mut future = legacy.clone();
+        future.extend([crate::api::QUEUE_ROUTING_VERSION + 1, 0xff]);
+        assert_eq!(codec::decode_worker_deployment(&future).unwrap(), old_view);
     }
 
     fn test_pool_config() -> DsqlPoolConfig {

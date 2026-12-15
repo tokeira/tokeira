@@ -834,7 +834,7 @@ impl InMemoryStore {
                 .is_some_and(|outbound| outbound.version != tokeira_kernel::OUTBOUND_STATE_VERSION)
         }) {
             return Err(SnapshotError::Extension(
-                "unsupported outbound state version",
+                "unsupported outbound state version".into(),
             ));
         }
         let version = snapshot_version(&store);
@@ -912,7 +912,9 @@ impl InMemoryStore {
         if legacy_runs.windows(2).any(|keys| keys[0] >= keys[1])
             || legacy_runs.iter().any(|key| !state.runs.contains_key(key))
         {
-            return Err(SnapshotError::Extension("invalid legacy source inventory"));
+            return Err(SnapshotError::Extension(
+                "invalid legacy source inventory".into(),
+            ));
         }
         if !trailing.is_empty() {
             let opens_extension = matches!(
@@ -932,12 +934,12 @@ impl InMemoryStore {
                 && (trailing.is_empty() || snapshot_version(&state) != found))
         {
             return Err(SnapshotError::Extension(
-                "snapshot contents and version disagree",
+                "snapshot contents and version disagree".into(),
             ));
         }
         for (key, bytes) in &state.retained_runs {
             let retained = crate::codec::decode_workflow_state(*key, bytes)
-                .map_err(|_| SnapshotError::Extension("invalid retained outbound source"))?;
+                .map_err(|_| SnapshotError::Extension("invalid retained outbound source".into()))?;
             if retained.is_open()
                 || state.runs.contains_key(key)
                 || !state
@@ -946,7 +948,7 @@ impl InMemoryStore {
                     .is_some_and(|record| record.phase == BulkWritePhase::Purging)
             {
                 return Err(SnapshotError::Extension(
-                    "retained source is not logically deleted",
+                    "retained source is not logically deleted".into(),
                 ));
             }
         }
@@ -955,7 +957,7 @@ impl InMemoryStore {
         for run in state.runs.values_mut() {
             if legacy_runs.contains(&run.run_key) && run.outbound.is_some() {
                 return Err(SnapshotError::Extension(
-                    "legacy run has current outbound metadata",
+                    "legacy run has current outbound metadata".into(),
                 ));
             }
             if !legacy_runs.contains(&run.run_key) {
@@ -970,9 +972,9 @@ impl InMemoryStore {
             );
             // Restore completes deferred deletions by rebuilding only current causes;
             // obsolete index rows carry no authoritative state.
-            for row in crate::derive_operations(run, home)
-                .map_err(|_| SnapshotError::Extension("invalid outbound operation metadata"))?
-            {
+            for row in crate::derive_operations(run, home).map_err(|_| {
+                SnapshotError::Extension("invalid outbound operation metadata".into())
+            })? {
                 state.outbound_operations.insert(row.incarnation.key, row);
             }
         }
@@ -1094,6 +1096,11 @@ pub const NAMESPACE_SECTION: u32 = 4;
 /// restores none, and startup seeds the default namespace.
 pub const NAMESPACE_DOCUMENT_SECTION: u32 = 5;
 
+/// A version byte then a postcard map from deployment keys to routing
+/// tables. The version 1 layout is frozen. Earlier readers skip the section,
+/// so no positional field moves in the embedded deployment records.
+const QUEUE_ROUTING_SECTION: u32 = 6;
+
 /// Errors from the [`InMemoryStore`] snapshot persist/restore surface.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -1119,7 +1126,7 @@ pub enum SnapshotError {
     /// The snapshot extension after the payload is malformed, or names a run
     /// the snapshot does not hold or names one twice.
     #[error("snapshot extension is malformed: {0}")]
-    Extension(&'static str),
+    Extension(String),
     /// The state failed to encode.
     #[error("failed to encode snapshot: {0}")]
     Encode(postcard::Error),
@@ -1231,7 +1238,7 @@ fn snapshot_extension(state: &StoreState, version: u32) -> Result<Vec<u8>, Snaps
     let mut runs = Vec::new();
     for run_key in run_keys {
         crate::codec::validate_state_extension(&state.runs[run_key])
-            .map_err(SnapshotError::Extension)?;
+            .map_err(|message| SnapshotError::Extension(message.into()))?;
         let extension =
             encode_state_extension(&state.runs[run_key]).map_err(SnapshotError::Encode)?;
         if !extension.is_empty() {
@@ -1258,10 +1265,24 @@ fn snapshot_extension(state: &StoreState, version: u32) -> Result<Vec<u8>, Snaps
             .iter()
             .map(|(_, record)| crate::namespace::encode_namespace_document(record))
             .collect::<anyhow::Result<Vec<_>>>()
-            .map_err(|_| SnapshotError::Extension("unencodable namespace record"))?;
+            .map_err(|_| SnapshotError::Extension("unencodable namespace record".into()))?;
         sections.push(ExtensionSection {
             tag: NAMESPACE_DOCUMENT_SECTION,
             payload: postcard::to_allocvec(&documents).map_err(SnapshotError::Encode)?,
+        });
+    }
+    let routes = state
+        .worker_deployments
+        .iter()
+        .filter(|(_, record)| !record.queue_routing.is_empty())
+        .map(|(key, record)| crate::api::QueueRoutingTable::pack(record).map(|table| (key, table)))
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()
+        .map_err(|error| SnapshotError::Extension(error.to_string()))?;
+    if !routes.is_empty() {
+        sections.push(ExtensionSection {
+            tag: QUEUE_ROUTING_SECTION,
+            payload: postcard::to_allocvec(&(crate::api::QUEUE_ROUTING_VERSION, &routes))
+                .map_err(SnapshotError::Encode)?,
         });
     }
     if version == SNAPSHOT_FORMAT_VERSION {
@@ -1272,7 +1293,7 @@ fn snapshot_extension(state: &StoreState, version: u32) -> Result<Vec<u8>, Snaps
 }
 
 /// Apply a snapshot extension to the store restored from the same snapshot.
-fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), &'static str> {
+fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), String> {
     for section in decode_extension(SNAPSHOT_EXTENSION_MAGIC, bytes)? {
         if section.tag == NAMESPACE_SECTION || section.tag == NAMESPACE_DOCUMENT_SECTION {
             let records: Vec<crate::StoredNamespace> = if section.tag == NAMESPACE_SECTION {
@@ -1305,8 +1326,48 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
                         .insert(record.namespace_id, record)
                         .is_some()
                 {
-                    return Err("invalid or duplicate namespace in snapshot extension");
+                    return Err("invalid or duplicate namespace in snapshot extension".into());
                 }
+            }
+            continue;
+        }
+        if section.tag == QUEUE_ROUTING_SECTION {
+            let Some((&version, payload)) = section.payload.split_first() else {
+                return Err("missing queue routing version".into());
+            };
+            if version != crate::api::QUEUE_ROUTING_VERSION {
+                tracing::warn!(
+                    version,
+                    "Ignoring unknown snapshot queue routing version. Upgrade before changing routing."
+                );
+                continue;
+            }
+            // Decode each map after its key so a corrupt value identifies the
+            // affected deployment even when it ends halfway through a field.
+            let malformed = "undecodable queue routing section";
+            let (count, mut rest) =
+                postcard::take_from_bytes::<usize>(payload).map_err(|_| malformed)?;
+            let mut listed = BTreeSet::new();
+            for _ in 0..count {
+                let (key, tail) =
+                    postcard::take_from_bytes::<DeploymentKey>(rest).map_err(|_| malformed)?;
+                let name = &key.deployment_name.0;
+                let deployment = state
+                    .worker_deployments
+                    .get_mut(&key)
+                    .ok_or_else(|| format!("queue routing names missing deployment {name}"))?;
+                if !listed.insert(key.clone()) {
+                    return Err(format!("duplicate queue routing for deployment {name}"));
+                }
+                let invalid = || format!("undecodable queue routing for deployment {name}");
+                let (table, remaining) =
+                    postcard::take_from_bytes::<crate::api::QueueRoutingTable>(tail)
+                        .map_err(|_| invalid())?;
+                deployment.queue_routing = table.unpack(deployment).ok_or_else(invalid)?;
+                rest = remaining;
+            }
+            if !rest.is_empty() {
+                return Err("trailing bytes in queue routing section".into());
             }
             continue;
         }
@@ -1319,10 +1380,12 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
                 .ok_or("undecodable bulk-write section")?;
             for record in records {
                 if state.runs.contains_key(&record.run_key) {
-                    return Err("snapshot extension records a bulk write for a run with state");
+                    return Err(
+                        "snapshot extension records a bulk write for a run with state".into(),
+                    );
                 }
                 if state.bulk_writes.insert(record.run_key, record).is_some() {
-                    return Err("bulk write recorded twice in the snapshot extension");
+                    return Err("bulk write recorded twice in the snapshot extension".into());
                 }
             }
             continue;
@@ -1336,7 +1399,7 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
         let mut listed = BTreeSet::new();
         for (run_key, extension) in runs {
             if !listed.insert(run_key) {
-                return Err("run listed twice in the snapshot extension");
+                return Err("run listed twice in the snapshot extension".into());
             }
             let run = state
                 .runs
@@ -4086,6 +4149,7 @@ mod tests {
             namespace_id,
             name: DeploymentName(name.to_owned()),
             create_time: fixed_now(),
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig::default(),
             last_modifier_identity: "tester".to_owned(),
             manager_identity: None,
@@ -4101,6 +4165,57 @@ mod tests {
             namespace_id,
             deployment_name: DeploymentName(name.to_owned()),
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_queue_routing_rejects_corruption_and_missing_deployments_but_skips_future_versions()
+     {
+        let ns = NamespaceId::new();
+        let key = deployment_key(ns, "orders");
+        let store = InMemoryStore::default();
+        let empty = store.snapshot().await.unwrap();
+        store
+            .put_deployment(sample_deployment(ns, "orders"), None)
+            .await
+            .unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        let restore = |base: &[u8], payload| {
+            let mut bytes = base.to_vec();
+            bytes.extend(framed_snapshot_extension(
+                SNAPSHOT_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: QUEUE_ROUTING_SECTION,
+                    payload,
+                }],
+            ));
+            InMemoryStore::from_snapshot(&bytes)
+        };
+        let version = crate::api::QUEUE_ROUTING_VERSION;
+        let payload = postcard::to_allocvec(&(
+            version,
+            BTreeMap::from([(
+                key.clone(),
+                (Vec::<crate::StoredQueueRouting>::new(), Vec::<u32>::new()),
+            )]),
+        ))
+        .unwrap();
+        let missing = restore(&empty, payload.clone()).unwrap_err().to_string();
+        assert!(missing.contains("missing deployment orders"));
+        let corrupt = restore(&snapshot, payload[..payload.len() - 1].to_vec())
+            .unwrap_err()
+            .to_string();
+        assert!(corrupt.contains("undecodable queue routing for deployment orders"));
+        assert!(restore(&snapshot, vec![version, 0xff]).is_err());
+        let restored = restore(&snapshot, vec![version + 1, 0xff]).unwrap();
+        assert!(
+            restored
+                .load_deployment(&key)
+                .await
+                .unwrap()
+                .unwrap()
+                .queue_routing
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -8930,9 +9045,7 @@ mod tests {
         #[test]
         fn property_malformed_snapshot_extensions_are_rejected(
             malformed in arb_malformed_snapshot_extension(),
-            // Tags 1–5 hold run state, bulk writes, physical placement, the earlier
-            // namespace records and the namespace documents.
-            unknown_tag in (NAMESPACE_DOCUMENT_SECTION + 1)..64,
+            unknown_tag in (QUEUE_ROUTING_SECTION + 1)..64,
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

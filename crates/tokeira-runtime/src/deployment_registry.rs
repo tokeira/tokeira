@@ -36,16 +36,18 @@ use tokeira_clock::{Clock, system_clock};
 use tokeira_storage::{
     BuildId, ComputeConfig, ComputeConfigScalingGroup, ComputeProvider, ComputeScaler,
     ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
-    DrainageInfo, RoutingConfigUpdateState, RunRepository, StoredRoutingConfig, StoredVersion,
-    StoredWorkerDeployment, VersionDrainageStatus, VersionMetadata, VersionTaskQueue,
-    WorkerDeploymentRepository, WorkerDeploymentVersionKey, WorkerDeploymentVersionStatus,
+    DrainageInfo, RoutingConfigUpdateState, RunRepository, StoredQueueRouting, StoredRoutingConfig,
+    StoredVersion, StoredWorkerDeployment, VersionDrainageStatus, VersionMetadata,
+    VersionTaskQueue, WorkerDeploymentRepository, WorkerDeploymentVersionKey,
+    WorkerDeploymentVersionStatus,
 };
 use tokeira_types::{
     BuildId as RuntimeBuildId, ControllerInstanceKey, DeploymentId, NamespaceId, Payload, TaskKind,
     TaskQueueName,
 };
 
-use tokio::sync::OnceCell;
+use tokio::{sync::OnceCell, time::Instant};
+use tokio_util::sync::CancellationToken;
 
 use crate::{DisabledWorkerComputeSink, WorkerComputeReconcileSink, WorkerRegistry};
 
@@ -57,6 +59,10 @@ const ACTIVE_POLLER_WINDOW: Duration = Duration::minutes(5);
 const DRAINAGE_VISIBILITY_GRACE_PERIOD: Duration = Duration::minutes(3);
 const DRAINAGE_REFRESH_INTERVAL: Duration = Duration::minutes(3);
 const VERSION_MEMBERSHIP_CACHE_TTL: Duration = Duration::seconds(1);
+/// Bound the frequency of background namespace scans independently of history's
+/// membership policy. One second keeps the usual propagation interval even when
+/// conformance tests override history.versionMembershipCacheTTL.
+pub(crate) const ROUTING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 // Negative answers can name arbitrary versions or queues. Count both kinds of
 // answer against the history cache's default, not the number of stored builds
 // (service/history/fx.go:504-518, common/dynamicconfig/constants.go:3240-3250 @ v1.32.0).
@@ -423,6 +429,100 @@ fn drainage_refresh_interval() -> Duration {
         .unwrap_or(DRAINAGE_REFRESH_INTERVAL)
 }
 
+#[derive(Default)]
+struct RoutingCache {
+    namespaces: HashMap<NamespaceId, NamespaceRouting>,
+    next_sweep: Option<Instant>,
+    sequence: u64,
+}
+
+type RoutingLoad = OnceCell<Result<Arc<RoutingSnapshot>, RegistryError>>;
+
+#[derive(Default)]
+struct NamespaceRouting {
+    used_since_sweep: bool,
+    last_good: Option<Arc<RoutingSnapshot>>,
+    load: Option<Arc<RoutingLoad>>,
+    invalidated: CancellationToken,
+}
+
+impl NamespaceRouting {
+    fn active(&mut self, now: Instant) -> bool {
+        // Let the fallback survive one sweep so another namespace refreshing
+        // at the same tick cannot discard it. Readers and watchers retain
+        // their answers, but an abandoned initializer cannot pin one forever.
+        std::mem::take(&mut self.used_since_sweep)
+            || self
+                .load
+                .as_ref()
+                .is_some_and(|load| Arc::strong_count(load) > 1)
+            || self
+                .last_good
+                .as_ref()
+                .is_some_and(|snapshot| now < snapshot.expires || Arc::strong_count(snapshot) > 1)
+    }
+}
+
+/// One complete listing serves every queue type. Its age determines when to
+/// look for changes, never whether already queued work can be handed out
+/// (service/matching/task_queue_partition_manager.go:1116-1156 @ v1.32.0).
+#[derive(Debug)]
+pub(crate) struct RoutingSnapshot {
+    sequence: u64,
+    expires: Instant,
+    invalidated: CancellationToken,
+    records: Arc<[StoredWorkerDeployment]>,
+}
+
+impl RoutingSnapshot {
+    /// Two reads can finish at the same clock tick across a local write.
+    pub(crate) fn newer_than(&self, other: &Self) -> bool {
+        self.sequence > other.sequence
+    }
+
+    /// Cancellation is sticky, including a write between selection and
+    /// enqueue. A remote write is visible on the next timed refresh.
+    pub(crate) async fn changed(&self) {
+        tokio::select! {
+            _ = self.invalidated.cancelled() => {}
+            _ = tokio::time::sleep_until(self.expires) => {}
+        }
+    }
+
+    /// Nexus has no originating workflow directive or preferred deployment.
+    /// service/matching/task_queue_partition_manager.go:1118-1128 @ v1.32.0
+    pub(crate) fn nexus_routing(&self, queue: &str) -> StoredRoutingConfig {
+        self.routing(queue, DeploymentTaskQueueType::Nexus, None)
+    }
+
+    fn routing(
+        &self,
+        queue: &str,
+        kind: DeploymentTaskQueueType,
+        preferred: Option<&str>,
+    ) -> StoredRoutingConfig {
+        let records = &self.records;
+        let queue = task_queue_family_name(queue);
+        if let Some(name) = preferred {
+            let preferred = records.iter().find(|record| record.name.0 == name);
+            // A workflow stays in its deployment. An activity without
+            // membership falls through to its own independent deployment.
+            if kind == DeploymentTaskQueueType::Workflow
+                || preferred.is_some_and(|record| deployment_has_task_queue(record, queue, kind))
+            {
+                return preferred
+                    .map(|record| queue_routing(record, queue, kind))
+                    .unwrap_or_default();
+            }
+        }
+        records
+            .iter()
+            .find(|record| deployment_has_task_queue(record, queue, kind))
+            .map(|record| queue_routing(record, queue, kind))
+            .unwrap_or_default()
+    }
+}
+
 /// Runtime owner for Worker Deployment registry state.
 #[derive(Clone)]
 pub struct DeploymentRegistry {
@@ -433,6 +533,7 @@ pub struct DeploymentRegistry {
     worker_registry: WorkerRegistry,
     clock: Arc<dyn Clock>,
     membership_cache: Arc<Mutex<MembershipCache>>,
+    routing_cache: Arc<Mutex<RoutingCache>>,
     worker_compute_reconcile_sink: Arc<Mutex<Arc<dyn WorkerComputeReconcileSink>>>,
 }
 
@@ -466,6 +567,7 @@ impl DeploymentRegistry {
             worker_registry,
             clock,
             membership_cache: Arc::default(),
+            routing_cache: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
@@ -499,6 +601,7 @@ impl DeploymentRegistry {
             worker_registry,
             clock,
             membership_cache: Arc::default(),
+            routing_cache: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
@@ -957,6 +1060,7 @@ impl DeploymentRegistry {
                     namespace_id: cmd.namespace_id,
                     name: cmd.deployment_name.clone(),
                     create_time: now,
+                    queue_routing: Default::default(),
                     routing_config: StoredRoutingConfig::default(),
                     last_modifier_identity: cmd.identity.clone(),
                     manager_identity: None,
@@ -1011,106 +1115,66 @@ impl DeploymentRegistry {
                 name: cmd.task_queue.clone(),
                 task_queue_type: cmd.task_queue_type,
             };
-            match loaded {
-                None => {
-                    if max_versions == 0 {
-                        return Err(version_limit_error(
-                            &cmd.deployment_name,
-                            &cmd.build_id,
-                            max_versions,
-                        ));
-                    }
-                    if max_task_queue_families == 0 {
-                        return Err(task_queue_limit_error(
-                            &cmd.task_queue,
-                            max_task_queue_families,
-                        ));
-                    }
-                    let mut versions = BTreeMap::new();
-                    versions.insert(
-                        cmd.build_id.clone(),
-                        auto_polled_version(&cmd, now, task_queue, &auto_request_id),
-                    );
-                    Ok(RegistryMutation::Put(
-                        StoredWorkerDeployment {
-                            namespace_id: cmd.namespace_id,
-                            name: cmd.deployment_name.clone(),
-                            create_time: now,
-                            routing_config: StoredRoutingConfig::default(),
-                            last_modifier_identity: cmd.identity.clone(),
-                            manager_identity: None,
-                            routing_config_update_state: RoutingConfigUpdateState::Completed,
-                            versions,
-                            conflict_token: ConflictToken::default(),
-                            create_request_ids: BTreeSet::from([auto_request_id.clone()]),
-                        },
-                        (),
-                    ))
+            let mut next = loaded.cloned().unwrap_or_else(|| {
+                synthesized_no_pollers_deployment(
+                    cmd.namespace_id,
+                    &cmd.deployment_name,
+                    &cmd.identity,
+                    now,
+                )
+            });
+            if let Some(version) = next.versions.get_mut(&cmd.build_id) {
+                let family_exists = version
+                    .polled_task_queues
+                    .iter()
+                    .any(|registered| registered.name == task_queue.name);
+                if !family_exists && task_queue_family_count(version) >= max_task_queue_families {
+                    return Err(task_queue_limit_error(
+                        &cmd.task_queue,
+                        max_task_queue_families,
+                    ));
                 }
-                Some(record) => {
-                    let mut next = record.clone();
-                    match next.versions.get_mut(&cmd.build_id) {
-                        Some(version) => {
-                            // A poller arriving at a version created via the API
-                            // (CREATED, no poller yet) promotes it to INACTIVE; record
-                            // the freshly-polled task queue. Everything else already
-                            // present is a no-op.
-                            let mut changed = false;
-                            let family_exists = version
-                                .polled_task_queues
-                                .iter()
-                                .any(|registered| registered.name == task_queue.name);
-                            if !family_exists
-                                && task_queue_family_count(version) >= max_task_queue_families
-                            {
-                                return Err(task_queue_limit_error(
-                                    &cmd.task_queue,
-                                    max_task_queue_families,
-                                ));
-                            }
-                            if version.status == WorkerDeploymentVersionStatus::Created {
-                                version.status = WorkerDeploymentVersionStatus::Inactive;
-                                changed = true;
-                            }
-                            if version.polled_task_queues.insert(task_queue) {
-                                changed = true;
-                            }
-                            if changed {
-                                Ok(RegistryMutation::Put(next, ()))
-                            } else {
-                                Ok(RegistryMutation::Unchanged(()))
-                            }
-                        }
-                        None => {
-                            if next.versions.len() >= max_versions
-                                && !try_delete_oldest_eligible_version(
-                                    &mut next,
-                                    self.worker_registry(),
-                                    now,
-                                    poller_window,
-                                )
-                            {
-                                return Err(version_limit_error(
-                                    &cmd.deployment_name,
-                                    &cmd.build_id,
-                                    max_versions,
-                                ));
-                            }
-                            if max_task_queue_families == 0 {
-                                return Err(task_queue_limit_error(
-                                    &cmd.task_queue,
-                                    max_task_queue_families,
-                                ));
-                            }
-                            next.versions.insert(
-                                cmd.build_id.clone(),
-                                auto_polled_version(&cmd, now, task_queue, &auto_request_id),
-                            );
-                            Ok(RegistryMutation::Put(next, ()))
-                        }
-                    }
+                // A repeat poll must not refresh a queue skipped by an intervening ramp.
+                // service/worker/workerdeployment/version_workflow.go:774-790 @ v1.32.0
+                if !version.polled_task_queues.insert(task_queue.clone()) {
+                    return Ok(RegistryMutation::Unchanged(()));
                 }
+                if version.status == WorkerDeploymentVersionStatus::Created {
+                    version.status = WorkerDeploymentVersionStatus::Inactive;
+                }
+            } else {
+                if next.versions.len() >= max_versions
+                    && !try_delete_oldest_eligible_version(
+                        &mut next,
+                        self.worker_registry(),
+                        now,
+                        poller_window,
+                    )
+                {
+                    return Err(version_limit_error(
+                        &cmd.deployment_name,
+                        &cmd.build_id,
+                        max_versions,
+                    ));
+                }
+                if max_task_queue_families == 0 {
+                    return Err(task_queue_limit_error(
+                        &cmd.task_queue,
+                        max_task_queue_families,
+                    ));
+                }
+                next.versions.insert(
+                    cmd.build_id.clone(),
+                    auto_polled_version(&cmd, now, task_queue.clone(), &auto_request_id),
+                );
             }
+            // Even an inactive build delivers the full configuration on first
+            // registration. The CAS retry reads it again if routing wins the race.
+            // service/worker/workerdeployment/workflow.go:706-741 and
+            // service/worker/workerdeployment/version_workflow.go:1531-1552 @ v1.32.0
+            next.queue_routing
+                .insert(task_queue, delivered_route(&next.routing_config));
+            Ok(RegistryMutation::Put(next, ()))
         })
         .await
         .map(|_| ())
@@ -1184,100 +1248,159 @@ impl DeploymentRegistry {
         .map(|_| ())
     }
 
+    /// Dispatch and describe coalesce even empty listings. A local write
+    /// racing the read forces a retry against the new generation.
+    pub(crate) async fn routing_snapshot(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Arc<RoutingSnapshot>, RegistryError> {
+        loop {
+            if let Some(result) = self.refresh_routing(namespace_id).await {
+                return result;
+            }
+        }
+    }
+
+    /// One attempt for a watcher. None means that a local write overtook
+    /// this read, so the watcher can pace its retry like any other refresh.
+    pub(crate) async fn refresh_routing(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Option<Result<Arc<RoutingSnapshot>, RegistryError>> {
+        let (load, invalidated) = {
+            let mut cache = self
+                .routing_cache
+                .lock()
+                .expect("routing cache lock poisoned");
+            let now = Instant::now();
+            if cache.next_sweep.is_none_or(|next| now >= next) {
+                // The caller is refreshing this namespace, so keep its last
+                // answer even when this call also triggers the idle sweep.
+                cache
+                    .namespaces
+                    .retain(|id, entry| *id == namespace_id || entry.active(now));
+                cache.next_sweep = Some(now + ROUTING_CACHE_TTL);
+            }
+            let entry = cache.namespaces.entry(namespace_id).or_default();
+            entry.used_since_sweep = true;
+            if let Some(snapshot) = &entry.last_good
+                && now < snapshot.expires
+                && !snapshot.invalidated.is_cancelled()
+            {
+                return Some(Ok(snapshot.clone()));
+            }
+            (
+                entry.load.get_or_insert_default().clone(),
+                entry.invalidated.clone(),
+            )
+        };
+        let result = load
+            .get_or_init(|| async {
+                let records = self
+                    .repository
+                    .list_all_for_namespace(namespace_id)
+                    .await
+                    .map(|mut records| {
+                        records.sort_by(|a, b| a.name.cmp(&b.name));
+                        Arc::from(records)
+                    });
+                if let Err(error) = &records {
+                    // Log once per storage failure, regardless of how many
+                    // dispatchers and watchers joined this load.
+                    tracing::warn!(?namespace_id, %error, "Failed to load task queue routing");
+                }
+                let mut cache = self
+                    .routing_cache
+                    .lock()
+                    .expect("routing cache lock poisoned");
+                let RoutingCache {
+                    namespaces,
+                    sequence,
+                    ..
+                } = &mut *cache;
+                // Detach before waking waiters. They share this result, while
+                // a new caller can retry a failure immediately. Never clear a
+                // replacement installed after a local write.
+                if invalidated.is_cancelled() {
+                    return Err(RegistryError::RoutingUnavailable);
+                }
+                let entry = namespaces
+                    .get_mut(&namespace_id)
+                    .expect("active load retained");
+                entry.load = None;
+                entry.used_since_sweep = true;
+                match records {
+                    Ok(records) => {
+                        *sequence += 1;
+                        let snapshot = Arc::new(RoutingSnapshot {
+                            sequence: *sequence,
+                            expires: Instant::now() + ROUTING_CACHE_TTL,
+                            invalidated: invalidated.clone(),
+                            records,
+                        });
+                        entry.last_good = Some(snapshot.clone());
+                        Ok(snapshot)
+                    }
+                    // Matching retains user data on refresh failure and propagates
+                    // initialization errors instead of dispatching unversioned
+                    // (service/matching/user_data_manager.go:237-240,398-415,426-437
+                    // and service/matching/matching_engine.go:598-601,640-643,2650-2653 @ v1.32.0).
+                    Err(_) => entry
+                        .last_good
+                        .clone()
+                        .ok_or(RegistryError::RoutingUnavailable),
+                }
+            })
+            .await;
+        (!invalidated.is_cancelled()).then(|| result.clone())
+    }
+
+    fn invalidate_routing(&self, namespace_id: NamespaceId) {
+        let mut cache = self
+            .routing_cache
+            .lock()
+            .expect("routing cache lock poisoned");
+        if let Some(entry) = cache.namespaces.get_mut(&namespace_id) {
+            // Retain the last complete answer only as a fallback. The old
+            // load cannot replace it after this write, even if it finishes late.
+            entry.invalidated.cancel();
+            entry.invalidated = CancellationToken::new();
+            entry.load = None;
+        }
+    }
+
     /// Resolve the Worker Deployment versioning view for one task queue, as
     /// surfaced by `DescribeTaskQueue.versioning_info`.
     ///
-    /// Temporal stores this on per-task-queue user data synced from the owning
-    /// deployment and recomputes it via `CalculateTaskQueueVersioningInfo`
-    /// (`service/matching/task_queue_partition_manager.go:976 @ v1.31.0`). Tokeira
-    /// derives the same answer from the registry: a task queue's current/ramping
-    /// version is its deployment's current/ramping version *iff that version has
-    /// actually polled this task queue*. A current/ramping version that does not
-    /// include the task queue routes it to unversioned workers, so it is reported
-    /// as nil (which the edge renders as `__unversioned__` for the deprecated
-    /// string field). Returns `None` when no deployment version has ever polled
-    /// the task queue.
+    /// Each queue type reports the delivery that dispatch uses, including
+    /// the percentage timestamp for an active ramp. A same-named queue of
+    /// another type may have missed that delivery.
+    /// service/matching/task_queue_partition_manager.go:1256-1282 @ v1.32.0
     pub async fn task_queue_versioning(
         &self,
         namespace_id: NamespaceId,
         task_queue: &str,
+        queue_type: DeploymentTaskQueueType,
     ) -> Result<Option<TaskQueueVersioningView>, RegistryError> {
-        let deployments = self
-            .repository
-            .list_all_for_namespace(namespace_id)
-            .await
-            .map_err(RegistryError::from_storage_error)?;
-        // Deterministic order: a task queue is normally owned by a single
-        // deployment, but if more than one references it we resolve against the
-        // lexicographically-first deployment so the answer is stable across calls.
-        let mut deployments = deployments;
-        deployments.sort_by(|left, right| left.name.cmp(&right.name));
-
-        for record in &deployments {
-            let version_polls_queue = |version: &WorkerDeploymentVersionKey| {
-                record
-                    .versions
-                    .get(&version.build_id)
-                    .is_some_and(|stored| {
-                        stored
-                            .polled_task_queues
-                            .iter()
-                            .any(|polled| polled.name == task_queue)
-                    })
-            };
-            let any_version_polls = record.versions.values().any(|stored| {
-                stored
-                    .polled_task_queues
-                    .iter()
-                    .any(|polled| polled.name == task_queue)
-            });
-            if !any_version_polls {
+        let snapshot = self.routing_snapshot(namespace_id).await?;
+        let deployments = &snapshot.records;
+        let task_queue = task_queue_family_name(task_queue);
+        for record in deployments.iter() {
+            if !deployment_has_task_queue(record, task_queue, queue_type) {
                 continue;
             }
-
-            let current_version = record
-                .routing_config
-                .current_version
-                .as_ref()
-                .filter(|version| version_polls_queue(version))
-                .cloned();
-            let ramping_version = record
-                .routing_config
-                .ramping_version
-                .as_ref()
-                .filter(|version| version_polls_queue(version))
-                .cloned();
-            // An unversioned ramp diverts traffic from the current version to
-            // unversioned workers, so it applies to the task queues served by the
-            // current version. Surface it on this queue when the current version
-            // polls it.
-            let ramping_to_unversioned = record.routing_config.ramping_to_unversioned
-                && record
-                    .routing_config
-                    .current_version
-                    .as_ref()
-                    .is_some_and(version_polls_queue);
-            let ramping_active = ramping_version.is_some() || ramping_to_unversioned;
-            let ramping_percentage = if ramping_active {
-                record.routing_config.ramping_version_percentage
-            } else {
-                0.0
-            };
-            let update_time = [
-                record.routing_config.current_version_changed_time,
-                ramping_active
-                    .then_some(record.routing_config.ramping_version_changed_time)
-                    .flatten(),
-            ]
-            .into_iter()
-            .flatten()
-            .max();
+            let config = queue_routing(record, task_queue, queue_type);
+            let ramping = config.ramping_version.is_some() || config.ramping_to_unversioned;
             return Ok(Some(TaskQueueVersioningView {
-                current_version,
-                ramping_version,
-                ramping_to_unversioned,
-                ramping_percentage,
-                update_time,
+                update_time: config.current_version_changed_time.max(
+                    ramping
+                        .then_some(config.ramping_version_percentage_changed_time)
+                        .flatten(),
+                ),
+                current_version: config.current_version,
+                ramping_version: config.ramping_version,
+                ramping_to_unversioned: config.ramping_to_unversioned,
+                ramping_percentage: config.ramping_version_percentage,
             }));
         }
         Ok(None)
@@ -1297,40 +1420,11 @@ impl DeploymentRegistry {
         task_queue: &str,
         preferred_deployment: Option<&str>,
     ) -> Result<StoredRoutingConfig, RegistryError> {
-        if let Some(deployment_name) = preferred_deployment {
-            let key = DeploymentKey {
-                namespace_id,
-                deployment_name: DeploymentName(deployment_name.to_string()),
-            };
-            return self
-                .repository
-                .load_deployment(&key)
-                .await
-                .map_err(RegistryError::from_storage_error)
-                .map(|record| {
-                    record
-                        .map(|record| workflow_queue_routing(record, task_queue))
-                        .unwrap_or_default()
-                });
-        }
-
-        let mut deployments = self
-            .repository
-            .list_all_for_namespace(namespace_id)
-            .await
-            .map_err(RegistryError::from_storage_error)?;
-        deployments.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(deployments
-            .into_iter()
-            .find(|deployment| {
-                deployment_has_task_queue(
-                    deployment,
-                    task_queue_family_name(task_queue),
-                    DeploymentTaskQueueType::Workflow,
-                )
-            })
-            .map(|deployment| workflow_queue_routing(deployment, task_queue))
-            .unwrap_or_default())
+        Ok(self.routing_snapshot(namespace_id).await?.routing(
+            task_queue,
+            DeploymentTaskQueueType::Workflow,
+            preferred_deployment,
+        ))
     }
 
     /// Resolve the durable routing config governing an activity task queue.
@@ -1339,45 +1433,18 @@ impl DeploymentRegistry {
     /// actually polled this activity queue. Otherwise the activity is independent
     /// and follows the deployment registered on its own queue. This is the
     /// observable distinction made while adding an activity to matching
-    /// (`service/matching/task_queue_partition_manager.go:getPhysicalQueuesForAdd
-    /// @ v1.31.0`), expressed over Tokeira's durable registry rather than a
-    /// matching-service-local user-data cache.
+    /// (service/matching/task_queue_partition_manager.go:2144-2165,2186-2196 @ v1.32.0).
     pub(crate) async fn activity_task_routing_config(
         &self,
         namespace_id: NamespaceId,
         task_queue: &str,
         preferred_deployment: Option<&str>,
     ) -> Result<StoredRoutingConfig, RegistryError> {
-        let task_queue = task_queue_family_name(task_queue);
-        if let Some(deployment_name) = preferred_deployment {
-            let key = DeploymentKey {
-                namespace_id,
-                deployment_name: DeploymentName(deployment_name.to_string()),
-            };
-            if let Some(record) = self
-                .repository
-                .load_deployment(&key)
-                .await
-                .map_err(RegistryError::from_storage_error)?
-                && deployment_has_task_queue(&record, task_queue, DeploymentTaskQueueType::Activity)
-            {
-                return Ok(record.routing_config);
-            }
-        }
-
-        let mut deployments = self
-            .repository
-            .list_all_for_namespace(namespace_id)
-            .await
-            .map_err(RegistryError::from_storage_error)?;
-        deployments.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(deployments
-            .into_iter()
-            .find(|deployment| {
-                deployment_has_task_queue(deployment, task_queue, DeploymentTaskQueueType::Activity)
-            })
-            .map(|deployment| deployment.routing_config)
-            .unwrap_or_default())
+        Ok(self.routing_snapshot(namespace_id).await?.routing(
+            task_queue,
+            DeploymentTaskQueueType::Activity,
+            preferred_deployment,
+        ))
     }
 
     /// Whether one concrete deployment version has polled an activity queue.
@@ -1394,21 +1461,21 @@ impl DeploymentRegistry {
         deployment_name: &str,
         build_id: &str,
     ) -> Result<bool, RegistryError> {
-        let key = DeploymentKey {
-            namespace_id,
-            deployment_name: DeploymentName(deployment_name.to_string()),
-        };
         Ok(self
-            .repository
-            .load_deployment(&key)
-            .await
-            .map_err(RegistryError::from_storage_error)?
-            .and_then(|record| record.versions.get(&BuildId(build_id.to_string())).cloned())
-            .is_some_and(|version| {
-                version.polled_task_queues.iter().any(|polled| {
-                    polled.name == task_queue_family_name(task_queue)
-                        && polled.task_queue_type == DeploymentTaskQueueType::Activity
-                })
+            .routing_snapshot(namespace_id)
+            .await?
+            .records
+            .iter()
+            .find(|record| record.name.0 == deployment_name)
+            .is_some_and(|record| {
+                serves_queue(
+                    record,
+                    &BuildId(build_id.to_owned()),
+                    &VersionTaskQueue {
+                        name: task_queue_family_name(task_queue).to_string(),
+                        task_queue_type: DeploymentTaskQueueType::Activity,
+                    },
+                )
             }))
     }
 
@@ -1455,7 +1522,10 @@ impl DeploymentRegistry {
                 .await
                 .map_err(RegistryError::from_storage_error)?
             {
-                DeploymentCasResult::Applied { .. } => return Ok(()),
+                DeploymentCasResult::Applied { .. } => {
+                    self.invalidate_routing(key.namespace_id);
+                    return Ok(());
+                }
                 // Another writer advanced (or removed) the record between load and
                 // delete; reload and re-evaluate against the fresh snapshot.
                 DeploymentCasResult::Conflict | DeploymentCasResult::NotFound => continue,
@@ -1639,11 +1709,8 @@ impl DeploymentRegistry {
     pub(crate) async fn stats_deployments(
         &self,
         namespace_id: NamespaceId,
-    ) -> Result<Vec<StoredWorkerDeployment>, RegistryError> {
-        self.repository
-            .list_all_for_namespace(namespace_id)
-            .await
-            .map_err(RegistryError::from_storage_error)
+    ) -> Result<Arc<[StoredWorkerDeployment]>, RegistryError> {
+        Ok(self.routing_snapshot(namespace_id).await?.records.clone())
     }
 
     pub async fn delete_version(&self, cmd: DeleteVersion) -> Result<(), RegistryError> {
@@ -1683,7 +1750,7 @@ impl DeploymentRegistry {
 
             let mut next = record.clone();
             record_deployment_modifier(&mut next, &cmd.identity);
-            next.versions.remove(&version.build_id);
+            remove_version(&mut next, &version.build_id);
             Ok(RegistryMutation::Put(next, ()))
         })
         .await
@@ -2288,7 +2355,7 @@ impl DeploymentRegistry {
         ) -> Result<RegistryMutation<T>, RegistryError>,
     {
         for _ in 0..MAX_CAS_ATTEMPTS {
-            let loaded = self
+            let mut loaded = self
                 .repository
                 .load_deployment(key)
                 .await
@@ -2296,6 +2363,9 @@ impl DeploymentRegistry {
             let expected = loaded.as_ref().map(|record| record.conflict_token);
             let now = self.now();
 
+            // Capture the old memberships before a registration or eviction
+            // can change which targets a document without deliveries implies.
+            let seeded = loaded.as_mut().and_then(seed_legacy_queue_routes);
             match validate(loaded.as_ref(), now)? {
                 RegistryMutation::Unchanged(value) => {
                     return Ok(RegistryCommit {
@@ -2311,6 +2381,8 @@ impl DeploymentRegistry {
                         .map_err(RegistryError::from_storage_error)?
                     {
                         DeploymentCasResult::Applied { token } => {
+                            self.invalidate_routing(key.namespace_id);
+                            report_seeded_routes(key, seeded);
                             return Ok(RegistryCommit {
                                 conflict_token: Some(token),
                                 value,
@@ -2391,9 +2463,11 @@ impl DeploymentRegistry {
             // An empty identity also replaces the previous modifier.
             // service/worker/workerdeployment/workflow.go:964-965,1531-1532 @ v1.32.0
             identity.clone_into(&mut next.last_modifier_identity);
+            let seeded = seed_legacy_queue_routes(&mut next);
             if changed {
                 next = apply(next, now).await?;
                 refresh_version_routing_state(&mut next, now);
+                deliver_routing_change(&mut next, &previous);
             }
             let mut view = deployment_view(&next);
             match self
@@ -2403,6 +2477,8 @@ impl DeploymentRegistry {
                 .map_err(RegistryError::from_storage_error)?
             {
                 DeploymentCasResult::Applied { token } => {
+                    self.invalidate_routing(key.namespace_id);
+                    report_seeded_routes(key, seeded);
                     view.conflict_token = token;
                     return Ok((view, previous));
                 }
@@ -2741,6 +2817,9 @@ pub struct VersionMetadataView {
 /// Runtime registry errors mapped by the edge to public RPC statuses.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum RegistryError {
+    /// No complete routing listing is available. Retry without changing the request.
+    #[error("task queue routing unavailable")]
+    RoutingUnavailable,
     #[error("worker deployment already exists")]
     AlreadyExists,
     #[error("worker deployment already exists (auto-created from worker polls)")]
@@ -2982,9 +3061,27 @@ fn try_delete_oldest_eligible_version(
         })
         .map(|(build_id, _)| build_id);
 
-    candidate
-        .and_then(|build_id| deployment.versions.remove(&build_id))
-        .is_some()
+    candidate.is_some_and(|build_id| remove_version(deployment, &build_id))
+}
+
+// Drainage changes only status. Explicit deletion and eviction forget the
+// build, dropping a queue's configuration only with its last membership.
+// service/worker/workerdeployment/version_workflow.go:588-605,613-640,1200-1212
+// and service/matching/matching_engine.go:3857-3894 @ v1.32.0
+fn remove_version(deployment: &mut StoredWorkerDeployment, build: &BuildId) -> bool {
+    let Some(removed) = deployment.versions.remove(build) else {
+        return false;
+    };
+    for queue in removed.polled_task_queues {
+        if !deployment
+            .versions
+            .values()
+            .any(|v| v.polled_task_queues.contains(&queue))
+        {
+            deployment.queue_routing.remove(&queue);
+        }
+    }
+    true
 }
 
 fn ensure_version_available(
@@ -3318,75 +3415,213 @@ fn validate_compute_config_shape(compute_config: &ComputeConfig) -> Result<(), R
         .map_err(|error| RegistryError::InvalidArgument(error.to_string()))
 }
 
-/// Resolve the workflow queue's targets and their revisions from one registry
-/// read. The deployment-wide revision returned by Describe stays unchanged.
+fn delivered_route(config: &StoredRoutingConfig) -> StoredQueueRouting {
+    StoredQueueRouting {
+        revision_number: config.revision_number,
+        current: config.current_version.as_ref().map(|v| v.build_id.clone()),
+        current_changed_time: config.current_version_changed_time,
+        ramping: config.ramping_version.as_ref().map(|v| v.build_id.clone()),
+        ramp_percentage: config.ramping_version_percentage,
+        ramp_percentage_changed_time: config.ramping_version_percentage_changed_time,
+    }
+}
+
+// Registration and routing read the same token. If registration wins, the
+// retried change sees its membership. If routing wins, registration delivers
+// the winning config. There are no delayed writers, so the two senders of one
+// change can only overwrite each other with identical data.
+// service/matching/matching_engine.go:2314-2323 and
+// service/worker/workerdeployment/version_workflow.go:1345-1369,1440-1466 @ v1.32.0
+fn deliver_routing_change(deployment: &mut StoredWorkerDeployment, previous: &StoredRoutingConfig) {
+    let next = &deployment.routing_config;
+    let (old_sender, new_sender) = if previous.current_version != next.current_version {
+        // Promotion clears the ramp in this same delivery to both currents.
+        // service/worker/workerdeployment/workflow.go:1433-1508 @ v1.32.0
+        (&previous.current_version, &next.current_version)
+    } else {
+        // Setting or clearing an unversioned ramp goes through current. Moving
+        // it to a build goes only through that build. A displaced named ramp
+        // always sends, even if the new ramp has no queues in common with it.
+        // service/worker/workerdeployment/workflow.go:996-1005,1063-1098,1120-1126 @ v1.32.0
+        let sender = if next.ramping_to_unversioned
+            || (previous.ramping_to_unversioned && next.ramping_version.is_none())
+        {
+            &next.current_version
+        } else {
+            &next.ramping_version
+        };
+        (&previous.ramping_version, sender)
+    };
+    let route = delivered_route(next);
+    for sender in [old_sender, new_sender].into_iter().flatten() {
+        if let Some(version) = deployment.versions.get(&sender.build_id) {
+            for queue in &version.polled_task_queues {
+                deployment
+                    .queue_routing
+                    .insert(queue.clone(), route.clone());
+            }
+        }
+    }
+}
+
+fn serves_queue(
+    deployment: &StoredWorkerDeployment,
+    build: &BuildId,
+    queue: &VersionTaskQueue,
+) -> bool {
+    deployment
+        .versions
+        .get(build)
+        .is_some_and(|v| v.polled_task_queues.contains(queue))
+}
+
+// A deployment without the suffix has no delivery history. Preserve its
+// answers: one eligible target used its own revision, two active targets
+// with revisions shared the deployment revision. Only current could supply
+// an unversioned ramp. Freeze this result before changing the source fields.
+fn legacy_queue_route(
+    deployment: &StoredWorkerDeployment,
+    queue: &VersionTaskQueue,
+) -> StoredQueueRouting {
+    let config = &deployment.routing_config;
+    let mut route = delivered_route(config);
+    let serves = |build: &BuildId| serves_queue(deployment, build, queue);
+    let current = route.current.as_ref().is_none_or(serves);
+    if config.ramping_to_unversioned && (!current || route.current.is_none()) {
+        route.ramp_percentage = 0.0;
+        route.ramp_percentage_changed_time = None;
+    }
+    let ramp = route
+        .ramping
+        .as_ref()
+        .map_or(route.ramp_percentage > 0.0, serves);
+    let current_revision = if current {
+        config.current_version_revision_number
+    } else {
+        0
+    };
+    let ramp_revision = if ramp {
+        config.ramping_version_revision_number
+    } else {
+        0
+    };
+    if current_revision == 0 || ramp_revision == 0 {
+        route.revision_number = current_revision.max(ramp_revision);
+    }
+    route
+}
+
+fn seed_legacy_queue_routes(deployment: &mut StoredWorkerDeployment) -> Option<usize> {
+    if !deployment.queue_routing.is_empty() {
+        return None;
+    }
+    for version in deployment.versions.values() {
+        for queue in &version.polled_task_queues {
+            if !deployment.queue_routing.contains_key(queue) {
+                let route = legacy_queue_route(deployment, queue);
+                deployment.queue_routing.insert(queue.clone(), route);
+            }
+        }
+    }
+    let count = deployment.queue_routing.len();
+    (count > 0 && deployment.routing_config.revision_number > 0).then_some(count)
+}
+
+fn report_seeded_routes(key: &DeploymentKey, seeded: Option<usize>) {
+    // Only a winning write materializes the fallback. Counting a failed CAS
+    // would double-count a racing writer. Keep unbounded names out of labels.
+    if let Some(queue_count) = seeded {
+        metrics::counter!(crate::metrics::QUEUE_ROUTING_RESEEDS_TOTAL).increment(1);
+        tracing::warn!(namespace = ?key.namespace_id, deployment = %key.deployment_name.0, queue_count,
+            "Rebuilt missing queue routing from deployment fields. A queue may have lost a retained ramp. Finish the rollout before changing routing.");
+    }
+}
+
+/// Preserve named nonmembers until the caller checks membership. Treating
+/// one as an explicit unversioned answer would let it win a timestamp comparison.
+/// common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0
+pub(crate) fn queue_config(
+    deployment: &StoredWorkerDeployment,
+    queue: &VersionTaskQueue,
+) -> StoredRoutingConfig {
+    let route = if deployment.queue_routing.is_empty()
+        && deployment_has_task_queue(deployment, &queue.name, queue.task_queue_type)
+    {
+        legacy_queue_route(deployment, queue)
+    } else if let Some(route) = deployment.queue_routing.get(queue) {
+        route.clone()
+    } else {
+        return StoredRoutingConfig::default();
+    };
+    let version = |build_id| WorkerDeploymentVersionKey {
+        deployment_name: deployment.name.clone(),
+        build_id,
+    };
+    StoredRoutingConfig {
+        current_version: route.current.map(version),
+        current_version_changed_time: route.current_changed_time,
+        ramping_to_unversioned: route.ramping.is_none() && route.ramp_percentage > 0.0,
+        ramping_version: route.ramping.map(version),
+        ramping_version_percentage: route.ramp_percentage,
+        ramping_version_percentage_changed_time: route.ramp_percentage_changed_time,
+        revision_number: route.revision_number,
+        // Before the first current change the implicit unversioned fallback
+        // has no revision, even on a queue that received a named ramp.
+        // common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1036 @ v1.32.0
+        current_version_revision_number: if route.current_changed_time.is_some() {
+            route.revision_number
+        } else {
+            0
+        },
+        ramping_version_revision_number: if route.ramp_percentage_changed_time.is_some() {
+            route.revision_number
+        } else {
+            0
+        },
+        ..Default::default()
+    }
+}
+
+/// Match each named target against live workflow membership in the same
+/// registry read. A missing build contributes neither a target nor a revision.
+/// common/worker_versioning/worker_versioning.go:401-419,1013-1048 @ v1.32.0
 pub(crate) fn workflow_queue_routing(
-    deployment: StoredWorkerDeployment,
+    deployment: &StoredWorkerDeployment,
     task_queue: &str,
 ) -> StoredRoutingConfig {
-    let task_queue = task_queue_family_name(task_queue);
-    let serves = |key: &WorkerDeploymentVersionKey| {
-        deployment
-            .versions
-            .get(&key.build_id)
-            .is_some_and(|version| {
-                version.polled_task_queues.iter().any(|queue| {
-                    queue.name == task_queue
-                        && queue.task_queue_type == DeploymentTaskQueueType::Workflow
-                })
-            })
+    queue_routing(
+        deployment,
+        task_queue_family_name(task_queue),
+        DeploymentTaskQueueType::Workflow,
+    )
+}
+
+fn queue_routing(
+    deployment: &StoredWorkerDeployment,
+    queue: &str,
+    queue_type: DeploymentTaskQueueType,
+) -> StoredRoutingConfig {
+    let key = VersionTaskQueue {
+        name: queue.to_owned(),
+        task_queue_type: queue_type,
     };
-    let mut config = deployment.routing_config;
-    // A version outside the queue cannot supply a target, even if another
-    // version delivered a config naming it. In particular an absent current
-    // answer on a ramp-only queue has revision zero.
-    // common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0
-    if config
-        .current_version
-        .as_ref()
-        .is_some_and(|key| !serves(key))
-    {
+    let mut config = queue_config(deployment, &key);
+    let absent =
+        |version: &WorkerDeploymentVersionKey| !serves_queue(deployment, &version.build_id, &key);
+    if config.current_version.as_ref().is_some_and(absent) {
         config.current_version = None;
+        config.current_version_changed_time = None;
         config.current_version_revision_number = 0;
     }
-    // The current version delivers an unversioned ramp. A displaced
-    // versioned ramp also sends the configuration to its queues, but the
-    // registry can infer delivery only for the current version's queues.
-    // service/worker/workerdeployment/workflow.go:1063-1072,1081-1098,1120-1121 @ v1.32.0
-    if config
-        .ramping_version
-        .as_ref()
-        .is_some_and(|key| !serves(key))
-        || (config.ramping_to_unversioned && config.current_version.is_none())
-    {
+    // An explicit unversioned ramp participates even when no current build
+    // serves this type. Only a named target requires membership.
+    // common/worker_versioning/worker_versioning.go:1027-1048 @ v1.32.0
+    if config.ramping_version.as_ref().is_some_and(absent) {
         config.ramping_version = None;
         config.ramping_to_unversioned = false;
         config.ramping_version_percentage = 0.0;
+        config.ramping_version_percentage_changed_time = None;
         config.ramping_version_revision_number = 0;
-    }
-    // Matching keeps the newest configuration delivered to this queue.
-    // Membership alone (tokeira-storage/src/api.rs:641-646) gives the exact
-    // revision if the queue registered before its last configuration
-    // arrived and no configuration reached it through a target that has
-    // since left routing. Shared queues receive updates through either target.
-    // service/matching/matching_engine.go:2314-2323 and
-    // common/worker_versioning/worker_versioning.go:899-907,917-934 @ v1.32.0
-    //
-    // Registration, a replaced or unset versioned ramp, or a demoted
-    // current can deliver a revision we cannot infer. Moving an unversioned
-    // ramp to R sends only through R. A queue still served only by C
-    // (inactive or allowed by ignore_missing_task_queues) can retain the
-    // old ramp, which the registry no longer records.
-    // service/worker/workerdeployment/workflow.go:728-741,996-999,1035-1049,1063-1072,
-    // 1081-1098,1120-1126,1480-1495,
-    // service/worker/workerdeployment/version_workflow.go:190-219,789-794,1531-1552 and
-    // service/worker/workerdeployment/client.go:1901-1923,1950-1954,1983-1992 @ v1.32.0
-    if config.current_version_revision_number != 0
-        && config.ramping_version_revision_number != 0
-        && (config.ramping_version.is_some() || config.ramping_to_unversioned)
-    {
-        config.current_version_revision_number = config.revision_number;
-        config.ramping_version_revision_number = config.revision_number;
     }
     config
 }
@@ -3396,12 +3631,17 @@ fn deployment_has_task_queue(
     task_queue: &str,
     task_queue_type: DeploymentTaskQueueType,
 ) -> bool {
-    deployment.versions.values().any(|version| {
-        version
-            .polled_task_queues
-            .iter()
-            .any(|polled| polled.name == task_queue && polled.task_queue_type == task_queue_type)
-    })
+    let key = VersionTaskQueue {
+        name: task_queue.to_owned(),
+        task_queue_type,
+    };
+    // A delivery only exists for a live member. Missing deliveries are
+    // possible for old records and for zero indices in a partial table.
+    deployment.queue_routing.contains_key(&key)
+        || deployment
+            .versions
+            .values()
+            .any(|version| version.polled_task_queues.contains(&key))
 }
 
 fn task_queue_family_name(task_queue: &str) -> &str {
@@ -3595,6 +3835,7 @@ fn synthesized_no_pollers_deployment(
         namespace_id,
         name: deployment_name.clone(),
         create_time: now,
+        queue_routing: Default::default(),
         routing_config: StoredRoutingConfig::default(),
         last_modifier_identity: identity.to_string(),
         manager_identity: None,
@@ -3727,6 +3968,8 @@ fn decode_page_token(token: &str) -> Option<DeploymentName> {
 
 #[cfg(test)]
 mod tests {
+    mod queue_routing;
+
     use std::{
         sync::{
             Arc,
@@ -4587,6 +4830,7 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum RegistryErrorKind {
+        RoutingUnavailable,
         AlreadyExists,
         NotFound,
         FailedPrecondition,
@@ -4640,6 +4884,7 @@ mod tests {
 
     fn registry_error_kind(error: &RegistryError) -> RegistryErrorKind {
         match error {
+            RegistryError::RoutingUnavailable => RegistryErrorKind::RoutingUnavailable,
             RegistryError::AlreadyExists => RegistryErrorKind::AlreadyExists,
             RegistryError::AlreadyExistsAutoCreated => RegistryErrorKind::AlreadyExists,
             RegistryError::NotFound => RegistryErrorKind::NotFound,
@@ -4754,6 +4999,7 @@ mod tests {
                 namespace_id,
                 name: deployment_name.clone(),
                 create_time: OffsetDateTime::UNIX_EPOCH,
+                queue_routing: Default::default(),
                 routing_config: StoredRoutingConfig::default(),
                 last_modifier_identity: "operator-a".to_string(),
                 manager_identity: None,
@@ -7383,6 +7629,9 @@ mod tests {
     struct ReactivationStore {
         inner: Arc<InMemoryStore>,
         reads: AtomicUsize,
+        listings: AtomicUsize,
+        pause_listing: AtomicBool,
+        fail_listing: AtomicBool,
         pause_before_read: AtomicBool,
         pause_next_read: AtomicBool,
         fail_next_read: AtomicBool,
@@ -7449,7 +7698,16 @@ mod tests {
             &self,
             namespace_id: NamespaceId,
         ) -> anyhow::Result<Vec<StoredWorkerDeployment>> {
-            self.inner.list_all_for_namespace(namespace_id).await
+            self.listings.fetch_add(1, Ordering::Relaxed);
+            let records = self.inner.list_all_for_namespace(namespace_id).await?;
+            if self.pause_listing.swap(false, Ordering::Relaxed) {
+                self.captured.notify_one();
+                self.resume.notified().await;
+            }
+            if self.fail_listing.load(Ordering::Relaxed) {
+                anyhow::bail!("routing listing failed");
+            }
+            Ok(records)
         }
     }
 

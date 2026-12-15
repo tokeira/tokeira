@@ -272,35 +272,225 @@ ramp to unversioned workers, clears it in the same revision
 (`service/worker/workerdeployment/workflow.go:795-824,895-938,964-965,1303-1320,1410-1447,1531-1532`
 and `service/worker/workerdeployment/client.go:905-913,1022-1033 @ v1.32.0`).
 
-Tokeira derives the queue's revision from its registered versions and the
-deployment's current routing fields. The registry records queue names and
-types without a delivery revision (`crates/tokeira-storage/src/api.rs:641-646`).
-A queue that serves one target uses that target's revision. This avoids
-notifying a pin when a ramp starts only on other queues. If the queue serves
-both targets and both have nonzero revisions, both answers use the deployment
-revision.
+#### Routing received by a task queue
 
-An unversioned ramp follows the current version's queues. Unsetting it
-delivers the new configuration through the current version, so the current
-answer keeps that new revision. For example, a workflow outside a 10%
-unversioned ramp declines C at revision 6. When the ramp is unset at 7,
-the next task reports C at 7 and sets the target-change flag
-(`service/worker/workerdeployment/workflow.go:934-941,981-1005,1063-1072`,
-`service/worker/workerdeployment/version_workflow.go:1345-1369,1440-1466` and
-`service/history/workflow/workflow_task_state_machine.go:527-541,883-887 @ v1.32.0`).
-
-Membership gives the exact revision when the queue was registered before
-the last configuration delivered to it and no configuration reached it
-through a target that has since left routing. A replaced or unset versioned
-ramp and a demoted current can also deliver configurations. The registry
-cannot reconstruct those deliveries or the timing of registration. When
-a ramp moves from unversioned to R, only R sends the update. A queue still
-assigned to C alone can retain the earlier unversioned ramp if it is inactive
-or the caller sets `ignore_missing_task_queues`. The registry has no record
-of that earlier ramp
-(`service/worker/workerdeployment/workflow.go:728-741,996-999,1035-1049,1063-1072,1081-1098,1120-1126,1480-1495`,
-`service/worker/workerdeployment/version_workflow.go:190-219,1531-1552` and
+Each queue name and type keeps its last delivery within the deployment. For
+example, a pin declines C at revision 6 while 10% of workflows go to
+unversioned workers. Clearing the ramp delivers C at 7, so the next task
+reports the change. Moving the ramp to R instead leaves queues served
+only by C at 6, with the same 10% split and no repeat notification
+(`service/history/workflow/workflow_task_state_machine.go:527-541,883-887`
+and `service/worker/workerdeployment/workflow.go:989-1005,1063-1126 @ v1.32.0`).
+This can happen when the caller permits missing queues or the queue has
+no backlog or add rate
+(`service/worker/workerdeployment/workflow.go:1031-1049` and
 `service/worker/workerdeployment/client.go:1901-1923,1950-1954,1983-1992 @ v1.32.0`).
+
+| Operation | Queues receiving the full configuration |
+|---|---|
+| First registration of a queue name and type on a build | That queue, even on an inactive build |
+| Repeat poll or modifier change alone | None |
+| Current changes | Previous and new current builds, with any promotion applied |
+| Set a named ramp or change its percentage | New and previous named ramp builds |
+| Set a ramp to unversioned workers or change its percentage | Current and any displaced named ramp build |
+| Clear a ramp | Previous named ramp build, or current for an unversioned ramp |
+
+The senders follow `service/worker/workerdeployment/workflow.go:728-741,895-941,989-1005,1063-1126,1433-1508`
+and `service/worker/workerdeployment/version_workflow.go:190-219,774-794,1345-1369,1440-1466,1531-1552 @ v1.32.0`.
+Drainage sends status alone. Deletion and eviction remove membership.
+Only the last removal for that queue and type discards its configuration.
+An empty deployment can be deleted with no queue records left
+(`service/worker/workerdeployment/version_workflow.go:588-640,1200-1212`,
+`service/worker/workerdeployment/version_activities.go:72-97`,
+`service/matching/matching_engine.go:3857-3894` and
+`service/worker/workerdeployment/workflow.go:764-787 @ v1.32.0`).
+
+**Atomic delivery.** Temporal accepts a higher revision even when sends
+arrive out of order (`service/matching/matching_engine.go:2314-2323 @ v1.32.0`).
+Tokeira commits delivery in the deployment compare-and-swap. This avoids
+a second durable work queue for propagation and invalidates the local routing cache
+as soon as the change commits. If registration wins, a retried routing change
+uses the new membership. If routing wins, registration retries with the
+new configuration. Two senders for a shared queue carry the same revision
+and contents. A failed write publishes neither change. The run's committed
+history remains authoritative for each start and notification.
+
+**Which delivery applies.** A queue uses its own type's record. For example,
+when the workflow and activity queues share a name but only workflow workers
+poll R, the activity queue keeps its 10% unversioned ramp when the workflow
+queue starts ramping to R. Auto-upgrade and independent activities use the
+activity queue's split. A pinned activity stays with its workflow's build
+if that build serves the activity queue. Describe and backlog attribution
+use the same typed record
+(`proto/upstream/temporal/api/workflowservice/v1/request_response.proto:1213-1221`
+and `service/matching/task_queue_partition_manager.go:1256-1282,1380-1409,2144-2165,2186-2239 @ v1.32.0`).
+
+A successor requesting the ramping version goes to a named ramp even at
+zero percent. An unversioned ramp still splits by workflow ID. At 10%,
+`wf-1` goes to current and `wf-3` to unversioned. Sticky delivery, task
+start and notification use the same target and revision. The directive
+expires on the first successful completion
+(`common/worker_versioning/worker_versioning.go:844-870,949-956`,
+`service/history/workflow/mutable_state_impl.go:9805-9820` and
+`service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0`).
+
+The selected routing revision and the dispatch revision serve different
+purposes. For example, an unversioned ramp delivered at revision 6 gives a
+pin an unversioned notification target at 6. Temporal returns 6 for the pin
+but leaves `TaskDispatchRevisionNumber` at zero on an unpinned default
+queue. Tokeira keeps the selected revision with the target internally so
+the pin check cannot lose it. An auto-upgrade successor sends no notification,
+and an unversioned poll supplies no named transition to carry that revision
+(`service/matching/task_queue_partition_manager.go:2139,2156-2172,2198-2209,2214-2230,2263-2267,2349`,
+`service/history/api/recordworkflowtaskstarted/api.go:163-174` and
+`service/history/workflow/workflow_task_state_machine.go:509-518 @ v1.32.0`).
+
+Nexus dispatch uses the endpoint's namespace and Nexus queue, even when
+the caller is pinned. The workflow ID is empty. For a partial ramp the
+threshold is a random number in [0, 1), compared directly with the percentage.
+For example, a percentage of 10 selects the ramp for every Nexus request
+(`service/matching/task_queue_partition_manager.go:1118-1128,2144-2165`
+and `common/worker_versioning/worker_versioning.go:857-869,949-956 @ v1.32.0`).
+The broker resolves the destination before exposing a task to a poller so
+a failed read cannot leave a task without its response route.
+
+**Routing reads.** All three queue types share a namespace listing for
+one second after the read completes. For example, a two-second read of an
+empty namespace serves workflow, activity and Nexus dispatch through the
+third second. The interval is fixed so the history membership cache
+setting cannot change routing propagation. Concurrent requests share one
+read. An applied local write or deletion invalidates the listing and
+wakes waiting Nexus work. A failed conditional write does neither.
+An overlapping read cannot replace a newer answer. Control-plane
+validation and the workflow start fence still read durable state directly.
+
+A failed refresh keeps the last complete answer available. For example,
+when C serves a queue and a refresh fails, a new request can still go to C.
+The registry logs once per failed read and the next request can retry
+immediately. A watcher or active reader keeps its answer through an idle
+cache sweep. Matching also keeps its data on refresh errors and learns of
+changes asynchronously
+(`service/matching/user_data_manager.go:419-437` and
+`service/worker/workerdeployment/version_workflow.go:1360-1369 @ v1.32.0`).
+
+Without a complete answer, dispatch returns a retryable error. It cannot
+assume the queue is unversioned. Matching returns a workflow root's load
+error and retries parent reads for activity and Nexus queues until ready
+or the caller's context ends
+(`service/matching/user_data_manager.go:164-176,237-240,265-267,320-341,357-367`,
+`service/matching/task_queue_partition_manager.go:236-247,487-493`,
+`service/matching/matching_engine.go:462-475,598-601,640-643,2645-2653` and
+`common/future/future_impl.go:42-55 @ v1.32.0`).
+Tokeira leaves durable work pending for retry. Worker compute reports a
+retryable transport failure. Nexus HTTP retries the initial lookup within
+the original dispatch deadline. A matching timeout returns HTTP 520,
+`UPSTREAM_TIMEOUT`, with “request timeout” and no worker source. A direct
+unavailable error maps to HTTP 503 with “service unavailable”
+(`service/frontend/nexus_handler.go:450-455,669-674`, `common/nexus/failure.go:349-356,415-422`
+and `common/nexus/nexusrpc/server.go:152-159 @ v1.32.0`).
+
+**Waiting Nexus tasks.** A live task stays available at its last destination
+until a refresh shows that its queue's routing changed. For example, if C
+has no poller and R becomes current, the same task can reach a poller on R
+with the same token. A poller on C can take the task while a read is slow
+or failing. Matching selects again on a data change and runs the add hooks
+again (`service/matching/matcher_data.go:403-417` and
+`service/matching/task_queue_partition_manager.go:1116-1156 @ v1.32.0`).
+
+One watcher per namespace refreshes on invalidation or expiry even without
+another request. It waits at least one second after each attempt before
+starting another so slow or failing storage cannot cause continuous reads.
+Only a changed revision or changed routing for this queue triggers a new
+selection. An unrelated change leaves a random split alone. The broker
+moves only waiting tasks and updates their authorization and private
+response route under the same lock as handout. Each move to a build
+records demand once there. An enqueue racing a refresh records demand
+only at the final destination.
+
+Neither a refresh nor a redirect extends the attempt deadline. Workflow
+starts and cancellations keep the earliest applicable operation deadline,
+measured from scheduling or start
+(`components/nexusoperations/executors.go:220-229,253,716-726 @ v1.32.0`).
+
+A Nexus queue description returns its own routing and an empty poller list.
+
+**Stored fields and cost.** `StoredWorkerDeployment.queue_routing` maps a
+`VersionTaskQueue` (family name and type) to one `StoredQueueRouting`.
+The value holds current and ramp build IDs relative to the deployment,
+current change time, ramp percentage and its change time, and one revision
+(`proto/upstream/temporal/api/deployment/v1/message.proto:299-333`).
+A missing ramp build with positive percentage means unversioned. A missing
+current with no change time means no current answer. Named targets require
+live membership. An explicit unversioned ramp can survive the loss of a
+named current on that queue
+(`common/worker_versioning/worker_versioning.go:401-419,899-907,917-934,1013-1048 @ v1.32.0`).
+
+DSQL reads and writes the extra bytes in `worker_deployments.record_data`.
+Storage adds no statements, rows or transactions to a registry mutation.
+The prefix keeps its positional fields. The version 1 suffix is one
+version byte followed by a postcard vector of distinct routing values
+and a vector of unsigned 32-bit indices. The indices follow the sorted
+union of membership keys, by name and then type. Zero means no delivery.
+Other indices start at one in order of first use. No queue name appears
+in the suffix. Deliveries with identical content share one value. Legacy
+answers at the same revision can differ and keep separate values.
+Snapshot section 6 has one version byte and a map from deployment keys
+in sorted order to these same tables. Both layouts are frozen. No
+migration is needed.
+
+At maximum default membership, 100 versions with 100 distinct families
+each and three types per family give 30,000 keys. With 31-byte queue
+names, 24-byte build IDs and 100 different deliveries containing both
+targets and both change times, the prefix takes 1,002,382 bytes. The
+complete value takes **1,040,524 bytes**, leaving **8,052 bytes** of
+DSQL's 1,048,576 bytes
+(`queue_routing_default_membership_limit_fits_one_dsql_value` in
+`crates/tokeira-storage/src/dsql/worker_deployment_repository.rs`).
+This is the longest uniform name that fits this maximum-cardinality
+example. One more byte per name adds 30,000 bytes. Counts alone cannot
+bound arbitrary names, distinct revisions or metadata. The store checks
+the complete encoded value against `DSQL_MAX_VALUE_BYTES` before the
+write. It accepts exactly the limit. Above it the transaction fails with
+the deployment name, size, limit and advice to reduce metadata or split
+queues across deployments.
+
+The first write after upgrade records routing for every existing queue
+membership. A deployment close to the limit can still be read but a write
+that no longer fits fails with `FAILED_PRECONDITION`, including poll
+registration and drainage refresh. For example, with a 38,142-byte suffix
+a prefix of 1,010,434 bytes fits exactly and one more byte exceeds the
+limit. The actual suffix depends on membership and distinct deliveries.
+Tokeira rejects the whole write because omitting deliveries to fit would
+change routing on queues that retained a different ramp. Reduce metadata
+or split queues before upgrade when a deployment is near the limit.
+
+**Upgrade and rollback.** Finish the rollout before changing routing.
+Once routing changes, do not roll back past this build. Earlier readers
+ignore the extra data and use deployment fields, so answers can change
+and pinned workflows can be notified again. Earlier writers drop the
+records even on a registration or a drainage refresh triggered by describe
+or list. The 10% ramp retained by a skipped queue is then lost.
+
+An unknown suffix version warns once per process for each namespace
+and deployment. The reader uses the same fallback as for absent data,
+so a namespace listing can proceed. This build's next write replaces
+the later build's data with its own. Snapshot restore skips an unknown
+section version with a warning. Malformed known data fails the entire
+namespace listing or snapshot restore and identifies the deployment when
+the key is readable. Failing loudly avoids dispatching from a partial set
+of deployments or silently changing a named target to unversioned.
+
+Without a map, one eligible target keeps its own revision, two active
+targets with nonzero revisions share the deployment revision, and an
+unversioned ramp applies on current's queues. A write freezes these
+answers before changing membership or routing. A successful write that
+rebuilds missing records for a deployment with queues and a positive
+revision increments `tokeira_runtime_queue_routing_reseeds_total` once.
+Expect one warning per routed deployment on upgrade. The warning names
+the namespace, deployment and queue count. A queue may have lost a
+retained ramp, but the missing data cannot establish whether it had one.
+Another write by an earlier build can cause another warning on recovery.
+A failed compare-and-swap counts nothing.
 
 For example, C is current at revision 5 and the first ramp to R starts at
 10% at revision 6. With the default asynchronous propagation, R sends the
@@ -315,6 +505,8 @@ data carries no routing revision and the answers use zero
 `service/worker/workerdeployment/version_workflow.go:913-933,1344-1373`,
 `service/matching/matching_engine.go:2314-2323` and
 `common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1048 @ v1.32.0`).
+
+#### Starts and successors
 
 An inline, eager or synthetic reset start uses the current notification
 setting and revision `-1`. When notification is enabled and the effective
@@ -607,23 +799,26 @@ name: no public path can produce a stale partition in Tokeira.
 
 ### Task queues in several deployments
 
-`task_queue_versioning_view` and `workflow_task_routing_config`
-(`crates/tokeira-runtime/src/deployment_registry.rs:849-935, 943`) stop resolving
-against the lexicographically first deployment. One pure function,
-`choose_current_and_ramping(records, task_queue)`, takes every deployment record with a
-version serving the task queue and picks, independently:
+Each candidate comes from a delivery to the requested queue name and type.
+For example, a 10% ramp delivered at 10:00 and adjusted to 20% at 12:00
+wins over a different build's ramp delivered at 11:00. The first ramp's
+percentage changed more recently even though its build has been ramping
+longer.
 
-- the current version: among records whose current version serves the queue, the one
-  with the latest `current_version_changed_time`; if there is none, unversioned;
-- the ramping version: among records whose ramping version serves the queue, the one
-  with the latest `ramping_version_changed_time`; if there is none, the latest-changed
-  record with no ramping version, whose unversioned ramp and percentage apply.
+For each deployment in the namespace, read the queue record and check
+each named target against the queue's membership. A named nonmember
+contributes no candidate. Select current by `current_version_changed_time`
+and ramp independently by `ramping_version_percentage_changed_time`.
+Prefer a serving build for each choice. If none serves, use the most
+recent delivery with an absent build for that choice. A nil ramp with
+zero percentage clears the ramp. An implicit current has revision zero.
+Each winner supplies its own revision and change time to dispatch,
+notification, describe and backlog attribution
+(`common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1048 @ v1.32.0`).
 
-This is `CalculateTaskQueueVersioningInfo`'s rule
-(`common/worker_versioning/worker_versioning.go:962-1066 @ v1.32.0`). Equal times fall
-back to the deployment name, so the answer stays deterministic; `1.32.0` keeps the
-first seen on a tie, and its map order is not specified. The registry read is
-unchanged: the records come from the same `list_all_for_namespace` call.
+For equal timestamps use deployment name order to keep repeated reads
+deterministic. Temporal keeps the first candidate encountered in map
+iteration, whose order is unspecified.
 
 ## Existing criteria this spec changes
 
@@ -736,12 +931,12 @@ one of the two is empty.
 
 ### Property 10: Current and ramping version across deployments
 
-*For any* set of deployment records, each with a current and ramping version, change
-times and the task queues each version serves, and any task queue, the chosen current
-version is the latest-changed current version that serves the queue, or unversioned if
-none does; the chosen ramp is the latest-changed ramping version that serves the queue,
-or else the latest-changed record with no ramping version; and renaming the deployments
-changes neither choice unless two change times are equal.
+*For any* queue name and type and set of deliveries, the chosen current
+SHALL be the serving build with the latest current change. The chosen
+ramp SHALL be the serving ramp build with the latest percentage change.
+For either choice without a serving build, the latest change for that
+choice with no build supplies the answer. Renaming deployments changes
+neither choice unless the relevant timestamps tie.
 
 **Validates: Requirements 14.1, 14.2, 14.3**
 
@@ -760,10 +955,21 @@ is empty when there is none.
 
 **Validates: Requirements 11.1, 11.2, 11.3, 11.4, 11.5, 11.6, 11.7, 11.8, 11.9**
 
+### Property 12: Task queue delivery
+
+*For any* sequence of registrations, current and ramp changes, drainage,
+deletion, eviction and reads of documents without queue records, each
+queue name and type SHALL return the targets, split and revisions of a model
+that copies deliveries only to the recipients in the table, checks live
+membership and forgets a delivery with its last member.
+
+**Validates: Requirements 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7**
+
 ## Data models
 
 | Stored data | Change | How existing blobs read | How an older release reads new blobs |
 |-------------|--------|-------------------------|--------------------------------------|
+| Task queue routing | Versioned map by name and type after the deployment record or in a snapshot extension | Start from the deployment fields and membership | Ignores the map and drops it on rewrite |
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | unchanged: no old blob holds them | fails loudly on a run that holds one; reads every other run |
 | `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
 | `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2 before publication. |

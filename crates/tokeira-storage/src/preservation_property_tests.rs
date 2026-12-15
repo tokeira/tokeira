@@ -714,6 +714,7 @@ mod tests {
             namespace_id,
             name,
             create_time,
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig {
                 current_version,
                 ramping_version,

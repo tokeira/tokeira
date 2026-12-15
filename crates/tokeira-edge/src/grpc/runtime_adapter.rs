@@ -535,7 +535,14 @@ where
             return;
         };
         let Ok(Some(versioning)) = registry
-            .task_queue_versioning(queue.namespace_id, &queue.task_queue.0)
+            .task_queue_versioning(
+                queue.namespace_id,
+                &queue.task_queue.0,
+                match queue.task_kind {
+                    TaskKind::Workflow => DeploymentTaskQueueType::Workflow,
+                    TaskKind::Activity => DeploymentTaskQueueType::Activity,
+                },
+            )
             .await
         else {
             return;
@@ -1161,9 +1168,10 @@ where
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: String,
+        queue_type: DeploymentTaskQueueType,
     ) -> EdgeResult<Option<TaskQueueVersioningView>> {
         self.worker_deployment_registry()?
-            .task_queue_versioning(namespace_id, &task_queue)
+            .task_queue_versioning(namespace_id, &task_queue, queue_type)
             .await
             .map_err(registry_error_to_edge)
     }
@@ -1216,6 +1224,7 @@ fn deployment_mutation_outcome<T>(
 
 pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
     match error {
+        RegistryError::RoutingUnavailable => EdgeError::ServiceUnavailable(error.to_string()),
         RegistryError::AlreadyExists => {
             EdgeError::AlreadyExists("worker deployment already exists".to_string())
         }

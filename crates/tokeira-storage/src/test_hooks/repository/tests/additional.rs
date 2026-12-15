@@ -55,6 +55,7 @@ fn deployment() -> StoredWorkerDeployment {
         namespace_id: namespace(),
         name: DeploymentName("deployment".into()),
         create_time: OffsetDateTime::UNIX_EPOCH,
+        queue_routing: Default::default(),
         routing_config: StoredRoutingConfig::default(),
         last_modifier_identity: "worker".into(),
         manager_identity: None,

@@ -3,6 +3,8 @@
 use std::{future::Future, task::Poll};
 
 use proptest::prelude::*;
+use tokeira_kernel::{OperationIncarnation, OperationKey, OperationKind};
+use tokeira_storage::OperationRow;
 use tokeira_types::ShardEpoch;
 
 use super::*;
@@ -79,6 +81,53 @@ fn nexus_due_matches_inclusive_evaluator_and_disabled_unknown_overflow() {
     op.schedule_to_close_timeout = Some(Duration::MAX);
     assert_eq!(nexus_timeout_due_at(&entry(&op)), Some(op.scheduled_at));
     assert!(evaluate_nexus_timeout(&op, op.scheduled_at).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_workflow_nexus_attempts_keep_the_operation_deadline() {
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let owner = Arc::new(RwLock::new(ShardOwner::new(1)));
+    owner
+        .write()
+        .unwrap()
+        .record_acquired(ShardId(0), ShardEpoch(1));
+    owner.write().unwrap().mark_active(ShardId(0));
+    let attempt = crate::outbound::driver::Attempt::capture(&owner, ShardId(0)).unwrap();
+    for kind in [OperationKind::NexusStart, OperationKind::NexusCancel] {
+        let mut op = operation(now);
+        op.schedule_to_close_timeout = Some(Duration::seconds(10));
+        op.schedule_to_start_timeout = Some(Duration::seconds(2));
+        if kind == OperationKind::NexusCancel {
+            op.started = true;
+            op.started_at = Some(now + Duration::seconds(1));
+            op.start_to_close_timeout = Some(Duration::seconds(3));
+        }
+        let row = OperationRow {
+            incarnation: OperationIncarnation {
+                key: OperationKey {
+                    source_run: RunKey::new(),
+                    kind,
+                    initiating_event: op.scheduled_event_id,
+                },
+                requested_event: if op.started { 7 } else { 0 },
+                attempt: 0,
+            },
+            source_home: ShardId(0),
+            due_at: now,
+            target: None,
+        };
+        let authority = NexusDeliveryAuthority::for_operation(
+            row,
+            attempt.clone(),
+            now,
+            NEXUS_REQUEST_TIMEOUT.unsigned_abs(),
+            &op,
+        );
+        let deadline = now + Duration::seconds(if op.started { 4 } else { 2 });
+        assert!(authority.waiting_at(deadline - Duration::NANOSECOND));
+        assert!(!authority.waiting_at(deadline));
+        assert!(authority.active());
+    }
 }
 
 #[test]

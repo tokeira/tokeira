@@ -71,9 +71,9 @@ under its name (§ "Request-check differences for the delta specs").
 - **Reactivation**: the move of an `INACTIVE` or `DRAINED` version to `DRAINING`, with
   drainage status `DRAINING`, after a write that targets it
   (`service/worker/workerdeployment/version_workflow.go:150-183 @ v1.32.0`).
-- **Routing_Revision**: the `revision_number` of the deployment's routing config that
-  routed a workflow task, as Tokeira's registry already records it
-  (`.kiro/specs/worker-deployments/requirements.md`, Requirement 9).
+- **Routing_Revision** is the revision of the configuration the task
+  queue received for the selected target. An absent answer has revision zero
+  (`common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1048 @ v1.32.0`).
 - **No_Routing_Answer**: the revision value `-1` that `v1.32.0` passes for a workflow
   task started without asking routing: the inline task started by
   `RespondWorkflowTaskCompleted`, an eager start, and a reset's synthetic start
@@ -173,6 +173,7 @@ under its name (§ "Request-check differences for the delta specs").
 | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | 5 |
 | `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE` (3) | 5 |
 | `DeclinedTargetVersionUpgrade.revision_number` (2) | 7 |
+| Queue current, ramp, percentage, change times and routing revision | 16 |
 | `WorkerDeploymentVersionSummary.compute_status` (14) | 11 |
 | `GetSystemInfoResponse.Capabilities.server_scaled_provider_cloud_run` (13) | 12 |
 
@@ -684,30 +685,27 @@ deployment names.
 
 #### Acceptance Criteria
 
-1. WHEN versions of more than one deployment serve a task queue, THE current version
-   the task queue routes to and reports SHALL be the current version of the deployment
-   whose current version serves the task queue and whose `current_version_changed_time`
-   is latest. WHEN no deployment's current version serves the task queue, THE task
-   queue's current version SHALL be unversioned
-   (`common/worker_versioning/worker_versioning.go:962-1066 @ v1.32.0`).
-2. THE ramping version SHALL be chosen the same way, independently, by
-   `ramping_version_changed_time`: the latest-changed ramping version that serves the
-   task queue; otherwise the latest-changed deployment with no ramping version, whose
-   ramp (to unversioned, or none) and percentage apply
-   (`worker_versioning.go:1023-1048 @ v1.32.0`).
-3. A deployment whose current or ramping version does not serve the task queue SHALL
-   not take part in that choice, however recently it changed.
-4. `1.32.0` changed this from `1.31.0`, where map order could let an unversioned
-   routing config win over a versioned one that changed earlier (commit `440142497`,
-   "Worker-Versioning: Bug fix … for fetching the right current/ramping version", in
-   `v1.31.0..v1.32.0`).
-5. Today Tokeira resolves against the lexicographically first deployment that has any
-   version polling the task queue
-   (`crates/tokeira-runtime/src/deployment_registry.rs:859-935`, and the same order in
-   `workflow_task_routing_config` at `:943`), which differs whenever two deployments
-   serve one task queue. Example: deployment `a` has current version `a.v1` set at
-   10:00 and deployment `b` has current version `b.v1` set at 11:00, and both versions
-   serve queue `q`. `1.32.0` routes `q` to `b.v1`; Tokeira today routes it to `a.v1`.
+1. WHEN several deployments serve a queue, THE runtime SHALL select current
+   from the configurations delivered to that queue name and type. Among named
+   current builds serving it, the latest `current_version_changed_time` wins.
+   If none qualify, the latest explicit unversioned current wins, or the queue
+   defaults to unversioned with revision zero
+   (`common/worker_versioning/worker_versioning.go:899-907,1013-1025,1039-1043 @ v1.32.0`).
+2. WHEN selecting a ramp, THE runtime SHALL independently choose the serving
+   ramp build with the latest `ramping_version_percentage_changed_time`.
+   If none qualify, the latest percentage change with no ramp build supplies
+   the unversioned ramp or clears it
+   (`common/worker_versioning/worker_versioning.go:917-934,1027-1035,1044-1048 @ v1.32.0`).
+3. IF a named target does not serve the queue name and type, THEN THE runtime
+   SHALL exclude that target regardless of its change time.
+4. WHEN a named target qualifies, THE runtime SHALL prefer it over a more
+   recent unversioned setting for the same choice
+   (`common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0`).
+5. WHEN routing, describing a queue or attributing its backlog, THE runtime
+   SHALL use the same winning current and ramp. For example, both `a.v1` and
+   `b.v1` serve `q`. If `a.v1` became current at 10:00 and `b.v1` at 11:00,
+   all three operations choose `b.v1` as current
+   (`service/matching/task_queue_partition_manager.go:1256-1282,1380-1409,2144-2165 @ v1.32.0`).
 
 ### Requirement 15: Workflow task completion version checks
 
@@ -749,3 +747,87 @@ effect when I complete a task with incompatible version information.
    supplied query results before returning the error. For example, a worker can
    answer a query even when one of its commands fails validation
    (`service/history/api/respondworkflowtaskcompleted/api.go:510-513,768-780 @ v1.32.0`).
+
+### Requirement 16: Routing received by each task queue
+
+**User Story:** As an operator, I want each queue to use the routing it received
+so that traffic and pinned workflow notifications agree.
+
+#### Acceptance Criteria
+
+1. WHEN a version first registers a queue name and type, THE registry SHALL deliver
+   the deployment's full routing configuration to that queue. A repeat poll of
+   the same type on the same version leaves the queue unchanged
+   (`service/worker/workerdeployment/workflow.go:706-741` and
+   `service/worker/workerdeployment/version_workflow.go:774-794,1446-1456,1531-1552 @ v1.32.0`).
+2. WHEN current changes, THE registry SHALL deliver the resulting configuration
+   to the queues of both the new and demoted builds. Promoting a ramp clears
+   it in that delivery
+   (`service/worker/workerdeployment/workflow.go:1433-1508 @ v1.32.0`).
+3. WHEN a ramp changes, THE registry SHALL deliver to the queues of the new
+   and displaced ramping builds. Setting or clearing a ramp to unversioned
+   workers delivers through current. Moving that ramp to R delivers only
+   through R. For example, a queue served only by C keeps its 10% unversioned
+   ramp when R starts receiving 50% on other queues
+   (`service/worker/workerdeployment/workflow.go:895-941,989-1005,1063-1126 @ v1.32.0`).
+4. WHEN routing a task or comparing a pin with the queue's target, THE
+   runtime SHALL use the newest configuration delivered to that queue for
+   the deployment. A named build that does not serve the queue contributes
+   no answer. An explicit unversioned target retains the delivered revision
+   (`service/matching/matching_engine.go:2314-2323`,
+   `common/worker_versioning/worker_versioning.go:844-870,899-907,917-934,1013-1048`
+   and `service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0`).
+5. WHEN a version drains, THE registry SHALL retain its queues' routing.
+   WHEN a version is removed, THE registry SHALL forget the routing only for
+   queue names and types losing their last membership in that deployment
+   (`service/worker/workerdeployment/version_workflow.go:588-640,1200-1212`
+   and `service/matching/matching_engine.go:3857-3894 @ v1.32.0`).
+6. WHEN a registration or change delivers routing, THE registry SHALL commit
+   the deliveries and the change under the same conflict token. A workflow
+   task uses only the registry read it already needs.
+7. IF the deployment document has no queue records, THEN THE runtime SHALL
+   preserve the routing answers implied by its versions and target revisions
+   until each queue receives a configuration.
+8. WHEN describing a queue or apportioning its backlog, THE runtime SHALL
+   use the targets and percentage delivered to that type. For example, the
+   activity queue can keep a 10% unversioned ramp while the workflow queue
+   with the same name ramps to R
+   (`service/matching/task_queue_partition_manager.go:1256-1282,1380-1409 @ v1.32.0`).
+9. WHEN a successor requests the ramping version, THE runtime SHALL bypass
+   the percentage split only for a named ramp. A ramp to unversioned workers
+   uses the ordinary workflow ID split. The selected target and its revision
+   travel together for dispatch and notification
+   (`common/worker_versioning/worker_versioning.go:844-870` and
+   `service/matching/task_queue_partition_manager.go:2156-2172 @ v1.32.0`).
+10. WHEN an activity upgrades automatically or its workflow's pinned build
+    does not serve the activity queue, THE runtime SHALL use that activity
+    queue's routing. A dependent pinned activity stays on the pinned build
+    (`service/matching/task_queue_partition_manager.go:2144-2165,2186-2239 @ v1.32.0`).
+11. WHEN dispatching Nexus work to a worker endpoint, THE runtime SHALL
+    use the endpoint's Nexus queue and the split for an empty workflow ID
+    (`service/matching/task_queue_partition_manager.go:1118-1128,2144-2165`
+    and `common/worker_versioning/worker_versioning.go:857-869,949-956 @ v1.32.0`).
+12. IF the stored routing version is unknown, THEN THE reader SHALL warn and
+    use the fallback for absent queue records. IF a known version contains
+    a corrupt delivery, THEN THE reader SHALL reject it and identify the
+    deployment when its key is readable.
+13. WHEN a successful write reconstructs missing records for a deployment
+    with registered queues and a positive routing revision, THE registry
+    SHALL count the recovery and warn that a queue may have lost a retained
+    ramp. The warning identifies the namespace, deployment and number of queues.
+14. WHEN workflow, activity or Nexus dispatch reads routing, THE registry SHALL
+    share one complete namespace listing for one second from completion.
+    WHEN a local write succeeds, THE registry SHALL invalidate it immediately.
+    IF a refresh fails, THEN THE registry SHALL serve the last complete
+    listing if available, otherwise return a retryable error, and let the
+    next caller retry immediately
+    (`service/matching/user_data_manager.go:237-240,398-415,426-437 @ v1.32.0`).
+15. WHEN the routing delivered to a waiting Nexus task's queue changes, THE
+    broker SHALL select again within the original attempt deadline, keep
+    the response token and record demand once for each move to a build.
+    WHILE a refresh is pending or failing, THE broker SHALL keep live tasks
+    available at their last destination. THE watcher SHALL wait at least one
+    second between refresh attempts for a namespace
+    (`service/matching/task_queue_partition_manager.go:1116-1156 @ v1.32.0`).
+16. IF the encoded deployment exceeds the DSQL value limit, THEN THE store
+    SHALL refuse the write and name the deployment, the limit and a remedy.

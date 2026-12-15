@@ -560,6 +560,7 @@ mod tests {
             namespace_id,
             name: DeploymentName("deployment".to_owned()),
             create_time: OffsetDateTime::UNIX_EPOCH,
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig::default(),
             last_modifier_identity: "test".to_owned(),
             manager_identity: None,

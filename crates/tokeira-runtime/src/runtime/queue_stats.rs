@@ -72,7 +72,10 @@ impl Versions {
                 }
             }
             if serves {
-                configs.push(&deployment.routing_config);
+                configs.push(crate::deployment_registry::queue_config(
+                    deployment,
+                    &membership,
+                ));
             }
         }
 
@@ -194,7 +197,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
     ) -> Result<TaskQueueVersionStats, RegistryError> {
         let deployments = match self.deployment_registry() {
             Some(registry) => registry.stats_deployments(queue.namespace_id).await?,
-            None => Vec::new(),
+            None => Default::default(),
         };
         let versions = Versions::for_queue(queue, &deployments);
         if !report_stats {
@@ -539,6 +542,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn skipped_activity_queue_keeps_its_backlog_share_and_independent_routing() {
+        let store = Arc::new(InMemoryStore::with_shard_count(8));
+        let runtime =
+            runtime(store.clone(), home(0)).with_worker_deployment_repository(store.clone());
+        runtime.ready().await.unwrap();
+        let registry = runtime.deployment_registry().unwrap();
+        let queue = activity_queue();
+        let namespace_id = queue.namespace_id;
+        let deployment_name = DeploymentName("orders".into());
+        for (build, kind) in [
+            ("C", DeploymentTaskQueueType::Activity),
+            ("R", DeploymentTaskQueueType::Workflow),
+        ] {
+            registry
+                .register_polled_deployment(RegisterPolledDeployment {
+                    namespace_id,
+                    deployment_name: deployment_name.clone(),
+                    build_id: StoredBuildId(build.into()),
+                    task_queue: queue.task_queue.0.clone(),
+                    task_queue_type: kind,
+                    identity: build.into(),
+                })
+                .await
+                .unwrap();
+        }
+        registry
+            .set_current_version(SetCurrent {
+                namespace_id,
+                deployment_name: deployment_name.clone(),
+                build_id: Some(StoredBuildId("C".into())),
+                conflict_token: None,
+                identity: "operator".into(),
+                allow_no_pollers: false,
+                ignore_missing_task_queues: true,
+            })
+            .await
+            .unwrap();
+        for build_id in [None, Some(StoredBuildId("R".into()))] {
+            registry
+                .set_ramping_version(SetRamping {
+                    namespace_id,
+                    deployment_name: deployment_name.clone(),
+                    build_id,
+                    ramping_percentage: 10.0,
+                    conflict_token: None,
+                    identity: "operator".into(),
+                    allow_no_pollers: false,
+                    ignore_missing_task_queues: true,
+                })
+                .await
+                .unwrap();
+        }
+        let mut item = fixture(&queue, &[3; 20], false);
+        for behavior in [VersioningBehavior::Pinned, VersioningBehavior::AutoUpgrade] {
+            item.next_state.versioning_info = Some(WorkflowVersioningInfo {
+                behavior,
+                deployment_version: Some(WorkerDeploymentVersionRef {
+                    deployment_name: "orders".into(),
+                    build_id: "R".into(),
+                }),
+                ..Default::default()
+            });
+            for (id, expected) in [("wf-1", Some("C")), ("wf-3", None)] {
+                item.next_state.workflow_id.0 = id.into();
+                let (actual, revision) = crate::runtime::workflow_task::route_activity_task_queue(
+                    Some(&registry),
+                    &item.next_state,
+                    queue.clone(),
+                    0,
+                )
+                .await
+                .unwrap();
+                assert_eq!(actual.build_id.as_ref().map(|v| v.0.as_str()), expected);
+                assert_eq!(revision, 2);
+            }
+        }
+        store
+            .commit_transition(item.next_state.run_key, item, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        let stats = runtime
+            .task_queue_stats_by_version(&queue, true)
+            .await
+            .unwrap();
+        assert_eq!(stats["orders:C"][&3].count, 18);
+        assert_eq!(stats[""][&3].count, 2);
+        stop(&runtime).await;
     }
 
     #[tokio::test]

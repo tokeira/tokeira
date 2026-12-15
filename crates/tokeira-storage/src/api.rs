@@ -622,7 +622,7 @@ pub enum VersionDrainageStatus {
     Drained,
 }
 
-/// Stored form of `TaskQueueType`.
+/// Stored form of `TaskQueueType`. The variant order is frozen in queue routing keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DeploymentTaskQueueType {
     /// No task queue type has been assigned yet.
@@ -636,7 +636,8 @@ pub enum DeploymentTaskQueueType {
     Nexus,
 }
 
-/// Task queue ever polled by a Worker Deployment Version.
+/// Task queue ever polled by a Worker Deployment Version. Its positional
+/// layout and ordering are frozen because routing indexes the sorted membership.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct VersionTaskQueue {
     /// Task queue name.
@@ -798,7 +799,116 @@ pub struct StoredVersion {
     pub compute_config_request_ids: BTreeSet<String>,
 }
 
-/// Stored Worker Deployment registry record.
+/// The suffix and snapshot section use a single byte before the payload so
+/// an older reader can skip an unknown layout without decoding its fields.
+pub(crate) const QUEUE_ROUTING_VERSION: u8 = 1;
+
+/// The parts of a delivered routing configuration used by matching. Build IDs
+/// are relative to the enclosing deployment. A named build may not serve this
+/// queue, which is distinct from an explicit unversioned target.
+/// The version 1 postcard layout is frozen. Changes require a new version.
+/// common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoredQueueRouting {
+    /// One revision covers both targets, including a percentage-only update.
+    pub revision_number: i64,
+    /// Absent for an unversioned current or a deployment with no current yet.
+    pub current: Option<BuildId>,
+    /// Distinguishes an explicit move to unversioned from no current answer.
+    pub current_changed_time: Option<OffsetDateTime>,
+    /// A named ramp at zero still participates in explicit ramp selection.
+    pub ramping: Option<BuildId>,
+    /// A nonzero share with no ramping build routes to unversioned workers.
+    pub ramp_percentage: f32,
+    /// Matching compares the last percentage change even on a ramp move.
+    pub ramp_percentage_changed_time: Option<OffsetDateTime>,
+}
+
+/// Frozen version 1 payload shared by DSQL and the snapshot extension.
+/// Each slot corresponds to a key in the sorted union of the prefix's
+/// memberships. Zero means no delivery. Postcard encodes small indices in
+/// one byte even when the deployment contains thousands of memberships.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct QueueRoutingTable {
+    values: Vec<StoredQueueRouting>,
+    indices: Vec<u32>,
+}
+
+impl QueueRoutingTable {
+    fn members(record: &StoredWorkerDeployment) -> BTreeSet<&VersionTaskQueue> {
+        record
+            .versions
+            .values()
+            .flat_map(|v| &v.polled_task_queues)
+            .collect()
+    }
+
+    /// Refuse orphaned deliveries instead of silently losing them on rewrite.
+    pub(crate) fn pack(record: &StoredWorkerDeployment) -> Result<Self> {
+        let mut values = Vec::new();
+        let mut by_revision = BTreeMap::<i64, Vec<usize>>::new();
+        let mut indices = Vec::new();
+        let mut found = 0;
+        for queue in Self::members(record) {
+            let Some(route) = record.queue_routing.get(queue) else {
+                indices.push(0);
+                continue;
+            };
+            found += 1;
+            // The two senders of a revision agree. Legacy recovery can
+            // infer different answers at the same revision, so compare
+            // the complete value before sharing its slot.
+            let candidates = by_revision.entry(route.revision_number).or_default();
+            let index = candidates
+                .iter()
+                .copied()
+                .find(|&i| values[i] == *route)
+                .unwrap_or_else(|| {
+                    let i = values.len();
+                    candidates.push(i);
+                    values.push(route.clone());
+                    i
+                });
+            indices.push(u32::try_from(index + 1)?);
+        }
+        if found != record.queue_routing.len() {
+            return Err(anyhow!(
+                "queue routing without membership in deployment {}",
+                record.name.0
+            ));
+        }
+        Ok(Self { values, indices })
+    }
+
+    /// Require exactly one slot per member and first-use order. A truncated
+    /// table must never turn a named target into an unversioned answer.
+    pub(crate) fn unpack(
+        self,
+        record: &StoredWorkerDeployment,
+    ) -> Option<BTreeMap<VersionTaskQueue, StoredQueueRouting>> {
+        let members = Self::members(record);
+        if self.indices.len() != members.len() {
+            return None;
+        }
+        let mut routes = BTreeMap::new();
+        let mut used = 0;
+        for (queue, index) in members.into_iter().zip(self.indices) {
+            if index == 0 {
+                continue;
+            }
+            let i = index as usize - 1;
+            if i > used {
+                return None;
+            }
+            used = used.max(i + 1);
+            routes.insert(queue.clone(), self.values.get(i)?.clone());
+        }
+        (used == self.values.len() && used > 0).then_some(routes)
+    }
+}
+
+/// Stored Worker Deployment registry record. Its positional layout is frozen
+/// because earlier readers also decode it inside a sequence in snapshots.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredWorkerDeployment {
     /// Namespace that owns this deployment.
@@ -809,6 +919,12 @@ pub struct StoredWorkerDeployment {
     pub create_time: OffsetDateTime,
     /// Routing configuration and revision.
     pub routing_config: StoredRoutingConfig,
+    /// Last delivery by queue family and type. Postcard is positional and this
+    /// record is nested in snapshots. The registry codec and the snapshot
+    /// extension each carry the map outside the original positional fields.
+    /// An empty map on a deployment with queues denotes legacy data.
+    #[serde(skip)]
+    pub queue_routing: BTreeMap<VersionTaskQueue, StoredQueueRouting>,
     /// Identity of the last caller that modified deployment-level configuration.
     pub last_modifier_identity: String,
     /// Manager identity, absent when unset.

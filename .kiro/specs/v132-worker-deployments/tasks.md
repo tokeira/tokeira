@@ -175,6 +175,27 @@ built with `--features conformance`.
     the design table.
     - DONE. The matching and decline rules use routing revisions. Property 22 points to the revision tests.
     - _Requirements: 7.3_
+  - [x] 3.6 Store the routing delivered to each task queue name and type
+    - DONE. One conditional write covers membership, delivery and removal.
+      Versioned registry and snapshot tests cover earlier documents, unknown
+      versions, corruption, restart and the recovery counter. The indexed
+      table fits the maximum membership fixture. The size guard rejects
+      one byte over the limit. The design explains when reconstructing
+      deliveries on upgrade makes a write exceed the limit.
+    - _Requirements: 16.1–16.7, 16.12, 16.13, 16.16_
+  - [x] 3.7 Use queue deliveries for routing and notification
+    - DONE. Tests cover forced ramps, declines, both registration race
+      orders, activity dispatch and backlog, Nexus dispatch and describes.
+      Concurrent reads share a listing. Tests cover slow and failed
+      refreshes, initial lookup errors, independent expiry and demand
+      at each destination. Redirects keep the original deadline.
+    - _Requirements: 7.1, 7.3, 7.4, 16.1–16.11, 16.14, 16.15_
+  - [x] 3.8 Property test: Property 12 — task queue delivery
+    - DONE. Generated sequences check all three types through registration,
+      routing, drainage, deletion, eviction and loss of stored deliveries.
+      Fixed examples check the stored deliveries for each operation.
+    - Tag: `// Feature: v132-worker-deployments, Property 12: each queue answers from its last delivery.`
+    - _Requirements: 16.1–16.7_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence
   - [ ] 4.1 Property test: Property 8 — registry answers without per-version processes
@@ -192,10 +213,10 @@ built with `--features conformance`.
       a Tokeira integration test that starts a child with an explicit override.
     - _Requirements: 13.1, 13.2_
   - [ ] 4.4 Choose the current and ramping version across deployments
-    - `choose_current_and_ramping` in `deployment_registry.rs`, used by
-      `task_queue_versioning_view` and `workflow_task_routing_config`; cite
-      `worker_versioning.go:962-1066 @ v1.32.0`.
-    - _Requirements: 14.1, 14.2, 14.3, 14.5_
+    - Select from each queue's stored deliveries for dispatch, describe
+      and backlog. Use current change time and ramp percentage change time
+      (`common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0`).
+    - _Requirements: 14.1–14.5_
   - [ ] 4.5 Property test: Property 10 — current and ramping version across deployments
     - Tag: `// Feature: v132-worker-deployments, Property 10: current and ramping version across deployments`
     - _Requirements: 14.1–14.3_
@@ -291,9 +312,10 @@ built with `--features conformance`.
   "2.1": ["1.2"], "2.2": ["2.1"], "2.3": ["1.2"], "2.4": ["2.3"], "2.5": ["2.3"],
   "2.6": ["2.2"], "2.7": ["2.3"],
   "3.1": ["1.1"], "3.2": ["3.1"], "3.3": ["3.1"], "3.4": ["3.2"], "3.5": ["3.2"],
-  "4.1": [], "4.2": [], "4.3": ["3.2"], "4.4": [], "4.5": ["4.4"],
+  "3.6": ["3.2"], "3.7": ["3.6"], "3.8": ["3.7"],
+  "4.1": [], "4.2": [], "4.3": ["3.2"], "4.4": ["3.7"], "4.5": ["4.4"],
   "4.6": ["4.3"], "4.6a": ["1.6f", "4.4"],
-  "4.7": ["1.11", "2.7", "3.5", "4.1", "4.2", "4.5", "4.6", "4.6a"],
+  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6a"],
   "5.1": [], "5.2": ["5.1"], "5.3": [], "5.4": ["5.2", "5.3"], "5.5": ["5.4"],
   "5.6": ["5.2"], "5.7": ["5.4", "5.5", "5.6"], "5.8": ["5.4"],
   "5.9": ["4.7", "5.7", "5.8"]
@@ -306,7 +328,7 @@ built with `--features conformance`.
   completion transitions. It uses the existing activity stamp. The two override
   forms, the optional child override, the two lineage revisions and the start
   request field follow the design. No transition kind is added.
-- Stored data follows design § Data models. Section 13 holds notification revisions. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. There is no DDL and no registry layout change.
+- Stored data follows design § Data models. Section 13 holds notification revisions. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. There is no DDL.
 - The release note states the runs a rollback can no longer read (design § Data models).
 - Group 5 touches no kernel code and no history: the provider check result is advisory
   controller state (design § Compute status).

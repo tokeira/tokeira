@@ -4224,9 +4224,10 @@ impl tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi for RecordingDep
         &self,
         namespace_id: NamespaceId,
         task_queue: String,
+        queue_type: tokeira_storage::DeploymentTaskQueueType,
     ) -> tokeira_edge::EdgeResult<Option<tokeira_runtime::TaskQueueVersioningView>> {
         self.inner
-            .task_queue_versioning(namespace_id, task_queue)
+            .task_queue_versioning(namespace_id, task_queue, queue_type)
             .await
     }
 

@@ -88,7 +88,7 @@ use tokeira_storage::{
 };
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionStatus, NamespaceId, Payloads, RetryPolicy,
-    RunId, TaskKind, TaskQueueName, WorkflowId, WorkflowType,
+    RunId, TaskQueueName, WorkflowId, WorkflowType,
 };
 use tonic::{Code, Status, metadata::MetadataMap};
 use uuid::Uuid;
@@ -5775,10 +5775,6 @@ pub fn describe_task_queue_request_to_edge(
     validate_queue_partition(task_queue, task_type, req.report_stats)
         .map_err(ProtoConversionError::InvalidArgument)?;
 
-    let task_kind = match task_type {
-        x if x == enums::TaskQueueType::Activity as i32 => TaskKind::Activity,
-        _ => TaskKind::Workflow,
-    };
     // An omitted selector requests the default build (unversioned without
     // assignment rules). An explicit empty selector selects nothing
     // (service/matching/matching_engine.go:1451-1454,1795-1805 @ v1.32.0).
@@ -5811,7 +5807,7 @@ pub fn describe_task_queue_request_to_edge(
     Ok(EdgeDescribeTaskQueueRequest {
         namespace: req.namespace,
         task_queue: task_queue.name.clone(),
-        task_kind,
+        task_queue_type: deployment_task_queue_type_to_domain(task_type),
         sticky: enums::TaskQueueKind::try_from(task_queue.kind).ok()
             == Some(enums::TaskQueueKind::Sticky),
         include_status: req.include_task_queue_status,
@@ -10018,6 +10014,40 @@ mod tests {
             crate::translate::nexus::poll_request_to_edge(nexus).unwrap(),
             nexus_default
         );
+    }
+
+    #[test]
+    fn describe_task_queue_preserves_the_matching_type_for_versioning() {
+        for (wire, expected) in [
+            (
+                enums::TaskQueueType::Unspecified,
+                DeploymentTaskQueueType::Workflow,
+            ),
+            (
+                enums::TaskQueueType::Workflow,
+                DeploymentTaskQueueType::Workflow,
+            ),
+            (
+                enums::TaskQueueType::Activity,
+                DeploymentTaskQueueType::Activity,
+            ),
+            (enums::TaskQueueType::Nexus, DeploymentTaskQueueType::Nexus),
+        ] {
+            let request = workflowservice::DescribeTaskQueueRequest {
+                task_queue: Some(taskqueue_proto::TaskQueue {
+                    name: "same".into(),
+                    ..Default::default()
+                }),
+                task_queue_type: wire as i32,
+                ..Default::default()
+            };
+            assert_eq!(
+                describe_task_queue_request_to_edge(request)
+                    .unwrap()
+                    .task_queue_type,
+                expected
+            );
+        }
     }
 
     #[test]

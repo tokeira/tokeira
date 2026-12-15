@@ -1089,8 +1089,11 @@ where
         let worker_deployment_registry = Arc::new(RwLock::new(None));
         let runtime_shutdown = construction.tasks;
         let background = !runtime_shutdown.is_manual();
-        let nexus_task_broker =
-            NexusTaskBroker::default().with_stack(identities.clone(), runtime_shutdown.clone());
+        let nexus_task_broker = NexusTaskBroker::default().with_stack(
+            identities.clone(),
+            runtime_shutdown.clone(),
+            worker_deployment_registry.clone(),
+        );
         #[cfg(feature = "test-support")]
         let nexus_task_broker = nexus_task_broker.with_hint_gate(hint_gate.clone());
         let nexus_timeout_tracking = NexusTimeoutTrackingState {

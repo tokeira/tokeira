@@ -10718,7 +10718,8 @@ mod tests {
                     },
                 }),
             )
-            .await;
+            .await
+            .unwrap();
         let task = broker
             .poll(namespace_id, task_queue, std::time::Duration::ZERO)
             .await

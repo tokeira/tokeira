@@ -24,7 +24,7 @@ use tokeira_kernel::{
 };
 use tokeira_types::{
     BuildId, DeploymentId, ExecutionStatus, Headers, Memo, Payload, Payloads, RetryPolicy, RunId,
-    RunKey, SearchAttributes, TaskKind, WorkflowId,
+    RunKey, SearchAttributes, WorkflowId,
 };
 
 pub mod batch;
@@ -1458,7 +1458,8 @@ pub enum MultiOperationFailure {
 pub struct DescribeTaskQueueRequest {
     pub namespace: String,
     pub task_queue: String,
-    pub task_kind: TaskKind,
+    /// The registry separates Nexus from same-named workflow and activity queues.
+    pub task_queue_type: tokeira_storage::DeploymentTaskQueueType,
     /// Whether the request addresses a sticky workflow-task queue directly.
     pub sticky: bool,
     pub include_status: bool,

@@ -1376,6 +1376,7 @@ pub trait WorkerDeploymentRuntimeApi: Send + Sync + 'static {
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: String,
+        queue_type: DeploymentTaskQueueType,
     ) -> EdgeResult<Option<TaskQueueVersioningView>>;
 
     /// Refuse a missing workflow queue and carry the membership observation
@@ -7261,16 +7262,23 @@ impl WorkflowService {
                     )
                     .await?;
 
+                // The placement router distinguishes workflow and activity homes.
+                // Keep the wire type for matching, where Nexus has separate data.
+                // service/matching/task_queue_partition_manager.go:1256-1262 @ v1.32.0
+                let task_kind = match req.task_queue_type {
+                    DeploymentTaskQueueType::Activity => TaskKind::Activity,
+                    _ => TaskKind::Workflow,
+                };
                 ensure_local(
                     self.router
-                        .route_task_queue(context.namespace_id()?, &req.task_queue, req.task_kind)
+                        .route_task_queue(context.namespace_id()?, &req.task_queue, task_kind)
                         .await?,
                 )?;
 
                 let queue = queue_key_for_poll(
                     context.namespace_id()?,
                     &req.task_queue,
-                    req.task_kind,
+                    task_kind,
                     None,
                     None,
                 );
@@ -7295,9 +7303,10 @@ impl WorkflowService {
                     .get(&TaskQueueConfigKey {
                         namespace_id,
                         task_queue,
-                        kind: match req.task_kind {
-                            TaskKind::Workflow => TaskQueueConfigKind::Workflow,
-                            TaskKind::Activity => TaskQueueConfigKind::Activity,
+                        kind: match req.task_queue_type {
+                            DeploymentTaskQueueType::Activity => TaskQueueConfigKind::Activity,
+                            DeploymentTaskQueueType::Nexus => TaskQueueConfigKind::Nexus,
+                            _ => TaskQueueConfigKind::Workflow,
                         },
                     })
                     .await
@@ -7308,13 +7317,21 @@ impl WorkflowService {
                 let versioning_view = match self.worker_deployments.as_ref() {
                     Some(worker_deployments) => {
                         worker_deployments
-                            .task_queue_versioning(namespace_id, req.task_queue.clone())
+                            .task_queue_versioning(
+                                namespace_id,
+                                req.task_queue.clone(),
+                                req.task_queue_type,
+                            )
                             .await?
                     }
                     None => None,
                 };
                 let (stats, stats_by_priority_key) = if req.report_stats {
-                    let bands = if req.sticky {
+                    let bands = if req.task_queue_type == DeploymentTaskQueueType::Nexus {
+                        // Nexus uses synchronous handout and has no workflow backlog.
+                        // service/matching/task_queue_partition_manager.go:1118-1154 @ v1.32.0
+                        BTreeMap::new()
+                    } else if req.sticky {
                         self.runtime
                             .sticky_task_queue_backlog_stats_by_priority(&queue)
                             .await
@@ -7345,20 +7362,18 @@ impl WorkflowService {
                     (None, BTreeMap::new())
                 };
 
-                // Surface Worker Deployment versioning for this task queue (current /
-                // ramping version) the way Temporal's matching layer does from synced
-                // task-queue user data (`task_queue_partition_manager.go:976 @ v1.31.0`).
-                // Derived from the registry; absent when no deployment version has
-                // polled the queue or when the registry is not configured.
                 let versioning_info = versioning_view.map(task_queue_versioning_view_to_edge);
 
                 Ok(DescribeTaskQueueResponse {
-                    pollers: self
-                        .poller_registry
-                        .pollers(&queue, self.clock().now())
-                        .into_iter()
-                        .map(active_poller_to_edge)
-                        .collect(),
+                    pollers: if req.task_queue_type == DeploymentTaskQueueType::Nexus {
+                        Vec::new()
+                    } else {
+                        self.poller_registry
+                            .pollers(&queue, self.clock().now())
+                            .into_iter()
+                            .map(active_poller_to_edge)
+                            .collect()
+                    },
                     backlog_count_hint: req
                         .include_status
                         .then_some(stats.map_or(0, |value| value.approximate_backlog_count)),

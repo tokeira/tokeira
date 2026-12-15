@@ -450,6 +450,7 @@ pub(crate) fn resolve_workflow_task_target_version(
 /// when it is <= the f32 percentage widened to f64 (divide before multiplying).
 /// Fingerprint32 is go-farm v0.0.0-20240924180020-3414d57e47da's portable Hash32;
 /// [`super::ramp`] computes the threshold without storing it.
+#[cfg(test)]
 pub(crate) fn routing_config_target(
     routing_config: &StoredRoutingConfig,
     workflow_id: &WorkflowId,
@@ -467,10 +468,25 @@ fn routing_config_target_with_revision(
     routing_config: &StoredRoutingConfig,
     workflow_id: &WorkflowId,
 ) -> (Option<WorkerDeploymentVersionRef>, i64) {
-    let ramping_is_configured =
-        routing_config.ramping_version.is_some() || routing_config.ramping_to_unversioned;
-    if ramping_is_configured
-        && super::ramp::selects_ramping(&workflow_id.0, routing_config.ramping_version_percentage)
+    directive_target_with_revision(routing_config, workflow_id, false)
+}
+
+/// Only a named ramp can bypass the split. Forcing an unversioned ramp
+/// still gives current its usual share, including for sticky checks and
+/// the start's notification target.
+/// common/worker_versioning/worker_versioning.go:844-870 @ v1.32.0
+pub(crate) fn directive_target_with_revision(
+    routing_config: &StoredRoutingConfig,
+    workflow_id: &WorkflowId,
+    use_ramping_version: bool,
+) -> (Option<WorkerDeploymentVersionRef>, i64) {
+    let named_ramp = routing_config.ramping_version.is_some();
+    if (use_ramping_version && named_ramp)
+        || ((named_ramp || routing_config.ramping_to_unversioned)
+            && super::ramp::selects_ramping(
+                &workflow_id.0,
+                routing_config.ramping_version_percentage,
+            ))
     {
         return (
             routing_config
@@ -653,17 +669,25 @@ fn state_after_wft_completion_versioning(
     projected
 }
 
+/// A failed first attempt retains the directive. Both offer and start use
+/// the last successfully completed task as the boundary.
+/// service/history/workflow/mutable_state_impl.go:9805-9820 @ v1.32.0
+pub(crate) fn use_ramping_version(state: &WorkflowState) -> bool {
+    state.previous_started_event_id == 0
+        && state.versioning_info.as_ref().is_some_and(|info| {
+            info.continue_as_new_initial_versioning_behavior
+                == ContinueAsNewVersioningBehavior::UseRampingVersion
+        })
+}
+
 /// Resolve the first WFT target for inherited AutoUpgrade state.
 ///
 /// Ordinary AutoUpgrade uses the routing target unless its revision is older
 /// than the inherited source revision within the same Deployment; retaining the
 /// source in that one case prevents bounce-back while task-queue routing
-/// converges (`chooseTargetQueueByFlag`,
-/// `task_queue_partition_manager.go:2061-2078 @ v1.31.0`).
-/// `USE_RAMPING_VERSION` bypasses percentage selection only until the first
-/// successful WFT (and therefore across its failed retries); afterward normal
-/// Current/Ramping routing resumes (`GetShouldUseRampingVersion`,
-/// `mutable_state_impl.go:9122-9141 @ v1.31.0`).
+/// converges (service/matching/task_queue_partition_manager.go:2355-2374 @ v1.32.0).
+/// The initial ramp directive survives retries until the first successful
+/// completion (service/history/workflow/mutable_state_impl.go:9805-9820 @ v1.32.0).
 fn inherited_auto_upgrade_target(
     routing_config: &StoredRoutingConfig,
     state: &WorkflowState,
@@ -672,27 +696,9 @@ fn inherited_auto_upgrade_target(
     if state.previous_started_event_id != 0 || info.behavior != VersioningBehavior::AutoUpgrade {
         return None;
     }
-    if info.continue_as_new_initial_versioning_behavior
-        == ContinueAsNewVersioningBehavior::UseRampingVersion
-    {
+    if use_ramping_version(state) {
         let (target, revision_number) =
-            if routing_config.ramping_version.is_some() || routing_config.ramping_to_unversioned {
-                (
-                    routing_config
-                        .ramping_version
-                        .as_ref()
-                        .map(version_key_to_ref),
-                    routing_config.ramping_version_revision_number,
-                )
-            } else {
-                (
-                    routing_config
-                        .current_version
-                        .as_ref()
-                        .map(version_key_to_ref),
-                    routing_config.current_version_revision_number,
-                )
-            };
+            directive_target_with_revision(routing_config, &state.workflow_id, true);
         return Some(ResolvedWorkflowTaskTarget {
             deployment_version: target,
             revision_number,
@@ -782,7 +788,8 @@ pub(crate) async fn route_activity_task_queue(
             preferred_deployment,
         )
         .await?;
-    match routing_config_target(&routing, &state.workflow_id) {
+    let (target, revision) = routing_config_target_with_revision(&routing, &state.workflow_id);
+    match target {
         Some(version) => {
             queue.deployment = Some(DeploymentId(version.deployment_name));
             queue.build_id = Some(BuildId(version.build_id));
@@ -792,7 +799,7 @@ pub(crate) async fn route_activity_task_queue(
             queue.build_id = None;
         }
     }
-    Ok((queue, routing.revision_number))
+    Ok((queue, revision))
 }
 
 fn version_key_to_ref(version: &WorkerDeploymentVersionKey) -> WorkerDeploymentVersionRef {
@@ -2406,7 +2413,11 @@ fn resolve_start_target(
             });
         (build, 0)
     } else {
-        routing_config_target_with_revision(&routing.stored, &state.workflow_id)
+        directive_target_with_revision(
+            &routing.stored,
+            &state.workflow_id,
+            use_ramping_version(state),
+        )
     };
     let speculative = state.pending_workflow_task.as_ref().is_some_and(|pending| {
         pending.logical_seq == offered.logical_seq
@@ -2432,7 +2443,7 @@ async fn load_start_routing_config(
     Ok(load_start_deployment(repository, state, queue)
         .await?
         .map(|record| {
-            crate::deployment_registry::workflow_queue_routing(record, &state.task_queue.0)
+            crate::deployment_registry::workflow_queue_routing(&record, &state.task_queue.0)
         })
         .unwrap_or_default())
 }
@@ -4057,6 +4068,167 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn moving_an_unversioned_ramp_keeps_the_split_and_decline_on_a_skipped_queue() {
+        let (store, registry, mut state, mut queue) = pinned_workflow_at_revision_five().await;
+        state.task_queue = TaskQueueName("current-only".into());
+        queue.task_queue = state.task_queue.clone();
+        let namespace_id = state.namespace_id;
+        let deployment_name = DeploymentName("d".into());
+        registry
+            .register_polled_deployment(RegisterPolledDeployment {
+                namespace_id,
+                deployment_name: deployment_name.clone(),
+                build_id: StorageBuildId("W".into()),
+                task_queue: state.task_queue.0.clone(),
+                task_queue_type: DeploymentTaskQueueType::Workflow,
+                identity: "worker".into(),
+            })
+            .await
+            .unwrap();
+        let mut ramp = SetRamping {
+            namespace_id,
+            deployment_name,
+            build_id: None,
+            ramping_percentage: 10.0,
+            identity: "operator".into(),
+            conflict_token: None,
+            allow_no_pollers: false,
+            ignore_missing_task_queues: true,
+        };
+        registry.set_ramping_version(ramp.clone()).await.unwrap();
+        let mut state = decline_current(&store, state, &queue, 6).await;
+        ramp.build_id = Some(StorageBuildId("R".into()));
+        ramp.ramping_percentage = 100.0;
+        registry.set_ramping_version(ramp).await.unwrap();
+
+        let config = registry
+            .workflow_task_routing_config(namespace_id, "current-only", None)
+            .await
+            .unwrap();
+        let view = registry
+            .task_queue_versioning(
+                namespace_id,
+                "current-only",
+                DeploymentTaskQueueType::Workflow,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(view.ramping_to_unversioned);
+        assert_eq!(view.ramping_percentage, 10.0);
+        let new_run = open_state("wf-3".into(), None);
+        let selected = resolve_workflow_task_target_version(&config, &new_run);
+        assert_eq!(
+            (selected.deployment_version, selected.revision_number),
+            (None, 6)
+        );
+        let start = load_start_routing_config(Some(store.as_ref()), &state, &queue)
+            .await
+            .unwrap();
+        assert_eq!(start, config);
+        let (target, revision) = routing_config_target_with_revision(&start, &state.workflow_id);
+        assert_eq!(target, Some(version_ref("d", "C")));
+        assert_eq!(revision, 6);
+        assert!(!state.apply_target_version_observation(true, target, revision));
+        let shared = registry
+            .workflow_task_routing_config(namespace_id, "P", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            routing_config_target_with_revision(&shared, &state.workflow_id),
+            (Some(version_ref("d", "R")), 7)
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_unversioned_ramp_splits_successors_and_carries_the_notification_target() {
+        let (store, registry, mut parent, mut queue) = pinned_workflow_at_revision_five().await;
+        let namespace_id = parent.namespace_id;
+        queue.task_queue = TaskQueueName("current-only".into());
+        parent.task_queue = queue.task_queue.clone();
+        let mut ramp = SetRamping {
+            namespace_id,
+            deployment_name: DeploymentName("d".into()),
+            build_id: None,
+            ramping_percentage: 10.0,
+            identity: "operator".into(),
+            conflict_token: None,
+            allow_no_pollers: false,
+            ignore_missing_task_queues: true,
+        };
+        registry.set_ramping_version(ramp.clone()).await.unwrap();
+        ramp.build_id = Some(StorageBuildId("R".into()));
+        ramp.ramping_percentage = 0.0;
+        registry.set_ramping_version(ramp).await.unwrap();
+        for (name, id, expected, revision) in [
+            ("current-only", "wf-1", Some(version_ref("d", "C")), 6),
+            ("current-only", "wf-3", None, 6),
+            ("P", "wf-1", Some(version_ref("d", "R")), 7),
+        ] {
+            parent.task_queue = TaskQueueName(name.into());
+            parent.workflow_id = WorkflowId(id.into());
+            parent.versioning_info.as_mut().unwrap().revision_number = 5;
+            let inherited = resolve_continue_as_new_versioning(
+                &parent,
+                &parent.task_queue,
+                ContinueAsNewVersioningBehavior::UseRampingVersion,
+                false,
+                false,
+            )
+            .unwrap();
+            let mut successor = open_state(id.into(), Some(inherited));
+            successor.namespace_id = namespace_id;
+            successor.task_queue = parent.task_queue.clone();
+            successor.previous_started_event_id = 0;
+            queue.task_queue = parent.task_queue.clone();
+            let offer = DispatchableWorkflowTask {
+                run_key: successor.run_key,
+                logical_seq: LogicalTaskSeq(1),
+                queue: queue.clone(),
+                sticky_preferred: None,
+                normal_queue: None,
+                sticky_deadline: None,
+                priority: None,
+                order: None,
+            };
+            let stored = load_start_routing_config(Some(store.as_ref()), &successor, &queue)
+                .await
+                .unwrap();
+            let result = resolve_start_target(
+                &successor,
+                0,
+                ShardId(0),
+                &offer,
+                false,
+                &WorkflowStartRouting {
+                    stored,
+                    registry: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(result.resolved.deployment_version, expected);
+            assert_eq!(result.resolved.revision_number, revision);
+            assert_eq!(result.routing_target, expected);
+            assert_eq!(result.target_revision_number, revision);
+            assert!(!successor.apply_target_version_observation(
+                true,
+                result.routing_target,
+                revision
+            ));
+            if name == "current-only" {
+                let mut pin = parent.clone();
+                assert!(pin.apply_target_version_observation(true, expected.clone(), revision));
+                let info = pin.versioning_info.unwrap();
+                assert_eq!(
+                    info.last_notified_target_version,
+                    Some(VersionTarget::from_deployment(expected))
+                );
+                assert_eq!(info.last_notified_revision, revision);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn ramp_advances_the_declined_current_revision_on_shared_queues() {
         let (store, registry, state, queue) = pinned_workflow_at_revision_five().await;
         let state = decline_current(&store, state, &queue, 5).await;
@@ -4086,6 +4258,7 @@ pub(crate) mod tests {
         let current = Some(version_ref("d", "C"));
         let ramp = Some(version_ref("d", "R"));
         let mut synchronous = store.load_deployment(&key).await.unwrap().unwrap();
+        synchronous.queue_routing.clear();
         synchronous.routing_config.revision_number = 0;
         synchronous.routing_config.current_version_revision_number = 0;
         synchronous.routing_config.ramping_version_revision_number = 0;
@@ -4098,8 +4271,7 @@ pub(crate) mod tests {
                 .workflow_task_routing_config(namespace_id, name, None)
                 .await
                 .unwrap();
-            let legacy =
-                crate::deployment_registry::workflow_queue_routing(synchronous.clone(), name);
+            let legacy = crate::deployment_registry::workflow_queue_routing(&synchronous, name);
             for (id, expected) in [
                 (&state.workflow_id, expected_current),
                 (&ramp_id, expected_ramp),

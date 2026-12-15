@@ -15,6 +15,9 @@ use tokeira_types::{
 
 use crate::worker_compute::{ObserveResult, ScalerSuppression, WorkerComputeProviderTargetKind};
 
+/// Successful writes rebuilding missing deliveries for a deployment with routing history.
+pub const QUEUE_ROUTING_RESEEDS_TOTAL: &str = "tokeira_runtime_queue_routing_reseeds_total";
+
 /// Workflow hint admission attempts by bounded source and outcome labels.
 pub const WORKFLOW_OFFER_ADMISSIONS_TOTAL: &str = "tokeira_runtime_workflow_offer_admissions_total";
 /// Workflow hint refusals by count or aggregate serialized-byte bound.
@@ -282,6 +285,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (ADMISSION_STARTS_WOULD_REFUSE_TOTAL, MetricType::Counter),
     (OUTBOUND_PENDING_OBSERVATIONS_TOTAL, MetricType::Counter),
     (OUTBOUND_ATTEMPTS_TOTAL, MetricType::Counter),
+    (QUEUE_ROUTING_RESEEDS_TOTAL, MetricType::Counter),
     (WORKFLOW_OFFER_ADMISSIONS_TOTAL, MetricType::Counter),
     (WORKFLOW_OFFER_SWEEP_EXAMINED_TOTAL, MetricType::Counter),
     (WORKFLOW_OFFER_SWEEP_ENQUEUED_TOTAL, MetricType::Counter),

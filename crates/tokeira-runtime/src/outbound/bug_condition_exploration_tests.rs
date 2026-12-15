@@ -1325,7 +1325,7 @@ async fn expired_worker_offer_balances_demand_once_with_or_without_poll() {
         );
         broker
             .publish_recoverable_workflow(
-                key.clone(),
+                crate::nexus::NexusDispatch::fixed(key.clone()),
                 source.run_key,
                 "operation".into(),
                 row.incarnation.key.initiating_event,

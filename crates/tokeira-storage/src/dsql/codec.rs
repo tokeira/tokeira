@@ -7,7 +7,10 @@
 //! used here because these blobs are internal to Tokeira storage, not part of
 //! the public Temporal wire contract.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{LazyLock, Mutex},
+};
 
 use anyhow::{Result, bail, ensure};
 use serde::{Serialize, de::DeserializeOwned};
@@ -103,14 +106,65 @@ pub fn decode_priority(bytes: &[u8]) -> Result<Priority> {
     decode(bytes)
 }
 
-/// Serialize one Worker Deployment registry document.
+/// Keep the positional record as a prefix so earlier postcard readers can
+/// still route from deployment fields. They drop the suffix on their next write.
 pub fn encode_worker_deployment(record: &StoredWorkerDeployment) -> Result<Vec<u8>> {
-    encode(record)
+    let bytes = if record.queue_routing.is_empty() {
+        encode(record)?
+    } else {
+        encode(&(
+            record,
+            crate::api::QUEUE_ROUTING_VERSION,
+            crate::api::QueueRoutingTable::pack(record)?,
+        ))?
+    };
+    // Count the whole value, including the frozen prefix. Membership limits
+    // bound counts, but names and user metadata also consume this column.
+    ensure!(
+        bytes.len() <= crate::write_budget::DSQL_MAX_VALUE_BYTES,
+        "worker deployment {} needs {} bytes, exceeding the DSQL value limit of {} bytes. Reduce version metadata or split task queues across deployments.",
+        record.name.0,
+        bytes.len(),
+        crate::write_budget::DSQL_MAX_VALUE_BYTES
+    );
+    Ok(bytes)
 }
 
-/// Deserialize one Worker Deployment registry document.
+fn first_unknown_routing_version(record: &StoredWorkerDeployment) -> bool {
+    // A rollback can read this deployment on every namespace refresh.
+    // Keep one warning per deployment across all repository instances.
+    static WARNED: LazyLock<Mutex<BTreeSet<crate::DeploymentKey>>> = LazyLock::new(Mutex::default);
+    WARNED
+        .lock()
+        .expect("queue routing warning lock poisoned")
+        .insert(crate::DeploymentKey {
+            namespace_id: record.namespace_id,
+            deployment_name: record.name.clone(),
+        })
+}
+
+/// An unknown suffix has the same fallback as a missing one so a rollback
+/// can still list the namespace. Corruption in a known layout is an error.
 pub fn decode_worker_deployment(bytes: &[u8]) -> Result<StoredWorkerDeployment> {
-    decode(bytes)
+    let (mut record, tail) = postcard::take_from_bytes::<StoredWorkerDeployment>(bytes)?;
+    if let Some((&version, payload)) = tail.split_first() {
+        if version == crate::api::QUEUE_ROUTING_VERSION {
+            record.queue_routing =
+                crate::codec::decode_exact::<crate::api::QueueRoutingTable>(payload)
+                    .and_then(|table| table.unpack(&record))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid queue routing for deployment {} in namespace {:?}",
+                            record.name.0,
+                            record.namespace_id
+                        )
+                    })?;
+        } else if first_unknown_routing_version(&record) {
+            tracing::warn!(?version, namespace = ?record.namespace_id, deployment = %record.name.0,
+                "Ignoring unknown queue routing version. Upgrade before writing this deployment to avoid replacing its routing data.");
+        }
+    }
+    Ok(record)
 }
 
 /// Serialize one complete task-queue policy record.
@@ -230,6 +284,29 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn unknown_routing_warning_is_once_per_deployment_in_each_namespace() {
+        let mut record = StoredWorkerDeployment {
+            namespace_id: NamespaceId::new(),
+            name: crate::DeploymentName("orders".into()),
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            routing_config: Default::default(),
+            queue_routing: Default::default(),
+            last_modifier_identity: String::new(),
+            manager_identity: None,
+            routing_config_update_state: Default::default(),
+            versions: Default::default(),
+            conflict_token: Default::default(),
+            create_request_ids: Default::default(),
+        };
+        assert!(first_unknown_routing_version(&record));
+        assert!(!first_unknown_routing_version(&record));
+        record.name.0 = "shipping".into();
+        assert!(first_unknown_routing_version(&record));
+        record.namespace_id = NamespaceId::new();
+        assert!(first_unknown_routing_version(&record));
+    }
 
     #[test]
     fn dispatch_rows_write_an_empty_input_of_one_byte() {

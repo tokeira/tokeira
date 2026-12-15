@@ -3303,20 +3303,7 @@ impl WorkflowService {
                 let (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority) =
                     route;
 
-                // Workflow-originated worker tasks are outbound Nexus attempts. HTTP
-                // dispatches above are caller-facing requests and are measured by the
-                // Nexus HTTP handler instead.
-                if let Some(tags) =
-                    crate::translate::nexus::nexus_completed_outbound_tags(&response)
-                {
-                    tokeira_runtime::metrics::record_nexus_outbound_request(
-                        &req.namespace,
-                        tags.method,
-                        tags.failure_source,
-                        &tags.outcome,
-                    );
-                }
-
+                let tags = crate::translate::nexus::nexus_completed_outbound_tags(&response);
                 if task_kind == NexusWorkflowTaskKind::CancelOperation {
                     if !matches!(
                         response.variant.as_ref(),
@@ -3326,6 +3313,14 @@ impl WorkflowService {
                             "cancel operation task requires a cancel operation response"
                                 .to_string(),
                         ));
+                    }
+                    if let Some(tags) = tags {
+                        tokeira_runtime::metrics::record_nexus_outbound_request(
+                            &req.namespace,
+                            tags.method,
+                            tags.failure_source,
+                            &tags.outcome,
+                        );
                     }
                     let pending =
                         match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
@@ -3396,21 +3391,57 @@ impl WorkflowService {
                     return Ok(());
                 }
                 let op_ctx = pending.unwrap_or_default();
-                // Matching has already consumed the reply. An absent variant
-                // or a history conversion error leaves the operation pending
-                // without changing the worker's success response
-                // (service/matching/matching_engine.go:2803-2813 and
-                // components/nexusoperations/completion.go:61-73 @ v1.32.0).
-                let Ok(resolution) =
+                // Matching acknowledges the delivery independently of the
+                // caller. Frontend and client errors count as calls. Only
+                // history conversion retries the same task without an attempt
+                // (service/matching/matching_engine.go:2803-2813,
+                // service/frontend/nexus_handler.go:510-526,560-564 and
+                // components/nexusoperations/executors.go:561-576 @ v1.32.0).
+                // A cancel acknowledgement on a start delivery also has
+                // no start variant (service/frontend/nexus_handler.go:488-490,560-564 @ v1.32.0).
+                let converted =
                     crate::translate::nexus::proto_response_to_resolution(response, &op_ctx)
-                else {
-                    return Ok(());
+                        .and_then(|resolution| {
+                            resolution.ok_or(tokeira_runtime::NexusWorkerFailureError::EmptyOutcome)
+                        });
+                let outcome = match &converted {
+                    Err(tokeira_runtime::NexusWorkerFailureError::Client(_)) => "unknown-error",
+                    Err(
+                        tokeira_runtime::NexusWorkerFailureError::Marshal
+                        | tokeira_runtime::NexusWorkerFailureError::EmptyOutcome,
+                    ) => "handler-error:INTERNAL",
+                    _ => tags
+                        .as_ref()
+                        .map_or("unknown-error", |tags| tags.outcome.as_str()),
                 };
-
-                // A cancellation acknowledgment leaves the operation pending
-                // (components/nexusoperations/statemachine.go:668-675 @ v1.32.0).
-                let Some(resolution) = resolution else {
-                    return Ok(());
+                tokeira_runtime::metrics::record_nexus_outbound_request(
+                    &req.namespace,
+                    "StartOperation",
+                    tags.as_ref().map_or("worker", |tags| tags.failure_source),
+                    outcome,
+                );
+                let resolution = match converted {
+                    Ok(resolution) => resolution,
+                    Err(error) => {
+                        let Some(failure) = error.attempt_failure(false) else {
+                            if let Some(delivery) = authority {
+                                delivery.retry_conversion(self.identities().as_ref());
+                            }
+                            return Ok(());
+                        };
+                        let completed_at = self.clock().now();
+                        NexusResolution::AttemptFailed {
+                            failure: tokeira_proto::conversions::common::failure_to_payload(
+                                &failure,
+                            ),
+                            completed_at,
+                            next_attempt_at: tokeira_runtime::nexus_backoff_at(
+                                self.identities().as_ref(),
+                                attempt.generation,
+                                completed_at,
+                            ),
+                        }
+                    }
                 };
 
                 let applied = if let Some(authority) = authority {
@@ -3561,30 +3592,42 @@ impl WorkflowService {
                 // Both wire formats name a handler failure. A retryable one
                 // leaves the operation pending (service/frontend/nexus_handler.go:461-481,679-700
                 // and components/nexusoperations/executors.go:543-576,861-895 @ v1.32.0).
-                let outbound_tags = crate::translate::nexus::nexus_failed_outbound_tags(
+                let mut outbound_tags = crate::translate::nexus::nexus_failed_outbound_tags(
                     req.failure.as_ref(),
                     req.error.as_ref(),
                 );
-                // JSON and the required fields were checked before consumption.
-                // History conversion happens after matching acknowledges either
-                // method (service/frontend/workflow_handler.go:6468-6502,
-                // service/matching/matching_engine.go:2816-2826 and
-                // components/nexusoperations/executors.go:565-569,861-878 @ v1.32.0).
-                let failure = if let Some(failure) = req.failure {
-                    if tokeira_runtime::validate_nexus_failure(&failure).is_err() {
-                        return Ok(());
-                    }
-                    failure
+                let converted = if let Some(failure) = req.failure {
+                    tokeira_runtime::validate_nexus_failure(&failure)
+                        .map(|()| failure)
+                        .map_err(tokeira_runtime::NexusWorkerFailureError::History)
                 } else {
-                    let error = req
-                        .error
-                        .expect("admission requires a failure or handler error");
-                    let Ok(failure) =
-                        crate::translate::nexus::legacy_handler_error_to_failure(error)
-                    else {
-                        return Ok(());
-                    };
-                    failure
+                    crate::translate::nexus::legacy_handler_error_to_failure(
+                        req.error
+                            .expect("admission requires a failure or handler error"),
+                    )
+                };
+                // A malformed client response supersedes even a terminal
+                // retry override on the discarded handler error
+                // (common/nexus/nexusrpc/client.go:121-133 and
+                // components/nexusoperations/executors.go:861-868 @ v1.32.0).
+                let failure = match converted {
+                    Ok(failure) => failure,
+                    Err(error) => {
+                        let Some(failure) = error.attempt_failure(true) else {
+                            if let Some(delivery) = authority {
+                                delivery.retry_conversion(self.identities().as_ref());
+                            }
+                            return Ok(());
+                        };
+                        outbound_tags.outcome =
+                            if crate::translate::nexus::failure_has_nexus_handler_info(&failure) {
+                                "handler-error:INTERNAL"
+                            } else {
+                                "unknown-error"
+                            }
+                            .into();
+                        failure
+                    }
                 };
                 if task_kind == NexusWorkflowTaskKind::CancelOperation {
                     let pending =
@@ -3666,18 +3709,16 @@ impl WorkflowService {
                     // retryable handler error into a terminal failure
                     // (components/nexusoperations/statemachine.go:276-288 @ v1.32.0).
                     let completed_at = self.clock().now();
-                    let next_attempt_at = pending
-                        .as_ref()
-                        .filter(|_| {
-                            crate::translate::nexus::nexus_handler_failure_retryable(&failure)
-                        })
-                        .map(|op| {
-                            tokeira_runtime::nexus_backoff_at(
-                                self.identities().as_ref(),
-                                op.attempt,
-                                completed_at,
-                            )
-                        });
+                    let next_attempt_at = crate::translate::nexus::nexus_handler_failure_retryable(
+                        &failure,
+                    )
+                    .then(|| {
+                        tokeira_runtime::nexus_backoff_at(
+                            self.identities().as_ref(),
+                            attempt.generation,
+                            completed_at,
+                        )
+                    });
                     match next_attempt_at {
                         Some(next_attempt_at) => NexusResolution::AttemptFailed {
                             completed_at,

@@ -1175,6 +1175,16 @@ mod tests {
                 post.headers
                     .push(("Nexus-Operation-State".into(), "canceled".into()));
                 post.body = br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#.to_vec();
+                let mut stale = post.clone();
+                let mut wrong = token.clone();
+                wrong.operation_id = "other".into();
+                wrong.request_id = wrong.operation_id.clone();
+                stale.headers[0].1 = wrong.encode().unwrap();
+                assert_eq!(handler.handle(stale.clone()).await.status, 404);
+                wrong = token.clone();
+                wrong.scheduled_event_id += 1;
+                stale.headers[0].1 = wrong.encode().unwrap();
+                assert_eq!(handler.handle(stale).await.status, 404);
                 let rejected = handler.handle(post.clone()).await;
                 assert_eq!(rejected.status, 400);
                 let error: serde_json::Value = serde_json::from_slice(&rejected.body).unwrap();

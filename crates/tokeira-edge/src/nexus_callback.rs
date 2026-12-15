@@ -172,20 +172,13 @@ pub(crate) async fn resolve_callback(
                     "{state} completion requires Content-Type: application/json"
                 ));
             }
-            let cause = match crate::nexus_http::completion_failure(body) {
-                Ok(failure_body) => failure_body,
-                Err(message) => return CallbackResponse::bad_request(message),
+            let Ok(failure) = tokeira_runtime::admit_nexus_completion_failure(body) else {
+                return CallbackResponse::bad_request("failed to decode Failure from request body");
             };
             if state == "failed" {
-                // Only the lane can tell which token won a concurrent start.
-                NexusCompletionOutcome::Failed {
-                    failure: tokeira_proto::conversions::common::failure_to_payload(&cause),
-                }
+                NexusCompletionOutcome::Failed { failure }
             } else {
-                let cause = tokeira_runtime::normalize_nexus_cancellation(cause);
-                NexusCompletionOutcome::Canceled {
-                    failure: tokeira_proto::conversions::common::failure_to_payload(&cause),
-                }
+                NexusCompletionOutcome::Canceled { failure }
             }
         }
         other => {
@@ -219,6 +212,12 @@ pub(crate) async fn resolve_callback(
         // already resolved. Idempotent — report not-found and record no second event,
         // matching v1.31.0's `serviceerror.NewNotFound` for `ErrInvalidTransition`.
         Ok(false) => CallbackResponse::not_found(),
+        // A malformed cause is visible only after history matches a live
+        // operation (service/frontend/nexus_completion_http_handler.go:236-249
+        // and common/nexus/failure.go:338-348 @ v1.32.0).
+        Err(error) if error.is::<tokeira_runtime::InvalidNexusCompletion>() => {
+            CallbackResponse::bad_request("bad request")
+        }
         // A transient internal failure (lane submit / load); the firing client retries.
         Err(_) => CallbackResponse::internal(),
     }

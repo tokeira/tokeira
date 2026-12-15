@@ -73,8 +73,19 @@ impl WorkflowRuntimeApi for FakeRuntime {
         operation_id: String,
         scheduled_event_id: i64,
         _expected_attempt: Option<u32>,
-        resolution: NexusResolution,
+        mut resolution: NexusResolution,
     ) -> Result<bool> {
+        if let NexusResolution::CompletionReceived { outcome, .. } = &mut resolution
+            && matches!(self.behavior, Behavior::Accepted)
+        {
+            let canceled = matches!(outcome, NexusCompletionOutcome::Canceled { .. });
+            if let NexusCompletionOutcome::Failed { failure }
+            | NexusCompletionOutcome::Canceled { failure } = outcome
+            {
+                let cause = tokeira_runtime::nexus_completion_cause(failure, canceled)?;
+                *failure = tokeira_proto::conversions::common::failure_to_payload(&cause);
+            }
+        }
         self.calls
             .lock()
             .unwrap()

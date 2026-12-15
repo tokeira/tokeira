@@ -17,7 +17,7 @@ use tokeira_proto::{
     },
     workflowservice,
 };
-use tokeira_runtime::{NexusHttpTaskRequestVariant, NexusTaskRequest};
+use tokeira_runtime::{NexusHttpTaskRequestVariant, NexusTaskRequest, NexusWorkerFailureError};
 use tokeira_types::{Payload, Payloads, TaskQueueName};
 
 #[derive(Debug, Error)]
@@ -368,13 +368,13 @@ pub fn nexus_task_to_proto_request(
 pub fn proto_response_to_resolution(
     response: nexus_v1::Response,
     op: &NexusOperationContext,
-) -> Result<Option<NexusResolution>, NexusTranslateError> {
+) -> Result<Option<NexusResolution>, NexusWorkerFailureError> {
     match response.variant {
         Some(nexus_v1::response::Variant::StartOperation(start)) => {
             proto_start_response_to_resolution(start, op).map(Some)
         }
         Some(nexus_v1::response::Variant::CancelOperation(_)) => Ok(None),
-        None => Err(NexusTranslateError::MissingField("response.variant")),
+        None => Err(NexusWorkerFailureError::EmptyOutcome),
     }
 }
 
@@ -451,10 +451,11 @@ fn operation_error_to_resolution(
 
 // Worker dispatch skips the HTTP hop but the cause still has Nexus SDK
 // semantics (service/frontend/nexus_handler.go:510-526 @ v1.32.0).
-fn worker_failure(failure: &nexus_v1::Failure) -> Result<failure_proto::Failure, String> {
-    tokeira_runtime::NexusHttpFailureBody::from_worker(failure)
-        .and_then(|body| tokeira_runtime::nexus_failure_to_temporal(&body))
-        .map_err(|error| error.to_string())
+fn worker_failure(
+    failure: &nexus_v1::Failure,
+) -> Result<failure_proto::Failure, NexusWorkerFailureError> {
+    let body = tokeira_runtime::NexusHttpFailureBody::from_worker(failure)?;
+    Ok(tokeira_runtime::nexus_failure_to_temporal(&body)?)
 }
 
 // v1.62-sync: reads deprecated `start_operation_response::Async::operation_id`
@@ -466,7 +467,7 @@ fn worker_failure(failure: &nexus_v1::Failure) -> Result<failure_proto::Failure,
 pub fn proto_start_response_to_resolution(
     response: nexus_v1::StartOperationResponse,
     op: &NexusOperationContext,
-) -> Result<NexusResolution, NexusTranslateError> {
+) -> Result<NexusResolution, NexusWorkerFailureError> {
     match response.variant {
         Some(nexus_v1::start_operation_response::Variant::SyncSuccess(sync)) => {
             // Worker-handler (gRPC) path: the SDK's `Sync.links` are Nexus links
@@ -502,8 +503,7 @@ pub fn proto_start_response_to_resolution(
                 .failure
                 .as_ref()
                 .map(worker_failure)
-                .transpose()
-                .map_err(NexusTranslateError::InvalidArgument)?
+                .transpose()?
                 .unwrap_or_default();
             Ok(operation_error_to_resolution(
                 error.operation_state == "canceled",
@@ -512,17 +512,14 @@ pub fn proto_start_response_to_resolution(
             ))
         }
         Some(nexus_v1::start_operation_response::Variant::Failure(failure)) => {
-            tokeira_runtime::validate_nexus_failure(&failure)
-                .map_err(|error| NexusTranslateError::InvalidArgument(error.to_string()))?;
+            tokeira_runtime::validate_nexus_failure(&failure)?;
             let canceled = matches!(
                 failure.failure_info,
                 Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
             );
             Ok(operation_error_to_resolution(canceled, failure, op))
         }
-        None => Err(NexusTranslateError::MissingField(
-            "start_operation_response.variant",
-        )),
+        None => Err(NexusWorkerFailureError::EmptyOutcome),
     }
 }
 
@@ -538,7 +535,7 @@ pub fn proto_handler_error_to_resolution(
 /// HTTP dispatch (service/frontend/nexus_handler.go:476-481,695-700 @ v1.32.0).
 pub fn legacy_handler_error_to_failure(
     error: nexus_v1::HandlerError,
-) -> Result<failure_proto::Failure, String> {
+) -> Result<failure_proto::Failure, NexusWorkerFailureError> {
     let cause = error
         .failure
         .as_ref()
@@ -561,7 +558,7 @@ pub fn legacy_handler_error_to_failure(
         cause,
         ..Default::default()
     };
-    tokeira_runtime::validate_nexus_failure_size(&handler).map_err(|error| error.to_string())?;
+    tokeira_runtime::validate_nexus_failure(&handler)?;
     Ok(handler)
 }
 

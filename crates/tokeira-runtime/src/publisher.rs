@@ -981,7 +981,7 @@ fn wrapped_operation_failure(
 /// Attempt state and cancellation events store a direct failure. A terminal
 /// operation event wraps it in `NexusOperationFailureInfo`
 /// (components/nexusoperations/executors.go:579-596,864-878,1081-1089 @ v1.32.0).
-fn call_error_failure(message: String, non_retryable: bool) -> failure_proto::Failure {
+pub(crate) fn call_error_failure(message: String, non_retryable: bool) -> failure_proto::Failure {
     failure_proto::Failure {
         message,
         failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
@@ -997,7 +997,7 @@ fn call_error_failure(message: String, non_retryable: bool) -> failure_proto::Fa
 
 // Locally generated frontend errors carry their own message and no cause
 // (common/nexus/nexusrpc/failure_converter.go:67-96 @ v1.32.0).
-fn handler_failure(error_type: &str, message: &str) -> failure_proto::Failure {
+pub(crate) fn handler_failure(error_type: &str, message: &str) -> failure_proto::Failure {
     failure_proto::Failure {
         message: message.to_owned(),
         failure_info: Some(
@@ -1032,13 +1032,13 @@ fn external_handler_failure(
             .map(Box::new),
         ..handler_failure(error_type, "")
     };
-    validate_nexus_failure_size(&handler)?;
+    validate_nexus_failure(&handler)?;
     Ok(handler)
 }
 
 // prost 0.14's private RECURSION_LIMIT is 100 (src/lib.rs:30). Reserve
 // five nested messages through a returned workflow task's history event
-// and its failure, one for a status-derived handler inside the operation
+// and its failure, one for a root handler inside the operation
 // wrapper, and four for application info → payloads → payload → external
 // details. Otherwise payload_to_failure can replace the chain with lossy
 // text, or the returned history itself can fail to decode.
@@ -1056,31 +1056,34 @@ fn ensure_failure_size(failure: &failure_proto::Failure, limit: usize) -> Result
     Ok(())
 }
 
+// Reserve half a transaction (2 MiB at the stock limit). A terminal
+// transition can also fabricate a start and schedule a workflow task.
+// Their envelopes, payload metadata, identifiers and repeated token fit
+// well within one Nexus payload. Storage still meters the complete batch.
+fn nexus_failure_budget() -> usize {
+    crate::run_growth::run_growth_limits().transaction_size / 2
+}
+
 /// Native Temporal failures from workers and loopback callbacks bypass
 /// Nexus JSON conversion but must fit the same history and decode limits.
 pub fn validate_nexus_failure(failure: &failure_proto::Failure) -> Result<()> {
+    let handler = matches!(
+        failure.failure_info,
+        Some(failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(_))
+    );
     ensure!(
         std::iter::successors(Some(failure), |f| f.cause.as_deref())
-            .nth(MAX_NEXUS_FAILURE_DEPTH)
+            .nth(MAX_NEXUS_FAILURE_DEPTH + usize::from(handler))
             .is_none(),
         "Nexus failure cause chain too deep"
     );
-    validate_nexus_failure_size(failure)
-}
-
-/// A generated handler occupies a reserved depth slot, but its message
-/// and type still count toward the encoded size of the converted failure.
-pub fn validate_nexus_failure_size(failure: &failure_proto::Failure) -> Result<()> {
-    ensure_failure_size(
-        failure,
-        crate::run_growth::run_growth_limits().transaction_size,
-    )
+    ensure_failure_size(failure, nexus_failure_budget())
 }
 
 /// Convert a Nexus failure for history or pending attempt state. Reject
 /// malformed details and unrepresentable chains before a resolution exists.
 pub fn nexus_failure_to_temporal(body: &NexusHttpFailureBody) -> Result<failure_proto::Failure> {
-    let limit = MAX_NEXUS_FAILURE_DEPTH + usize::from(body.status_wrapper);
+    let limit = MAX_NEXUS_FAILURE_DEPTH + usize::from(body.is_handler());
     let nodes: Vec<_> = std::iter::successors(Some(body), |f| f.cause.as_deref())
         .take(limit + 1)
         .collect();
@@ -1088,7 +1091,7 @@ pub fn nexus_failure_to_temporal(body: &NexusHttpFailureBody) -> Result<failure_
 
     // Build inside out so an oversized suffix stops conversion before
     // another copy is made for every ancestor.
-    let bytes = crate::run_growth::run_growth_limits().transaction_size;
+    let bytes = nexus_failure_budget();
     let mut cause = None;
     for (depth, node) in nodes.into_iter().enumerate().rev() {
         let mut failure = http_failure_node(node, limit - depth)?;

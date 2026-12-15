@@ -610,6 +610,7 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
             return None;
         }
         Some(crate::outbound::driver::Attempt {
+            nexus_retry: None,
             fence: owner.fence_at(entry.home, acquisition.epoch),
             acquisition,
         })

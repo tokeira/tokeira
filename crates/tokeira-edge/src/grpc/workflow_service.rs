@@ -10454,6 +10454,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nexus_worker_errors_record_only_frontend_and_client_attempts() {
+        for handler in [false, true] {
+            for (kind, details, message) in [
+                (
+                    "nexus.HandlerError",
+                    r#"{"type":1}"#,
+                    Some(
+                        "failed to deserialize HandlerError: json: cannot unmarshal number into Go struct field serializedHandlerError.type of type string",
+                    ),
+                ),
+                (
+                    "nexus.OperationError",
+                    "[]",
+                    Some(
+                        "failed to deserialize OperationError: json: cannot unmarshal array into Go value of type nexusrpc.serializedOperationError",
+                    ),
+                ),
+                ("other", "not-json", Some("")),
+                ("nexus.HandlerError", r#"{"encodedAttributes":"!"}"#, None),
+                ("temporal.api.failure.v1.Failure", r#"{"message":1}"#, None),
+            ] {
+                let runtime = Arc::new(NexusRecordingRuntime::new(true));
+                let (grpc, broker) = nexus_test_service(runtime.clone());
+                let token = publish_test_workflow_nexus_task(&broker, RunKey::new()).await;
+                let failure = Some(nexus_v1::Failure {
+                    cause: Some(Box::new(nexus_v1::Failure {
+                        metadata: [("type".into(), kind.into())].into(),
+                        details: details.as_bytes().to_vec(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+                if handler {
+                    grpc.respond_nexus_task_failed(Request::new(
+                        workflowservice::RespondNexusTaskFailedRequest {
+                            namespace: "default".into(),
+                            task_token: token,
+                            error: Some(nexus_v1::HandlerError {
+                                error_type: "BAD_REQUEST".into(),
+                                failure,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                } else {
+                    let error = nexus_v1::UnsuccessfulOperationError {
+                        operation_state: "failed".into(),
+                        failure,
+                    };
+                    let start = nexus_v1::StartOperationResponse {
+                        variant: Some(nexus_v1::start_operation_response::Variant::OperationError(
+                            error,
+                        )),
+                    };
+                    grpc.respond_nexus_task_completed(Request::new(
+                        workflowservice::RespondNexusTaskCompletedRequest {
+                            namespace: "default".into(),
+                            task_token: token,
+                            response: Some(nexus_v1::Response {
+                                variant: Some(nexus_v1::response::Variant::StartOperation(start)),
+                            }),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                }
+                let recorded = runtime.recorded();
+                let Some(message) = message else {
+                    assert!(recorded.is_empty());
+                    continue;
+                };
+                let NexusResolution::AttemptFailed {
+                    failure,
+                    completed_at,
+                    next_attempt_at,
+                } = &recorded[0].3
+                else {
+                    panic!()
+                };
+                assert!((*next_attempt_at - *completed_at).whole_milliseconds() >= 800);
+                let failure = tokeira_proto::conversions::common::payload_to_failure(failure);
+                assert!(failure.cause.is_none());
+                if message.is_empty() {
+                    assert!(failure.message.is_empty());
+                    assert!(
+                        matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == "INTERNAL" && info.retry_behavior == 0)
+                    );
+                } else {
+                    let prefix = if handler {
+                        "failed to convert Failure to error: "
+                    } else {
+                        ""
+                    };
+                    assert_eq!(failure.message, format!("{prefix}{message}"));
+                    assert!(
+                        matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "CallError" && !info.non_retryable)
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn nexus_worker_replies_acknowledge_conversion_errors_and_keep_sdk_bytes_at_limit() {
         for handler_error in [false, true] {
             let runtime = Arc::new(NexusRecordingRuntime::new(true));
@@ -10644,35 +10751,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn respond_nexus_task_completed_cancel_ack_does_not_resolve() {
-        // A CancelOperation response received on a start-operation delivery does not
-        // resolve the parent operation. The workflow cancellation-delivery branch is
-        // exercised through the store-backed runtime integration tests.
-        let runtime = Arc::new(NexusRecordingRuntime::new(true));
-        let (grpc, broker) = nexus_test_service(runtime.clone());
-
-        let run_key = RunKey::new();
-        let token = publish_test_workflow_nexus_task(&broker, run_key).await;
-        grpc.respond_nexus_task_completed(Request::new(
-            workflowservice::RespondNexusTaskCompletedRequest {
-                namespace: "default".to_string(),
-                task_token: token,
-                response: Some(nexus_v1::Response {
-                    variant: Some(nexus_v1::response::Variant::CancelOperation(
-                        nexus_v1::CancelOperationResponse {},
-                    )),
-                }),
-                ..Default::default()
-            },
-        ))
-        .await
-        .expect("cancel-ack is acked");
-
-        assert_eq!(
-            runtime.recorded().len(),
-            0,
-            "cancel-ack must not resolve the operation"
-        );
+    async fn missing_start_outcome_records_internal_attempt_without_resolving() {
+        for variant in [
+            None,
+            Some(nexus_v1::response::Variant::StartOperation(
+                Default::default(),
+            )),
+            Some(nexus_v1::response::Variant::CancelOperation(
+                Default::default(),
+            )),
+        ] {
+            let runtime = Arc::new(NexusRecordingRuntime::new(true));
+            let (grpc, broker) = nexus_test_service(runtime.clone());
+            let token = publish_test_workflow_nexus_task(&broker, RunKey::new()).await;
+            grpc.respond_nexus_task_completed(Request::new(
+                workflowservice::RespondNexusTaskCompletedRequest {
+                    namespace: "default".into(),
+                    task_token: token,
+                    response: Some(nexus_v1::Response { variant }),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+            let NexusResolution::AttemptFailed { failure, .. } = &runtime.recorded()[0].3 else {
+                panic!()
+            };
+            let failure = tokeira_proto::conversions::common::payload_to_failure(failure);
+            assert_eq!(failure.message, "empty outcome");
+            assert!(
+                matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == "INTERNAL")
+            );
+        }
     }
 
     #[tokio::test]

@@ -647,12 +647,16 @@ complete a pending operation even when its caller has been reset.
 4. WHEN the handler posts a failed completion with a Nexus JSON failure, THE
    frontend SHALL preserve the cause in the Nexus operation failure. For example,
    an operation error with message `test operation failed` gives the caller that
-   message and the accepted operation token. IF the failure is malformed, THEN
-   THE frontend SHALL return HTTP 400 without resolving the operation.
+   message and the accepted operation token. IF the SDK cannot decode the wire
+   error, THEN THE frontend SHALL return HTTP 400 before history lookup.
+   IF the operation is missing or the request does not match, THEN THE frontend
+   SHALL return HTTP 404 before history converts the cause. For example, invalid
+   encoded attributes give HTTP 404 for a completed operation and HTTP 400 for
+   its pending counterpart.
    WHEN a canceled completion supplies a failure, THE caller SHALL receive
    the cancellation message, stack and cause inside the operation failure
    (`common/nexus/nexusrpc/completion.go:256-291`, `common/nexus/failure.go:192-287`,
-   `components/nexusoperations/completion.go:55-114` and
+   `components/nexusoperations/completion.go:55-114,199-222` and
    `components/nexusoperations/executors.go:944-960 @ v1.32.0`).
 5. THE server SHALL accept the optional TOML field
    `policy.nexus_completion.callback_url_template` with no default URL. Omission
@@ -690,9 +694,9 @@ complete a pending operation even when its caller has been reset.
 13. WHEN a start commits during admission of a failed callback, THE runtime SHALL
     wrap the cause with the accepted token even if the callback supplies a
     different one (`components/nexusoperations/completion.go:199-222 @ v1.32.0`).
-14. WHEN a failure has explicit empty metadata or null details, THE server SHALL
-    convert it to an application failure of type `NexusFailure`. With neither
-    field the failure has no such type (`common/nexus/failure.go:198-277,289-316 @ v1.32.0`).
+14. WHEN an untyped HTTP failure has explicit empty metadata or null details,
+    THE server SHALL convert it to an application failure of type `NexusFailure`.
+    With neither field the failure has no such type (`common/nexus/failure.go:198-277,289-316 @ v1.32.0`).
 
 ### Requirement 12: Handler links and early completions
 
@@ -968,24 +972,35 @@ that retries cannot give a handler more time than the operation has left.
     in its JSON and omit the outer message and stack trace
     (`common/nexus/failure.go:198,261-316 @ v1.32.0` and
     `nexus/api.go:15-26` in Nexus SDK Go v0.6.0).
-25. IF a handler returns a malformed typed error, THEN THE engine SHALL
-    record a failed attempt. IF conversion to a history failure fails,
-    THEN THE engine SHALL leave the operation pending without recording
-    an attempt. For example, a numeric handler type fails the call and
-    an unknown field in encoded handler attributes fails history conversion
-    (`common/nexus/nexusrpc/failure_converter.go:134-186`,
-    `common/nexus/nexusrpc/client.go:346-355`,
-    `common/nexus/failure.go:231-259`,
-    `components/nexusoperations/completion.go:61-73` and
-    `components/nexusoperations/executors.go:565-576,1062-1079 @ v1.32.0`).
+25. IF the client cannot decode a typed handler or operation error, THEN THE
+    engine SHALL record a retryable `CallError` attempt, including for a worker
+    reply. For example, a nested handler type of `1` fails the call.
+    IF the frontend cannot marshal a worker's nested details or receives no
+    start outcome, THEN THE engine SHALL record a retryable `INTERNAL` attempt
+    (`service/frontend/nexus_handler.go:488-526,560-564,812-829`,
+    `common/nexus/nexusrpc/server.go:172-176`,
+    `common/nexus/nexusrpc/failure_converter.go:134-186`,
+    `common/nexus/nexusrpc/client.go:98-133,346-355` and
+    `components/nexusoperations/executors.go:561-576,861-868,1062-1089 @ v1.32.0`).
 26. WHEN a start, cancellation, callback or worker reply carries a failure,
-    THE engine SHALL preserve the SDK JSON of opaque details and apply the
-    same depth and encoded size limits to the converted chain.
-    IF a callback fails history conversion, THEN THE frontend SHALL return
-    HTTP 400. IF an accepted worker reply fails history conversion, THEN
-    THE frontend SHALL return success to the worker. For example, a chain
-    of 91 causes leaves the operation pending on either path
-    (`service/frontend/nexus_completion_http_handler.go:236-249`,
+    THE engine SHALL preserve opaque SDK details and apply the same depth and
+    encoded size limits to the converted chain. A handler at the root gets
+    one reserved slot. For example, a handler with 90 causes fits the depth
+    limit and a handler with 91 causes exceeds it.
+    IF history cannot convert a matching callback, THEN THE frontend SHALL
+    return HTTP 400. IF history cannot convert an accepted worker reply,
+    THEN THE frontend SHALL return success to the worker
+    (`service/frontend/nexus_completion_http_handler.go:236-249,336-351`,
     `common/nexus/failure.go:338-348`,
     `common/nexus/nexusrpc/server.go:137-139` and
     `service/matching/matching_engine.go:2803-2826 @ v1.32.0`).
+27. IF history conversion fails on a start or cancellation, THEN THE engine
+    SHALL retry the delivery task with the same generation and leave the
+    operation's attempt count, failure and retry time unchanged. For example,
+    an unknown field in encoded handler attributes leaves Describe unchanged.
+    After ten consecutive errors the next delivery waits for the history task
+    backoff. After 70 the driver stops sending that task while it retains the
+    retry state (`common/nexus/failure.go:231-259`,
+    `components/nexusoperations/executors.go:339-345,565-576,861-868`,
+    `service/history/queues/executable.go:574-581,613-623,723-739,795-840` and
+    `common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`).

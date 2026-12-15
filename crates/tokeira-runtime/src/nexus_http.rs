@@ -14,6 +14,10 @@
 //! whether to retry, so each call here makes one attempt.
 
 mod failure;
+pub use failure::{
+    InvalidNexusCompletion, NexusWorkerFailureError, admit_nexus_completion_failure,
+    nexus_completion_cause,
+};
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -434,7 +438,16 @@ pub(crate) fn handler_response(
         .then(|| NexusHttpFailureBody::from_http(body).ok())
         .flatten();
     if let Some(f) = &failure {
-        f.validate_error_types()?;
+        f.validate_error_types().map_err(|error| {
+            anyhow::anyhow!(
+                "{}",
+                unexpected(
+                    format!("failed to convert Failure to error: {error}"),
+                    headers,
+                    body
+                )
+            )
+        })?;
         if f.metadata_value("type") == Some("nexus.HandlerError") {
             let (kind, retry_override) = f.handler_fields()?;
             let retryable = retry_override.unwrap_or(!matches!(
@@ -470,7 +483,6 @@ pub(crate) fn handler_response(
         });
     let failure = if let Some(retryable) = retry_override {
         Some(NexusHttpFailureBody {
-            status_wrapper: true,
             metadata: Some([("type".into(), "nexus.HandlerError".into())].into()),
             details: Some(serde_json::json!({"type":kind,"retryableOverride":retryable})),
             cause: failure.map(Box::new),
@@ -2625,7 +2637,6 @@ mod tests {
             NexusStartResult::HandlerError {
                 error_type: "BAD_REQUEST".to_owned(),
                 failure: Some(NexusHttpFailureBody {
-                    status_wrapper: true,
                     metadata: Some([("type".into(), "nexus.HandlerError".into())].into()),
                     details: Some(
                         serde_json::json!({"type":"BAD_REQUEST","retryableOverride":true})
@@ -2677,7 +2688,6 @@ mod tests {
             NexusCancelResult::HandlerError {
                 error_type: "BAD_REQUEST".to_string(),
                 failure: Some(NexusHttpFailureBody {
-                    status_wrapper: true,
                     metadata: Some([("type".into(), "nexus.HandlerError".into())].into()),
                     details: Some(
                         serde_json::json!({"type":"BAD_REQUEST","retryableOverride":false})

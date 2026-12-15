@@ -2880,6 +2880,7 @@ where
             );
         }
         crate::outbound::driver::Attempt {
+            nexus_retry: None,
             acquisition: acquisition.clone(),
             fence: fence.clone(),
         }

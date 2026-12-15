@@ -3,49 +3,166 @@
 //! details, including object order and number spelling.
 
 use anyhow::{Context, Result, ensure};
+use prost::Message;
 use serde::de::IgnoredAny;
 use serde_json::{Deserializer, Value};
 
-use tokeira_proto::public::temporal::api::nexus::v1 as nexus_v1;
+use tokeira_proto::{
+    conversions::common::payload_to_failure, failure::Failure,
+    public::temporal::api::nexus::v1 as nexus_v1,
+};
+use tokeira_types::Payload;
 
 use crate::{nexus::NexusHttpFailureBody, publisher::MAX_NEXUS_FAILURE_DEPTH};
+
+/// The worker has already received success from matching. Only errors
+/// before history conversion count as failed calls at the originator.
+#[derive(Debug, thiserror::Error)]
+pub enum NexusWorkerFailureError {
+    /// The frontend could not marshal nested JSON into a response.
+    #[error("invalid JSON in Nexus worker failure")]
+    Marshal,
+    /// Matching returned a start with no outcome.
+    #[error("empty outcome")]
+    EmptyOutcome,
+    /// The client received JSON but could not decode a typed error.
+    #[error("{0}")]
+    Client(String),
+    /// History rejected a decoded response. Retry the task in place.
+    #[error("{0}")]
+    History(#[from] anyhow::Error),
+}
+
+impl NexusWorkerFailureError {
+    /// Reconstruct the failure the client would have returned across HTTP.
+    /// Only a handler response adds the unexpected-response prefix
+    /// (common/nexus/nexusrpc/client.go:98-133,346-355,
+    /// common/nexus/nexusrpc/server.go:172-176, service/frontend/nexus_handler.go:560-564
+    /// and components/nexusoperations/executors.go:1062-1089 @ v1.32.0).
+    pub fn attempt_failure(self, handler: bool) -> Option<tokeira_proto::failure::Failure> {
+        match self {
+            Self::History(_) => None,
+            Self::Marshal => Some(crate::publisher::handler_failure("INTERNAL", "")),
+            Self::EmptyOutcome => Some(crate::publisher::handler_failure(
+                "INTERNAL",
+                "empty outcome",
+            )),
+            Self::Client(message) => {
+                let message = if handler {
+                    format!("failed to convert Failure to error: {message}")
+                } else {
+                    message
+                };
+                Some(crate::publisher::call_error_failure(message, false))
+            }
+        }
+    }
+}
+
+/// A matched operation rejected the callback failure. The public
+/// handler hides conversion details in its BAD_REQUEST response.
+#[derive(Debug, thiserror::Error)]
+#[error("bad request")]
+pub struct InvalidNexusCompletion(#[source] anyhow::Error);
+
+// This encoding exists only on the in-flight command. The lane replaces
+// it with a wrapped protobuf failure before the kernel sees a live request.
+const CALLBACK_JSON: &[u8] = b"json/nexus-completion";
+
+/// Check the SDK's wire format before lookup. Keep the original bytes so
+/// history can convert opaque details after it matches the operation
+/// (common/nexus/nexusrpc/completion.go:257-291 and
+/// service/frontend/nexus_completion_http_handler.go:328-351 @ v1.32.0).
+pub fn admit_nexus_completion_failure(bytes: &[u8]) -> Result<Payload> {
+    if crate::NexusCompletionFailureBody::decode(bytes).is_err() {
+        let body: NexusHttpFailureBody = serde_json::from_slice(bytes)?;
+        body.validate_error_types()?;
+    }
+    Ok(Payload {
+        metadata: [("encoding".into(), CALLBACK_JSON.to_vec())].into(),
+        data: bytes.to_vec(),
+        external_payloads: Vec::new(),
+    })
+}
+
+/// Convert an admitted callback for the matched operation. A cancellation
+/// preserves an existing canceled failure and normalizes any other cause
+/// (components/nexusoperations/completion.go:55-114,199-222 @ v1.32.0).
+pub fn nexus_completion_cause(
+    payload: &Payload,
+    canceled: bool,
+) -> Result<Failure, InvalidNexusCompletion> {
+    fn decode(payload: &Payload) -> Result<Failure> {
+        let local;
+        let payload = if payload.metadata.get("encoding").map(Vec::as_slice) == Some(CALLBACK_JSON)
+        {
+            let Ok(body) = crate::NexusCompletionFailureBody::decode(&payload.data) else {
+                let wire = NexusHttpFailureBody::from_http(&payload.data)?.into_operation_cause();
+                return crate::nexus_failure_to_temporal(&wire);
+            };
+            local = body.failure;
+            &local
+        } else {
+            payload
+        };
+        // Never let a proto that failed decoding pass as legacy text.
+        let failure = if payload.metadata.get("encoding").map(Vec::as_slice)
+            == Some(b"temporal/failure+proto")
+        {
+            Failure::decode(payload.data.as_slice())?
+        } else {
+            payload_to_failure(payload)
+        };
+        crate::validate_nexus_failure(&failure)?;
+        Ok(failure)
+    }
+    let cause = decode(payload).map_err(InvalidNexusCompletion)?;
+    Ok(if canceled {
+        crate::normalize_nexus_cancellation(cause)
+    } else {
+        cause
+    })
+}
 
 impl NexusHttpFailureBody {
     // Preserve the handler's raw details only where they can appear in a
     // generic payload. Typed failures use the parsed fields for conversion.
     pub(super) fn from_http(bytes: &[u8]) -> Result<Self> {
         let mut body: Self = serde_json::from_slice(bytes)?;
-        let mut raw = bytes;
-        let mut node = &mut body;
-        let mut opaque = false;
-        loop {
-            ensure!(
-                raw.trim_ascii_start().starts_with(b"{"),
-                "invalid Nexus failure"
-            );
-            opaque |= !matches!(
-                node.metadata_value("type"),
-                Some(
-                    "nexus.HandlerError"
-                        | "nexus.OperationError"
-                        | "temporal.api.failure.v1.Failure"
-                )
-            ) && (node.details.is_some()
-                || node.metadata.as_ref().is_some_and(|m| !m.is_empty()));
-            if node.cause.is_none() && (!opaque || node.details.is_none()) {
-                break;
-            }
-            let fields = raw_fields(raw)?;
-            if opaque && let Some(details) = fields.details {
-                node.raw_details = Some(std::str::from_utf8(details)?.to_owned());
-            }
-            let (Some(next), Some(bytes)) = (node.cause.as_deref_mut(), fields.cause) else {
-                break;
-            };
-            node = next;
-            raw = bytes;
+        // An overlong wire chain must still pass client classification.
+        // Skip extraction entirely and let history reject it, otherwise a
+        // handler response could fall back to its HTTP status and commit.
+        let root = body.operation_cause();
+        let limit = MAX_NEXUS_FAILURE_DEPTH + usize::from(root.is_handler());
+        if std::iter::successors(Some(root), |f| f.cause.as_deref())
+            .nth(limit)
+            .is_none()
+        {
+            retain_raw_details(&mut body, bytes)?;
         }
         Ok(body)
+    }
+
+    fn operation_cause(&self) -> &Self {
+        if self.metadata_value("type") == Some("nexus.OperationError")
+            && self.metadata_value("unwrap-error") == Some("true")
+        {
+            return self.cause.as_deref().unwrap_or(self);
+        }
+        self
+    }
+
+    pub(crate) fn is_handler(&self) -> bool {
+        match self.metadata_value("type") {
+            Some("nexus.HandlerError") => true,
+            Some("temporal.api.failure.v1.Failure") => {
+                self.details.as_ref().is_some_and(|details| {
+                    !details["nexusHandlerFailureInfo"].is_null()
+                        || !details["nexus_handler_failure_info"].is_null()
+                })
+            }
+            _ => false,
+        }
     }
 
     /// Decode a callback before history conversion. The SDK validates even
@@ -74,16 +191,15 @@ impl NexusHttpFailureBody {
     /// A worker supplies the SDK details directly as JSON bytes. Retain them
     /// even on typed descendants, since an opaque parent includes the entire
     /// suffix (common/nexus/failure.go:57-68,290-309 @ v1.32.0).
-    pub fn from_worker(failure: &nexus_v1::Failure) -> Result<Self> {
+    pub fn from_worker(failure: &nexus_v1::Failure) -> Result<Self, NexusWorkerFailureError> {
         let mut body = Self::default();
         let mut current = &mut body;
         for (depth, node) in
             std::iter::successors(Some(failure), |f| f.cause.as_deref()).enumerate()
         {
-            ensure!(
-                depth < MAX_NEXUS_FAILURE_DEPTH,
-                "Nexus failure cause chain too deep"
-            );
+            if depth > MAX_NEXUS_FAILURE_DEPTH {
+                return Err(anyhow::anyhow!("Nexus failure cause chain too deep").into());
+            }
             if depth != 0 {
                 current = current.cause.insert(Box::default());
             }
@@ -93,10 +209,22 @@ impl NexusHttpFailureBody {
                 current.metadata = Some(node.metadata.clone());
             }
             if !node.details.is_empty() {
-                current.details = Some(serde_json::from_slice(&node.details)?);
-                current.raw_details = Some(std::str::from_utf8(&node.details)?.to_owned());
+                current.details = Some(
+                    serde_json::from_slice(&node.details)
+                        .map_err(|_| NexusWorkerFailureError::Marshal)?,
+                );
+                current.raw_details = Some(
+                    std::str::from_utf8(&node.details)
+                        .map_err(|_| NexusWorkerFailureError::Marshal)?
+                        .to_owned(),
+                );
             }
         }
+        // Marshal the entire response before the client sees any of its
+        // typed fields (service/frontend/nexus_handler.go:513-526,812-829
+        // and common/nexus/nexusrpc/server.go:172-176 @ v1.32.0).
+        body.validate_error_types()
+            .map_err(|error| NexusWorkerFailureError::Client(error.to_string()))?;
         Ok(body)
     }
 
@@ -121,39 +249,46 @@ impl NexusHttpFailureBody {
         Ok(())
     }
 
-    pub(crate) fn handler_fields(&self) -> Result<(&str, Option<bool>)> {
-        let details = self
-            .details
-            .as_ref()
-            .context("missing Nexus handler error")?;
+    // Go exposes the JSON type and the destination field in CallError
+    // (encoding/json/decode.go:135-140 in Go 1.26.8 and
+    // common/nexus/nexusrpc/failure_converter.go:27-44,137-165 @ v1.32.0).
+    fn typed_details(&self, name: &str) -> Result<&Value> {
+        let Some(value) = self.details.as_ref() else {
+            anyhow::bail!("failed to deserialize {name}: unexpected end of JSON input");
+        };
         ensure!(
-            details.is_object() || details.is_null(),
-            "invalid Nexus handler error"
+            value.is_object() || value.is_null(),
+            "failed to deserialize {name}: json: cannot unmarshal {} into Go value of type nexusrpc.serialized{name}",
+            json_kind(value)
         );
+        Ok(value)
+    }
+
+    pub(crate) fn handler_fields(&self) -> Result<(&str, Option<bool>)> {
+        let details = self.typed_details("HandlerError")?;
         let kind = match &details["type"] {
             Value::Null => "",
-            value => value.as_str().context("invalid Nexus handler type")?,
+            value => value
+                .as_str()
+                .ok_or_else(|| field_error("HandlerError", "type", value, "string"))?,
         };
-        let retry = match &details["retryableOverride"] {
-            Value::Null => None,
-            value => Some(
-                value
-                    .as_bool()
-                    .context("invalid Nexus handler retry override")?,
-            ),
-        };
+        let retry =
+            match &details["retryableOverride"] {
+                Value::Null => None,
+                value => Some(value.as_bool().ok_or_else(|| {
+                    field_error("HandlerError", "retryableOverride", value, "bool")
+                })?),
+            };
         Ok((kind, retry))
     }
 
     pub(crate) fn operation_state(&self) -> Result<&str> {
-        let details = self
-            .details
-            .as_ref()
-            .context("missing Nexus operation error")?;
-        ensure!(details.is_object(), "invalid Nexus operation error");
+        let details = self.typed_details("OperationError")?;
         match &details["state"] {
             Value::Null => Ok(""),
-            value => value.as_str().context("invalid Nexus operation state"),
+            value => value
+                .as_str()
+                .ok_or_else(|| field_error("OperationError", "state", value, "string")),
         }
     }
 
@@ -203,39 +338,112 @@ impl NexusHttpFailureBody {
     }
 }
 
-#[derive(Default)]
-struct RawFields<'a> {
-    details: Option<&'a [u8]>,
-    cause: Option<&'a [u8]>,
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Number(_) => "number",
+        Value::Bool(_) => "bool",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::String(_) => "string",
+        Value::Null => "null",
+    }
 }
 
-// The object is already validated. Ask serde_json for each value's byte
-// boundary so escaped keys, strings and nested objects remain unambiguous.
-fn raw_fields(bytes: &[u8]) -> Result<RawFields<'_>> {
-    let mut rest = &bytes.trim_ascii_start()[1..];
-    let mut fields = RawFields::default();
-    while !rest.trim_ascii_start().starts_with(b"}") {
-        let mut keys = Deserializer::from_slice(rest).into_iter::<String>();
-        let key = keys.next().context("missing Nexus failure key")??;
-        rest = rest[keys.byte_offset()..]
-            .trim_ascii_start()
-            .strip_prefix(b":")
-            .context("missing Nexus failure value")?
-            .trim_ascii_start();
-        let mut values = Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
-        values.next().context("missing Nexus failure value")??;
-        let (value, tail) = rest.split_at(values.byte_offset());
-        match key.as_str() {
-            "details" => fields.details = Some(value),
-            "cause" => fields.cause = Some(value),
-            _ => {}
+fn field_error(name: &str, field: &str, value: &Value, target: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "failed to deserialize {name}: json: cannot unmarshal {} into Go struct field serialized{name}.{field} of type {target}",
+        json_kind(value)
+    )
+}
+
+// Serde has validated the structure. Descend directly through cause keys,
+// retaining the parent's index for details appearing *after* a cause. Each
+// other value is skipped once, even if every ancestor precedes a large leaf.
+fn retain_raw_details(body: &mut NexusHttpFailureBody, bytes: &[u8]) -> Result<()> {
+    #[cfg(test)]
+    RAW_SCANS.set(RAW_SCANS.get() + 1);
+    let mut rest = bytes
+        .trim_ascii_start()
+        .strip_prefix(b"{")
+        .context("invalid Nexus failure")?;
+    let mut details = vec![None];
+    let mut depth = 0;
+    loop {
+        rest = rest.trim_ascii_start();
+        if let Some(tail) = rest.strip_prefix(b"}") {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+            rest = tail;
+        } else {
+            let mut keys = Deserializer::from_slice(rest).into_iter::<String>();
+            let key = keys.next().context("missing Nexus failure key")??;
+            rest = rest[keys.byte_offset()..]
+                .trim_ascii_start()
+                .strip_prefix(b":")
+                .context("missing Nexus failure value")?
+                .trim_ascii_start();
+            if key == "cause"
+                && let Some(child) = rest.strip_prefix(b"{")
+            {
+                rest = child;
+                depth += 1;
+                details.push(None);
+                continue;
+            }
+            let mut values = Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
+            values.next().context("missing Nexus failure value")??;
+            let (value, tail) = rest.split_at(values.byte_offset());
+            if key == "details" {
+                details[depth] = Some(std::str::from_utf8(value)?.to_owned());
+            }
+            rest = tail;
         }
-        rest = tail.trim_ascii_start();
+        rest = rest.trim_ascii_start();
         if let Some(next) = rest.strip_prefix(b",") {
             rest = next;
         }
     }
-    Ok(fields)
+    let mut node = body;
+    for value in details {
+        node.raw_details = value;
+        let Some(next) = node.cause.as_deref_mut() else {
+            break;
+        };
+        node = next;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static RAW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn depth_is_checked_before_the_single_raw_details_scan() {
+    RAW_SCANS.set(0);
+    for depth in [125, MAX_NEXUS_FAILURE_DEPTH + 1, MAX_NEXUS_FAILURE_DEPTH] {
+        let bytes = format!(
+            "{}{}{}",
+            r#"{"cause":"#.repeat(depth - 1),
+            r#"{"details":[1.00, "value"]}"#,
+            r#","details":1e0}"#.repeat(depth - 1)
+        );
+        let body = NexusHttpFailureBody::from_http(bytes.as_bytes()).unwrap();
+        if depth > MAX_NEXUS_FAILURE_DEPTH {
+            assert_eq!(RAW_SCANS.get(), 0);
+            assert!(crate::nexus_failure_to_temporal(&body).is_err());
+        } else {
+            assert_eq!(RAW_SCANS.get(), 1);
+            assert_eq!(body.raw_details.as_deref(), Some("1e0"));
+            let last = std::iter::successors(Some(&body), |n| n.cause.as_deref())
+                .last()
+                .unwrap();
+            assert_eq!(last.raw_details.as_deref(), Some(r#"[1.00, "value"]"#));
+        }
+    }
 }
 
 // Go compacts raw values and escapes HTML and line separators without

@@ -191,7 +191,7 @@ dispatch and delayed rescheduling in `components/nexusoperations/executors.go:14
 `chasm/lib/nexusoperation/operation_tasks.go:105-108` and
 `service/history/queues/executable.go:532-537,724-739,813-834 @ v1.32.0`.
 
-Tokeira keeps retrying a pending start through its existing delivery mechanism.
+Tokeira keeps retrying a start without a callback template through its existing delivery mechanism.
 Temporal disables immediate dead-lettering of internal errors by default. Its
 separate limit for unexpected errors can send a task to the dead-letter queue
 after 70 failures (`common/dynamicconfig/constants.go:2860-2875`,
@@ -224,18 +224,20 @@ as IMF-fixdate, RFC 850 or asctime and reject a malformed date with HTTP 400
 (`common/nexus/nexusrpc/completion.go:237-242 @ v1.32.0` and Go 1.26.8
 `net/http/header.go:120-137`).
 
-A failed completion preserves the handler's error. For example, a failed
-`nexus.OperationError` becomes a non-retryable application failure of type
-`OperationError` inside the operation failure. Only an explicit `unwrap-error`
-marker removes a transport wrapper. Handler errors keep the retry override and
-encoded attributes. Temporal failure details restore the outer message and stack
-trace. The lane wraps the cause with the operation token in the fenced state,
-using the supplied token only when the callback wins the start race. An empty
-metadata object selects `NexusFailure` without details. Explicit `"details":null`
-selects the same type and retains the null. Unrecognized metadata and details
-travel in a `json/plain` payload
+A failed completion preserves the handler's error. For example, an unmarked
+failed `nexus.OperationError` becomes a non-retryable application failure
+of type `OperationError` inside the operation failure. An operation error
+with `unwrap-error: true` and a cause exposes that cause directly. Handler
+errors keep the retry override and encoded attributes. Temporal failure
+details restore the outer message and stack trace. The lane wraps the cause
+with the accepted token, using the supplied token only if the callback wins
+the start race. Empty metadata alone selects `NexusFailure` without a payload.
+Explicit `"details":null` alone selects the same type and retains the null.
+Nonempty unrecognized metadata and opaque details use a `json/plain` payload
 (`common/nexus/nexusrpc/api.go:283-306`, `common/nexus/failure.go:192-316`,
-`service/frontend/nexus_completion_http_handler.go:377-389 @ v1.32.0`).
+`service/frontend/nexus_completion_http_handler.go:336-351`,
+`components/nexusoperations/completion.go:55-114,199-222` and
+`components/nexusoperations/executors.go:944-960 @ v1.32.0`).
 
 The external start carries the caller's scheduled-event link. Workflow and activity
 links from the reply survive transport. A backing workflow's callback links to
@@ -512,13 +514,13 @@ UTF-8 truncation on both paths leaves room for the type and fields in the
 
 ### Endpoint-not-found at execution time (Requirement 6.2, 6.3)
 
-The two `None` arms in `outbound/nexus.rs` build a
-non-retryable `NOT_FOUND` handler failure `"endpoint not registered"` through the same
-failure builder the HTTP client uses for a handler error. The cancel arm checks for System_Endpoint before it consults the
-registry. The registry reads its store on every call
-(`crates/tokeira-runtime/src/nexus.rs:632-661`), so a just-created endpoint is found
-(Requirement 6.4); the edge's HTTP path resolves through the live endpoint store
-(`edge-nexus-http-dispatch` Requirement 2.4).
+A missing endpoint fails the start or cancellation with a non-retryable
+`NOT_FOUND` handler error and message `endpoint not registered`. The start
+wraps the failure and the cancellation stores it directly
+(`components/nexusoperations/executors.go:174-191,694-709,864-871 @ v1.32.0`).
+Cancellation checks System_Endpoint before consulting the registry. The
+registry reads the store on each lookup, so the HTTP path can find a newly
+created endpoint (`crates/tokeira-runtime/src/nexus.rs:719-727,831-833`).
 
 ### Standalone refusals (Requirement 7)
 
@@ -749,7 +751,7 @@ Cancel stores the direct failure in either case.
 | Unsuccessful operation | `operation-unsuccessful:<state>` | Resolve the operation as failed or canceled |
 
 A typed synchronous failure preserves the handler's message, stack and
-cause. A failed `nexus.OperationError` becomes a non-retryable application
+cause. An unmarked failed `nexus.OperationError` becomes a non-retryable application
 failure of type `OperationError`. A marked wrapper with a cause and an older
 424 response carrying only a state header both expose the underlying
 failure. For example, a message-only legacy body retains just its message
@@ -778,7 +780,7 @@ token, if any (`service/frontend/nexus_handler.go:458-481,510-557`,
 `common/nexus/failure.go:109-183,192-287` and
 `components/nexusoperations/completion.go:55-114 @ v1.32.0`).
 
-An unknown failure type preserves its cause twice. For example, a failure
+An opaque failure with a payload preserves its cause twice. For example, a failure
 with metadata `{"type":"other"}` and cause `{"message":"inner"}` has a
 converted cause and a `json/plain` payload containing
 `{"metadata":{"type":"other"},"cause":{"message":"inner"}}`. Only the outer
@@ -798,57 +800,93 @@ removes the space and writes the ampersand as `\u0026`
 (`common/nexus/failure.go:57-68,290-309 @ v1.32.0` and
 `encoding/json/indent.go:51-85` in Go 1.26.8).
 
-A malformed typed handler response records a failed attempt. For example,
-a numeric handler type or an array for operation error details makes the
-client fail the call. An error during history conversion fails the task
-without recording an attempt. The driver can retry the task while the
-operation is pending. For example, an unknown field in the handler's
-encoded payload or its external payload details fails history conversion.
-A Temporal failure's proto JSON allows unknown fields
-(`common/nexus/nexusrpc/failure_converter.go:134-186`,
-`common/nexus/nexusrpc/client.go:120-133,346-355`,
-`common/nexus/failure.go:198-216,231-259,280-287`,
-`components/nexusoperations/completion.go:61-73` and
-`components/nexusoperations/executors.go:565-576,861-868,1062-1079 @ v1.32.0`).
+A malformed typed response records a retryable `CallError` attempt. For
+example, the client rejects a numeric handler type or an array of operation
+error details even inside a worker's legacy cause. A handler response
+prefixes the diagnostic with `failed to convert Failure to error: `.
+Invalid JSON in a worker's top-level legacy details returns `INVALID_ARGUMENT`
+before matching consumes the task. Invalid nested JSON prevents the
+frontend from writing the response and gives the client a retryable
+`INTERNAL` failure with no message. A missing start outcome gives
+`INTERNAL` with message `empty outcome`
+(`service/frontend/workflow_handler.go:6420-6445,6468-6502`,
+`service/frontend/nexus_handler.go:488-526,560-564,812-829`,
+`common/nexus/nexusrpc/server.go:172-176`,
+`common/nexus/nexusrpc/failure_converter.go:134-186`,
+`common/nexus/nexusrpc/client.go:98-133,346-355` and
+`components/nexusoperations/executors.go:561-576,861-868,1062-1089 @ v1.32.0`).
 
-A callback that fails history conversion receives HTTP 400 with
-`BAD_REQUEST` and message `bad request`. A worker whose reply matching
-has accepted receives success even if history conversion fails. In both
-cases the operation stays pending. Invalid JSON in the top-level details
-of a worker's legacy failure returns `INVALID_ARGUMENT` before matching
-consumes the task (`service/frontend/nexus_completion_http_handler.go:236-249,336-351`,
-`common/nexus/failure.go:338-348`, `common/nexus/nexusrpc/server.go:137-139`,
-`service/frontend/workflow_handler.go:6420-6445,6468-6502` and
-`service/matching/matching_engine.go:2803-2826 @ v1.32.0`).
+History conversion errors leave the operation pending without recording an
+attempt. For example, an unknown field in a handler's encoded payload or
+its external payload details fails history conversion. A Temporal failure's
+proto JSON allows unknown fields (`common/nexus/failure.go:198-207,231-259`
+and `components/nexusoperations/completion.go:61-73 @ v1.32.0`).
 
-Tokeira limits a converted chain to 90 failures so the entire workflow
-task can be decoded. For example, 45 Nexus failures followed by 46
-Temporal failures fail history conversion. A generated handler wrapper
-has a reserved slot with or without a retry header. An explicit Nexus
-cause replaces the embedded Temporal cause. The embedded cause must
-parse, but only the retained cause counts. Temporal converts causes
-recursively without this depth limit
-(`common/nexus/nexusrpc/client.go:99-117` and
+The frontend checks the callback's SDK error before history lookup.
+The lane checks the running state, operation, scheduled event and request
+identity before converting the failure. For example, invalid encoded
+attributes receive HTTP 404 on a stale operation and HTTP 400 with
+`BAD_REQUEST` and message `bad request` on a live match. A worker whose
+reply matching has accepted receives success even if conversion fails
+(`common/nexus/nexusrpc/completion.go:257-291`,
+`service/frontend/nexus_completion_http_handler.go:236-249,336-351`,
+`components/nexusoperations/completion.go:61-73,199-222,238-247`,
+`common/nexus/failure.go:338-348`, `common/nexus/nexusrpc/server.go:137-139`
+and `service/matching/matching_engine.go:2803-2826 @ v1.32.0`).
+
+History retries the same start or cancellation task after a conversion
+error. Describe stays unchanged. Temporal starts the task counter at one
+and increments it before trying immediate resubmission through attempt
+ten. Tokeira makes those nine retries eligible immediately, subject to
+driver capacity. After `n` consecutive failures from ten onward, the
+interval is one second times `1.1^n` capped at three minutes. The delay
+is 80 percent of the interval plus a uniform whole number of nanoseconds
+from zero up to, but excluding, the integer part of 20 percent. For
+example, the first delayed retry waits about 2.075 to 2.594 seconds
+(`service/history/outbound_queue_factory.go:260-279`,
+`service/history/queues/executable.go:94-98,244,574,723-739,795-840`,
+`common/util.go:69-71,250-256` and `common/backoff/retrypolicy.go:153-184 @ v1.32.0`).
+
+**Decision on repeated conversion failures.** After 70 unexpected errors
+Temporal sends the task to its dead-letter queue with stock settings
+(`service/history/queues/executable.go:367-384,574-581,613-623` and
+`common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`). Tokeira stops
+sending that task while the driver retains its retry entry. The driver
+keeps this count in its bounded retry cache because a delivery failure
+does not change workflow history. Losing the entry or changing owners
+allows rediscovery to start the count again. A timeout or a valid callback
+can still resolve the operation.
+
+**Decision on depth.** Tokeira allows 90 failures plus a root handler
+so the entire workflow task can be decoded. For example, 45 Nexus failures
+followed by 46 Temporal failures fail history conversion. A handler at
+the root has one reserved slot regardless of origin or retry header.
+An explicit Nexus cause replaces the embedded Temporal cause. The embedded
+cause must parse, but only the retained cause counts. Temporal converts
+causes recursively without this depth limit
+(`common/nexus/nexusrpc/client.go:98-117` and
 `common/nexus/failure.go:198-207,280-287 @ v1.32.0`). Prost allows 100
 nested messages. Five levels reach the operation failure through the
-workflow task, history, event and attributes. A generated handler takes
-one more and the deepest application details take four. A deeper chain
-can turn into lossy text on history readback or prevent the client from
-decoding the response.
+workflow task, history, event and attributes. The handler takes one more
+and the deepest application details take four. The runtime checks HTTP
+depth before extracting raw values in a single pass through the wire
+body. A deeper chain can prevent the client from decoding the response.
 
-Tokeira rejects a converted failure larger than the history transaction
-limit, 4 MiB by default. For example, three opaque failures can each
-include the same 1.5 MiB of details. The runtime checks the encoded
-protobuf size as it adds each outer failure, so conversion stops before
-the remaining copies are allocated. Temporal serializes each opaque
-suffix and checks the whole batch at persistence
+**Decision on size.** Tokeira limits the converted failure to half the history
+transaction limit, 2 MiB by default. The other half accommodates the
+operation wrapper, payload metadata, event envelopes, a missing start and
+a scheduled workflow task. For example, a 4096-byte token occurs twice
+in the wrapper and once on a fabricated start, and service and operation
+names take at most 1000 bytes each. The runtime checks the encoded
+protobuf size after adding each outer failure so it stops before making
+more copies of an oversized suffix. Temporal serializes each opaque suffix
+and checks the whole batch at persistence
 (`common/nexus/failure.go:290-309`,
 `common/persistence/history_manager.go:362-373`,
 `common/dynamicconfig/constants.go:134-137` and
-`common/primitives/constants.go:10-11 @ v1.32.0`). A failure that alone
-exceeds that bound cannot fit in a history batch. Treating it as a
-conversion error avoids preparing a write that cannot commit. Storage
-still checks the complete batch including its other events and wrappers.
+`common/primitives/constants.go:10-11 @ v1.32.0`). Tokeira reserves space
+before delivery can propose a terminal write that cannot fit. Storage
+still checks the complete batch.
 
 The start and cancellation interval begins at one second and doubles up to
 one hour. The runtime adds a uniform whole number of nanoseconds from zero
@@ -1163,7 +1201,7 @@ timeouts. History, pending state and dispatch agree on all three durations.
 | Attach exceeds the cap | `Reject::CompletionCallbackLimitExceeded` | `FAILED_PRECONDITION` "…to a workflow (m callbacks already attached)" |
 | Bad command on System_Endpoint, or unregistered endpoint | `WorkflowCommand::InvalidNexusOperation` | workflow task failed, `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` |
 | SWS_Gate off at command time | disabled refusal in command order | `UNIMPLEMENTED` "SignalWithStart operation is disabled" |
-| Endpoint deleted before start or cancel | `NexusResolution::Failed` | `NOT_FOUND` handler failure "endpoint not registered", non-retryable |
+| Endpoint deleted before start or cancel | `NexusResolution::Failed` on start, `NexusCancellationAttemptOutcome::NonRetryableFailure` on cancel | `NOT_FOUND` handler failure "endpoint not registered", non-retryable |
 | Invalid callback expression | Configuration validation error | Startup fails with the field and expression |
 | External start without a template | Retryable delivery error | No request or operation transition |
 | Standalone RPC denied by policy | authorization | `PERMISSION_DENIED` |

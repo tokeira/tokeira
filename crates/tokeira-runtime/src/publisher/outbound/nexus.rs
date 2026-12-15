@@ -676,7 +676,10 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 &pending,
                                 start_result,
                                 self.clock.now(),
-                            )?
+                            )
+                            .inspect_err(|_| {
+                                acquisition.retry_nexus_conversion(self.identities.as_ref())
+                            })?
                         }
                         EndpointTarget::Worker {
                             namespace_id,
@@ -919,7 +922,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     }) => cancellation_failure_outcome(
                         self.identities.as_ref(),
                         &pending,
-                        external_handler_failure(&error_type, failure.as_ref())?,
+                        external_handler_failure(&error_type, failure.as_ref()).inspect_err(
+                            |_| acquisition.retry_nexus_conversion(self.identities.as_ref()),
+                        )?,
                         retryable,
                         now,
                     ),
@@ -1090,6 +1095,7 @@ mod tests {
     use proptest::prelude::*;
     use prost::Message as _;
     use reqwest::{StatusCode, header::HeaderMap};
+    use tokeira_kernel::{BasicKernel, Kernel, LoadedRun, NexusCompletionOutcome};
     use tokeira_proto::{conversions::common::payload_to_failure, failure::failure::FailureInfo};
 
     fn pending() -> PendingNexusOperation {
@@ -1397,6 +1403,39 @@ mod tests {
     }
 
     #[test]
+    fn handler_root_reserves_one_slot_across_http_and_worker_formats() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        for depth in [MAX_NEXUS_FAILURE_DEPTH, MAX_NEXUS_FAILURE_DEPTH + 1] {
+            let tail = nested_failure(depth, 0);
+            let wire = format!(
+                r#"{{"metadata":{{"type":"nexus.HandlerError"}},"details":{{"type":"UNAVAILABLE"}},"cause":{tail}}}"#
+            );
+            let (kind, body, _) =
+                handler_response(StatusCode::SERVICE_UNAVAILABLE, &headers, wire.as_bytes())
+                    .unwrap();
+            let expected = depth == MAX_NEXUS_FAILURE_DEPTH;
+            assert_eq!(
+                external_handler_failure(&kind, body.as_ref()).is_ok(),
+                expected
+            );
+            let mut native = handler_failure("UNAVAILABLE", "");
+            for _ in 0..depth {
+                native.cause = Some(Box::new(tokeira_proto::failure::Failure {
+                    cause: native.cause.take(),
+                    ..Default::default()
+                }));
+            }
+            assert_eq!(crate::validate_nexus_failure(&native).is_ok(), expected);
+            let admitted = crate::admit_nexus_completion_failure(wire.as_bytes()).unwrap();
+            assert_eq!(
+                crate::nexus_completion_cause(&admitted, false).is_ok(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn explicit_nexus_cause_replaces_but_still_validates_the_temporal_tail() {
         let leaf = r#"{"metadata":{"type":"temporal.api.failure.v1.Failure"},"details":{"cause":{"cause":{"message":"discarded"}}},"cause":{"message":"kept"}}"#;
         let wrappers = MAX_NEXUS_FAILURE_DEPTH - 2;
@@ -1424,7 +1463,7 @@ mod tests {
 
     #[test]
     fn opaque_cause_copies_count_toward_the_encoded_transaction_limit() {
-        let limit = crate::run_growth::run_growth_limits().transaction_size;
+        let limit = super::super::super::nexus_failure_budget();
         let raw = format!(
             r#"{{"message":"{}","metadata":{{"type":"a"}},"cause":{{"metadata":{{"type":"b"}},"cause":{{"details":"{}"}}}}}}"#,
             "x".repeat(512),
@@ -1439,6 +1478,46 @@ mod tests {
             nexus_failure_to_temporal(&body).unwrap().encoded_len(),
             limit
         );
+        let start = crate::runtime::tests::sample_start_request(None, None);
+        let mut state = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(start))
+            .unwrap()
+            .next_state;
+        state.pending_workflow_task = None;
+        let mut op = pending();
+        op.service = "s".repeat(1000);
+        op.operation = "o".repeat(1000);
+        op.endpoint = "e".repeat(1000);
+        state
+            .pending_nexus_operations
+            .insert(op.operation_id.clone(), op.clone());
+        let mut request = NexusOperationResolvedRequest {
+            operation_id: op.operation_id,
+            scheduled_event_id: op.scheduled_event_id,
+            expected_attempt: None,
+            now: op.scheduled_at,
+            resolution: NexusResolution::CompletionReceived {
+                namespace_id: None,
+                workflow_id: None,
+                start_links: Vec::new(),
+                start_time: None,
+                operation_token: "t".repeat(crate::MAX_NEXUS_OPERATION_TOKEN_LENGTH),
+                outcome: NexusCompletionOutcome::Failed {
+                    failure: failure_to_payload(&nexus_failure_to_temporal(&body).unwrap()),
+                },
+            },
+        };
+        crate::nexus::prepare_callback(&state, &mut request).unwrap();
+        let transition = BasicKernel
+            .apply(
+                LoadedRun::Existing(state),
+                Command::NexusOperationResolved(request),
+            )
+            .unwrap();
+        assert!(transition.history_events.len() >= 3);
+        let bytes = tokeira_storage::codec::history_batch_encoded_len(&transition.history_events)
+            .unwrap() as usize;
+        assert!(bytes > limit && bytes <= crate::run_growth::run_growth_limits().transaction_size);
         body.message.push('x');
         assert!(
             nexus_failure_to_temporal(&body)

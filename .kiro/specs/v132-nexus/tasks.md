@@ -278,6 +278,10 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 14.23–14.26_
     - DONE. Tests cover Describe and remote delivery during a retry, JSON and positional state, SDK bytes, callback and worker responses, malformed fields and the depth and size limits of converted failures.
 
+  - [x] 6.13 Distinguish failed Nexus calls from history conversion errors.
+    - _Requirements: 11.4, 14.24–14.27_
+    - DONE. Tests cover worker errors, task retry timing, callback lookup order, one-pass details extraction, handler depth and the encoded terminal batch.
+
 ## Task Dependency Graph
 
 ```mermaid

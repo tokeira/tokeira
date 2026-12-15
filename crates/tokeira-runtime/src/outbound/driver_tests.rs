@@ -663,6 +663,112 @@ fn deadline_operation(due: OffsetDateTime) -> tokeira_kernel::PendingNexusOperat
     }
 }
 
+struct WorkerReplies {
+    wake: Arc<tokio::sync::Notify>,
+    issued: tokio::sync::mpsc::UnboundedSender<crate::NexusDeliveryAuthority>,
+}
+
+#[async_trait]
+impl Executor for WorkerReplies {
+    fn wakeup(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.wake.clone())
+    }
+    fn operation_kinds(&self) -> &'static [OperationKind] {
+        &[OperationKind::NexusStart]
+    }
+    fn accepts_intent(&self, _: IntentKind) -> bool {
+        false
+    }
+    async fn deliver(&self, work: Work, attempt: Attempt) -> Result<()> {
+        let Work::Operation(row) = work else { panic!() };
+        self.issued
+            .send(crate::NexusDeliveryAuthority::new(
+                row,
+                attempt,
+                OffsetDateTime::UNIX_EPOCH,
+                Duration::from_secs(10),
+            ))
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconvertible_worker_reply_retries_the_same_task_then_parks() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let (repo, mut state) = fixture(0, clock.clone()).await;
+    let mut op = deadline_operation(clock.now());
+    op.next_attempt_at = None;
+    op.attempt = 0;
+    state.pending_nexus_operations.insert("retry".into(), op);
+    let expected_seq = state.transition_seq;
+    state.transition_seq = expected_seq.next();
+    repo.commit_transition(
+        state.run_key,
+        Transition {
+            expected_seq,
+            next_state: state,
+            history_events: Default::default(),
+            event_principals: Default::default(),
+            request_dedupe_ops: Default::default(),
+            activity_ops: Default::default(),
+            timer_ops: Default::default(),
+            dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
+        },
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
+    let (issued, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(run_with_interval(
+        repo,
+        Arc::new(WorkerReplies {
+            wake: Default::default(),
+            issued,
+        }),
+        owner(),
+        cancel.clone(),
+        clock,
+        Duration::from_secs(3600),
+    ));
+    let body = crate::NexusHttpFailureBody::from_completion(
+        br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#,
+    )
+    .unwrap();
+    let mut last = Instant::now();
+    for failures in 0..70 {
+        let delivery = tokio::time::timeout(Duration::from_secs(181), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.row.incarnation.attempt, 0);
+        let elapsed = last.elapsed();
+        if failures < 10 {
+            assert_eq!(elapsed, Duration::ZERO);
+        } else {
+            let cap = 1.1_f64.powi(failures).min(180.0);
+            assert!(
+                elapsed.as_secs_f64() >= 0.8 * cap - 1e-9 && elapsed.as_secs_f64() < cap + 0.002,
+                "{failures} {elapsed:?}"
+            );
+        }
+        last = Instant::now();
+        assert!(crate::nexus_failure_to_temporal(&body).is_err());
+        delivery.retry_conversion(&tokeira_types::RandomIdentities);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3601), rx.recv())
+            .await
+            .is_err()
+    );
+    cancel.cancel();
+    worker.await.unwrap();
+}
+
 async fn nexus_driver_deadline(cancellation: bool, volatile_retry: bool, pages: bool) {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let (repo, mut state) = fixture(0, clock.clone()).await;
@@ -1025,7 +1131,7 @@ pub(crate) async fn assert_retrying(error: anyhow::Error) {
     );
     let task = pass.tasks.spawn(async move { Err(error) });
     pass.task_keys
-        .insert(task.id(), (key, stream, PageStart::Operation(None)));
+        .insert(task.id(), (key, stream, PageStart::Operation(None), None));
     pass.home_in_flight.insert(ShardId(0), 1);
     pass.busy.insert(key);
     let now = Instant::now();

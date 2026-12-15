@@ -25,10 +25,7 @@ use tokeira_kernel::{
     Command, Link, LoadedRun, NexusOperationResolvedRequest, NexusResolution, NexusTimeoutType,
     PendingNexusOperation, WorkerDeploymentVersionRef,
 };
-use tokeira_proto::{
-    conversions::common::{failure_to_payload, payload_to_failure},
-    failure as failure_proto,
-};
+use tokeira_proto::{conversions::common::failure_to_payload, failure as failure_proto};
 use tokeira_storage::RunRepository;
 use tokeira_types::{
     BuildId, DeploymentId, ExternalPayloadDetail, NamespaceId, Payload, Payloads, RunKey, ShardId,
@@ -118,16 +115,39 @@ pub fn nexus_backoff_at(
     // The configured bounds are whole seconds. Sample a whole nanosecond
     // in [80%, 100%) after capping (common/backoff/retrypolicy.go:153-184 @ v1.32.0).
     let window = interval as u64 * 200_000_000;
+    deadline_after(
+        now,
+        Duration::nanoseconds((4 * window + jitter(identities, window)) as i64),
+    )
+}
+
+fn jitter(identities: &dyn tokeira_types::IdentitySource, window: u64) -> u64 {
     // A v4 UUID has 62 random low bits. Drop the incomplete final window
     // so all offsets are equally likely, including at the one-hour cap.
     const RANGE: u64 = 1 << 62;
-    let draw = loop {
+    loop {
         let value = identities.next_uuid().as_u64_pair().1 & (RANGE - 1);
         if value < RANGE - RANGE % window {
-            break value % window;
+            return value % window;
         }
-    };
-    deadline_after(now, Duration::nanoseconds((4 * window + draw) as i64))
+    }
+}
+
+// The queue starts at one and increments before Nack. The scheduler
+// accepts immediate submissions through attempt ten. Later attempts use
+// the incremented count, including those early submissions, in the exponent
+// (service/history/queues/executable.go:94-98,244,574,723-739,795-840,
+// common/util.go:69-71,250-256 and common/backoff/retrypolicy.go:153-184 @ v1.32.0).
+pub(crate) fn conversion_retry_delay(
+    identities: &dyn tokeira_types::IdentitySource,
+    failures: u32,
+) -> std::time::Duration {
+    if failures < 10 {
+        return std::time::Duration::ZERO;
+    }
+    let interval = (1e9 * 1.1_f64.powf(f64::from(failures))).min(180e9);
+    let draw = jitter(identities, (interval * 0.2) as u64);
+    std::time::Duration::from_nanos((interval * 0.8) as u64 + draw)
 }
 
 /// Resolve [`SYSTEM_CALLBACK_URL`] at delivery time. The listener base may
@@ -228,10 +248,6 @@ pub struct NexusHttpFailureBody {
     /// would reorder its keys or change a number.
     #[serde(skip)]
     pub(crate) raw_details: Option<String>,
-    // Only the HTTP client can spend the slot reserved for a status-derived
-    // handler. A wire-supplied HandlerError counts like any other cause.
-    #[serde(skip)]
-    pub(crate) status_wrapper: bool,
     /// A typed handler may wrap another Nexus failure.
     pub cause: Option<Box<NexusHttpFailureBody>>,
 }
@@ -952,6 +968,12 @@ impl NexusDeliveryAuthority {
         }
     }
 
+    /// Requeue a reply rejected by history under the original acquisition.
+    /// The operation generation and its durable timeout remain unchanged.
+    pub fn retry_conversion(&self, identities: &dyn tokeira_types::IdentitySource) {
+        self.attempt.retry_nexus_conversion(identities);
+    }
+
     // Poll and reply race on the monotonic clock. Project that same interval
     // onto the dispatch wall clock so rediscovery lag never shifts backoff
     // (components/nexusoperations/statemachine.go:276-288,626-638 @ v1.32.0).
@@ -1152,10 +1174,21 @@ pub(crate) fn prepare_callback(
             .into(),
         );
     }
-    if let tokeira_kernel::NexusCompletionOutcome::Failed { failure }
-    | tokeira_kernel::NexusCompletionOutcome::Canceled { failure } = outcome
+    // Leave stale commands untouched so the kernel returns the original
+    // rejection, including RunClosed for reset fallback. Only a matching
+    // open run may reject the failure as malformed
+    // (components/nexusoperations/completion.go:199-222 @ v1.32.0).
+    let canceled = matches!(
+        outcome,
+        tokeira_kernel::NexusCompletionOutcome::Canceled { .. }
+    );
+    if state.is_open()
         && let Some(op) = state.pending_nexus_operations.get(&request.operation_id)
+        && op.scheduled_event_id == request.scheduled_event_id
+        && let tokeira_kernel::NexusCompletionOutcome::Failed { failure }
+        | tokeira_kernel::NexusCompletionOutcome::Canceled { failure } = outcome
     {
+        let cause = crate::nexus_completion_cause(failure, canceled)?;
         let token = if op.started {
             &op.operation_token
         } else {
@@ -1177,7 +1210,7 @@ pub(crate) fn prepare_callback(
                     },
                 ),
             ),
-            cause: Some(Box::new(payload_to_failure(failure))),
+            cause: Some(Box::new(cause)),
             ..Default::default()
         });
     }
@@ -2143,6 +2176,14 @@ impl NexusTaskBroker {
         #[cfg(any(test, feature = "test-support"))]
         let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         let mut inner = self.inner.lock().await;
+        // A reply may have consumed the route since discovery began.
+        // Check its hold under the same lock as consume.
+        if authority
+            .as_ref()
+            .is_some_and(|a| a.attempt.nexus_reply_pending())
+        {
+            return;
+        }
         if let Some(authority) = &authority
             && let Some((id, existing)) = inner.delivery(&authority.row.incarnation)
         {
@@ -2409,6 +2450,13 @@ impl NexusTaskBroker {
         }) if !authority.active())
         {
             return None;
+        }
+        if let Some(NexusTaskCorrelation::Workflow {
+            authority: Some(delivery),
+            ..
+        }) = inner.outstanding.get(task_id)
+        {
+            delivery.attempt.hold_nexus_reply(delivery.expires_at);
         }
         inner.unqueue(task_id);
         inner.take_route(task_id)

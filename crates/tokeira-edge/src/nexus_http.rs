@@ -1707,29 +1707,10 @@ struct NexusFailure {
     cause: Option<Box<NexusFailure>>,
 }
 
-// The SDK rejects malformed wire errors first. History conversion errors
-// become InvalidArgument and the frontend hides the details behind a 400
-// (common/nexus/nexusrpc/completion.go:262-276, components/nexusoperations/completion.go:61-73,
-// service/frontend/nexus_completion_http_handler.go:236-249 and
-// common/nexus/failure.go:338-348 @ v1.32.0).
-pub(crate) fn completion_failure(body: &[u8]) -> Result<failure_proto::Failure, &'static str> {
-    if let Ok(local) = tokeira_runtime::NexusCompletionFailureBody::decode(body) {
-        // An undecodable proto must not pass the depth check as the
-        // text fallback used for legacy, non-protobuf payloads.
-        let failure = if local.failure.metadata.get("encoding").map(Vec::as_slice)
-            == Some(b"temporal/failure+proto".as_slice())
-        {
-            failure_proto::Failure::decode(local.failure.data.as_slice())
-                .map_err(|_| "bad request")?
-        } else {
-            tokeira_proto::conversions::common::payload_to_failure(&local.failure)
-        };
-        tokeira_runtime::validate_nexus_failure(&failure).map_err(|_| "bad request")?;
-        return Ok(failure);
-    }
-    let wire = tokeira_runtime::NexusHttpFailureBody::from_completion(body)
-        .map_err(|_| "failed to decode Failure from request body")?;
-    tokeira_runtime::nexus_failure_to_temporal(&wire).map_err(|_| "bad request")
+#[cfg(test)]
+fn completion_failure(body: &[u8]) -> anyhow::Result<failure_proto::Failure> {
+    let admitted = tokeira_runtime::admit_nexus_completion_failure(body)?;
+    Ok(tokeira_runtime::nexus_completion_cause(&admitted, false)?)
 }
 
 fn proto_nexus_failure(failure: &nexus_v1::Failure) -> NexusFailure {

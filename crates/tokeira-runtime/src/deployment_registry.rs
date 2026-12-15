@@ -46,7 +46,10 @@ use tokeira_types::{
     TaskQueueName,
 };
 
-use tokio::{sync::OnceCell, time::Instant};
+use tokio::{
+    sync::{OnceCell, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{DisabledWorkerComputeSink, WorkerComputeReconcileSink, WorkerRegistry};
@@ -58,6 +61,15 @@ const MAX_TASK_QUEUE_FAMILIES_PER_VERSION: usize = 100;
 const ACTIVE_POLLER_WINDOW: Duration = Duration::minutes(5);
 const DRAINAGE_VISIBILITY_GRACE_PERIOD: Duration = Duration::minutes(3);
 const DRAINAGE_REFRESH_INTERVAL: Duration = Duration::minutes(3);
+// Keep sparse queues available through a refresh outage for as long as
+// matching keeps an idle partition loaded, independently of the refresh rate.
+// common/dynamicconfig/constants.go:1320-1324, service/matching/physical_task_queue_manager.go:172-176,
+// service/matching/liveness.go:35-48 @ v1.32.0
+const ROUTING_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Both DescribeTaskQueue and DispatchNexusTask use the regular matching
+/// context, which also bounds a caller that supplies no deadline.
+/// client/matching/client.go:29-33,366-368,457-459, client/matching/client_gen.go:208-210 @ v1.32.0
+pub(crate) const MATCHING_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const VERSION_MEMBERSHIP_CACHE_TTL: Duration = Duration::seconds(1);
 /// Bound the frequency of background namespace scans independently of history's
 /// membership policy. One second keeps the usual propagation interval even when
@@ -436,30 +448,95 @@ struct RoutingCache {
     sequence: u64,
 }
 
-type RoutingLoad = OnceCell<Result<Arc<RoutingSnapshot>, RegistryError>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoutingSource {
+    WorkflowRoot,
+    Parent,
+}
+
+// Only the owner performs I/O. Dropping its future completes this attempt
+// before a joiner can start another one, even if a write detached the read.
+struct RoutingLoad<'a> {
+    cache: &'a Mutex<RoutingCache>,
+    namespace_id: NamespaceId,
+    sequence: u64,
+    result: watch::Sender<Option<Arc<RoutingSnapshot>>>,
+    snapshot: Option<Arc<RoutingSnapshot>>,
+}
+
+impl Drop for RoutingLoad<'_> {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().expect("routing cache lock poisoned");
+        if let Some(entry) = cache.namespaces.get_mut(&self.namespace_id) {
+            let now = Instant::now();
+            // A detached success is evidence of routing delivered before
+            // the write. Retain it in admission order, with its cancelled
+            // token, so a later failed propagation cannot roll back further.
+            if let Some(snapshot) = &self.snapshot
+                && entry
+                    .last_good
+                    .as_ref()
+                    .is_none_or(|old| snapshot.newer_than(old))
+            {
+                entry.last_good = Some(snapshot.clone());
+            }
+            // Only a newer attempt can supersede this one's pacing. A write
+            // alone can detach a read that subsequently fails or is dropped.
+            if entry.last_admitted == self.sequence {
+                entry.load = None;
+                entry.idle_until = Some(now + ROUTING_IDLE_TIMEOUT);
+                match &self.snapshot {
+                    None => entry.retry_at = Some(now + ROUTING_CACHE_TTL),
+                    Some(snapshot) if !snapshot.invalidated() => {
+                        entry.retry_at = None;
+                        entry.initializing = None;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        drop(cache);
+        self.result.send_replace(self.snapshot.take());
+    }
+}
 
 #[derive(Default)]
 struct NamespaceRouting {
-    used_since_sweep: bool,
+    idle_until: Option<Instant>,
+    retry_at: Option<Instant>,
     last_good: Option<Arc<RoutingSnapshot>>,
-    load: Option<Arc<RoutingLoad>>,
+    last_admitted: u64,
+    load: Option<watch::Receiver<Option<Arc<RoutingSnapshot>>>>,
+    initializing: Option<Arc<OnceCell<Arc<RoutingSnapshot>>>>,
     invalidated: CancellationToken,
 }
 
 impl NamespaceRouting {
-    fn active(&mut self, now: Instant) -> bool {
-        // Let the fallback survive one sweep so another namespace refreshing
-        // at the same tick cannot discard it. Readers and watchers retain
-        // their answers, but an abandoned initializer cannot pin one forever.
-        std::mem::take(&mut self.used_since_sweep)
+    fn fallback(&self, source: RoutingSource) -> Option<Arc<RoutingSnapshot>> {
+        // The workflow root installs a successful write under the same lock
+        // used by dispatch. Partitions fetching from a parent keep their
+        // previous delivery if propagation fails.
+        // service/matching/user_data_manager.go:193-214,328-350,517-520,560-576,
+        // service/matching/task_queue_partition_manager.go:2144-2156,2451-2457 @ v1.32.0
+        self.last_good
+            .as_ref()
+            .filter(|snapshot| source == RoutingSource::Parent || !snapshot.invalidated())
+            .cloned()
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        // A watcher can still need the last delivery after an unusually
+        // long pause. A cancelled initializer without waiters holds no lease.
+        self.idle_until.is_some_and(|until| now < until)
+            || self.load.is_some()
             || self
-                .load
+                .initializing
                 .as_ref()
-                .is_some_and(|load| Arc::strong_count(load) > 1)
+                .is_some_and(|init| Arc::strong_count(init) > 1)
             || self
                 .last_good
                 .as_ref()
-                .is_some_and(|snapshot| now < snapshot.expires || Arc::strong_count(snapshot) > 1)
+                .is_some_and(|snapshot| Arc::strong_count(snapshot) > 1)
     }
 }
 
@@ -478,6 +555,12 @@ impl RoutingSnapshot {
     /// Two reads can finish at the same clock tick across a local write.
     pub(crate) fn newer_than(&self, other: &Self) -> bool {
         self.sequence > other.sequence
+    }
+
+    /// A local write overtook this listing. Existing readers can finish
+    /// with it, but a watcher must wait for a current answer.
+    pub(crate) fn invalidated(&self) -> bool {
+        self.invalidated.is_cancelled()
     }
 
     /// Cancellation is sticky, including a write between selection and
@@ -1248,111 +1331,172 @@ impl DeploymentRegistry {
         .map(|_| ())
     }
 
-    /// Dispatch and describe coalesce even empty listings. A local write
-    /// racing the read forces a retry against the new generation.
+    /// Partitions that fetch from a parent can keep their last delivery
+    /// when propagation fails, including an explicitly empty listing.
     pub(crate) async fn routing_snapshot(
         &self,
         namespace_id: NamespaceId,
     ) -> Result<Arc<RoutingSnapshot>, RegistryError> {
-        loop {
-            if let Some(result) = self.refresh_routing(namespace_id).await {
-                return result;
-            }
-        }
+        self.routing_from(namespace_id, RoutingSource::Parent).await
     }
 
-    /// One attempt for a watcher. None means that a local write overtook
-    /// this read, so the watcher can pace its retry like any other refresh.
-    pub(crate) async fn refresh_routing(
+    async fn routing_from(
         &self,
         namespace_id: NamespaceId,
-    ) -> Option<Result<Arc<RoutingSnapshot>, RegistryError>> {
-        let (load, invalidated) = {
+        source: RoutingSource,
+    ) -> Result<Arc<RoutingSnapshot>, RegistryError> {
+        tokio::time::timeout(
+            MATCHING_CALL_TIMEOUT,
+            self.read_routing(namespace_id, source),
+        )
+        .await
+        .map_err(|_| RegistryError::RoutingTimedOut)?
+    }
+
+    async fn read_routing(
+        &self,
+        namespace_id: NamespaceId,
+        source: RoutingSource,
+    ) -> Result<Arc<RoutingSnapshot>, RegistryError> {
+        let (mut result, owner) = {
             let mut cache = self
                 .routing_cache
                 .lock()
                 .expect("routing cache lock poisoned");
             let now = Instant::now();
             if cache.next_sweep.is_none_or(|next| now >= next) {
-                // The caller is refreshing this namespace, so keep its last
-                // answer even when this call also triggers the idle sweep.
-                cache
-                    .namespaces
-                    .retain(|id, entry| *id == namespace_id || entry.active(now));
+                cache.namespaces.retain(|_, entry| entry.active(now));
                 cache.next_sweep = Some(now + ROUTING_CACHE_TTL);
             }
-            let entry = cache.namespaces.entry(namespace_id).or_default();
-            entry.used_since_sweep = true;
-            if let Some(snapshot) = &entry.last_good
-                && now < snapshot.expires
-                && !snapshot.invalidated.is_cancelled()
-            {
-                return Some(Ok(snapshot.clone()));
+            let RoutingCache {
+                namespaces,
+                sequence,
+                ..
+            } = &mut *cache;
+            let entry = namespaces.entry(namespace_id).or_default();
+            entry.idle_until = Some(now + ROUTING_IDLE_TIMEOUT);
+            if entry.retry_at.is_some_and(|at| now < at) {
+                return entry
+                    .fallback(source)
+                    .ok_or(RegistryError::RoutingUnavailable);
             }
-            (
-                entry.load.get_or_insert_default().clone(),
-                entry.invalidated.clone(),
-            )
+            // Only the refresher waits on storage while a delivery remains
+            // valid. A local write requires a new attempt before fallback.
+            if let Some(snapshot) = &entry.last_good
+                && !snapshot.invalidated()
+                && (now < snapshot.expires || entry.load.is_some())
+            {
+                return Ok(snapshot.clone());
+            }
+            if let Some(load) = &entry.load {
+                (load.clone(), None)
+            } else {
+                // Order by admission so a late Nexus enqueue cannot undo
+                // a redirect based on a read that started after a write.
+                *sequence += 1;
+                let (sender, receiver) = watch::channel(None);
+                entry.last_admitted = *sequence;
+                entry.load = Some(receiver.clone());
+                let load = RoutingLoad {
+                    cache: &self.routing_cache,
+                    namespace_id,
+                    sequence: *sequence,
+                    result: sender,
+                    snapshot: None,
+                };
+                (receiver, Some((load, entry.invalidated.clone())))
+            }
         };
-        let result = load
-            .get_or_init(|| async {
-                let records = self
-                    .repository
-                    .list_all_for_namespace(namespace_id)
-                    .await
-                    .map(|mut records| {
-                        records.sort_by(|a, b| a.name.cmp(&b.name));
-                        Arc::from(records)
-                    });
-                if let Err(error) = &records {
-                    // Log once per storage failure, regardless of how many
-                    // dispatchers and watchers joined this load.
+        if let Some((mut load, invalidated)) = owner {
+            match self.repository.list_all_for_namespace(namespace_id).await {
+                Ok(mut records) => {
+                    records.sort_by(|a, b| a.name.cmp(&b.name));
+                    load.snapshot = Some(Arc::new(RoutingSnapshot {
+                        sequence: load.sequence,
+                        expires: Instant::now() + ROUTING_CACHE_TTL,
+                        invalidated,
+                        records: Arc::from(records),
+                    }));
+                }
+                Err(error) => {
                     tracing::warn!(?namespace_id, %error, "Failed to load task queue routing");
                 }
-                let mut cache = self
-                    .routing_cache
-                    .lock()
-                    .expect("routing cache lock poisoned");
-                let RoutingCache {
-                    namespaces,
-                    sequence,
-                    ..
-                } = &mut *cache;
-                // Detach before waking waiters. They share this result, while
-                // a new caller can retry a failure immediately. Never clear a
-                // replacement installed after a local write.
-                if invalidated.is_cancelled() {
-                    return Err(RegistryError::RoutingUnavailable);
-                }
-                let entry = namespaces
-                    .get_mut(&namespace_id)
-                    .expect("active load retained");
-                entry.load = None;
-                entry.used_since_sweep = true;
-                match records {
-                    Ok(records) => {
-                        *sequence += 1;
-                        let snapshot = Arc::new(RoutingSnapshot {
-                            sequence: *sequence,
-                            expires: Instant::now() + ROUTING_CACHE_TTL,
-                            invalidated: invalidated.clone(),
-                            records,
-                        });
-                        entry.last_good = Some(snapshot.clone());
-                        Ok(snapshot)
+            }
+        }
+        result.changed().await.expect("load publishes on drop");
+        if let Some(snapshot) = result.borrow().clone() {
+            return Ok(snapshot);
+        }
+        // Recheck after the await. A detached read may have delivered a
+        // newer fallback since this attempt started. Each joiner applies
+        // its own partition's rules to the shared failure.
+        self.routing_cache
+            .lock()
+            .expect("routing cache lock poisoned")
+            .namespaces
+            .get(&namespace_id)
+            .and_then(|entry| entry.fallback(source))
+            .ok_or(RegistryError::RoutingUnavailable)
+    }
+
+    /// Non-owning partitions wait for their parent's first successful read.
+    /// All callers share one retry timer and initializer. Dropping the caller
+    /// driving it hands that role to another waiter without extending its
+    /// deadline or leaving a background retry running.
+    /// service/matching/user_data_manager.go:164-176,265-267,320-341,357-367,
+    /// service/matching/task_queue_partition_manager.go:236-247,487-493 @ v1.32.0
+    pub(crate) async fn wait_for_routing(
+        &self,
+        namespace_id: NamespaceId,
+        budget: std::time::Duration,
+    ) -> Result<Arc<RoutingSnapshot>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(
+            budget.min(MATCHING_CALL_TIMEOUT),
+            self.initialize_routing(namespace_id),
+        )
+        .await
+    }
+
+    async fn initialize_routing(&self, namespace_id: NamespaceId) -> Arc<RoutingSnapshot> {
+        if let Ok(snapshot) = self.read_routing(namespace_id, RoutingSource::Parent).await {
+            return snapshot;
+        }
+        let initializing = {
+            let mut cache = self
+                .routing_cache
+                .lock()
+                .expect("routing cache lock poisoned");
+            let entry = cache.namespaces.entry(namespace_id).or_default();
+            // A concurrent retry may have succeeded since our failed read.
+            if let Some(snapshot) = &entry.last_good
+                && !snapshot.invalidated()
+            {
+                return snapshot.clone();
+            }
+            entry.initializing.get_or_insert_default().clone()
+        };
+        initializing
+            .get_or_init(|| async {
+                loop {
+                    let retry_at = self
+                        .routing_cache
+                        .lock()
+                        .expect("routing cache lock poisoned")
+                        .namespaces
+                        .get(&namespace_id)
+                        .and_then(|entry| entry.retry_at);
+                    if let Some(at) = retry_at {
+                        tokio::time::sleep_until(at).await;
                     }
-                    // Matching retains user data on refresh failure and propagates
-                    // initialization errors instead of dispatching unversioned
-                    // (service/matching/user_data_manager.go:237-240,398-415,426-437
-                    // and service/matching/matching_engine.go:598-601,640-643,2650-2653 @ v1.32.0).
-                    Err(_) => entry
-                        .last_good
-                        .clone()
-                        .ok_or(RegistryError::RoutingUnavailable),
+                    if let Ok(snapshot) =
+                        self.read_routing(namespace_id, RoutingSource::Parent).await
+                    {
+                        return snapshot;
+                    }
                 }
             })
-            .await;
-        (!invalidated.is_cancelled()).then(|| result.clone())
+            .await
+            .clone()
     }
 
     fn invalidate_routing(&self, namespace_id: NamespaceId) {
@@ -1361,11 +1505,13 @@ impl DeploymentRegistry {
             .lock()
             .expect("routing cache lock poisoned");
         if let Some(entry) = cache.namespaces.get_mut(&namespace_id) {
-            // Retain the last complete answer only as a fallback. The old
-            // load cannot replace it after this write, even if it finishes late.
+            // Allow one shared attempt immediately after an applied write.
+            // Its readers cannot join a load that predates the write.
+            entry.retry_at = None;
             entry.invalidated.cancel();
             entry.invalidated = CancellationToken::new();
             entry.load = None;
+            entry.initializing = None;
         }
     }
 
@@ -1375,16 +1521,33 @@ impl DeploymentRegistry {
     /// Each queue type reports the delivery that dispatch uses, including
     /// the percentage timestamp for an active ramp. A same-named queue of
     /// another type may have missed that delivery.
-    /// service/matching/task_queue_partition_manager.go:1256-1282 @ v1.32.0
+    /// A workflow root propagates a load error. Other partitions wait for
+    /// initialization. The matching timeout bounds either path when the
+    /// caller has no earlier deadline.
+    /// service/matching/user_data_manager.go:164-176,258-275,
+    /// service/matching/task_queue_partition_manager.go:1256-1282,
+    /// service/matching/matching_engine.go:462-475,1593-1602 @ v1.32.0
     pub async fn task_queue_versioning(
         &self,
         namespace_id: NamespaceId,
         task_queue: &str,
         queue_type: DeploymentTaskQueueType,
     ) -> Result<Option<TaskQueueVersioningView>, RegistryError> {
-        let snapshot = self.routing_snapshot(namespace_id).await?;
+        let family = task_queue_family_name(task_queue);
+        let snapshot = if family != task_queue
+            || matches!(
+                queue_type,
+                DeploymentTaskQueueType::Activity | DeploymentTaskQueueType::Nexus
+            ) {
+            self.wait_for_routing(namespace_id, MATCHING_CALL_TIMEOUT)
+                .await
+                .map_err(|_| RegistryError::RoutingTimedOut)?
+        } else {
+            self.routing_from(namespace_id, RoutingSource::WorkflowRoot)
+                .await?
+        };
         let deployments = &snapshot.records;
-        let task_queue = task_queue_family_name(task_queue);
+        let task_queue = family;
         for record in deployments.iter() {
             if !deployment_has_task_queue(record, task_queue, queue_type) {
                 continue;
@@ -1420,7 +1583,12 @@ impl DeploymentRegistry {
         task_queue: &str,
         preferred_deployment: Option<&str>,
     ) -> Result<StoredRoutingConfig, RegistryError> {
-        Ok(self.routing_snapshot(namespace_id).await?.routing(
+        let source = if task_queue_family_name(task_queue) == task_queue {
+            RoutingSource::WorkflowRoot
+        } else {
+            RoutingSource::Parent
+        };
+        Ok(self.routing_from(namespace_id, source).await?.routing(
             task_queue,
             DeploymentTaskQueueType::Workflow,
             preferred_deployment,
@@ -1710,7 +1878,11 @@ impl DeploymentRegistry {
         &self,
         namespace_id: NamespaceId,
     ) -> Result<Arc<[StoredWorkerDeployment]>, RegistryError> {
-        Ok(self.routing_snapshot(namespace_id).await?.records.clone())
+        Ok(self
+            .routing_from(namespace_id, RoutingSource::WorkflowRoot)
+            .await?
+            .records
+            .clone())
     }
 
     pub async fn delete_version(&self, cmd: DeleteVersion) -> Result<(), RegistryError> {
@@ -2820,6 +2992,9 @@ pub enum RegistryError {
     /// No complete routing listing is available. Retry without changing the request.
     #[error("task queue routing unavailable")]
     RoutingUnavailable,
+    /// The matching call expired before this partition could serve routing.
+    #[error("context deadline exceeded")]
+    RoutingTimedOut,
     #[error("worker deployment already exists")]
     AlreadyExists,
     #[error("worker deployment already exists (auto-created from worker polls)")]
@@ -4831,6 +5006,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum RegistryErrorKind {
         RoutingUnavailable,
+        RoutingTimedOut,
         AlreadyExists,
         NotFound,
         FailedPrecondition,
@@ -4885,6 +5061,7 @@ mod tests {
     fn registry_error_kind(error: &RegistryError) -> RegistryErrorKind {
         match error {
             RegistryError::RoutingUnavailable => RegistryErrorKind::RoutingUnavailable,
+            RegistryError::RoutingTimedOut => RegistryErrorKind::RoutingTimedOut,
             RegistryError::AlreadyExists => RegistryErrorKind::AlreadyExists,
             RegistryError::AlreadyExistsAutoCreated => RegistryErrorKind::AlreadyExists,
             RegistryError::NotFound => RegistryErrorKind::NotFound,
@@ -7630,6 +7807,7 @@ mod tests {
         inner: Arc<InMemoryStore>,
         reads: AtomicUsize,
         listings: AtomicUsize,
+        allow_writes: bool,
         pause_listing: AtomicBool,
         fail_listing: AtomicBool,
         pause_before_read: AtomicBool,
@@ -7670,8 +7848,10 @@ mod tests {
             expected: Option<ConflictToken>,
         ) -> anyhow::Result<DeploymentCasResult> {
             self.writes.fetch_add(1, Ordering::Relaxed);
-            self.writing.notify_one();
-            self.release.notified().await;
+            if !self.allow_writes {
+                self.writing.notify_one();
+                self.release.notified().await;
+            }
             self.inner.put_deployment(record, expected).await
         }
 

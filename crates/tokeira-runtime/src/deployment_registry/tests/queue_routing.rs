@@ -389,7 +389,43 @@ async fn slow_listings_leave_nexus_dispatchable_and_space_out_refreshes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_refresh_keeps_the_last_delivery_and_the_next_caller_retries() {
+async fn first_hanging_refresh_leaves_loaded_routing_available_to_dispatch() {
+    let d = Deliveries::new().await;
+    let store = Arc::new(ReactivationStore {
+        inner: d.store,
+        ..Default::default()
+    });
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    let broker = routing_broker(&registry);
+    let ns = d.ns;
+    let before = answer(&registry, ns, "C").await;
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (refresh, ()) = tokio::join!(registry.routing_snapshot(ns), async {
+        store.captured.notified().await;
+        tokio::time::timeout(StdDuration::ZERO, async {
+            assert_eq!(answer(&registry, ns, "C").await, before);
+            let activity = registry
+                .activity_task_routing_config(ns, "C", None)
+                .await
+                .unwrap();
+            assert_eq!(activity.current_version.unwrap().build_id.0, "C");
+            let nexus = broker
+                .dispatch_queue(ns, TaskQueueName("C".into()))
+                .await
+                .unwrap();
+            assert_eq!(nexus.key.build_id.unwrap().0, "C");
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+        store.resume.notify_one();
+    });
+    refresh.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_refresh_serves_the_last_delivery_until_the_shared_retry() {
     let d = Deliveries::new().await;
     let store = Arc::new(ReactivationStore {
         inner: d.store,
@@ -426,8 +462,155 @@ async fn failed_refresh_keeps_the_last_delivery_and_the_next_caller_retries() {
     assert!(describe.unwrap().is_some());
     assert_eq!(store.listings.load(Ordering::Relaxed), 3);
     store.fail_listing.store(false, Ordering::Relaxed);
-    assert!(answer(&registry, ns, "C").await.current_version.is_none());
+    let mut callers = JoinSet::new();
+    for _ in 0..64 {
+        let registry = registry.clone();
+        callers.spawn(async move { answer(&registry, ns, "C").await });
+    }
+    while let Some(answer) = callers.join_next().await {
+        assert_eq!(answer.unwrap(), before);
+    }
+    assert_eq!(store.listings.load(Ordering::Relaxed), 3);
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (recovered, ()) = tokio::join!(answer(&registry, ns, "C"), async {
+        store.captured.notified().await;
+        let during = tokio::time::timeout(ROUTING_CACHE_TTL, answer(&registry, ns, "C"))
+            .await
+            .unwrap();
+        assert_eq!(during, before);
+        store.resume.notify_one();
+    });
+    assert!(recovered.current_version.is_none());
     assert_eq!(store.listings.load(Ordering::Relaxed), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sparse_dispatch_keeps_the_last_delivery_until_the_partition_idle_timeout() {
+    let d = Deliveries::new().await;
+    let store = Arc::new(ReactivationStore {
+        inner: d.store,
+        ..Default::default()
+    });
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    let before = answer(&registry, d.ns, "C").await;
+    assert_eq!(before.current_version.as_ref().unwrap().build_id.0, "C");
+    store.fail_listing.store(true, Ordering::Relaxed);
+    let other = NamespaceId::new();
+    for _ in 0..3 {
+        for _ in 0..2 {
+            tokio::time::advance(ROUTING_IDLE_TIMEOUT / 3).await;
+            registry.routing_snapshot(other).await.unwrap_err();
+        }
+        assert_eq!(answer(&registry, d.ns, "C").await, before);
+    }
+    tokio::time::advance(ROUTING_IDLE_TIMEOUT).await;
+    registry.routing_snapshot(other).await.unwrap_err();
+    assert_eq!(
+        registry.routing_snapshot(d.ns).await.unwrap_err(),
+        RegistryError::RoutingUnavailable
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_snapshot_survives_an_idle_sweep_until_the_reader_releases_it() {
+    let store = Arc::new(ReactivationStore::default());
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    let ns = NamespaceId::new();
+    let held = registry.routing_snapshot(ns).await.unwrap();
+    store.fail_listing.store(true, Ordering::Relaxed);
+    tokio::time::advance(ROUTING_IDLE_TIMEOUT).await;
+    registry
+        .routing_snapshot(NamespaceId::new())
+        .await
+        .unwrap_err();
+    assert!(Arc::ptr_eq(
+        &registry.routing_snapshot(ns).await.unwrap(),
+        &held
+    ));
+    drop(held);
+    tokio::time::advance(ROUTING_IDLE_TIMEOUT).await;
+    assert_eq!(
+        registry.routing_snapshot(ns).await.unwrap_err(),
+        RegistryError::RoutingUnavailable
+    );
+}
+
+fn http_request(now: OffsetDateTime, budget: Duration) -> crate::NexusTaskRequest {
+    crate::NexusTaskRequest::Http(crate::NexusHttpTaskRequest {
+        header: Default::default(),
+        scheduled_time: now,
+        temporal_failure_responses: true,
+        endpoint: "orders".into(),
+        dispatch_deadline: now + budget,
+        variant: crate::NexusHttpTaskRequestVariant::CancelOperation {
+            service: "service".into(),
+            operation: "cancel".into(),
+            operation_id: "operation".into(),
+            operation_token: "token".into(),
+        },
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_http_reader_paces_both_its_joiner_and_new_callers() {
+    let store = Arc::new(ReactivationStore::default());
+    let ns = NamespaceId::new();
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let registry = DeploymentRegistry::with_clock(
+        store.clone(),
+        WorkerRegistry::default(),
+        Arc::new(FixedClock(now)),
+    );
+    let broker = routing_broker(&registry);
+    let queue = TaskQueueName("q".into());
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let start = tokio::time::Instant::now();
+    let (short, long, ()) = tokio::join!(
+        biased;
+        broker.publish_http(ns, queue.clone(), "short".into(), http_request(now, Duration::milliseconds(250))),
+        broker.publish_http(ns, queue.clone(), "long".into(), http_request(now, Duration::seconds(2))),
+        async {
+            store.captured.notified().await;
+            tokio::time::advance(StdDuration::from_millis(250)).await;
+            tokio::task::yield_now().await;
+            tokio::time::advance(StdDuration::from_millis(999)).await;
+            assert_eq!(registry.routing_snapshot(ns).await.unwrap_err(), RegistryError::RoutingUnavailable);
+            assert_eq!(store.listings.load(Ordering::Relaxed), 1);
+        }
+    );
+    short.unwrap_err();
+    assert_eq!(start.elapsed(), StdDuration::from_millis(1250));
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+    long.unwrap().cancel().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn matching_timeout_bounds_hanging_root_and_publications_without_a_shorter_deadline() {
+    let store = Arc::new(ReactivationStore::default());
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let registry = DeploymentRegistry::with_clock(
+        store.clone(),
+        WorkerRegistry::default(),
+        Arc::new(FixedClock(now)),
+    );
+    let broker = routing_broker(&registry);
+    let queue = TaskQueueName("q".into());
+    let ns = NamespaceId::new();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let start = tokio::time::Instant::now();
+    let (root, non_http, http) = tokio::join!(
+        biased;
+        registry.task_queue_versioning(ns, "q", DeploymentTaskQueueType::Workflow),
+        broker.publish_http(ns, queue.clone(), "internal".into(), cancel_request()),
+        broker.publish_http(ns, queue.clone(), "http".into(), http_request(now, Duration::minutes(2)))
+    );
+    assert_eq!(start.elapsed(), StdDuration::from_secs(60));
+    assert_eq!(root.unwrap_err(), RegistryError::RoutingTimedOut);
+    non_http.unwrap_err();
+    http.unwrap_err();
+    assert_eq!(store.listings.load(Ordering::Relaxed), 1);
+    assert_eq!(broker.route_counts().await, (0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -453,47 +636,52 @@ async fn first_load_failure_never_dispatches_unversioned_and_http_waits_only_to_
     );
     let err = broker.dispatch_queue(ns, queue.clone()).await.unwrap_err();
     assert_eq!(err.downcast_ref(), Some(&RegistryError::RoutingUnavailable));
-    assert_eq!(store.listings.load(Ordering::Relaxed), 3);
-    let request = crate::NexusTaskRequest::Http(crate::NexusHttpTaskRequest {
-        header: Default::default(),
-        scheduled_time: now,
-        temporal_failure_responses: true,
-        endpoint: "orders".into(),
-        dispatch_deadline: now + Duration::milliseconds(1500),
-        variant: crate::NexusHttpTaskRequestVariant::CancelOperation {
-            service: "service".into(),
-            operation: "cancel".into(),
-            operation_id: "operation".into(),
-            operation_token: "token".into(),
-        },
-    });
+    assert_eq!(store.listings.load(Ordering::Relaxed), 1);
     let start = tokio::time::Instant::now();
-    let err = broker
-        .publish_http(ns, queue.clone(), "failed".into(), request.clone())
-        .await
-        .unwrap_err();
-    assert!(err.is::<tokio::time::error::Elapsed>());
-    assert_eq!(start.elapsed(), StdDuration::from_millis(1500));
-    assert_eq!(store.listings.load(Ordering::Relaxed), 5);
+    let mut waiters = JoinSet::new();
+    for index in 0..64 {
+        let broker = broker.clone();
+        let queue = queue.clone();
+        let budget = if index == 0 { 250 } else { 1500 };
+        waiters.spawn(async move {
+            let request = http_request(now, Duration::milliseconds(budget));
+            broker
+                .publish_http(ns, queue, index.to_string(), request)
+                .await
+                .unwrap_err();
+            assert_eq!(start.elapsed(), StdDuration::from_millis(budget as u64));
+        });
+    }
+    while let Some(result) = waiters.join_next().await {
+        result.unwrap();
+    }
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
     assert_eq!(broker.route_counts().await, (0, 0));
-    let start = tokio::time::Instant::now();
     store.pause_listing.store(true, Ordering::Relaxed);
-    let (lease, ()) = tokio::join!(
-        biased;
-        broker.publish_http(ns, queue.clone(), "new".into(), request),
+    let (lease, activity, nexus, ()) = tokio::join!(
+        broker.publish_http(
+            ns,
+            queue.clone(),
+            "new".into(),
+            http_request(now, Duration::SECOND)
+        ),
+        registry.task_queue_versioning(ns, "q", DeploymentTaskQueueType::Activity),
+        registry.task_queue_versioning(ns, "q", DeploymentTaskQueueType::Nexus),
         async {
             store.captured.notified().await;
-            store.resume.notify_one();
-            tokio::task::yield_now().await;
+            assert_eq!(store.listings.load(Ordering::Relaxed), 3);
             store.fail_listing.store(false, Ordering::Relaxed);
+            store.resume.notify_one();
         }
     );
-    let lease = lease.unwrap();
-    assert_eq!(start.elapsed(), ROUTING_CACHE_TTL);
-    assert_eq!(store.listings.load(Ordering::Relaxed), 7);
+    assert_eq!(start.elapsed(), ROUTING_CACHE_TTL * 2);
+    assert!(activity.unwrap().is_none());
+    assert!(nexus.unwrap().is_none());
+    assert_eq!(store.listings.load(Ordering::Relaxed), 3);
     assert_eq!(broker.route_counts().await, (1, 1));
     assert!(broker.versioned_backlog_counts().await.is_empty());
-    lease.cancel().await;
+    lease.unwrap().cancel().await;
+    assert_eq!(broker.route_counts().await, (0, 0));
 }
 
 #[cfg(feature = "conformance")]
@@ -522,7 +710,12 @@ async fn routing_expiry_is_independent_of_the_membership_override() {
 #[tokio::test(start_paused = true)]
 async fn watcher_and_late_enqueue_record_demand_once_for_each_destination() {
     let d = Deliveries::new().await;
-    let broker = routing_broker(&d.registry);
+    let store = Arc::new(ReactivationStore {
+        inner: d.store.clone(),
+        ..Default::default()
+    });
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    let broker = routing_broker(&registry);
     let ns = d.ns;
     let queue = TaskQueueName("C".into());
     d.registry
@@ -554,9 +747,13 @@ async fn watcher_and_late_enqueue_record_demand_once_for_each_destination() {
         .publish_worker_compute(selected, uuid::Uuid::nil(), 1, cancel_request())
         .await;
     assert_eq!(observations.try_recv().unwrap(), moved);
-    tokio::time::advance(ROUTING_CACHE_TTL).await;
-    tokio::task::yield_now().await;
+    store.pause_listing.store(true, Ordering::Relaxed);
+    store.captured.notified().await;
+    store.pause_listing.store(true, Ordering::Relaxed);
+    store.resume.notify_one();
+    store.captured.notified().await;
     assert!(observations.try_recv().is_err());
+    store.resume.notify_one();
     let key = crate::NexusQueueKey {
         namespace_id: ns,
         task_queue: queue,
@@ -574,26 +771,421 @@ async fn watcher_and_late_enqueue_record_demand_once_for_each_destination() {
     second.cancel().await;
 }
 
-#[tokio::test]
-async fn applied_write_fences_a_listing_that_started_before_it() {
-    let store = Arc::new(ReactivationStore::default());
+#[tokio::test(start_paused = true)]
+async fn recent_poll_suppresses_no_poller_demand_on_enqueue_and_move() {
+    let (registry, store, ns) = promotion_fixture().await;
+    let broker = routing_broker(&registry);
+    let metrics = crate::WorkerComputeQueueMetrics::default();
+    broker.set_worker_compute_queue_metrics(metrics.clone());
+    let (sender, mut observations) = tokio::sync::mpsc::channel(8);
+    broker.set_demand_observation_sink(Arc::new(crate::ChannelDemandObservationSink::new(sender)));
+    let queue = TaskQueueName("q".into());
+    let key = |build: &str| crate::NexusQueueKey {
+        namespace_id: ns,
+        task_queue: queue.clone(),
+        deployment: Some(DeploymentId("d".into())),
+        build_id: Some(RuntimeBuildId(build.into())),
+    };
+    for build in ["C", "R"] {
+        assert!(
+            broker
+                .poll_versioned_for_worker(
+                    key(build),
+                    &WorkerIdentity("worker".into()),
+                    StdDuration::ZERO
+                )
+                .await
+                .is_none()
+        );
+    }
+    let lease = broker
+        .publish_http(ns, queue.clone(), "first".into(), cancel_request())
+        .await
+        .unwrap();
+    let destination = |build: &str| tokeira_types::WorkerComputeQueueKey {
+        namespace_id: ns,
+        task_queue: queue.clone(),
+        task_type: tokeira_types::WorkerComputeTaskType::Nexus,
+        deployment_name: DeploymentId("d".into()),
+        build_id: RuntimeBuildId(build.into()),
+    };
+    assert_eq!(
+        broker.versioned_backlog_counts().await,
+        BTreeMap::from([(destination("C"), 1)])
+    );
+    assert!(observations.try_recv().is_err());
+    store.pause_listing.store(true, Ordering::Relaxed);
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+        .await
+        .unwrap();
+    store.captured.notified().await;
+    store.pause_listing.store(true, Ordering::Relaxed);
+    store.resume.notify_one();
+    store.captured.notified().await;
+    assert_eq!(
+        broker.versioned_backlog_counts().await,
+        BTreeMap::from([(destination("R"), 1)])
+    );
+    assert!(observations.try_recv().is_err());
+    store.resume.notify_one();
+    lease.cancel().await;
+    let counts = metrics.snapshot();
+    for build in ["C", "R"] {
+        let count = counts[&destination(build)];
+        assert_eq!((count.adds, count.removals, count.dispatches), (1, 1, 0));
+    }
+    tokio::time::advance(StdDuration::from_secs(5)).await;
+    let next = broker
+        .publish_http(ns, queue.clone(), "next".into(), cancel_request())
+        .await
+        .unwrap();
+    let demand = observations.try_recv().unwrap();
+    assert_eq!(demand.build_id.0, "R");
+    assert_eq!(demand.match_kind, crate::DemandMatchKind::NoSync);
+    next.cancel().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_ramp_on_the_same_nexus_build_repeats_demand_without_a_recent_poll() {
+    let d = Deliveries::new().await;
+    d.ramp(Some("R"), 10.0).await;
+    let broker = routing_broker(&d.registry);
+    let metrics = crate::WorkerComputeQueueMetrics::default();
+    broker.set_worker_compute_queue_metrics(metrics.clone());
+    let (sender, mut observations) = tokio::sync::mpsc::channel(8);
+    broker.set_demand_observation_sink(Arc::new(crate::ChannelDemandObservationSink::new(sender)));
+    let key = crate::NexusQueueKey {
+        namespace_id: d.ns,
+        task_queue: TaskQueueName("R".into()),
+        deployment: Some(DeploymentId("d".into())),
+        build_id: Some(RuntimeBuildId("R".into())),
+    };
+    let lease = broker
+        .publish_http(
+            d.ns,
+            key.task_queue.clone(),
+            "first".into(),
+            cancel_request(),
+        )
+        .await
+        .unwrap();
+    let first = observations.try_recv().unwrap();
+    assert_eq!(first.build_id.0, "R");
+    assert_eq!(first.match_kind, crate::DemandMatchKind::NoSync);
+    d.ramp(Some("R"), 20.0).await;
+    assert_eq!(observations.recv().await.unwrap(), first);
+    let second = broker
+        .publish_http(
+            d.ns,
+            key.task_queue.clone(),
+            "second".into(),
+            cancel_request(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(observations.try_recv().unwrap(), first);
+    assert!(
+        broker
+            .poll_versioned_for_worker(
+                key.clone(),
+                &WorkerIdentity("worker".into()),
+                StdDuration::ZERO
+            )
+            .await
+            .is_some()
+    );
+    lease.cancel().await;
+
+    d.ramp(Some("R"), 30.0).await;
+    let start = tokio::time::Instant::now();
+    assert!(
+        tokio::time::timeout(StdDuration::from_secs(5), observations.recv())
+            .await
+            .is_err()
+    );
+    d.ramp(Some("R"), 40.0).await;
+    assert_eq!(observations.recv().await.unwrap(), first);
+    assert!(start.elapsed() >= StdDuration::from_secs(5));
+    assert!(
+        broker
+            .poll_versioned(key, StdDuration::ZERO)
+            .await
+            .is_some()
+    );
+    second.cancel().await;
+    let counts = metrics.snapshot();
+    assert_eq!(counts.len(), 1);
+    let count = counts[&first.queue_key()];
+    assert_eq!((count.adds, count.removals, count.dispatches), (2, 0, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_detached_read_paces_the_next_attempt() {
+    let store = Arc::new(ReactivationStore {
+        allow_writes: true,
+        ..Default::default()
+    });
     let ns = NamespaceId::new();
     let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
-    let immediate = registry_for_store_at(store.inner.clone(), OffsetDateTime::UNIX_EPOCH);
-    register(&immediate, ns, &[("C", "q")]).await;
     store.pause_listing.store(true, Ordering::Relaxed);
-    let (observed, ()) = tokio::join!(answer(&registry, ns, "q"), async {
+    store.fail_listing.store(true, Ordering::Relaxed);
+    let (first, ()) = tokio::join!(registry.routing_snapshot(ns), async {
         store.captured.notified().await;
-        store.release.notify_one();
+        register(&registry, ns, &[("C", "q")]).await;
+        store.resume.notify_one();
+    });
+    first.unwrap_err();
+    store.fail_listing.store(false, Ordering::Relaxed);
+    tokio::time::advance(StdDuration::from_millis(999)).await;
+    registry.routing_snapshot(ns).await.unwrap_err();
+    assert_eq!(store.listings.load(Ordering::Relaxed), 1);
+    tokio::time::advance(StdDuration::from_millis(1)).await;
+    registry.routing_snapshot(ns).await.unwrap();
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+}
+
+async fn promotion_fixture() -> (DeploymentRegistry, Arc<ReactivationStore>, NamespaceId) {
+    let store = Arc::new(ReactivationStore {
+        allow_writes: true,
+        ..Default::default()
+    });
+    let ns = NamespaceId::new();
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    for build in ["C", "D", "R"] {
+        for kind in TYPES {
+            registry
+                .register_polled_deployment(register_polled_cmd(ns, "d", build, "q", kind))
+                .await
+                .unwrap();
+        }
+    }
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("C"), None))
+        .await
+        .unwrap();
+    assert_eq!(
+        answer(&registry, ns, "q")
+            .await
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "C"
+    );
+    (registry, store, ns)
+}
+
+#[tokio::test(start_paused = true)]
+async fn detached_success_advances_parent_fallback_but_cannot_route_the_workflow_root() {
+    let (registry, store, ns) = promotion_fixture().await;
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("D"), None))
+        .await
+        .unwrap();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (first, joined, ()) = tokio::join!(
+        biased;
+        registry.routing_snapshot(ns),
+        registry.routing_snapshot(ns),
+        async {
+            store.captured.notified().await;
+            registry.set_current_version(set_current_cmd(ns, "d", Some("R"), None)).await.unwrap();
+            store.resume.notify_one();
+        }
+    );
+    let delivered = first.unwrap();
+    assert!(Arc::ptr_eq(&delivered, &joined.unwrap()));
+    assert!(delivered.invalidated());
+    assert_eq!(
+        delivered
+            .nexus_routing("q")
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "D"
+    );
+    store.fail_listing.store(true, Ordering::Relaxed);
+    assert!(Arc::ptr_eq(
+        &delivered,
+        &registry.routing_snapshot(ns).await.unwrap()
+    ));
+    assert_eq!(
+        answer(&registry, ns, "/_sys/q/1")
+            .await
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "D"
+    );
+    assert_eq!(
+        registry
+            .activity_task_routing_config(ns, "q", None)
+            .await
+            .unwrap()
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "D"
+    );
+    assert_eq!(
+        registry
+            .workflow_task_routing_config(ns, "q", None)
+            .await
+            .unwrap_err(),
+        RegistryError::RoutingUnavailable
+    );
+    assert_eq!(store.listings.load(Ordering::Relaxed), 3);
+    store.fail_listing.store(false, Ordering::Relaxed);
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    assert_eq!(
+        answer(&registry, ns, "q")
+            .await
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "R"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn promotion_clears_a_failed_refresh_once_and_new_callers_join_the_post_write_read() {
+    let (registry, store, ns) = promotion_fixture().await;
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    store.fail_listing.store(true, Ordering::Relaxed);
+    assert_eq!(
+        answer(&registry, ns, "q")
+            .await
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "C"
+    );
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+        .await
+        .unwrap();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (root, parent, ()) = tokio::join!(
+        biased;
+        registry.workflow_task_routing_config(ns, "q", None),
+        registry.activity_task_routing_config(ns, "q", None),
+        async {
+            store.captured.notified().await;
+            store.resume.notify_one();
+        }
+    );
+    assert_eq!(root.unwrap_err(), RegistryError::RoutingUnavailable);
+    assert_eq!(parent.unwrap().current_version.unwrap().build_id.0, "C");
+    for _ in 0..32 {
+        assert_eq!(
+            registry
+                .workflow_task_routing_config(ns, "q", None)
+                .await
+                .unwrap_err(),
+            RegistryError::RoutingUnavailable
+        );
+    }
+    assert_eq!(store.listings.load(Ordering::Relaxed), 3);
+    store.fail_listing.store(false, Ordering::Relaxed);
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (owner, joiner, ()) = tokio::join!(
+        biased;
+        answer(&registry, ns, "q"),
+        answer(&registry, ns, "q"),
+        async {
+            store.captured.notified().await;
+            store.resume.notify_one();
+        }
+    );
+    assert_eq!(owner, joiner);
+    assert_eq!(owner.current_version.unwrap().build_id.0, "R");
+    assert_eq!(store.listings.load(Ordering::Relaxed), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn applied_write_fences_a_listing_that_started_before_it() {
+    let store = Arc::new(ReactivationStore {
+        allow_writes: true,
+        ..Default::default()
+    });
+    let ns = NamespaceId::new();
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    register(&registry, ns, &[("C", "q")]).await;
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (before, after) = tokio::join!(registry.routing_snapshot(ns), async {
+        store.captured.notified().await;
         registry
             .set_current_version(set_current_cmd(ns, "d", Some("C"), None))
             .await
             .unwrap();
+        let after = registry.routing_snapshot(ns).await.unwrap();
         store.resume.notify_one();
+        after
     });
-    assert_eq!(observed.current_version.unwrap().build_id.0, "C");
-    register(&registry, ns, &[("C", "q")]).await;
-    answer(&registry, ns, "q").await;
+    let before = before.unwrap();
+    assert!(before.invalidated());
+    assert!(after.newer_than(&before));
+    assert!(Arc::ptr_eq(
+        &registry.routing_snapshot(ns).await.unwrap(),
+        &after
+    ));
+    assert_eq!(
+        answer(&registry, ns, "q")
+            .await
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "C"
+    );
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn registrations_during_a_slow_listing_do_not_restart_dispatch() {
+    let store = Arc::new(ReactivationStore {
+        allow_writes: true,
+        ..Default::default()
+    });
+    let ns = NamespaceId::new();
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    register(&registry, ns, &[("C", "base")]).await;
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("C"), None))
+        .await
+        .unwrap();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let (one, two, ()) = tokio::join!(
+        biased;
+        answer(&registry, ns, "q0"),
+        answer(&registry, ns, "q1"),
+        async {
+            store.captured.notified().await;
+            for index in 0..24 {
+                register(&registry, ns, &[("C", &format!("q{index}"))]).await;
+            }
+            store.resume.notify_one();
+        }
+    );
+    assert!(one.current_version.is_none());
+    assert!(two.current_version.is_none());
+    assert_eq!(store.listings.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        answer(&registry, ns, "q0")
+            .await
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "C"
+    );
     assert_eq!(store.listings.load(Ordering::Relaxed), 2);
 }
 
@@ -682,7 +1274,12 @@ async fn redirected_workflow_offers_keep_their_reply_deadline_and_cleanup_index(
         ))
         .await
         .unwrap();
-    let broker = routing_broker(&d.registry);
+    let shutdown = RuntimeShutdownHandle::new();
+    let broker = crate::NexusTaskBroker::default().with_stack(
+        Arc::new(tokeira_types::RandomIdentities),
+        shutdown.clone(),
+        Arc::new(RwLock::new(Some(d.registry.clone()))),
+    );
     let metrics = crate::WorkerComputeQueueMetrics::default();
     broker.set_worker_compute_queue_metrics(metrics.clone());
     let (sender, mut observations) = tokio::sync::mpsc::channel(6);
@@ -763,6 +1360,12 @@ async fn redirected_workflow_offers_keep_their_reply_deadline_and_cleanup_index(
     ));
     assert!(broker.consume(&task.token.task_id).await.is_none());
     tokio::time::advance(StdDuration::from_secs(1)).await;
+    shutdown.close_registration();
+    shutdown
+        .wait(Instant::now() + StdDuration::from_secs(4))
+        .await
+        .unwrap();
+    assert_eq!(broker.route_counts().await, (1, 0));
     assert!(
         broker
             .poll_versioned(key, StdDuration::ZERO)
@@ -791,19 +1394,7 @@ async fn waiting_nexus_never_moves_an_expired_attempt() {
         DeploymentRegistry::with_clock(d.store, WorkerRegistry::default(), clock.clone());
     let broker = routing_broker(&registry);
     let queue = TaskQueueName("C".into());
-    let request = crate::NexusTaskRequest::Http(crate::NexusHttpTaskRequest {
-        header: Default::default(),
-        scheduled_time: clock.now(),
-        temporal_failure_responses: true,
-        endpoint: "orders".into(),
-        dispatch_deadline: clock.now() + Duration::milliseconds(500),
-        variant: crate::NexusHttpTaskRequestVariant::CancelOperation {
-            service: "service".into(),
-            operation: "cancel".into(),
-            operation_id: "operation".into(),
-            operation_token: "token".into(),
-        },
-    });
+    let request = http_request(clock.now(), Duration::milliseconds(500));
     let lease = broker
         .publish_http(ns, queue.clone(), "waiter".into(), request)
         .await
@@ -821,6 +1412,40 @@ async fn waiting_nexus_never_moves_an_expired_attempt() {
     );
     assert_eq!(broker.route_counts().await, (0, 0));
     assert!(broker.versioned_backlog_counts().await.is_empty());
+    lease.cancel().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn watcher_exits_before_another_failed_read_when_the_last_task_expires() {
+    let store = Arc::new(ReactivationStore::default());
+    let ns = NamespaceId::new();
+    let clock = Arc::new(AdjustableClock(Mutex::new(OffsetDateTime::UNIX_EPOCH)));
+    let registry =
+        DeploymentRegistry::with_clock(store.clone(), WorkerRegistry::default(), clock.clone());
+    let shutdown = RuntimeShutdownHandle::new();
+    let broker = crate::NexusTaskBroker::default().with_stack(
+        Arc::new(tokeira_types::RandomIdentities),
+        shutdown.clone(),
+        Arc::new(RwLock::new(Some(registry))),
+    );
+    let queue = TaskQueueName("q".into());
+    let request = http_request(clock.now(), Duration::seconds(2));
+    let lease = broker
+        .publish_http(ns, queue.clone(), "waiter".into(), request)
+        .await
+        .unwrap();
+    store.fail_listing.store(true, Ordering::Relaxed);
+    store.pause_listing.store(true, Ordering::Relaxed);
+    store.captured.notified().await;
+    store.resume.notify_one();
+    clock.advance(Duration::seconds(2));
+    shutdown.close_registration();
+    shutdown
+        .wait(Instant::now() + StdDuration::from_secs(4))
+        .await
+        .unwrap();
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+    assert_eq!(broker.route_counts().await, (0, 0));
     lease.cancel().await;
 }
 

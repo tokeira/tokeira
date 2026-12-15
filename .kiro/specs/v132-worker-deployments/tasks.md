@@ -196,6 +196,12 @@ built with `--features conformance`.
       Fixed examples check the stored deliveries for each operation.
     - Tag: `// Feature: v132-worker-deployments, Property 12: each queue answers from its last delivery.`
     - _Requirements: 16.1–16.7_
+  - [x] 3.9 Share routing retries during storage outages
+    - DONE. Tests cover sparse traffic, slow refreshes, cancelled readers,
+      detached results, local promotions, descriptions with and without
+      deadlines, bounded Nexus waits, recent polls on enqueue and each
+      new selection, and watcher exit when the last task expires.
+    - _Requirements: 16.14, 16.15, 16.17_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence
   - [ ] 4.1 Property test: Property 8 — registry answers without per-version processes

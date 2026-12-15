@@ -37,8 +37,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     DispatchEligibility, DispatchRateLimits, EffectivePriority, InMemoryTaskQueueConfigStore,
-    ROUTING_CACHE_TTL, RoutingSnapshot, TaskQueueConfigKey, TaskQueueConfigKind,
-    TaskQueueConfigStore, lane::LaneHandle, metrics as runtime_metrics,
+    MATCHING_CALL_TIMEOUT, ROUTING_CACHE_TTL, RoutingSnapshot, TaskQueueConfigKey,
+    TaskQueueConfigKind, TaskQueueConfigStore, lane::LaneHandle, metrics as runtime_metrics,
     scanner::pick_lane_for_run_key, shard::ShardOwner,
 };
 
@@ -1846,6 +1846,12 @@ struct WaitingNexusTask {
     snapshot: Option<Arc<RoutingSnapshot>>,
 }
 
+#[derive(Debug, Default)]
+struct NexusQueueWake {
+    notify: Arc<Notify>,
+    last_poll: Option<tokio::time::Instant>,
+}
+
 #[derive(Debug)]
 struct NexusBrokerState {
     ready: HashMap<NexusQueueKey, VecDeque<WaitingNexusTask>>,
@@ -1861,7 +1867,7 @@ struct NexusBrokerState {
     deliveries: BTreeMap<tokeira_kernel::OperationIncarnation, String>,
     /// Per-queue wake handles (see `tokeira-runtime::broker`'s per-queue wake
     /// pattern): a publish wakes only pollers on that namespace+task-queue.
-    wakes: HashMap<NexusQueueKey, Arc<Notify>>,
+    wakes: HashMap<NexusQueueKey, NexusQueueWake>,
     /// Worker identities whose current and subsequent long polls must return
     /// empty after an enabled `ShutdownWorker` cancellation.
     denied_workers: HashSet<(NamespaceId, TaskQueueName, WorkerIdentity)>,
@@ -1879,6 +1885,23 @@ fn count_nexus_added(inner: &mut NexusBrokerState, key: &NexusQueueKey) {
         .scaling
         .queue(key, now)
         .added(crate::task_ordering::DEFAULT_PRIORITY_KEY, now);
+}
+
+impl NexusBrokerState {
+    fn mark_poll(&mut self, key: &NexusQueueKey) {
+        self.wakes.entry(key.clone()).or_default().last_poll = Some(tokio::time::Instant::now());
+    }
+
+    fn has_recent_poll(&self, key: &NexusQueueKey) -> bool {
+        // A named poll suppresses the no-poller hook for five seconds
+        // after it ends, even if no worker is currently waiting.
+        // common/dynamicconfig/constants.go:1461-1465, service/matching/physical_task_queue_manager.go:646-654,
+        // service/matching/poller_history.go:49-60 @ v1.32.0
+        self.wakes
+            .get(key)
+            .and_then(|queue| queue.last_poll)
+            .is_some_and(|last| last.elapsed() < tokio::time::Duration::from_secs(5))
+    }
 }
 
 impl Default for NexusBrokerState {
@@ -2085,11 +2108,20 @@ impl NexusTaskBroker {
             )));
         };
         let snapshot = registry.routing_snapshot(namespace_id).await?;
+        Ok(self.dispatch_from_snapshot(namespace_id, task_queue, snapshot))
+    }
+
+    fn dispatch_from_snapshot(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: TaskQueueName,
+        snapshot: Arc<RoutingSnapshot>,
+    ) -> NexusDispatch {
         let config = snapshot.nexus_routing(&task_queue.0);
-        Ok(NexusDispatch {
+        NexusDispatch {
             key: self.select_queue(namespace_id, task_queue, config),
             snapshot: Some(snapshot),
-        })
+        }
     }
 
     fn select_queue(
@@ -2123,18 +2155,35 @@ impl NexusTaskBroker {
         }
     }
 
-    // Matching repeats the add hook on redirect. Observe the actual destination
-    // after releasing the broker lock, once per enqueue or physical move
-    // (service/matching/task_queue_partition_manager.go:1116-1141,1152-1156 @ v1.32.0).
-    fn record_demand(&self, key: &NexusQueueKey) {
-        let has_waiter = self
-            .waiters
+    fn has_waiter(&self, key: &NexusQueueKey) -> bool {
+        self.waiters
             .lock()
             .expect("Nexus waiter-count lock poisoned")
             .get(key)
             .copied()
             .unwrap_or(0)
-            > 0;
+            > 0
+    }
+
+    // Each physical placement counts once. A recent poll can suppress
+    // demand without suppressing that add, and a new selection of the
+    // same queue can repeat the hook without adding a second offer.
+    // service/matching/task_queue_partition_manager.go:1133-1141,1152-1163 @ v1.32.0
+    fn record_publication(&self, key: &NexusQueueKey, recent_poll: bool) {
+        if let Some(metric_key) = nexus_metric_key(key) {
+            self.queue_metrics
+                .read()
+                .expect("Nexus queue-metrics lock poisoned")
+                .record_add(metric_key);
+        }
+        if self.has_waiter(key) {
+            self.observe_demand(key, crate::DemandMatchKind::Sync);
+        } else if !recent_poll {
+            self.observe_demand(key, crate::DemandMatchKind::NoSync);
+        }
+    }
+
+    fn observe_demand(&self, key: &NexusQueueKey, match_kind: crate::DemandMatchKind) {
         if let (Some(deployment_name), Some(build_id)) =
             (key.deployment.clone(), key.build_id.clone())
         {
@@ -2144,16 +2193,8 @@ impl NexusTaskBroker {
                 task_type: WorkerComputeTaskType::Nexus,
                 deployment_name,
                 build_id,
-                match_kind: if has_waiter {
-                    crate::DemandMatchKind::Sync
-                } else {
-                    crate::DemandMatchKind::NoSync
-                },
+                match_kind,
             };
-            self.queue_metrics
-                .read()
-                .expect("Nexus queue-metrics lock poisoned")
-                .record_add(observation.queue_key());
             let sink = self
                 .observation_sink
                 .read()
@@ -2169,7 +2210,7 @@ impl NexusTaskBroker {
         mut key: NexusQueueKey,
         task: NexusTask,
         snapshot: Option<Arc<RoutingSnapshot>>,
-    ) -> (NexusQueueKey, Arc<Notify>) {
+    ) -> (NexusQueueKey, Arc<Notify>, bool) {
         let mut waiting = WaitingNexusTask { task, snapshot };
         if let Some(selected) = &waiting.snapshot {
             let ns = key.namespace_id;
@@ -2195,8 +2236,11 @@ impl NexusTaskBroker {
             }
         }
         inner.queue_offer(&key, waiting);
-        let wake = inner.wakes.entry(key.clone()).or_default().clone();
-        (key, wake)
+        let wake = inner.wakes.entry(key.clone()).or_default().notify.clone();
+        // A concurrent refresh can change the destination before enqueue.
+        // Check the final queue under the same lock as publication.
+        let recent_poll = inner.has_recent_poll(&key);
+        (key, wake, recent_poll)
     }
 
     async fn watch_routing(&self, ns: NamespaceId) {
@@ -2207,8 +2251,8 @@ impl NexusTaskBroker {
             };
             snapshot.changed().await;
             // A failed refresh leaves an expired or invalidated snapshot.
-            // Pace this watcher from completion even then, without delaying
-            // a foreground retry or the first local change notification.
+            // Pace this watcher from completion even if a local write
+            // immediately invalidates each new answer.
             if let Some(deadline) = retry_at {
                 tokio::time::sleep_until(deadline).await;
             }
@@ -2220,9 +2264,37 @@ impl NexusTaskBroker {
                 .expect("registry attached before dispatch");
             {
                 let mut inner = self.inner.lock().await;
-                if !inner.ready.iter().any(|(k, tasks)| {
-                    k.namespace_id == ns && tasks.iter().any(|t| t.snapshot.is_some())
-                }) {
+                // Expiry must be able to stop the watcher even if storage
+                // never recovers. Leave explicitly targeted tasks alone.
+                let now = registry.now();
+                let NexusBrokerState {
+                    ready, outstanding, ..
+                } = &mut *inner;
+                let mut watching = false;
+                let mut expired = Vec::new();
+                ready.retain(|key, tasks| {
+                    if key.namespace_id != ns {
+                        return true;
+                    }
+                    tasks.retain(|waiting| {
+                        if waiting.snapshot.is_none() {
+                            return true;
+                        }
+                        if Self::live(&waiting.task, outstanding, now) {
+                            watching = true;
+                            return true;
+                        }
+                        expired.push((key.clone(), waiting.task.token.task_id.clone()));
+                        false
+                    });
+                    !tasks.is_empty()
+                });
+                // Finish cleanup under the same lock, keeping the workflow
+                // delivery for settlement even when there is no next read.
+                for (key, id) in expired {
+                    self.expire_waiting(&mut inner, &key, &id);
+                }
+                if !watching {
                     inner.watching.remove(&ns);
                     return;
                 }
@@ -2230,11 +2302,16 @@ impl NexusTaskBroker {
             // A refresh must never hold the broker lock over storage I/O.
             // A cancelled lease or completed handout disappears from ready
             // during the await and cannot be resurrected by this pass.
-            let refreshed = registry.refresh_routing(ns).await;
+            let refreshed = registry.routing_snapshot(ns).await;
             retry_at = Some(tokio::time::Instant::now() + ROUTING_CACHE_TTL);
-            let Some(Ok(next)) = refreshed else {
+            let Ok(next) = refreshed else {
                 continue;
             };
+            // An overlapping write can let a foreground caller finish on
+            // its old read, but never redirect the backlog on that read.
+            if next.invalidated() || !next.newer_than(&snapshot) {
+                continue;
+            }
             let mut inner = self.inner.lock().await;
             inner.watching.insert(ns, next.clone());
             // Stable iteration keeps ramp draws and FIFO insertion independent
@@ -2262,6 +2339,7 @@ impl NexusTaskBroker {
                     })
             });
             let mut moved = Vec::new();
+            let mut repeated = Vec::new();
             for key in keys {
                 let Some(mut tasks) = inner.ready.remove(&key) else {
                     continue;
@@ -2274,13 +2352,18 @@ impl NexusTaskBroker {
                         self.expire_waiting(&mut inner, &key, &waiting.task.token.task_id);
                         continue;
                     }
-                    self.redirect(
+                    let reprocessed = self.redirect(
                         &mut destination,
                         &mut waiting,
                         &mut inner.outstanding,
                         &next,
                     );
                     if destination == key {
+                        // There is no new handout to count as a sync match.
+                        // Repeat only the no-poller hook on this queue.
+                        if reprocessed && !inner.has_recent_poll(&key) {
+                            repeated.push(key.clone());
+                        }
                         inner
                             .ready
                             .entry(key.clone())
@@ -2295,12 +2378,18 @@ impl NexusTaskBroker {
             let mut destinations = Vec::with_capacity(moved.len());
             for (key, task) in moved {
                 inner.queue_offer(&key, task);
-                let wake = inner.wakes.get(&key).cloned();
-                destinations.push((key, wake));
+                let wake = inner.wakes.get(&key).map(|queue| queue.notify.clone());
+                let recent_poll = inner.has_recent_poll(&key);
+                destinations.push((key, wake, recent_poll));
             }
             drop(inner);
-            for (key, wake) in destinations {
-                self.record_demand(&key);
+            for key in repeated {
+                if !self.has_waiter(&key) {
+                    self.observe_demand(&key, crate::DemandMatchKind::NoSync);
+                }
+            }
+            for (key, wake, recent_poll) in destinations {
+                self.record_publication(&key, recent_poll);
                 if let Some(wake) = wake {
                     wake.notify_waiters();
                 }
@@ -2344,20 +2433,20 @@ impl NexusTaskBroker {
         waiting: &mut WaitingNexusTask,
         outstanding: &mut HashMap<String, NexusTaskCorrelation>,
         next: &Arc<RoutingSnapshot>,
-    ) {
+    ) -> bool {
         let Some(previous) = &waiting.snapshot else {
-            return;
+            return false;
         };
         // A foreground read may already have routed a new arrival with a
         // later listing while the watcher was waiting for the broker lock.
         if !next.newer_than(previous) {
-            return;
+            return false;
         }
         let config = next.nexus_routing(&key.task_queue.0);
         let changed = previous.nexus_routing(&key.task_queue.0) != config;
         waiting.snapshot = Some(next.clone());
         if !changed {
-            return;
+            return false;
         }
         *key = self.select_queue(key.namespace_id, key.task_queue.clone(), config);
         // The private authorization evidence and the handout move together
@@ -2371,6 +2460,7 @@ impl NexusTaskBroker {
         {
             origin.clone_from(&waiting.task.origin);
         }
+        true
     }
 
     /// Share the live volatile task-queue configuration store.
@@ -2420,7 +2510,7 @@ impl NexusTaskBroker {
                 task,
                 snapshot: None,
             });
-        let wake = inner.wakes.entry(key.clone()).or_default().clone();
+        let wake = inner.wakes.entry(key.clone()).or_default().notify.clone();
         drop(inner);
         wake.notify_waiters();
     }
@@ -2657,7 +2747,7 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
-        let (key, wake) = self.enqueue(
+        let (key, wake, recent_poll) = self.enqueue(
             &mut inner,
             key.clone(),
             NexusTask {
@@ -2669,7 +2759,7 @@ impl NexusTaskBroker {
             snapshot,
         );
         drop(inner);
-        self.record_demand(&key);
+        self.record_publication(&key, recent_poll);
         #[cfg(any(test, feature = "test-support"))]
         let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         tokeira_storage::notify_hint!(
@@ -2686,46 +2776,35 @@ impl NexusTaskBroker {
         );
     }
 
-    // A Nexus partition waits for its parent's first successful load. Its
-    // initialization error reaches the frontend before any worker handout
-    // (service/matching/user_data_manager.go:265-267,320-341,357-367,
-    // service/matching/matching_engine.go:462-475,2645-2653 @ v1.32.0).
+    // A Nexus partition waits on its parent's initialization. Each HTTP
+    // deadline bounds only that caller's wait on the shared read.
+    // service/matching/user_data_manager.go:265-267,320-341,357-367,
+    // service/matching/matching_engine.go:462-475,2645-2653 @ v1.32.0
     async fn http_dispatch_queue(
         &self,
         namespace_id: NamespaceId,
         task_queue: TaskQueueName,
         request: &NexusTaskRequest,
-    ) -> Result<NexusDispatch> {
-        let now = self
+    ) -> Result<NexusDispatch, tokio::time::error::Elapsed> {
+        let registry = self
             .registry
             .read()
             .expect("deployment registry lock poisoned")
-            .as_ref()
-            .map(crate::DeploymentRegistry::now);
-        let (Some(now), NexusTaskRequest::Http(http)) = (now, request) else {
-            return self.dispatch_queue(namespace_id, task_queue).await;
+            .clone();
+        let Some(registry) = registry else {
+            return Ok(NexusDispatch {
+                key: NexusQueueKey::unversioned(namespace_id, task_queue),
+                snapshot: None,
+            });
         };
-        // Bound the lookup by the original request budget. Retrying at the
-        // normal refresh interval avoids a tight loop against a failing store.
-        let remaining = (http.dispatch_deadline - now)
-            .max(Duration::ZERO)
-            .unsigned_abs();
-        tokio::time::timeout(remaining, async {
-            loop {
-                match self.dispatch_queue(namespace_id, task_queue.clone()).await {
-                    Err(error)
-                        if matches!(
-                            error.downcast_ref::<crate::RegistryError>(),
-                            Some(crate::RegistryError::RoutingUnavailable)
-                        ) =>
-                    {
-                        tokio::time::sleep(ROUTING_CACHE_TTL).await;
-                    }
-                    result => return result,
-                }
-            }
-        })
-        .await?
+        let budget = match request {
+            NexusTaskRequest::Http(http) => (http.dispatch_deadline - registry.now())
+                .max(Duration::ZERO)
+                .unsigned_abs(),
+            _ => MATCHING_CALL_TIMEOUT,
+        };
+        let snapshot = registry.wait_for_routing(namespace_id, budget).await?;
+        Ok(self.dispatch_from_snapshot(namespace_id, task_queue, snapshot))
     }
 
     /// Publish a caller-facing HTTP task and return its delivery lease.
@@ -2734,15 +2813,17 @@ impl NexusTaskBroker {
     /// task pollable. This Tokeira-native atomic publication ensures an
     /// immediately responding worker can always find the caller correlation,
     /// preserving the observable dispatch contract. An HTTP request waits
-    /// for initial routing within its dispatch deadline. A timed-out lookup
-    /// leaves no task or correlation behind.
+    /// for initial routing until the earlier of its dispatch deadline and
+    /// matching's one-minute timeout. The latter also bounds requests with
+    /// no HTTP deadline. A timed-out lookup leaves no task or correlation.
+    /// client/matching/client.go:29-33,366-368,457-459 @ v1.32.0
     pub async fn publish_http(
         &self,
         namespace_id: NamespaceId,
         task_queue: TaskQueueName,
         waiter_id: String,
         request: NexusTaskRequest,
-    ) -> Result<NexusHttpDispatchLease> {
+    ) -> Result<NexusHttpDispatchLease, tokio::time::error::Elapsed> {
         let task_id = self.identities.next_uuid().to_string();
         let token = NexusTaskToken {
             namespace_id: namespace_id.0.to_string(),
@@ -2760,7 +2841,7 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
-        let (key, wake) = self.enqueue(
+        let (key, wake, recent_poll) = self.enqueue(
             &mut inner,
             key.clone(),
             NexusTask {
@@ -2772,7 +2853,7 @@ impl NexusTaskBroker {
             snapshot,
         );
         drop(inner);
-        self.record_demand(&key);
+        self.record_publication(&key, recent_poll);
         wake.notify_waiters();
         Ok(NexusHttpDispatchLease {
             task_id: Some(task_id),
@@ -2826,7 +2907,7 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
-        let (key, wake) = self.enqueue(
+        let (key, wake, recent_poll) = self.enqueue(
             &mut inner,
             key.clone(),
             NexusTask {
@@ -2838,7 +2919,7 @@ impl NexusTaskBroker {
             snapshot,
         );
         drop(inner);
-        self.record_demand(&key);
+        self.record_publication(&key, recent_poll);
         #[cfg(any(test, feature = "test-support"))]
         let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         tokeira_storage::notify_hint!(
@@ -2983,11 +3064,11 @@ impl NexusTaskBroker {
 
     /// Poll one exact Deployment-Version Nexus queue for a Worker identity.
     ///
-    /// The identity remains disposable broker evidence. It exists only so an
-    /// enabled `ShutdownWorker` request can wake the SDK's parked Nexus long
-    /// poll and prevent a zombie re-poll from taking new work, matching
-    /// `cancelOutstandingWorkerPolls` in
-    /// `service/frontend/workflow_handler.go @ v1.31.0`.
+    /// An enabled `ShutdownWorker` request can wake a parked poll and
+    /// prevent a re-poll from taking work. Only named polls leave a
+    /// timestamp for the demand hook after the waiter goes away.
+    /// service/frontend/workflow_handler.go:3021-3029,
+    /// service/matching/task_queue_partition_manager.go:832-856 @ v1.32.0
     pub async fn poll_versioned_for_worker(
         &self,
         key: NexusQueueKey,
@@ -2998,7 +3079,13 @@ impl NexusTaskBroker {
         if self.is_denied(&key, worker).await {
             return None;
         }
-        match self.try_take(&key).await {
+        // Cancellation leaves the admission time intact. Intermediate
+        // wakes are not new polls and must not extend the window.
+        let named = !worker.0.is_empty() && key.build_id.is_some();
+        if named {
+            self.inner.lock().await.mark_poll(&key);
+        }
+        match self.try_take(&key, named).await {
             NexusTakeOutcome::Ready(task) => {
                 crate::poller_scaling::record_poll_match(began, tokio::time::Instant::now(), None);
                 return Some(task);
@@ -3037,9 +3124,12 @@ impl NexusTaskBroker {
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                if named {
+                    self.inner.lock().await.mark_poll(&key);
+                }
                 return None;
             }
-            let rate_wait = match self.try_take(&key).await {
+            let rate_wait = match self.try_take(&key, named).await {
                 NexusTakeOutcome::Ready(task) => {
                     crate::poller_scaling::record_poll_match(
                         began,
@@ -3076,7 +3166,11 @@ impl NexusTaskBroker {
         // Shutdown identifies a queue family rather than an exact versioned
         // broker key. Wake all Nexus waiters; only the denied identity exits
         // after each poll re-checks the deny set.
-        let wakes = inner.wakes.values().cloned().collect::<Vec<_>>();
+        let wakes = inner
+            .wakes
+            .values()
+            .map(|queue| queue.notify.clone())
+            .collect::<Vec<_>>();
         drop(inner);
         for wake in wakes {
             wake.notify_waiters();
@@ -3156,10 +3250,11 @@ impl NexusTaskBroker {
             .wakes
             .entry(key.clone())
             .or_default()
+            .notify
             .clone()
     }
 
-    async fn try_take(&self, key: &NexusQueueKey) -> NexusTakeOutcome {
+    async fn try_take(&self, key: &NexusQueueKey, named: bool) -> NexusTakeOutcome {
         let config_key = nexus_config_key(key);
         let config_store = self
             .config_store
@@ -3243,6 +3338,11 @@ impl NexusTaskBroker {
             }
             break task;
         };
+        // An await after handout would let cancellation lose the task
+        // before the worker receives it.
+        if named {
+            inner.mark_poll(key);
+        }
         inner
             .rate_limits
             .consume(&config_key, &effective, config.as_ref(), now);
@@ -3341,7 +3441,7 @@ impl Drop for NexusWorkerComputeDispatchLease {
                     .await;
             };
             if let Some(shutdown) = shutdown {
-                let _cleanup = shutdown.spawn(future);
+                let _cleanup = shutdown.spawn_request(future);
             } else {
                 runtime.spawn(future);
             }
@@ -3374,7 +3474,7 @@ impl Drop for NexusHttpDispatchLease {
                 broker.expire_http(&task_id).await;
             };
             if let Some(shutdown) = shutdown {
-                let _cleanup = shutdown.spawn(future);
+                let _cleanup = shutdown.spawn_request(future);
             } else {
                 runtime.spawn(future);
             }
@@ -4976,6 +5076,38 @@ mod tests {
                 Ok(())
             })?;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_request_leases_do_not_hold_production_shutdown_open() {
+        let shutdown = crate::RuntimeShutdownHandle::new();
+        let broker = NexusTaskBroker::default().with_stack(
+            Arc::new(tokeira_types::RandomIdentities),
+            shutdown.clone(),
+            Arc::default(),
+        );
+        let ns = NamespaceId::new();
+        let queue = TaskQueueName("q".into());
+        let http = broker
+            .publish_http(ns, queue.clone(), "waiter".into(), cancel_request("http"))
+            .await
+            .unwrap();
+        let dispatch = broker.dispatch_queue(ns, queue.clone()).await.unwrap();
+        let compute = broker
+            .publish_worker_compute(dispatch, Uuid::nil(), 1, cancel_request("compute"))
+            .await;
+        let locked = broker.inner.lock().await;
+        drop((http, compute));
+        shutdown.close_registration();
+        shutdown
+            .wait(std::time::Instant::now() + std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        drop(locked);
+        while broker.route_counts().await.1 != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(broker.route_counts().await, (0, 0));
     }
 
     #[test]

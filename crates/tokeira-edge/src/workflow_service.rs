@@ -7282,6 +7282,21 @@ impl WorkflowService {
                     None,
                     None,
                 );
+                // Enhanced describe initializes the workflow root even
+                // when no build is selected and no versioning view is sent.
+                // service/matching/matching_engine.go:1438-1450,2037-2049 @ v1.32.0
+                let versioning_view = match self.worker_deployments.as_ref() {
+                    Some(worker_deployments) => {
+                        worker_deployments
+                            .task_queue_versioning(
+                                context.namespace_id()?,
+                                req.task_queue.clone(),
+                                req.task_queue_type,
+                            )
+                            .await?
+                    }
+                    None => None,
+                };
                 if let Some(selection) = req.enhanced {
                     let versions_info = self
                         .enhanced_task_queue_info(&queue, selection, req.report_stats)
@@ -7314,18 +7329,6 @@ impl WorkflowService {
                     .map(task_queue_config_to_edge)
                     .unwrap_or_default();
 
-                let versioning_view = match self.worker_deployments.as_ref() {
-                    Some(worker_deployments) => {
-                        worker_deployments
-                            .task_queue_versioning(
-                                namespace_id,
-                                req.task_queue.clone(),
-                                req.task_queue_type,
-                            )
-                            .await?
-                    }
-                    None => None,
-                };
                 let (stats, stats_by_priority_key) = if req.report_stats {
                     let bands = if req.task_queue_type == DeploymentTaskQueueType::Nexus {
                         // Nexus uses synchronous handout and has no workflow backlog.

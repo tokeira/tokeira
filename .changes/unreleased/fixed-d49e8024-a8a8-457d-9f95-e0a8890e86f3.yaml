@@ -1,0 +1,5 @@
+kind: fixed
+body: Task queues share routing retries during storage outages, respect local promotions and bound initial waits. Recent Nexus polls suppress no-poller demand.
+time: 2026-12-15T14:46:51+00:00
+custom:
+    Slice: d49e8024-a8a8-457d-9f95-e0a8890e86f3

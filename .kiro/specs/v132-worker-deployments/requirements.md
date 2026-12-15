@@ -817,17 +817,53 @@ so that traffic and pinned workflow notifications agree.
     ramp. The warning identifies the namespace, deployment and number of queues.
 14. WHEN workflow, activity or Nexus dispatch reads routing, THE registry SHALL
     share one complete namespace listing for one second from completion.
-    WHEN a local write succeeds, THE registry SHALL invalidate it immediately.
-    IF a refresh fails, THEN THE registry SHALL serve the last complete
-    listing if available, otherwise return a retryable error, and let the
-    next caller retry immediately
-    (`service/matching/user_data_manager.go:237-240,398-415,426-437 @ v1.32.0`).
+    WHILE a refresh is in progress or a retry is pending, THE registry
+    SHALL serve other callers the last complete, valid answer for a
+    namespace used within five minutes or held by a reader. For example,
+    two requests a minute apart can both reach C during an outage.
+    IF a read fails or its caller leaves before completion, THEN THE
+    registry SHALL wait one second before the next shared attempt, even
+    if a write detached the read, unless a newer attempt has taken over.
+    WHEN a local write succeeds, THE registry SHALL invalidate the listing
+    for new callers and allow one shared read immediately. Callers already
+    waiting on a read can finish with its answer.
+    IF the new read fails, THEN THE workflow root SHALL return a retryable
+    error. A partition that fetches from a parent SHALL keep the latest
+    complete delivery in read start order, including a detached success
+    (`service/matching/user_data_manager.go:164-176,193-214,328-350,426-437,560-576`,
+    `common/dynamicconfig/constants.go:1320-1324 @ v1.32.0`).
 15. WHEN the routing delivered to a waiting Nexus task's queue changes, THE
-    broker SHALL select again within the original attempt deadline, keep
-    the response token and record demand once for each move to a build.
+    broker SHALL select again within the original attempt deadline and keep
+    the response token. WHEN adding a task, moving it to another build or
+    selecting the same build again, THE broker SHALL report no-poller demand
+    only if no worker is waiting and no named worker has polled that build
+    on that queue in the last five seconds
+    (`service/matching/task_queue_partition_manager.go:832-856,1133-1163`,
+    `service/matching/physical_task_queue_manager.go:646-654` and
+    `common/dynamicconfig/constants.go:1461-1465 @ v1.32.0`).
     WHILE a refresh is pending or failing, THE broker SHALL keep live tasks
     available at their last destination. THE watcher SHALL wait at least one
-    second between refresh attempts for a namespace
+    second between refresh attempts for a namespace and stop before reading
+    if no live waiting tasks remain
     (`service/matching/task_queue_partition_manager.go:1116-1156 @ v1.32.0`).
 16. IF the encoded deployment exceeds the DSQL value limit, THEN THE store
     SHALL refuse the write and name the deployment, the limit and a remedy.
+17. IF the first routing read fails, THEN THE registry SHALL return a
+    retryable error to durable dispatch and to a workflow root description,
+    including an enhanced description. WHEN a description of a non-root
+    workflow partition, an activity or Nexus description or a Nexus HTTP
+    request needs initial routing, THE caller SHALL wait for the shared
+    read to succeed within the matching call
+    (`service/matching/user_data_manager.go:164-176,237-240,265-275,320-341,357-367`,
+    `service/matching/matching_engine.go:462-475,1438-1450,1593-1602,2645-2653 @ v1.32.0`).
+    WHEN waiting for routing, THE registry SHALL stop at the earlier of
+    the caller's deadline and one minute, even without a caller deadline.
+    IF the wait expires, THEN a description SHALL return `DeadlineExceeded`
+    and a Nexus HTTP request SHALL return HTTP 520 with `UPSTREAM_TIMEOUT`.
+    For example, an activity description times out after two seconds with
+    a two-second deadline and after one minute without a deadline
+    (`client/matching/client.go:29-33,366-368,457-459`,
+    `client/matching/client_gen.go:193-210`,
+    `service/frontend/workflow_handler.go:3398-3404`,
+    `common/nexus/failure.go:415-422` and
+    `common/nexus/nexusrpc/server.go:158-159 @ v1.32.0`).

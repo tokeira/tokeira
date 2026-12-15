@@ -5,8 +5,11 @@
 //! `common/searchattribute/validator.go @ v1.31.0`).
 
 use super::{namespace_call_authorization::AdmissionProbe, *};
+use bytes::Bytes;
+use http_body_util::Full;
 use proptest::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokeira_edge::grpc::deadline::CallDeadlineLayer;
 use tokeira_proto::{
     common::{
         ActivityType, Payload, Payloads, ResetOptions, RetryPolicy, SearchAttributes,
@@ -33,6 +36,7 @@ use tokeira_storage::{
     StoredWorkerDeployment, VersionDrainageStatus, WorkerDeploymentVersionStatus,
 };
 use tokio::sync::Notify;
+use tower::{Layer, ServiceExt};
 use workflowservice::{
     execute_multi_operation_request::{
         Operation as MultiOperationItem, operation::Operation as MultiOperationLeg,
@@ -2934,6 +2938,7 @@ const VERSION_NOT_IN_QUEUE: &str = "Pinned version 'absent-deployment:build' is 
 
 struct DeploymentWrites {
     store: Arc<InMemoryStore>,
+    fail_listing: AtomicBool,
     writes: AtomicUsize,
     draining: Notify,
     stall: bool,
@@ -2989,6 +2994,9 @@ impl WorkerDeploymentRepository for DeploymentWrites {
         &self,
         namespace_id: NamespaceId,
     ) -> Result<Vec<StoredWorkerDeployment>> {
+        if self.fail_listing.load(Ordering::Relaxed) {
+            anyhow::bail!("routing listing failed");
+        }
         self.store.list_all_for_namespace(namespace_id).await
     }
 }
@@ -2999,6 +3007,7 @@ async fn observe_deployment_writes(
 ) -> (WorkflowServiceGrpc, Arc<DeploymentWrites>) {
     let writes = Arc::new(DeploymentWrites {
         store: store.clone(),
+        fail_listing: AtomicBool::new(false),
         writes: AtomicUsize::new(0),
         draining: Notify::new(),
         stall,
@@ -3012,6 +3021,109 @@ async fn observe_deployment_writes(
     )
     .await;
     (WorkflowServiceGrpc::new(service), writes)
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_first_load_error_reaches_the_workflow_root_but_other_types_wait() {
+    let (grpc, writes) = observe_deployment_writes(Arc::new(InMemoryStore::default()), false).await;
+    writes.fail_listing.store(true, Ordering::Relaxed);
+    let service = CallDeadlineLayer.layer(grpc.into_service());
+    for (kind, name, enhanced, timeout, code, millis) in [
+        (
+            enums::TaskQueueType::Workflow,
+            QUEUE,
+            false,
+            Some("1500m"),
+            Code::Unavailable,
+            0,
+        ),
+        (
+            enums::TaskQueueType::Activity,
+            QUEUE,
+            true,
+            Some("1500m"),
+            Code::Unavailable,
+            0,
+        ),
+        (
+            enums::TaskQueueType::Workflow,
+            "/_sys/validation/1",
+            false,
+            Some("1500m"),
+            Code::DeadlineExceeded,
+            1500,
+        ),
+        (
+            enums::TaskQueueType::Activity,
+            QUEUE,
+            false,
+            Some("1500m"),
+            Code::DeadlineExceeded,
+            1500,
+        ),
+        (
+            enums::TaskQueueType::Nexus,
+            QUEUE,
+            false,
+            Some("1500m"),
+            Code::DeadlineExceeded,
+            1500,
+        ),
+        (
+            enums::TaskQueueType::Activity,
+            QUEUE,
+            false,
+            None,
+            Code::DeadlineExceeded,
+            60_000,
+        ),
+        (
+            enums::TaskQueueType::Nexus,
+            QUEUE,
+            false,
+            Some("120S"),
+            Code::DeadlineExceeded,
+            60_000,
+        ),
+    ] {
+        let describe = workflowservice::DescribeTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(TaskQueue {
+                name: name.into(),
+                ..Default::default()
+            }),
+            task_queue_type: kind as i32,
+            api_mode: if enhanced {
+                enums::DescribeTaskQueueMode::Enhanced as i32
+            } else {
+                0
+            },
+            versions: enhanced.then(Default::default),
+            ..Default::default()
+        };
+        let body = prost::Message::encode_to_vec(&describe);
+        let mut frame = vec![0];
+        frame.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&body);
+        let mut request = http::Request::post(
+            "/temporal.api.workflowservice.v1.WorkflowService/DescribeTaskQueue",
+        )
+        .header("content-type", "application/grpc");
+        if let Some(timeout) = timeout {
+            request = request.header("grpc-timeout", timeout);
+        }
+        let request = request
+            .body(tonic::body::Body::new(Full::new(Bytes::from(frame))))
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let response = service.clone().oneshot(request).await.unwrap();
+        let status = tonic::Status::from_header_map(response.headers()).unwrap();
+        assert_eq!(status.code(), code, "{kind:?}");
+        if code == Code::DeadlineExceeded {
+            assert_eq!(status.message(), "context deadline exceeded");
+        }
+        assert_eq!(start.elapsed(), std::time::Duration::from_millis(millis));
+    }
 }
 
 async fn deployment_queues() -> (WorkflowServiceGrpc, Arc<InMemoryStore>) {

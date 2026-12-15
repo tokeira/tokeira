@@ -810,7 +810,7 @@ impl NexusHttpHandler {
             .await
         {
             Ok(lease) => lease,
-            Err(error) => {
+            Err(_) => {
                 record_terminal(
                     &target,
                     endpoint_metric,
@@ -818,7 +818,7 @@ impl NexusHttpHandler {
                     "matching_timeout",
                     metric_started.elapsed(),
                 );
-                return HandlerError::matching(&error).into_response(caller_failure_support);
+                return HandlerError::matching_timeout().into_response(caller_failure_support);
             }
         };
         let wait_for = (dispatch_deadline - self.clock.now())
@@ -2129,21 +2129,12 @@ struct HandlerError {
 }
 
 impl HandlerError {
-    // Initialization failed before the task reached a worker. Keep the
-    // source unset and hide storage details, including for cancellations
-    // (service/frontend/nexus_handler.go:450-455,669-674 and
-    // common/nexus/failure.go:349-356,367-374,415-422 @ v1.32.0).
-    fn matching(error: &anyhow::Error) -> Self {
-        if error.is::<tokio::time::error::Elapsed>() {
-            Self::upstream_timeout("request timeout")
-        } else if matches!(
-            error.downcast_ref::<tokeira_runtime::RegistryError>(),
-            Some(tokeira_runtime::RegistryError::RoutingUnavailable)
-        ) {
-            Self::new("UNAVAILABLE", "service unavailable")
-        } else {
-            Self::internal("internal error")
-        }
+    // No worker has received the task when initialization runs out of
+    // time. Both operations leave the failure source unset.
+    // service/frontend/nexus_handler.go:450-455,669-674,
+    // common/nexus/failure.go:415-422 @ v1.32.0
+    fn matching_timeout() -> Self {
+        Self::upstream_timeout("request timeout")
     }
 
     fn new(error_type: impl Into<String>, message: impl Into<String>) -> Self {
@@ -2294,43 +2285,19 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn matching_lookup_errors_have_no_worker_source() {
-        let timeout = tokio::time::timeout(StdDuration::from_secs(1), std::future::pending::<()>())
-            .await
-            .unwrap_err();
-        for (error, status, kind, message) in [
-            (
-                anyhow::Error::from(timeout),
-                520,
-                "UPSTREAM_TIMEOUT",
-                "request timeout",
-            ),
-            (
-                tokeira_runtime::RegistryError::RoutingUnavailable.into(),
-                503,
-                "UNAVAILABLE",
-                "service unavailable",
-            ),
-            (
-                anyhow::anyhow!("private details"),
-                500,
-                "INTERNAL",
-                "internal error",
-            ),
-        ] {
-            let response = HandlerError::matching(&error).into_response(true);
-            assert_eq!(response.status, status);
-            assert!(
-                !response
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name == FAILURE_SOURCE_HEADER)
-            );
-            let body: JsonValue = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(body["message"], message);
-            assert_eq!(body["details"]["type"], kind);
-        }
+    #[test]
+    fn matching_lookup_timeout_has_no_worker_source() {
+        let response = HandlerError::matching_timeout().into_response(true);
+        assert_eq!(response.status, 520);
+        assert!(
+            !response
+                .headers
+                .iter()
+                .any(|(name, _)| name == FAILURE_SOURCE_HEADER)
+        );
+        let body: JsonValue = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["message"], "request timeout");
+        assert_eq!(body["details"]["type"], "UPSTREAM_TIMEOUT");
     }
 
     #[test]

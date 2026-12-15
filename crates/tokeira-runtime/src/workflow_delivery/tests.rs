@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     WorkerRegistry,
-    deployment_registry::{RegisterPolledDeployment, SetCurrent, SetRamping},
+    deployment_registry::{ROUTING_CACHE_TTL, RegisterPolledDeployment, SetCurrent, SetRamping},
     shard::ShardOwner,
 };
 use proptest::prelude::*;
@@ -276,11 +276,15 @@ proptest! {
                 store.fail.store(true, Ordering::SeqCst);
                 prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, if !polled || shutdown { Ok(expected) } else { Err(WorkflowOfferError::Routing) });
                 store.fail.store(false, Ordering::SeqCst);
+                if polled && !shutdown {
+                    prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, Err(WorkflowOfferError::Routing));
+                    tokio::time::advance(ROUTING_CACHE_TTL).await;
+                }
                 prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await.unwrap(), expected);
                 store.fail.store(true, Ordering::SeqCst);
                 let warm = if expected == WorkflowOfferOutcome::Admitted { WorkflowOfferOutcome::Known } else { expected };
                 prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, Ok(warm));
-                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::time::advance(ROUTING_CACHE_TTL).await;
                 prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, Ok(warm));
                 store.fail.store(false, Ordering::SeqCst);
                 node.homes.owner.write().unwrap().remove(home(&sticky));

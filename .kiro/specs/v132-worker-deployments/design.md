@@ -361,33 +361,94 @@ third second. The interval is fixed so the history membership cache
 setting cannot change routing propagation. Concurrent requests share one
 read. An applied local write or deletion invalidates the listing and
 wakes waiting Nexus work. A failed conditional write does neither.
-An overlapping read cannot replace a newer answer. Control-plane
-validation and the workflow start fence still read durable state directly.
 
-A failed refresh keeps the last complete answer available. For example,
-when C serves a queue and a refresh fails, a new request can still go to C.
-The registry logs once per failed read and the next request can retry
-immediately. A watcher or active reader keeps its answer through an idle
-cache sweep. Matching also keeps its data on refresh errors and learns of
-changes asynchronously
-(`service/matching/user_data_manager.go:419-437` and
-`service/worker/workerdeployment/version_workflow.go:1360-1369 @ v1.32.0`).
+**Local writes.** A successful write allows one immediate shared read.
+A dispatch already reading C can finish with C. A dispatch arriving after
+promotion to R needs a read started after promotion. During the retry
+interval the workflow root cannot use C, even if the failure came from
+a detached read. It returns a retryable error, leaving
+durable work pending. Matching installs the write under the lock used
+to read routing on the workflow root
+(`service/matching/user_data_manager.go:193-214,517-520,560-576` and
+`service/matching/task_queue_partition_manager.go:2144-2156,2451-2457 @ v1.32.0`).
+Tokeira reads a complete namespace because one deployment write cannot
+establish which other deployments serve the queue. Control-plane
+validation and the workflow start fence read durable state directly.
 
-Without a complete answer, dispatch returns a retryable error. It cannot
-assume the queue is unversioned. Matching returns a workflow root's load
-error and retries parent reads for activity and Nexus queues until ready
-or the caller's context ends
-(`service/matching/user_data_manager.go:164-176,237-240,265-267,320-341,357-367`,
+Other partitions can use their last complete delivery when propagation
+fails. Matching fetches from a parent for non-root workflow partitions,
+activity queues and Nexus queues. A fetch error leaves the loaded data
+in place (`service/matching/user_data_manager.go:164-176,265-275,314-350,357-367 @ v1.32.0`).
+For example, after C, a read delivers D to its callers while a second
+write promotes R. If the read after promotion fails, those partitions
+can still use D. The registry orders successful answers by read start
+time so a late C cannot replace D. A write cancels the earlier read's
+notification token. Its answer can advance the fallback but cannot count
+as fresh or redirect waiting Nexus tasks.
+
+**Refresh and retry.** While one caller refreshes a valid delivery, other
+callers can use it immediately. For example, C still serves requests
+during the first slow refresh after expiry. Matching reads loaded data
+and retains it on refresh errors. A parent fetch runs outside the lock,
+while the workflow root holds its lock during a database refresh
+(`service/matching/user_data_manager.go:193-203,314-350,420-437 @ v1.32.0`).
+Tokeira keeps the namespace scan outside the lock for every queue type
+so a slow refresh cannot stall all queues sharing that listing.
+
+The registry logs each failed read once. Failure or cancellation starts
+a one-second wait before the next attempt, even for a read detached by
+a write. A newer attempt owns its own retry time. The reader publishes
+the retry time before waking its callers, so a series of short deadlines
+cannot start a series of reads. Matching shares partition initialization
+(`service/matching/matching_engine.go:462-483,526-535` and
+`service/matching/task_queue_partition_manager.go:236-247,487-493 @ v1.32.0`).
+Tokeira uses the same one-second interval for successful and failed DSQL
+reads to bound namespace scans independently of the number of callers.
+
+The registry keeps one complete listing per namespace used in the last
+five minutes, plus namespaces with readers or watchers holding the answer
+or waiting on a load. For example, traffic a minute apart keeps C available
+through repeated failures. The next routing read sweeps idle entries at
+most once a second. With no traffic the cache cannot grow.
+Five minutes is matching's default idle timeout. Activity resets the timer
+and expiry of the default queue unloads the partition
+(`common/dynamicconfig/constants.go:1320-1324`,
+`service/matching/physical_task_queue_manager.go:172-176,303,867-868`,
+`service/matching/liveness.go:35-48` and
+`service/matching/task_queue_partition_manager.go:1946-1955 @ v1.32.0`).
+
+A failed first read cannot establish that a queue is unversioned.
+A workflow root description returns the load error. Enhanced descriptions
+also start at that root, even with an empty selection
+(`service/frontend/workflow_handler.go:3373-3379` and
+`service/matching/matching_engine.go:1438-1450,2037-2049 @ v1.32.0`).
+A non-root workflow partition, an activity or Nexus description and
+a Nexus HTTP request wait for the first successful read. For example,
+a short request can time out while a longer one gets the next answer.
+Matching loads the workflow root from storage and retries parent reads
+for the other types
+(`service/matching/user_data_manager.go:164-176,237-240,265-275,320-341,357-367`,
 `service/matching/task_queue_partition_manager.go:236-247,487-493`,
-`service/matching/matching_engine.go:462-475,598-601,640-643,2645-2653` and
+`service/matching/matching_engine.go:462-475,1593-1602,2645-2653` and
 `common/future/future_impl.go:42-55 @ v1.32.0`).
 Tokeira leaves durable work pending for retry. Worker compute reports a
-retryable transport failure. Nexus HTTP retries the initial lookup within
-the original dispatch deadline. A matching timeout returns HTTP 520,
-`UPSTREAM_TIMEOUT`, with “request timeout” and no worker source. A direct
-unavailable error maps to HTTP 503 with “service unavailable”
-(`service/frontend/nexus_handler.go:450-455,669-674`, `common/nexus/failure.go:349-356,415-422`
-and `common/nexus/nexusrpc/server.go:152-159 @ v1.32.0`).
+retryable transport failure. One waiting caller drives the retry timer
+for the namespace. If it leaves, another waiter takes over.
+
+**Deadlines.** Every routing wait ends at the caller's deadline or one
+minute, whichever comes first. A description without a caller deadline
+returns `DeadlineExceeded` with “context deadline exceeded” after one
+minute. Matching uses its regular call timeout for descriptions and Nexus
+dispatch. The frontend passes through a description error
+(`client/client_bean.go:242`, `client/matching/client.go:29-33,366-368,457-459`,
+`client/matching/client_gen.go:193-210` and
+`service/frontend/workflow_handler.go:3398-3404 @ v1.32.0`).
+A Nexus publication without an HTTP deadline has the same one-minute
+bound. An HTTP lookup timeout returns HTTP 520, `UPSTREAM_TIMEOUT`,
+with “request timeout” and no worker source
+(`service/frontend/nexus_handler.go:450-455,669-674`,
+`common/nexus/failure.go:415-422` and
+`common/nexus/nexusrpc/server.go:158-159 @ v1.32.0`).
 
 **Waiting Nexus tasks.** A live task stays available at its last destination
 until a refresh shows that its queue's routing changed. For example, if C
@@ -400,19 +461,29 @@ again (`service/matching/matcher_data.go:403-417` and
 One watcher per namespace refreshes on invalidation or expiry even without
 another request. It waits at least one second after each attempt before
 starting another so slow or failing storage cannot cause continuous reads.
+It removes expired tasks before reading and exits if no live work remains.
 Only a changed revision or changed routing for this queue triggers a new
 selection. An unrelated change leaves a random split alone. The broker
 moves only waiting tasks and updates their authorization and private
-response route under the same lock as handout. Each move to a build
-records demand once there. An enqueue racing a refresh records demand
-only at the final destination.
+response route under the same lock as handout.
+
+The first enqueue, a move to another build and a repeated selection of
+the same build each report no-poller demand once if no worker is waiting
+and no named worker has polled that destination in the last five seconds.
+For example, changing a ramp from 10 to 20 can select R again. A poll
+on R two seconds ago suppresses the signal. A poll on C does not.
+A recent poll does not suppress a sync match
+(`service/matching/task_queue_partition_manager.go:832-856,1116-1163`,
+`service/matching/physical_task_queue_manager.go:646-654` and
+`common/dynamicconfig/constants.go:1461-1465 @ v1.32.0`).
+An enqueue racing a refresh records demand only at the final destination.
 
 Neither a refresh nor a redirect extends the attempt deadline. Workflow
 starts and cancellations keep the earliest applicable operation deadline,
 measured from scheduling or start
 (`components/nexusoperations/executors.go:220-229,253,716-726 @ v1.32.0`).
 
-A Nexus queue description returns its own routing and an empty poller list.
+A Nexus queue description returns its own routing.
 
 **Stored fields and cost.** `StoredWorkerDeployment.queue_routing` maps a
 `VersionTaskQueue` (family name and type) to one `StoredQueueRouting`.

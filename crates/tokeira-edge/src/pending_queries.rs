@@ -10,9 +10,9 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use tokeira_runtime::{BufferedQueryRegistry, QueryResult};
+use tokeira_runtime::{BufferedQueryRegistry, QueryResponseSender};
 use tokeira_types::RunKey;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::Mutex;
 
 pub const LEGACY_QUERY_ID: &str = "__legacy__";
 
@@ -29,7 +29,7 @@ struct PendingQueries {
 
 #[derive(Debug)]
 enum QueryWaiter {
-    Direct(oneshot::Sender<QueryResult>),
+    Direct(QueryResponseSender),
     Buffered {
         registry: BufferedQueryRegistry,
         run: RunKey,
@@ -38,7 +38,7 @@ enum QueryWaiter {
 }
 
 impl QueryWaiter {
-    fn take(self) -> Option<oneshot::Sender<QueryResult>> {
+    fn take(self) -> Option<QueryResponseSender> {
         match self {
             Self::Direct(sender) => Some(sender),
             Self::Buffered { registry, run, id } => {
@@ -53,7 +53,7 @@ impl PendingQueryStore {
         Self::default()
     }
 
-    pub async fn insert(&self, token: &[u8], query_id: String, tx: oneshot::Sender<QueryResult>) {
+    pub async fn insert(&self, token: &[u8], query_id: String, tx: QueryResponseSender) {
         self.inner
             .lock()
             .await
@@ -95,7 +95,7 @@ impl PendingQueryStore {
         );
     }
 
-    pub async fn take(&self, token: &[u8], query_id: &str) -> Option<oneshot::Sender<QueryResult>> {
+    pub async fn take(&self, token: &[u8], query_id: &str) -> Option<QueryResponseSender> {
         let mut inner = self.inner.lock().await;
         let queries = inner.tasks.get_mut(token)?;
         let sender = queries.remove(query_id);
@@ -108,7 +108,7 @@ impl PendingQueryStore {
         sender.and_then(QueryWaiter::take)
     }
 
-    pub async fn drain(&self, token: &[u8]) -> Vec<(String, oneshot::Sender<QueryResult>)> {
+    pub async fn drain(&self, token: &[u8]) -> Vec<(String, QueryResponseSender)> {
         let mut inner = self.inner.lock().await;
         let queries = inner.tasks.remove(token).unwrap_or_default();
         queries
@@ -126,8 +126,9 @@ impl PendingQueryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokeira_runtime::BufferedQuery;
+    use tokeira_runtime::{BufferedQuery, QueryResult};
     use tokeira_types::Payloads;
+    use tokio::sync::oneshot;
 
     #[tokio::test]
     async fn lost_reply_retains_query_and_replacement_attempt_retires_old_binding() {

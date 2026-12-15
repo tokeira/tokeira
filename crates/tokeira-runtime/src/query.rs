@@ -54,6 +54,15 @@ pub struct QueryTask {
     pub origin: WorkerTaskOrigin,
 }
 
+/// The one-shot channel a query's result travels back to its caller on.
+///
+/// The runtime creates it, so the type names the runtime's tokio. A crate that
+/// stores or forwards it (the edge's pending-query store) spells it through this
+/// alias rather than through its own tokio, which may be a different crate: the
+/// edge's `shuttle` feature resolves its `tokio` to `shuttle-tokio`'s
+/// Shuttle-backed primitives while this channel stays real tokio.
+pub type QueryResponseSender = oneshot::Sender<QueryResult>;
+
 /// Result returned by a worker query handler.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryResult {

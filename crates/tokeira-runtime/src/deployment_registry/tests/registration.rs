@@ -95,6 +95,69 @@ async fn queue_limit_counts_each_version_across_deployments_of_one_family_and_ty
     assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), before);
 }
 
+#[tokio::test(start_paused = true)]
+async fn four_root_refusals_release_permits_on_cancellation_timeout_and_shutdown() {
+    let ns = NamespaceId::new();
+    let (registry, store, _, shutdown) = reactivation_fixture(ns).await;
+    let mut request = poll(ns);
+    request.task_queue = "new".into();
+    let start = TokioInstant::now();
+    let deadline = start + StdDuration::from_secs(60);
+    let refuse = || Box::pin(registry.ensure_poll_registered(request.clone(), deadline));
+    let mut held = Vec::new();
+    for attempt in 1..=4 {
+        store.fail_next_read.store(true, Ordering::Relaxed);
+        let mut refusal = refuse();
+        std::future::poll_fn(|cx| {
+            assert!(refusal.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(store.reads.load(Ordering::Relaxed), attempt);
+        held.push(refusal);
+    }
+    let mut fifth = refuse();
+    store.fail_next_read.store(true, Ordering::Relaxed);
+    std::future::poll_fn(|cx| {
+        assert!(fifth.as_mut().poll(cx).is_pending());
+        assert_eq!(store.reads.load(Ordering::Relaxed), 4);
+        drop(held.pop().unwrap());
+        assert!(fifth.as_mut().poll(cx).is_pending());
+        assert_eq!(store.reads.load(Ordering::Relaxed), 5);
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(start.elapsed(), StdDuration::ZERO);
+
+    let short = start + StdDuration::from_secs(1);
+    assert_eq!(
+        registry
+            .ensure_poll_registered(request.clone(), short)
+            .await,
+        Err(RegistryError::RoutingTimedOut)
+    );
+    assert_eq!(TokioInstant::now(), short);
+    assert_eq!(store.reads.load(Ordering::Relaxed), 5);
+    store.fail_next_read.store(true, Ordering::Relaxed);
+    let expired = tokio::time::timeout(StdDuration::from_secs(1), fifth).await;
+    assert!(expired.is_err());
+    let mut replacement = refuse();
+    let mut queued = refuse();
+    std::future::poll_fn(|cx| {
+        assert!(replacement.as_mut().poll(cx).is_pending());
+        assert!(queued.as_mut().poll(cx).is_pending());
+        assert_eq!(store.reads.load(Ordering::Relaxed), 6);
+        Poll::Ready(())
+    })
+    .await;
+    shutdown.begin_shutdown();
+    for pending in held.into_iter().chain([replacement, queued]) {
+        assert_eq!(pending.await, Err(RegistryError::RegistrationCancelled));
+    }
+    assert_eq!(start.elapsed(), StdDuration::from_secs(2));
+    assert!(registry.registrations.lock().unwrap().is_empty());
+}
+
 fn partition_poll(ns: NamespaceId) -> RegisterPolledDeployment {
     RegisterPolledDeployment {
         task_queue: "/_sys/q/1".into(),

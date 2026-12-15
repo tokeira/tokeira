@@ -8161,6 +8161,84 @@ fn routing_refresh_fences_only_waiting_activities_and_preserves_backoff() {
     check(&completed, 7, retry_at + Duration::seconds(3));
 }
 
+// The transition itself is absent from history. The completion on b2 must
+// reissue the same activity during live execution and history reconstruction.
+// service/history/workflow/workflow_task_state_machine.go:1341-1355,1391-1405 @ v1.32.0
+#[test]
+fn completing_on_the_new_build_refreshes_waiting_activities_once_live_and_on_replay() {
+    let version = |build: &str| WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: build.into(),
+    };
+    let start = make_start_request();
+    let context = replay_context_from_start(&start);
+    let initial = kernel()
+        .apply(LoadedRun::Absent, Command::Start(start))
+        .unwrap();
+    let first = start_pending_task(initial.next_state);
+    let mut schedule = speculative_completion_request(
+        &first.next_state,
+        vec![eager_command("waiting", false, false, false)],
+    );
+    schedule.deployment_version = Some(version("b1"));
+    schedule.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    let scheduled = kernel()
+        .apply(
+            LoadedRun::Existing(first.next_state),
+            Command::WorkflowTaskCompleted(schedule),
+        )
+        .unwrap();
+    let stamp = scheduled.next_state.activities["waiting"].stamp;
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(scheduled.next_state),
+            Command::StartDeploymentTransition(tokeira_kernel::StartDeploymentTransitionRequest {
+                target: version("b2"),
+                revision_number: 2,
+                now: now(),
+            }),
+        )
+        .unwrap();
+    let second = start_pending_task(transition.next_state);
+    let mut request = speculative_completion_request(&second.next_state, vec![]);
+    request.deployment_version = Some(version("b2"));
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(second.next_state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    let history = [
+        initial.history_events,
+        first.history_events,
+        scheduled.history_events,
+        transition.history_events,
+        second.history_events,
+        completed.history_events,
+    ]
+    .concat();
+    let replayed = kernel().replay_history_prefix(context, &history).unwrap();
+    for state in [&completed.next_state, &replayed] {
+        assert_eq!(state.effective_deployment(), Some(&version("b2")));
+        assert!(
+            state
+                .versioning_info
+                .as_ref()
+                .unwrap()
+                .version_transition
+                .is_none()
+        );
+        assert_eq!(state.activities["waiting"].stamp, stamp + 1);
+    }
+    assert_eq!(completed.activity_ops.len(), 1);
+    assert!(matches!(
+        completed.dispatch_ops.as_slice(),
+        [DispatchOp::EnqueueActivityTask { activity_id, stamp: offered, .. }]
+            if activity_id == "waiting" && *offered == stamp + 1
+    ));
+}
+
 #[test]
 fn only_completing_the_transition_reissues_waiting_activities_on_the_original_build() {
     let version = |build: &str| WorkerDeploymentVersionRef {

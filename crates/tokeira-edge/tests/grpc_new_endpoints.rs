@@ -748,6 +748,7 @@ async fn worker_deployment_registry_roundtrip_via_grpc() {
         .await
         .expect("describe deployment")
         .into_inner();
+    assert_eq!(describe.conflict_token, create.conflict_token);
     let info = describe.worker_deployment_info.expect("deployment info");
     assert_eq!(info.name, "deployment-a");
     assert_eq!(info.last_modifier_identity, "operator-a");
@@ -767,34 +768,50 @@ async fn worker_deployment_registry_roundtrip_via_grpc() {
         .expect("create deployment version");
     }
 
-    grpc.set_worker_deployment_ramping_version(Request::new(
-        workflowservice::SetWorkerDeploymentRampingVersionRequest {
-            namespace: "default".to_string(),
-            deployment_name: "deployment-a".to_string(),
-            build_id: "build-b".to_string(),
-            percentage: 25.0,
-            identity: "operator-a".to_string(),
-            allow_no_pollers: true,
-            ignore_missing_task_queues: true,
-            ..Default::default()
-        },
-    ))
-    .await
-    .expect("set ramping version");
+    let ramp = grpc
+        .set_worker_deployment_ramping_version(Request::new(
+            workflowservice::SetWorkerDeploymentRampingVersionRequest {
+                namespace: "default".to_string(),
+                deployment_name: "deployment-a".to_string(),
+                build_id: "build-b".to_string(),
+                percentage: 25.0,
+                conflict_token: describe.conflict_token,
+                identity: "operator-a".to_string(),
+                allow_no_pollers: true,
+                ignore_missing_task_queues: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("the token from before version creation still matches")
+        .into_inner();
+    assert_ne!(ramp.conflict_token, create.conflict_token);
 
-    grpc.set_worker_deployment_current_version(Request::new(
-        workflowservice::SetWorkerDeploymentCurrentVersionRequest {
-            namespace: "default".to_string(),
-            deployment_name: "deployment-a".to_string(),
-            build_id: "build-b".to_string(),
-            identity: "operator-a".to_string(),
-            allow_no_pollers: true,
-            ignore_missing_task_queues: true,
-            ..Default::default()
-        },
-    ))
-    .await
-    .expect("set current version");
+    let current = async |conflict_token| {
+        grpc.set_worker_deployment_current_version(Request::new(
+            workflowservice::SetWorkerDeploymentCurrentVersionRequest {
+                namespace: "default".to_string(),
+                deployment_name: "deployment-a".to_string(),
+                build_id: "build-b".to_string(),
+                identity: "operator-a".to_string(),
+                allow_no_pollers: true,
+                ignore_missing_task_queues: true,
+                conflict_token,
+                ..Default::default()
+            },
+        ))
+        .await
+    };
+    for wrong in [create.conflict_token, vec![1, 2, 3]] {
+        let error = current(wrong).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert_eq!(error.message(), "conflict token mismatch");
+    }
+    let promoted = current(ramp.conflict_token.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(promoted.conflict_token, ramp.conflict_token);
 
     let describe = grpc
         .describe_worker_deployment(Request::new(
@@ -806,6 +823,7 @@ async fn worker_deployment_registry_roundtrip_via_grpc() {
         .await
         .expect("describe after current")
         .into_inner();
+    assert_eq!(describe.conflict_token, promoted.conflict_token);
     let routing = describe
         .worker_deployment_info
         .and_then(|info| info.routing_config)
@@ -1074,6 +1092,7 @@ async fn worker_deployment_registry_recovers_after_runtime_restart() {
         .await
         .expect_err("stale pre-restart conflict token should be rejected");
     assert_eq!(stale.code(), Code::FailedPrecondition);
+    assert_eq!(stale.message(), "conflict token mismatch");
 }
 
 #[tokio::test]

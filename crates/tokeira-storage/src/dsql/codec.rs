@@ -106,17 +106,21 @@ pub fn decode_priority(bytes: &[u8]) -> Result<Priority> {
     decode(bytes)
 }
 
-/// Keep the positional record as a prefix so earlier postcard readers can
-/// still route from deployment fields. They drop the suffix on their next write.
+// Version 1 consumes the entire routing payload. Appending a token to it
+// would make earlier readers reject the whole namespace listing.
+const DEPLOYMENT_TOKEN_VERSION: u8 = 2;
+
+/// Keep the frozen prefix and use the original routing suffix whenever the
+/// public token equals the write generation. Earlier readers ignore version 2
+/// and reconstruct routing from the prefix until they rewrite the record.
 pub fn encode_worker_deployment(record: &StoredWorkerDeployment) -> Result<Vec<u8>> {
-    let bytes = if record.queue_routing.is_empty() {
-        encode(record)?
-    } else {
-        encode(&(
-            record,
-            crate::api::QUEUE_ROUTING_VERSION,
-            crate::api::QueueRoutingTable::pack(record)?,
-        ))?
+    let routes = (!record.queue_routing.is_empty())
+        .then(|| crate::api::QueueRoutingTable::pack(record))
+        .transpose()?;
+    let bytes = match (record.public_conflict_token, routes) {
+        (Some(token), routes) => encode(&(record, DEPLOYMENT_TOKEN_VERSION, token, routes))?,
+        (None, Some(routes)) => encode(&(record, crate::api::QUEUE_ROUTING_VERSION, routes))?,
+        (None, None) => encode(record)?,
     };
     // Count the whole value, including the frozen prefix. Membership limits
     // bound counts, but names and user metadata also consume this column.
@@ -148,20 +152,37 @@ fn first_unknown_routing_version(record: &StoredWorkerDeployment) -> bool {
 pub fn decode_worker_deployment(bytes: &[u8]) -> Result<StoredWorkerDeployment> {
     let (mut record, tail) = postcard::take_from_bytes::<StoredWorkerDeployment>(bytes)?;
     if let Some((&version, payload)) = tail.split_first() {
-        if version == crate::api::QUEUE_ROUTING_VERSION {
-            record.queue_routing =
+        let invalid = || {
+            anyhow::anyhow!(
+                "invalid queue routing or conflict token for deployment {} in namespace {:?}",
+                record.name.0,
+                record.namespace_id
+            )
+        };
+        let routes = match version {
+            crate::api::QUEUE_ROUTING_VERSION => Some(
                 crate::codec::decode_exact::<crate::api::QueueRoutingTable>(payload)
-                    .and_then(|table| table.unpack(&record))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "invalid queue routing for deployment {} in namespace {:?}",
-                            record.name.0,
-                            record.namespace_id
-                        )
-                    })?;
-        } else if first_unknown_routing_version(&record) {
-            tracing::warn!(?version, namespace = ?record.namespace_id, deployment = %record.name.0,
-                "Ignoring unknown queue routing version. Upgrade before writing this deployment to avoid replacing its routing data.");
+                    .ok_or_else(invalid)?,
+            ),
+            DEPLOYMENT_TOKEN_VERSION => {
+                let (token, routes) = crate::codec::decode_exact::<(
+                    crate::ConflictToken,
+                    Option<crate::api::QueueRoutingTable>,
+                )>(payload)
+                .ok_or_else(invalid)?;
+                record.public_conflict_token = Some(token);
+                routes
+            }
+            _ => {
+                if first_unknown_routing_version(&record) {
+                    tracing::warn!(?version, namespace = ?record.namespace_id, deployment = %record.name.0,
+                        "Ignoring unknown deployment suffix. Upgrade before writing this deployment to avoid replacing its routing data and conflict token.");
+                }
+                None
+            }
+        };
+        if let Some(table) = routes {
+            record.queue_routing = table.unpack(&record).ok_or_else(invalid)?;
         }
     }
     Ok(record)
@@ -298,6 +319,7 @@ mod tests {
             routing_config_update_state: Default::default(),
             versions: Default::default(),
             conflict_token: Default::default(),
+            public_conflict_token: None,
             create_request_ids: Default::default(),
         };
         assert!(first_unknown_routing_version(&record));

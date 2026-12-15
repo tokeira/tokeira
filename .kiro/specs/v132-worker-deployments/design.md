@@ -462,6 +462,57 @@ then the token. Transfer needs no permission from the existing manager
 (`service/worker/workerdeployment/workflow.go:1163-1206,1250-1258,1284-1299`
 and `service/worker/workerdeployment/client.go:309-322,1102-1109 @ v1.32.0`).
 
+#### Deployment conflict tokens
+
+A deployment token lets an operator detect another configuration change.
+For example, Describe can return generation 7, two polls can commit at
+8 and 9, and SetCurrent with token 7 can succeed and return token 10.
+
+| Worker Deployment call | Conflict token in the request | Conflict token in the response |
+|---|---|---|
+| Create | None | Initial token or current token on a matching request ID |
+| Describe | None | Current public token |
+| SetCurrent, SetRamping, SetManager | Optional bytes, compared only after the exact repeat check | Existing token on a repeat, new token on a change |
+| All other calls, including both deletes | None | None |
+
+The fields are bytes in
+`proto/upstream/temporal/api/workflowservice/v1/request_response.proto:2520,2573,2600,2630,2660,2694,2863,2873`.
+Empty bytes omit the condition. Any unequal nonempty value, including an
+unexpected length, gives `FAILED_PRECONDITION` with `conflict token mismatch`
+on a non-repeat. SetManager compares the resolved manager identity.
+Version deletion can change the last modifier without changing the token.
+Propagation acknowledges a revision without issuing another token
+(`service/worker/workerdeployment/workflow.go:188-238,796-804,1209-1217,1250-1256,1305-1310`
+and `service/worker/workerdeployment/client.go:278-333,406-410,905-915,1022-1035 @ v1.32.0`).
+
+**Decision on encoding.** Temporal marshals the workflow or routing
+update time with Go's `Time.MarshalBinary` and compares the bytes for
+equality (`service/worker/workerdeployment/workflow.go:294,548,802-804,964,1294,1531 @ v1.32.0`).
+Tokeira uses the eight big-endian bytes of the generation assigned to
+the last successful deployment configuration write. This keeps tokens
+issued before upgrade valid and prevents reuse on a fast delete and
+recreate even with a fixed clock. Clients treat both values as opaque.
+
+`StoredWorkerDeployment.conflict_token` fences every conditional write
+and remains the generation observed by reactivation. An absent
+`public_conflict_token` means the same generation. Creation and successful
+setter changes use that representation so the store can allocate the
+generation at commit. Other writes carry the observed public token
+forward, including a version start that survives a failed routing check.
+Each retry reloads both values. Create and the setters return the result
+of that attempt so a concurrent writer cannot replace the response token.
+
+DSQL suffix version 2 holds eight token bytes and an optional version 1
+routing table. A reader of version 1 requires an exact payload, so the
+writer uses version 2 only when the public token differs. An earlier build
+ignores the entire unknown suffix, reconstructs routing from deployment
+fields and drops the token and any retained deliveries on rewrite.
+Embedded snapshots keep the tokens in a separate section 7 keyed by
+deployment, so a reader of section 6 can keep the deliveries. An earlier
+writer drops section 7 on rewrite. In either store the public token then
+defaults to the record generation. A client holding the separate token can
+get one mismatch and should Describe again before retrying.
+
 #### Version routing times
 
 Both Describe responses use the times of the version's own routing change.
@@ -609,6 +660,10 @@ against durable state. Workflow start captures the queue's routing from
 one complete listing before lane submission. The lane checks the offered
 task against the run and that same routing on every retry. A separate
 read of the worker's deployment could miss a winner in another deployment.
+Every workflow task start, including an unversioned run, and the check
+for a redirected activity use the same workflow root snapshot as dispatch.
+After a local registry write a hanging listing can delay these starts
+for up to 60 seconds, subject to an earlier caller deadline.
 
 In Temporal the workflow root is the only writer. It installs R in memory
 under the lock used to read routing. Other partitions keep serving their
@@ -759,7 +814,7 @@ At maximum default membership, 100 versions with 100 distinct families
 each and three types per family give 30,000 keys. With 31-byte queue
 names, 24-byte build IDs and 100 different deliveries containing both
 targets and both change times, the prefix takes 1,002,382 bytes. The
-complete value takes **1,040,524 bytes**, leaving **8,052 bytes** of
+complete value with a separate token takes **1,040,533 bytes**, leaving **8,043 bytes** of
 DSQL's 1,048,576 bytes
 (`queue_routing_default_membership_limit_fits_one_dsql_value` in
 `crates/tokeira-storage/src/dsql/worker_deployment_repository.rs`).
@@ -774,8 +829,8 @@ queues across deployments.
 The first write after upgrade records routing for every existing queue
 membership. A deployment close to the limit can still be read but a write
 that no longer fits fails with `FAILED_PRECONDITION`, including poll
-registration and drainage refresh. For example, with a 38,142-byte suffix
-a prefix of 1,010,434 bytes fits exactly and one more byte exceeds the
+registration and drainage refresh. For example, with a 38,151-byte suffix
+a prefix of 1,010,425 bytes fits exactly and one more byte exceeds the
 limit. The actual suffix depends on membership and distinct deliveries.
 Tokeira rejects the whole write because omitting deliveries to fit would
 change routing on queues that retained a different ramp. Reduce metadata
@@ -938,7 +993,7 @@ version to `DRAINING` only from `INACTIVE` or `DRAINED`. On conflict the registr
 reloads and checks status again. This rule prevents duplicate moves across
 processes (`service/worker/workerdeployment/version_workflow.go:161-182 @ v1.32.0`).
 
-A start carries the generation from the deployment's conflict token through
+A start carries the deployment's repository generation through
 commit. Expiry or replacement of a queue entry cannot change that observation.
 For example, a cached answer can describe a drain at generation 7. If a
 delayed read of the same queue observes another drain at generation 9,
@@ -1301,10 +1356,22 @@ membership and forgets a delivery with its last member.
 
 **Validates: Requirements 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7**
 
+### Property 13: Public conflict tokens
+
+*For any* setter, number of queue registrations and valid ramp percentage,
+the public token SHALL survive registration, metadata changes, duplicate
+creation and exact retries. A target, percentage or modifier change SHALL
+replace it and a different request carrying the prior token SHALL fail
+without writing. The runtime test interleaves these operations and compares
+the token and stored record after each attempt.
+
+**Validates: Requirements 17.1, 17.2, 17.3, 17.4**
+
 ## Data models
 
 | Stored data | Change | How existing blobs read | How an older release reads new blobs |
 |-------------|--------|-------------------------|--------------------------------------|
+| Deployment conflict token | Optional generation in DSQL suffix version 2 or snapshot section 7 | Use the record generation | Ignores and drops the extension on rewrite. DSQL readers also skip the routing table in version 2. |
 | Task queue routing | Versioned map by name and type after the deployment record or in a snapshot extension | Start from the deployment fields and membership | Ignores the map and drops it on rewrite |
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | unchanged: no old blob holds them | fails loudly on a run that holds one; reads every other run |
 | `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |

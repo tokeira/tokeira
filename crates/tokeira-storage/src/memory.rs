@@ -1101,6 +1101,10 @@ pub const NAMESPACE_DOCUMENT_SECTION: u32 = 5;
 /// so no positional field moves in the embedded deployment records.
 const QUEUE_ROUTING_SECTION: u32 = 6;
 
+// Keep the token separate so a reader that knows only the routing section
+// can still restore all deliveries when it skips this section.
+const DEPLOYMENT_TOKEN_SECTION: u32 = 7;
+
 /// Errors from the [`InMemoryStore`] snapshot persist/restore surface.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -1285,6 +1289,17 @@ fn snapshot_extension(state: &StoreState, version: u32) -> Result<Vec<u8>, Snaps
                 .map_err(SnapshotError::Encode)?,
         });
     }
+    let tokens = state
+        .worker_deployments
+        .iter()
+        .filter_map(|(key, record)| record.public_conflict_token.map(|token| (key, token)))
+        .collect::<BTreeMap<_, _>>();
+    if !tokens.is_empty() {
+        sections.push(ExtensionSection {
+            tag: DEPLOYMENT_TOKEN_SECTION,
+            payload: postcard::to_allocvec(&tokens).map_err(SnapshotError::Encode)?,
+        });
+    }
     if version == SNAPSHOT_FORMAT_VERSION {
         postcard::to_allocvec(&(SNAPSHOT_EXTENSION_MAGIC, sections)).map_err(SnapshotError::Encode)
     } else {
@@ -1327,6 +1342,21 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
                         .is_some()
                 {
                     return Err("invalid or duplicate namespace in snapshot extension".into());
+                }
+            }
+            continue;
+        }
+        if section.tag == DEPLOYMENT_TOKEN_SECTION {
+            let tokens = decode_exact::<Vec<(DeploymentKey, ConflictToken)>>(&section.payload)
+                .ok_or("undecodable deployment token section")?;
+            for (key, token) in tokens {
+                let name = &key.deployment_name.0;
+                let deployment = state
+                    .worker_deployments
+                    .get_mut(&key)
+                    .ok_or_else(|| format!("conflict token names missing deployment {name}"))?;
+                if deployment.public_conflict_token.replace(token).is_some() {
+                    return Err(format!("duplicate conflict token for deployment {name}"));
                 }
             }
             continue;
@@ -4166,6 +4196,7 @@ mod tests {
             routing_config_update_state: RoutingConfigUpdateState::default(),
             versions: BTreeMap::new(),
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::from([format!("create-{name}")]),
         }
     }
@@ -4175,6 +4206,28 @@ mod tests {
             namespace_id,
             deployment_name: DeploymentName(name.to_owned()),
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_preserves_the_public_deployment_token_and_the_write_generation() {
+        let ns = NamespaceId::new();
+        let key = deployment_key(ns, "orders");
+        let store = InMemoryStore::default();
+        store
+            .put_deployment(sample_deployment(ns, "orders"), None)
+            .await
+            .unwrap();
+        let legacy = InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap();
+        let mut record = legacy.load_deployment(&key).await.unwrap().unwrap();
+        let token = record.conflict_token;
+        assert_eq!(record.public_conflict_token(), token);
+        record.public_conflict_token = Some(token);
+        legacy.put_deployment(record, Some(token)).await.unwrap();
+        let restored = InMemoryStore::from_snapshot(&legacy.snapshot().await.unwrap()).unwrap();
+        let loaded = restored.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(loaded.public_conflict_token(), token);
+        assert_ne!(loaded.conflict_token, token);
+        assert_eq!(loaded, legacy.load_deployment(&key).await.unwrap().unwrap());
     }
 
     #[tokio::test]
@@ -9059,7 +9112,7 @@ mod tests {
         #[test]
         fn property_malformed_snapshot_extensions_are_rejected(
             malformed in arb_malformed_snapshot_extension(),
-            unknown_tag in (QUEUE_ROUTING_SECTION + 1)..64,
+            unknown_tag in (DEPLOYMENT_TOKEN_SECTION + 1)..64,
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

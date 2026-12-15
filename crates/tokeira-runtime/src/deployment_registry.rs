@@ -1196,26 +1196,25 @@ impl DeploymentRegistry {
         cmd: CreateDeployment,
     ) -> Result<DeploymentView, RegistryError> {
         let key = cmd.key();
-        self.mutate_deployment(&key, |loaded, now| {
-            if let Some(record) = loaded {
-                // A repeat carrying a previously-seen request_id is an idempotent
-                // success no-op; a fresh request_id against an existing name is a real
-                // create collision. Matches the request-id dedupe in
-                // `workflow_handler.go:185 @ v1.31.0`.
-                if request_id_matches(&record.create_request_ids, &cmd.request_id) {
-                    return Ok(RegistryMutation::Unchanged(()));
+        let commit = self
+            .mutate_deployment(&key, |loaded, now| {
+                if let Some(record) = loaded {
+                    // A duplicate returns the deployment's current token, even after
+                    // a later configuration change.
+                    // service/worker/workerdeployment/client.go:1184-1192,1288-1292 @ v1.32.0
+                    if request_id_matches(&record.create_request_ids, &cmd.request_id) {
+                        return Ok(RegistryMutation::Unchanged(deployment_view(record)));
+                    }
+                    // A collision with a deployment created by a poll reports
+                    // that origin to the operator.
+                    // service/worker/workerdeployment/client.go:1295-1301 @ v1.32.0
+                    if is_auto_created(record) {
+                        return Err(RegistryError::AlreadyExistsAutoCreated);
+                    }
+                    return Err(RegistryError::AlreadyExists);
                 }
-                // A collision against a deployment that a versioned poll auto-created
-                // reports distinct provenance, mirroring
-                // `ensureWorkerDeploymentDoesNotExist` (`client.go:1228 @ v1.31.0`).
-                if is_auto_created(record) {
-                    return Err(RegistryError::AlreadyExistsAutoCreated);
-                }
-                return Err(RegistryError::AlreadyExists);
-            }
 
-            Ok(RegistryMutation::Put(
-                StoredWorkerDeployment {
+                let record = StoredWorkerDeployment {
                     namespace_id: cmd.namespace_id,
                     name: cmd.deployment_name.clone(),
                     create_time: now,
@@ -1228,19 +1227,27 @@ impl DeploymentRegistry {
                     routing_config_update_state: RoutingConfigUpdateState::Completed,
                     versions: BTreeMap::new(),
                     conflict_token: ConflictToken::default(),
+                    public_conflict_token: None,
                     create_request_ids: request_id_set(&cmd.request_id),
-                },
-                (),
-            ))
-        })
-        .await?;
+                };
+                let view = deployment_view(&record);
+                Ok(RegistryMutation::Put(record, view))
+            })
+            .await?;
 
-        self.describe_deployment(key).await
+        // A later Describe can observe a concurrent manager or routing change.
+        // Return the token from this create or its request-ID replay instead.
+        // service/worker/workerdeployment/workflow.go:538-552 @ v1.32.0
+        let mut view = commit.value;
+        view.conflict_token = commit
+            .public_conflict_token
+            .expect("creation establishes a deployment");
+        Ok(view)
     }
 
     /// Apply the deployment client's registration under the deployment CAS.
     /// Matching calls [`Self::ensure_poll_registered`] for the queue-wide check
-    /// and poll pacing. An exact repeat never advances the conflict token.
+    /// and poll pacing. New memberships advance only the CAS generation.
     pub async fn register_polled_deployment(
         &self,
         cmd: RegisterPolledDeployment,
@@ -1783,7 +1790,7 @@ impl DeploymentRegistry {
                 return Ok(());
             };
 
-            validate_supplied_conflict_token(cmd.conflict_token, record.conflict_token)?;
+            validate_supplied_conflict_token(cmd.conflict_token, record.public_conflict_token())?;
             if !record.versions.is_empty() {
                 return Err(RegistryError::FailedPrecondition(
                     "worker deployment has versions".to_string(),
@@ -2020,7 +2027,7 @@ impl DeploymentRegistry {
             let Some(record) = loaded else {
                 return Ok(RegistryMutation::Unchanged(()));
             };
-            validate_supplied_conflict_token(cmd.conflict_token, record.conflict_token)?;
+            validate_supplied_conflict_token(cmd.conflict_token, record.public_conflict_token())?;
             let Some(version_record) = record.versions.get(&version.build_id) else {
                 return Ok(RegistryMutation::Unchanged(()));
             };
@@ -2205,8 +2212,12 @@ impl DeploymentRegistry {
                         previous,
                     )));
                 }
-                validate_supplied_conflict_token(cmd.conflict_token, record.conflict_token)?;
+                validate_supplied_conflict_token(
+                    cmd.conflict_token,
+                    record.public_conflict_token(),
+                )?;
                 let mut next = record.clone();
+                next.public_conflict_token = None;
                 next.manager_identity.clone_from(&new_manager_identity);
                 next.last_modifier_identity.clone_from(&cmd.identity);
                 let view = deployment_view(&next);
@@ -2216,7 +2227,7 @@ impl DeploymentRegistry {
 
         let (mut deployment, previous_manager_identity) = commit.value;
         deployment.conflict_token = commit
-            .conflict_token
+            .public_conflict_token
             .expect("manager update requires an existing deployment");
         Ok(SetManagerOutcome {
             conflict_token: deployment.conflict_token,
@@ -2603,12 +2614,12 @@ impl DeploymentRegistry {
     /// current time): it returns either [`RegistryMutation::Unchanged`] (no write,
     /// e.g. an idempotent replay or a missing-target no-op) or
     /// [`RegistryMutation::Put`] with the next record. The commit is conditioned on the
-    /// conflict token observed at load time, so two correctness guarantees fall out:
+    /// repository generation observed at load time, so two correctness guarantees fall out:
     ///
     /// - **No mutation on rejection.** If `validate` returns `Err`, the loop returns
     ///   immediately without ever calling `put_deployment`; a rejected request cannot
     ///   leave a partial write.
-    /// - **No lost update.** If another writer advanced the token between load and
+    /// - **No lost update.** If another writer advanced the generation between load and
     ///   commit, the CAS reports `Conflict`/`NotFound`/`AlreadyExists` and the loop
     ///   reloads and re-runs `validate` against the new snapshot, bounded by
     ///   `MAX_CAS_ATTEMPTS` (then `ResourceExhausted`).
@@ -2633,6 +2644,15 @@ impl DeploymentRegistry {
                 .await
                 .map_err(RegistryError::from_storage_error)?;
             let expected = loaded.as_ref().map(|record| record.conflict_token);
+            // Freeze the observed public value before a version-only write can
+            // advance the generation, including the first write to a legacy record.
+            // A manager change clears it to use the winning write's generation.
+            // service/worker/workerdeployment/workflow.go:666-693,718-741,1209-1217,1291-1299 @ v1.32.0
+            if let Some(record) = &mut loaded {
+                record
+                    .public_conflict_token
+                    .get_or_insert(record.conflict_token);
+            }
             let now = self.now();
 
             // Capture the old memberships before a registration or eviction
@@ -2642,16 +2662,21 @@ impl DeploymentRegistry {
                 RegistryMutation::Unchanged(value) => {
                     return Ok(RegistryCommit {
                         conflict_token: expected,
+                        public_conflict_token: loaded
+                            .as_ref()
+                            .map(StoredWorkerDeployment::public_conflict_token),
                         value,
                     });
                 }
                 RegistryMutation::Put(record, value) => {
+                    let public = record.public_conflict_token;
                     match self.put_deployment(record, expected).await? {
                         DeploymentCasResult::Applied { token } => {
                             self.invalidate_routing(key.namespace_id);
                             report_seeded_routes(key, seeded);
                             return Ok(RegistryCommit {
                                 conflict_token: Some(token),
+                                public_conflict_token: public.or(Some(token)),
                                 value,
                             });
                         }
@@ -2730,7 +2755,7 @@ impl DeploymentRegistry {
             if !changed && next.last_modifier_identity == identity {
                 return Ok((deployment_view(&next), previous));
             }
-            validate_supplied_conflict_token(supplied_token, expected)?;
+            validate_supplied_conflict_token(supplied_token, next.public_conflict_token())?;
             // A caller who is not the manager still sees an invalid target.
             // Authorization precedes any version creation, eviction or queue check.
             // service/worker/workerdeployment/workflow.go:796-823,869-875,1305-1319,1371-1376
@@ -2766,8 +2791,15 @@ impl DeploymentRegistry {
             };
             let result = match checked {
                 Err(error) if missing.is_none() => return Err(error),
-                Err(error) => Err(error),
+                Err(error) => {
+                    // Only the new version survives a failed routing check.
+                    next.public_conflict_token.get_or_insert(expected);
+                    Err(error)
+                }
                 Ok(()) => {
+                    // The winning generation becomes public even if only the
+                    // modifier changed. No generation is predicted before CAS.
+                    next.public_conflict_token = None;
                     identity.clone_into(&mut next.last_modifier_identity);
                     if changed {
                         apply(&mut next, now);
@@ -2812,16 +2844,19 @@ impl fmt::Debug for DeploymentRegistry {
 /// Result of a successful registry CAS helper call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegistryCommit<T> {
+    /// Generation covering this observation, including version-only writes.
     pub conflict_token: Option<ConflictToken>,
+    /// Token to return to callers, absent only for a missing deployment.
+    pub public_conflict_token: Option<ConflictToken>,
+    /// Result of the validation that won the race.
     pub value: T,
 }
 
 /// Pure validation output consumed by the registry CAS helper.
 ///
-/// `Unchanged` commits no write and returns the loaded token (idempotent replays,
-/// missing-target delete no-ops); `Put` carries the next record to commit under CAS.
-/// Keeping this distinct from "always write the record back" is what lets idempotent
-/// and no-op paths avoid bumping the conflict token.
+/// `Unchanged` leaves both tokens intact. For an existing deployment,
+/// `Put` preserves the public token carried by the loaded record unless
+/// the caller clears it to publish the new generation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RegistryMutation<T> {
     Unchanged(T),
@@ -3199,7 +3234,7 @@ pub fn deployment_view(record: &StoredWorkerDeployment) -> DeploymentView {
                 summary
             })
             .collect(),
-        conflict_token: record.conflict_token,
+        conflict_token: record.public_conflict_token(),
     }
 }
 
@@ -3792,7 +3827,7 @@ fn delivered_route(config: &StoredRoutingConfig) -> StoredQueueRouting {
     }
 }
 
-// Registration and routing read the same token. If registration wins, the
+// Registration and routing read the same CAS generation. If registration wins, the
 // retried change sees its membership. If routing wins, registration delivers
 // the winning config. There are no delayed writers, so the two senders of one
 // change can only overwrite each other with identical data.
@@ -3904,8 +3939,8 @@ fn report_seeded_routes(key: &DeploymentKey, seeded: Option<usize>) {
 }
 
 /// Select independently from the deliveries to this queue name and type.
-/// No membership means no Describe view. A member without a delivery uses
-/// implicit unversioned routing with revision zero.
+/// Either a delivery or membership gives Describe a view. A member without
+/// a delivery uses implicit unversioned routing with revision zero.
 /// common/worker_versioning/worker_versioning.go:401-419,899-934,1013-1048 @ v1.32.0
 pub(crate) fn queue_routing(
     deployments: &[StoredWorkerDeployment],
@@ -3937,9 +3972,7 @@ pub(crate) fn queue_routing(
         };
         // Revisions belong to a deployment. A combined answer has no
         // aggregate revision, so dispatch must use the selected side's.
-        let sole = answer.is_none();
         let config = answer.get_or_insert_with(StoredRoutingConfig::default);
-        config.revision_number = if sole { route.revision_number } else { 0 };
         let version = |build: &BuildId| WorkerDeploymentVersionKey {
             deployment_name: deployment.name.clone(),
             build_id: build.clone(),
@@ -4171,6 +4204,7 @@ fn auto_created_deployment(
         routing_config_update_state: RoutingConfigUpdateState::Completed,
         versions: BTreeMap::new(),
         conflict_token: ConflictToken::default(),
+        public_conflict_token: None,
         create_request_ids: BTreeSet::from([format!(
             "{AUTO_CREATE_REQUEST_ID_PREFIX}{}",
             deployment_name.0
@@ -4225,9 +4259,9 @@ fn validate_supplied_conflict_token(
     supplied: Option<ConflictToken>,
     current: ConflictToken,
 ) -> Result<(), RegistryError> {
-    // A nil/absent supplied token bypasses the check (unconditional write); only a
-    // non-nil token that disagrees with the stored generation is a stale write. Matches
-    // the `args.ConflictToken != nil` guards in v1.31.0's validateStateBeforeAccepting*.
+    // Exact repeats have already returned. An omitted token leaves only
+    // the repository generation to fence concurrent writers.
+    // service/worker/workerdeployment/workflow.go:796-804,1250-1256,1305-1310 @ v1.32.0
     if supplied.is_some_and(|token| token != current) {
         Err(RegistryError::FailedPrecondition(
             "conflict token mismatch".to_string(),
@@ -5333,6 +5367,7 @@ mod tests {
                 routing_config_update_state: RoutingConfigUpdateState::Completed,
                 versions: BTreeMap::new(),
                 conflict_token: ConflictToken::default(),
+                public_conflict_token: None,
                 create_request_ids: BTreeSet::new(),
             };
             let expected_eviction_index = eligibility
@@ -6764,7 +6799,7 @@ mod tests {
                     1 => CasTokenMode::Current,
                     _ => CasTokenMode::Stale,
                 };
-                let token = cas_token(token_mode, before.conflict_token);
+                let token = cas_token(token_mode, before.public_conflict_token());
                 let mutation = match mutation_index {
                     0 => CasMutationKind::SetCurrent,
                     1 => CasMutationKind::SetRamping,
@@ -6815,7 +6850,7 @@ mod tests {
                     let result_token = result_token.map_err(|error| {
                         TestCaseError::fail(format!("CAS mutation failed: {error:?}"))
                     })?;
-                    prop_assert_ne!(result_token, before.conflict_token);
+                    prop_assert_ne!(result_token, before.public_conflict_token());
                     let after = store.load_deployment(&key).await.unwrap().unwrap();
                     prop_assert_ne!(after, before);
                 }

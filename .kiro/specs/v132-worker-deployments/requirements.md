@@ -834,7 +834,7 @@ so that traffic and pinned workflow notifications agree.
    (`service/worker/workerdeployment/version_workflow.go:588-640,1200-1212`
    and `service/matching/matching_engine.go:3857-3894 @ v1.32.0`).
 6. WHEN a registration or change delivers routing, THE registry SHALL commit
-   the deliveries and the change under the same conflict token. A workflow
+   the deliveries and the change under the same registry generation. A workflow
    task uses only the registry read it already needs.
 7. IF the deployment document has no queue records, THEN THE runtime SHALL
    preserve the routing answers implied by its versions and target revisions
@@ -932,3 +932,41 @@ so that traffic and pinned workflow notifications agree.
     `service/frontend/workflow_handler.go:3398-3404`,
     `common/nexus/failure.go:415-422` and
     `common/nexus/nexusrpc/server.go:158-159 @ v1.32.0`).
+
+### Requirement 17: Worker Deployment conflict tokens
+
+**User Story:** As an operator, I want a token from Describe to stay valid
+while workers register so I can change routing without racing their polls.
+
+#### Acceptance Criteria
+
+1. WHEN a deployment starts, THE registry SHALL give it a nonempty public
+   token. WHEN Create sees the same request ID or Describe reads the
+   deployment, THE service SHALL return its current token
+   (`service/worker/workerdeployment/workflow.go:281-295,538-552` and
+   `service/worker/workerdeployment/client.go:635,1287-1292 @ v1.32.0`).
+2. WHEN a successful current, ramp or manager update changes its target,
+   ramp percentage or last modifier, THE registry SHALL replace and return
+   the public token. For example, a second operator setting the same
+   current build changes the token even when the routing revision stays put
+   (`service/worker/workerdeployment/workflow.go:895-897,964-976,1291-1300,1410-1412,1531-1542 @ v1.32.0`).
+3. WHEN a setter repeats the target, applicable percentage and last
+   modifier, THE service SHALL return the existing token before checking
+   the supplied bytes. IF a different request supplies nonempty bytes
+   unequal to the token, THEN THE service SHALL return `FAILED_PRECONDITION`
+   with `conflict token mismatch`. WHEN the supplied token is empty,
+   THE service SHALL skip the comparison
+   (`service/worker/workerdeployment/workflow.go:796-804,1250-1256,1305-1310`
+   and `service/worker/workerdeployment/client.go:309-322,406-410,905-915,1022-1035 @ v1.32.0`).
+4. WHEN versions or queues register, versions are removed, metadata,
+   compute or drainage changes, or routing propagates, THE registry SHALL
+   preserve an existing deployment's public token. For example, Describe,
+   a poll on a new queue and SetCurrent with the described token succeed
+   in that order
+   (`service/worker/workerdeployment/workflow.go:188-238,650-693,718-757,1209-1217`
+   and `service/worker/workerdeployment/version_workflow.go:395-433,471-474,774-794,1200-1212,1345-1368 @ v1.32.0`).
+5. WHEN two writes use the same registry generation, THE repository SHALL
+   accept at most one, even if both preserve the public token.
+6. IF a record has no separate public token, THEN THE registry SHALL
+   return and accept that record's generation. A version-only write SHALL
+   preserve that value across restart.

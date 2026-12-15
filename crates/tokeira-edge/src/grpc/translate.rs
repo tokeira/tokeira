@@ -3396,13 +3396,10 @@ fn conflict_token_from_proto(
     if value.is_empty() {
         return Ok(None);
     }
-    // v1.31.0 treats the conflict token as opaque bytes compared with
-    // `bytes.Equal` (`workflow.go:756/1181/1235 @ v1.31.0`): a token of any shape
-    // that does not equal the stored one is a mismatch, not a malformed request.
-    // Tokeira stores an 8-byte generation token; a supplied token that is not
-    // exactly 8 bytes can never equal it, so we map it to a sentinel that will
-    // never match a real generation rather than rejecting the request — letting
-    // the registry surface "conflict token mismatch".
+    // Temporal compares opaque bytes only after ruling out an exact repeat.
+    // An unfamiliar length must reach that check. No signed DSQL generation
+    // can produce the sentinel, so it always mismatches a real public token.
+    // service/worker/workerdeployment/workflow.go:796-804,1250-1256,1305-1310 @ v1.32.0
     match <[u8; tokeira_storage::CONFLICT_TOKEN_BYTES]>::try_from(value.as_slice()) {
         Ok(bytes) => Ok(Some(ConflictToken(bytes))),
         Err(_) => Ok(Some(ConflictToken::from_generation(u64::MAX))),

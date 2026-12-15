@@ -1886,7 +1886,8 @@ async fn demoted_current_and_displaced_ramp_deliver_to_their_own_queues() {
         .await
         .unwrap();
     let old = answer(&registry, ns, "old").await;
-    assert_eq!(old.revision_number, 5);
+    assert_eq!(old.revision_number, 0);
+    assert_eq!(old.ramping_version_revision_number, 0);
     assert_eq!(old.ramping_version, None);
     assert_eq!(old.ramping_version_percentage, 0.0);
     registry

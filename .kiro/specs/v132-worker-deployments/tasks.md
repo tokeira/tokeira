@@ -281,6 +281,20 @@ built with `--features conformance`.
       the original build and a completion that misses the target
       (`service/history/workflow/workflow_task_state_machine.go:1341-1355,1391-1405 @ v1.32.0`).
     - _Requirements: 2.14_
+  - [x] 4.6b Keep the public deployment token across version writes
+    - DONE. The deployment suffix and snapshot section preserve the token
+      across writes and restarts. The registry checks the public value
+      and retries concurrent registrations against the write generation.
+    - _Requirements: 17.1–17.6_
+  - [x] 4.6c Property test for public conflict tokens (Property 13)
+    - DONE. Vary the setter, queues and percentage. Check exact repeats,
+      rejected writes, modifier changes and values returned by the service.
+    - _Requirements: 17.1–17.4_
+  - [x] 4.6d Verify transition completion and workflow root routing
+    - DONE. Compare a completion on the new build with history replay,
+      keep revisions per selected target, test the four root permits
+      and document the start delay during a refresh.
+    - _Requirements: 2.14, 16.4, 16.14, 16.17_
   - [ ] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
     and `TestWorkerDeploymentSuite` clean or classified three times; Ledger rows
@@ -365,7 +379,8 @@ built with `--features conformance`.
   "3.6": ["3.2"], "3.7": ["3.6"], "3.8": ["3.7"], "3.9": ["3.7"], "3.10": ["3.9"],
   "4.1": [], "4.2": [], "4.3": ["3.2"], "4.4": ["3.7"], "4.5": ["4.4"],
   "4.6": ["4.3"], "4.6a": ["1.6f", "4.4"],
-  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6a"],
+  "4.6b": ["1.6e"], "4.6c": ["4.6b"], "4.6d": ["4.6a"],
+  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6c", "4.6d"],
   "5.1": [], "5.2": ["5.1"], "5.3": [], "5.4": ["5.2", "5.3"], "5.5": ["5.4"],
   "5.6": ["5.2"], "5.7": ["5.4", "5.5", "5.6"], "5.8": ["5.4"],
   "5.9": ["4.7", "5.7", "5.8"]
@@ -378,7 +393,7 @@ built with `--features conformance`.
   completion transitions. It uses the existing activity stamp. The two override
   forms, the optional child override, the two lineage revisions and the start
   request field follow the design. No transition kind is added.
-- Stored data follows design § Data models. Section 13 holds notification revisions. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. There is no DDL.
+- Stored data follows design § Data models. Section 13 holds notification revisions. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
 - The release note states the runs a rollback can no longer read (design § Data models).
 - Group 5 touches no kernel code and no history: the provider check result is advisory
   controller state (design § Compute status).

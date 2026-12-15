@@ -933,10 +933,23 @@ pub struct StoredWorkerDeployment {
     pub routing_config_update_state: RoutingConfigUpdateState,
     /// Versions keyed by build id so one CAS write covers routing and version state.
     pub versions: BTreeMap<BuildId, StoredVersion>,
-    /// Current optimistic-concurrency token.
+    /// Repository generation for CAS and version reactivation. Every write advances it.
     pub conflict_token: ConflictToken,
+    /// Generation of the last deployment configuration change, when distinct
+    /// from the repository generation. The codec and snapshot extension keep
+    /// this outside the positional record so earlier records use their own token.
+    #[serde(skip)]
+    pub public_conflict_token: Option<ConflictToken>,
     /// Create-deployment request ids accepted for this deployment.
     pub create_request_ids: BTreeSet<String>,
+}
+
+impl StoredWorkerDeployment {
+    /// Token for deployment clients. Creation and configuration changes use
+    /// the generation assigned at commit, as do records without an extension.
+    pub fn public_conflict_token(&self) -> ConflictToken {
+        self.public_conflict_token.unwrap_or(self.conflict_token)
+    }
 }
 
 #[async_trait]

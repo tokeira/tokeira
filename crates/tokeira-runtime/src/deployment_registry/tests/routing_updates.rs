@@ -9,6 +9,149 @@ fn poll(ns: NamespaceId, build: &str) -> RegisterPolledDeployment {
 }
 
 #[tokio::test]
+async fn described_token_survives_version_and_queue_registration() {
+    let (registry, store) = registry_with_store();
+    let ns = NamespaceId::new();
+    let key = deployment_key(ns, "d");
+    let create = create_cmd(ns, "d", "request");
+    let created = registry.create_deployment(create.clone()).await.unwrap();
+    let described = registry.describe_deployment(key.clone()).await.unwrap();
+    let token = described.conflict_token;
+    assert_eq!(token, created.conflict_token);
+    for queue in ["q", "another"] {
+        let mut request = poll(ns, "C");
+        request.task_queue = queue.into();
+        registry.register_polled_deployment(request).await.unwrap();
+        assert_eq!(
+            registry
+                .describe_deployment(key.clone())
+                .await
+                .unwrap()
+                .conflict_token,
+            token
+        );
+    }
+    assert_ne!(
+        store
+            .load_deployment(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .conflict_token,
+        token
+    );
+    assert_eq!(
+        registry
+            .create_deployment(create)
+            .await
+            .unwrap()
+            .conflict_token,
+        token
+    );
+    let result = registry
+        .set_current_version(set_current_cmd(ns, "d", Some("C"), Some(token)))
+        .await
+        .unwrap();
+    assert_ne!(result.conflict_token, token);
+    assert_eq!(
+        registry
+            .describe_deployment(key)
+            .await
+            .unwrap()
+            .conflict_token,
+        result.conflict_token
+    );
+}
+
+#[tokio::test]
+async fn a_record_without_a_separate_token_accepts_its_generation_after_an_older_rewrite() {
+    let (registry, store) = registry_with_store();
+    let ns = NamespaceId::new();
+    let key = deployment_key(ns, "d");
+    let created = registry
+        .create_deployment(create_cmd(ns, "d", "request"))
+        .await
+        .unwrap();
+    registry
+        .register_polled_deployment(poll(ns, "C"))
+        .await
+        .unwrap();
+    let mut record = store.load_deployment(&key).await.unwrap().unwrap();
+    assert_eq!(
+        record.public_conflict_token.take(),
+        Some(created.conflict_token)
+    );
+    let expected = record.conflict_token;
+    let DeploymentCasResult::Applied { token } =
+        store.put_deployment(record, Some(expected)).await.unwrap()
+    else {
+        panic!("the earlier writer has the current generation");
+    };
+    let described = registry.describe_deployment(key).await.unwrap();
+    assert_eq!(described.conflict_token, token);
+    let mut current = set_current_cmd(ns, "d", Some("C"), Some(created.conflict_token));
+    assert_eq!(
+        registry
+            .set_current_version(current.clone())
+            .await
+            .unwrap_err(),
+        RegistryError::FailedPrecondition("conflict token mismatch".into())
+    );
+    current.conflict_token = Some(described.conflict_token);
+    registry.set_current_version(current).await.unwrap();
+}
+
+#[tokio::test]
+async fn registration_drainage_and_deletion_preserve_the_token_until_recreation() {
+    let (registry, _) = registry_with_store();
+    let ns = NamespaceId::new();
+    let key = deployment_key(ns, "d");
+    let create = create_cmd(ns, "d", "request");
+    let token = registry
+        .create_deployment(create.clone())
+        .await
+        .unwrap()
+        .conflict_token;
+    registry
+        .register_polled_deployment(poll(ns, "C"))
+        .await
+        .unwrap();
+    registry
+        .apply_version_drainage(
+            ns,
+            key.deployment_name.clone(),
+            BuildId("C".into()),
+            VersionDrainageStatus::Drained,
+        )
+        .await
+        .unwrap();
+    registry
+        .delete_version(delete_version_cmd_with_auth(
+            ns,
+            "d",
+            Some("C"),
+            Some(token),
+            "operator-b",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        registry
+            .describe_deployment(key)
+            .await
+            .unwrap()
+            .conflict_token,
+        token
+    );
+    registry
+        .delete_deployment(delete_cmd(ns, "d", Some(token)))
+        .await
+        .unwrap();
+    let recreated = registry.create_deployment(create).await.unwrap();
+    assert_ne!(recreated.conflict_token, token);
+}
+
+#[tokio::test]
 async fn anonymous_delete_records_its_request_uuid_and_breaks_a_routing_repeat() {
     let (registry, store) = registry_with_store();
     let registry = registry.with_identity_source(Arc::new(SeededIdentities::new(7)));
@@ -41,6 +184,7 @@ async fn anonymous_delete_records_its_request_uuid_and_breaks_a_routing_repeat()
         .unwrap();
     let record = store.load_deployment(&key).await.unwrap().unwrap();
     assert!(!record.versions.contains_key(&BuildId("old".into())));
+    assert_eq!(record.public_conflict_token(), promoted.conflict_token);
     assert_eq!(
         record.last_modifier_identity,
         expected.next_uuid().to_string()
@@ -291,6 +435,10 @@ async fn failed_queue_checks_keep_the_new_version_without_routing_to_it() {
         assert_eq!(after.last_modifier_identity, before.last_modifier_identity);
         assert_eq!(after.versions.len(), 2);
         assert_eq!(
+            after.public_conflict_token(),
+            before.public_conflict_token()
+        );
+        assert_eq!(
             after.versions[&BuildId("C".into())],
             before.versions[&BuildId("C".into())]
         );
@@ -399,6 +547,38 @@ fn racing_registries() -> (
     let contender = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
     let winner = registry_for_store_at(store.inner.clone(), contender.now());
     (contender, winner, store)
+}
+
+#[tokio::test]
+async fn concurrent_registrations_retry_on_generation_even_with_the_same_public_token() {
+    let (contender, winner, store) = racing_registries();
+    let ns = NamespaceId::new();
+    let created = winner
+        .create_deployment(create_cmd(ns, "d", "request"))
+        .await
+        .unwrap();
+    let (result, ()) = tokio::join!(contender.register_polled_deployment(poll(ns, "C")), async {
+        store.captured.notified().await;
+        winner
+            .register_polled_deployment(poll(ns, "R"))
+            .await
+            .unwrap();
+        store.resume.notify_one();
+    });
+    result.unwrap();
+    assert_eq!(store.writes.load(Ordering::Relaxed), 2);
+    let record = store
+        .inner
+        .load_deployment(&deployment_key(ns, "d"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.versions.len(), 2);
+    assert_eq!(
+        record.conflict_token.generation(),
+        created.conflict_token.generation() + 2
+    );
+    assert_eq!(record.public_conflict_token(), created.conflict_token);
 }
 
 #[tokio::test]
@@ -894,6 +1074,70 @@ async fn replacing_current_or_ramp_commits_drainage_in_the_routing_write() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
+
+    // Feature: v132-worker-deployments, Property 13: public conflict tokens
+    // Only a change of configuration or its modifier invalidates a client's token.
+    #[test]
+    fn only_configuration_changes_replace_the_public_token(
+        setter in 0u8..3,
+        queues in 1usize..6,
+        percentage in 1u8..100,
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (registry, store) = registry_with_store();
+            let ns = NamespaceId::new();
+            let key = deployment_key(ns, "d");
+            let create = create_cmd(ns, "d", "request");
+            let mut token = registry.create_deployment(create.clone()).await.unwrap().conflict_token;
+            let set = async |identity: &str, token, percentage| {
+                match setter {
+                    0 => {
+                        let mut cmd = set_current_cmd(ns, "d", Some("C"), Some(token));
+                        cmd.identity = identity.into();
+                        registry.set_current_version(cmd).await.map(|r| r.conflict_token)
+                    }
+                    1 => {
+                        let mut cmd = set_ramping_cmd(ns, "d", Some("C"), percentage, Some(token));
+                        cmd.identity = identity.into();
+                        registry.set_ramping_version(cmd).await.map(|r| r.conflict_token)
+                    }
+                    _ => registry.set_manager(set_manager_cmd(ns, "d",
+                        Some(NewManagerIdentity::ManagerIdentity("owner".into())),
+                        Some(token), identity)).await.map(|r| r.conflict_token),
+                }
+            };
+            let mut changes = vec![("operator-a", percentage), ("operator-b", percentage)];
+            if setter == 1 {
+                changes.push(("operator-b", percentage + 1));
+            }
+            for (step, (identity, percentage)) in changes.into_iter().enumerate() {
+                let percentage = f32::from(percentage);
+                for i in 0..queues {
+                    let mut request = poll(ns, "C");
+                    request.task_queue = format!("q-{step}-{i}");
+                    registry.register_polled_deployment(request).await.unwrap();
+                }
+                let mut metadata = metadata_cmd(ns, "d", Some("C"), "");
+                metadata.upsert_entries.insert("label".into(), metadata_payload(step as u8));
+                registry.update_version_metadata(metadata).await.unwrap();
+                prop_assert_eq!(registry.describe_deployment(key.clone()).await.unwrap().conflict_token, token);
+                let old = token;
+                token = set(identity, old, percentage).await.unwrap();
+                prop_assert_ne!(token, old);
+                let mut extra = poll(ns, "C");
+                extra.task_queue = format!("after-{step}");
+                registry.register_polled_deployment(extra).await.unwrap();
+                let before = store.load_deployment(&key).await.unwrap().unwrap();
+                prop_assert_ne!(before.conflict_token, token);
+                prop_assert_eq!(set(identity, old, percentage).await, Ok(token));
+                prop_assert_eq!(set("other", old, percentage).await,
+                    Err(RegistryError::FailedPrecondition("conflict token mismatch".into())));
+                prop_assert_eq!(registry.create_deployment(create.clone()).await.unwrap().conflict_token, token);
+                prop_assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), before);
+            }
+            Ok(())
+        })?;
+    }
 
     // Feature: v132-worker-deployments, Property 8: registry answers without per-version processes
     // Every page lists each live name once and Describe contains exactly its surviving builds.

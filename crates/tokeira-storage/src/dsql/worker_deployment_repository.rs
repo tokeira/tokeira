@@ -395,6 +395,7 @@ mod tests {
             routing_config_update_state: Default::default(),
             versions: BTreeMap::new(),
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::from([format!("create-{name}")]),
         }
     }
@@ -432,6 +433,8 @@ mod tests {
     fn queue_routing_default_membership_limit_fits_one_dsql_value() {
         let mut record = sample_deployment(NamespaceId::new(), "orders");
         record.routing_config.revision_number = 100;
+        record.conflict_token = ConflictToken::from_generation(101);
+        record.public_conflict_token = Some(ConflictToken::from_generation(100));
         // Maximum cardinality under the registry defaults, disjoint families
         // on each build, three types per family and a distinct delivery per build.
         for i in 0..100 {
@@ -474,9 +477,9 @@ mod tests {
                 bytes.len(),
                 crate::write_budget::DSQL_MAX_VALUE_BYTES - bytes.len()
             ),
-            (1_002_382, 1_040_524, 8_052)
+            (1_002_382, 1_040_533, 8_043)
         );
-        record.last_modifier_identity.push_str(&"x".repeat(8_051));
+        record.last_modifier_identity.push_str(&"x".repeat(8_042));
         assert_eq!(
             codec::encode_worker_deployment(&record).unwrap().len(),
             crate::write_budget::DSQL_MAX_VALUE_BYTES
@@ -593,8 +596,67 @@ mod tests {
         let error = codec::decode_worker_deployment(&bytes[..bytes.len() - 1]).unwrap_err();
         assert!(error.to_string().contains("orders"));
         let mut future = legacy.clone();
-        future.extend([crate::api::QUEUE_ROUTING_VERSION + 1, 0xff]);
+        future.extend([u8::MAX, 0xff]);
         assert_eq!(codec::decode_worker_deployment(&future).unwrap(), old_view);
+    }
+
+    #[test]
+    fn deployment_token_reads_legacy_records_and_survives_a_routing_round_trip() {
+        let mut record = sample_deployment(NamespaceId::new(), "orders");
+        record.conflict_token = ConflictToken::from_generation(7);
+        for routes in [false, true] {
+            if routes {
+                let mut version = member("C");
+                let queue = crate::VersionTaskQueue {
+                    name: "shipping".into(),
+                    task_queue_type: crate::DeploymentTaskQueueType::Activity,
+                };
+                version.polled_task_queues.insert(queue.clone());
+                record.versions.insert(version.build_id.clone(), version);
+                record
+                    .queue_routing
+                    .insert(queue, crate::StoredQueueRouting::default());
+            }
+            let legacy = postcard::to_allocvec(&record).unwrap();
+            let old = if routes {
+                postcard::to_allocvec(&(
+                    &record,
+                    1_u8,
+                    crate::api::QueueRoutingTable::pack(&record).unwrap(),
+                ))
+                .unwrap()
+            } else {
+                legacy.clone()
+            };
+            let loaded = codec::decode_worker_deployment(&old).unwrap();
+            assert_eq!(loaded.public_conflict_token(), record.conflict_token);
+            assert_eq!(loaded, record);
+            let mut updated = loaded;
+            updated.public_conflict_token = Some(record.conflict_token);
+            updated.conflict_token = ConflictToken::from_generation(8);
+            let bytes = codec::encode_worker_deployment(&updated).unwrap();
+            assert_eq!(codec::decode_worker_deployment(&bytes).unwrap(), updated);
+            let (mut earlier, suffix) =
+                postcard::take_from_bytes::<StoredWorkerDeployment>(&bytes).unwrap();
+            assert_eq!(suffix[0], 2);
+            assert_eq!(earlier.public_conflict_token(), updated.conflict_token);
+            earlier.conflict_token = ConflictToken::from_generation(9);
+            let rewritten = postcard::to_allocvec(&earlier).unwrap();
+            assert_eq!(
+                codec::decode_worker_deployment(&rewritten)
+                    .unwrap()
+                    .public_conflict_token(),
+                earlier.conflict_token
+            );
+            for end in [legacy.len() + 1, bytes.len() - 1] {
+                assert!(
+                    codec::decode_worker_deployment(&bytes[..end])
+                        .unwrap_err()
+                        .to_string()
+                        .contains("orders")
+                );
+            }
+        }
     }
 
     fn test_pool_config() -> DsqlPoolConfig {

@@ -62,6 +62,7 @@ fn deployment() -> StoredWorkerDeployment {
         routing_config_update_state: RoutingConfigUpdateState::default(),
         versions: BTreeMap::new(),
         conflict_token: ConflictToken::default(),
+        public_conflict_token: None,
         create_request_ids: BTreeSet::from(["create".into()]),
     }
 }

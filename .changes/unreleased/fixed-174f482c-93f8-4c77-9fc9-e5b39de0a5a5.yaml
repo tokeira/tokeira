@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker polls and version updates preserve deployment conflict tokens. Older writers can drop the token and queue routes on rewrite, causing a mismatch until the next Describe.
+time: 2026-12-15T20:10:08+00:00
+custom:
+    Slice: 174f482c-93f8-4c77-9fc9-e5b39de0a5a5

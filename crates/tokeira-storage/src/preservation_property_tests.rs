@@ -732,6 +732,7 @@ mod tests {
             routing_config_update_state,
             versions,
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::from([format!("create-deployment-{case_index}")]),
         }
     }

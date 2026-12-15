@@ -567,6 +567,7 @@ mod tests {
             routing_config_update_state: RoutingConfigUpdateState::Completed,
             versions: BTreeMap::from([(version.build_id.clone(), version)]),
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::new(),
         }
     }

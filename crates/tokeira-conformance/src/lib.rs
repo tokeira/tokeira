@@ -335,7 +335,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     // Deployment tests also vary version and task queue limits, shorten poller
     // history and speed up drainage checks. These overrides let the registry
     // exercise admission, eviction and drainage with production defaults intact.
-    // tests/versioning_3_test.go:75-77 and
+    // tests/versioning_3_test.go:75-77,4538-4542 and
     // tests/worker_deployment_test.go:53-55,286-290,1785-1786 @ v1.32.0
     KeySpec {
         key: "matching.maxDeployments",
@@ -344,6 +344,11 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     KeySpec {
         key: "matching.maxVersionsInDeployment",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "matching.maxVersionsInTaskQueue",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
@@ -796,6 +801,7 @@ mod tests {
     const WORKER_DEPLOYMENT_KEYS: &[(&str, ValueType)] = &[
         ("matching.maxDeployments", ValueType::Int),
         ("matching.maxVersionsInDeployment", ValueType::Int),
+        ("matching.maxVersionsInTaskQueue", ValueType::Int),
         ("matching.maxTaskQueuesInDeploymentVersion", ValueType::Int),
         ("matching.PollerHistoryTTL", ValueType::Duration),
         (

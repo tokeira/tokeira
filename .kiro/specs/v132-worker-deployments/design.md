@@ -322,15 +322,45 @@ to evict a version. At 201 it refuses a new member. An existing member can
 still poll (`common/dynamicconfig/constants.go:1528-1533`,
 `common/worker_versioning/worker_versioning.go:401-417,462-476` and
 `service/matching/physical_task_queue_manager.go:758-817 @ v1.32.0`).
+Only conformance builds read an override for `matching.maxVersionsInTaskQueue`.
+For example, with a limit of five, a sixth version can register and a
+seventh receives `RESOURCE_EXHAUSTED` with `limit = 5`
+(`tests/versioning_3_test.go:4538-4568,4575-4594 @ v1.32.0`).
+
+**Decision on read partitions.** Tokeira sends every poll for a root queue
+name to the same queue owner. The broker keeps that name. Registrations
+for one version and queue type therefore share one lock on that root.
+For example, three refused polls for `q` can finish after five, ten and
+fifteen seconds. A poll for `/_sys/q/1` has its own lock. Splitting the
+root lock would let several workers retry the same physical queue at once.
+Temporal spreads ordinary root polls across read partitions, four by
+default, and each partition has its own physical queue for that version
+(`client/matching/client.go:419,440-454`,
+`client/matching/loadbalancer.go:191-212,239-261`,
+`common/dynamicconfig/constants.go:1356-1360`,
+`common/dynamicconfig/shared_constants.go:9-11,48-51` and
+`service/matching/task_queue_partition_manager.go:749-757,848,2026-2037 @ v1.32.0`).
+
+Matching checks membership before waiting for the lock. The wait ends
+at the jittered poll deadline or one second before the caller's deadline,
+whichever comes first. For example, a queued poll with three seconds left
+receives `DEADLINE_EXCEEDED` after two seconds. Without a caller deadline
+matching still bounds the wait by the poll interval. The public frontend
+rejects a poll missing its deadline with `INVALID_ARGUMENT` before matching
+(`service/frontend/workflow_handler.go:1071-1077,1341-1347,6287-6289`,
+`common/util.go:126,644-647,663-676`, `common/contextutil/deadline.go:25-38`,
+`service/matching/matching_engine.go:3036-3050,3069` and
+`service/matching/physical_task_queue_manager.go:41,758-800 @ v1.32.0`).
 
 **Decision on cancellation during registration.** A refused poll holds its
 physical queue's registration lock for five seconds. Temporal sleeps for
 the full interval once the hold starts. Tokeira releases the lock if the
 request ends or the runtime shuts down, so a departed caller cannot delay
 a live poll or keep shutdown waiting. For example, a three-second RPC
-deadline ends the hold after three seconds. Other queues can register
-throughout (`service/matching/physical_task_queue_manager.go:52,771-786,802-838`
-and `service/matching/task_queue_partition_manager.go:749-757,2026-2037 @ v1.32.0`).
+deadline ends an immediate hold after three seconds. Shutdown cancels
+the lock wait and the hold. An existing member can still poll and a
+registration write in progress can finish
+(`service/matching/physical_task_queue_manager.go:52,758-786,802-838 @ v1.32.0`).
 
 **Decision for concurrent starts with the same name.** At capacity Tokeira
 checks the name again and always retries against a concurrent winner.

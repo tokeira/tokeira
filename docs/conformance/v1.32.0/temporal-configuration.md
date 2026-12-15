@@ -19,8 +19,8 @@ Counts below include dynamic settings and the separately audited static groups.
 |---|---:|
 | deployment policy | 13 |
 | pinned behavioral constant | 233 |
-| auto-tuned mechanical setting | 371 |
-| conformance-only override | 53 |
+| auto-tuned mechanical setting | 370 |
+| conformance-only override | 54 |
 | architecturally irrelevant or excluded | 25 |
 
 ## Changes from v1.31.0
@@ -646,7 +646,7 @@ These historical records are excluded from target counts. A wired override here 
 | `matching.maxTaskQueuesInDeployment` | namespace / `Int` | `1000` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1513` |
 | `matching.maxTaskQueuesInDeploymentVersion` | namespace / `Int` | `100` | conformance-only override — No production raw-key control; a typed conformance consult site exercises the supported behavior. | wired | `crates/tokeira-conformance` | `common/dynamicconfig/constants.go:1534` |
 | `matching.maxVersionsInDeployment` | namespace / `Int` | `100` | conformance-only override — No production raw-key control; a typed conformance consult site exercises the supported behavior. | wired | `crates/tokeira-conformance` | `common/dynamicconfig/constants.go:1523` |
-| `matching.maxVersionsInTaskQueue` | namespace / `Int` | `200` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1528` |
+| `matching.maxVersionsInTaskQueue` | namespace / `Int` | `200` | conformance-only override — No production raw-key control; a typed conformance consult site exercises the supported behavior. | wired | `crates/tokeira-conformance` | `common/dynamicconfig/constants.go:1528` |
 | `matching.maxWaitForPollerBeforeFwd` | task-queue / `Duration` | `200 * time.Millisecond` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1450` |
 | `matching.membershipUnloadDelay` | global / `Duration` | `500 * time.Millisecond` | auto-tuned mechanical setting — No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern. | none | `crates/tokeira-runtime` | `common/dynamicconfig/constants.go:1482` |
 | `matching.metadataUpdateOnAppendInterval` | task-queue / `Duration` | `5 * time.Second` | auto-tuned mechanical setting — No production raw-key control; DSQL transition and projection writes replace Cassandra LWT metadata throttling. | none | `crates/tokeira-storage` | `common/dynamicconfig/constants.go:1311` |

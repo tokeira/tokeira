@@ -1355,9 +1355,13 @@ pub trait WorkerDeploymentRuntimeApi: Send + Sync + 'static {
         req: SetManager,
     ) -> EdgeResult<DeploymentMutationOutcome<SetManagerOutcome>>;
 
-    /// Lazily register the deployment/version implied by a versioned worker poll.
-    /// A no-op for unversioned polls. Idempotent.
-    async fn register_polled_deployment(&self, req: RegisterPolledDeployment) -> EdgeResult<()>;
+    /// Register a versioned worker poll idempotently. Unversioned polls and
+    /// known members skip the lock. A waiter uses the poll's matching deadline.
+    async fn register_polled_deployment(
+        &self,
+        req: RegisterPolledDeployment,
+        poll_deadline: tokio::time::Instant,
+    ) -> EdgeResult<()>;
 
     /// Apply a `sync-drainage-status` signal addressed to a version entity
     /// workflow onto the registry. No-op for an absent deployment/version or a
@@ -3184,6 +3188,7 @@ impl WorkflowService {
                 {
                     register_poll_with_deadline(
                         worker_deployments.as_ref(),
+                        poll_deadline,
                         req.caller_deadline,
                         RegisterPolledDeployment {
                             namespace_id,
@@ -5848,6 +5853,7 @@ impl WorkflowService {
                 ) {
                     register_poll_with_deadline(
                         worker_deployments.as_ref(),
+                        poll_deadline,
                         req.caller_deadline,
                         RegisterPolledDeployment {
                             namespace_id: ctx.namespace_id()?,
@@ -8445,6 +8451,7 @@ impl WorkflowService {
                 ) {
                     register_poll_with_deadline(
                         worker_deployments.as_ref(),
+                        deadline,
                         req.caller_deadline,
                         RegisterPolledDeployment {
                             namespace_id: ctx.namespace_id()?,
@@ -11436,17 +11443,20 @@ struct PinnedReactivation {
     reactivation: VersionReactivation,
 }
 
-// Dropping the registration future releases its queue even when the caller
-// expires while waiting behind a refused poll. Use the RPC deadline here,
-// since the shorter broker wait reserves time for returning an empty poll.
-// service/matching/physical_task_queue_manager.go:771-786,823-838 @ v1.32.0
+// The lock wait shares matching's jittered, buffered deadline even without
+// an RPC deadline. Temporal sleeps through that cutoff on a refusal. Tokeira
+// releases the lock when the RPC itself ends so a departed caller cannot
+// delay the next worker.
+// service/matching/matching_engine.go:3036-3050,3069 and
+// service/matching/physical_task_queue_manager.go:771-786,809-817,823-838 @ v1.32.0
 async fn register_poll_with_deadline(
     deployments: &dyn WorkerDeploymentRuntimeApi,
-    deadline: Option<tokio::time::Instant>,
+    poll_deadline: tokio::time::Instant,
+    caller_deadline: Option<tokio::time::Instant>,
     request: RegisterPolledDeployment,
 ) -> EdgeResult<()> {
-    let registration = deployments.register_polled_deployment(request);
-    match deadline {
+    let registration = deployments.register_polled_deployment(request, poll_deadline);
+    match caller_deadline {
         None => registration.await,
         Some(deadline) => tokio::time::timeout_at(deadline, registration)
             .await

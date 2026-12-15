@@ -9,7 +9,10 @@ use std::{
 };
 
 use tokeira_storage::{BuildId, DeploymentKey, VersionTaskQueue};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::{
+    sync::Mutex as AsyncMutex,
+    time::{Instant, sleep, timeout_at},
+};
 
 use super::{
     DeploymentRegistry, RegisterPolledDeployment, RegistryError, RoutingSnapshot,
@@ -23,8 +26,25 @@ use super::{
 const MAX_VERSIONS_IN_TASK_QUEUE: usize = 200;
 const REGISTRATION_BACKOFF: Duration = Duration::from_secs(5);
 
-// Keep the partition in the lock key. Matching selects a physical queue
-// for the deployment and build before taking its registration lock.
+#[cfg(not(feature = "conformance"))]
+fn max_versions_in_task_queue() -> usize {
+    MAX_VERSIONS_IN_TASK_QUEUE
+}
+
+#[cfg(feature = "conformance")]
+fn max_versions_in_task_queue() -> usize {
+    crate::conformance::reads()
+        .get_i64("matching.maxVersionsInTaskQueue")
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(MAX_VERSIONS_IN_TASK_QUEUE)
+}
+
+// Temporal spreads root polls over read partitions before selecting the
+// versioned queue. Tokeira routes a name to one home and uses that same
+// name in the broker. Root polls therefore share one lock. Inventing extra
+// partitions here would allow concurrent retries against one physical queue.
+// An explicit /_sys/q/1 is a separate queue even though membership spans q.
+// client/matching/client.go:419,440-454, client/matching/loadbalancer.go:191-212,239-261 and
 // service/matching/task_queue_partition_manager.go:749-757,848,2026-2037 @ v1.32.0
 type PhysicalQueue = (DeploymentKey, BuildId, VersionTaskQueue);
 
@@ -78,29 +98,35 @@ impl Drop for Registration {
 }
 
 impl DeploymentRegistry {
-    /// Admit a versioned poll to matching, pacing refusals for that physical
-    /// queue. The caller owns the future so its deadline releases both a queued
-    /// waiter and an active hold. Runtime shutdown cancels both as well.
-    pub async fn ensure_poll_registered(
+    // Shutdown must release idle waiters and holds without rejecting a
+    // known member or interrupting a registration write already in flight.
+    async fn registration_wait<T>(
         &self,
-        cmd: RegisterPolledDeployment,
-    ) -> Result<(), RegistryError> {
-        if cmd.deployment_name.0.is_empty() || cmd.build_id.0.is_empty() {
-            return Ok(());
-        }
-        let registration = self.admit_poll(cmd);
+        wait: impl Future<Output = T>,
+    ) -> Result<T, RegistryError> {
         let Some(shutdown) = &self.shutdown else {
-            return registration.await;
+            return Ok(wait.await);
         };
         let cancel = shutdown.cancellation_token();
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(RegistryError::RegistrationCancelled),
-            result = registration => result,
+            result = wait => Ok(result),
         }
     }
 
-    async fn admit_poll(&self, cmd: RegisterPolledDeployment) -> Result<(), RegistryError> {
+    /// Admit an existing member immediately. A new member can wait for the
+    /// physical queue's lock until matching's poll deadline. A refusal holds
+    /// the lock for five seconds unless the caller drops the future or the
+    /// runtime shuts down.
+    pub async fn ensure_poll_registered(
+        &self,
+        cmd: RegisterPolledDeployment,
+        poll_deadline: Instant,
+    ) -> Result<(), RegistryError> {
+        if cmd.deployment_name.0.is_empty() || cmd.build_id.0.is_empty() {
+            return Ok(());
+        }
         let member = VersionTaskQueue {
             name: task_queue_family_name(&cmd.task_queue).to_owned(),
             task_queue_type: cmd.task_queue_type,
@@ -127,7 +153,13 @@ impl DeploymentRegistry {
             return Ok(());
         }
         let queue = Registration::for_poll(&self.registrations, &cmd);
-        let _guard = queue.lock.lock().await;
+        // The poll context bounds lock acquisition. Once a refusal starts
+        // its hold, expiry of that context cannot turn it into a timeout.
+        // service/matching/physical_task_queue_manager.go:771-786,809-817,835-838 @ v1.32.0
+        let _guard = self
+            .registration_wait(timeout_at(poll_deadline, queue.lock.lock()))
+            .await?
+            .map_err(|_| RegistryError::RoutingTimedOut)?;
         let snapshot = self.routing_after_local_writes(cmd.namespace_id).await?;
         if registered(&snapshot) {
             return Ok(());
@@ -138,18 +170,19 @@ impl DeploymentRegistry {
         // common/worker_versioning/worker_versioning.go:462-476 and
         // service/matching/physical_task_queue_manager.go:806-817 @ v1.32.0
         // Stop at the first excess member, the 201st at the default limit.
+        let limit = max_versions_in_task_queue();
         let over_limit = snapshot
             .records
             .iter()
             .flat_map(|record| record.versions.values())
             .filter(|version| version.polled_task_queues.contains(&member))
-            .nth(MAX_VERSIONS_IN_TASK_QUEUE)
+            .nth(limit)
             .is_some();
         drop(snapshot);
 
         let error = if over_limit {
             RegistryError::RegistrationLimitReached(format!(
-                "exceeding maximum number of Deployment Versions in this task queue (limit = {MAX_VERSIONS_IN_TASK_QUEUE})"
+                "exceeding maximum number of Deployment Versions in this task queue (limit = {limit})"
             ))
         } else {
             match self.register_polled_deployment(cmd).await {
@@ -170,7 +203,7 @@ impl DeploymentRegistry {
         // Hold only this physical queue's async lock through the delay.
         // Otherwise parallel polls could hammer storage throughout the backoff.
         // service/matching/physical_task_queue_manager.go:771-786,802-838 @ v1.32.0
-        tokio::time::sleep(REGISTRATION_BACKOFF).await;
+        self.registration_wait(sleep(REGISTRATION_BACKOFF)).await?;
         Err(error)
     }
 }

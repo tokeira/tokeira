@@ -1144,9 +1144,13 @@ where
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
 
-    async fn register_polled_deployment(&self, req: RegisterPolledDeployment) -> EdgeResult<()> {
+    async fn register_polled_deployment(
+        &self,
+        req: RegisterPolledDeployment,
+        poll_deadline: tokio::time::Instant,
+    ) -> EdgeResult<()> {
         self.worker_deployment_registry()?
-            .ensure_poll_registered(req)
+            .ensure_poll_registered(req, poll_deadline)
             .await
             .map_err(registry_error_to_edge)
     }

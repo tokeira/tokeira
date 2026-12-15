@@ -3305,6 +3305,49 @@ async fn routing_without_pollers_masks_version_capacity_as_internal() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refused_root_polls_share_one_queue_and_wait_only_until_the_poll_deadline() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    writes.fail_registration.store(true, Ordering::Relaxed);
+    let mut short = deployment_poll("new", QUEUE);
+    short.set_timeout(std::time::Duration::from_secs(3));
+    let start = tokio::time::Instant::now();
+    let refused = |worker: &str, seconds| {
+        let mut request = deployment_poll("new", QUEUE);
+        request.get_mut().identity = worker.into();
+        let poll = grpc.poll_workflow_task_queue(request);
+        async move {
+            assert_eq!(poll.await.unwrap_err().code(), Code::Unavailable);
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(seconds));
+        }
+    };
+    tokio::join!(
+        biased;
+        refused("first", 5),
+        async {
+            let error = grpc.poll_workflow_task_queue(short).await.unwrap_err();
+            assert_eq!(error.code(), Code::DeadlineExceeded);
+            assert_eq!(error.message(), "context deadline exceeded");
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
+        },
+        refused("second", 10),
+        refused("third", 15),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_poll_without_an_rpc_deadline_is_rejected_before_registration() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    let mut request = deployment_poll("new", QUEUE);
+    request.metadata_mut().remove("grpc-timeout");
+    let start = tokio::time::Instant::now();
+    let error = grpc.poll_workflow_task_queue(request).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "Context timeout is not set.");
+    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(writes.writes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn registration_deadline_releases_the_queue_and_other_failures_are_unavailable() {
     let (grpc, writes) = deployment_queues_observed(false).await;
     writes.fail_registration.store(true, Ordering::Relaxed);
@@ -4517,8 +4560,11 @@ impl tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi for RecordingDep
     async fn register_polled_deployment(
         &self,
         req: tokeira_runtime::RegisterPolledDeployment,
+        poll_deadline: tokio::time::Instant,
     ) -> tokeira_edge::EdgeResult<()> {
-        self.inner.register_polled_deployment(req).await
+        self.inner
+            .register_polled_deployment(req, poll_deadline)
+            .await
     }
 
     async fn apply_version_drainage(

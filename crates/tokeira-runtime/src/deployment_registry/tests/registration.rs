@@ -58,19 +58,32 @@ async fn queue_limit_counts_each_version_across_deployments_of_one_family_and_ty
     }
 
     let start = TokioInstant::now();
+    let deadline = start + StdDuration::from_secs(60);
     let mut partition = poll(ns);
     partition.task_queue = "/_sys/q/1".into();
-    registry.ensure_poll_registered(partition).await.unwrap();
-    registry.ensure_poll_registered(poll(ns)).await.unwrap();
+    registry
+        .ensure_poll_registered(partition, deadline)
+        .await
+        .unwrap();
+    registry
+        .ensure_poll_registered(poll(ns), deadline)
+        .await
+        .unwrap();
     let mut extra = poll(ns);
     extra.build_id = BuildId("extra".into());
     let mut activity = extra.clone();
     activity.task_queue_type = DeploymentTaskQueueType::Activity;
-    registry.ensure_poll_registered(activity).await.unwrap();
+    registry
+        .ensure_poll_registered(activity, deadline)
+        .await
+        .unwrap();
     assert_eq!(start.elapsed(), StdDuration::ZERO);
     let key = deployment_key(ns, "d");
     let before = store.load_deployment(&key).await.unwrap().unwrap();
-    let error = registry.ensure_poll_registered(extra).await.unwrap_err();
+    let error = registry
+        .ensure_poll_registered(extra, deadline)
+        .await
+        .unwrap_err();
     assert_eq!(start.elapsed(), StdDuration::from_secs(5));
     assert_eq!(
         error,
@@ -93,16 +106,17 @@ async fn registration_failures_hold_only_the_same_physical_queue_and_hide_storag
     let peer = registry.clone();
     store.fail_next_read.store(true, Ordering::Relaxed);
     let start = TokioInstant::now();
+    let deadline = start + StdDuration::from_secs(60);
     let mut other_worker = poll(ns);
     other_worker.identity = "peer".into();
     let (first, second, ()) = tokio::join!(
         biased;
         async {
-            let result = registry.ensure_poll_registered(poll(ns)).await;
+            let result = registry.ensure_poll_registered(poll(ns), deadline).await;
             assert_eq!(start.elapsed(), StdDuration::from_secs(5));
             result
         },
-        peer.ensure_poll_registered(other_worker),
+        peer.ensure_poll_registered(other_worker, deadline),
         async {
             assert_eq!(store.reads.load(Ordering::Relaxed), 1);
             for (name, build, kind) in [
@@ -111,7 +125,7 @@ async fn registration_failures_hold_only_the_same_physical_queue_and_hide_storag
                 ("q", "b", DeploymentTaskQueueType::Activity),
                 ("/_sys/q/1", "b", DeploymentTaskQueueType::Nexus),
             ] {
-                registry.ensure_poll_registered(register_polled_cmd(ns, "d", build, name, kind)).await.unwrap();
+                registry.ensure_poll_registered(register_polled_cmd(ns, "d", build, name, kind), deadline).await.unwrap();
             }
             assert_eq!(start.elapsed(), StdDuration::ZERO);
             store.fail_next_read.store(true, Ordering::Relaxed);
@@ -134,15 +148,16 @@ async fn membership_delivered_by_another_partition_bypasses_a_hold_and_satisfies
     let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
     store.fail_next_read.store(true, Ordering::Relaxed);
     let start = TokioInstant::now();
+    let deadline = start + StdDuration::from_secs(60);
     let (held, waiter, ()) = tokio::join!(
         biased;
-        registry.ensure_poll_registered(poll(ns)),
-        registry.ensure_poll_registered(poll(ns)),
+        registry.ensure_poll_registered(poll(ns), deadline),
+        registry.ensure_poll_registered(poll(ns), deadline),
         async {
             let mut partition = poll(ns);
             partition.task_queue = "/_sys/q/1".into();
-            registry.ensure_poll_registered(partition).await.unwrap();
-            registry.ensure_poll_registered(poll(ns)).await.unwrap();
+            registry.ensure_poll_registered(partition, deadline).await.unwrap();
+            registry.ensure_poll_registered(poll(ns), deadline).await.unwrap();
             assert_eq!(start.elapsed(), StdDuration::ZERO);
         }
     );
@@ -154,6 +169,97 @@ async fn membership_delivered_by_another_partition_bypasses_a_hold_and_satisfies
 }
 
 #[tokio::test(start_paused = true)]
+async fn matching_bounds_the_lock_wait_without_a_caller_deadline() {
+    let ns = NamespaceId::new();
+    let store = Arc::new(ReactivationStore::default());
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    store.fail_next_read.store(true, Ordering::Relaxed);
+    let start = TokioInstant::now();
+    let deadline = start + StdDuration::from_secs(2);
+    let (held, ()) = tokio::join!(
+        biased;
+        registry.ensure_poll_registered(poll(ns), deadline),
+        async {
+            let waiter = registry.ensure_poll_registered(poll(ns), deadline).await;
+            assert_eq!(waiter, Err(RegistryError::RoutingTimedOut));
+            assert_eq!(TokioInstant::now(), deadline);
+        }
+    );
+    assert_eq!(held, Err(RegistryError::DeploymentVersionNotReady));
+    assert_eq!(start.elapsed(), StdDuration::from_secs(5));
+    assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+    assert!(registry.registrations.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "conformance")]
+#[tokio::test(start_paused = true)]
+async fn conformance_queue_limit_is_live_and_counts_versions_across_deployments() {
+    crate::conformance::install_registry_reads();
+    let overrides = tokeira_conformance::overrides();
+    overrides.reset();
+    overrides
+        .set("matching.maxVersionsInTaskQueue", OverrideValue::Int(5))
+        .unwrap();
+    let (registry, _) = registry_with_store();
+    let ns = NamespaceId::new();
+    let start = TokioInstant::now();
+    let deadline = start + StdDuration::from_secs(60);
+    for i in 0..=5 {
+        let mut request = poll(ns);
+        request.deployment_name = DeploymentName(format!("deployment-{i}"));
+        registry
+            .ensure_poll_registered(request, deadline)
+            .await
+            .unwrap();
+    }
+    assert_eq!(start.elapsed(), StdDuration::ZERO);
+    assert_eq!(
+        registry.ensure_poll_registered(poll(ns), deadline).await,
+        Err(RegistryError::RegistrationLimitReached(
+            "exceeding maximum number of Deployment Versions in this task queue (limit = 5)".into()
+        ))
+    );
+    assert_eq!(start.elapsed(), StdDuration::from_secs(5));
+    overrides.reset();
+    registry
+        .ensure_poll_registered(poll(ns), deadline)
+        .await
+        .unwrap();
+    assert_eq!(start.elapsed(), StdDuration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_admits_members_and_lets_an_in_flight_registration_commit() {
+    let ns = NamespaceId::new();
+    let (registry, store, _, shutdown) = reactivation_fixture(ns).await;
+    let mut request = poll(ns);
+    request.task_queue = "new".into();
+    let start = TokioInstant::now();
+    let deadline = start + StdDuration::from_secs(60);
+    let (result, ()) = tokio::join!(
+        biased;
+        registry.ensure_poll_registered(request.clone(), deadline),
+        async {
+            store.writing.notified().await;
+            shutdown.begin_shutdown();
+            store.release.notify_one();
+        }
+    );
+    assert_eq!(result, Ok(()));
+    registry
+        .ensure_poll_registered(poll(ns), deadline)
+        .await
+        .unwrap();
+    registry
+        .ensure_poll_registered(request, deadline)
+        .await
+        .unwrap();
+    assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(start.elapsed(), StdDuration::ZERO);
+    assert!(registry.registrations.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_cancels_the_held_registration_and_its_waiter() {
     let ns = NamespaceId::new();
     let (registry, store, _, shutdown) = reactivation_fixture(ns).await;
@@ -161,10 +267,11 @@ async fn shutdown_cancels_the_held_registration_and_its_waiter() {
     let mut request = poll(ns);
     request.task_queue = "new".into();
     let start = TokioInstant::now();
+    let deadline = start + StdDuration::from_secs(60);
     let (first, second, ()) = tokio::join!(
         biased;
-        registry.ensure_poll_registered(request.clone()),
-        registry.ensure_poll_registered(request),
+        registry.ensure_poll_registered(request.clone(), deadline),
+        registry.ensure_poll_registered(request, deadline),
         async {
             assert_eq!(store.reads.load(Ordering::Relaxed), 1);
             shutdown.begin_shutdown();

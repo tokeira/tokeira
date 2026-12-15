@@ -816,33 +816,35 @@ so that traffic and pinned workflow notifications agree.
     SHALL count the recovery and warn that a queue may have lost a retained
     ramp. The warning identifies the namespace, deployment and number of queues.
 14. WHEN workflow, activity or Nexus dispatch reads routing, THE registry SHALL
-    share one complete namespace listing for one second from completion.
-    WHILE a refresh runs or a retry is pending, THE registry SHALL serve
-    other callers the latest complete delivery in read start order for a
-    namespace used within five minutes or held by a reader, subject to the
-    workflow root rule below. A completed initializer alone cannot extend
-    that time. For example, two requests a minute apart can both reach C
-    during an outage.
-    WHEN a local write succeeds, THE registry SHALL clear the retry delay
-    and detach the current read so the next caller with time left can
-    start a shared read. Callers already waiting can finish with the old
-    answer. IF the current read fails or its owner leaves before completion,
-    THEN THE registry SHALL delay the next attempt by one second. A detached
-    read cannot set this delay. IF a caller has no time left, THEN THE
-    registry SHALL time out that caller without starting a read.
+    share a complete namespace listing for one second from completion unless
+    a local write invalidates it. THE registry SHALL keep the latest complete
+    delivery in read start order for five minutes after use and while a reader
+    holds that delivery. A completed initializer alone cannot extend that
+    time. For example, two requests a minute apart can both reach C during
+    an outage.
+    WHEN a local write or deletion takes effect, THE registry SHALL clear
+    the retry delay and detach the current read so the next lookup can start
+    a shared read. Callers already waiting can finish with the old answer.
+    IF the current read fails or is cancelled, THEN THE registry SHALL delay
+    the next attempt by one second unless another local write intervenes.
+    A detached read cannot set this delay. IF the budget passed to
+    `wait_for_routing` is zero, THEN THE registry SHALL time out the call
+    without starting a read, even with cached routing.
     WHEN a workflow root caller arrives after a local write, THE registry
     SHALL require a listing started after that write or return a retryable
-    error. WHILE that listing is pending or failing, THE registry SHALL
-    let other partitions use their latest complete delivery immediately,
-    including a detached success. For example, after promotion from C to R,
-    activity and Nexus queues can still dispatch to C while a workflow root
-    waits for R
-    (`service/matching/user_data_manager.go:164-176,193-214,265-275,314-350,560-576`,
-    `service/matching/task_queue_partition_manager.go:2451-2457`,
+    error. WHEN a non-root caller finds a delivery during a refresh or
+    retry delay, THE registry SHALL return the latest delivery immediately,
+    even when that caller starts the refresh. WHEN a detached success supplies the
+    first delivery during a retry delay, THE registry SHALL wake the non-root
+    initializer without waiting for the retry. For example, after promotion
+    from C to R, an activity can start the read and dispatch to C while a
+    workflow root waits for R
+    (`service/matching/user_data_manager.go:164-176,193-214,266-275,314-350,560-576,861-865`,
+    `service/matching/task_queue_partition_manager.go:2144-2156,2451-2457`,
     `common/dynamicconfig/constants.go:1320-1324 @ v1.32.0`).
-15. WHEN the routing delivered to a waiting Nexus task's queue changes, THE
-    broker SHALL select again within the original attempt deadline and keep
-    the response token. WHEN adding a task, moving it to another build or
+15. WHEN the watcher observes changed routing for a live waiting Nexus task,
+    THE broker SHALL select again under the original attempt deadline and
+    keep the response token. WHEN adding a task, moving it to another build or
     selecting the same build again, THE broker SHALL report no-poller demand
     only if no worker is waiting and no named worker has polled that build
     on that queue in the last five seconds
@@ -850,22 +852,26 @@ so that traffic and pinned workflow notifications agree.
     `service/matching/physical_task_queue_manager.go:646-654` and
     `common/dynamicconfig/constants.go:1461-1465 @ v1.32.0`).
     WHILE a refresh is pending or failing, THE broker SHALL keep live tasks
-    available at their last destination. THE watcher SHALL wait at least one
-    second between refresh attempts for a namespace and stop before reading
-    if no live waiting tasks remain
+    available at their last destination. WHEN the watcher refreshes an
+    invalidated delivery and another caller is reading its replacement,
+    THE watcher SHALL join that read. THE watcher SHALL wait at least one
+    second from the end of one attempt to the start of its next attempt
+    and stop if its check before a read finds no live tasks to watch
     (`service/matching/task_queue_partition_manager.go:1116-1156 @ v1.32.0`).
 16. IF the encoded deployment exceeds the DSQL value limit, THEN THE store
     SHALL refuse the write and name the deployment, the limit and a remedy.
-17. IF the first routing read fails, THEN THE registry SHALL return a
-    retryable error to durable dispatch and to a workflow root description,
-    including an enhanced description. WHEN a description of a non-root
-    workflow partition, an activity or Nexus description or a Nexus HTTP
-    request needs initial routing, THE caller SHALL wait for the shared
-    read to succeed within the matching call
-    (`service/matching/user_data_manager.go:164-176,237-240,265-275,320-341,357-367`,
+17. IF the first routing read fails with no delivery available, THEN THE
+    registry SHALL return a retryable error to durable dispatch and to a
+    workflow root description, including an enhanced description. WHEN a
+    Nexus HTTP request or a description of an activity queue, Nexus queue
+    or non-root workflow partition needs initial routing, THE caller SHALL
+    wait for a delivery within the matching call
+    (`service/matching/user_data_manager.go:164-176,224-240,266-275,320-341,357-367,398-416`,
     `service/matching/matching_engine.go:462-475,1438-1450,1593-1602,2645-2653 @ v1.32.0`).
-    WHEN waiting for routing, THE registry SHALL stop at the earlier of
-    the caller's deadline and one minute, even without a caller deadline.
+    WHEN waiting for routing, THE service SHALL bound the wait by one
+    minute and any earlier caller deadline. WHEN a Nexus HTTP request
+    has no timeout header, THE edge SHALL set its dispatch deadline to
+    one minute from dispatch.
     IF the wait expires, THEN a description SHALL return `DeadlineExceeded`
     and a Nexus HTTP request SHALL return HTTP 520 with `UPSTREAM_TIMEOUT`.
     For example, an activity description times out after two seconds with

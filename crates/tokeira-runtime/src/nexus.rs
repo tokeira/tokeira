@@ -2302,7 +2302,7 @@ impl NexusTaskBroker {
             // A refresh must never hold the broker lock over storage I/O.
             // A cancelled lease or completed handout disappears from ready
             // during the await and cannot be resurrected by this pass.
-            let refreshed = registry.routing_snapshot(ns).await;
+            let refreshed = registry.routing_after_local_writes(ns).await;
             retry_at = Some(tokio::time::Instant::now() + ROUTING_CACHE_TTL);
             let Ok(next) = refreshed else {
                 continue;

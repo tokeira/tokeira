@@ -204,6 +204,9 @@ built with `--features conformance`.
       also check dispatch during a slow read after promotion, visibility
       across nodes, retry timing after a detached failure or an expired
       request, and idle eviction after initialization from a detached read.
+    - DONE. Tests check immediate dispatch by the caller starting a slow
+      refresh, watcher handout on the shared result, wake-up during retry,
+      shutdown of a pending read and the HTTP deadline without a timeout header.
     - _Requirements: 16.14, 16.15, 16.17_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence

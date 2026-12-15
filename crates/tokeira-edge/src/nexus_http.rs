@@ -2300,6 +2300,52 @@ mod tests {
         assert_eq!(body["details"]["type"], "UPSTREAM_TIMEOUT");
     }
 
+    #[tokio::test]
+    async fn missing_request_timeout_gives_http_dispatch_the_full_matching_minute() {
+        #[derive(Debug)]
+        struct FixedClock;
+        impl Clock for FixedClock {
+            fn now(&self) -> OffsetDateTime {
+                OffsetDateTime::UNIX_EPOCH
+            }
+        }
+
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        namespaces
+            .insert(ResolvedNamespace::default())
+            .await
+            .unwrap();
+        let broker = NexusTaskBroker::default();
+        let handler = NexusHttpHandler::new(
+            namespaces,
+            Arc::new(InMemoryNexusEndpointStore::new()),
+            broker.clone(),
+            NexusHttpWaiterRegistry::default(),
+            Arc::new(RecordingAuthorizer {
+                decision: NexusAuthorizationDecision::Allow,
+                targets: Mutex::new(Vec::new()),
+            }),
+        )
+        .with_clock(Arc::new(FixedClock));
+        let request = start_request(
+            "/namespaces/default/task-queues/queue/nexus-services/service/operation".to_owned(),
+            b"\"input\"".to_vec(),
+        );
+        let task = tokio::select! {
+            biased;
+            response = handler.handle(request) => panic!("dispatch ended before handout: {response:?}"),
+            task = broker.poll(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                TaskQueueName("queue".to_owned()),
+                std::time::Duration::from_secs(1),
+            ) => task.unwrap(),
+        };
+        let NexusTaskRequest::Http(http) = task.request else {
+            panic!("expected an HTTP task");
+        };
+        assert_eq!(http.dispatch_deadline - FixedClock.now(), Duration::MINUTE);
+    }
+
     #[test]
     fn completion_failure_distinguishes_absent_empty_and_null_fields() {
         assert!(completion_failure(b"{}").unwrap().failure_info.is_none());

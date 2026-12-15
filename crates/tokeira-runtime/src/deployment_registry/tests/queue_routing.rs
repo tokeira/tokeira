@@ -942,7 +942,7 @@ async fn failed_detached_read_leaves_the_post_write_attempt_available() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn detached_fallback_in_an_initializer_expires_after_idle_timeout() {
+async fn detached_success_wakes_a_retrying_initializer_and_expires_after_idle_timeout() {
     let store = Arc::new(ReactivationStore {
         allow_writes: true,
         ..Default::default()
@@ -955,11 +955,15 @@ async fn detached_fallback_in_an_initializer_expires_after_idle_timeout() {
     store.captured.notified().await;
     register(&registry, ns, &[("C", "q")]).await;
     store.fail_listing.store(true, Ordering::Relaxed);
+    let start = tokio::time::Instant::now();
     let (fallback, ()) = tokio::join!(
         biased;
-        registry.wait_for_routing(ns, MATCHING_CALL_TIMEOUT),
+        registry.wait_for_routing(ns, ROUTING_CACHE_TTL + ROUTING_CACHE_TTL / 2),
         async {
             assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+            tokio::time::advance(ROUTING_CACHE_TTL).await;
+            tokio::task::yield_now().await;
+            assert_eq!(store.listings.load(Ordering::Relaxed), 3);
             store.fail_listing.store(false, Ordering::Relaxed);
             store.resume.notify_one();
             assert!(detached.await.unwrap().invalidated());
@@ -967,6 +971,11 @@ async fn detached_fallback_in_an_initializer_expires_after_idle_timeout() {
         }
     );
     assert!(fallback.unwrap().invalidated());
+    assert_eq!(start.elapsed(), ROUTING_CACHE_TTL);
+    assert_eq!(
+        registry.routing_after_local_writes(ns).await.unwrap_err(),
+        RegistryError::RoutingUnavailable
+    );
     assert_eq!(store.listings.load(Ordering::Relaxed), 3);
     tokio::time::advance(ROUTING_IDLE_TIMEOUT).await;
     assert_eq!(
@@ -1035,7 +1044,7 @@ async fn expired_http_request_leaves_the_post_write_attempt_available() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_the_workflow_root_joins_a_hanging_post_write_refresh() {
+async fn children_dispatch_while_workflow_roots_wait_for_a_post_write_refresh() {
     let (registry, store, ns) = promotion_fixture().await;
     let broker = routing_broker(&registry);
     registry
@@ -1079,6 +1088,96 @@ async fn only_the_workflow_root_joins_a_hanging_post_write_refresh() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_releases_a_pending_refresh_started_by_nexus_dispatch() {
+    let (registry, store, ns) = promotion_fixture().await;
+    let shutdown = RuntimeShutdownHandle::new();
+    let registry = registry.with_shutdown(shutdown.clone());
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+        .await
+        .unwrap();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let start = tokio::time::Instant::now();
+    let dispatch = routing_broker(&registry)
+        .dispatch_queue(ns, TaskQueueName("q".into()))
+        .await
+        .unwrap();
+    assert_eq!(dispatch.key.build_id.unwrap().0, "C");
+    store.captured.notified().await;
+    assert_eq!(shutdown.remaining_tasks(), 1);
+    shutdown.begin_shutdown();
+    shutdown
+        .wait(Instant::now() + ROUTING_CACHE_TTL)
+        .await
+        .unwrap();
+    assert_eq!(shutdown.remaining_tasks(), 0);
+    assert_eq!(start.elapsed(), StdDuration::ZERO);
+    assert_eq!(
+        registry.routing_after_local_writes(ns).await.unwrap_err(),
+        RegistryError::RoutingUnavailable
+    );
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_starts_a_refresh_without_waiting_and_the_watcher_joins_it() {
+    let (registry, store, ns) = promotion_fixture().await;
+    let broker = routing_broker(&registry);
+    registry
+        .set_current_version(set_current_cmd(ns, "d", Some("R"), None))
+        .await
+        .unwrap();
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let queue = TaskQueueName("q".into());
+    let key = |build: &str| crate::NexusQueueKey {
+        namespace_id: ns,
+        task_queue: queue.clone(),
+        deployment: Some(DeploymentId("d".into())),
+        build_id: Some(RuntimeBuildId(build.into())),
+    };
+    let start = tokio::time::Instant::now();
+    let lease = broker
+        .publish_http(
+            ns,
+            queue.clone(),
+            "waiting".into(),
+            http_request(registry.now(), Duration::SECOND),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start.elapsed(), StdDuration::ZERO);
+    let current = tokeira_types::WorkerComputeQueueKey {
+        namespace_id: ns,
+        task_queue: queue.clone(),
+        task_type: tokeira_types::WorkerComputeTaskType::Nexus,
+        deployment_name: DeploymentId("d".into()),
+        build_id: RuntimeBuildId("C".into()),
+    };
+    assert_eq!(
+        broker.versioned_backlog_counts().await,
+        BTreeMap::from([(current, 1)])
+    );
+    store.captured.notified().await;
+    assert!(
+        broker
+            .poll_versioned(key("R"), ROUTING_CACHE_TTL / 4)
+            .await
+            .is_none()
+    );
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+    let resumed = tokio::time::Instant::now();
+    store.resume.notify_one();
+    let task = broker
+        .poll_versioned(key("R"), ROUTING_CACHE_TTL / 2)
+        .await
+        .unwrap();
+    assert_eq!(resumed.elapsed(), StdDuration::ZERO);
+    assert_eq!(task.origin, key("R").worker_task_origin());
+    assert_eq!(store.listings.load(Ordering::Relaxed), 2);
+    lease.cancel().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn remote_promotion_reaches_the_root_after_a_hanging_refresh_and_retry() {
     let (registry, store, ns) = promotion_fixture().await;
     let remote = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
@@ -1089,12 +1188,21 @@ async fn remote_promotion_reaches_the_root_after_a_hanging_refresh_and_retry() {
     tokio::time::advance(ROUTING_CACHE_TTL).await;
     store.pause_listing.store(true, Ordering::Relaxed);
     let start = tokio::time::Instant::now();
-    let (refresh, ()) = tokio::join!(registry.routing_snapshot(ns), async {
-        store.captured.notified().await;
-        let root = answer(&registry, ns, "q").await;
-        assert_eq!(root.current_version.unwrap().build_id.0, "C");
-    });
-    assert_eq!(refresh.unwrap_err(), RegistryError::RoutingTimedOut);
+    let activity = registry
+        .activity_task_routing_config(ns, "q", None)
+        .await
+        .unwrap();
+    assert_eq!(activity.current_version.unwrap().build_id.0, "C");
+    assert_eq!(start.elapsed(), StdDuration::ZERO);
+    store.captured.notified().await;
+    let root = answer(&registry, ns, "q").await;
+    assert_eq!(root.current_version.unwrap().build_id.0, "C");
+    let mut refresh = registry.routing_cache.lock().unwrap().namespaces[&ns]
+        .load
+        .clone()
+        .unwrap();
+    refresh.changed().await.unwrap();
+    assert!(refresh.borrow().is_none());
     assert_eq!(start.elapsed(), MATCHING_CALL_TIMEOUT);
     let root = answer(&registry, ns, "q").await;
     assert_eq!(root.current_version.unwrap().build_id.0, "C");
@@ -1123,8 +1231,17 @@ async fn detached_success_advances_parent_fallback_but_cannot_route_the_workflow
             store.resume.notify_one();
         }
     );
-    let delivered = first.unwrap();
-    assert!(Arc::ptr_eq(&delivered, &joined.unwrap()));
+    assert_eq!(
+        first
+            .unwrap()
+            .nexus_routing("q")
+            .current_version
+            .unwrap()
+            .build_id
+            .0,
+        "C"
+    );
+    let delivered = joined.unwrap();
     assert!(delivered.invalidated());
     assert_eq!(
         delivered

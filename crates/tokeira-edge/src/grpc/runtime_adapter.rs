@@ -1239,9 +1239,14 @@ pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
         RegistryError::NotFound => EdgeError::NotFound("worker deployment not found".to_string()),
         RegistryError::NotFoundMessage(message) => EdgeError::NotFound(message),
         RegistryError::FailedPrecondition(message) => EdgeError::FailedPrecondition(message),
-        RegistryError::DeploymentLimitReached(_) => EdgeError::ForwardedStatus(Box::new(
-            super::errors::deployment_limit_status(error.to_string()),
-        )),
+        // Matching passes deployment limits through to the poller with their
+        // original cause and message, even when it masks other registration errors.
+        // service/matching/physical_task_queue_manager.go:820-838 @ v1.32.0
+        RegistryError::DeploymentLimitReached(_) | RegistryError::RegistrationLimitReached(_) => {
+            EdgeError::ForwardedStatus(Box::new(super::errors::deployment_limit_status(
+                error.to_string(),
+            )))
+        }
         RegistryError::ResourceExhausted(message) => EdgeError::ResourceExhausted(message),
         RegistryError::InvalidArgument(message) => EdgeError::BadRequest(message),
     }

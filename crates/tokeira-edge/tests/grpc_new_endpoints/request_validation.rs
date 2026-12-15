@@ -8,6 +8,7 @@ use super::{namespace_call_authorization::AdmissionProbe, *};
 use bytes::Bytes;
 use http_body_util::Full;
 use proptest::prelude::*;
+use prost::Message as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokeira_edge::grpc::deadline::CallDeadlineLayer;
 use tokeira_proto::{
@@ -24,6 +25,7 @@ use tokeira_proto::{
             StartChildWorkflowExecutionCommandAttributes, command,
         },
         deployment::v1 as deployment,
+        errordetails::v1::ResourceExhaustedFailure,
         workflow::v1::{
             PostResetOperation, VersioningOverride as RouteOverride, WorkflowExecutionOptions,
             post_reset_operation, versioning_override::Override as Route,
@@ -32,8 +34,8 @@ use tokeira_proto::{
     taskqueue::TaskQueue,
 };
 use tokeira_storage::{
-    BuildId, ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName,
-    StoredWorkerDeployment, VersionDrainageStatus, WorkerDeploymentVersionStatus,
+    BuildId, ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DrainageInfo,
+    StoredWorkerDeployment, VersionDrainageStatus, VersionTaskQueue, WorkerDeploymentVersionStatus,
 };
 use tokio::sync::Notify;
 use tower::{Layer, ServiceExt};
@@ -3133,6 +3135,97 @@ async fn describe_first_load_error_reaches_the_workflow_root_but_other_types_wai
 async fn deployment_queues() -> (WorkflowServiceGrpc, Arc<InMemoryStore>) {
     let (grpc, writes) = deployment_queues_observed(false).await;
     (grpc, writes.store.clone())
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_poll_reports_version_and_task_queue_limits() {
+    let (grpc, store) = deployment_queues().await;
+    let key = DeploymentKey {
+        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+        deployment_name: DeploymentName("d".into()),
+    };
+    let mut record = store.load_deployment(&key).await.unwrap().unwrap();
+    let expected = record.conflict_token;
+    let mut draining = record.versions.remove(&BuildId("b1".into())).unwrap();
+    draining.status = WorkerDeploymentVersionStatus::Draining;
+    draining.drainage_info = Some(DrainageInfo {
+        status: VersionDrainageStatus::Draining,
+        last_changed_time: record.create_time,
+        last_checked_time: record.create_time,
+    });
+    for i in 1..100 {
+        draining.build_id = BuildId(format!("draining-{i}"));
+        record
+            .versions
+            .insert(draining.build_id.clone(), draining.clone());
+    }
+    let current = record.versions.get_mut(&BuildId("b2".into())).unwrap();
+    current
+        .polled_task_queues
+        .extend((1..100).map(|i| VersionTaskQueue {
+            name: format!("queue-{i}"),
+            task_queue_type: DeploymentTaskQueueType::Workflow,
+        }));
+    assert!(matches!(
+        store.put_deployment(record, Some(expected)).await.unwrap(),
+        DeploymentCasResult::Applied { .. }
+    ));
+
+    for (build, message) in [
+        (
+            "extra",
+            "cannot add version d.extra since maximum number of versions (100) have been registered in the deployment",
+        ),
+        (
+            "b2",
+            "cannot add task queue extra since maximum number of task queues (100) have been registered in deployment",
+        ),
+    ] {
+        let status = grpc
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: Some(TaskQueue {
+                    name: "extra".into(),
+                    ..Default::default()
+                }),
+                identity: build.into(),
+                deployment_options: Some(worker_deployment_options("d", build)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), message);
+        assert_eq!(
+            status
+                .metadata()
+                .get("x-resource-exhausted-cause")
+                .expect("deployment limit cause"),
+            "WorkerDeploymentLimits"
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get("x-resource-exhausted-scope")
+                .expect("deployment limit scope"),
+            "Namespace"
+        );
+        let rpc = RpcStatus::decode(status.details()).unwrap();
+        assert_eq!(rpc.code, Code::ResourceExhausted as i32);
+        assert_eq!(rpc.message, message);
+        assert_eq!(rpc.details.len(), 1);
+        let detail = &rpc.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
+        );
+        let failure = ResourceExhaustedFailure::decode(detail.value.as_slice()).unwrap();
+        assert_eq!(
+            failure.cause(),
+            enums::ResourceExhaustedCause::WorkerDeploymentLimits
+        );
+        assert_eq!(failure.scope(), enums::ResourceExhaustedScope::Namespace);
+    }
 }
 
 async fn deployment_queues_observed(stall: bool) -> (WorkflowServiceGrpc, Arc<DeploymentWrites>) {

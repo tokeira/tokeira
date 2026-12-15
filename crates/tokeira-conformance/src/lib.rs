@@ -331,9 +331,12 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::TaskQueueDuration,
         disposition: Disposition::Wired,
     },
-    // The versioning suite shares a namespace across many deployments and
-    // needs room beyond the production default of 100.
-    // tests/versioning_3_test.go:75-77, common/dynamicconfig/constants.go:1518-1522 @ v1.32.0
+    // The versioning suite needs room for many deployments in one namespace.
+    // Deployment tests also vary version and task queue limits, shorten poller
+    // history and speed up drainage checks. These overrides let the registry
+    // exercise admission, eviction and drainage with production defaults intact.
+    // tests/versioning_3_test.go:75-77 and
+    // tests/worker_deployment_test.go:53-55,286-290,1785-1786 @ v1.32.0
     KeySpec {
         key: "matching.maxDeployments",
         value_type: ValueType::Int,

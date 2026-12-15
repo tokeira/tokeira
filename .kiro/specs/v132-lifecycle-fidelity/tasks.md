@@ -172,8 +172,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       covers an update that replaced the start's entry and a signal that did.
     - _Requirements: 21.1, 21.2_
   - [x] 1.31 Resource-exhausted cause and scope headers
-    - A resource-exhausted status carries the cause and scope names, and a server
-      layer sends them as response headers ahead of the status.
+    - For a typed refusal the server sends the Go API's short `String()` values
+      as headers ahead of the status, for example `ConcurrentLimit` and `Namespace`
+      (`common/rpc/interceptor/frontend_service_error.go:40-50 @ v1.32.0` and
+      `enums/v1/failed_cause.pb.go:566-596,644-656` in `go.temporal.io/api` v1.63.5).
     - DONE. `concurrent_limit_status_carries_its_cause_and_scope`,
       `cause_and_scope_are_headers_and_the_status_is_in_the_trailers` and
       `other_answers_and_calls_are_left_alone` pin the names, the frames and the

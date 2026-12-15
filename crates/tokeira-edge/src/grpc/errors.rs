@@ -356,8 +356,8 @@ fn busy_workflow_resource_exhausted_status(message: String) -> Status {
     )
 }
 
-/// The namespace's deployment limit is distinct from exhausted CAS retries.
-/// service/worker/workerdeployment/client.go:398-403,1531-1534 @ v1.32.0
+/// Deployment, version and task queue limits all have namespace scope.
+/// service/worker/workerdeployment/client.go:383-404,1531-1534 @ v1.32.0
 pub(super) fn deployment_limit_status(message: String) -> Status {
     resource_exhausted_status(
         ResourceExhaustedCause::WorkerDeploymentLimits,

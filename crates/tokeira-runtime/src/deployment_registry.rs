@@ -52,9 +52,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{DisabledWorkerComputeSink, WorkerComputeReconcileSink, WorkerRegistry};
 
 const MAX_CAS_ATTEMPTS: usize = 32;
-// Bound the namespace scan by the deployment admission limit, independent
-// of the page size requested by List (common/dynamicconfig/constants.go:1518-1522
-// and service/worker/workerdeployment/client.go:1525-1535 @ v1.32.0).
+// The production deployment limit also bounds the namespace count because
+// admission only needs to know whether there is room for one more name.
+// common/dynamicconfig/constants.go:1518-1522 and
+// service/worker/workerdeployment/client.go:1525-1535 @ v1.32.0
 const MAX_DEPLOYMENTS_PER_NAMESPACE: usize = 100;
 const MAX_DEPLOYMENT_PAGE_SIZE: usize = 100;
 const MAX_VERSIONS_PER_DEPLOYMENT: usize = 100;
@@ -1316,10 +1317,8 @@ impl DeploymentRegistry {
                         poller_window,
                     )
                 {
-                    return Err(version_limit_error(
-                        &cmd.deployment_name,
-                        &cmd.build_id,
-                        max_versions,
+                    return Err(RegistryError::RegistrationLimitReached(
+                        version_limit_message(&cmd.deployment_name, &cmd.build_id, max_versions),
                     ));
                 }
                 if max_task_queue_families == 0 {
@@ -1946,10 +1945,8 @@ impl DeploymentRegistry {
                     poller_window,
                 )
             {
-                return Err(version_limit_error(
-                    &cmd.deployment_name,
-                    &cmd.build_id,
-                    max_versions,
+                return Err(RegistryError::RegistrationLimitReached(
+                    version_limit_message(&cmd.deployment_name, &cmd.build_id, max_versions),
                 ));
             }
             // Version writes leave the deployment modifier intact. An identity
@@ -3175,10 +3172,15 @@ pub enum RegistryError {
     #[error("worker deployment precondition failed: {0}")]
     FailedPrecondition(String),
     /// Carry the limit observed at refusal so a conformance override change
-    /// cannot alter the error in transit. Only deployment admission gets
-    /// this namespace-scoped detail, never contention in the retry loop.
+    /// cannot alter the error in transit.
     #[error("reached maximum deployments in namespace ({0})")]
     DeploymentLimitReached(usize),
+    /// Version and task queue limits carry the workflow's message and the
+    /// same namespace-scoped cause as deployment admission. Exhausted CAS
+    /// retries must never be reported as a deployment limit.
+    /// service/worker/workerdeployment/client.go:383-404,1365-1367 @ v1.32.0
+    #[error("{0}")]
+    RegistrationLimitReached(String),
     #[error("{0}")]
     ResourceExhausted(String),
     #[error("invalid worker deployment argument: {0}")]
@@ -3352,15 +3354,17 @@ fn task_queue_family_count(version: &StoredVersion) -> usize {
         .len()
 }
 
-fn version_limit_error(
+fn version_limit_message(
     deployment_name: &DeploymentName,
     build_id: &BuildId,
     max_versions: usize,
-) -> RegistryError {
-    RegistryError::ResourceExhausted(format!(
+) -> String {
+    // Registration uses the dot-separated version even for structured polls.
+    // service/worker/workerdeployment/workflow.go:680-684,718-726 @ v1.32.0
+    format!(
         "cannot add version {} since maximum number of versions ({max_versions}) have been registered in the deployment",
         format_legacy_version_string(deployment_name, build_id)
-    ))
+    )
 }
 
 fn membership_result(
@@ -3378,7 +3382,9 @@ fn membership_result(
 }
 
 fn task_queue_limit_error(task_queue: &str, max_task_queues: usize) -> RegistryError {
-    RegistryError::ResourceExhausted(format!(
+    // The deployment workflow adds the queue name to the version's refusal.
+    // service/worker/workerdeployment/workflow.go:742-750 @ v1.32.0
+    RegistryError::RegistrationLimitReached(format!(
         "cannot add task queue {task_queue} since maximum number of task queues ({max_task_queues}) have been registered in deployment"
     ))
 }
@@ -3462,11 +3468,14 @@ fn create_routing_version(
             active_poller_window(),
         )
     {
-        return Err(version_limit_error(
+        // Routing handles update failures before registration failures, so a
+        // version started by a routing change does not get the poller's cause.
+        // service/worker/workerdeployment/client.go:406-414,914-917,1034-1037 @ v1.32.0
+        return Err(RegistryError::ResourceExhausted(version_limit_message(
             &version.deployment_name,
             &version.build_id,
             max_versions,
-        ));
+        )));
     }
 
     deployment.versions.insert(
@@ -5250,9 +5259,9 @@ mod tests {
             RegistryError::NotFound => RegistryErrorKind::NotFound,
             RegistryError::NotFoundMessage(_) => RegistryErrorKind::NotFound,
             RegistryError::FailedPrecondition(_) => RegistryErrorKind::FailedPrecondition,
-            RegistryError::DeploymentLimitReached(_) | RegistryError::ResourceExhausted(_) => {
-                RegistryErrorKind::ResourceExhausted
-            }
+            RegistryError::DeploymentLimitReached(_)
+            | RegistryError::RegistrationLimitReached(_)
+            | RegistryError::ResourceExhausted(_) => RegistryErrorKind::ResourceExhausted,
             RegistryError::InvalidArgument(_) => RegistryErrorKind::InvalidArgument,
         }
     }
@@ -7855,7 +7864,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             exhausted,
-            RegistryError::ResourceExhausted(
+            RegistryError::RegistrationLimitReached(
                 "cannot add version deployment-a.build-extra since maximum number of versions (100) have been registered in the deployment".to_string()
             )
         );
@@ -7913,7 +7922,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             exhausted,
-            RegistryError::ResourceExhausted(
+            RegistryError::RegistrationLimitReached(
                 "cannot add task queue queue-over-limit since maximum number of task queues (100) have been registered in deployment".to_string()
             )
         );

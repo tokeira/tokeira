@@ -314,11 +314,18 @@ Admission needs only a count up to the namespace limit. DSQL limits the
 input to the count using the namespace prefix of the primary key. The
 in-memory store counts matching keys up to the same bound. Neither reads
 other deployments' versions, queues or metadata on each rejected poll.
-At capacity the registry looks up the requested name once more. If a
-concurrent creator won, the caller retries against that deployment, even
-if the name sorts beyond the first 100. For example, two creates of
-`z` with the same request ID return the winner's token even when another
-start takes the namespace to 101 deployments.
+
+**Decision for concurrent starts with the same name.** At capacity Tokeira
+checks the name again and always retries against a concurrent winner.
+The retry needs no new slot and preserves idempotency even if the name
+sorts beyond the counted keys. Temporal checks the name before counting
+deployments in visibility. If two callers see the name as absent, the
+second can hit the limit if the count includes the winner or succeed if
+it does not. Tokeira chooses the latter outcome
+(`service/worker/workerdeployment/client.go:1184-1202,1521-1534,1566-1584` and
+`service/worker/workerdeployment/util.go:269-270,424-432 @ v1.32.0`).
+For example, two creates of `z` with the same request ID return the
+winner's token even when another start takes the namespace to 101 deployments.
 
 Production uses 100. Conformance builds read `matching.maxDeployments`
 on each admission attempt and report the limit used in the error. For

@@ -326,6 +326,13 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (WORKFLOW_SUGGEST_CONTINUE_AS_NEW_TOTAL, MetricType::Counter),
     (WORKFLOW_TASK_COMPLETED_TOTAL, MetricType::Counter),
     (WORKFLOW_TASK_TIMED_OUT_TOTAL, MetricType::Counter),
+    (SPECULATIVE_WFT_COMMITS_TOTAL, MetricType::Counter),
+    (SPECULATIVE_WFT_ROLLBACKS_TOTAL, MetricType::Counter),
+    (SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, MetricType::Counter),
+    (
+        SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
+        MetricType::Counter,
+    ),
     (ACTIVITY_TASK_STARTED_TOTAL, MetricType::Counter),
     (ACTIVITY_TASK_COMPLETED_TOTAL, MetricType::Counter),
     (ACTIVITY_TASK_FAILED_TOTAL, MetricType::Counter),
@@ -386,6 +393,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
         MetricType::Histogram,
     ),
     (NEXUS_OUTBOUND_REQUESTS_TOTAL, MetricType::Counter),
+    (NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL, MetricType::Counter),
     (
         NEXUS_OUTBOUND_LATENCY_SECONDS,
         MetricType::DurationHistogram,

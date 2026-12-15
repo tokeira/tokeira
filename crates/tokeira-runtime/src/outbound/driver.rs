@@ -117,6 +117,9 @@ struct NexusRetries {
 #[derive(Debug)]
 struct ConversionRetry {
     failures: u32,
+    // A failed stop write retries without calling the handler. Keep the
+    // diagnostic on this acquisition so that retry can report the cause.
+    stop_error: Option<Arc<str>>,
     due: Option<Instant>,
     after: PageStart,
     seen_in_scan: bool,
@@ -129,12 +132,6 @@ struct ConversionRetry {
 // leaves history unchanged. The counter lives on the acquisition and
 // only the final stop is committed to the pending operation.
 const MAX_CONVERSION_FAILURES: u32 = 70;
-
-impl ConversionRetry {
-    fn stop_pending(&self) -> bool {
-        self.failures >= MAX_CONVERSION_FAILURES
-    }
-}
 
 impl NexusStream {
     fn overrides(&self, key: Key) -> bool {
@@ -178,6 +175,7 @@ impl NexusRetries {
     fn admit(&mut self, key: Key, after: PageStart) {
         let gate = self.gates.entry(key).or_insert(ConversionRetry {
             failures: 0,
+            stop_error: None,
             due: None,
             after,
             seen_in_scan: true,
@@ -214,17 +212,12 @@ impl Attempt {
     /// Once the counter reaches the limit, even a failed fenced write
     /// may retry only the stop. Reusing the ordinary cooldown for that
     /// write avoids hot looping if storage is unavailable.
-    pub(crate) fn nexus_stop_pending(&self) -> bool {
-        self.nexus_retry.as_ref().is_some_and(|retry| {
-            retry.retries.upgrade().is_some_and(|retries| {
-                retries
-                    .lock()
-                    .expect("Nexus retry lock poisoned")
-                    .gates
-                    .get(&retry.key)
-                    .is_some_and(ConversionRetry::stop_pending)
-            })
-        })
+    pub(crate) fn nexus_stop(&self) -> Option<(u32, Arc<str>)> {
+        let retry = self.nexus_retry.as_ref()?;
+        let retries = retry.retries.upgrade()?;
+        let state = retries.lock().expect("Nexus retry lock poisoned");
+        let gate = state.gates.get(&retry.key)?;
+        Some((gate.failures, gate.stop_error.clone()?))
     }
 
     /// Return true when the caller must commit the stop. Earlier failures
@@ -232,6 +225,7 @@ impl Attempt {
     pub(crate) fn retry_nexus_conversion(
         &self,
         identities: &dyn tokeira_types::IdentitySource,
+        error: &dyn std::fmt::Display,
     ) -> bool {
         if let Some(retry) = &self.nexus_retry
             // An accepted reply can finish conversion while renewal is
@@ -249,7 +243,8 @@ impl Attempt {
             }
             retry.changed.mark(retry.stream);
             gate.failures = gate.failures.saturating_add(1);
-            if gate.stop_pending() {
+            if gate.failures >= MAX_CONVERSION_FAILURES {
+                gate.stop_error = Some(format!("{error:#}").into());
                 return true;
             }
             let due =
@@ -288,7 +283,7 @@ impl Attempt {
                 state
                     .gates
                     .get(&retry.key)
-                    .is_none_or(|gate| gate.due.is_some() || gate.stop_pending())
+                    .is_none_or(|gate| gate.due.is_some() || gate.stop_error.is_some())
             })
         })
     }
@@ -1129,11 +1124,13 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             return None;
         };
         if follow_on {
-            // Earlier streams can fill this home before its second page.
-            // Charge only rows returned, including those we later skip.
-            discovery.follow_on_remaining -= page.len();
+            // Even an empty page costs a storage round trip. Without a
+            // minimum charge, wakes could repeat it until the next tick.
+            discovery.follow_on_remaining = discovery
+                .follow_on_remaining
+                .saturating_sub(page.len().max(1));
         } else {
-            // A second page belongs to the same pending observation.
+            // Count a pending observation once, on its first page.
             crate::metrics::record_outbound_pending(page.len());
         }
         let full_page = page.len() == limit;

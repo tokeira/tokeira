@@ -300,7 +300,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .ok_or(RecoveryError::Obsolete)?;
         // Storage failure or a lease lapse can interrupt the original
         // write. A saturated acquisition must only retry that write.
-        if acquisition.nexus_stop_pending() {
+        if acquisition.nexus_stop().is_some() {
             return self
                 .stop_nexus_delivery(&row, &pending, &acquisition, owner)
                 .await;
@@ -707,7 +707,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             ) {
                                 Ok(resolution) => resolution,
                                 Err(error) => {
-                                    if acquisition.retry_nexus_conversion(self.identities.as_ref())
+                                    if acquisition
+                                        .retry_nexus_conversion(self.identities.as_ref(), &error)
                                     {
                                         return self
                                             .stop_nexus_delivery(row, &pending, acquisition, owner)
@@ -961,7 +962,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         match external_handler_failure(&error_type, failure.as_ref()) {
                             Ok(failure) => failure,
                             Err(error) => {
-                                if acquisition.retry_nexus_conversion(self.identities.as_ref()) {
+                                if acquisition
+                                    .retry_nexus_conversion(self.identities.as_ref(), &error)
+                                {
                                     return self
                                         .stop_nexus_delivery(row, &pending, acquisition, owner)
                                         .await;

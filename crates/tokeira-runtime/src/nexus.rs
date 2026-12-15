@@ -1015,8 +1015,8 @@ impl Eq for NexusDeliveryAuthority {}
 #[derive(Clone, Debug)]
 pub enum NexusWorkerResult {
     /// Matching accepted the reply but history could not convert it.
-    /// Retry the same delivery or commit its stop without recording a call.
-    ConversionFailed,
+    /// The error is for the stop log only. No call or failure goes into history.
+    ConversionFailed(String),
     /// Outcome of a StartOperation invocation.
     Start(NexusResolution),
     /// Outcome of cancellation delivery, independent of operation completion.

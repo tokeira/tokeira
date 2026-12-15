@@ -1055,12 +1055,22 @@ handler again.
    SHALL resolve the operation and remove the stop with the pending record.
 7. WHERE no stop is present, THE store SHALL preserve the encoded run and
    snapshot layouts, including the representation of attempt times.
-8. WHEN ticks and wakes alternate, THE driver SHALL allow either pass to spend
-   the shared allowance of 112 follow-on descriptors per tick interval,
-   charging only descriptors read. For example, a home that fills before
-   its second page leaves the full balance for another visit.
-9. WHEN a stop commits, THE runtime SHALL warn once with the run, operation,
-   delivery kind and attempt and count one stop for that namespace and method.
+8. WHEN ticks and wakes alternate, THE driver SHALL share an allowance of
+   112 between them per tick interval. Each successful follow-on read SHALL
+   cost the number of descriptors returned, with a minimum of one. For
+   example, a request for seven that returns two costs two. An empty page
+   costs one. A home that fills before the read spends nothing.
+9. WHEN a stop commits, THE runtime SHALL log one error with the namespace,
+   workflow ID, run ID, operation ID, start or cancel, completed attempt count,
+   conversion failure count and last conversion error. The message SHALL
+   explain that the operation stays pending until it completes, times out
+   or is canceled, or the run is reset. THE runtime SHALL count one stop by
+   namespace and method only. For example, if the first write fails and the
+   retry commits, only the retry produces the error log and increments the
+   counter. Temporal logs and counts the terminal task failure when the
+   unexpected error count reaches the limit
+   (`service/history/queues/executable.go:229-234,574-582,614-620` and
+   `service/history/tasks/utils.go:31-39 @ v1.32.0`).
 10. WHEN reset rebuilds a pending operation from history, THE runtime SHALL
     allow delivery again if the operation is eligible. For example, a reset
     after scheduling and before start makes the start eligible again.

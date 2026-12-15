@@ -310,6 +310,11 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
   - [x] 7.4 Check the delivery and recovery paths for assumptions about stopped starts.
     - _Requirements: 15.3, 15.4, 15.6_
     - DONE. Worker capacity estimates exclude stopped deliveries. Timeout reconstruction still reads the pending record.
+  - [x] 7.5 Report committed stops and bound empty follow-on reads.
+    - _Requirements: 15.8, 15.9_
+    - DONE. Tests check the error and counter on start and cancel, a
+      failed write followed by a successful retry, the count through
+      recovery and the allowance after short and empty reads.
 
 ## Task Dependency Graph
 

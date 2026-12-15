@@ -1612,6 +1612,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                 None
             };
             let committed_command = message.command.clone();
+            // Once the write lands, discovery can retire the acquisition's
+            // retry entry before the lane resumes. Keep the diagnostic out
+            // of the kernel command and take it before the commit.
+            let nexus_stop = match &message.command {
+                Command::NexusDeliveryStopped { .. } => message
+                    .outbound
+                    .as_ref()
+                    .and_then(|submission| submission.attempt.nexus_stop()),
+                _ => None,
+            };
             let command_type = command_type_name(&message.command);
             runtime_metrics::record_lane_queue_wait(message.enqueued_at.elapsed());
             let processing_start = std::time::Instant::now();
@@ -1740,23 +1750,29 @@ async fn run_activation_with_cache<K, R, P, C>(
                                     ("start", "StartOperation")
                                 }
                                 tokeira_kernel::OperationKind::NexusCancel => {
-                                    ("cancellation", "CancelOperation")
+                                    ("cancel", "CancelOperation")
                                 }
                                 _ => unreachable!("the kernel fences stops to Nexus deliveries"),
                             };
-                            tracing::warn!(
-                                run_key = ?message.run_key,
+                            let namespace =
+                                publisher.metric_namespace(new_state.namespace_id).await;
+                            let namespace = namespace.as_deref().unwrap_or("_unknown_");
+                            // The invocation's completed attempts stay unchanged
+                            // while history retries conversion of the reply.
+                            let (unexpected_error_attempts, error) = nexus_stop.unzip();
+                            tracing::error!(
+                                namespace,
+                                namespace_id = %new_state.namespace_id.0,
+                                workflow_id = %new_state.workflow_id.0,
+                                run_id = %new_state.run_id.0,
                                 %operation_id,
                                 kind,
                                 attempt = incarnation.attempt,
-                                "Nexus delivery stopped after repeated failure conversion errors"
+                                unexpected_error_attempts,
+                                error = error.as_deref(),
+                                "Nexus delivery stopped after repeated conversion errors. The operation stays pending until it completes, times out or is canceled, or the run is reset."
                             );
-                            let namespace =
-                                publisher.metric_namespace(new_state.namespace_id).await;
-                            runtime_metrics::record_nexus_delivery_stop(
-                                namespace.as_deref().unwrap_or("_unknown_"),
-                                method,
-                            );
+                            runtime_metrics::record_nexus_delivery_stop(namespace, method);
                         }
                         // Clear on every committed started-task closure, including
                         // transient failures with no history event. Do this in the

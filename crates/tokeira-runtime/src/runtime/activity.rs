@@ -1727,10 +1727,10 @@ where
         // Count a consumed reply even during a temporary lease lapse.
         // Only a valid acquisition can commit. On renewal the same
         // acquisition retries the stop without calling the handler.
-        if matches!(result, crate::NexusWorkerResult::ConversionFailed)
+        if let crate::NexusWorkerResult::ConversionFailed(error) = &result
             && !authority
                 .attempt
-                .retry_nexus_conversion(self.identities.as_ref())
+                .retry_nexus_conversion(self.identities.as_ref(), error)
         {
             return Ok(false);
         }
@@ -1757,7 +1757,7 @@ where
             return Ok(false);
         };
         let command = match (row.incarnation.key.kind, result) {
-            (_, crate::NexusWorkerResult::ConversionFailed) => Command::NexusDeliveryStopped {
+            (_, crate::NexusWorkerResult::ConversionFailed(_)) => Command::NexusDeliveryStopped {
                 operation_id: pending.operation_id.clone(),
                 incarnation: row.incarnation,
                 now: self.clock.now(),

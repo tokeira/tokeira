@@ -879,7 +879,7 @@ async fn a_full_home_leaves_its_follow_on_allowance_for_the_next_wake() {
     let home = ShardId(0);
     let mut start = start_on_home(home, 1, clock.now());
     let run = start.next_state.run_key;
-    for event in 100..=102 {
+    for event in 100..=103 {
         insert(&mut start.next_state, event);
     }
     start
@@ -926,7 +926,8 @@ async fn a_full_home_leaves_its_follow_on_allowance_for_the_next_wake() {
         take_limits(&repo, OperationKind::ExternalSignal),
         [1, ROWS_PER_VISIT - 1]
     );
-    assert_eq!(pass.discovery.follow_on_remaining, FOLLOW_ON_ALLOWANCE - 1);
+    // The short page returns two signals even though only one fits.
+    assert_eq!(pass.discovery.follow_on_remaining, FOLLOW_ON_ALLOWANCE - 2);
     let result = pass.tasks.join_next_with_id().await.unwrap();
     pass.complete(result);
     assert!(
@@ -936,6 +937,32 @@ async fn a_full_home_leaves_its_follow_on_allowance_for_the_next_wake() {
             .unwrap()
             .contains(&(OperationKind::ExternalSignal, 102))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_follow_on_spends_one_read_and_wakes_cannot_refill_it() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let home = ShardId(0);
+    commit_starts(&repo, home, 1, clock.now(), 0, 1).await;
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(HoldStarts(Default::default())),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.home_in_flight.insert(home, MAX_PER_HOME - 1);
+    pass.discovery.follow_on_remaining = 1;
+    pass.discover(DiscoveryPass::Wake).await;
+    assert_eq!(take_limits(&repo, OperationKind::NexusStart), [1, 1]);
+    assert_eq!(pass.discovery.follow_on_remaining, 0);
+    pass.discover(DiscoveryPass::Wake).await;
+    assert_eq!(take_limits(&repo, OperationKind::NexusStart), [1]);
+    assert!(pass.tasks.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1492,7 +1519,7 @@ async fn deadline_selection_uses_published_timers_without_the_nexus_lock() {
     let key = Work::Operation(delivery.row.clone()).key();
     delivery
         .attempt
-        .retry_nexus_conversion(&tokeira_types::RandomIdentities);
+        .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
     pass.refresh_timers();
     assert!(pass.deadline().is_none(), "the delivery is still busy");
     let (id, result) = pass.tasks.join_next_with_id().await.unwrap().unwrap();
@@ -1613,7 +1640,7 @@ async fn settled_deliveries_preserve_nexus_conversion_and_reply_gates() {
                 } else {
                     9
                 };
-                attempt.retry_nexus_conversion(&tokeira_types::RandomIdentities);
+                attempt.retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
             }
             3 => attempt.hold_nexus_reply(due),
             4 => outstanding = Some(attempt),
@@ -1646,7 +1673,12 @@ async fn settled_deliveries_preserve_nexus_conversion_and_reply_gates() {
     }
     pass.discover(DiscoveryPass::Tick).await;
     assert!(pass.nexus[&stream].state().gates.contains_key(&key(2)));
-    assert!(pass.nexus[&stream].state().gates[&key(1)].stop_pending());
+    assert_eq!(
+        pass.nexus[&stream].state().gates[&key(1)]
+            .stop_error
+            .as_deref(),
+        Some("bad reply")
+    );
     pass.discover(DiscoveryPass::Tick).await;
     assert!(pass.nexus[&stream].state().gates.is_empty());
     assert!(pass.deadline().is_none());
@@ -1712,7 +1744,7 @@ async fn lease_renewal_retries_an_interrupted_stop_write() {
         .failures = MAX_CONVERSION_FAILURES - 1;
     delivery
         .attempt
-        .retry_nexus_conversion(&tokeira_types::RandomIdentities);
+        .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
     let acquisition = &delivery.attempt.acquisition;
     *acquisition.deadline.lock().unwrap() = Some(Instant::now());
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -1726,7 +1758,10 @@ async fn lease_renewal_retries_an_interrupted_stop_write() {
     pass.complete(result);
     let retry = rx.try_recv().unwrap();
     assert_eq!(retry.row.incarnation, delivery.row.incarnation);
-    assert!(retry.attempt.nexus_stop_pending());
+    assert_eq!(
+        retry.attempt.nexus_stop(),
+        Some((MAX_CONVERSION_FAILURES, "bad reply".into()))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1765,7 +1800,7 @@ async fn conversion_during_lease_lapse_counts_and_rearms_only_on_renewal() {
     assert!(!pass.retry.entries.contains_key(&key));
     delivery
         .attempt
-        .retry_nexus_conversion(&tokeira_types::RandomIdentities);
+        .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
     pass.refresh_timers();
     assert!(pass.deadline().is_none());
     let due = {
@@ -1826,7 +1861,7 @@ async fn reacquisition_keeps_the_cooldown_and_detaches_old_worker_replies() {
     let first = rx.try_recv().unwrap();
     first
         .attempt
-        .retry_nexus_conversion(&tokeira_types::RandomIdentities);
+        .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
     pass.refresh_timers();
     assert_eq!(pass.deadline().unwrap().0, Instant::now());
     {
@@ -1900,7 +1935,7 @@ async fn unconvertible_worker_reply_retries_the_same_task_until_the_stop() {
         assert!(crate::nexus_failure_to_temporal(&body).is_err());
         let stop = delivery
             .attempt
-            .retry_nexus_conversion(&tokeira_types::RandomIdentities);
+            .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
         assert_eq!(stop, failures == 69);
     }
     cancel.cancel();

@@ -3473,10 +3473,10 @@ impl BasicKernel {
                     HistoryEventKind::NexusOperationCanceled {
                         operation_id: pending.operation_id.clone(),
                         scheduled_event_id: pending.scheduled_event_id,
-                        // Carry the operation identity so the edge wraps the canceled event in a
-                        // NexusOperationFailureInfo (cause: CanceledFailureInfo) — without it the
-                        // caller decodes no failure (`createNexusOperationFailure`,
-                        // `completion.go:88-104 @ v1.31.0`).
+                        // Without a recorded failure the edge needs the identity
+                        // to wrap the canceled cause as a Nexus operation failure
+                        // (components/nexusoperations/completion.go:90-114 and
+                        // components/nexusoperations/executors.go:944-960 @ v1.32.0).
                         endpoint: pending.endpoint.clone(),
                         service: pending.service.clone(),
                         operation: pending.operation.clone(),

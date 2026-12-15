@@ -876,6 +876,7 @@ fn nexus_owner(
         1,
         LaneConfig {
             controller_managed_placement: true,
+            max_occ_retries: 0,
             ..Default::default()
         },
         TimerScannerConfig::default(),
@@ -920,7 +921,9 @@ async fn fail_worker_conversions(
         let committed = runtime
             .resolve_nexus_worker_result(
                 authority,
-                tokeira_runtime::NexusWorkerResult::ConversionFailed,
+                tokeira_runtime::NexusWorkerResult::ConversionFailed(format!(
+                    "invalid reply {failure}"
+                )),
             )
             .await?;
         assert_eq!(committed, failure == 70);
@@ -930,6 +933,8 @@ async fn fail_worker_conversions(
 
 #[tokio::test(start_paused = true)]
 async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<()> {
+    let recorder = DebuggingRecorder::new();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
     let clock = Arc::new(NexusClock(Mutex::new(OffsetDateTime::now_utc())));
     let store = Arc::new(InMemoryStore::with_shard_count(1).with_clock(clock.clone()));
     let ns = NamespaceId::new();
@@ -959,6 +964,7 @@ async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<
         tokeira_storage::LeaseOutcome::Renewed { epoch }
     );
     fail_worker_conversions(&second, ns, 70..=70).await?;
+    assert_delivery_stops(&recorder, "StartOperation", 1);
     let broker = second.nexus_task_broker();
     let queue = TaskQueueName("nexus-q".into());
     assert_eq!(store.read_history(run, 0, 64).await?, history);
@@ -1063,6 +1069,113 @@ async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<
         assert!(state.pending_nexus_operations.is_empty());
         next.relinquish_shard(home).await;
     }
+    assert_delivery_stops(&recorder, "StartOperation", 1);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct StopLog {
+    level: tracing::Level,
+    fields: std::collections::BTreeMap<&'static str, String>,
+}
+
+struct StopLogs(tokio::sync::mpsc::UnboundedSender<StopLog>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StopLogs {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event
+            .metadata()
+            .fields()
+            .field("unexpected_error_attempts")
+            .is_none()
+        {
+            return;
+        }
+        let mut log = StopLog {
+            level: *event.metadata().level(),
+            fields: Default::default(),
+        };
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                log.fields.insert(
+                    field.name(),
+                    format!("{value:?}").trim_matches('"').to_owned(),
+                );
+            },
+        );
+        self.0.send(log).unwrap();
+    }
+}
+
+fn assert_stop_log(log: StopLog, state: &tokeira_kernel::WorkflowState, kind: &str, error: &str) {
+    assert_eq!(log.level, tracing::Level::ERROR);
+    assert_eq!(log.fields["namespace"], "backing");
+    assert_eq!(log.fields["namespace_id"], state.namespace_id.0.to_string());
+    assert_eq!(log.fields["workflow_id"], state.workflow_id.0);
+    assert_eq!(log.fields["run_id"], state.run_id.0.to_string());
+    assert_eq!(log.fields["operation_id"], "op");
+    assert_eq!(log.fields["kind"], kind);
+    assert_eq!(log.fields["attempt"], "0");
+    assert_eq!(log.fields["unexpected_error_attempts"], "70");
+    assert_eq!(log.fields["error"], error);
+    assert!(log.fields["message"].contains(
+        "The operation stays pending until it completes, times out or is canceled, or the run is reset."
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nexus_stop_counts_and_logs_only_when_the_write_retry_commits() -> Result<()> {
+    let (tx, mut logs) = tokio::sync::mpsc::unbounded_channel();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(StopLogs(tx)));
+    let recorder = DebuggingRecorder::new();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let clock = Arc::new(NexusClock(Mutex::new(OffsetDateTime::now_utc())));
+    let store = Arc::new(InMemoryStore::with_shard_count(1).with_clock(clock.clone()));
+    let ns = NamespaceId::new();
+    let runtime = nexus_owner(store.clone(), ns, "owner", clock.clone());
+    runtime.acquire_shard(ShardId(0)).await?;
+    let run = applied_state(
+        &runtime
+            .start_workflow(start_request(ns, WorkflowId("retry-stop".into()), "start"))
+            .await?,
+    )
+    .run_key;
+    finish_task(&runtime, ns, vec![external_operation()]).await?;
+    *clock.0.lock().unwrap() = OffsetDateTime::now_utc();
+    fail_worker_conversions(&runtime, ns, 1..=69).await?;
+    store.inject_conflict(run, 1).await;
+    let error = fail_worker_conversions(&runtime, ns, 70..=70)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("lane OCC retry exhausted"),
+        "{error:#}"
+    );
+    let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+        panic!("missing run")
+    };
+    assert!(!state.pending_nexus_operations["op"].delivery_stopped);
+    assert_delivery_stops(&recorder, "StartOperation", 0);
+    assert!(logs.is_empty());
+
+    let log = tokio::time::timeout(NEXUS_TASK_WAIT, logs.recv())
+        .await?
+        .unwrap();
+    assert_stop_log(log, &state, "start", "invalid reply 70");
+    let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+        panic!("missing run")
+    };
+    assert!(state.pending_nexus_operations["op"].delivery_stopped);
+    assert!(
+        runtime
+            .nexus_task_broker()
+            .poll(ns, TaskQueueName("nexus-q".into()), NEXUS_TASK_WAIT)
+            .await
+            .is_none()
+    );
+    assert_delivery_stops(&recorder, "StartOperation", 1);
+    assert!(logs.is_empty());
     Ok(())
 }
 
@@ -1071,11 +1184,15 @@ async fn stop_http_delivery(
     ns: NamespaceId,
     cancel: bool,
 ) -> Result<(TokeiraRuntime<InMemoryStore>, Arc<MockNexusClient>, RunKey)> {
+    let (tx, mut logs) = tokio::sync::mpsc::unbounded_channel();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(StopLogs(tx)));
     let recorder = DebuggingRecorder::new();
     let _metrics = metrics::set_default_local_recorder(&recorder);
     let malformed = tokeira_runtime::NexusHttpFailureBody::from_completion(
         br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#,
     )?;
+    let error = tokeira_runtime::publisher::nexus_failure_to_temporal(&malformed).unwrap_err();
     let client = Arc::new(MockNexusClient::new(
         if cancel {
             NexusStartResult::AsyncAccepted {
@@ -1139,6 +1256,9 @@ async fn stop_http_delivery(
         })
         .await?;
     }
+    let log = tokio::time::timeout(NEXUS_TASK_WAIT, logs.recv())
+        .await?
+        .unwrap();
     assert!(
         store
             .read_operation_page(ShardId(0), kind, ScanBound::Capture, None, 1)
@@ -1153,6 +1273,26 @@ async fn stop_http_delivery(
         panic!("missing run")
     };
     assert!(state.pending_nexus_operations["op"].delivery_stopped);
+    assert_stop_log(
+        log,
+        &state,
+        if cancel { "cancel" } else { "start" },
+        &format!("{error:#}"),
+    );
+    assert!(logs.is_empty());
+    assert_delivery_stops(
+        &recorder,
+        if cancel {
+            "CancelOperation"
+        } else {
+            "StartOperation"
+        },
+        1,
+    );
+    Ok((runtime, client, run))
+}
+
+fn assert_delivery_stops(recorder: &DebuggingRecorder, method: &str, expected: u64) {
     let mut stops = 0;
     for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
         if key.key().name() == tokeira_runtime::metrics::NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL {
@@ -1163,20 +1303,14 @@ async fn stop_http_delivery(
                 .collect::<std::collections::HashMap<_, _>>();
             assert_eq!(labels.len(), 2);
             assert_eq!(labels["namespace"], "backing");
-            assert_eq!(
-                labels["method"],
-                if cancel {
-                    "CancelOperation"
-                } else {
-                    "StartOperation"
-                }
-            );
-            assert_eq!(value, DebugValue::Counter(1));
-            stops += 1;
+            assert_eq!(labels["method"], method);
+            let DebugValue::Counter(count) = value else {
+                panic!("expected stop counter")
+            };
+            stops += count;
         }
     }
-    assert_eq!(stops, 1);
-    Ok((runtime, client, run))
+    assert_eq!(stops, expected);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1281,7 +1415,7 @@ async fn cancel_on_a_stopped_start_creates_no_descriptor_or_http_call() -> Resul
             },
         )
         .await?;
-    let rebuilt = wait_for_run(&store, reset.successor_run_key, |state| {
+    let rebuilt = wait_for_run_paused(&store, reset.successor_run_key, |state| {
         state
             .pending_nexus_operations
             .get("op")
@@ -3475,6 +3609,24 @@ fn system_completion_callback(token: &str) -> CompletionCallback {
 }
 
 /// Poll the run state until `predicate` holds (bounded), mirroring `wait_for_history`.
+async fn wait_for_run_paused(
+    store: &InMemoryStore,
+    run_key: RunKey,
+    predicate: impl Fn(&tokeira_kernel::WorkflowState) -> bool,
+) -> Result<tokeira_kernel::WorkflowState> {
+    tokio::time::timeout(NEXUS_TASK_WAIT, async {
+        loop {
+            if let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run_key).await?
+                && predicate(&state)
+            {
+                return Ok(state);
+            }
+            tokio::time::advance(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
 async fn wait_for_run<F>(
     store: &InMemoryStore,
     run_key: RunKey,

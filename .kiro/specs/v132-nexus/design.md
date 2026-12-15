@@ -917,24 +917,32 @@ execution, without invoking the handler
 and `common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`).
 Tokeira commits the stop as soon as it counts the 70th error. Its queues
 are reconstructible, so a queue entry alone would lose the stop during
-recovery. Only the count before the stop lives in memory.
+recovery. The conversion count and the last error live only in memory.
 
 **Decision on recovery and diagnostics.** A reset re-arms eligible delivery.
 For example, replay through a schedule with no start rebuilds the operation
 with `delivery_stopped` false because no history event records a stop.
 Temporal refreshes tasks on rebuilt state
 (`service/history/ndc/state_rebuilder.go:137-142 @ v1.32.0`).
-Temporal logs a terminal task failure at error level, counts it and
-records dead-letter writes. Operators can list and merge those tasks
-(`service/history/queues/executable.go:402-421,614-620` and
+Temporal logs a terminal task failure at error level with the namespace,
+workflow and run IDs, unexpected error count and last error. It counts
+the failure and records dead-letter writes. Operators can list and merge
+those tasks
+(`service/history/queues/executable.go:229-234,402-421,574-582,614-620`,
+`service/history/tasks/utils.go:31-39` and
 `service/frontend/admin_handler.go:1801-1817,1857-1890 @ v1.32.0`).
-Tokeira has no dead-letter queue to merge because delivery is derived
-from the run. The operation can still complete or time out. The runtime
-therefore warns once when the stop commits, with the run key, operation
-id, start or cancellation and completed attempt count. It increments
+Tokeira derives delivery from the run and has no queue of failed tasks
+to merge. The runtime logs one error when the stop commits. It names the
+namespace, workflow ID, run ID, operation ID and start or cancel. It
+includes both counts and the last conversion error. For example, a start
+can stop after 70 conversion failures with zero completed attempts.
+The message explains that the operation stays pending until it completes,
+times out or is canceled, or the run is reset. The runtime increments
 `tokeira_runtime_nexus_outbound_delivery_stops_total` for the namespace
-and method (`StartOperation` or `CancelOperation`). A failed write or
-delivery rediscovery produces no stop count.
+and method (`StartOperation` or `CancelOperation`) only. A failed write
+or rediscovery produces neither the stop log nor the count. The acquisition
+keeps the last error for a write retry. The lane copies it before committing
+because discovery can retire the retry entry as soon as the stop is visible.
 
 The runtime counts HTTP and accepted worker replies on the original
 acquisition. It submits `NexusDeliveryStopped` through the same fenced
@@ -989,13 +997,14 @@ The first page asks for the free slots. If a full page leaves slots free,
 a follow-on can use the balance of the eight. For example, with one slot
 free, a start due tomorrow can cost one read of one descriptor and a second
 read of seven. A cooldown, busy key or unaccepted intent can also leave
-room. Each tick replaces the unused allowance with 112 descriptors,
-enough for sixteen visits with seven descriptors left each. Any pass can
-spend that allowance until the next tick. A follow-on costs only the
-descriptors returned. For example, a page of two costs two even if the
-driver asked for seven. A full home, lost lease or failed read that
-returns no descriptors costs nothing. A tick can spend the whole
-allowance. Alternation gives no home a guaranteed second page, and a
+room. Each tick replaces the unused allowance with 112, enough for
+sixteen visits with seven descriptors left each. Any pass can spend
+that allowance until the next tick. A successful follow-on costs one
+per descriptor returned, with a minimum of one because even an empty
+page takes a storage round trip. For example, a request for seven that
+returns two costs two. An empty page costs one. Failed reads and reads
+skipped for a full home or lost lease cost nothing. A tick can spend
+the whole allowance. No home is guaranteed a second page, and a
 burst of wakes cannot replenish the allowance.
 
 Follow-ons wait for all first pages and yield to due deadlines. If
@@ -1006,9 +1015,10 @@ Each deadline read uses one page limited to free slots.
 
 With T ticks and W wake passes, discovery reads at most
 `128 × (T + W)` descriptors. At ten ticks per second this gives
-`1,280 + 128 × W`, including at most 1,120 follow-on descriptors across
-those ten intervals. W counts passes after notification coalescing and
-has no fixed limit. With no skips, each descriptor uses a delivery slot,
+`1,280 + 128 × W`. Across those ten intervals the sum of follow-on
+descriptors and successful empty follow-on reads is at most 1,120.
+W counts passes after notification coalescing and has no fixed limit.
+With no skips, each descriptor uses a delivery slot,
 at most 32 per pass or `320 + 32 × W` at ten ticks. Deadline reads are
 separate.
 

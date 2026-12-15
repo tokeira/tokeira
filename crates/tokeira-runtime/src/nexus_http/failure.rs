@@ -39,11 +39,13 @@ impl NexusWorkerFailureError {
     /// (common/nexus/nexusrpc/client.go:98-133,346-355,
     /// common/nexus/nexusrpc/server.go:172-176, service/frontend/nexus_handler.go:560-564
     /// and components/nexusoperations/executors.go:1062-1089 @ v1.32.0).
-    pub fn attempt_failure(self, handler: bool) -> Option<tokeira_proto::failure::Failure> {
+    /// History conversion errors pass through for the stop log because
+    /// they do not represent a failed call.
+    pub fn attempt_failure(self, handler: bool) -> Result<tokeira_proto::failure::Failure> {
         match self {
-            Self::History(_) => None,
-            Self::Marshal => Some(crate::publisher::handler_failure("INTERNAL", "")),
-            Self::EmptyOutcome => Some(crate::publisher::handler_failure(
+            Self::History(error) => Err(error),
+            Self::Marshal => Ok(crate::publisher::handler_failure("INTERNAL", "")),
+            Self::EmptyOutcome => Ok(crate::publisher::handler_failure(
                 "INTERNAL",
                 "empty outcome",
             )),
@@ -53,7 +55,7 @@ impl NexusWorkerFailureError {
                 } else {
                     message
                 };
-                Some(crate::publisher::call_error_failure(message, false))
+                Ok(crate::publisher::call_error_failure(message, false))
             }
         }
     }

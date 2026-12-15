@@ -1872,8 +1872,8 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             history::NexusOperationCanceledEventAttributes {
                 request_id: operation_id.clone(),
                 scheduled_event_id: *scheduled_event_id,
-                // History without a handler failure still needs both types
-                // so the caller can recognize a canceled Nexus operation
+                // Even without a handler failure the caller needs the operation
+                // wrapper and a canceled cause to recognize Nexus cancellation
                 // (components/nexusoperations/completion.go:90-114 and
                 // components/nexusoperations/executors.go:944-960 @ v1.32.0).
                 failure: Some(proto_failure::Failure {

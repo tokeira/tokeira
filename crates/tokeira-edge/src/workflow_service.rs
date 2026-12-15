@@ -3210,7 +3210,13 @@ impl WorkflowService {
         .await
     }
 
-    async fn nexus_conversion_failed(&self, delivery: tokeira_runtime::NexusDeliveryAuthority) {
+    async fn nexus_conversion_failed(
+        &self,
+        delivery: tokeira_runtime::NexusDeliveryAuthority,
+        run_key: RunKey,
+        operation_id: &str,
+        conversion_error: anyhow::Error,
+    ) {
         // Matching already accepted the reply. Losing the acquisition
         // cannot change the worker acknowledgement
         // (service/matching/matching_engine.go:2803-2826 @ v1.32.0).
@@ -3218,13 +3224,17 @@ impl WorkflowService {
             .runtime
             .resolve_nexus_worker_result(
                 delivery,
-                tokeira_runtime::NexusWorkerResult::ConversionFailed,
+                tokeira_runtime::NexusWorkerResult::ConversionFailed(format!(
+                    "{conversion_error:#}"
+                )),
             )
             .await
         {
             tracing::warn!(
+                run_key = %run_key.0,
+                %operation_id,
                 %error,
-                "Nexus delivery stop failed. Discovery retries the write only on the same acquisition. A new owner restarts the failure count"
+                "Nexus delivery stop failed. Discovery retries the write only on the same acquisition. A new owner restarts the failure count."
             );
         }
     }
@@ -3432,11 +3442,20 @@ impl WorkflowService {
                 let resolution = match converted {
                     Ok(resolution) => resolution,
                     Err(error) => {
-                        let Some(failure) = error.attempt_failure(false) else {
-                            if let Some(delivery) = authority {
-                                self.nexus_conversion_failed(delivery).await;
+                        let failure = match error.attempt_failure(false) {
+                            Ok(failure) => failure,
+                            Err(error) => {
+                                if let Some(delivery) = authority {
+                                    self.nexus_conversion_failed(
+                                        delivery,
+                                        run_key,
+                                        &operation_id,
+                                        error,
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
                             }
-                            return Ok(());
                         };
                         let completed_at = self.clock().now();
                         NexusResolution::AttemptFailed {
@@ -3622,11 +3641,20 @@ impl WorkflowService {
                 let failure = match converted {
                     Ok(failure) => failure,
                     Err(error) => {
-                        let Some(failure) = error.attempt_failure(true) else {
-                            if let Some(delivery) = authority {
-                                self.nexus_conversion_failed(delivery).await;
+                        let failure = match error.attempt_failure(true) {
+                            Ok(failure) => failure,
+                            Err(error) => {
+                                if let Some(delivery) = authority {
+                                    self.nexus_conversion_failed(
+                                        delivery,
+                                        run_key,
+                                        &operation_id,
+                                        error,
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
                             }
-                            return Ok(());
                         };
                         outbound_tags.outcome =
                             if crate::translate::nexus::failure_has_nexus_handler_info(&failure) {

@@ -3224,9 +3224,9 @@ impl WorkflowService {
             .runtime
             .resolve_nexus_worker_result(
                 delivery,
-                tokeira_runtime::NexusWorkerResult::ConversionFailed(format!(
-                    "{conversion_error:#}"
-                )),
+                tokeira_runtime::NexusWorkerResult::ConversionFailed(
+                    tokeira_runtime::nexus_conversion_diagnostic(&conversion_error),
+                ),
             )
             .await
         {

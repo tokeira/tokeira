@@ -1760,6 +1760,9 @@ async fn run_activation_with_cache<K, R, P, C>(
                             // The invocation's completed attempts stay unchanged
                             // while history retries conversion of the reply.
                             let (unexpected_error_attempts, error) = nexus_stop.unzip();
+                            // If storage commits but returns an error, the retry
+                            // finds the delivery already stopped. That loses the
+                            // log and count, but cannot double-count a stop.
                             tracing::error!(
                                 namespace,
                                 namespace_id = %new_state.namespace_id.0,
@@ -1769,7 +1772,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 kind,
                                 attempt = incarnation.attempt,
                                 unexpected_error_attempts,
-                                error = error.as_deref(),
+                                error = error.flatten().as_deref(),
                                 "Nexus delivery stopped after repeated conversion errors. The operation stays pending until it completes, times out or is canceled, or the run is reset."
                             );
                             runtime_metrics::record_nexus_delivery_stop(namespace, method);

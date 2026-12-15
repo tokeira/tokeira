@@ -211,11 +211,17 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 10.4_
 
 - [ ] 4. Registry and Ledger
-  - [ ] 4.1 Registry_Skips, each with its cited reason: the `CrossTree` and
-    `AfterFrameworkFlip` leaves, `TestNexusOperationSystemEndpoint`, the token-migration
-    leaves, `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite`, and
-    `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`.
+  - [x] 4.1 Classify the HSM `CrossTree` and `AfterFrameworkFlip` methods and,
+    in both modes, `TestNexusOperationSystemEndpoint` and the token migration
+    case. In `TestNexusStandaloneTestSuite` and `TestNexusWorkflowUpdateTestSuite`
+    skip only cases requiring standalone operations, validation behind the
+    gate or registered update callbacks. Skip
+    `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`
+    because it counts registered callbacks.
     - _Requirements: 10.2_
+    - DONE. The 40 names in the fork's `tests/testcore/tokeira_conformance_skip.go`
+      match its audit for these cases. The [eight cases that run with the gates off](requirements.md#cases-that-run-with-the-gates-off)
+      include both list and count `NamespaceNotFound` cases and six update methods.
   - [ ] 4.2 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM`,
     `TestNexusWorkflowTestSuiteHSM`, `TestNexusWorkflowTestSuiteCHASM`,
     `TestNexusEndpointsCommonSuite`, `TestNexusEndpointsMatchingSuite`,

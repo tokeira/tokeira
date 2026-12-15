@@ -116,9 +116,9 @@ struct NexusRetries {
 
 #[derive(Debug)]
 struct ConversionRetry {
+    // At the limit only the stop write may retry, even if the diagnostic
+    // is absent. Neither reply holds nor delivery depend on retaining text.
     failures: u32,
-    // A failed stop write retries without calling the handler. Keep the
-    // diagnostic on this acquisition so that retry can report the cause.
     stop_error: Option<Arc<str>>,
     due: Option<Instant>,
     after: PageStart,
@@ -132,6 +132,12 @@ struct ConversionRetry {
 // leaves history unchanged. The counter lives on the acquisition and
 // only the final stop is committed to the pending operation.
 const MAX_CONVERSION_FAILURES: u32 = 70;
+
+impl ConversionRetry {
+    fn stop_pending(&self) -> bool {
+        self.failures >= MAX_CONVERSION_FAILURES
+    }
+}
 
 impl NexusStream {
     fn overrides(&self, key: Key) -> bool {
@@ -212,12 +218,13 @@ impl Attempt {
     /// Once the counter reaches the limit, even a failed fenced write
     /// may retry only the stop. Reusing the ordinary cooldown for that
     /// write avoids hot looping if storage is unavailable.
-    pub(crate) fn nexus_stop(&self) -> Option<(u32, Arc<str>)> {
+    pub(crate) fn nexus_stop(&self) -> Option<(u32, Option<Arc<str>>)> {
         let retry = self.nexus_retry.as_ref()?;
         let retries = retry.retries.upgrade()?;
         let state = retries.lock().expect("Nexus retry lock poisoned");
         let gate = state.gates.get(&retry.key)?;
-        Some((gate.failures, gate.stop_error.clone()?))
+        gate.stop_pending()
+            .then(|| (gate.failures, gate.stop_error.clone()))
     }
 
     /// Return true when the caller must commit the stop. Earlier failures
@@ -243,8 +250,8 @@ impl Attempt {
             }
             retry.changed.mark(retry.stream);
             gate.failures = gate.failures.saturating_add(1);
-            if gate.failures >= MAX_CONVERSION_FAILURES {
-                gate.stop_error = Some(format!("{error:#}").into());
+            if gate.stop_pending() {
+                gate.stop_error = Some(crate::nexus_conversion_diagnostic(error).into());
                 return true;
             }
             let due =
@@ -283,7 +290,7 @@ impl Attempt {
                 state
                     .gates
                     .get(&retry.key)
-                    .is_none_or(|gate| gate.due.is_some() || gate.stop_error.is_some())
+                    .is_none_or(|gate| gate.due.is_some() || gate.stop_pending())
             })
         })
     }
@@ -1126,9 +1133,12 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         if follow_on {
             // Even an empty page costs a storage round trip. Without a
             // minimum charge, wakes could repeat it until the next tick.
-            discovery.follow_on_remaining = discovery
-                .follow_on_remaining
-                .saturating_sub(page.len().max(1));
+            let charge = page.len().max(1);
+            debug_assert!(
+                charge <= limit && limit <= discovery.follow_on_remaining,
+                "the page fits the nonzero limit drawn from the remaining allowance"
+            );
+            discovery.follow_on_remaining = discovery.follow_on_remaining.saturating_sub(charge);
         } else {
             // Count a pending observation once, on its first page.
             crate::metrics::record_outbound_pending(page.len());

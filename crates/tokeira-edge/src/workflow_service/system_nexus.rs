@@ -574,6 +574,7 @@ mod tests {
         },
     };
     use tokeira_storage::read_probe::ReadProbe;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
     #[cfg(feature = "test-support")]
     mod remote;
@@ -1150,6 +1151,84 @@ mod tests {
         )
         .with_completion_service(Arc::new(service.clone()));
         (service, runtime, handler, run_key)
+    }
+
+    struct StopErrors(tokio::sync::mpsc::UnboundedSender<String>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StopErrors {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event
+                .fields()
+                .any(|field| field.name() == "unexpected_error_attempts")
+            {
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "error" {
+                            self.0.send(format!("{value:?}")).unwrap();
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_conversion_error_reaches_the_delivery_stop_log() {
+        let (tx, mut errors) = tokio::sync::mpsc::unbounded_channel();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(StopErrors(tx)));
+        let (service, runtime, _, _) = schedule_worker_operations(&["bad-reply"]).await;
+        let broker = runtime.nexus_task_broker();
+        for attempt in 1..=70 {
+            if attempt > 10 {
+                tokio::time::advance(std::time::Duration::from_secs(181)).await;
+            }
+            let delivery = broker
+                .poll(
+                    tokeira_types::DEFAULT_NAMESPACE_ID,
+                    TaskQueueName("handler-queue".into()),
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .unwrap_or_else(|| panic!("missing delivery {attempt}"));
+            let details = if attempt == 70 {
+                r#"{"applicationFailureInfo":1}"#
+            } else {
+                r#"{"message":1}"#
+            };
+            assert!(errors.is_empty());
+            service
+                .respond_nexus_task_failed(
+                    &Default::default(),
+                    crate::translate::nexus::RespondNexusTaskFailedRequest {
+                        namespace: "default".into(),
+                        identity: "worker".into(),
+                        task_token: delivery.token.encode().unwrap(),
+                        error: Some(nexus_v1::HandlerError {
+                            error_type: "BAD_REQUEST".into(),
+                            failure: Some(nexus_v1::Failure {
+                                metadata: [(
+                                    "type".into(),
+                                    "temporal.api.failure.v1.Failure".into(),
+                                )]
+                                .into(),
+                                details: details.as_bytes().to_vec(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        failure: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(errors.try_recv().unwrap(), r#""invalid failure oneof""#);
+        assert!(errors.is_empty());
     }
 
     fn async_start_reply(

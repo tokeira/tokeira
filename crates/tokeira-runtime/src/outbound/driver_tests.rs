@@ -1742,9 +1742,11 @@ async fn lease_renewal_retries_an_interrupted_stop_write() {
         .get_mut(&key)
         .unwrap()
         .failures = MAX_CONVERSION_FAILURES - 1;
-    delivery
-        .attempt
-        .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
+    let prefix = "x".repeat(1_000 - "... <truncated>".len() - 1);
+    delivery.attempt.retry_nexus_conversion(
+        &tokeira_types::RandomIdentities,
+        &format!("{prefix}界 followed by more handler text"),
+    );
     let acquisition = &delivery.attempt.acquisition;
     *acquisition.deadline.lock().unwrap() = Some(Instant::now());
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -1760,8 +1762,22 @@ async fn lease_renewal_retries_an_interrupted_stop_write() {
     assert_eq!(retry.row.incarnation, delivery.row.incarnation);
     assert_eq!(
         retry.attempt.nexus_stop(),
-        Some((MAX_CONVERSION_FAILURES, "bad reply".into()))
+        Some((
+            MAX_CONVERSION_FAILURES,
+            Some(format!("{prefix}... <truncated>").into())
+        ))
     );
+    pass.nexus[&stream]
+        .state()
+        .gates
+        .get_mut(&key)
+        .unwrap()
+        .stop_error = None;
+    assert_eq!(
+        retry.attempt.nexus_stop(),
+        Some((MAX_CONVERSION_FAILURES, None))
+    );
+    assert!(retry.attempt.nexus_reply_pending());
 }
 
 #[tokio::test(start_paused = true)]

@@ -932,7 +932,7 @@ those tasks
 `service/history/tasks/utils.go:31-39` and
 `service/frontend/admin_handler.go:1801-1817,1857-1890 @ v1.32.0`).
 Tokeira derives delivery from the run and has no queue of failed tasks
-to merge. The runtime logs one error when the stop commits. It names the
+to merge. The runtime logs one error when storage confirms a new stop. It names the
 namespace, workflow ID, run ID, operation ID and start or cancel. It
 includes both counts and the last conversion error. For example, a start
 can stop after 70 conversion failures with zero completed attempts.
@@ -940,9 +940,21 @@ The message explains that the operation stays pending until it completes,
 times out or is canceled, or the run is reset. The runtime increments
 `tokeira_runtime_nexus_outbound_delivery_stops_total` for the namespace
 and method (`StartOperation` or `CancelOperation`) only. A failed write
-or rediscovery produces neither the stop log nor the count. The acquisition
-keeps the last error for a write retry. The lane copies it before committing
-because discovery can retire the retry entry as soon as the stop is visible.
+or rediscovery produces neither the stop log nor the count. If the write
+commits but storage returns an error, a retry finds the stop already in
+place. The log and counter can miss that stop.
+
+**Decision on error text.** Temporal logs the full error
+(`service/history/queues/executable.go:614-620 @ v1.32.0`). A conversion
+error can repeat text supplied by the handler. To bound the memory held
+across write retries and the size of the log field, Tokeira gives the error
+one quarter of the 4,000-byte service error budget. For example, an error
+of 1,000 bytes fits unchanged. A longer error keeps the longest UTF-8
+prefix that fits with `... <truncated>` in 1,000 bytes. Worker and HTTP
+replies share the formatter. The lane copies the optional diagnostic
+before committing because discovery can retire the retry entry as soon
+as the stop is visible. The failure count alone holds the reply and
+restricts a retry to writing the stop, even if the text is unavailable.
 
 The runtime counts HTTP and accepted worker replies on the original
 acquisition. It submits `NexusDeliveryStopped` through the same fenced
@@ -1261,7 +1273,7 @@ marked *replay* are recorded by the replay task before their fix lands.
 | `TestLinksTestSuite` signal-with-start leaves | fail | `nexus endpoint not found: __temporal_system` | 4, 5 |
 | `TestSignalWithStartFromWorkflowTestSuite` | 1 fail, 11 unfinished | same, then the suite stops | 4, 5 |
 | `TestNexusWorkflowTestSuite{HSM,CHASM}/TestNexusOperationSystemEndpoint` | fail | `TestService` fixture | 10.2 |
-| `…/*CrossTree*`, `…/*AfterFrameworkFlip*` | fail / unfinished | HSM↔CHASM moves | 10.2 |
+| `TestNexusWorkflowTestSuiteHSM` methods with `CrossTree` or `AfterFrameworkFlip` | fail / unfinished | internal tree placement or a change of framework | 10.2 |
 | `TestNexusApiTestSuite*/…_Outcomes/*` error outcomes | fail | no `nexus_request_errors` | 8.1 |
 | `TestNexusAPIValidationTestSuite/…_NamespaceNotFound` | fail | *replay* (exact label map) | 6.5 |
 | `TestNexusWorkflowTestSuite*/TestNexusOperationCallerMetrics` | fail | no caller metrics | 8.2 |
@@ -1272,8 +1284,8 @@ marked *replay* are recorded by the replay task before their fix lands.
 | `…/TestNexusOperationAsyncStandaloneActivityCompletionBeforeStart` | HSM skipped, no CHASM result in the replay | The completion path drops the activity link before synthesizing the start (`tests/nexus_workflow_test.go:824-892 @ v1.32.0`) | 12.2 |
 | `…/TestNexusOperationAsyncFailure` | fail in both modes | The handler posts to an empty callback URL. An external failure also needs Nexus JSON decoding | 11.1, 11.3 |
 | `…/TestNexusOperationAsyncCompletionAfterReset` | fail in both modes | The handler posts to an empty callback URL. The original token identifies the run closed by reset | 11.1, 11.3 |
-| `TestNexusStandaloneTestSuite` | 69 fail | gate enabled | 10.2 |
-| `TestNexusWorkflowUpdateTestSuite`, `TestUpdateSameRequestIDDeduplicatesCallbacks` | fail | gate enabled | 10.2 |
+| `TestNexusStandaloneTestSuite` except list and count `NamespaceNotFound` | 69 fail | operations or validation behind Standalone_Gate | 10.2 |
+| Nine `TestNexusWorkflowUpdateTestSuite` methods and `TestUpdateSameRequestIDDeduplicatesCallbacks` | fail | require registered callbacks for delivery or describe | 10.2 |
 
 ## Correctness Properties
 

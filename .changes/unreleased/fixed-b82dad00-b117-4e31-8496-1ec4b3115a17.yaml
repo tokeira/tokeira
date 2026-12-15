@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus delivery stop logs limit the last conversion error to 1,000 bytes and mark truncated text.
+time: 2026-12-15T22:19:04+00:00
+custom:
+    Slice: b82dad00-b117-4e31-8496-1ec4b3115a17

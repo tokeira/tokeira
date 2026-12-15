@@ -11,6 +11,7 @@ use tokeira_kernel::deadline_after;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fmt::{self, Write as _},
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
@@ -1021,6 +1022,42 @@ pub enum NexusWorkerResult {
     Start(NexusResolution),
     /// Outcome of cancellation delivery, independent of operation completion.
     Cancel(tokeira_kernel::NexusCancellationAttemptOutcome),
+}
+
+// Allow the error one quarter of a service message, leaving room for the
+// namespace, workflow ID and operation ID alongside it. A handler can
+// otherwise supply a whole failure's worth of text for each pending stop.
+const STOP_ERROR_BYTES: usize = crate::MAX_SERVICE_ERROR_MESSAGE_BYTES / 4;
+
+/// Format the error chain for a Nexus delivery stop. Both worker and HTTP
+/// replies use this bound so a retry retains only the marked UTF-8 prefix.
+/// Temporal logs the full error (service/history/queues/executable.go:614-620 @ v1.32.0).
+pub fn nexus_conversion_diagnostic(error: &dyn fmt::Display) -> String {
+    struct Diagnostic(String);
+
+    impl fmt::Write for Diagnostic {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let remaining = STOP_ERROR_BYTES - self.0.len();
+            if text.len() > remaining {
+                self.0
+                    .push_str(&text[..text.floor_char_boundary(remaining)]);
+                return Err(fmt::Error);
+            }
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+
+    let mut diagnostic = Diagnostic(String::new());
+    if write!(diagnostic, "{error:#}").is_err() {
+        const MARKER: &str = "... <truncated>";
+        let end = diagnostic
+            .0
+            .floor_char_boundary(STOP_ERROR_BYTES - MARKER.len());
+        diagnostic.0.truncate(end);
+        diagnostic.0.push_str(MARKER);
+    }
+    diagnostic.0
 }
 
 /// An opaque, versioned JSON token for an asynchronous completion. The
@@ -3732,6 +3769,19 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn nexus_conversion_diagnostic_preserves_whole_characters_and_marks_only_overflow() {
+        let exact = "é".repeat(STOP_ERROR_BYTES / 2);
+        assert_eq!(nexus_conversion_diagnostic(&exact), exact);
+        let long = anyhow!("{exact}界").context("invalid");
+        let text = nexus_conversion_diagnostic(&long);
+        assert!(text.len() <= STOP_ERROR_BYTES);
+        let prefix = text.strip_suffix("... <truncated>").unwrap();
+        assert!(prefix.starts_with("invalid: é"));
+        assert!(format!("{long:#}").starts_with(prefix));
+        assert!(text.len() >= STOP_ERROR_BYTES - 1);
+    }
 
     #[derive(Debug, Serialize, Deserialize, PartialEq)]
     struct LegacyCompletion {

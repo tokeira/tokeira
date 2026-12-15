@@ -648,7 +648,7 @@ pub enum HistoryEventKind {
         /// Empty unless the operation started. A completion that arrives
         /// before the start response can supply the token
         /// (components/nexusoperations/completion.go:126-163 and
-        /// components/nexusoperations/executors.go:944-959 @ v1.32.0).
+        /// components/nexusoperations/executors.go:944-960 @ v1.32.0).
         operation_token: String,
     },
     /// The Nexus operation exceeded its timeout.

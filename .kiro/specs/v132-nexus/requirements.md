@@ -144,17 +144,20 @@ In scope:
 
 Out of scope, each with the answer Tokeira still returns:
 
-- **Standalone Nexus operations beyond the gate.** Standalone_Gate is off in stock, so
-  every admitted standalone RPC answers its Stock_Rejection (Requirement 7). The umbrella spec
-  scopes standalone operations as Stock_Rejection (Requirement 9.1). The positive
-  suite `TestNexusStandaloneTestSuite` enables the gate
-  (`tests/nexus_standalone_test.go:44-51 @ v1.32.0`) and is a Registry_Skip.
-- **Registering update completion callbacks.** Update_Callback_Gate is off in stock, so
-  callbacks are recorded and never registered (Requirement 9;
-  `service/history/workflow/mutable_state_impl.go:3355-3373 @ v1.32.0`).
-  `TestNexusWorkflowUpdateTestSuite` and `TestUpdateSameRequestIDDeduplicatesCallbacks`
-  enable the gate (`tests/nexus_workflow_update_test.go:148-153`;
-  `tests/update_workflow_sdk_test.go:390-395 @ v1.32.0`) and are Registry_Skips.
+- **Standalone Nexus operations beyond the gate.** With Standalone_Gate off,
+  each admitted RPC returns its Stock_Rejection (Requirement 7). In
+  `TestNexusStandaloneTestSuite` only cases that need a standalone operation
+  or validation after the gate are Registry_Skips. List and count can reject a
+  missing namespace before the gate. Poll's missing-namespace case first starts
+  an operation (`tests/nexus_standalone_test.go:46-51,2173-2189` and
+  `common/rpc/interceptor/namespace_validator.go:202-217,315-320 @ v1.32.0`).
+- **Registering update completion callbacks.** With Update_Callback_Gate off,
+  an accepted request retains its callbacks in history without registering them
+  (Requirement 9, `service/history/workflow/mutable_state_impl.go:3355-3373 @ v1.32.0`).
+  Only the nine methods of `TestNexusWorkflowUpdateTestSuite` that need a
+  registered callback and the SDK callback deduplication case are Registry_Skips.
+  The handler can return an update outcome directly
+  (`tests/nexus_workflow_update_test.go:95-106,127-153,160-168 @ v1.32.0`).
 - **Cross-namespace commands.** `system.enableCrossNamespaceCommands` stays `false` in
   `1.32.0` as in `1.31.0` (`common/dynamicconfig/constants.go:144-146 @ v1.32.0`); no
   change.
@@ -163,6 +166,28 @@ Out of scope, each with the answer Tokeira still returns:
 - **Temporal's internal representations.** Tests that inspect Temporal's completion
   token, its HSM and CHASM trees, its persistence tables or its MatchingService are
   Registry_Skips (Requirement 10).
+
+### Cases that run with the gates off
+
+The two standalone cases run in `TestNexusStandaloneTestSuite`. Both expect
+`NamespaceNotFound` for `non-existent-namespace`.
+
+| Case | Source |
+| --- | --- |
+| `TestListStandaloneNexusOperation/NamespaceNotFound` | `tests/nexus_standalone_test.go:1586-1594 @ v1.32.0` |
+| `TestCountStandaloneNexusOperation/NamespaceNotFound` | `tests/nexus_standalone_test.go:1749-1757 @ v1.32.0` |
+
+Six methods run in `TestNexusWorkflowUpdateTestSuite`. Their answers depend on
+the update outcome or the accepted request in history.
+
+| Method | Observable answer | Source |
+| --- | --- | --- |
+| `TestWorkflowUpdateAsyncNexusOperation` | The caller gets `updated: test` and the accepted request carries the callbacks. | `tests/nexus_workflow_update_test.go:271-279,304-324 @ v1.32.0` |
+| `TestWorkflowUpdateCallbackAfterResetCompletedUpdate` | A second call gets the completed result after reset. | `tests/nexus_workflow_update_test.go:773-786,808-849 @ v1.32.0` |
+| `TestWorkflowUpdateSyncReturnForCompletedWorkflow` | A second call gets the result after workflow completion. | `tests/nexus_workflow_update_test.go:859-872,894-916 @ v1.32.0` |
+| `TestWorkflowUpdateCallbackOnFailedUpdate` | The handler failure reaches the caller as a Nexus operation error. | `tests/nexus_workflow_update_test.go:922-941,966-971 @ v1.32.0` |
+| `TestWorkflowUpdateCallbackOnRejectedUpdate` | The caller's error includes the validator's rejection. | `tests/nexus_workflow_update_test.go:1234-1256,1287-1292 @ v1.32.0` |
+| `TestWorkflowUpdateRequestIDInAcceptedEvent` | The accepted request contains the supplied request ID. | `tests/nexus_workflow_update_test.go:1300-1301,1316-1355 @ v1.32.0` |
 
 ## Evidence From Current Code
 
@@ -601,19 +626,44 @@ with each skip cited, so that the Ledger shows exactly what Tokeira answers.
 1. THE HSM and CHASM modes of a suite SHALL get the same answers from Tokeira, which
    has one implementation of callbacks and Nexus operations; a mode switch SHALL change
    nothing observable.
-2. THE following SHALL be Registry_Skips, each with its cited reason:
-   - `TestNexusWorkflowTestSuite{HSM,CHASM}` leaves whose names contain `CrossTree` or
-     `AfterFrameworkFlip`: they move operations between Temporal's HSM and CHASM trees
-     (`tests/nexus_workflow_test.go:278-499, 2046-2139, 3325 @ v1.32.0`);
-   - `TestNexusWorkflowTestSuite{HSM,CHASM}/TestNexusOperationSystemEndpoint`: it calls
-     `TestService`, which only a `test_dep` build serves (`chasm/lib/tests/fx.go:1
-     @ v1.32.0`); Requirement 4.4 states the production answer;
-   - `TestCallbacksSuite{HSM,CHASM}/TestScheduledCallbackTokenMigration_LegacyWriteEnvelopeRead`:
-     it decodes Temporal's internal completion token (`tests/callbacks_test.go:78-183
-     @ v1.32.0`);
-   - `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite` and
-     `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`: each
-     enables a gate that is off in stock (Out of scope).
+2. THE corpus SHALL run [eight cases with the gates off](#cases-that-run-with-the-gates-off).
+   THE fork SHALL record the following Registry_Skips in `tests/testcore/tokeira_conformance_skip.go`.
+   - In `TestNexusWorkflowTestSuiteHSM`, the three `CrossTree` methods check
+     internal tree placement on cancellation or reset. The `AfterFrameworkFlip`
+     method uses a token from one tree after rebuilding in the other. Tokeira
+     has one implementation. The CHASM suite skips these methods itself
+     (`tests/nexus_workflow_test.go:278-301,360-367,375-385,461-497,2046-2071,2110-2135,3325-3349,3399-3428 @ v1.32.0`).
+   - `TestNexusWorkflowTestSuite{HSM,CHASM}/TestNexusOperationSystemEndpoint`
+     expects a greeting from `TestService`, registered only in a `test_dep` build
+     (`tests/nexus_workflow_test.go:3253-3259,3301-3303` and
+     `chasm/lib/tests/fx.go:1,10-14 @ v1.32.0`). Requirement 4.4 states the production answer.
+   - `TestCallbacksSuite{HSM,CHASM}/TestScheduledCallbackTokenMigration_LegacyWriteEnvelopeRead`
+     decodes Temporal's internal CHASM token and checks the legacy encoding
+     (`tests/callbacks_test.go:86-89,144-157 @ v1.32.0`).
+   - In `TestNexusStandaloneTestSuite`, skip start, describe, cancel, terminate,
+     delete, poll and the asynchronous completion token test. Skip every list
+     and count case except each method's `NamespaceNotFound`. The skipped cases
+     need operations or request validation behind Standalone_Gate
+     (`tests/nexus_standalone_test.go:78-93,231-238,871-880,1134,1267-1584,1598-1747,1771,1883,2177-2186,2268-2276,2318-2327 @ v1.32.0`).
+   - In `TestNexusWorkflowUpdateTestSuite`, nine methods need registered callbacks.
+     - `TestWorkflowUpdateAsyncAttachedNexusOperation` waits for two attached
+       callers to receive one result (`tests/nexus_workflow_update_test.go:348-370 @ v1.32.0`).
+     - `TestWorkflowUpdateNoCallbackAttachedOnAlreadyCompletedUpdate` and
+       `TestDescribeWorkflowShowsUpdateCallbacks` inspect registered callbacks
+       on describe (`tests/nexus_workflow_update_test.go:448-461,551-582 @ v1.32.0`).
+     - `TestWorkflowUpdateCallbackAfterResetInflightUpdate` and
+       `TestWorkflowUpdateCallbackAfterResetRejectedUpdate` wait for a pending
+       caller to receive success or rejection when reset reapplies an accepted
+       update (`tests/nexus_workflow_update_test.go:641-665,692-705,735-763 @ v1.32.0`).
+     - `TestWorkflowUpdateCallbackOnWorkflowTerminate`,
+       `TestWorkflowUpdateCallbackOnWorkflowComplete`,
+       `TestWorkflowUpdateCallbackOnWorkflowContinueAsNew` and
+       `TestWorkflowUpdateCallbackOnWorkflowFailedWithRetry` expect the callback
+       to deliver `AcceptedUpdateCompletedWorkflow` when the run closes
+       (`tests/nexus_workflow_update_test.go:245-250,1026-1038,1081-1091,1145-1156,1215-1227 @ v1.32.0`).
+   - `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`
+     requires two registered callbacks for three requests with two distinct
+     request IDs (`tests/update_workflow_sdk_test.go:390-395,433-466 @ v1.32.0`).
 3. EVERY other failing or unfinished `v132-nexus` leaf in the baseline SHALL be replayed, its
    cause recorded in `design.md` § Replay signatures, and fixed under the requirement
    it falls in or raised to the integration seat.
@@ -1060,9 +1110,12 @@ handler again.
    cost the number of descriptors returned, with a minimum of one. For
    example, a request for seven that returns two costs two. An empty page
    costs one. A home that fills before the read spends nothing.
-9. WHEN a stop commits, THE runtime SHALL log one error with the namespace,
-   workflow ID, run ID, operation ID, start or cancel, completed attempt count,
-   conversion failure count and last conversion error. The message SHALL
+9. WHEN storage confirms a newly committed stop, THE runtime SHALL log one
+   error with the namespace, workflow ID, run ID, operation ID, start or cancel,
+   completed attempt count, conversion failure count and last conversion error
+   if available. THE runtime SHALL
+   keep and log at most 1,000 bytes of that error, ending a shortened value
+   at a UTF-8 character boundary with `... <truncated>` inside the limit. The message SHALL
    explain that the operation stays pending until it completes, times out
    or is canceled, or the run is reset. THE runtime SHALL count one stop by
    namespace and method only. For example, if the first write fails and the

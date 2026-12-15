@@ -876,7 +876,6 @@ fn nexus_owner(
         1,
         LaneConfig {
             controller_managed_placement: true,
-            max_occ_retries: 0,
             ..Default::default()
         },
         TimerScannerConfig::default(),
@@ -1144,7 +1143,9 @@ async fn nexus_stop_counts_and_logs_only_when_the_write_retry_commits() -> Resul
     finish_task(&runtime, ns, vec![external_operation()]).await?;
     *clock.0.lock().unwrap() = OffsetDateTime::now_utc();
     fail_worker_conversions(&runtime, ns, 1..=69).await?;
-    store.inject_conflict(run, 1).await;
+    store
+        .inject_conflict(run, LaneConfig::default().max_occ_retries as usize + 1)
+        .await;
     let error = fail_worker_conversions(&runtime, ns, 70..=70)
         .await
         .unwrap_err();
@@ -3608,7 +3609,7 @@ fn system_completion_callback(token: &str) -> CompletionCallback {
     }
 }
 
-/// Poll the run state until `predicate` holds (bounded), mirroring `wait_for_history`.
+/// Advance paused time so delivery timers can fire while the run is polled.
 async fn wait_for_run_paused(
     store: &InMemoryStore,
     run_key: RunKey,
@@ -3627,6 +3628,7 @@ async fn wait_for_run_paused(
     .await?
 }
 
+/// Poll the run state until `predicate` holds (bounded), mirroring `wait_for_history`.
 async fn wait_for_run<F>(
     store: &InMemoryStore,
     run_key: RunKey,

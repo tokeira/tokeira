@@ -1,0 +1,5 @@
+kind: changed
+body: Sticky workflow polls can suggest another poller when tasks arrive faster than workers take them. All queues compare rates at double precision.
+time: 2026-12-15T21:24:45+00:00
+custom:
+    Slice: 0de7e4aa-968f-49cb-8dec-0bd52fad390d

@@ -534,6 +534,13 @@ mod tests {
     fn runtime_with_membership_client(
         store: Arc<InMemoryStore>,
     ) -> (Arc<TokeiraRuntime<InMemoryStore>>, MembershipClient) {
+        runtime_with_shards_and_membership_client(store, 1)
+    }
+
+    fn runtime_with_shards_and_membership_client(
+        store: Arc<InMemoryStore>,
+        shard_count: u32,
+    ) -> (Arc<TokeiraRuntime<InMemoryStore>>, MembershipClient) {
         let node_id = IncarnationId::new();
         let endpoint = NodeEndpoint {
             host: "127.0.0.1".to_owned(),
@@ -550,7 +557,7 @@ mod tests {
             NexusEndpointRegistry::default(),
             Arc::new(NoopNexusHttpClient),
             NexusCompletionDeps::default(),
-            1,
+            shard_count,
             node_id.to_string(),
             endpoint.as_authority(),
             false,
@@ -610,6 +617,40 @@ mod tests {
             unreachable!()
         };
         assert_eq!(runtime.current_shard_epoch(&new_state).await?, epoch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directive_takeover_of_more_shards_than_recovered_at_once_activates_every_shard()
+    -> Result<()> {
+        let store = Arc::new(InMemoryStore::default());
+        let shard_count = u32::try_from(crate::SHARDS_RECOVERED_AT_ONCE.get() * 2 + 3)?;
+        let (runtime, client) =
+            runtime_with_shards_and_membership_client(Arc::clone(&store), shard_count);
+
+        client
+            .handle_directive(desired_placement((0..shard_count).collect()))
+            .await?;
+
+        {
+            let owner = runtime
+                .shard_owner
+                .read()
+                .expect("shard_owner lock poisoned");
+            for shard in 0..shard_count {
+                assert!(owner.is_active(ShardId(shard)), "shard {shard} is active");
+            }
+        }
+        let leases = store.list_bundle_leases().await?;
+        assert_eq!(
+            leases
+                .iter()
+                .filter(
+                    |lease| lease.owner_node_id.as_deref() == Some(runtime.owner_identity.as_str())
+                )
+                .count(),
+            usize::try_from(shard_count)?
+        );
         Ok(())
     }
 

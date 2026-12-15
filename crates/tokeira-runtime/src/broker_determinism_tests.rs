@@ -114,6 +114,7 @@ async fn sticky_queries(names: &[String], reverse: bool) -> Vec<String> {
         };
         let (response_tx, _) = oneshot::channel();
         let task = QueryTask {
+            priority_key: 0,
             run_key: RunKey(uuid::Uuid::nil()),
             query_type: name,
             query_args: Default::default(),

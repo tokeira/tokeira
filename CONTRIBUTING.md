@@ -38,10 +38,10 @@ advisories as a check of their own), an offline link check over every Markdown
 file, and the AGENTS.md size limit. `dagger check -l` lists the checks;
 `dagger.toml` holds their settings.
 
-Dagger Cloud runs `dagger check` on every push to a branch of this repository,
-and a merge to `main` needs every check green except advisories. Everything
-runs `--locked`: dependency movement is a reviewed change, never a CI side
-effect.
+Buildkite runs `dagger check` on every pull request and every push to `main`,
+and a merge to `main` needs every check green except advisories
+([docs/ci.md](docs/ci.md)). Everything runs `--locked`: dependency movement is
+a reviewed change, never a CI side effect.
 
 ## Pull Requests
 

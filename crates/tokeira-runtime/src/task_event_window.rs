@@ -21,6 +21,9 @@ pub(crate) struct TaskEventWindow {
 }
 
 impl TaskEventWindow {
+    /// Smallest interval over which a full bucket can expire.
+    pub(crate) const BUCKET: Duration = Duration::from_secs(BUCKET_SECONDS);
+
     /// The first partial window measures only time since this instant.
     pub(crate) fn new(start: Duration) -> Self {
         Self {
@@ -48,8 +51,8 @@ impl TaskEventWindow {
         self.counts[self.current] += n;
     }
 
-    /// Cleanup must preserve fresh counts even before any time has elapsed.
-    pub(crate) fn has_events(mut self, now: Duration) -> bool {
+    #[cfg(test)]
+    fn has_events(mut self, now: Duration) -> bool {
         self.advance(now);
         self.counts.iter().any(|count| *count > 0)
     }

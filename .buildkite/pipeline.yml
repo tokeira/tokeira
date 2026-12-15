@@ -1,0 +1,51 @@
+# Runs `dagger check` on Namespace's Buildkite agents (docs/ci.md): the Rust bar of the rust
+# module and tokeira's own checks of the ci module, as dagger.toml configures them. The step
+# keeps its engine's state on a Namespace cache volume, so the build cache outlives the job,
+# and stops the engine before the job ends so the volume is saved after a clean shutdown.
+# Namespace saves the volume only when the job passes. `$$` defers expansion to the job's
+# shell.
+
+agents:
+  # A Linux machine bills the larger of its vCPUs and half its memory in GB, so 16 x 32
+  # costs 16 unit minutes a minute, as 8 x 32 does, with twice the cores.
+  nsc-shape: "16x32"
+
+env:
+  # Jobs run in a terminal, where `dagger` would draw its interactive UI. The report is
+  # what it prints without one.
+  DAGGER_PROGRESS: report
+  # Dagger posts analytics unless this is 1. engine.sh exports it too.
+  DO_NOT_TRACK: "1"
+
+steps:
+  - label: "check"
+    key: check
+    command: |
+      set -euo pipefail
+      # The assignment keeps engine.sh's exit status, which `eval "$$(...)"` would drop.
+      exports="$$(.dagger/engine.sh)"
+      eval "$$exports"
+      # The volume's use, printed last, shows whether the engine's cache cap still fits it.
+      trap '.dagger/engine.sh stop; df -h /cache || true' EXIT
+      # Every check that gates a merge.
+      dagger check --skip rust/workspaces/advisories
+      # Advisories never gate a merge (AGENTS.md §10.4): RustSec can publish one against a
+      # tree that has not changed. A failure is reported on the build, and the step still
+      # passes, so Namespace keeps the cache this job built.
+      if ! dagger check rust/workspaces/advisories; then
+        buildkite-agent annotate --style warning --context advisories \
+          "cargo deny check advisories failed. See the check step's log. It does not gate a merge."
+      fi
+    env:
+      TOKEIRA_ENGINE_STATE: /cache/engine
+    agents:
+      # Larger than the engine's 80 GB cache cap in .dagger/engine.sh: a cache that
+      # outgrows its volume starts empty on the next job.
+      nsc-cache-tag: "tokeira-check"
+      nsc-cache-size: "100gb"
+    # A run with an empty cache compiles the workspace's dependencies and every lane from
+    # nothing. The limit frees the agent from a stuck job without cutting such a run short.
+    timeout_in_minutes: 90
+    notify:
+      - github_commit_status:
+          context: "buildkite/check"

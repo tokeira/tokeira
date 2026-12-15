@@ -9822,14 +9822,18 @@ mod tests {
             stats: Some(crate::translate::TaskQueueStatsDto {
                 approximate_backlog_count: 7,
                 approximate_backlog_age: std::time::Duration::from_secs(2),
-                ..Default::default()
+                tasks_add_rate: 1.5,
+                tasks_dispatch_rate: 0.5,
+                rate_limiting_active: true,
             }),
             stats_by_priority_key: BTreeMap::from([(
                 3,
                 crate::translate::TaskQueueStatsDto {
                     approximate_backlog_count: 7,
                     approximate_backlog_age: std::time::Duration::from_secs(2),
-                    ..Default::default()
+                    tasks_add_rate: 1.5,
+                    tasks_dispatch_rate: 0.5,
+                    rate_limiting_active: true,
                 },
             )]),
             versions_info: None,
@@ -9843,13 +9847,14 @@ mod tests {
                 .approximate_backlog_count,
             7
         );
-        assert_eq!(
-            response
-                .stats
-                .expect("aggregate stats")
-                .approximate_backlog_count,
-            7
-        );
+        let stats = response.stats.expect("aggregate stats");
+        assert_eq!(stats.approximate_backlog_count, 7);
+        assert_eq!(stats.tasks_add_rate, 1.5);
+        assert_eq!(stats.tasks_dispatch_rate, 0.5);
+        assert!(stats.rate_limiting_active);
+        assert_eq!(response.stats_by_priority_key[&3].tasks_add_rate, 1.5);
+        assert_eq!(response.stats_by_priority_key[&3].tasks_dispatch_rate, 0.5);
+        assert!(response.stats_by_priority_key[&3].rate_limiting_active);
     }
 
     #[test]

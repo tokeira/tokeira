@@ -279,6 +279,7 @@ where
         } else {
             self.broker
                 .publish_query_task(QueryTask {
+                    priority_key: state.priority.as_ref().map_or(0, |p| p.priority_key),
                     run_key,
                     query_type,
                     query_args,

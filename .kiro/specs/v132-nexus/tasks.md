@@ -290,6 +290,10 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 14.25–14.27_
     - DONE. Tests cover repeated operation states, deep typed errors, read limits with and without parked starts, signal delivery and retry on another shard, replies during lease renewal and indexed deadlines at capacity.
 
+  - [x] 6.16 Bound each discovery pass and reserve follow-on pages for periodic ticks.
+    - _Requirements: 14.27_
+    - DONE. Paused-time tests cover wake bursts, skipped work, parked starts, partial rotations and the 128-descriptor limit across sixteen visits.
+
 ## Task Dependency Graph
 
 ```mermaid

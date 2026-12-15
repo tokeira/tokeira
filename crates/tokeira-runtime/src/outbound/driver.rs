@@ -38,10 +38,10 @@ pub(crate) mod tests;
 
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_PER_HOME: usize = 8;
-const VISITS_PER_TICK: usize = 16;
-// One full home window can fill every available slot. Even if all
-// descriptors are parked, discovery reads at most 8 per visit and
-// 16 * 8 across the tick, independent of the pending population.
+const VISITS_PER_PASS: usize = 16;
+// Eight descriptors can fill every slot on a home. Even a parked backlog
+// costs at most 16 * 8 per discovery pass (tick or wake). Publications
+// and conversion retries can wake the driver between ticks.
 const ROWS_PER_VISIT: usize = MAX_PER_HOME;
 const RETRY_SLOTS: usize = 4096;
 const TICK: Duration = Duration::from_millis(100);
@@ -108,6 +108,9 @@ struct NexusRetries {
     // Count distinct incarnations seen since the second most recent
     // complete scan ended, or since acquisition until two scans finish.
     gates: BTreeMap<Key, ConversionRetry>,
+    // A page-size hint under the same lock as the gates. Looking for a
+    // parked gate on every visit would make discovery scan the whole map.
+    has_parked: bool,
     // Only conversion retries request a targeted read. Index these under
     // the same lock so finding a deadline never walks parked operations.
     deadlines: BTreeSet<(Instant, Key)>,
@@ -121,11 +124,12 @@ struct ConversionRetry {
     seen_in_scan: bool,
 }
 
-// Temporal sends the task to the DLQ instead of invoking the handler
-// again. We have no durable task queue. Park this incarnation for the
-// acquisition, leaving timeouts and callbacks independent
-// (service/history/queues/executable.go:367-384,574-581,613-623 and
-// common/dynamicconfig/constants.go:2860-2869 @ v1.32.0).
+// With stock settings Temporal marks the task for the DLQ after 70
+// unexpected errors and attempts the write on the next execution
+// (service/history/queues/executable.go:574-581,613-623,367-384,402-421
+// and common/dynamicconfig/constants.go:2860-2869 @ v1.32.0). Conversion
+// leaves history unchanged, so park only this acquisition's delivery.
+// A timeout or callback can still resolve the operation.
 const MAX_CONVERSION_FAILURES: u32 = 70;
 
 impl ConversionRetry {
@@ -153,8 +157,10 @@ impl NexusRetries {
     fn finish_scan(&mut self) {
         // An insertion behind the cursor or beyond the captured bound
         // must survive until a complete scan has missed it.
+        self.has_parked = false;
         self.gates.retain(|key, gate| {
             if std::mem::take(&mut gate.seen_in_scan) {
+                self.has_parked |= gate.parked();
                 return true;
             }
             if let Some(due) = gate.due {
@@ -219,7 +225,11 @@ impl Attempt {
             && let Some(retries) = retry.retries.upgrade()
         {
             let mut state = retries.lock().expect("Nexus retry lock poisoned");
-            let NexusRetries { gates, deadlines } = &mut *state;
+            let NexusRetries {
+                gates,
+                deadlines,
+                has_parked,
+            } = &mut *state;
             let Some(gate) = gates.get_mut(&retry.key) else {
                 return;
             };
@@ -229,6 +239,7 @@ impl Attempt {
             retry.changed.mark(retry.stream);
             gate.failures = gate.failures.saturating_add(1);
             if gate.parked() {
+                *has_parked = true;
                 return;
             }
             let due =
@@ -384,6 +395,17 @@ enum Cursor {
 }
 
 impl Cursor {
+    // A read ahead can outlive the last free slot. Preserve the captured
+    // upper bound and resume just before the first unadmitted eligible key.
+    fn resume(&mut self, preceding: PageStart) {
+        match (self, preceding) {
+            (Self::Operation { after, .. }, PageStart::Operation(key)) => *after = key,
+            (Self::Intent { after, .. }, PageStart::Intent(key)) => *after = key,
+            (Self::Publication { after, .. }, PageStart::Publication(key)) => *after = key,
+            _ => unreachable!("predecessor came from this stream"),
+        }
+    }
+
     fn start(&self) -> PageStart {
         match self {
             Self::Operation { after, .. } => PageStart::Operation(*after),
@@ -472,6 +494,18 @@ struct Discovery {
 }
 
 impl Discovery {
+    fn visit_budget(&self) -> usize {
+        // Starting partway through a home at position i, a full circuit
+        // would end at that same kind: the next rotation starts one kind
+        // later and visits positions 1..=i. Leave that last visit for the
+        // next pass so two reads never share a stream's follow-on budget.
+        let distinct = self
+            .streams
+            .len()
+            .saturating_sub(usize::from(self.within != 0));
+        VISITS_PER_PASS.min(distinct)
+    }
+
     fn refresh(&mut self, owner: &Arc<RwLock<ShardOwner>>, kinds: &[OperationKind]) {
         let active = {
             let owner = owner.read().expect("shard owner lock poisoned");
@@ -542,9 +576,15 @@ impl Discovery {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DiscoveryPass {
+    Tick,
+    Wake,
+}
+
 enum PageRead {
-    Discovery,
-    AfterParked(usize),
+    Discovery(DiscoveryPass),
+    FollowOn(usize),
     Targeted(Cursor),
     Conversion(Key),
 }
@@ -683,23 +723,22 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
     loop {
         pass.refresh_timers();
         let deadline = pass.deadline();
-        let deadline_read = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             Some(result) = pass.tasks.join_next_with_id(), if !pass.tasks.is_empty() => {
                 pass.complete(result);
                 continue;
             }
-            _ = tick.tick() => None,
-            _ = async { if let Some(wakeup) = &wakeup { wakeup.notified().await; } else { std::future::pending::<()>().await; } } => None,
+            _ = tick.tick() => pass.discover(DiscoveryPass::Tick).await,
+            _ = async { if let Some(wakeup) = &wakeup { wakeup.notified().await; } else { std::future::pending::<()>().await; } } => pass.discover(DiscoveryPass::Wake).await,
             source = async {
                 if let Some((due, source)) = deadline {
                     tokio::time::sleep_until(due).await;
                     source
                 } else { std::future::pending::<DeadlineSource>().await }
-            } => Some(source),
-        };
-        pass.run_once(deadline_read).await;
+            } => pass.read_deadline(source).await,
+        }
     }
     pass.tasks.abort_all();
     while pass.tasks.join_next().await.is_some() {}
@@ -887,7 +926,40 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         }
     }
 
-    async fn run_once(&mut self, deadline_read: Option<DeadlineSource>) {
+    async fn read_deadline(&mut self, source: DeadlineSource) {
+        let Self {
+            row_deadlines,
+            timers,
+            nexus,
+            retry,
+            ..
+        } = self;
+        let target = match source {
+            DeadlineSource::Row(stream) => row_deadlines.remove(&stream).map(|row| {
+                timers.remove(&(row.due, DeadlineSource::Row(stream)));
+                (stream, PageRead::Targeted(row.after.cursor()))
+            }),
+            DeadlineSource::Conversion(stream, key) => {
+                // The lease may lapse between selecting this timer and
+                // reading it. Unpublish it to avoid a spin, but consume
+                // the underlying deadline only under active admission.
+                if let Some((due, first)) = nexus.get(&stream).and_then(|state| state.next) {
+                    timers.remove(&(due, DeadlineSource::Conversion(stream, first)));
+                }
+                Some((stream, PageRead::Conversion(key)))
+            }
+            DeadlineSource::Retry(key) => retry.consume(key).and_then(|(stream, cursor)| {
+                // A worker may have installed a hold after completion.
+                (!nexus.get(&stream).is_some_and(|state| state.overrides(key)))
+                    .then_some((stream, PageRead::Targeted(cursor)))
+            }),
+        };
+        if let Some((stream, read)) = target {
+            self.read_page(stream, read).await;
+        }
+    }
+
+    async fn discover(&mut self, pass: DiscoveryPass) {
         let Self {
             owner,
             executor,
@@ -898,33 +970,6 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             retry,
             ..
         } = self;
-        if let Some(source) = deadline_read {
-            let target = match source {
-                DeadlineSource::Row(stream) => row_deadlines.remove(&stream).map(|row| {
-                    timers.remove(&(row.due, DeadlineSource::Row(stream)));
-                    (stream, PageRead::Targeted(row.after.cursor()))
-                }),
-                DeadlineSource::Conversion(stream, key) => {
-                    // The lease may lapse between selecting this timer and
-                    // reading it. Unpublish it to avoid a spin, but consume
-                    // the underlying deadline only under active admission.
-                    if let Some((due, first)) = nexus.get(&stream).and_then(|state| state.next) {
-                        timers.remove(&(due, DeadlineSource::Conversion(stream, first)));
-                    }
-                    Some((stream, PageRead::Conversion(key)))
-                }
-                DeadlineSource::Retry(key) => retry.consume(key).and_then(|(stream, cursor)| {
-                    // A worker may have installed a hold after completion.
-                    (!nexus.get(&stream).is_some_and(|state| state.overrides(key)))
-                        .then_some((stream, PageRead::Targeted(cursor)))
-                }),
-            };
-            if let Some((stream, read)) = target {
-                self.read_page(stream, read).await;
-            }
-            return;
-        }
-
         discovery.refresh(owner, executor.operation_kinds());
         row_deadlines.retain(|stream, row| {
             let active = discovery.streams.contains_key(stream);
@@ -957,19 +1002,23 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             owned
         });
 
+        self.visit_streams(pass).await;
+    }
+
+    async fn visit_streams(&mut self, pass: DiscoveryPass) {
         let mut follow_ons = Vec::new();
-        for _ in 0..VISITS_PER_TICK.min(self.discovery.streams.len()) {
+        for _ in 0..self.discovery.visit_budget() {
             if self.tasks.len() >= MAX_IN_FLIGHT || self.cancel.is_cancelled() {
                 break;
             }
             let Some(stream) = self.discovery.next() else {
                 break;
             };
-            if let Some(limit) = self.read_page(stream, PageRead::Discovery).await {
+            if let Some(limit) = self.read_page(stream, PageRead::Discovery(pass)).await {
                 follow_ons.push((stream, limit));
             }
         }
-        // A parked prefix must not put an extra storage round trip ahead
+        // Skipped work must not put an extra storage round trip ahead
         // of another stream's first page or an already due deadline.
         for (stream, limit) in follow_ons {
             self.refresh_timers();
@@ -979,12 +1028,12 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             {
                 break;
             }
-            self.read_page(stream, PageRead::AfterParked(limit)).await;
+            self.read_page(stream, PageRead::FollowOn(limit)).await;
         }
     }
 
-    // Only a full first page that encountered parked work may return a
-    // remaining descriptor budget. Recheck capacity before spending it.
+    // Only a tick can spend the rest of the visit on a second page.
+    // Recheck capacity because other streams get their first reads first.
     async fn read_page(&mut self, stream: Stream, read: PageRead) -> Option<usize> {
         let Self {
             repo,
@@ -1011,10 +1060,22 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         }
         let attempt = Attempt::capture(owner, stream.0)?;
         let mut slots = remaining.min(MAX_IN_FLIGHT - tasks.len());
-        let first_page = matches!(read, PageRead::Discovery);
-        let follow_on = matches!(read, PageRead::AfterParked(_));
+        let periodic = matches!(read, PageRead::Discovery(DiscoveryPass::Tick));
+        let follow_on = matches!(read, PageRead::FollowOn(_));
+        let scanning = matches!(read, PageRead::Discovery(_)) || follow_on;
         let limit = match read {
-            PageRead::AfterParked(budget) => budget,
+            PageRead::FollowOn(budget) => budget,
+            // With parked work a tick can spend the budget in one DSQL
+            // transaction. Wakes have no second page to save, so keep
+            // their reads proportional to available admission.
+            PageRead::Discovery(DiscoveryPass::Tick)
+                if slots < ROWS_PER_VISIT
+                    && nexus.get(&stream).is_some_and(|state| {
+                        !state.cancel.is_cancelled() && state.state().has_parked
+                    }) =>
+            {
+                ROWS_PER_VISIT
+            }
             _ => slots,
         };
         let mut targeted;
@@ -1031,7 +1092,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 targeted = cursor;
                 &mut targeted
             }
-            PageRead::Discovery | PageRead::AfterParked(_) => {
+            PageRead::Discovery(_) | PageRead::FollowOn(_) => {
                 &mut discovery
                     .streams
                     .get_mut(&stream)
@@ -1058,13 +1119,12 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             );
             return None;
         };
-        // Keep one admission-sized observation per visit. The
-        // optional read ahead must not inflate the pending count.
+        // Count every read except the follow-on, including targeted
+        // and conversion reads. A second page belongs to the same visit.
         if !follow_on {
             crate::metrics::record_outbound_pending(page.len());
         }
         let full_page = page.len() == limit;
-        let mut skipped_parked = false;
         // A deadline read may race reacquisition between refreshes.
         // Detach old replies without discarding the ordinary cooldown.
         if nexus_stream
@@ -1075,7 +1135,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         {
             timers.remove(&(due, DeadlineSource::Conversion(stream, key)));
         }
-        if (first_page || follow_on)
+        if scanning
             && page.is_empty()
             && let Some(retries) = nexus.get(&stream)
         {
@@ -1099,7 +1159,6 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             {
                 gate.seen_in_scan = true;
                 if gate.parked() {
-                    skipped_parked = true;
                     continue;
                 }
             }
@@ -1148,17 +1207,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                         continue;
                     }
                     if slots == 0 {
-                        // The page advanced to its last key. Keep its finite
-                        // upper bound but revisit the first eligible row we
-                        // could not admit, without consuming its timer.
-                        let (
-                            Cursor::Operation { after: resume, .. },
-                            PageStart::Operation(previous),
-                        ) = (cursor, after)
-                        else {
-                            unreachable!("Nexus discovery has an operation cursor");
-                        };
-                        *resume = previous;
+                        cursor.resume(after);
                         return None;
                     }
                     state.admit(key, after);
@@ -1175,6 +1224,9 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 });
             } else if cooldown.is_some_and(|due| due > Instant::now()) {
                 continue;
+            } else if slots == 0 {
+                cursor.resume(after);
+                return None;
             }
             // The busy set fences rediscovery. Keep the count with the
             // attempt so eviction during delivery cannot reset backoff.
@@ -1199,7 +1251,9 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             *home_in_flight.entry(stream.0).or_default() += 1;
             slots -= 1;
         }
-        (first_page && full_page && skipped_parked && slots != 0 && limit < ROWS_PER_VISIT)
+        // If a full page left slots unused it necessarily skipped work,
+        // regardless of whether a timer, a busy key or a gate held it back.
+        (periodic && full_page && slots != 0 && limit < ROWS_PER_VISIT)
             .then_some(ROWS_PER_VISIT - limit)
     }
 
@@ -1210,11 +1264,11 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             self.complete(result);
         } else {
             self.refresh_timers();
-            let source = self
-                .deadline()
-                .filter(|(at, _)| *at <= Instant::now())
-                .map(|(_, source)| source);
-            self.run_once(source).await;
+            if let Some((_, source)) = self.deadline().filter(|(at, _)| *at <= Instant::now()) {
+                self.read_deadline(source).await;
+            } else {
+                self.discover(DiscoveryPass::Tick).await;
+            }
         }
     }
 

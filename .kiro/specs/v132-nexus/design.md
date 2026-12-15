@@ -893,23 +893,49 @@ task. Storing the stop in a derived queue would lose it on reconstruction.
 A new acquisition starts a fresh count. A timeout or valid callback can
 still resolve the operation.
 
-Discovery reads at most eight descriptors per visit and 128 across the
-sixteen visits in a driver tick. Eight can fill every delivery slot on
-one shard. The first page asks for exactly the free slots, so an eligible
-backlog costs one descriptor per admission. Only a full page that skipped
-a parked operation can use the rest of the eight. That second read waits
-until the other streams have had their first reads and yields to due
-deadlines. The pending counter counts only the first page. A targeted
-deadline read uses a single page limited by admission.
+Discovery reads at most 128 descriptors per discovery pass (tick or wake).
+It visits at most sixteen distinct streams, even when it resumes partway
+through a home. Each visit can read eight descriptors, enough to fill
+every delivery slot on the shard. A publication or conversion retry can
+wake the driver between ticks. A wake reads just one page per visit,
+limited to the free slots.
 
-Each parked operation costs one descriptor and an ordered lookup as the
-cursor advances. With room to dispatch and the full budget available,
-a start behind P parked starts in the captured range takes
-`ceil((P + 1) / 8)` visits from the start of the range. For example,
-4,104 parked starts put the next start in the 514th visit. If other work
-takes the remaining capacity or a deadline preempts the second read, the
-next visit resumes at the cursor. An eligible descriptor read beyond
-capacity is read again, starting immediately after its predecessor.
+On a tick the first page also asks for the free slots, unless the stream
+already holds a parked operation. In that case it asks for eight to avoid
+a second DSQL transaction. If a full first page leaves slots free, the
+driver can spend the balance of the eight on one follow-on page. For
+example, with one slot free, a start due tomorrow can cost one read of
+one descriptor and a second read of seven. A cooldown, busy key or
+unaccepted intent can also leave room. The follow-on waits for all first
+pages and yields to due deadlines. If capacity runs out, the cursor
+resumes immediately before the first eligible descriptor left undelivered.
+The pending counter records every read except the follow-on, including
+targeted and conversion reads. Each of those deadline reads uses a
+single page limited to the free slots.
+
+In a second with T ticks and W wake passes, discovery reads at most
+`128 × (T + W)` descriptors, with or without parked operations. At the
+default 100 ms interval, ten ticks give `1,280 + 128 × W` descriptors
+per second, including at most 1,120 on follow-on pages. There is no
+fixed limit on W. With no parked operations and no skips, each descriptor
+uses one delivery slot, at most 32 per pass or `320 + 32 × W` per second
+at ten ticks. Deadline reads are separate from discovery.
+
+Each stream gets one visit per rotation. With a free slot and full
+eight-descriptor visits, a start after P parked starts takes
+`ceil((P + 1) / 8)` visits from the beginning of the range. A start
+committed behind the cursor can wait for the rest of the current scan,
+an empty read to close it and a scan from the beginning. Allowing up to
+P parked starts in each scan gives a conservative worst case of
+`ceil(P / 8) + 1 + ceil((P + 1) / 8)` visits, about `2 × P / 8`.
+
+For example, an otherwise idle driver with sixteen homes and eight
+streams per home needs eight passes per rotation. At one tick every
+100 ms and no wakes, each visit is 0.8 seconds apart. With 100,000
+parked starts, one scan takes about 12,500 visits or 2.8 hours. Allow
+25,002 visits or about 5.6 hours for a start behind the cursor.
+These estimates assume reads finish within the interval. Lost capacity,
+missed ticks or deadlines that preempt a follow-on can extend the wait.
 
 A temporary lease lapse suspends dispatch. The driver drops the discovery
 cursor and ordinary cooldowns for the inactive shard. Renewal of the same

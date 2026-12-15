@@ -5193,13 +5193,14 @@ fn pending_wft_to_proto(
     }
 }
 
-fn pending_nexus_operation_to_proto(
+/// Describe keeps the last completed attempt independent of the retry deadline
+/// (service/history/api/describeworkflow/api.go:759-765 @ v1.32.0).
+pub(crate) fn pending_nexus_operation_to_proto(
     op: &crate::translate::PendingNexusOperationDescription,
 ) -> workflow::PendingNexusOperationInfo {
     let operation_token = op.operation_token.clone().unwrap_or_default();
-    // State precedence: a started async op is Started; otherwise a backing-off op
-    // (next_attempt_at set) is BackingOff; otherwise Scheduled. `last_attempt_failure`
-    // is surfaced only while backing off, matching v1.31.0's BACKING_OFF op data.
+    // A retry can be scheduled with a prior failure. Only the deadline
+    // indicates backoff (components/nexusoperations/statemachine.go:259-288 @ v1.32.0).
     let state = if op.started {
         enums::PendingNexusOperationState::Started
     } else if op.next_attempt_at.is_some() {
@@ -10210,13 +10211,24 @@ mod tests {
             Some(to_proto_timestamp(next))
         );
         op.next_attempt_at = None;
-        for started in [false, true] {
-            op.started = started;
-            assert_eq!(
-                pending_nexus_operation_to_proto(&op).last_attempt_complete_time,
-                info.last_attempt_complete_time
-            );
-        }
+        let retry = pending_nexus_operation_to_proto(&op);
+        assert_eq!(
+            retry.state,
+            enums::PendingNexusOperationState::Scheduled as i32
+        );
+        assert_eq!(retry.last_attempt_failure, info.last_attempt_failure);
+        assert_eq!(
+            retry.last_attempt_complete_time,
+            info.last_attempt_complete_time
+        );
+        op.started = true;
+        op.last_attempt_failure = None;
+        let started = pending_nexus_operation_to_proto(&op);
+        assert!(started.last_attempt_failure.is_none());
+        assert_eq!(
+            started.last_attempt_complete_time,
+            info.last_attempt_complete_time
+        );
         op.last_attempt_complete_time = None;
         op.next_attempt_at = Some(next);
         assert_eq!(

@@ -13,6 +13,8 @@
 //! Worker and system endpoints bypass this client. The publisher decides
 //! whether to retry, so each call here makes one attempt.
 
+mod failure;
+
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use opentelemetry::KeyValue;
@@ -429,18 +431,13 @@ pub(crate) fn handler_response(
     body: &[u8],
 ) -> Result<(String, Option<NexusHttpFailureBody>, bool)> {
     let failure = response_json(headers)
-        .then(|| serde_json::from_slice::<NexusHttpFailureBody>(body).ok())
+        .then(|| NexusHttpFailureBody::from_http(body).ok())
         .flatten();
-    if let Some(f) = &failure
-        && f.metadata
-            .get("type")
-            .is_some_and(|t| t == "nexus.HandlerError")
-    {
-        let kind = f.details["type"]
-            .as_str()
-            .ok_or_else(|| anyhow!("failed to deserialize HandlerError"))?;
-        let retryable = f.details["retryableOverride"].as_bool().unwrap_or({
-            !matches!(
+    if let Some(f) = &failure {
+        f.validate_error_types()?;
+        if f.metadata_value("type") == Some("nexus.HandlerError") {
+            let (kind, retry_override) = f.handler_fields()?;
+            let retryable = retry_override.unwrap_or(!matches!(
                 kind,
                 "BAD_REQUEST"
                     | "UNAUTHENTICATED"
@@ -448,9 +445,9 @@ pub(crate) fn handler_response(
                     | "NOT_FOUND"
                     | "NOT_IMPLEMENTED"
                     | "CONFLICT"
-            )
-        });
-        return Ok((kind.into(), failure, retryable));
+            ));
+            return Ok((kind.into(), failure, retryable));
+        }
     }
     let Some(default) = mapped_handler_error_retryable(status.as_u16()) else {
         bail!(
@@ -473,8 +470,9 @@ pub(crate) fn handler_response(
         });
     let failure = if let Some(retryable) = retry_override {
         Some(NexusHttpFailureBody {
-            metadata: [("type".into(), "nexus.HandlerError".into())].into(),
-            details: serde_json::json!({"type":kind,"retryableOverride":retryable}),
+            status_wrapper: true,
+            metadata: Some([("type".into(), "nexus.HandlerError".into())].into()),
+            details: Some(serde_json::json!({"type":kind,"retryableOverride":retryable})),
             cause: failure.map(Box::new),
             ..Default::default()
         })
@@ -546,13 +544,10 @@ pub(crate) fn start_response(
             })
         }
         STATUS_OPERATION_UNSUCCESSFUL => {
-            let failure: NexusHttpFailureBody = serde_json::from_slice(body)?;
-            let state = if failure
-                .metadata
-                .get("type")
-                .is_some_and(|t| t == "nexus.OperationError")
-            {
-                failure.details["state"].as_str()
+            let failure = NexusHttpFailureBody::from_http(body)?;
+            failure.validate_error_types()?;
+            let state = if failure.metadata_value("type") == Some("nexus.OperationError") {
+                Some(failure.operation_state()?)
             } else {
                 headers
                     .get(HEADER_OPERATION_STATE)
@@ -565,19 +560,7 @@ pub(crate) fn start_response(
                 // and components/nexusoperations/completion.go:55-82 @ v1.32.0).
                 state @ ("failed" | "canceled") => {
                     let canceled = state == "canceled";
-                    let mut failure = failure;
-                    if failure
-                        .metadata
-                        .get("type")
-                        .is_some_and(|t| t == "nexus.OperationError")
-                        && failure
-                            .metadata
-                            .get("unwrap-error")
-                            .is_some_and(|flag| flag == "true")
-                        && let Some(cause) = failure.cause.take()
-                    {
-                        failure = *cause;
-                    }
+                    let failure = failure.into_operation_cause();
                     if canceled {
                         Ok(NexusStartResult::SyncCanceled { failure })
                     } else {
@@ -788,12 +771,12 @@ fn completion_error_detail(status: u16, content_type: Option<&str>, body: &str) 
     if mapped_handler_error_retryable(status).is_some() {
         if is_json
             && let Ok(failure) = serde_json::from_str::<NexusHttpFailureBody>(body)
-            && failure.metadata.get("type").map(String::as_str) == Some("nexus.HandlerError")
+            && failure.metadata_value("type") == Some("nexus.HandlerError")
         {
             let error_type = failure
-                .details
-                .get("type")
-                .and_then(serde_json::Value::as_str)
+                .handler_fields()
+                .ok()
+                .map(|(kind, _)| kind)
                 .filter(|value| !value.is_empty())
                 .unwrap_or(mapped_type);
             let mut detail = format!("handler error ({error_type})");
@@ -2642,8 +2625,11 @@ mod tests {
             NexusStartResult::HandlerError {
                 error_type: "BAD_REQUEST".to_owned(),
                 failure: Some(NexusHttpFailureBody {
-                    metadata: [("type".into(), "nexus.HandlerError".into())].into(),
-                    details: serde_json::json!({"type":"BAD_REQUEST","retryableOverride":true}),
+                    status_wrapper: true,
+                    metadata: Some([("type".into(), "nexus.HandlerError".into())].into()),
+                    details: Some(
+                        serde_json::json!({"type":"BAD_REQUEST","retryableOverride":true})
+                    ),
                     ..Default::default()
                 }),
                 retryable: true,
@@ -2691,8 +2677,11 @@ mod tests {
             NexusCancelResult::HandlerError {
                 error_type: "BAD_REQUEST".to_string(),
                 failure: Some(NexusHttpFailureBody {
-                    metadata: [("type".into(), "nexus.HandlerError".into())].into(),
-                    details: serde_json::json!({"type":"BAD_REQUEST","retryableOverride":false}),
+                    status_wrapper: true,
+                    metadata: Some([("type".into(), "nexus.HandlerError".into())].into()),
+                    details: Some(
+                        serde_json::json!({"type":"BAD_REQUEST","retryableOverride":false})
+                    ),
                     cause: Some(Box::new(NexusHttpFailureBody {
                         message: "bad".to_string(),
                         ..Default::default()

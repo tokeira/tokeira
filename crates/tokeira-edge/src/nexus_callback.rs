@@ -174,11 +174,7 @@ pub(crate) async fn resolve_callback(
             }
             let cause = match crate::nexus_http::completion_failure(body) {
                 Ok(failure_body) => failure_body,
-                Err(error) => {
-                    return CallbackResponse::bad_request(format!(
-                        "invalid completion failure body: {error}"
-                    ));
-                }
+                Err(message) => return CallbackResponse::bad_request(message),
             };
             if state == "failed" {
                 // Only the lane can tell which token won a concurrent start.

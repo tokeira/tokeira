@@ -9288,10 +9288,7 @@ fn nexus_operation_resolved_attempt_failed_stale_rejected() {
 }
 
 #[test]
-fn nexus_operation_retry_redispatches_and_clears_backoff() {
-    // A backing-off op (as AttemptFailed leaves it) whose next attempt is due
-    // re-dispatches: one ScheduleNexusOperation dispatch op, NO history event, and the
-    // backoff state cleared (Invariant 4) while the attempt count is preserved.
+fn nexus_operation_retry_keeps_last_result_until_the_next_attempt_completes() {
     let mut state = with_pending_nexus_operation(make_open_state(), "op-1");
     if let Some(op) = state.pending_nexus_operations.get_mut("op-1") {
         op.attempt = 1;
@@ -9324,9 +9321,77 @@ fn nexus_operation_retry_redispatches_and_clears_backoff() {
         op.last_attempt_complete_time,
         Some(now() - time::Duration::milliseconds(830))
     );
-    assert!(op.last_attempt_failure.is_none());
+    assert_eq!(
+        op.last_attempt_failure,
+        Some(payload("intentional internal error"))
+    );
     assert!(op.next_attempt_at.is_none());
     assert_eq!(op.attempt, 1);
+
+    let finished = now() + time::Duration::seconds(1);
+    for (resolution, expected) in [
+        (
+            NexusResolution::Started {
+                operation_token: "token".into(),
+                links: vec![],
+            },
+            None,
+        ),
+        (
+            NexusResolution::AttemptFailed {
+                failure: payload("second error"),
+                completed_at: finished,
+                next_attempt_at: finished + time::Duration::seconds(2),
+            },
+            Some(payload("second error")),
+        ),
+    ] {
+        let next = kernel()
+            .apply(
+                LoadedRun::Existing(transition.next_state.clone()),
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    operation_id: "op-1".into(),
+                    scheduled_event_id: 12,
+                    expected_attempt: Some(1),
+                    resolution,
+                    now: finished,
+                }),
+            )
+            .unwrap();
+        let op = &next.next_state.pending_nexus_operations["op-1"];
+        assert_eq!(op.attempt, 2);
+        assert_eq!(op.last_attempt_complete_time, Some(finished));
+        assert_eq!(op.last_attempt_failure, expected);
+    }
+}
+
+#[test]
+fn nexus_attempt_time_round_trips_in_json_without_changing_positional_bytes() {
+    let mut state = with_pending_nexus_operation(make_open_state(), "op-1");
+    let op = state.pending_nexus_operations.get_mut("op-1").unwrap();
+    let positional = postcard::to_allocvec(op).unwrap();
+    op.last_attempt_complete_time = Some(now());
+    assert_eq!(postcard::to_allocvec(op).unwrap(), positional);
+    let mut json = serde_json::to_value(&*op).unwrap();
+    assert_eq!(
+        serde_json::from_value::<PendingNexusOperation>(json.clone()).unwrap(),
+        *op
+    );
+    json.as_object_mut()
+        .unwrap()
+        .remove("last_attempt_complete_time");
+    assert_eq!(
+        serde_json::from_value::<PendingNexusOperation>(json)
+            .unwrap()
+            .last_attempt_complete_time,
+        None
+    );
+    let encoded = serde_json::to_vec(&state).unwrap();
+    let decoded: WorkflowState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(
+        decoded.pending_nexus_operations,
+        state.pending_nexus_operations
+    );
 }
 
 #[test]

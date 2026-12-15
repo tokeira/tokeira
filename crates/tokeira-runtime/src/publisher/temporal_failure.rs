@@ -115,14 +115,38 @@ fn payloads(value: &Value, key: &str) -> Result<Option<common::Payloads>> {
         .transpose()
 }
 
-// The handler-error schema adds one raw URL-safe layer around a Payload
-// (common/nexus/failure.go:122-130,251-259 @ v1.32.0).
+// Only a Temporal Failure uses DiscardUnknown. Handler attributes are a
+// separate Payload with strict proto JSON decoding, including its nested
+// messages (common/nexus/failure.go:198-204,251-259 @ v1.32.0 and
+// temporal/api/common/v1/message.proto:33-43).
 pub(super) fn handler_attributes(details: &Value) -> Result<Option<common::Payload>> {
     let encoded = string(details, "encodedAttributes")?;
     if encoded.is_empty() {
         return Ok(None);
     }
-    payload(&serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?).map(Some)
+    let value: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
+    let fields = value.as_object().context("invalid handler attributes")?;
+    ensure!(
+        fields.keys().all(|k| matches!(
+            k.as_str(),
+            "metadata" | "data" | "externalPayloads" | "external_payloads"
+        )) && !(fields.contains_key("externalPayloads")
+            && fields.contains_key("external_payloads")),
+        "unknown or duplicate handler attribute field"
+    );
+    if let Some(items) = field(&value, "externalPayloads").and_then(Value::as_array) {
+        for item in items {
+            let fields = item.as_object().context("invalid external payload")?;
+            ensure!(
+                fields.len() <= 1
+                    && fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "sizeBytes" | "size_bytes")),
+                "unknown or duplicate external payload field"
+            );
+        }
+    }
+    payload(&value).map(Some)
 }
 
 fn duration(value: &Value) -> Result<prost_types::Duration> {
@@ -133,14 +157,38 @@ fn duration(value: &Value) -> Result<prost_types::Duration> {
     })
 }
 
-pub(super) fn decode(value: &Value) -> Result<failure::Failure> {
+pub(super) fn decode(
+    value: &Value,
+    remaining: usize,
+    replace_cause: bool,
+) -> Result<failure::Failure> {
+    let mut failure = decode_one(value)?;
+    let mut current = &mut failure;
+    let mut cause = field(value, "cause");
+    let mut depth = 1;
+    while let Some(node) = cause {
+        // The proto must parse in full even when a Nexus cause replaces
+        // its tail. Only retained messages count toward the decode limit
+        // (common/nexus/failure.go:198-207,280-287 @ v1.32.0).
+        let decoded = decode_one(node)?;
+        if !replace_cause {
+            ensure!(depth < remaining, "Nexus failure cause chain too deep");
+            current = current.cause.insert(Box::new(decoded));
+            depth += 1;
+        }
+        cause = field(node, "cause");
+    }
+    Ok(failure)
+}
+
+fn decode_one(value: &Value) -> Result<failure::Failure> {
     ensure!(value.is_object(), "invalid Temporal failure");
     let mut failure = failure::Failure {
         message: string(value, "message")?,
         source: string(value, "source")?,
         stack_trace: string(value, "stackTrace")?,
         encoded_attributes: field(value, "encodedAttributes").map(payload).transpose()?,
-        cause: field(value, "cause").map(decode).transpose()?.map(Box::new),
+        cause: None,
         failure_info: None,
     };
     for name in [

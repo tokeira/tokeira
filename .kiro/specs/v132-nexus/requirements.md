@@ -953,7 +953,39 @@ that retries cannot give a handler more time than the operation has left.
     of at least 80 percent and less than 100 percent of the capped interval.
     WHEN the operation is pending, Describe SHALL report the last start attempt's
     stored completion time across backoff, rescheduling and async acceptance.
+    WHILE the next start is in flight, Describe SHALL retain the last failure.
+    For example, after a 503 the scheduled retry shows the failure and its
+    completion time with no next attempt time. Async acceptance clears the
+    failure and another failed attempt replaces it.
     IF the record lacks that time, THEN Describe SHALL omit the field
     (`common/backoff/retrypolicy.go:141-184`,
     `components/nexusoperations/statemachine.go:91-95,259-288,364-375,626-638` and
     `service/history/api/describeworkflow/api.go:759-765,798-805 @ v1.32.0`).
+24. WHEN a Nexus failure has unrecognized metadata or only opaque details,
+    THE engine SHALL return an application failure of type `NexusFailure`.
+    For example, empty metadata alone gives that type without a payload.
+    WHEN there is a payload, THE engine SHALL preserve the full nested cause
+    in its JSON and omit the outer message and stack trace
+    (`common/nexus/failure.go:198,261-316 @ v1.32.0` and
+    `nexus/api.go:15-26` in Nexus SDK Go v0.6.0).
+25. IF a handler returns a malformed typed error, THEN THE engine SHALL
+    record a failed attempt. IF conversion to a history failure fails,
+    THEN THE engine SHALL leave the operation pending without recording
+    an attempt. For example, a numeric handler type fails the call and
+    an unknown field in encoded handler attributes fails history conversion
+    (`common/nexus/nexusrpc/failure_converter.go:134-186`,
+    `common/nexus/nexusrpc/client.go:346-355`,
+    `common/nexus/failure.go:231-259`,
+    `components/nexusoperations/completion.go:61-73` and
+    `components/nexusoperations/executors.go:565-576,1062-1079 @ v1.32.0`).
+26. WHEN a start, cancellation, callback or worker reply carries a failure,
+    THE engine SHALL preserve the SDK JSON of opaque details and apply the
+    same depth and encoded size limits to the converted chain.
+    IF a callback fails history conversion, THEN THE frontend SHALL return
+    HTTP 400. IF an accepted worker reply fails history conversion, THEN
+    THE frontend SHALL return success to the worker. For example, a chain
+    of 91 causes leaves the operation pending on either path
+    (`service/frontend/nexus_completion_http_handler.go:236-249`,
+    `common/nexus/failure.go:338-348`,
+    `common/nexus/nexusrpc/server.go:137-139` and
+    `service/matching/matching_engine.go:2803-2826 @ v1.32.0`).

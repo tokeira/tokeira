@@ -1174,6 +1174,12 @@ mod tests {
                     .push(("Nexus-Operation-Token".into(), "canceled-token".into()));
                 post.headers
                     .push(("Nexus-Operation-State".into(), "canceled".into()));
+                post.body = br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#.to_vec();
+                let rejected = handler.handle(post.clone()).await;
+                assert_eq!(rejected.status, 400);
+                let error: serde_json::Value = serde_json::from_slice(&rejected.body).unwrap();
+                assert_eq!(error["message"], "bad request");
+                assert_eq!(error["details"]["type"], "BAD_REQUEST");
                 post.body = br#"{"message":"stop","stackTrace":"handler","metadata":{"type":"temporal.api.failure.v1.Failure"},"details":{"applicationFailureInfo":{"type":"legacy"}},"cause":{"message":"inner"}}"#.to_vec();
             } else {
                 post.headers

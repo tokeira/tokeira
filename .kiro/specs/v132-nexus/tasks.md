@@ -274,6 +274,9 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
   - [x] 6.11 Record attempt completion separately from jittered retry time.
     - _Requirements: 14.16, 14.23_
     - DONE. Tests pin jitter bounds, Describe in each pending state, frozen bytes, snapshot restore and refusal by earlier readers.
+  - [x] 6.12 Keep the completed start visible during a retry and validate failure conversion.
+    - _Requirements: 14.23–14.26_
+    - DONE. Tests cover Describe and remote delivery during a retry, JSON and positional state, SDK bytes, callback and worker responses, malformed fields and the depth and size limits of converted failures.
 
 ## Task Dependency Graph
 

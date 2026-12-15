@@ -17,13 +17,14 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use opentelemetry::{
     KeyValue,
     propagation::{Injector, TextMapPropagator},
     trace::TraceContextExt as _,
 };
+use prost::Message as _;
 use time::OffsetDateTime;
 use tokeira_clock::{Clock, system_clock};
 use tokeira_kernel::{
@@ -1020,42 +1021,113 @@ fn external_handler_failure(
     failure: Option<&NexusHttpFailureBody>,
 ) -> Result<failure_proto::Failure> {
     if let Some(body) = failure
-        && body
-            .metadata
-            .get("type")
-            .is_some_and(|t| t == "nexus.HandlerError")
+        && body.metadata_value("type") == Some("nexus.HandlerError")
     {
-        return http_failure(body);
+        return nexus_failure_to_temporal(body);
     }
-    Ok(failure_proto::Failure {
-        cause: failure.map(http_failure).transpose()?.map(Box::new),
+    let handler = failure_proto::Failure {
+        cause: failure
+            .map(nexus_failure_to_temporal)
+            .transpose()?
+            .map(Box::new),
         ..handler_failure(error_type, "")
-    })
+    };
+    validate_nexus_failure_size(&handler)?;
+    Ok(handler)
 }
 
-fn http_failure(body: &NexusHttpFailureBody) -> Result<failure_proto::Failure> {
-    let kind = body.metadata.get("type").map(String::as_str);
-    // A Temporal peer omits text from the embedded proto. The explicit
-    // Nexus cause takes precedence over a cause inside the proto details
-    // (common/nexus/failure.go:109-119,162-183,198-207,280-287 @ v1.32.0).
-    let mut failure = if kind == Some("temporal.api.failure.v1.Failure") {
-        temporal_failure::decode(&body.details)?
-    } else {
-        failure_proto::Failure::default()
+// prost 0.14's private RECURSION_LIMIT is 100 (src/lib.rs:30). Reserve
+// five nested messages through a returned workflow task's history event
+// and its failure, one for a status-derived handler inside the operation
+// wrapper, and four for application info → payloads → payload → external
+// details. Otherwise payload_to_failure can replace the chain with lossy
+// text, or the returned history itself can fail to decode.
+pub(crate) const MAX_NEXUS_FAILURE_DEPTH: usize = 100 - 5 - 1 - 4;
+
+// Each opaque node embeds its cause suffix (common/nexus/failure.go:290-309
+// @ v1.32.0). A small HTTP body can therefore exceed the whole history
+// batch limit enforced by storage::growth::check_commit. Check the proto
+// bytes stored in the payload, including tags and nested length prefixes.
+fn ensure_failure_size(failure: &failure_proto::Failure, limit: usize) -> Result<()> {
+    ensure!(
+        failure.encoded_len() <= limit,
+        "Nexus failure exceeds transaction size limit"
+    );
+    Ok(())
+}
+
+/// Native Temporal failures from workers and loopback callbacks bypass
+/// Nexus JSON conversion but must fit the same history and decode limits.
+pub fn validate_nexus_failure(failure: &failure_proto::Failure) -> Result<()> {
+    ensure!(
+        std::iter::successors(Some(failure), |f| f.cause.as_deref())
+            .nth(MAX_NEXUS_FAILURE_DEPTH)
+            .is_none(),
+        "Nexus failure cause chain too deep"
+    );
+    validate_nexus_failure_size(failure)
+}
+
+/// A generated handler occupies a reserved depth slot, but its message
+/// and type still count toward the encoded size of the converted failure.
+pub fn validate_nexus_failure_size(failure: &failure_proto::Failure) -> Result<()> {
+    ensure_failure_size(
+        failure,
+        crate::run_growth::run_growth_limits().transaction_size,
+    )
+}
+
+/// Convert a Nexus failure for history or pending attempt state. Reject
+/// malformed details and unrepresentable chains before a resolution exists.
+pub fn nexus_failure_to_temporal(body: &NexusHttpFailureBody) -> Result<failure_proto::Failure> {
+    let limit = MAX_NEXUS_FAILURE_DEPTH + usize::from(body.status_wrapper);
+    let nodes: Vec<_> = std::iter::successors(Some(body), |f| f.cause.as_deref())
+        .take(limit + 1)
+        .collect();
+    ensure!(nodes.len() <= limit, "Nexus failure cause chain too deep");
+
+    // Build inside out so an oversized suffix stops conversion before
+    // another copy is made for every ancestor.
+    let bytes = crate::run_growth::run_growth_limits().transaction_size;
+    let mut cause = None;
+    for (depth, node) in nodes.into_iter().enumerate().rev() {
+        let mut failure = http_failure_node(node, limit - depth)?;
+        if let Some(explicit) = cause {
+            failure.cause = Some(explicit);
+        }
+        ensure_failure_size(&failure, bytes)?;
+        cause = Some(Box::new(failure));
+    }
+    Ok(*cause.expect("the chain includes its root"))
+}
+
+fn http_failure_node(
+    body: &NexusHttpFailureBody,
+    remaining: usize,
+) -> Result<failure_proto::Failure> {
+    let kind = body.metadata_value("type");
+    let details = || {
+        body.details
+            .as_ref()
+            .context("missing Nexus failure details")
     };
-    failure.message.clone_from(&body.message);
-    failure.stack_trace.clone_from(&body.stack_trace);
-    if let Some(cause) = body.cause.as_deref() {
-        failure.cause = Some(Box::new(http_failure(cause)?));
-    }
+    let mut failure = failure_proto::Failure {
+        message: body.message.clone(),
+        stack_trace: body.stack_trace.clone(),
+        ..Default::default()
+    };
+    // The outer failure owns the text, even if a Temporal peer includes
+    // it inside its proto JSON (common/nexus/failure.go:198-207 @ v1.32.0).
     if kind == Some("temporal.api.failure.v1.Failure") {
-        return Ok(failure);
+        let mut embedded = temporal_failure::decode(details()?, remaining, body.cause.is_some())?;
+        embedded.message = failure.message;
+        embedded.stack_trace = failure.stack_trace;
+        return Ok(embedded);
     }
-    // Only a typed operation error gets this application failure. Legacy
-    // responses can carry a plain message or a distinct cause instead
-    // (common/nexus/failure.go:192-230,261-287 @ v1.32.0).
+    // A malformed typed value must fail conversion before a terminal
+    // resolution is committed (common/nexus/failure.go:208-259 @ v1.32.0).
     if kind == Some("nexus.OperationError") {
-        failure.failure_info = Some(if body.details["state"] == "canceled" {
+        failure.failure_info = Some(if body.operation_state()? == "canceled" {
             failure_proto::failure::FailureInfo::CanceledFailureInfo(Default::default())
         } else {
             failure_proto::failure::FailureInfo::ApplicationFailureInfo(
@@ -1067,12 +1139,13 @@ fn http_failure(body: &NexusHttpFailureBody) -> Result<failure_proto::Failure> {
             )
         });
     } else if kind == Some("nexus.HandlerError") {
-        failure.encoded_attributes = temporal_failure::handler_attributes(&body.details)?;
+        let (error_type, retry_override) = body.handler_fields()?;
+        failure.encoded_attributes = temporal_failure::handler_attributes(details()?)?;
         failure.failure_info = Some(
             failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
                 failure_proto::NexusHandlerFailureInfo {
-                    r#type: body.details["type"].as_str().unwrap_or_default().to_owned(),
-                    retry_behavior: match body.details["retryableOverride"].as_bool() {
+                    r#type: error_type.to_owned(),
+                    retry_behavior: match retry_override {
                         Some(true) => NexusHandlerErrorRetryBehavior::Retryable as i32,
                         Some(false) => NexusHandlerErrorRetryBehavior::NonRetryable as i32,
                         None => NexusHandlerErrorRetryBehavior::Unspecified as i32,
@@ -1080,30 +1153,19 @@ fn http_failure(body: &NexusHttpFailureBody) -> Result<failure_proto::Failure> {
                 },
             ),
         );
-    } else if !body.metadata.is_empty() || !body.details.is_null() {
-        let mut object = serde_json::Map::new();
-        object.insert(
-            "message".to_string(),
-            serde_json::Value::String(String::new()),
-        );
-        if !body.metadata.is_empty() {
-            object.insert(
-                "metadata".to_string(),
-                serde_json::to_value(&body.metadata).unwrap_or(serde_json::Value::Null),
-            );
-        }
-        if !body.details.is_null() {
-            object.insert("details".to_string(), body.details.clone());
-        }
-        let data = serde_json::to_vec(&serde_json::Value::Object(object)).unwrap_or_default();
-        let details = Some(payloads_from_domain(&Payloads(vec![Payload {
-            data,
-            metadata: std::collections::BTreeMap::from([(
-                "encoding".to_string(),
-                b"json/plain".to_vec(),
-            )]),
-            external_payloads: Vec::new(),
-        }])));
+    } else if body.metadata.is_some() || body.details.is_some() {
+        // A non-nil empty map selects NexusFailure, but does not by itself
+        // supply a details payload (common/nexus/failure.go:198,261-278,290-316 @ v1.32.0).
+        let details = body.generic_details()?.map(|data| {
+            payloads_from_domain(&Payloads(vec![Payload {
+                data,
+                metadata: std::collections::BTreeMap::from([(
+                    "encoding".to_string(),
+                    b"json/plain".to_vec(),
+                )]),
+                external_payloads: Vec::new(),
+            }]))
+        });
         failure.failure_info = Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
             failure_proto::ApplicationFailureInfo {
                 r#type: "NexusFailure".to_owned(),

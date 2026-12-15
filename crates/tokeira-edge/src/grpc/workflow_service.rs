@@ -10454,6 +10454,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nexus_worker_replies_acknowledge_conversion_errors_and_keep_sdk_bytes_at_limit() {
+        for handler_error in [false, true] {
+            let runtime = Arc::new(NexusRecordingRuntime::new(true));
+            let (grpc, broker) = nexus_test_service(runtime.clone());
+            for depth in [91, 90] {
+                let mut cause = nexus_v1::Failure {
+                    metadata: [("type".into(), "other".into())].into(),
+                    details: br#"{"z": 1.00, "a": "<>&\"&"}"#.to_vec(),
+                    cause: Some(Box::new(nexus_v1::Failure {
+                        message: "inner<&>".into(),
+                        details: b"null".to_vec(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                for _ in 2..depth {
+                    cause = nexus_v1::Failure {
+                        cause: Some(Box::new(cause)),
+                        ..Default::default()
+                    };
+                }
+                let token = publish_test_workflow_nexus_task(&broker, RunKey::new()).await;
+                let decoded = NexusTaskToken::decode(&token).unwrap();
+                if handler_error {
+                    grpc.respond_nexus_task_failed(Request::new(
+                        workflowservice::RespondNexusTaskFailedRequest {
+                            namespace: "default".into(),
+                            task_token: token,
+                            error: Some(nexus_v1::HandlerError {
+                                error_type: "BAD_REQUEST".into(),
+                                failure: Some(cause),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                } else {
+                    let error = nexus_v1::UnsuccessfulOperationError {
+                        operation_state: "failed".into(),
+                        failure: Some(cause),
+                    };
+                    let start = nexus_v1::StartOperationResponse {
+                        variant: Some(nexus_v1::start_operation_response::Variant::OperationError(
+                            error,
+                        )),
+                    };
+                    grpc.respond_nexus_task_completed(Request::new(
+                        workflowservice::RespondNexusTaskCompletedRequest {
+                            namespace: "default".into(),
+                            task_token: token,
+                            response: Some(nexus_v1::Response {
+                                variant: Some(nexus_v1::response::Variant::StartOperation(start)),
+                            }),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                }
+                assert!(broker.consume(&decoded.task_id).await.is_none());
+                let recorded = runtime.recorded();
+                if depth > 90 {
+                    assert!(recorded.is_empty());
+                    continue;
+                }
+                let NexusResolution::Failed { failure } = &recorded[0].3 else {
+                    panic!()
+                };
+                let operation = tokeira_proto::conversions::common::payload_to_failure(failure);
+                let mut chain =
+                    std::iter::successors(operation.cause.as_deref(), |f| f.cause.as_deref())
+                        .skip(usize::from(handler_error));
+                assert_eq!(chain.clone().count(), depth);
+                let opaque = chain.nth(depth - 2).unwrap();
+                let Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(
+                    info,
+                )) = &opaque.failure_info
+                else {
+                    panic!()
+                };
+                assert_eq!(info.details.as_ref().unwrap().payloads[0].data,
+                    br#"{"metadata":{"type":"other"},"details":{"z":1.00,"a":"\u003c\u003e\u0026\"\u0026"},"cause":{"message":"inner\u003c\u0026\u003e","details":null}}"#);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn respond_nexus_task_completed_routes_workflow_correlation_once() {
         let runtime = Arc::new(NexusRecordingRuntime::new(true));
         let (grpc, broker) = nexus_test_service(runtime.clone());

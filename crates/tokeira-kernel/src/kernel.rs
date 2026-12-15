@@ -3507,15 +3507,10 @@ impl BasicKernel {
         builder.finish()
     }
 
-    /// Re-dispatch a backing-off Nexus operation whose `next_attempt_at` has
-    /// arrived (the retry scanner fired). Clears the backoff state (a fresh attempt
-    /// is now in flight) and re-emits the `ScheduleNexusOperation` dispatch op from
-    /// the pending op's retained fields — no history event (the original
-    /// `NexusOperationScheduled` still stands, matching v1.31.0's
-    /// `EventRescheduled`/InvocationTask which records none). Fenced: a stale
-    /// scheduled-event id or an op that is not backing off (already re-dispatched by
-    /// a concurrent tick, started, or resolved) is rejected, so there is no double
-    /// re-dispatch.
+    /// Retry the original schedule without another history event. The event id
+    /// fences a replacement operation and consuming the deadline prevents two
+    /// scanner ticks from dispatching the same retry
+    /// (components/nexusoperations/statemachine.go:259-266 @ v1.32.0).
     fn apply_nexus_operation_retry(
         &self,
         loaded: LoadedRun,
@@ -3539,16 +3534,14 @@ impl BasicKernel {
 
         let run_key = state.run_key;
         let mut builder = TransitionBuilder::new(state, req.now, None);
-        // Clear the backoff state (Invariant 4: cleared on re-dispatch, so Describe
-        // shows nothing while the new attempt is in flight). The attempt count is not
-        // bumped here — it was already incremented by the AttemptFailed that backed
-        // the operation off.
+        // Describe still reports the last completed attempt while this one
+        // is in flight. Only the next result changes its count, time and failure
+        // (components/nexusoperations/statemachine.go:91-95,259-288,364-368 @ v1.32.0).
         if let Some(current) = builder
             .state
             .pending_nexus_operations
             .get_mut(&pending.operation_id)
         {
-            current.last_attempt_failure = None;
             current.next_attempt_at = None;
         }
         builder

@@ -1850,12 +1850,17 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 ..Default::default()
             },
         ),
-        HistoryEventKind::NexusOperationCanceledWithFailure {operation_id, scheduled_event_id, failure} =>
-            Attributes::NexusOperationCanceledEventAttributes(history::NexusOperationCanceledEventAttributes {
+        HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id,
+            scheduled_event_id,
+            failure,
+        } => Attributes::NexusOperationCanceledEventAttributes(
+            history::NexusOperationCanceledEventAttributes {
                 request_id: operation_id.clone(),
                 scheduled_event_id: *scheduled_event_id,
                 failure: Some(payload_to_failure(failure)),
-            }),
+            },
+        ),
         HistoryEventKind::NexusOperationCanceled {
             operation_id,
             scheduled_event_id,
@@ -2476,7 +2481,10 @@ mod tests {
         event::{HistoryEvent, HistoryEventKind},
         state::{CallbackState, CallbackTrigger, ParentClosePolicy},
     };
-    use tokeira_proto::conversions::common::failure_to_payload;
+    use tokeira_proto::{
+        conversions::common::failure_to_payload,
+        workflowservice::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse},
+    };
     use tokeira_types::{
         Headers, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads, RetryPolicy, RunId, RunKey,
         SearchAttributes, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
@@ -4361,6 +4369,65 @@ mod tests {
             }
             other => panic!("unexpected attributes: {other:?}"),
         }
+    }
+
+    #[test]
+    fn nexus_failure_depth_fits_a_workflow_task_returned_with_history() {
+        let mut failure = proto_failure::Failure {
+            message: "leaf".into(),
+            failure_info: Some(proto_failure::failure::FailureInfo::ApplicationFailureInfo(
+                proto_failure::ApplicationFailureInfo {
+                    details: Some(proto_common::Payloads {
+                        payloads: vec![proto_common::Payload {
+                            external_payloads: vec![
+                                proto_common::payload::ExternalPayloadDetails { size_bytes: 3 },
+                            ],
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        // The deepest reply contains both generated wrappers and the
+        // handler's chain (temporal/api/workflowservice/v1/request_response.proto:343,470).
+        for _ in 1..(90 + 2) {
+            failure = proto_failure::Failure {
+                cause: Some(Box::new(failure)),
+                ..Default::default()
+            };
+        }
+        let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 5,
+            happened_at: OffsetDateTime::UNIX_EPOCH,
+            kind: HistoryEventKind::NexusOperationFailed {
+                operation_id: "op".into(),
+                scheduled_event_id: 4,
+                failure: make_failure_payload(&failure),
+            },
+        };
+        let response = RespondWorkflowTaskCompletedResponse {
+            workflow_task: Some(PollWorkflowTaskQueueResponse {
+                history: Some(history::History {
+                    events: vec![history_event_to_proto(&event)],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decoded =
+            RespondWorkflowTaskCompletedResponse::decode(response.encode_to_vec().as_slice())
+                .unwrap();
+        let history = decoded.workflow_task.unwrap().history.unwrap();
+        let Some(Attributes::NexusOperationFailedEventAttributes(attrs)) =
+            &history.events[0].attributes
+        else {
+            panic!()
+        };
+        assert_eq!(attrs.failure.as_ref(), Some(&failure));
     }
 
     #[test]

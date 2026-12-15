@@ -449,6 +449,14 @@ fn operation_error_to_resolution(
     }
 }
 
+// Worker dispatch skips the HTTP hop but the cause still has Nexus SDK
+// semantics (service/frontend/nexus_handler.go:510-526 @ v1.32.0).
+fn worker_failure(failure: &nexus_v1::Failure) -> Result<failure_proto::Failure, String> {
+    tokeira_runtime::NexusHttpFailureBody::from_worker(failure)
+        .and_then(|body| tokeira_runtime::nexus_failure_to_temporal(&body))
+        .map_err(|error| error.to_string())
+}
+
 // v1.62-sync: reads deprecated `start_operation_response::Async::operation_id`
 // for wire-compat with v0.4-era Nexus clients. v1.62 renames to
 // `operation_token`. The handler-authored token is intentionally independent
@@ -493,7 +501,7 @@ pub fn proto_start_response_to_resolution(
             let cause = error
                 .failure
                 .as_ref()
-                .map(crate::nexus_http::worker_failure)
+                .map(worker_failure)
                 .transpose()
                 .map_err(NexusTranslateError::InvalidArgument)?
                 .unwrap_or_default();
@@ -504,6 +512,8 @@ pub fn proto_start_response_to_resolution(
             ))
         }
         Some(nexus_v1::start_operation_response::Variant::Failure(failure)) => {
+            tokeira_runtime::validate_nexus_failure(&failure)
+                .map_err(|error| NexusTranslateError::InvalidArgument(error.to_string()))?;
             let canceled = matches!(
                 failure.failure_info,
                 Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
@@ -532,10 +542,10 @@ pub fn legacy_handler_error_to_failure(
     let cause = error
         .failure
         .as_ref()
-        .map(crate::nexus_http::worker_failure)
+        .map(worker_failure)
         .transpose()?
         .map(Box::new);
-    Ok(failure_proto::Failure {
+    let handler = failure_proto::Failure {
         message: cause
             .as_ref()
             .map(|failure| failure.message.clone())
@@ -550,7 +560,9 @@ pub fn legacy_handler_error_to_failure(
         ),
         cause,
         ..Default::default()
-    })
+    };
+    tokeira_runtime::validate_nexus_failure_size(&handler).map_err(|error| error.to_string())?;
+    Ok(handler)
 }
 
 /// `failure_source` metric-tag values for an outbound Nexus request. `worker` marks a

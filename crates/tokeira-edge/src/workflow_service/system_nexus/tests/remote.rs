@@ -52,6 +52,7 @@ struct Enabled {
     hydrated: Barrier,
     executions: AtomicUsize,
     answers: Mutex<Vec<NexusResolution>>,
+    observed_completion: Mutex<Option<time::OffsetDateTime>>,
 }
 
 #[derive(Debug)]
@@ -82,6 +83,7 @@ impl SystemNexusHandler for Enabled {
         pending: &PendingNexusOperation,
         delivery: SystemNexusDelivery,
     ) -> Result<(RunId, bool), Outcome> {
+        *self.observed_completion.lock().unwrap() = pending.last_attempt_complete_time;
         let call = self.executions.fetch_add(1, Ordering::SeqCst);
         let failure = match self.case {
             Case::SystemOverload if call == 0 => {
@@ -405,6 +407,7 @@ async fn node<R: RunRepository + 'static>(
         hydrated: Barrier::new(2),
         executions: AtomicUsize::new(0),
         answers: Mutex::default(),
+        observed_completion: Mutex::default(),
     });
     registry
         .attach_system(&(handler.clone() as Arc<dyn SystemNexusHandler>))
@@ -858,6 +861,64 @@ async fn exercise_policy(
     for node in [sender, receiver] {
         node.shutdown_handle().begin_shutdown();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_and_remote_start_keep_the_last_completed_attempt_on_retry() {
+    let request = valid();
+    let mut op = pending(&request);
+    let now = TestClock::new().now();
+    let completed = now - time::Duration::milliseconds(830);
+    let failure = tokeira_proto::failure::Failure {
+        message: "retry this start".into(),
+        ..Default::default()
+    };
+    op.attempt = 1;
+    op.last_attempt_complete_time = Some(completed);
+    op.last_attempt_failure = Some(tokeira_proto::conversions::common::failure_to_payload(
+        &failure,
+    ));
+    op.next_attempt_at = Some(now);
+    let case = prepare(&request, op, Case::Deliver, false, 0, false).await;
+    let retry = KernelCommand::NexusOperationRetry(tokeira_kernel::NexusOperationRetryRequest {
+        operation_id: case.op.operation_id.clone(),
+        scheduled_event_id: case.op.scheduled_event_id,
+        now,
+    });
+    assert!(matches!(
+        case.sender.submit(case.source, retry).await.unwrap(),
+        CommitResult::Applied { .. }
+    ));
+    let LoadedRun::Existing(state) = case.store.load_run(case.source).await.unwrap() else {
+        panic!("missing retry")
+    };
+    let operations = crate::translate::describe_pending_nexus_operations(&state);
+    let [operation] = operations.as_slice() else {
+        panic!("one pending start")
+    };
+    let info = crate::grpc::translate::pending_nexus_operation_to_proto(operation);
+    assert_eq!(
+        info.state,
+        tokeira_proto::enums::PendingNexusOperationState::Scheduled as i32
+    );
+    assert!(info.next_attempt_schedule_time.is_none());
+    assert_eq!(info.attempt, 1);
+    assert_eq!(info.last_attempt_failure.as_ref(), Some(&failure));
+    assert_eq!(
+        info.last_attempt_complete_time,
+        Some(prost_types::Timestamp {
+            seconds: completed.unix_timestamp(),
+            nanos: completed.nanosecond() as i32,
+        })
+    );
+    let mut pass = case.sender.manual_passes().outbound;
+    pass.run_once().await;
+    pass.join_in_flight().await;
+    assert_eq!(
+        *case.target_handler.observed_completion.lock().unwrap(),
+        Some(completed)
+    );
+    case.shutdown();
 }
 
 #[tokio::test(start_paused = true)]

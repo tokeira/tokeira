@@ -778,6 +778,78 @@ token, if any (`service/frontend/nexus_handler.go:458-481,510-557`,
 `common/nexus/failure.go:109-183,192-287` and
 `components/nexusoperations/completion.go:55-114 @ v1.32.0`).
 
+An unknown failure type preserves its cause twice. For example, a failure
+with metadata `{"type":"other"}` and cause `{"message":"inner"}` has a
+converted cause and a `json/plain` payload containing
+`{"metadata":{"type":"other"},"cause":{"message":"inner"}}`. Only the outer
+message and stack trace are removed. The SDK omits empty fields, sorts
+metadata keys and keeps the handler's details as raw JSON. Empty metadata
+alone selects `NexusFailure` without a payload. An explicit `details: null`
+is raw JSON and contributes `{"details":null}`
+(`common/nexus/failure.go:198,261-316 @ v1.32.0`,
+`nexus/api.go:15-26` in Nexus SDK Go v0.6.0 and
+`encoding/json/stream.go:264-278`, `encoding/json/indent.go:51-85`
+in Go 1.26.8).
+
+The runtime converts failures from starts, cancellations, worker replies
+and callbacks the same way. For example, a worker's JSON details
+`{"z":1.00, "a":"&"}` keep the key order and number spelling. The SDK
+removes the space and writes the ampersand as `\u0026`
+(`common/nexus/failure.go:57-68,290-309 @ v1.32.0` and
+`encoding/json/indent.go:51-85` in Go 1.26.8).
+
+A malformed typed handler response records a failed attempt. For example,
+a numeric handler type or an array for operation error details makes the
+client fail the call. An error during history conversion fails the task
+without recording an attempt. The driver can retry the task while the
+operation is pending. For example, an unknown field in the handler's
+encoded payload or its external payload details fails history conversion.
+A Temporal failure's proto JSON allows unknown fields
+(`common/nexus/nexusrpc/failure_converter.go:134-186`,
+`common/nexus/nexusrpc/client.go:120-133,346-355`,
+`common/nexus/failure.go:198-216,231-259,280-287`,
+`components/nexusoperations/completion.go:61-73` and
+`components/nexusoperations/executors.go:565-576,861-868,1062-1079 @ v1.32.0`).
+
+A callback that fails history conversion receives HTTP 400 with
+`BAD_REQUEST` and message `bad request`. A worker whose reply matching
+has accepted receives success even if history conversion fails. In both
+cases the operation stays pending. Invalid JSON in the top-level details
+of a worker's legacy failure returns `INVALID_ARGUMENT` before matching
+consumes the task (`service/frontend/nexus_completion_http_handler.go:236-249,336-351`,
+`common/nexus/failure.go:338-348`, `common/nexus/nexusrpc/server.go:137-139`,
+`service/frontend/workflow_handler.go:6420-6445,6468-6502` and
+`service/matching/matching_engine.go:2803-2826 @ v1.32.0`).
+
+Tokeira limits a converted chain to 90 failures so the entire workflow
+task can be decoded. For example, 45 Nexus failures followed by 46
+Temporal failures fail history conversion. A generated handler wrapper
+has a reserved slot with or without a retry header. An explicit Nexus
+cause replaces the embedded Temporal cause. The embedded cause must
+parse, but only the retained cause counts. Temporal converts causes
+recursively without this depth limit
+(`common/nexus/nexusrpc/client.go:99-117` and
+`common/nexus/failure.go:198-207,280-287 @ v1.32.0`). Prost allows 100
+nested messages. Five levels reach the operation failure through the
+workflow task, history, event and attributes. A generated handler takes
+one more and the deepest application details take four. A deeper chain
+can turn into lossy text on history readback or prevent the client from
+decoding the response.
+
+Tokeira rejects a converted failure larger than the history transaction
+limit, 4 MiB by default. For example, three opaque failures can each
+include the same 1.5 MiB of details. The runtime checks the encoded
+protobuf size as it adds each outer failure, so conversion stops before
+the remaining copies are allocated. Temporal serializes each opaque
+suffix and checks the whole batch at persistence
+(`common/nexus/failure.go:290-309`,
+`common/persistence/history_manager.go:362-373`,
+`common/dynamicconfig/constants.go:134-137` and
+`common/primitives/constants.go:10-11 @ v1.32.0`). A failure that alone
+exceeds that bound cannot fit in a history batch. Treating it as a
+conversion error avoids preparing a write that cannot commit. Storage
+still checks the complete batch including its other events and wrappers.
+
 The start and cancellation interval begins at one second and doubles up to
 one hour. The runtime adds a uniform whole number of nanoseconds from zero
 up to, but excluding, one fifth of this interval to four fifths of it.
@@ -882,6 +954,14 @@ TKW5 only while a pending start has a stored time. Without one they write
 TKW4. Memory snapshots use version 9 only when they contain these times,
 otherwise version 8. An older record without the field gives no completion
 time in Describe. Jitter makes inference from the retry time unreliable.
+
+Rescheduling clears only the next attempt time. Describe retains the
+previous failure and its completion time together until the next start
+completes. For example, accepting the retry asynchronously updates the
+time and clears the failure (`components/nexusoperations/statemachine.go:91-95,259-288,364-368`
+and `service/history/api/describeworkflow/api.go:759-765 @ v1.32.0`).
+JSON includes the time directly. System Nexus delivery sends a reference
+and the receiver reloads the operation from the source run.
 
 A cancellation with a handler failure selects TKH3 for its batch.
 `NexusOperationCanceledWithFailure` carries the wrapped failure under an

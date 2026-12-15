@@ -440,6 +440,57 @@ async fn failed_completion_forwards_cause_and_token_for_fenced_wrapping() {
 }
 
 #[tokio::test]
+async fn callback_preserves_sdk_bytes_and_rejects_excess_depth_before_resolution() {
+    let runtime = FakeRuntime::new(Behavior::Accepted);
+    let token = encoded_token(RunKey::new(), "op-2", 11);
+    let leaf = r#"{"metadata":{"type":"other"},"details":{"z":1.00,"a":"<>&\"&"},"cause":{"message":"inner<&>","details":null}}"#;
+    for depth in [91, 110, 90] {
+        let wrappers = depth - 2;
+        let body = format!(
+            r#"{{"metadata":{{"type":"nexus.OperationError","unwrap-error":"true"}},"details":{{"state":"failed"}},"cause":{}{}{}}}"#,
+            r#"{"cause":"#.repeat(wrappers),
+            leaf,
+            "}".repeat(wrappers)
+        );
+        let response = handle_nexus_callback(
+            &runtime,
+            Some(&token),
+            None,
+            Some("failed"),
+            &nexus_content_type_header(Some("application/json")),
+            body.as_bytes(),
+        )
+        .await;
+        if depth > 90 {
+            assert_eq!(response.status, 400);
+            assert_eq!(response.body.as_deref(), Some(b"bad request".as_slice()));
+            assert!(runtime.calls().is_empty());
+            continue;
+        }
+        assert_eq!(response.status, 200);
+        let calls = runtime.calls();
+        let NexusResolution::CompletionReceived {
+            outcome: NexusCompletionOutcome::Failed { failure },
+            ..
+        } = &calls[0].3
+        else {
+            panic!()
+        };
+        let cause = tokeira_proto::conversions::common::payload_to_failure(failure);
+        let mut chain = std::iter::successors(Some(&cause), |f| f.cause.as_deref());
+        assert_eq!(chain.clone().count(), depth);
+        let opaque = chain.nth(wrappers).unwrap();
+        let Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(info)) =
+            &opaque.failure_info
+        else {
+            panic!()
+        };
+        assert_eq!(info.details.as_ref().unwrap().payloads[0].data,
+            br#"{"metadata":{"type":"other"},"details":{"z":1.00,"a":"\u003c\u003e\u0026\"\u0026"},"cause":{"message":"inner\u003c\u0026\u003e","details":null}}"#);
+    }
+}
+
+#[tokio::test]
 async fn canceled_completion_resolves_to_canceled_and_returns_200() {
     let runtime = FakeRuntime::new(Behavior::Accepted);
     let token = encoded_token(RunKey::new(), "op-3", 13);

@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use percent_encoding::percent_decode_str;
 use prost::Message;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use time::{Duration, OffsetDateTime};
 use tokeira_auth::{
@@ -581,6 +581,14 @@ impl NexusHttpHandler {
         };
         crate::metrics::record_nexus_completion_request(&name, outcome);
         crate::metrics::record_nexus_completion_latency(&name, start.elapsed());
+        // The shared callback adapter returns a diagnostic. On the public
+        // route it travels as a Nexus BAD_REQUEST failure
+        // (common/nexus/nexusrpc/server.go:125-139,172-178 @ v1.32.0).
+        if response.status == 400 {
+            return Err(HandlerError::bad_request(String::from_utf8_lossy(
+                response.body.as_deref().unwrap_or_default(),
+            )));
+        }
         Ok(NexusHttpResponse {
             status: response.status,
             headers: vec![],
@@ -1678,18 +1686,14 @@ fn operation_error_response(
     }
 }
 
-// RawMessage retains an explicit null while omitting a missing field.
-// The distinction selects NexusFailure (common/nexus/failure.go:261-277 @ v1.32.0).
-fn present_details<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<JsonValue>, D::Error> {
-    JsonValue::deserialize(d).map(Some)
-}
-
+// This wire type is only for sending responses to HTTP callers. History
+// conversion needs the original bytes of opaque details and lives in runtime.
 fn empty_metadata(value: &Option<BTreeMap<String, String>>) -> bool {
     value.as_ref().is_none_or(BTreeMap::is_empty)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct NexusFailure {
     #[serde(skip_serializing_if = "String::is_empty")]
     message: String,
@@ -1697,162 +1701,35 @@ struct NexusFailure {
     stack_trace: String,
     #[serde(skip_serializing_if = "empty_metadata")]
     metadata: Option<BTreeMap<String, String>>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_details"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cause: Option<Box<NexusFailure>>,
 }
 
-// Loopback carries a lossless Temporal failure. An external handler sends
-// a Nexus failure and may mark the outer error as transport-only
-// (service/frontend/nexus_completion_http_handler.go:377-389 and
-// common/nexus/nexusrpc/api.go:283-306 @ v1.32.0).
-pub(crate) fn completion_failure(body: &[u8]) -> Result<failure_proto::Failure, String> {
+// The SDK rejects malformed wire errors first. History conversion errors
+// become InvalidArgument and the frontend hides the details behind a 400
+// (common/nexus/nexusrpc/completion.go:262-276, components/nexusoperations/completion.go:61-73,
+// service/frontend/nexus_completion_http_handler.go:236-249 and
+// common/nexus/failure.go:338-348 @ v1.32.0).
+pub(crate) fn completion_failure(body: &[u8]) -> Result<failure_proto::Failure, &'static str> {
     if let Ok(local) = tokeira_runtime::NexusCompletionFailureBody::decode(body) {
-        return Ok(tokeira_proto::conversions::common::payload_to_failure(
-            &local.failure,
-        ));
-    }
-    let mut wire: NexusFailure = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    if wire
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("unwrap-error"))
-        .is_some_and(|s| s == "true")
-        && let Some(cause) = wire.cause.take()
-    {
-        wire = *cause;
-    }
-    wire.into_temporal()
-}
-
-// The retry override is tri-state. Absence preserves the default for
-// the error type (common/nexus/failure.go:86-91,231-259 @ v1.32.0).
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct HandlerErrorDetails {
-    r#type: String,
-    retryable_override: Option<bool>,
-    encoded_attributes: String,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct OperationErrorDetails {
-    state: String,
-}
-
-impl NexusFailure {
-    // Preserve the chain and restore the text omitted from encoded Temporal
-    // details (common/nexus/failure.go:192-230,261-316 @ v1.32.0).
-    fn into_temporal(mut self) -> Result<failure_proto::Failure, String> {
-        let mut failure = failure_proto::Failure {
-            message: std::mem::take(&mut self.message),
-            stack_trace: std::mem::take(&mut self.stack_trace),
-            ..Default::default()
-        };
-        match self
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("type"))
-            .map(String::as_str)
+        // An undecodable proto must not pass the depth check as the
+        // text fallback used for legacy, non-protobuf payloads.
+        let failure = if local.failure.metadata.get("encoding").map(Vec::as_slice)
+            == Some(b"temporal/failure+proto".as_slice())
         {
-            Some("temporal.api.failure.v1.Failure") => {
-                let decoded: failure_proto::Failure = crate::http_api::decode_nexus_json(
-                    "temporal.api.failure.v1.Failure",
-                    &serde_json::to_vec(&self.details).map_err(|err| err.to_string())?,
-                )?;
-                failure = failure_proto::Failure {
-                    message: failure.message,
-                    stack_trace: failure.stack_trace,
-                    ..decoded
-                };
-            }
-            Some("nexus.OperationError") => {
-                let details: OperationErrorDetails = serde_json::from_value(
-                    self.details
-                        .take()
-                        .ok_or("missing operation error details")?,
-                )
-                .map_err(|err| err.to_string())?;
-                failure.failure_info = Some(if details.state == "canceled" {
-                    failure_proto::failure::FailureInfo::CanceledFailureInfo(Default::default())
-                } else {
-                    failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-                        failure_proto::ApplicationFailureInfo {
-                            r#type: "OperationError".into(),
-                            non_retryable: true,
-                            ..Default::default()
-                        },
-                    )
-                });
-            }
-            Some("nexus.HandlerError") => {
-                let details: HandlerErrorDetails = serde_json::from_value(
-                    self.details.take().ok_or("missing handler error details")?,
-                )
-                .map_err(|err| err.to_string())?;
-                let retry = match details.retryable_override {
-                    None => enums_proto::NexusHandlerErrorRetryBehavior::Unspecified,
-                    Some(true) => enums_proto::NexusHandlerErrorRetryBehavior::Retryable,
-                    Some(false) => enums_proto::NexusHandlerErrorRetryBehavior::NonRetryable,
-                };
-                failure.failure_info = Some(
-                    failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
-                        failure_proto::NexusHandlerFailureInfo {
-                            r#type: details.r#type,
-                            retry_behavior: retry as i32,
-                        },
-                    ),
-                );
-                if !details.encoded_attributes.is_empty() {
-                    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(details.encoded_attributes)
-                        .map_err(|err| err.to_string())?;
-                    failure.encoded_attributes = Some(crate::http_api::decode_nexus_json(
-                        "temporal.api.common.v1.Payload",
-                        &bytes,
-                    )?);
-                }
-            }
-            _ if self.metadata.is_some() || self.details.is_some() => {
-                // An allocated empty map selects the application type but
-                // contributes no details (common/nexus/failure.go:289-316 @ v1.32.0).
-                let details = if !empty_metadata(&self.metadata) || self.details.is_some() {
-                    let data = serde_json::to_vec(&self).map_err(|err| err.to_string())?;
-                    Some(common_proto::Payloads {
-                        payloads: vec![payload_with_encoding("json/plain", data)],
-                    })
-                } else {
-                    None
-                };
-                failure.failure_info =
-                    Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-                        failure_proto::ApplicationFailureInfo {
-                            r#type: "NexusFailure".into(),
-                            details,
-                            ..Default::default()
-                        },
-                    ));
-            }
-            _ => {}
-        }
-        if let Some(cause) = self.cause {
-            failure.cause = Some(Box::new(cause.into_temporal()?));
-        }
-        Ok(failure)
+            failure_proto::Failure::decode(local.failure.data.as_slice())
+                .map_err(|_| "bad request")?
+        } else {
+            tokeira_proto::conversions::common::payload_to_failure(&local.failure)
+        };
+        tokeira_runtime::validate_nexus_failure(&failure).map_err(|_| "bad request")?;
+        return Ok(failure);
     }
-}
-
-/// Worker dispatch bypasses the HTTP hop. Decode the same Nexus chain
-/// the frontend would forward (service/frontend/nexus_handler.go:510-526 @ v1.32.0).
-pub(crate) fn worker_failure(
-    failure: &nexus_v1::Failure,
-) -> Result<failure_proto::Failure, String> {
-    proto_nexus_failure(failure).into_temporal()
+    let wire = tokeira_runtime::NexusHttpFailureBody::from_completion(body)
+        .map_err(|_| "failed to decode Failure from request body")?;
+    tokeira_runtime::nexus_failure_to_temporal(&wire).map_err(|_| "bad request")
 }
 
 fn proto_nexus_failure(failure: &nexus_v1::Failure) -> NexusFailure {
@@ -2423,6 +2300,37 @@ mod tests {
             if let Some(details) = info.details {
                 assert_eq!(details.payloads[0].data, body);
             }
+        }
+    }
+
+    #[test]
+    fn loopback_and_native_worker_failures_share_the_history_depth_limit() {
+        let mut failure = failure_proto::Failure::default();
+        for depth in 1..=110 {
+            if matches!(depth, 90 | 91 | 110) {
+                let local = tokeira_runtime::NexusCompletionFailureBody {
+                    message: "failed".into(),
+                    failure: tokeira_proto::conversions::common::failure_to_payload(&failure),
+                };
+                assert_eq!(completion_failure(&local.encode()).is_ok(), depth == 90);
+                let start = nexus_v1::StartOperationResponse {
+                    variant: Some(nexus_v1::start_operation_response::Variant::Failure(
+                        failure.clone(),
+                    )),
+                };
+                assert_eq!(
+                    crate::translate::nexus::proto_start_response_to_resolution(
+                        start,
+                        &Default::default()
+                    )
+                    .is_ok(),
+                    depth == 90
+                );
+            }
+            failure = failure_proto::Failure {
+                cause: Some(Box::new(failure)),
+                ..Default::default()
+            };
         }
     }
 

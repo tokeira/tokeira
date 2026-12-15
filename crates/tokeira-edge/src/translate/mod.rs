@@ -646,8 +646,8 @@ pub struct PendingNexusOperationDescription {
     pub attempt: u32,
     /// Absent for an unattempted operation or an older stored record.
     pub last_attempt_complete_time: Option<OffsetDateTime>,
-    /// The most recent retryable attempt's handler failure, surfaced on
-    /// `PendingNexusOperationInfo.last_attempt_failure`. `Some` iff backing off.
+    /// The latest completed start's failure survives rescheduling
+    /// (components/nexusoperations/statemachine.go:259-266 @ v1.32.0).
     pub last_attempt_failure: Option<tokeira_types::Payload>,
     /// When a backing-off op is next eligible for re-dispatch
     /// (`PendingNexusOperationInfo.next_attempt_schedule_time`); drives the

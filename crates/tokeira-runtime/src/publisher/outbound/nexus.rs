@@ -181,7 +181,7 @@ fn start_resolution(
             });
         }
         Ok(NexusStartResult::SyncCanceled { failure }) => {
-            let cause = super::super::http_failure(&failure)?;
+            let cause = super::super::nexus_failure_to_temporal(&failure)?;
             let cause = crate::normalize_nexus_cancellation(cause);
             return Ok(NexusResolution::CanceledWithFailure {
                 failure: super::super::wrapped_operation_failure(pending, cause),
@@ -190,7 +190,7 @@ fn start_resolution(
         Ok(NexusStartResult::SyncFailed { failure }) => {
             return Ok(terminal_nexus_failure(
                 pending,
-                super::super::http_failure(&failure)?,
+                super::super::nexus_failure_to_temporal(&failure)?,
             ));
         }
         Ok(NexusStartResult::HandlerError {
@@ -1082,8 +1082,13 @@ fn render_callback(mut template: &str, name: &str, id: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nexus_http::{handler_response, start_response};
+    use crate::{
+        nexus_http::{handler_response, start_response},
+        publisher::{MAX_NEXUS_FAILURE_DEPTH, nexus_failure_to_temporal},
+    };
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use proptest::prelude::*;
+    use prost::Message as _;
     use reqwest::{StatusCode, header::HeaderMap};
     use tokeira_proto::{conversions::common::payload_to_failure, failure::failure::FailureInfo};
 
@@ -1189,6 +1194,282 @@ mod tests {
         assert_eq!(resolve(br#"{"metadata":{"type":"nexus.OperationError","unwrap-error":"true"},"details":{"state":"failed"},"cause":{"message":"detail"}}"#), legacy);
     }
 
+    fn failed_reply(bytes: &[u8]) -> Result<NexusResolution> {
+        let op = pending();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("nexus-operation-state", "failed".parse().unwrap());
+        let response = start_response(StatusCode::FAILED_DEPENDENCY, &headers, bytes);
+        start_resolution(
+            &tokeira_types::RandomIdentities,
+            &op,
+            response,
+            op.scheduled_at,
+        )
+    }
+
+    #[test]
+    fn unknown_nexus_failure_keeps_the_sdk_json_and_converted_cause() {
+        let bytes = r#"{
+            "message":"outer","stackTrace":"redacted",
+            "metadata":{"type":"other","a":"<&>"},
+            "details": { "z": 1.00, "a": "with spaces <>&SEPARATORS\"&" },
+            "cause":{"message":"inner <>&SEPARATORS\"&","stackTrace":"trace","metadata":{"type":"custom"},
+                "details":[1, 2],"cause":{"message":"root"}}
+        }"#.replace("SEPARATORS", "\u{2028}\u{2029}");
+        let NexusResolution::Failed { failure } = failed_reply(bytes.as_bytes()).unwrap() else {
+            panic!()
+        };
+        let cause = payload_to_failure(&failure).cause.unwrap();
+        assert_eq!(cause.message, "outer");
+        assert_eq!(cause.stack_trace, "redacted");
+        let inner = cause.cause.unwrap();
+        assert_eq!(inner.message, "inner <>&\u{2028}\u{2029}\"&");
+        assert_eq!(inner.cause.unwrap().message, "root");
+        let Some(FailureInfo::ApplicationFailureInfo(info)) = cause.failure_info else {
+            panic!()
+        };
+        assert_eq!(info.r#type, "NexusFailure");
+        let payload = &info.details.unwrap().payloads[0];
+        assert_eq!(payload.metadata["encoding"], b"json/plain");
+        assert_eq!(payload.data, br#"{"metadata":{"a":"\u003c\u0026\u003e","type":"other"},"details":{"z":1.00,"a":"with spaces \u003c\u003e\u0026\u2028\u2029\"\u0026"},"cause":{"message":"inner \u003c\u003e\u0026\u2028\u2029\"\u0026","stackTrace":"trace","metadata":{"type":"custom"},"details":[1,2],"cause":{"message":"root"}}}"#);
+    }
+
+    #[test]
+    fn empty_nexus_metadata_selects_generic_failure_even_without_details() {
+        for (body, expected) in [
+            (r#"{"metadata":{}}"#, None),
+            (
+                r#"{"metadata":{},"details":null}"#,
+                Some(br#"{"details":null}"#.as_slice()),
+            ),
+        ] {
+            let NexusResolution::Failed { failure } = failed_reply(body.as_bytes()).unwrap() else {
+                panic!()
+            };
+            let Some(FailureInfo::ApplicationFailureInfo(info)) =
+                payload_to_failure(&failure).cause.unwrap().failure_info
+            else {
+                panic!()
+            };
+            assert_eq!(info.r#type, "NexusFailure");
+            assert_eq!(
+                info.details.as_ref().map(|p| p.payloads[0].data.as_slice()),
+                expected
+            );
+        }
+        let failure =
+            nexus_failure_to_temporal(&serde_json::from_str(r#"{"metadata":null}"#).unwrap())
+                .unwrap();
+        assert!(failure.failure_info.is_none());
+    }
+
+    #[test]
+    fn malformed_nested_nexus_errors_fail_conversion_before_a_terminal_result() {
+        for (kind, details) in [
+            ("nexus.HandlerError", serde_json::json!({"type":1})),
+            (
+                "nexus.HandlerError",
+                serde_json::json!({"retryableOverride":"false"}),
+            ),
+            ("nexus.OperationError", serde_json::json!(["failed"])),
+            ("nexus.OperationError", serde_json::json!({"state":false})),
+        ] {
+            let body = serde_json::json!({"cause":{"metadata":{"type":kind},"details":details}});
+            let bytes = serde_json::to_vec(&body).unwrap();
+            assert!(nexus_failure_to_temporal(&serde_json::from_slice(&bytes).unwrap()).is_err());
+            let NexusResolution::AttemptFailed { failure, .. } = failed_reply(&bytes).unwrap()
+            else {
+                panic!("malformed error should retry: {body}")
+            };
+            assert!(matches!(payload_to_failure(&failure).failure_info,
+                Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "CallError" && !info.non_retryable));
+        }
+    }
+
+    #[test]
+    fn only_handler_attributes_refuse_unknown_payload_fields() {
+        for attributes in [
+            serde_json::json!({"unknown":null}),
+            serde_json::json!({"externalPayloads":[{"unknown":1}]}),
+        ] {
+            let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&attributes).unwrap());
+            let handler = serde_json::json!({"metadata":{"type":"nexus.HandlerError"},
+                "details":{"type":"BAD_REQUEST","encodedAttributes":encoded}});
+            let body = serde_json::from_value(handler.clone()).unwrap();
+            assert!(external_handler_failure("BAD_REQUEST", Some(&body)).is_err());
+            assert!(failed_reply(&serde_json::to_vec(&handler).unwrap()).is_err());
+            let temporal = serde_json::json!({"metadata":{"type":"temporal.api.failure.v1.Failure"},
+                "details":{"encodedAttributes":attributes}});
+            assert!(
+                nexus_failure_to_temporal(&serde_json::from_value(temporal).unwrap())
+                    .unwrap()
+                    .encoded_attributes
+                    .is_some()
+            );
+        }
+    }
+
+    fn nested_failure(nexus: usize, temporal: usize) -> String {
+        let body = if temporal == 0 {
+            r#"{"message":"leaf"}"#.to_string()
+        } else {
+            let leaf = r#"{"message":"leaf","applicationFailureInfo":{"details":{"payloads":[{"externalPayloads":[{"sizeBytes":"3"}]}]}}}"#;
+            let details = format!(
+                "{}{}{}",
+                r#"{"cause":"#.repeat(temporal - 1),
+                leaf,
+                "}".repeat(temporal - 1)
+            );
+            format!(
+                r#"{{"metadata":{{"type":"temporal.api.failure.v1.Failure"}},"details":{details}}}"#
+            )
+        };
+        let wrappers = nexus - usize::from(temporal == 0);
+        format!(
+            "{}{}{}",
+            r#"{"cause":"#.repeat(wrappers),
+            body,
+            "}".repeat(wrappers)
+        )
+    }
+
+    #[test]
+    fn nexus_and_temporal_causes_share_the_history_decode_budget() {
+        let limit = MAX_NEXUS_FAILURE_DEPTH;
+        for (nexus, temporal) in [(limit, 0), (0, limit), (limit / 2, limit - limit / 2)] {
+            let body = nested_failure(nexus, temporal);
+            let NexusResolution::Failed { failure } = failed_reply(body.as_bytes()).unwrap() else {
+                panic!()
+            };
+            let decoded = payload_to_failure(&failure);
+            let chain =
+                std::iter::successors(decoded.cause.as_deref(), |node| node.cause.as_deref());
+            assert_eq!(chain.clone().count(), limit);
+            let leaf = chain.last().unwrap();
+            assert_eq!(leaf.message, "leaf");
+            if temporal != 0 {
+                let Some(FailureInfo::ApplicationFailureInfo(info)) = &leaf.failure_info else {
+                    panic!()
+                };
+                assert_eq!(
+                    info.details.as_ref().unwrap().payloads[0].external_payloads[0].size_bytes,
+                    3
+                );
+            }
+            let too_deep = nested_failure(nexus + 1, temporal);
+            assert!(
+                failed_reply(too_deep.as_bytes())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("too deep")
+            );
+        }
+    }
+
+    #[test]
+    fn retry_header_uses_the_reserved_handler_slot() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        for header in [None, Some("true"), Some("false")] {
+            if let Some(value) = header {
+                headers.insert("nexus-request-retryable", value.parse().unwrap());
+            }
+            for depth in [MAX_NEXUS_FAILURE_DEPTH, MAX_NEXUS_FAILURE_DEPTH + 1] {
+                let bytes = nested_failure(depth, 0);
+                let (kind, body, retry) =
+                    handler_response(StatusCode::SERVICE_UNAVAILABLE, &headers, bytes.as_bytes())
+                        .unwrap();
+                assert_eq!(retry, header != Some("false"));
+                let result = external_handler_failure(&kind, body.as_ref());
+                if depth == MAX_NEXUS_FAILURE_DEPTH {
+                    let handler = result.unwrap();
+                    assert_eq!(
+                        std::iter::successors(handler.cause.as_deref(), |f| f.cause.as_deref())
+                            .count(),
+                        depth
+                    );
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("too deep"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_nexus_cause_replaces_but_still_validates_the_temporal_tail() {
+        let leaf = r#"{"metadata":{"type":"temporal.api.failure.v1.Failure"},"details":{"cause":{"cause":{"message":"discarded"}}},"cause":{"message":"kept"}}"#;
+        let wrappers = MAX_NEXUS_FAILURE_DEPTH - 2;
+        let body = format!(
+            "{}{}{}",
+            r#"{"cause":"#.repeat(wrappers),
+            leaf,
+            "}".repeat(wrappers)
+        );
+        let NexusResolution::Failed { failure } = failed_reply(body.as_bytes()).unwrap() else {
+            panic!()
+        };
+        let decoded = payload_to_failure(&failure);
+        let chain = std::iter::successors(decoded.cause.as_deref(), |f| f.cause.as_deref());
+        assert_eq!(chain.clone().count(), MAX_NEXUS_FAILURE_DEPTH);
+        assert_eq!(chain.last().unwrap().message, "kept");
+        let malformed = body.replace(r#""discarded""#, "42");
+        assert!(
+            failed_reply(malformed.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("invalid string")
+        );
+    }
+
+    #[test]
+    fn opaque_cause_copies_count_toward_the_encoded_transaction_limit() {
+        let limit = crate::run_growth::run_growth_limits().transaction_size;
+        let raw = format!(
+            r#"{{"message":"{}","metadata":{{"type":"a"}},"cause":{{"metadata":{{"type":"b"}},"cause":{{"details":"{}"}}}}}}"#,
+            "x".repeat(512),
+            "d".repeat(limit / 3 - 1024)
+        );
+        assert!(raw.len() < crate::nexus_http::NEXUS_PAYLOAD_SIZE_LIMIT);
+        let mut body = crate::NexusHttpFailureBody::from_completion(raw.as_bytes()).unwrap();
+        let initial = nexus_failure_to_temporal(&body).unwrap().encoded_len();
+        body.message
+            .extend(std::iter::repeat_n('x', limit - initial));
+        assert_eq!(
+            nexus_failure_to_temporal(&body).unwrap().encoded_len(),
+            limit
+        );
+        body.message.push('x');
+        assert!(
+            nexus_failure_to_temporal(&body)
+                .unwrap_err()
+                .to_string()
+                .contains("transaction size")
+        );
+    }
+
+    #[test]
+    fn prost_rejects_a_chain_still_accepted_by_json() {
+        let body = nested_failure(105, 0);
+        let failure: crate::NexusHttpFailureBody = serde_json::from_str(&body).unwrap();
+        assert!(nexus_failure_to_temporal(&failure).is_err());
+        let mut proto = tokeira_proto::failure::Failure {
+            message: "leaf".into(),
+            ..Default::default()
+        };
+        for _ in 1..105 {
+            proto = tokeira_proto::failure::Failure {
+                cause: Some(Box::new(proto)),
+                ..Default::default()
+            };
+        }
+        let stored = failure_to_payload(&proto);
+        assert!(tokeira_proto::failure::Failure::decode(stored.data.as_slice()).is_err());
+        let fallback = payload_to_failure(&stored);
+        assert!(fallback.cause.is_none());
+        assert_eq!(fallback.message, String::from_utf8_lossy(&stored.data));
+    }
+
     fn temporal_cause() -> serde_json::Value {
         serde_json::json!({
             "message":"handler detail","stackTrace":"worker.go:17",
@@ -1273,7 +1554,7 @@ mod tests {
         let mut broken = temporal_cause();
         broken["details"]["encodedAttributes"]["data"] = serde_json::json!("invalid!");
         let body = serde_json::from_value(broken).unwrap();
-        assert!(super::super::super::http_failure(&body).is_err());
+        assert!(super::super::super::nexus_failure_to_temporal(&body).is_err());
     }
 
     #[test]

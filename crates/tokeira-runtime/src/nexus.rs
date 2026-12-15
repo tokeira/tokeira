@@ -217,15 +217,35 @@ pub struct NexusHttpFailureBody {
     /// Preserved separately from the handler message on typed failures.
     #[serde(default, rename = "stackTrace")]
     pub stack_trace: String,
+    /// Even an empty map selects the generic failure conversion
+    /// (common/nexus/failure.go:198,261-278 @ v1.32.0).
+    pub metadata: Option<std::collections::BTreeMap<String, String>>,
+    /// The SDK's json.RawMessage distinguishes explicit null from omission
+    /// (nexus/api.go:22-23 in Nexus SDK Go v0.6.0).
+    #[serde(default, deserialize_with = "present_details")]
+    pub details: Option<serde_json::Value>,
+    /// Keep an opaque HTTP value's spelling when a typed interpretation
+    /// would reorder its keys or change a number.
+    #[serde(skip)]
+    pub(crate) raw_details: Option<String>,
+    // Only the HTTP client can spend the slot reserved for a status-derived
+    // handler. A wire-supplied HandlerError counts like any other cause.
+    #[serde(skip)]
+    pub(crate) status_wrapper: bool,
     /// A typed handler may wrap another Nexus failure.
-    #[serde(default)]
     pub cause: Option<Box<NexusHttpFailureBody>>,
-    /// The type key selects the schema for the details.
-    #[serde(default)]
-    pub metadata: std::collections::BTreeMap<String, String>,
-    /// Typed fields or opaque JSON retained in a generic failure.
-    #[serde(default)]
-    pub details: serde_json::Value,
+}
+
+fn present_details<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+impl NexusHttpFailureBody {
+    pub(crate) fn metadata_value(&self, key: &str) -> Option<&str> {
+        self.metadata.as_ref()?.get(key).map(String::as_str)
+    }
 }
 
 /// Resolves a namespace id to its human-readable name for the runtime publisher.

@@ -41,7 +41,7 @@ const MAX_PER_HOME: usize = 8;
 const VISITS_PER_PASS: usize = 16;
 // One descriptor per free home slot. A visit that skips work can
 // spend the remainder on a second page. Even with only one slot per
-// visit, a whole rotation of sixteen visits needs at most 16 * 7 extra.
+// visit, a pass of sixteen visits needs at most 16 * 7 extra.
 const ROWS_PER_VISIT: usize = MAX_PER_HOME;
 const FOLLOW_ON_ALLOWANCE: usize = VISITS_PER_PASS * (ROWS_PER_VISIT - 1);
 const RETRY_SLOTS: usize = 4096;
@@ -1018,8 +1018,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
     }
 
     async fn visit_streams(&mut self, pass: DiscoveryPass) {
-        // Wakes advance the same rotation as ticks. Restricting second
-        // pages to tick passes can permanently exclude alternating homes.
+        // Wakes can use any balance the tick leaves, even when the same
+        // homes always fall between ticks. A tick can spend it all.
         if matches!(pass, DiscoveryPass::Tick) {
             self.discovery.follow_on_remaining = FOLLOW_ON_ALLOWANCE;
         }
@@ -1049,7 +1049,6 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             if limit == 0 {
                 break;
             }
-            self.discovery.follow_on_remaining -= limit;
             self.read_page(stream, PageRead::FollowOn(limit)).await;
         }
     }
@@ -1129,9 +1128,12 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             );
             return None;
         };
-        // Count every read except the follow-on, including targeted
-        // and conversion reads. A second page belongs to the same visit.
-        if !follow_on {
+        if follow_on {
+            // Earlier streams can fill this home before its second page.
+            // Charge only rows returned, including those we later skip.
+            discovery.follow_on_remaining -= page.len();
+        } else {
+            // A second page belongs to the same pending observation.
             crate::metrics::record_outbound_pending(page.len());
         }
         let full_page = page.len() == limit;

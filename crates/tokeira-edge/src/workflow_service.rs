@@ -3211,8 +3211,8 @@ impl WorkflowService {
     }
 
     async fn nexus_conversion_failed(&self, delivery: tokeira_runtime::NexusDeliveryAuthority) {
-        // Matching already accepted the reply. A failed stop write is
-        // retried by discovery and cannot change the worker acknowledgement
+        // Matching already accepted the reply. Losing the acquisition
+        // cannot change the worker acknowledgement
         // (service/matching/matching_engine.go:2803-2826 @ v1.32.0).
         if let Err(error) = self
             .runtime
@@ -3222,7 +3222,10 @@ impl WorkflowService {
             )
             .await
         {
-            tracing::warn!(%error, "could not store Nexus delivery stop, discovery will retry");
+            tracing::warn!(
+                %error,
+                "Nexus delivery stop failed. Discovery retries the write only on the same acquisition. A new owner restarts the failure count"
+            );
         }
     }
 

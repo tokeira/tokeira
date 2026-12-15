@@ -1872,11 +1872,10 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             history::NexusOperationCanceledEventAttributes {
                 request_id: operation_id.clone(),
                 scheduled_event_id: *scheduled_event_id,
-                // v1.31.0 wraps a CanceledFailureInfo cause inside the outer
-                // NexusOperationExecutionFailureInfo (`createNexusOperationFailure` +
-                // the OperationStateCanceled branch, `completion.go:88-104 @ v1.31.0`);
-                // the caller's `fut.Get` reads it to produce a NexusOperationError
-                // wrapping a CanceledError.
+                // History without a handler failure still needs both types
+                // so the caller can recognize a canceled Nexus operation
+                // (components/nexusoperations/completion.go:90-114 and
+                // components/nexusoperations/executors.go:944-960 @ v1.32.0).
                 failure: Some(proto_failure::Failure {
                     message: "nexus operation completed unsuccessfully".to_string(),
                     failure_info: Some(

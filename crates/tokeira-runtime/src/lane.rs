@@ -1726,6 +1726,38 @@ async fn run_activation_with_cache<K, R, P, C>(
                     heartbeat_timed_out,
                 )) => {
                     if let CommitResult::Applied { new_state } = &commit_result {
+                        // Both worker and HTTP replies can retry a stop write.
+                        // Only the winning commit replaces the terminal queue
+                        // disposition (service/history/queues/executable.go:614-620 @ v1.32.0).
+                        if let Command::NexusDeliveryStopped {
+                            operation_id,
+                            incarnation,
+                            ..
+                        } = &committed_command
+                        {
+                            let (kind, method) = match incarnation.key.kind {
+                                tokeira_kernel::OperationKind::NexusStart => {
+                                    ("start", "StartOperation")
+                                }
+                                tokeira_kernel::OperationKind::NexusCancel => {
+                                    ("cancellation", "CancelOperation")
+                                }
+                                _ => unreachable!("the kernel fences stops to Nexus deliveries"),
+                            };
+                            tracing::warn!(
+                                run_key = ?message.run_key,
+                                %operation_id,
+                                kind,
+                                attempt = incarnation.attempt,
+                                "Nexus delivery stopped after repeated failure conversion errors"
+                            );
+                            let namespace =
+                                publisher.metric_namespace(new_state.namespace_id).await;
+                            runtime_metrics::record_nexus_delivery_stop(
+                                namespace.as_deref().unwrap_or("_unknown_"),
+                                method,
+                            );
+                        }
                         // Clear on every committed started-task closure, including
                         // transient failures with no history event. Do this in the
                         // lane before publishing a retry: an RPC/scanner callback

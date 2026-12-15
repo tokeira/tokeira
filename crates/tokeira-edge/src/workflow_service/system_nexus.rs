@@ -547,12 +547,14 @@ mod tests {
     use tokeira_proto::{
         common::WorkflowType,
         enums::{CommandType, EventType},
+        history::history_event::Attributes::NexusOperationCanceledEventAttributes,
         public::temporal::api::{
             command::v1::RequestCancelNexusOperationCommandAttributes, nexus::v1 as nexus_v1,
         },
         taskqueue::TaskQueue,
         workflowservice::{
-            RespondWorkflowTaskCompletedRequest, SignalWithStartWorkflowExecutionResponse,
+            PollWorkflowTaskQueueRequest, RespondWorkflowTaskCompletedRequest,
+            SignalWithStartWorkflowExecutionResponse,
             workflow_service_server::WorkflowService as _,
         },
     };
@@ -1232,6 +1234,121 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn caller_workflow_task_receives_the_recorded_cancellation_chain() {
+        let (service, runtime, handler, run_key) = schedule_worker_operations(&["cancel"]).await;
+        let grpc = WorkflowServiceGrpc::new(service.clone());
+        let delivery = runtime
+            .nexus_task_broker()
+            .poll(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                TaskQueueName("handler-queue".into()),
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let tokeira_runtime::NexusTaskRequest::StartOperation {
+            callback_token: Some(encoded),
+            ..
+        } = delivery.request
+        else {
+            panic!("expected start")
+        };
+        let token = tokeira_runtime::NexusCompletionToken::decode(&encoded).unwrap();
+        grpc.respond_nexus_task_completed(tonic::Request::new(async_start_reply(delivery.token)))
+            .await
+            .unwrap();
+        let response = handler.handle(NexusHttpRequest {
+            method: "POST".into(),
+            path: "/namespaces/default/nexus/callback".into(),
+            query: None,
+            headers: vec![
+                ("Temporal-Callback-Token".into(), encoded),
+                ("Content-Type".into(), "application/json".into()),
+                ("Nexus-Operation-State".into(), "canceled".into()),
+                ("Nexus-Operation-Token".into(), "different".into()),
+            ],
+            body: br#"{
+                "metadata":{"type":"nexus.OperationError","unwrap-error":"true"},
+                "details":{"state":"canceled"},
+                "cause":{
+                    "message":"handler canceled","stackTrace":"handler frame",
+                    "metadata":{"type":"temporal.api.failure.v1.Failure"},
+                    "details":{"source":"sdk","canceledFailureInfo":{
+                        "identity":"operator","details":{"payloads":[{"data":"AQI="}]}
+                    }},
+                    "cause":{"message":"reason","metadata":{"type":"temporal.api.failure.v1.Failure"},
+                        "details":{"applicationFailureInfo":{"type":"Rejected"}}}
+                }
+            }"#.to_vec(),
+            body_too_large: false,
+            body_read_failed: false,
+        }).await;
+        assert_eq!(response.status, 200, "{response:?}");
+
+        let events = service.repo.read_history_to_end(run_key, 0).await.unwrap();
+        let bytes = tokeira_storage::codec::encode_history_events(&events).unwrap();
+        let restored = tokeira_storage::codec::decode_history_events(run_key, &bytes).unwrap();
+        let recorded = restored
+            .iter()
+            .find_map(|event| match &event.kind {
+                HistoryEventKind::NexusOperationCanceledWithFailure { failure, .. } => Some(
+                    tokeira_proto::conversions::common::payload_to_failure(failure),
+                ),
+                _ => None,
+            })
+            .unwrap();
+        let mut request = tonic::Request::new(PollWorkflowTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(TaskQueue {
+                name: "queue-a".into(),
+                ..Default::default()
+            }),
+            identity: "caller".into(),
+            ..Default::default()
+        });
+        request.set_timeout(std::time::Duration::from_secs(60));
+        let task = grpc
+            .poll_workflow_task_queue(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let attrs = task
+            .history
+            .unwrap()
+            .events
+            .into_iter()
+            .find_map(|event| match event.attributes {
+                Some(NexusOperationCanceledEventAttributes(attrs)) => Some(attrs),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(attrs.request_id, token.request_id);
+        assert_eq!(attrs.scheduled_event_id, token.scheduled_event_id);
+        let failure = attrs.failure.unwrap();
+        assert_eq!(failure, recorded);
+        let Some(FailureInfo::NexusOperationExecutionFailureInfo(info)) = failure.failure_info
+        else {
+            panic!("expected operation failure")
+        };
+        assert_eq!(info.operation_token, "ignored");
+        assert_eq!(info.scheduled_event_id, token.scheduled_event_id);
+        let cause = failure.cause.unwrap();
+        assert_eq!(cause.message, "handler canceled");
+        assert_eq!(cause.stack_trace, "handler frame");
+        assert_eq!(cause.source, "sdk");
+        let Some(FailureInfo::CanceledFailureInfo(canceled)) = cause.failure_info else {
+            panic!("expected cancellation")
+        };
+        assert_eq!(canceled.identity, "operator");
+        assert_eq!(canceled.details.unwrap().payloads[0].data, [1, 2]);
+        let reason = cause.cause.unwrap();
+        assert_eq!(reason.message, "reason");
+        assert!(
+            matches!(reason.failure_info, Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "Rejected")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn async_completion_before_start_accepts_the_reply_only_until_its_deadline() {
         let (service, runtime, handler, run_key) =
             schedule_worker_operations(&["early", "late", "cancel", "closed"]).await;
@@ -1367,7 +1484,9 @@ mod tests {
             })
             .unwrap();
         let wire = crate::translate::history_serializer::history_event_to_proto(canceled);
-        let Some(tokeira_proto::history::history_event::Attributes::NexusOperationCanceledEventAttributes(attrs)) = wire.attributes else {panic!()};
+        let Some(NexusOperationCanceledEventAttributes(attrs)) = wire.attributes else {
+            panic!("expected canceled event")
+        };
         let wrapper = attrs.failure.unwrap();
         assert!(
             matches!(wrapper.failure_info,Some(FailureInfo::NexusOperationExecutionFailureInfo(info)) if info.operation_token=="canceled-token")

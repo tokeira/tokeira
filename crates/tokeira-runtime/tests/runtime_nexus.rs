@@ -1066,84 +1066,172 @@ async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn malformed_http_answers_stop_only_the_current_delivery() -> Result<()> {
+async fn stop_http_delivery(
+    store: &Arc<InMemoryStore>,
+    ns: NamespaceId,
+    cancel: bool,
+) -> Result<(TokeiraRuntime<InMemoryStore>, Arc<MockNexusClient>, RunKey)> {
+    let recorder = DebuggingRecorder::new();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
     let malformed = tokeira_runtime::NexusHttpFailureBody::from_completion(
         br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#,
     )?;
-    for cancel in [false, true] {
-        let store = Arc::new(InMemoryStore::default());
-        let ns = NamespaceId::new();
-        let client = Arc::new(MockNexusClient::new(
-            if cancel {
-                NexusStartResult::AsyncAccepted {
-                    operation_token: "async".into(),
-                    links: vec![],
-                }
-            } else {
-                NexusStartResult::SyncFailed {
-                    failure: malformed.clone(),
-                }
-            },
-            false,
-        ));
-        client.state.lock().unwrap().cancel_failure = Some(malformed.clone());
-        let runtime = runtime_with_nexus(store.clone(), client.clone());
-        let run = applied_state(
-            &runtime
-                .start_workflow(start_request(
-                    ns,
-                    WorkflowId("http-conversion".into()),
-                    "start",
-                ))
-                .await?,
-        )
-        .run_key;
-        let mut command = external_operation();
-        if let WorkflowCommand::ScheduleNexusOperation {
-            start_to_close_timeout,
-            ..
-        } = &mut command
-        {
-            *start_to_close_timeout = None;
-        }
-        finish_task(&runtime, ns, vec![command]).await?;
+    let client = Arc::new(MockNexusClient::new(
         if cancel {
-            let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
-                panic!("missing run")
-            };
-            let scheduled_event_id = state.pending_nexus_operations["op"].scheduled_event_id;
-            finish_task(
-                &runtime,
-                ns,
-                vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
-            )
-            .await?;
-        }
-        let history = store.read_history(run, 0, 64).await?;
-        let kind = if cancel {
-            tokeira_kernel::OperationKind::NexusCancel
+            NexusStartResult::AsyncAccepted {
+                operation_token: "async".into(),
+                links: vec![],
+            }
         } else {
-            tokeira_kernel::OperationKind::NexusStart
-        };
-        let calls = || {
-            if cancel {
-                client.snapshot().1
-            } else {
-                client.snapshot().0
+            NexusStartResult::SyncFailed {
+                failure: malformed.clone(),
             }
+        },
+        false,
+    ));
+    client.state.lock().unwrap().cancel_failure = Some(malformed);
+    let runtime = runtime_with_nexus(store.clone(), client.clone());
+    let mut request = start_request(ns, WorkflowId("http-conversion".into()), "start");
+    request.run_key = RunKey::derive(ns, &request.workflow_id, request.run_id);
+    let run = applied_state(&runtime.start_workflow(request).await?).run_key;
+    let mut command = external_operation();
+    if let WorkflowCommand::ScheduleNexusOperation {
+        start_to_close_timeout,
+        ..
+    } = &mut command
+    {
+        *start_to_close_timeout = None;
+    }
+    finish_task(&runtime, ns, vec![command]).await?;
+    if cancel {
+        let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+            panic!("missing run")
         };
-        for expected in 1..=70 {
-            if expected > 10 {
-                tokio::time::advance(std::time::Duration::from_secs(181)).await;
-            }
-            tokio::time::timeout(NEXUS_TASK_WAIT, async {
-                while calls() < expected {
-                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await?;
+        let scheduled_event_id = state.pending_nexus_operations["op"].scheduled_event_id;
+        finish_task(
+            &runtime,
+            ns,
+            vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+        )
+        .await?;
+    }
+    let history = store.read_history(run, 0, 64).await?;
+    let kind = if cancel {
+        tokeira_kernel::OperationKind::NexusCancel
+    } else {
+        tokeira_kernel::OperationKind::NexusStart
+    };
+    let calls = || {
+        if cancel {
+            client.snapshot().1
+        } else {
+            client.snapshot().0
         }
+    };
+    for expected in 1..=70 {
+        if expected > 10 {
+            tokio::time::advance(std::time::Duration::from_secs(181)).await;
+        }
+        tokio::time::timeout(NEXUS_TASK_WAIT, async {
+            while calls() < expected {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+    }
+    assert!(
+        store
+            .read_operation_page(ShardId(0), kind, ScanBound::Capture, None, 1)
+            .await?
+            .rows
+            .is_empty()
+    );
+    tokio::time::advance(std::time::Duration::from_secs(181)).await;
+    assert_eq!(calls(), 70);
+    assert_eq!(store.read_history(run, 0, 64).await?, history);
+    let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+        panic!("missing run")
+    };
+    assert!(state.pending_nexus_operations["op"].delivery_stopped);
+    let mut stops = 0;
+    for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+        if key.key().name() == tokeira_runtime::metrics::NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL {
+            let labels = key
+                .key()
+                .labels()
+                .map(|l| (l.key(), l.value()))
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(labels.len(), 2);
+            assert_eq!(labels["namespace"], "backing");
+            assert_eq!(
+                labels["method"],
+                if cancel {
+                    "CancelOperation"
+                } else {
+                    "StartOperation"
+                }
+            );
+            assert_eq!(value, DebugValue::Counter(1));
+            stops += 1;
+        }
+    }
+    assert_eq!(stops, 1);
+    Ok((runtime, client, run))
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_http_answers_stop_only_the_current_delivery() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    stop_http_delivery(&store, NamespaceId::new(), true).await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_on_a_stopped_start_creates_no_descriptor_or_http_call() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let ns = NamespaceId::new();
+    let (runtime, client, run) = stop_http_delivery(&store, ns, false).await?;
+    let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+        panic!("missing run")
+    };
+    let scheduled_event_id = state.pending_nexus_operations["op"].scheduled_event_id;
+    let now = OffsetDateTime::now_utc();
+    runtime
+        .signal_workflow(
+            ExecutionRef {
+                namespace_id: ns,
+                workflow_id: state.workflow_id,
+                run_id: None,
+            },
+            SignalRequest {
+                signal_name: "request-cancel".into(),
+                input: Payloads::default(),
+                header: None,
+                links: vec![],
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await?;
+    finish_task(
+        &runtime,
+        ns,
+        vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+    )
+    .await?;
+    let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+        panic!("missing run")
+    };
+    let op = &state.pending_nexus_operations["op"];
+    assert!(op.delivery_stopped);
+    assert_eq!(
+        op.cancellation.as_ref().unwrap().state,
+        tokeira_kernel::NexusOperationCancellationState::Unspecified
+    );
+    for kind in [
+        tokeira_kernel::OperationKind::NexusStart,
+        tokeira_kernel::OperationKind::NexusCancel,
+    ] {
         assert!(
             store
                 .read_operation_page(ShardId(0), kind, ScanBound::Capture, None, 1)
@@ -1151,14 +1239,59 @@ async fn malformed_http_answers_stop_only_the_current_delivery() -> Result<()> {
                 .rows
                 .is_empty()
         );
-        tokio::time::advance(std::time::Duration::from_secs(181)).await;
-        assert_eq!(calls(), 70);
-        assert_eq!(store.read_history(run, 0, 64).await?, history);
-        let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
-            panic!("missing run")
-        };
-        assert!(state.pending_nexus_operations["op"].delivery_stopped);
     }
+    tokio::time::advance(std::time::Duration::from_secs(181)).await;
+    assert_eq!(client.snapshot(), (70, 0));
+
+    // Reset before the cancel command keeps the schedule. The stop was
+    // never a history event, so the rebuilt run can send the start again.
+    let fork_event_id = store
+        .read_history(run, 0, 64)
+        .await?
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { .. }))
+        .unwrap()
+        .event_id;
+    client.state.lock().unwrap().start_result = NexusStartResult::AsyncAccepted {
+        operation_token: "after-reset".into(),
+        links: vec![],
+    };
+    let now = OffsetDateTime::now_utc();
+    let reset = runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: ns,
+                workflow_id: state.workflow_id,
+                run_id: Some(state.run_id),
+            },
+            ResetRequest {
+                fork_event_id,
+                new_run_id: RunId::new(),
+                reason: "redeliver the start".into(),
+                request: RequestContext {
+                    request_id: RequestId("reset".into()),
+                    ..RequestContext::unattributed(now)
+                },
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                post_reset_versioning_overrides: vec![],
+                expected_current_run_key: None,
+                now,
+            },
+        )
+        .await?;
+    let rebuilt = wait_for_run(&store, reset.successor_run_key, |state| {
+        state
+            .pending_nexus_operations
+            .get("op")
+            .is_some_and(|op| op.started)
+    })
+    .await?;
+    let op = &rebuilt.pending_nexus_operations["op"];
+    assert!(!op.delivery_stopped);
+    assert_eq!(op.operation_token, "after-reset");
+    assert_eq!(client.snapshot(), (71, 0));
     Ok(())
 }
 

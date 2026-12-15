@@ -187,6 +187,10 @@ pub const WORKER_COMPUTE_METRIC_LABEL_KEYS: &[(&str, &[&str])] = &[
 // `nexus_outbound_requests` / `nexus_outbound_latency`.
 pub const NEXUS_OUTBOUND_REQUESTS_TOTAL: &str = "tokeira_runtime_nexus_outbound_requests_total";
 pub const NEXUS_OUTBOUND_LATENCY_SECONDS: &str = "tokeira_runtime_nexus_outbound_latency_seconds";
+/// Deliveries stopped after repeated conversion failures, by namespace and
+/// method. A stop leaves the operation pending, so it has no terminal outcome.
+pub const NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL: &str =
+    "tokeira_runtime_nexus_outbound_delivery_stops_total";
 
 /// Workflow operations that returned a result.
 pub const NEXUS_OPERATION_SUCCESS_TOTAL: &str = "tokeira_runtime_nexus_operation_success_total";
@@ -817,6 +821,15 @@ pub fn record_nexus_outbound_request(
         "method" => method.to_string(),
         "failure_source" => failure_source.to_string(),
         "outcome" => outcome.to_string(),
+    )
+    .increment(1);
+}
+
+pub(crate) fn record_nexus_delivery_stop(namespace: &str, method: &'static str) {
+    counter!(
+        NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL,
+        "namespace" => namespace.to_owned(),
+        "method" => method,
     )
     .increment(1);
 }

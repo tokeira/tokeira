@@ -634,21 +634,19 @@ pub enum HistoryEventKind {
         scheduled_event_id: i64,
         failure: Payload,
     },
-    /// The Nexus operation was canceled.
+    /// A cancellation recorded without a handler failure. Buffered events
+    /// embed this kind directly in positional run state. Appending even an
+    /// optional field here would consume the next field of an older buffer.
     NexusOperationCanceled {
         operation_id: String,
         scheduled_event_id: i64,
-        /// Endpoint/service/operation identity, carried so the edge can build the
-        /// outer `NexusOperationExecutionFailureInfo` whose cause is a
-        /// `CanceledFailureInfo` (`createNexusOperationFailure` + the
-        /// `OperationStateCanceled` branch, `components/nexusoperations/completion.go:88-104
-        /// @ v1.31.0`). Without this wrapper the caller's `fut.Get` sees no failure and
-        /// returns nil instead of a `NexusOperationError` wrapping `CanceledError`.
+        /// The edge needs the original identity to supply the SDK's
+        /// Nexus operation wrapper when there is no recorded failure.
         endpoint: String,
         service: String,
         operation: String,
-        /// Async operation token if the operation had started; empty otherwise,
-        /// matching v1.31.0's `op.OperationToken`.
+        /// Only an accepted asynchronous start supplies a token
+        /// (components/nexusoperations/executors.go:944-959 @ v1.32.0).
         operation_token: String,
     },
     /// The Nexus operation exceeded its timeout.
@@ -1083,8 +1081,10 @@ pub enum HistoryEventKind {
         /// Field 8 of WorkflowExecutionOptionsUpdatedEventAttributes.
         workflow_update_options: Vec<WorkflowUpdateOptionsUpdate>,
     },
-    /// The TKH3 form of NexusOperationCanceled. A separate discriminant also
-    /// protects readers of buffered events from misreading a longer record.
+    /// The same public cancellation with its recorded failure. The wrapper
+    /// already contains the operation identity and accepted token, which
+    /// replay cannot recover from a removed pending operation
+    /// (components/nexusoperations/completion.go:90-114 @ v1.32.0).
     NexusOperationCanceledWithFailure {
         /// Request id of the original start.
         operation_id: String,

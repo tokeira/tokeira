@@ -196,7 +196,9 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       application failure normalized to cancellation after history reload
       (`components/nexusoperations/completion.go:89-114 @ v1.32.0`).
     - _Requirements: 11.4_
-    - DONE. Tests reload canceled starts and callbacks from TKH3 and check the normalized cause, nested failure and operation token.
+    - DONE. A caller poll matches the reloaded cancellation, including
+      its details, nested cause and token. Tests cover legacy conversion,
+      unchanged TKH2 bytes and promotion of a mixed batch to TKH3.
   - [x] 3.6 Property tests: Property 9, Property 10, Property 11
     - Tags: `… Property 9: standalone refusal`, `… Property 10: request errors
       and operation latency`, `… Property 11: update-callback attachment events`
@@ -298,13 +300,13 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
   - DONE. Only the pending record carries the stop. Discovery shares its follow-on allowance between ticks and wakes.
   - [x] 7.1 Store the stop with the pending operation and omit its delivery from derived work.
     - _Requirements: 15.1, 15.3, 15.7_
-    - DONE. Frozen bytes cover both envelopes, with and without attempt times. Snapshot tests cover restart and rejection of a mismatched version.
+    - DONE. Frozen hot-state bytes cover both envelopes. Snapshot round trips cover time alone, stop alone, both together and rejection of a mismatched version.
   - [x] 7.2 Fence the stop and generate matching, repeated and superseded outcomes for Property 17.
-    - _Requirements: 15.1, 15.2, 15.3, 15.4, 15.5, 15.6_
-    - DONE. Tests cover start and cancellation attempts, takeover, renewal, timeout, cancellation before start and completion callbacks.
+    - _Requirements: 15.1, 15.2, 15.3, 15.4, 15.5, 15.6, 15.9, 15.10_
+    - DONE. Tests cover stop counts for both methods, takeover, renewal, timeout, cancellation after a stopped start, reset and completion callbacks.
   - [x] 7.3 Share the follow-on allowance and check discovery after recovery.
     - _Requirements: 15.3, 15.8_
-    - DONE. Paused-time tests cover alternating passes, coalesced wakes and a first visit behind stopped starts. Intent and publication cursors preserve their bounds.
+    - DONE. Paused-time tests cover the balance after a home fills, short reads, coalesced wakes and a first visit behind committed stops.
   - [x] 7.4 Check the delivery and recovery paths for assumptions about stopped starts.
     - _Requirements: 15.3, 15.4, 15.6_
     - DONE. Worker capacity estimates exclude stopped deliveries. Timeout reconstruction still reads the pending record.

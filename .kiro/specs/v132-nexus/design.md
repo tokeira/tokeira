@@ -95,9 +95,10 @@ flowchart LR
   read a run with only held callbacks and drops them on rewrite.
   A node without the Nexus attempt extension refuses TKW5 state or a
   version 9 snapshot before decoding the positional data. A node without
-  TKH3 refuses a history batch containing a cancellation failure. A node
-  that understands TKH3 but lacks the cancellation discriminant rejects
-  the unknown variant, including in buffered state. These limits apply
+  TKH3 cannot read a run's history once a batch holds a Nexus cancellation
+  with a handler failure. It rejects the batch with `BlobFormatError`.
+  A reader without the cancellation discriminant also rejects a run with
+  that event still buffered in its state. These limits apply
   both during a rolling upgrade and after going back.
 
 ## Components and Interfaces
@@ -780,6 +781,25 @@ token, if any (`service/frontend/nexus_handler.go:458-481,510-557`,
 `common/nexus/failure.go:109-183,192-287` and
 `components/nexusoperations/completion.go:55-114 @ v1.32.0`).
 
+**Decision on legacy cancellations.** Tokeira uses the workflow HSM rule
+for both the start reply and the callback. For example, a canceled reply
+with an application failure `stop` and nested cause `reason` gives the
+caller a cancellation `stop` caused by `reason`. Both paths reach the same
+conversion in `components/nexusoperations/executors.go:529-542,944-960`
+and `components/nexusoperations/completion.go:90-114,211-223 @ v1.32.0`.
+The wrapper includes the token in both the current and deprecated fields.
+
+CHASM passes the converted start failure through on cancellation and
+classifies a callback by the converted failure type. A callback with an
+application failure therefore fails the operation. Its wrapper sets only
+the current token field (`service/frontend/nexus_completion_http_handler.go:377-390`,
+`chasm/lib/nexusoperation/task_handler_helpers.go:272-280,312-324`,
+`chasm/lib/nexusoperation/operation.go:235-240,275-283,364-365` and
+`chasm/lib/workflow/nexus_methods.go:79-99,346-359 @ v1.32.0`).
+Tokeira has one workflow history path. The HSM rule lets older SDKs
+recognize both the cancellation and the operation token regardless of
+which reply reaches history first.
+
 An opaque failure with a payload preserves its cause twice. For example, a failure
 with metadata `{"type":"other"}` and cause `{"message":"inner"}` has a
 converted cause and a `json/plain` payload containing
@@ -899,6 +919,23 @@ Tokeira commits the stop as soon as it counts the 70th error. Its queues
 are reconstructible, so a queue entry alone would lose the stop during
 recovery. Only the count before the stop lives in memory.
 
+**Decision on recovery and diagnostics.** A reset re-arms eligible delivery.
+For example, replay through a schedule with no start rebuilds the operation
+with `delivery_stopped` false because no history event records a stop.
+Temporal refreshes tasks on rebuilt state
+(`service/history/ndc/state_rebuilder.go:137-142 @ v1.32.0`).
+Temporal logs a terminal task failure at error level, counts it and
+records dead-letter writes. Operators can list and merge those tasks
+(`service/history/queues/executable.go:402-421,614-620` and
+`service/frontend/admin_handler.go:1801-1817,1857-1890 @ v1.32.0`).
+Tokeira has no dead-letter queue to merge because delivery is derived
+from the run. The operation can still complete or time out. The runtime
+therefore warns once when the stop commits, with the run key, operation
+id, start or cancellation and completed attempt count. It increments
+`tokeira_runtime_nexus_outbound_delivery_stops_total` for the namespace
+and method (`StartOperation` or `CancelOperation`). A failed write or
+delivery rediscovery produces no stop count.
+
 The runtime counts HTTP and accepted worker replies on the original
 acquisition. It submits `NexusDeliveryStopped` through the same fenced
 lane as a retryable attempt failure. The lane checks the lease and the
@@ -954,9 +991,12 @@ free, a start due tomorrow can cost one read of one descriptor and a second
 read of seven. A cooldown, busy key or unaccepted intent can also leave
 room. Each tick replaces the unused allowance with 112 descriptors,
 enough for sixteen visits with seven descriptors left each. Any pass can
-spend that allowance until the next tick. A wake can therefore serve a
-home that always falls between ticks. A burst of wakes cannot replenish
-the allowance.
+spend that allowance until the next tick. A follow-on costs only the
+descriptors returned. For example, a page of two costs two even if the
+driver asked for seven. A full home, lost lease or failed read that
+returns no descriptors costs nothing. A tick can spend the whole
+allowance. Alternation gives no home a guaranteed second page, and a
+burst of wakes cannot replenish the allowance.
 
 Follow-ons wait for all first pages and yield to due deadlines. If
 capacity runs out, the cursor resumes immediately before the first
@@ -1187,8 +1227,11 @@ and the receiver reloads the operation from the source run.
 A cancellation with a handler failure selects TKH3 for its batch.
 `NexusOperationCanceledWithFailure` carries the wrapped failure under an
 appended discriminant, so even a buffered cancellation has an unambiguous
-layout. The public event is `NexusOperationCanceled` with field 2 populated.
-The legacy cancellation keeps its original fields. Caller headers already
+layout. The public event is `NexusOperationCanceled` with field 2 populated
+(`proto/upstream/temporal/api/history/v1/message.proto:1144-1152`).
+The caller reads the recorded wrapper even after the pending operation
+is gone. A cancellation without a recorded failure retains its operation
+identity so the edge can supply the generic cancellation. Caller headers already
 fit TKH2. A batch without failures on cancellations, event markers or user
 metadata keeps TKH2 bytes and History Size.
 

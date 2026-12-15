@@ -1,0 +1,5 @@
+kind: fixed
+body: Canceled Nexus operations keep the handler's failure and nested cause. Rolling back to the previous release makes runs with these recorded or buffered failures unreadable.
+time: 2026-12-15T20:52:51+00:00
+custom:
+    Slice: 897e99a0-5ca6-424c-ace1-e426dc68e5f3

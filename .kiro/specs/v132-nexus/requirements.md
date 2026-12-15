@@ -656,7 +656,11 @@ complete a pending operation even when its caller has been reset.
    (`service/history/hsm/tree.go:495-511`, `service/history/consts/const.go:51`
    and `components/nexusoperations/completion.go:199-247 @ v1.32.0`).
    WHEN a canceled completion supplies a failure, THE caller SHALL receive
-   the cancellation message, stack and cause inside the operation failure
+   the cancellation failure inside the operation failure, including after
+   history reload. For example, a cancellation with a reason of type
+   `Rejected` keeps its details and that nested reason. IF the handler
+   supplies an application failure instead, THEN THE caller SHALL receive
+   a cancellation with the same message, stack trace and nested cause
    (`common/nexus/nexusrpc/completion.go:256-291`, `common/nexus/failure.go:192-287`,
    `components/nexusoperations/completion.go:55-114,199-222` and
    `components/nexusoperations/executors.go:944-960 @ v1.32.0`).
@@ -1052,6 +1056,11 @@ handler again.
 7. WHERE no stop is present, THE store SHALL preserve the encoded run and
    snapshot layouts, including the representation of attempt times.
 8. WHEN ticks and wakes alternate, THE driver SHALL allow either pass to spend
-   the shared allowance of 112 follow-on descriptors per tick interval.
-   For example, a wake with one free slot can read seven more descriptors
-   after skipping one future start, while the allowance lasts.
+   the shared allowance of 112 follow-on descriptors per tick interval,
+   charging only descriptors read. For example, a home that fills before
+   its second page leaves the full balance for another visit.
+9. WHEN a stop commits, THE runtime SHALL warn once with the run, operation,
+   delivery kind and attempt and count one stop for that namespace and method.
+10. WHEN reset rebuilds a pending operation from history, THE runtime SHALL
+    allow delivery again if the operation is eligible. For example, a reset
+    after scheduling and before start makes the start eligible again.

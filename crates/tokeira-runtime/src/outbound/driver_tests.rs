@@ -739,7 +739,7 @@ impl Executor for HoldStarts {
 }
 
 #[tokio::test(start_paused = true)]
-async fn alternating_ticks_and_wakes_give_every_home_follow_on_reads() {
+async fn alternating_ticks_and_wakes_share_unspent_follow_on_reads() {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let repo = Arc::new(Repo::with_inner(
         InMemoryStore::with_shard_count(16).with_clock(clock.clone()),
@@ -867,6 +867,74 @@ fn resume_preserves_the_captured_intent_and_publication_bounds() {
     assert!(
         matches!(publication, Cursor::Publication { bound: ScanBound::Through(b), after: None }
         if b == last)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_home_leaves_its_follow_on_allowance_for_the_next_wake() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let home = ShardId(0);
+    let mut start = start_on_home(home, 1, clock.now());
+    let run = start.next_state.run_key;
+    for event in 100..=102 {
+        insert(&mut start.next_state, event);
+    }
+    start
+        .next_state
+        .pending_external_cancels
+        .retain(|&id, _| id == 102);
+    assert!(matches!(
+        repo.commit_transition(run, start, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+        CommitResult::Applied { .. }
+    ));
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(RecordingExecutor::new(false)),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.home_in_flight.insert(home, MAX_PER_HOME - 1);
+    for initiating_event in [100, 101] {
+        pass.busy.insert(Key::Operation(
+            OperationKey {
+                source_run: run,
+                kind: OperationKind::ExternalSignal,
+                initiating_event,
+            },
+            0,
+            0,
+        ));
+    }
+
+    // The first signal is busy. The cancel takes the last slot before
+    // the signal stream gets its second page.
+    pass.discover(DiscoveryPass::Tick).await;
+    assert_eq!(take_limits(&repo, OperationKind::ExternalSignal), [1]);
+    assert_eq!(pass.discovery.follow_on_remaining, FOLLOW_ON_ALLOWANCE);
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+
+    pass.discover(DiscoveryPass::Wake).await;
+    assert_eq!(
+        take_limits(&repo, OperationKind::ExternalSignal),
+        [1, ROWS_PER_VISIT - 1]
+    );
+    assert_eq!(pass.discovery.follow_on_remaining, FOLLOW_ON_ALLOWANCE - 1);
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    assert!(
+        pass.executor
+            .seen
+            .lock()
+            .unwrap()
+            .contains(&(OperationKind::ExternalSignal, 102))
     );
 }
 
@@ -1062,42 +1130,64 @@ async fn stopped_starts_cost_no_reads_before_another_namespaces_first_delivery()
     let repo = Arc::new(Repo::with_inner(
         InMemoryStore::default().with_clock(clock.clone()),
     ));
-    let mut starts = std::array::from_fn::<_, 2, _>(|_| {
-        let mut start = crate::runtime::tests::sample_start_request(None, None);
-        start.now = clock.now();
-        start.request.received_at = start.now;
-        start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
-        BasicKernel
-            .apply(LoadedRun::Absent, Command::Start(start))
-            .unwrap()
-    });
+    // Keep more stops than retry slots, spread across small runs so
+    // committing each stop does not repeatedly copy one enormous state.
+    let mut starts: Vec<_> = (0..RETRY_SLOTS / MAX_PER_HOME + 2)
+        .map(|_| start_on_home(ShardId(0), 1, clock.now()))
+        .collect();
     starts.sort_by_key(|start| start.next_state.run_key);
-    assert_ne!(
-        starts[0].next_state.namespace_id,
-        starts[1].next_state.namespace_id
-    );
-    let fresh = starts[1].next_state.run_key;
-    let stopped = RETRY_SLOTS + MAX_PER_HOME;
-    for (transition, count) in starts.iter_mut().zip([stopped, 1]) {
-        let state = &mut transition.next_state;
-        for event in 0..count {
-            let mut op = deadline_operation(clock.now());
-            op.delivery_stopped = count == stopped;
-            op.next_attempt_at = None;
-            op.operation_id = event.to_string();
-            op.scheduled_event_id += event as i64;
-            state
+    let mut later = starts.pop().unwrap();
+    let fresh = later.next_state.run_key;
+    let mut op = deadline_operation(clock.now());
+    op.next_attempt_at = None;
+    later
+        .next_state
+        .pending_nexus_operations
+        .insert(op.operation_id.clone(), op.clone());
+    for mut start in starts {
+        assert_ne!(start.next_state.namespace_id, later.next_state.namespace_id);
+        let run = start.next_state.run_key;
+        for event in 0..MAX_PER_HOME {
+            let mut pending = op.clone();
+            pending.operation_id = event.to_string();
+            pending.scheduled_event_id += event as i64;
+            start
+                .next_state
                 .pending_nexus_operations
-                .insert(op.operation_id.clone(), op);
+                .insert(pending.operation_id.clone(), pending);
+        }
+        let CommitResult::Applied {
+            new_state: mut state,
+        } = repo
+            .commit_transition(run, start, WriteFence::Unfenced)
+            .await
+            .unwrap()
+        else {
+            panic!("start commit")
+        };
+        let rows = tokeira_storage::derive_operations(&state, ShardId(0)).unwrap();
+        assert_eq!(rows.len(), MAX_PER_HOME);
+        for (event, row) in rows.into_iter().enumerate() {
+            let stop = BasicKernel
+                .apply(
+                    LoadedRun::Existing(state),
+                    Command::NexusDeliveryStopped {
+                        operation_id: event.to_string(),
+                        incarnation: row.incarnation,
+                        now: clock.now(),
+                    },
+                )
+                .unwrap();
+            let CommitResult::Applied { new_state } = repo
+                .commit_transition(run, stop, WriteFence::Unfenced)
+                .await
+                .unwrap()
+            else {
+                panic!("stop commit")
+            };
+            state = new_state;
         }
     }
-    let [first, later] = starts;
-    assert!(matches!(
-        repo.commit_transition(first.next_state.run_key, first, WriteFence::Unfenced)
-            .await
-            .unwrap(),
-        CommitResult::Applied { .. }
-    ));
 
     let (issued, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut pass = OutboundPass::new(

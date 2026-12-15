@@ -132,10 +132,10 @@ pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 /// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// History with command markers or metadata (`"TKH3"`).
+/// History with command markers, metadata or a recorded Nexus cancellation failure (`"TKH3"`).
 pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
 
-/// Default envelope for history expressible without annotations (`"TKH2"`).
+/// Default envelope for batches that fit the frozen event layout (`"TKH2"`).
 pub const HISTORY_BATCH_ENVELOPE_VERSION: u32 = 0x544B_4832;
 
 /// History before required child reuse-policy persistence (`"TKHB"`).
@@ -943,8 +943,8 @@ pub fn decode_history_events(run_key: RunKey, bytes: &[u8]) -> Result<Vec<Histor
     }
 }
 
-// A late marker promotes even the unannotated prefix. Keep both candidate
-// sizes so a split can also demote the next batch without rescanning it.
+// A late marker or cancellation failure promotes the whole prefix. Keep
+// both sizes so a split can demote the next batch without rescanning it.
 #[derive(Clone, Copy)]
 struct EventBytes {
     v2: Option<usize>,
@@ -1268,8 +1268,11 @@ mod tests {
             operation: "n".into(),
             operation_token: String::new(),
         };
-        let old = encode_history_events(&batch).unwrap();
+        let old = unhex("b290ada2050102e41e010000000000000029026f700e01650173016e00");
         assert_eq!(decode_history_events(run_key(), &old).unwrap(), batch);
+        assert_eq!(encode_history_events(&batch).unwrap(), old);
+        assert_eq!(history_batch_encoded_len(&batch).unwrap(), old.len() as i64);
+        let legacy = batch[0].clone();
         batch[0].kind = HistoryEventKind::NexusOperationCanceledWithFailure {
             operation_id: "op".into(),
             scheduled_event_id: 7,
@@ -1291,13 +1294,26 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            old,
-            unhex("b290ada2050102e41e010000000000000029026f700e01650173016e00")
-        );
-        assert_eq!(
             new,
             unhex("b390ada2050102e41e010000000000000045026f700e0301020300000000")
         );
+
+        batch[0].event_id = 2;
+        batch.insert(0, legacy);
+        let mixed = unhex(concat!(
+            "b390ada20502",
+            "02e41e010000000000000029026f700e01650173016e000000",
+            "04e41e010000000000000045026f700e0301020300000000",
+        ));
+        assert_eq!(encode_history_events(&batch).unwrap(), mixed);
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            mixed.len() as i64
+        );
+        assert_eq!(decode_history_events(run_key(), &mixed).unwrap(), batch);
+        let cuts = reset_history_batches(&batch, &[None, None], mixed.len() - 1).unwrap();
+        assert_eq!(cuts, [0..1, 1..2]);
+        assert_eq!(encode_history_events(&batch[cuts[0].clone()]).unwrap(), old);
     }
 
     #[test]

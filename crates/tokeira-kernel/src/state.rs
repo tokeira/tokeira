@@ -1329,7 +1329,8 @@ pub struct PendingNexusOperation {
     /// Suppress the current invocation after repeated conversion errors.
     /// Start and cancellation are eligible in disjoint phases, so they
     /// share this flag. Neither stop changes Describe or the operation timers
-    /// (service/history/queues/executable.go:367-384,613-623 @ v1.32.0).
+    /// (service/history/api/describeworkflow/api.go:748-767 and
+    /// components/nexusoperations/tasks.go:50-63 @ v1.32.0).
     #[serde(default, with = "nexus_extension")]
     pub delivery_stopped: bool,
     /// Operation identifier.

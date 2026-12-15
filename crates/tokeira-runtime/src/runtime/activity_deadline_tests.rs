@@ -1258,6 +1258,7 @@ fn cached_operation(id: usize, now: OffsetDateTime) -> tokeira_kernel::PendingNe
         started: false,
         started_at: None,
         attempt: 1,
+        last_attempt_complete_time: None,
         last_attempt_failure: None,
         next_attempt_at: Some(now + Duration::hours(1)),
         operation_token: String::new(),

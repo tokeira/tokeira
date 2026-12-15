@@ -1,7 +1,7 @@
 //! Runtime metric definitions and recording helpers.
 
 use metrics::{counter, gauge, histogram};
-use tokeira_kernel::{NexusCompletionOutcome, NexusResolution, NexusTimeoutType};
+use tokeira_kernel::{NexusCompletionOutcome, NexusResolution};
 use tokeira_observability::{
     NotShardOwnerOperationLabel, OutcomeLabel, QueryBufferOutcomeLabel, QueryDispatchOutcomeLabel,
     QueryDispatchPathLabel, RetryOutcomeLabel,
@@ -730,18 +730,15 @@ impl NexusOperationMetric {
                 ..
             } => (NEXUS_OPERATION_FAIL_TOTAL, "failed", None),
             NexusResolution::Canceled
+            | NexusResolution::CanceledWithFailure { .. }
             | NexusResolution::CompletionReceived {
-                outcome: NexusCompletionOutcome::Canceled,
+                outcome: NexusCompletionOutcome::Canceled { .. },
                 ..
             } => (NEXUS_OPERATION_CANCEL_TOTAL, "canceled", None),
             NexusResolution::TimedOut { timeout_type } => (
                 NEXUS_OPERATION_TIMEOUT_TOTAL,
                 "timedout",
-                Some(match timeout_type {
-                    NexusTimeoutType::ScheduleToClose => "ScheduleToClose",
-                    NexusTimeoutType::ScheduleToStart => "ScheduleToStart",
-                    NexusTimeoutType::StartToClose => "StartToClose",
-                }),
+                Some(crate::nexus::nexus_timeout_name(*timeout_type)),
             ),
         };
         let async_start = started.or_else(|| match resolution {
@@ -805,8 +802,9 @@ impl NexusOperationMetric {
 /// Nexus `method` (`StartOperation` / `CancelOperation`), the `failure_source` (`worker`
 /// when the worker reported the failure, else `_unknown_`), and the `outcome`
 /// (`startCallOutcomeTag` taxonomy: `successful` / `pending` / `operation-unsuccessful:<state>`
-/// / `handler-error:<TYPE>` / `unknown-error`). Mirrors `OutboundRequestCounter`
-/// (`components/nexusoperations/executors.go:330 @ v1.31.0`).
+/// / `handler-error:<TYPE>` / `operation-timeout` / `unknown-error`). A call
+/// below the minimum counts even without transport I/O
+/// (`components/nexusoperations/executors.go:326-329,784-787,962-968,998-1006 @ v1.32.0`).
 pub fn record_nexus_outbound_request(
     namespace: &str,
     method: &str,
@@ -1128,6 +1126,7 @@ mod tests {
     use metrics::with_local_recorder;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use proptest::prelude::*;
+    use tokeira_kernel::NexusTimeoutType;
     use tokeira_storage::WorkerComputeControllerHealthView;
     use tokeira_types::{
         BuildId, ConfigurationFingerprint, ControllerInstanceKey, DeploymentId, NamespaceId,
@@ -1294,6 +1293,7 @@ mod tests {
             links: vec![],
         };
         let retry = NexusResolution::AttemptFailed {
+            completed_at: start,
             failure: tokeira_types::Payload::new(vec![]),
             next_attempt_at: start,
         };
@@ -1385,7 +1385,9 @@ mod tests {
                     NexusCompletionOutcome::Succeeded { result }
                 }
                 NexusResolution::Failed { failure } => NexusCompletionOutcome::Failed { failure },
-                NexusResolution::Canceled => NexusCompletionOutcome::Canceled,
+                NexusResolution::Canceled => NexusCompletionOutcome::Canceled {
+                    failure: tokeira_types::Payload::new(Vec::new()),
+                },
                 _ => continue,
             };
             for supplied in [Some(start), None] {

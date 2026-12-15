@@ -10,24 +10,25 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use metrics_util::debugging::DebuggingRecorder;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use opentelemetry::{KeyValue, trace::TracerProvider as _};
 use proptest::prelude::*;
 use time::OffsetDateTime;
 use tokeira_kernel::{
     CallbackSpec, CallbackState, CallbackTrigger, CompletionCallback, HistoryEvent,
     HistoryEventKind, Link, LinkWorkflowEventReference, NexusCompletionOutcome, NexusResolution,
-    OnConflictOptions, PendingNexusOperation, ResetRequest, SignalRequest, StartRequest,
-    WorkflowCommand, WorkflowTaskCompletedRequest,
+    NexusTimeoutType, OnConflictOptions, PendingNexusOperation, ResetRequest, SignalRequest,
+    StartRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, COMPLETION_TOKEN_VERSION, CompletionCallbackScannerConfig,
     CompletionDeliveryOutcome, EndpointTarget, InMemoryNexusEndpointStore, LaneConfig,
     NexusCancelResult, NexusCompletion, NexusCompletionClient, NexusCompletionDeps,
     NexusCompletionRuntimeConfig, NexusCompletionToken, NexusEndpointRegistry, NexusEndpointSpec,
-    NexusEndpointSpecTarget, NexusEndpointStore, NexusHttpClient, NexusStartCallback,
-    NexusStartResult, NexusTaskCorrelation, NexusTaskRequest, NexusTimeoutScannerConfig,
-    SYSTEM_CALLBACK_URL, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    NexusEndpointSpecTarget, NexusEndpointStore, NexusHttpClient, NexusRequestOptions,
+    NexusStartCallback, NexusStartResult, NexusTaskCorrelation, NexusTaskRequest,
+    NexusTimeoutScannerConfig, SYSTEM_CALLBACK_URL, TimerScannerConfig, TokeiraRuntime,
+    WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -86,6 +87,8 @@ struct MockNexusClient {
 struct MockNexusClientState {
     start_result: NexusStartResult,
     cancel_ok: bool,
+    deadline: Option<&'static str>,
+    timeouts: Vec<NexusRequestOptions>,
     start_trace_headers: Vec<Vec<KeyValue>>,
     callbacks: Vec<(String, String)>,
     start_calls: Vec<(
@@ -105,6 +108,8 @@ impl MockNexusClient {
             state: Arc::new(Mutex::new(MockNexusClientState {
                 start_result,
                 cancel_ok,
+                deadline: None,
+                timeouts: Vec::new(),
                 start_trace_headers: Vec::new(),
                 callbacks: Vec::new(),
                 start_calls: Vec::new(),
@@ -145,6 +150,12 @@ impl NexusHttpClient for MockNexusClient {
             input.clone(),
             schedule_to_close_timeout,
         ));
+        if state.deadline == Some("StartOperation") {
+            return Err(tokeira_runtime::NexusTransportError::Deadline(
+                "context deadline exceeded".into(),
+            )
+            .into());
+        }
         Ok(state.start_result.clone())
     }
 
@@ -153,13 +164,16 @@ impl NexusHttpClient for MockNexusClient {
         address: &str,
         pending: &PendingNexusOperation,
         callback: &NexusStartCallback,
+        timeouts: NexusRequestOptions,
         trace_headers: &[KeyValue],
     ) -> Result<NexusStartResult> {
-        self.state
-            .lock()
-            .unwrap()
-            .callbacks
-            .push((callback.url.clone(), callback.token.clone()));
+        {
+            let mut state = self.state.lock().unwrap();
+            state.timeouts.push(timeouts);
+            state
+                .callbacks
+                .push((callback.url.clone(), callback.token.clone()));
+        }
         self.start_operation(
             address,
             &pending.operation_id,
@@ -178,15 +192,23 @@ impl NexusHttpClient for MockNexusClient {
         service: &str,
         operation: &str,
         operation_token: &str,
+        timeouts: NexusRequestOptions,
         _trace_headers: &[KeyValue],
     ) -> Result<NexusCancelResult> {
         let mut state = self.state.lock().unwrap();
+        state.timeouts.push(timeouts);
         let _ = service;
         state.cancel_calls.push((
             address.to_string(),
             operation.to_string(),
             operation_token.to_string(),
         ));
+        if state.deadline == Some("CancelOperation") {
+            return Err(tokeira_runtime::NexusTransportError::Deadline(
+                "context deadline exceeded".into(),
+            )
+            .into());
+        }
         if state.cancel_ok {
             Ok(NexusCancelResult::Succeeded)
         } else {
@@ -413,6 +435,503 @@ async fn unset_external_callback_retries_with_backoff_without_an_operation_attem
     Ok(())
 }
 
+fn external_operation() -> WorkflowCommand {
+    WorkflowCommand::ScheduleNexusOperation {
+        operation_id: "op".into(),
+        endpoint: "payments".into(),
+        service: "charge".into(),
+        operation: "authorize".into(),
+        input: payloads("input"),
+        schedule_to_close_timeout: Some(time::Duration::seconds(30)),
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: Some(time::Duration::seconds(1)),
+    }
+}
+
+fn assert_timeout_metrics(
+    recorder: &DebuggingRecorder,
+    method: &str,
+    outcome: &str,
+    kind: Option<&str>,
+) {
+    let mut outbound = 0;
+    let mut timed_out = 0;
+    for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+        let labels = key
+            .key()
+            .labels()
+            .map(|l| (l.key(), l.value()))
+            .collect::<std::collections::HashMap<_, _>>();
+        match key.key().name() {
+            tokeira_runtime::metrics::NEXUS_OUTBOUND_REQUESTS_TOTAL
+                if labels["method"] == method =>
+            {
+                assert_eq!(labels["outcome"], outcome);
+                assert_eq!(value, DebugValue::Counter(1));
+                outbound += 1;
+            }
+            tokeira_runtime::metrics::NEXUS_OPERATION_TIMEOUT_TOTAL => {
+                assert_eq!(Some(labels["timeout_type"]), kind);
+                assert_eq!(value, DebugValue::Counter(1));
+                timed_out += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(outbound, 1);
+    assert_eq!(timed_out, usize::from(kind.is_some()));
+}
+
+#[tokio::test]
+async fn synchronous_canceled_start_retains_the_handler_cause_after_history_reload() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let client = Arc::new(MockNexusClient::new(
+        NexusStartResult::SyncCanceled {
+            failure: serde_json::from_value(serde_json::json!({
+                "metadata":{"type":"temporal.api.failure.v1.Failure"},
+                "message":"canceled by handler","stackTrace":"frame",
+                "details":{"applicationFailureInfo":{"type":"Legacy"}},
+                "cause":{"metadata":{"type":"temporal.api.failure.v1.Failure"},
+                    "message":"reason","details":{"applicationFailureInfo":{"type":"MyError"}}}
+            }))?,
+        },
+        true,
+    ));
+    let runtime = runtime_with_nexus(store.clone(), client);
+    let ns = NamespaceId::new();
+    let run = applied_state(
+        &runtime
+            .start_workflow(start_request(ns, WorkflowId("canceled".into()), "start"))
+            .await?,
+    )
+    .run_key;
+    finish_task(&runtime, ns, vec![external_operation()]).await?;
+    let _ = poll_wft(&runtime, ns, "workflow-q").await?;
+    let events = store.read_history(run, 0, 64).await?;
+    let bytes = tokeira_storage::codec::encode_history_events(&events)?;
+    let restored = tokeira_storage::codec::decode_history_events(run, &bytes)?;
+    let failure = restored
+        .iter()
+        .find_map(|event| match &event.kind {
+            HistoryEventKind::NexusOperationCanceledWithFailure { failure, .. } => Some(
+                tokeira_proto::conversions::common::payload_to_failure(failure),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::NexusOperationExecutionFailureInfo(info)) if info.endpoint=="payments")
+    );
+    let cause = failure.cause.unwrap();
+    assert_eq!(cause.message, "canceled by handler");
+    assert_eq!(cause.stack_trace, "frame");
+    assert!(matches!(
+        cause.failure_info,
+        Some(tokeira_proto::failure::failure::FailureInfo::CanceledFailureInfo(_))
+    ));
+    assert!(
+        matches!(cause.cause.unwrap().failure_info, Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(info)) if info.r#type=="MyError")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_start_below_minimum_commits_typed_timeout_without_sending() -> Result<()> {
+    for (start, kind, tag) in [
+        (
+            Some(time::Duration::seconds(2)),
+            NexusTimeoutType::ScheduleToStart,
+            "ScheduleToStart",
+        ),
+        (None, NexusTimeoutType::ScheduleToClose, "ScheduleToClose"),
+    ] {
+        let recorder = DebuggingRecorder::new();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let store = Arc::new(InMemoryStore::default());
+        let client = Arc::new(MockNexusClient::new(
+            NexusStartResult::SyncFailed {
+                failure: Default::default(),
+            },
+            true,
+        ));
+        let runtime = runtime_with_nexus(store.clone(), client.clone());
+        let ns = NamespaceId::new();
+        let mut request = start_request(ns, WorkflowId("short-run".into()), "start");
+        request.workflow_run_timeout = Some(time::Duration::seconds(1));
+        let run = applied_state(&runtime.start_workflow(request).await?).run_key;
+        let mut command = external_operation();
+        let WorkflowCommand::ScheduleNexusOperation {
+            schedule_to_start_timeout,
+            ..
+        } = &mut command
+        else {
+            unreachable!()
+        };
+        *schedule_to_start_timeout = start;
+        finish_task(&runtime, ns, vec![command]).await?;
+        let _ = poll_wft(&runtime, ns, "workflow-q").await?;
+        assert!(store.read_history(run, 0, 64).await?.iter().any(|event| matches!(
+            event.kind, HistoryEventKind::NexusOperationTimedOut { timeout_type, .. } if timeout_type == kind
+        )));
+        assert_eq!(client.snapshot(), (0, 0));
+        assert_timeout_metrics(&recorder, "StartOperation", "operation-timeout", Some(tag));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_cancel_below_minimum_fails_only_the_cancellation_without_sending() -> Result<()> {
+    let recorder = DebuggingRecorder::new();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let store = Arc::new(InMemoryStore::default());
+    let client = Arc::new(MockNexusClient::new(
+        NexusStartResult::AsyncAccepted {
+            operation_token: "handler".into(),
+            links: vec![],
+        },
+        true,
+    ));
+    let runtime = runtime_with_nexus(store.clone(), client.clone());
+    let ns = NamespaceId::new();
+    let run = applied_state(
+        &runtime
+            .start_workflow(start_request(
+                ns,
+                WorkflowId("short-cancel".into()),
+                "start",
+            ))
+            .await?,
+    )
+    .run_key;
+    finish_task(&runtime, ns, vec![external_operation()]).await?;
+    let task = poll_wft(&runtime, ns, "workflow-q").await?;
+    let scheduled_event_id = store
+        .read_history(run, 0, 64)
+        .await?
+        .iter()
+        .find(|e| matches!(e.kind, HistoryEventKind::NexusOperationScheduled { .. }))
+        .unwrap()
+        .event_id;
+    finish_polled_task(
+        &runtime,
+        task,
+        vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+    )
+    .await?;
+    let failure = tokio::time::timeout(NEXUS_TASK_WAIT, async {
+        loop {
+            for event in store.read_history(run, 0, 64).await.unwrap() {
+                if let HistoryEventKind::NexusOperationCancelRequestFailed { failure, .. } =
+                    event.kind
+                {
+                    return tokeira_proto::conversions::common::payload_to_failure(&failure);
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        failure.message,
+        "not enough time to execute another request before ScheduleToClose timeout"
+    );
+    assert!(
+        matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(info))
+        if info.r#type == "CallError" && info.non_retryable)
+    );
+    let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+        panic!("missing run")
+    };
+    assert!(state.pending_nexus_operations["op"].started);
+    assert_eq!(client.snapshot(), (1, 0));
+    assert_eq!(
+        client.state.lock().unwrap().timeouts[0]
+            .headers
+            .get("operation-timeout")
+            .map(String::as_str),
+        Some("1000ms")
+    );
+    assert_timeout_metrics(&recorder, "CancelOperation", "operation-timeout", None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_deadline_retries_start_and_cancel_without_terminal_history() -> Result<()> {
+    for method in ["StartOperation", "CancelOperation"] {
+        let recorder = DebuggingRecorder::new();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let store = Arc::new(InMemoryStore::default());
+        let client = Arc::new(MockNexusClient::new(
+            NexusStartResult::AsyncAccepted {
+                operation_token: "handler".into(),
+                links: Vec::new(),
+            },
+            true,
+        ));
+        client.state.lock().unwrap().deadline = Some(method);
+        let runtime = runtime_with_nexus(store.clone(), client);
+        let ns = NamespaceId::new();
+        let run = applied_state(
+            &runtime
+                .start_workflow(start_request(
+                    ns,
+                    WorkflowId("request-deadline".into()),
+                    "start",
+                ))
+                .await?,
+        )
+        .run_key;
+        let mut command = external_operation();
+        if let WorkflowCommand::ScheduleNexusOperation {
+            start_to_close_timeout,
+            ..
+        } = &mut command
+        {
+            *start_to_close_timeout = None;
+        }
+        finish_task(&runtime, ns, vec![command]).await?;
+        let cancel = method == "CancelOperation";
+        if cancel {
+            let task = poll_wft(&runtime, ns, "workflow-q").await?;
+            let tokeira_kernel::LoadedRun::Existing(state) = store.load_run(run).await? else {
+                panic!("missing run")
+            };
+            let scheduled_event_id = state.pending_nexus_operations["op"].scheduled_event_id;
+            finish_polled_task(
+                &runtime,
+                task,
+                vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+            )
+            .await?;
+        }
+        let state = wait_for_run(&store, run, |state| {
+            state.pending_nexus_operations.get("op").is_some_and(|op| {
+                if cancel {
+                    op.cancellation
+                        .as_ref()
+                        .is_some_and(|c| c.next_attempt_at.is_some())
+                } else {
+                    op.next_attempt_at.is_some()
+                }
+            })
+        })
+        .await?;
+        let op = &state.pending_nexus_operations["op"];
+        let (failure, expected) = if cancel {
+            let cancellation = op.cancellation.as_ref().unwrap();
+            assert_eq!(cancellation.attempt, 1);
+            (
+                cancellation.last_attempt_failure.as_ref().unwrap(),
+                "context deadline exceeded",
+            )
+        } else {
+            assert_eq!(op.attempt, 1);
+            (
+                op.last_attempt_failure.as_ref().unwrap(),
+                "request timed out",
+            )
+        };
+        let failure = tokeira_proto::conversions::common::payload_to_failure(failure);
+        assert_eq!(failure.message, expected);
+        assert!(
+            matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(info))
+            if info.r#type == "CallError" && !info.non_retryable)
+        );
+        assert!(
+            !store
+                .read_history(run, 0, 64)
+                .await?
+                .iter()
+                .any(|event| matches!(
+                    event.kind,
+                    HistoryEventKind::NexusOperationFailed { .. }
+                        | HistoryEventKind::NexusOperationCancelRequestFailed { .. }
+                        | HistoryEventKind::NexusOperationTimedOut { .. }
+                ))
+        );
+        assert_timeout_metrics(&recorder, method, "request-timeout", None);
+    }
+    Ok(())
+}
+
+fn worker_registry(namespace_id: NamespaceId) -> NexusEndpointRegistry {
+    seed_registry(vec![(
+        "payments",
+        EndpointTarget::Worker {
+            namespace_id,
+            task_queue: TaskQueueName("nexus-q".into()),
+        },
+    )])
+}
+
+#[tokio::test]
+async fn invalid_http_value_backs_off_before_external_or_worker_delivery() -> Result<()> {
+    for worker in [false, true] {
+        let store = Arc::new(InMemoryStore::default());
+        let client = Arc::new(tokeira_runtime::HttpNexusClient::new());
+        let ns = NamespaceId::new();
+        let runtime = if worker {
+            runtime_with_registry(store.clone(), client, worker_registry(ns))
+        } else {
+            runtime_with_nexus(store.clone(), client)
+        };
+        let run = applied_state(
+            &runtime
+                .start_workflow(start_request(
+                    ns,
+                    WorkflowId("invalid-header".into()),
+                    "start",
+                ))
+                .await?,
+        )
+        .run_key;
+        let task = poll_wft(&runtime, ns, "workflow-q").await?;
+        finish_with_headers(
+            &runtime,
+            task,
+            vec![external_operation()],
+            [("x-tenant".into(), "secret\nvalue".into())].into(),
+        )
+        .await?;
+        let state = wait_for_run(&store, run, |state| {
+            state
+                .pending_nexus_operations
+                .get("op")
+                .is_some_and(|op| op.next_attempt_at.is_some())
+        })
+        .await?;
+        let op = &state.pending_nexus_operations["op"];
+        assert_eq!(op.attempt, 1);
+        let failure = tokeira_proto::conversions::common::payload_to_failure(
+            op.last_attempt_failure.as_ref().unwrap(),
+        );
+        if worker {
+            assert!(
+                failure
+                    .message
+                    .starts_with(r#"Post "http://127.0.0.1:7253/nexus/endpoints/"#),
+                "{}",
+                failure.message
+            );
+            assert!(
+                failure
+                    .message
+                    .contains("?callback=temporal%3A%2F%2Fsystem")
+            );
+        } else {
+            assert!(failure.message.starts_with(r#"Post "http://payments/"#));
+            assert!(
+                failure
+                    .message
+                    .contains("?callback=https%3A%2F%2Ffrontend.example")
+            );
+        }
+        assert!(
+            failure
+                .message
+                .ends_with(r#"": net/http: invalid header field value for "X-Tenant""#)
+        );
+        assert!(!failure.message.contains("secret"));
+        assert!(
+            runtime
+                .nexus_task_broker()
+                .poll(
+                    ns,
+                    TaskQueueName("nexus-q".into()),
+                    std::time::Duration::ZERO
+                )
+                .await
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_below_minimum_skips_start_and_cancel_dispatch() -> Result<()> {
+    for cancel in [false, true] {
+        let store = Arc::new(InMemoryStore::default());
+        let ns = NamespaceId::new();
+        let runtime = runtime_with_registry(
+            store.clone(),
+            Arc::new(tokeira_runtime::NoopNexusHttpClient),
+            worker_registry(ns),
+        );
+        let run = applied_state(
+            &runtime
+                .start_workflow(start_request(
+                    ns,
+                    WorkflowId("short-worker".into()),
+                    "start",
+                ))
+                .await?,
+        )
+        .run_key;
+        let mut command = external_operation();
+        if !cancel
+            && let WorkflowCommand::ScheduleNexusOperation {
+                schedule_to_start_timeout,
+                ..
+            } = &mut command
+        {
+            *schedule_to_start_timeout = Some(time::Duration::seconds(1));
+        }
+        finish_task(&runtime, ns, vec![command]).await?;
+        let broker = runtime.nexus_task_broker();
+        let queue = TaskQueueName("nexus-q".into());
+        if cancel {
+            let task = broker
+                .poll(ns, queue.clone(), NEXUS_TASK_WAIT)
+                .await
+                .unwrap();
+            assert!(task.header["operation-timeout"].ends_with("ms"));
+            let Some(NexusTaskCorrelation::Workflow {
+                scheduled_event_id,
+                authority: Some(authority),
+                ..
+            }) = broker.consume(&task.token.task_id).await
+            else {
+                panic!("missing workflow")
+            };
+            assert!(
+                runtime
+                    .resolve_nexus_worker_result(
+                        authority,
+                        tokeira_runtime::NexusWorkerResult::Start(NexusResolution::Started {
+                            operation_token: "token".into(),
+                            links: Vec::new()
+                        })
+                    )
+                    .await?
+            );
+            finish_task(
+                &runtime,
+                ns,
+                vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+            )
+            .await?;
+        }
+        wait_for_history(&store, run, |history| {
+            history.iter().any(|event| match event.kind {
+                HistoryEventKind::NexusOperationCancelRequestFailed { .. } => cancel,
+                HistoryEventKind::NexusOperationTimedOut {
+                    timeout_type: NexusTimeoutType::ScheduleToStart,
+                    ..
+                } => !cancel,
+                _ => false,
+            })
+        })
+        .await?;
+        assert!(
+            broker
+                .poll(ns, queue, std::time::Duration::ZERO)
+                .await
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn nexus_async_started_times_out_via_scanner() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -550,7 +1069,18 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
-            command_annotations: Default::default(),
+            command_annotations: [(
+                0,
+                tokeira_kernel::CommandAnnotations {
+                    nexus_header: [
+                        ("operation-timeout".into(), "17s".into()),
+                        ("x-tenant".into(), "acme".into()),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -651,6 +1181,20 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
     // The cancel is delivered to the handler exactly once (1 start, 1 cancel). Dispatch
     // runs after the WFT commit, so wait for it rather than assume synchronous delivery.
     wait_for_client(&client, (1, 1)).await?;
+    assert_eq!(
+        client.state.lock().unwrap().timeouts,
+        vec![
+            NexusRequestOptions {
+                request: std::time::Duration::from_secs(10),
+                headers: [
+                    ("operation-timeout".into(), "17s".into()),
+                    ("x-tenant".into(), "acme".into())
+                ]
+                .into(),
+            };
+            2
+        ]
+    );
     wait_for_history(&store, run_key, |history| {
         history.iter().any(|event| {
             matches!(
@@ -668,9 +1212,11 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
     // emitted, and the operation stays pending awaiting its completion.
     let history = store.read_history(run_key, 0, 256).await?;
     assert!(
-        !history
-            .iter()
-            .any(|event| matches!(&event.kind, HistoryEventKind::NexusOperationCanceled { .. })),
+        !history.iter().any(|event| matches!(
+            &event.kind,
+            HistoryEventKind::NexusOperationCanceled { .. }
+                | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
+        )),
         "cancel-ack must not emit NexusOperationCanceled (v1.31.0 decoupling)"
     );
     let state = match store.load_run(run_key).await? {
@@ -843,7 +1389,7 @@ fn runtime_with_registry(
     client: Arc<dyn NexusHttpClient>,
     registry: NexusEndpointRegistry,
 ) -> TokeiraRuntime<InMemoryStore> {
-    TokeiraRuntime::new_with_nexus(
+    TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
         store,
         2,
         LaneConfig::default(),
@@ -857,6 +1403,12 @@ fn runtime_with_registry(
         registry,
         client,
         NexusCompletionDeps::default(),
+        1,
+        "worker-caller".into(),
+        "127.0.0.1:0".into(),
+        true,
+        Some(Arc::new(CallbackNamespaces)),
+        tokeira_clock::system_clock(),
     )
 }
 
@@ -970,6 +1522,23 @@ async fn worker_targeted_nexus_schedule_publishes_to_broker() -> Result<()> {
     Ok(())
 }
 
+fn assert_worker_headers(header: &std::collections::BTreeMap<String, String>) {
+    assert_eq!(header["x-tenant"], "acme");
+    let operation = header["operation-timeout"]
+        .strip_suffix("ms")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((1..=17000).contains(&operation));
+    assert_eq!(header["request-timeout"], header["Request-Timeout"]);
+    let request = header["request-timeout"]
+        .strip_suffix('s')
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!(request > 0.0 && request <= 9.0);
+}
+
 #[tokio::test]
 async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -1032,7 +1601,18 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
-            command_annotations: Default::default(),
+            command_annotations: [(
+                0,
+                tokeira_kernel::CommandAnnotations {
+                    nexus_header: [
+                        ("x-tenant".into(), "acme".into()),
+                        ("operation-timeout".into(), "17s".into()),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -1045,6 +1625,10 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
         )
         .await
         .expect("worker-targeted nexus start should publish");
+    assert_worker_headers(&start_task.header);
+    assert_eq!(start_task.header["user-agent"], "temporalio/server");
+    assert_eq!(start_task.header["nexus-request-id"], "op-1");
+    assert_eq!(start_task.header.len(), 7);
     let start_correlation = runtime
         .nexus_task_broker()
         .consume(&start_task.token.task_id)
@@ -1145,6 +1729,21 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
         .expect("worker-targeted nexus cancel should publish");
     assert_eq!(broker_task.token.namespace_id, namespace_id.0.to_string());
     assert_eq!(broker_task.token.task_queue, "nexus-q");
+    assert_worker_headers(&broker_task.header);
+    assert_eq!(broker_task.header["user-agent"], "temporalio/server");
+    assert_eq!(broker_task.header["nexus-operation-token"], "handler-token");
+    assert_eq!(broker_task.header["content-length"], "0");
+    assert_eq!(broker_task.header.len(), 7);
+    let tokeira_kernel::LoadedRun::Existing(source) = store.load_run(run_key).await? else {
+        panic!("missing run")
+    };
+    assert_eq!(
+        start_task.header["nexus-link"],
+        format!(
+            r#"<temporal:///namespaces/backing/workflows/nexus-worker-cancel/{}/history?eventID={scheduled_event_id}&eventType=NexusOperationScheduled&referenceType=EventReference>; type="temporal.api.common.v1.Link.WorkflowEvent""#,
+            source.run_id.0
+        )
+    );
     let correlation = runtime
         .nexus_task_broker()
         .consume(&broker_task.token.task_id)
@@ -1750,8 +2349,9 @@ async fn nexus_unknown_endpoint_delivers_failed_resolution() -> Result<()> {
         .unwrap();
     let cause = failure.cause.unwrap();
     assert_eq!(cause.message, "endpoint not registered");
+    assert!(cause.cause.is_none());
     assert!(
-        matches!(cause.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == "NOT_FOUND")
+        matches!(cause.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == "NOT_FOUND" && info.retry_behavior == 0)
     );
     assert_eq!(client.snapshot(), (0, 0));
     runtime.shutdown_timer_scanner().await?;
@@ -2478,6 +3078,25 @@ async fn finish_polled_task(
     task: tokeira_runtime::StartedWorkflowTask,
     commands: Vec<WorkflowCommand>,
 ) -> Result<()> {
+    finish_with_headers(runtime, task, commands, Default::default()).await
+}
+
+async fn finish_with_headers(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    task: tokeira_runtime::StartedWorkflowTask,
+    commands: Vec<WorkflowCommand>,
+    headers: std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    let mut annotations = std::collections::BTreeMap::new();
+    if !headers.is_empty() {
+        annotations.insert(
+            0,
+            tokeira_kernel::CommandAnnotations {
+                nexus_header: headers,
+                ..Default::default()
+            },
+        );
+    }
     runtime
         .complete_workflow_task(WorkflowTaskCompletedRequest {
             client_discards_speculative_with_events: false,
@@ -2499,7 +3118,7 @@ async fn finish_polled_task(
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
-            command_annotations: Default::default(),
+            command_annotations: annotations,
             command_sizes: Vec::new(),
         })
         .await?;

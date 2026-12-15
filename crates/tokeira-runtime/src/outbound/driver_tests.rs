@@ -654,6 +654,7 @@ fn deadline_operation(due: OffsetDateTime) -> tokeira_kernel::PendingNexusOperat
         started: false,
         started_at: None,
         attempt: 1,
+        last_attempt_complete_time: None,
         last_attempt_failure: None,
         next_attempt_at: Some(due),
         operation_token: String::new(),

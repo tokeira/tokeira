@@ -1078,12 +1078,20 @@ pub enum HistoryEventKind {
         /// Success result or post-acceptance handler failure.
         outcome: UpdateEventOutcome,
     },
-    /// A second caller attached callbacks to an accepted update. Keep this
-    /// last so postcard retains every existing event index and the positional
-    /// layout of WorkflowExecutionOptionsUpdated stays readable.
+    /// A second caller attached callbacks to an accepted update.
     WorkflowUpdateCallbacksAttached {
         /// Field 8 of WorkflowExecutionOptionsUpdatedEventAttributes.
         workflow_update_options: Vec<WorkflowUpdateOptionsUpdate>,
+    },
+    /// The TKH3 form of NexusOperationCanceled. A separate discriminant also
+    /// protects readers of buffered events from misreading a longer record.
+    NexusOperationCanceledWithFailure {
+        /// Request id of the original start.
+        operation_id: String,
+        /// Identifies the matching schedule even when operation ids are reused.
+        scheduled_event_id: i64,
+        /// Wrapped failure from the handler, including its nested causes.
+        failure: Payload,
     },
 }
 

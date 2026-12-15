@@ -1737,6 +1737,11 @@ pub struct CommandAnnotations {
     pub event_group_markers: Vec<EventGroupMarker>,
     /// Both payloads are optional and opaque.
     pub user_metadata: Option<UserMetadata>,
+    /// The edge lowercases the keys. The kernel moves the map into the
+    /// scheduled event so retries always recover the caller's original values
+    /// (components/nexusoperations/workflow/commands.go:162-167,231 @ v1.32.0).
+    #[serde(default)]
+    pub nexus_header: BTreeMap<String, String>,
 }
 
 /// Request from a worker that has finished processing a
@@ -2165,6 +2170,10 @@ pub enum NexusResolution {
     /// backoff deadline (the kernel does no backoff math).
     AttemptFailed {
         failure: Payload,
+        /// The same clock sample that anchors the retry. Rechecking the
+        /// worker's delivery fence can delay submission of the command
+        /// (components/nexusoperations/statemachine.go:279-286 @ v1.32.0).
+        completed_at: OffsetDateTime,
         next_attempt_at: OffsetDateTime,
     },
     /// The operation was canceled.
@@ -2195,6 +2204,12 @@ pub enum NexusResolution {
         /// Which of the three Nexus timeouts fired.
         timeout_type: NexusTimeoutType,
     },
+    /// A synchronous cancellation carries the caller-facing failure chain
+    /// (components/nexusoperations/completion.go:90-109 @ v1.32.0).
+    CanceledWithFailure {
+        /// The operation wrapper and normalized cancellation cause.
+        failure: Payload,
+    },
 }
 
 /// Terminal payload carried by an asynchronous Nexus completion callback.
@@ -2210,8 +2225,11 @@ pub enum NexusCompletionOutcome {
         /// The handler cause on submission, the caller-facing failure at kernel entry.
         failure: Payload,
     },
-    /// The operation was canceled.
-    Canceled,
+    /// The lane wraps the normalized cancellation with the accepted token.
+    Canceled {
+        /// The handler cause on submission, the operation failure at kernel entry.
+        failure: Payload,
+    },
 }
 
 /// Request from the runtime when a Nexus operation reaches a
@@ -2260,6 +2278,9 @@ pub enum NexusCancellationAttemptOutcome {
     RetryableFailure {
         /// Public failure surfaced by Describe while backing off.
         failure: Payload,
+        /// Completion observed before submission, also the base of the retry
+        /// (components/nexusoperations/statemachine.go:629-635 @ v1.32.0).
+        completed_at: OffsetDateTime,
         /// Runtime-computed next-attempt deadline.
         next_attempt_at: OffsetDateTime,
     },

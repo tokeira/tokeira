@@ -462,9 +462,12 @@ async fn canceled_completion_resolves_to_canceled_and_returns_200() {
         calls[0].3,
         NexusResolution::CompletionReceived {
             ref operation_token,
-            outcome: NexusCompletionOutcome::Canceled,
+            outcome: NexusCompletionOutcome::Canceled { ref failure },
             ..
-        } if operation_token == "operation-token"
+        } if operation_token == "operation-token" && matches!(
+            tokeira_proto::conversions::common::payload_to_failure(failure).failure_info,
+            Some(tokeira_proto::failure::failure::FailureInfo::CanceledFailureInfo(_))
+        )
     ));
 }
 

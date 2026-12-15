@@ -1325,13 +1325,14 @@ pub struct PendingNexusOperation {
     /// authority the timeout scanner reads to fire start-to-close even across a
     /// shard takeover (the derived tracking index is rebuilt from this state).
     pub started_at: Option<OffsetDateTime>,
-    /// Failed invocation attempts so far (0 until the first failure). Bumped by a
-    /// retryable `NexusResolution::AttemptFailed`; the runtime reads it to compute
-    /// the next backoff. Mirrors v1.31.0 `recordAttempt`
-    /// (`components/nexusoperations/statemachine.go:91-94`). Derived backoff state,
-    /// not replayed from history (no `EventAttemptFailed` event exists).
+    /// Completed starts, including the attempt that accepted an async operation.
+    /// Retry failures have no history event, so only hot state knows the full count.
     #[serde(default)]
     pub attempt: u32,
+    /// Completion of the latest start attempt, retained across redispatch.
+    /// The versioned state extension keeps older positional records readable.
+    #[serde(skip)]
+    pub last_attempt_complete_time: Option<OffsetDateTime>,
     /// Failure of the most recent failed-but-retryable attempt — the handler's own
     /// failure (NexusHandlerFailureInfo + cause), *not* the NexusOperationFailureInfo
     /// wrapper used for the terminal `NexusOperationFailed` event. Surfaced on

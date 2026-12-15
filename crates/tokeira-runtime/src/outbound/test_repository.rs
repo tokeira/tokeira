@@ -27,6 +27,7 @@ use tokeira_types::{
 pub(super) struct Repository {
     pub(super) inner: InMemoryStore,
     pub(super) refuse_pair: AtomicBool,
+    pub(super) single_event_reads: AtomicUsize,
     pub(super) child_pair_calls: AtomicUsize,
     pub(super) hold_child_pair: AtomicBool,
     pub(super) child_pair_entered: tokio::sync::Notify,
@@ -430,6 +431,9 @@ impl RunRepository for Repository {
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>> {
+        if limit == 1 {
+            self.single_event_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner
             .read_history(run_key, after_event_id, limit)
             .await

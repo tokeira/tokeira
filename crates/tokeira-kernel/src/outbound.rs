@@ -45,7 +45,7 @@ pub struct OperationKey {
 }
 
 /// Incarnation captured before an attempt and checked again before its outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OperationIncarnation {
     /// Stable source slot.
     pub key: OperationKey,

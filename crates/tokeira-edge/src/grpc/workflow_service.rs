@@ -9812,6 +9812,7 @@ mod tests {
                 tokeira_types::DEFAULT_NAMESPACE_ID,
                 TaskQueueName("nexus-q".to_owned()),
                 NexusTask {
+                    header: Default::default(),
                     token: NexusTaskToken {
                         namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
                         task_queue: "nexus-q".to_owned(),
@@ -9928,6 +9929,12 @@ mod tests {
                 tokeira_types::DEFAULT_NAMESPACE_ID,
                 TaskQueueName("nexus-q".to_string()),
                 NexusTask {
+                    header: [
+                        ("x-tenant".into(), "acme".into()),
+                        ("operation-timeout".into(), "2500ms".into()),
+                        ("request-timeout".into(), "1.5s".into()),
+                    ]
+                    .into(),
                     token: NexusTaskToken {
                         namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
                         task_queue: "nexus-q".to_string(),
@@ -9954,6 +9961,9 @@ mod tests {
         let response = task.await.expect("join");
         assert!(!response.task_token.is_empty());
         let request = response.request.expect("request");
+        assert_eq!(request.header["x-tenant"], "acme");
+        assert_eq!(request.header["operation-timeout"], "2500ms");
+        assert_eq!(request.header["request-timeout"], "1.5s");
         match request.variant.expect("variant") {
             nexus_v1::request::Variant::StartOperation(start) => {
                 assert_eq!(start.service, "svc");

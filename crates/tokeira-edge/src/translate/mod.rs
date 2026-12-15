@@ -642,8 +642,10 @@ pub struct PendingNexusOperationDescription {
     pub start_to_close_timeout: Option<time::Duration>,
     pub started: bool,
     pub operation_token: Option<String>,
-    /// Failed invocation attempts so far (`PendingNexusOperationInfo.attempt`).
+    /// Completed start attempts, including async acceptance.
     pub attempt: u32,
+    /// Absent for an unattempted operation or an older stored record.
+    pub last_attempt_complete_time: Option<OffsetDateTime>,
     /// The most recent retryable attempt's handler failure, surfaced on
     /// `PendingNexusOperationInfo.last_attempt_failure`. `Some` iff backing off.
     pub last_attempt_failure: Option<tokeira_types::Payload>,
@@ -698,6 +700,7 @@ pub fn describe_pending_nexus_operations(
             started: operation.started,
             operation_token: operation.started.then(|| operation.operation_token.clone()),
             attempt: operation.attempt,
+            last_attempt_complete_time: operation.last_attempt_complete_time,
             last_attempt_failure: operation.last_attempt_failure.clone(),
             next_attempt_at: operation.next_attempt_at,
             cancellation: operation.cancellation.as_ref().map(|cancellation| {

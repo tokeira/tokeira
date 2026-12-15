@@ -188,7 +188,7 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - DONE. The lane selects updates at start and clears holds on server abort.
       Tests pin the event and extension bytes, writer validation, stale ids,
       redelivery, caller errors and nested wire options.
-  - [ ] 3.5 Preserve the handler cause on canceled Nexus completions
+  - [x] 3.5 Preserve the handler cause on canceled Nexus completions
     - Store the converted failure on `NexusOperationCanceled` in the shared
       history envelope for new fields on existing events
       (`.kiro/specs/temporal-v1.32-compatibility/design.md`, Stored history
@@ -196,6 +196,7 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       application failure normalized to cancellation after history reload
       (`components/nexusoperations/completion.go:89-114 @ v1.32.0`).
     - _Requirements: 11.4_
+    - DONE. Tests reload canceled starts and callbacks from TKH3 and check the normalized cause, nested failure and operation token.
   - [x] 3.6 Property tests: Property 9, Property 10, Property 11
     - Tags: `… Property 9: standalone refusal`, `… Property 10: request errors
       and operation latency`, `… Property 11: update-callback attachment events`
@@ -236,6 +237,44 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       Generated retries verify one signal per request id on each run.
       Local and remote tests cover failed saves, replacement, reuse, signal deduplication, the request minimum and deadline. Public resubmission leaves history unchanged. Tests cover transient failures, a failed verification read and the separate peer deadlines.
 
+- [x] 6. Bound Nexus operations and record attempt failures
+  - DONE. Scheduling sets the operation deadlines and each attempt uses the time left.
+  - [x] 6.1 Apply run and operation bounds after validation. Check replay and public history.
+    - _Requirements: 14.1, 14.2, 14.3, 14.10_
+    - DONE. Property 16 generates all four timeouts and compares history, pending state and dispatch. Examples cover execution-only limits, zero, absence, replay and lowercase caller headers in public history.
+  - [x] 6.2 Share the start deadline and enforce the HTTP start and cancel budgets.
+    - _Requirements: 14.4, 14.5, 14.6, 14.7, 14.8, 14.9_
+    - DONE. Tests cover elapsed time, the exact minimum, caller headers, skipped requests, cancellation failure and timeout metrics.
+  - [x] 6.3 Forward caller headers and retry failed transport attempts.
+    - _Requirements: 14.5, 14.6, 14.10, 14.11, 14.12_
+    - DONE. Tests cover both methods, deadline outcomes and invalid HTTP values.
+  - [x] 6.4 Apply the budget to worker targets and pass headers through matching.
+    - _Requirements: 14.4, 14.5, 14.6, 14.7, 14.8, 14.9, 14.13_
+    - DONE. Tests cover skipped dispatch, remaining time on poll and reply expiry.
+  - [x] 6.5 Check timeout comments and the system delivery contract against the scheduling rules.
+    - _Requirements: 13.10, 14.1, 14.3, 14.4_
+    - DONE. System delivery uses recorded durations and counts calls below the minimum.
+  - [x] 6.6 Record failed attempts on worker expiry and classify start and cancel responses.
+    - _Requirements: 5.4, 5.7, 14.11, 14.12, 14.13, 14.14, 14.15, 14.16, 14.17_
+    - DONE. Tests cover the cost of history reads, request headers, expired offers,
+      failure details, retry timing across schedule-to-close and terminal responses.
+  - [x] 6.7 Retire worker routes and anchor expiry to the buffered deadline.
+    - _Requirements: 14.16, 14.18_
+    - DONE. Tests cover queued and polled tasks, both timers, lost cleanup, competing attempts, delayed discovery and Describe.
+  - [x] 6.8 Preserve POST diagnostics and synchronous failure causes.
+    - _Requirements: 14.11, 14.12, 14.17, 14.19, 14.20_
+    - DONE. Tests cover transport causes, masked passwords, typed failures, legacy causes, handler defaults and missing endpoints.
+
+  - [x] 6.9 Keep polled replies answerable until their deadline.
+    - _Requirements: 14.16, 14.18_
+    - DONE. A callback commits before the worker reply. Tests check unchanged history, late refusal, indexed cleanup and reuse of operation ids.
+  - [x] 6.10 Decode typed causes and preserve canceled start failures.
+    - _Requirements: 14.20–14.22_
+    - DONE. Worker and HTTP tests cover Temporal details, encoded attributes, nested causes and cancellation history.
+  - [x] 6.11 Record attempt completion separately from jittered retry time.
+    - _Requirements: 14.16, 14.23_
+    - DONE. Tests pin jitter bounds, Describe in each pending state, frozen bytes, snapshot restore and refusal by earlier readers.
+
 ## Task Dependency Graph
 
 ```mermaid
@@ -244,7 +283,8 @@ flowchart LR
   G2 --> G3[3 refusals, metrics, update callbacks]
   G1 --> G4[4 registry]
   G2 --> G5[5 system operation delivery]
-  G5 --> G4
+  G5 --> G6[6 operation timeouts]
+  G6 --> G4
   G2 --> G4
   G3 --> G4
 ```

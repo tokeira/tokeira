@@ -3870,10 +3870,27 @@ pub(crate) fn translate_completion(
     // annotations beside their command until its final index is known.
     let mut commands = Vec::new();
     for (index, mut cmd) in req.commands.into_iter().enumerate() {
-        let annotations = if cmd.event_group_markers.is_empty() && cmd.user_metadata.is_none() {
+        // The original header belongs to the scheduled event. A start can
+        // derive a different Operation-Timeout on each attempt, while cancel
+        // reads the caller's value (components/nexusoperations/workflow/commands.go:162-166,231
+        // and components/nexusoperations/executors.go:240-247,844-851 @ v1.32.0).
+        let nexus_header = match &mut cmd.attributes {
+            Some(command::command::Attributes::ScheduleNexusOperationCommandAttributes(attrs)) => {
+                std::mem::take(&mut attrs.nexus_header)
+                    .into_iter()
+                    .map(|(key, value)| (key.to_lowercase(), value))
+                    .collect()
+            }
+            _ => BTreeMap::new(),
+        };
+        let annotations = if cmd.event_group_markers.is_empty()
+            && cmd.user_metadata.is_none()
+            && nexus_header.is_empty()
+        {
             None
         } else {
             Some(CommandAnnotations {
+                nexus_header,
                 event_group_markers: std::mem::take(&mut cmd.event_group_markers)
                     .into_iter()
                     .map(marker_to_domain)
@@ -5199,6 +5216,9 @@ fn pending_nexus_operation_to_proto(
         scheduled_time: Some(to_proto_timestamp(op.scheduled_time)),
         state: state as i32,
         attempt: op.attempt as i32,
+        // Independent of the retry deadline, even after rescheduling
+        // (service/history/api/describeworkflow/api.go:759-765 @ v1.32.0).
+        last_attempt_complete_time: op.last_attempt_complete_time.map(to_proto_timestamp),
         last_attempt_failure: op.last_attempt_failure.as_ref().map(payload_to_failure),
         next_attempt_schedule_time: op.next_attempt_at.map(to_proto_timestamp),
         scheduled_event_id: op.scheduled_event_id,
@@ -10139,10 +10159,72 @@ mod tests {
         );
     }
 
-    /// A `CompletionCallback` driven past `Standby` (one failed delivery attempt, now
-    /// backing off) surfaces its lifecycle on `CallbackInfo`: the `BackingOff` state, the
-    /// attempt count, the recorded failure, and the next-retry time the kernel tracks. This
-    /// is the read-side of the async-completion callback lifecycle (Wave 5, P7).
+    #[test]
+    fn backing_off_nexus_operation_surfaces_attempt_state_and_failure() {
+        let failure = failure_proto::Failure {
+            message: "upstream timeout".into(),
+            failure_info: Some(
+                failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
+                    failure_proto::NexusHandlerFailureInfo {
+                        r#type: "UPSTREAM_TIMEOUT".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let scheduled = time::OffsetDateTime::UNIX_EPOCH;
+        let next = scheduled + time::Duration::milliseconds(9850);
+        let mut op = crate::translate::PendingNexusOperationDescription {
+            last_attempt_complete_time: Some(scheduled + time::Duration::seconds(9)),
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "operation".into(),
+            scheduled_time: scheduled,
+            scheduled_event_id: 5,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            started: false,
+            operation_token: None,
+            attempt: 1,
+            last_attempt_failure: Some(tokeira_proto::conversions::common::failure_to_payload(
+                &failure,
+            )),
+            next_attempt_at: Some(next),
+            cancellation: None,
+        };
+        let info = pending_nexus_operation_to_proto(&op);
+        assert_eq!(
+            info.state,
+            enums::PendingNexusOperationState::BackingOff as i32
+        );
+        assert_eq!(info.attempt, 1);
+        assert_eq!(
+            info.last_attempt_complete_time,
+            Some(to_proto_timestamp(scheduled + time::Duration::seconds(9)))
+        );
+        assert_eq!(info.last_attempt_failure, Some(failure));
+        assert_eq!(
+            info.next_attempt_schedule_time,
+            Some(to_proto_timestamp(next))
+        );
+        op.next_attempt_at = None;
+        for started in [false, true] {
+            op.started = started;
+            assert_eq!(
+                pending_nexus_operation_to_proto(&op).last_attempt_complete_time,
+                info.last_attempt_complete_time
+            );
+        }
+        op.last_attempt_complete_time = None;
+        op.next_attempt_at = Some(next);
+        assert_eq!(
+            pending_nexus_operation_to_proto(&op).last_attempt_complete_time,
+            None
+        );
+    }
+
     #[test]
     fn backing_off_completion_callback_surfaces_attempt_state_and_failure() {
         let next_attempt =

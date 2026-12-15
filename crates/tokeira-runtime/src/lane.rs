@@ -1651,7 +1651,6 @@ async fn run_activation_with_cache<K, R, P, C>(
             {
                 metric.record(&namespace, &new_state.workflow_type.0);
             }
-            let result = result.map(LaneOutcome::into_effects);
             // A commit refused for a limit that terminates the run: terminate the
             // run as stored in this activation, treat the terminate as the
             // committed command so every post-commit step runs for it, and answer
@@ -1671,18 +1670,25 @@ async fn run_activation_with_cache<K, R, P, C>(
                 Some(breach) => {
                     let terminate =
                         crate::run_growth::terminate_command(message.run_key, breach, clock.now());
-                    let terminated = handle_message_with_cache(
+                    let terminated = Box::pin(handle_message_with_replacement(
                         kernel,
                         repo,
                         shard_owner,
                         update_registry,
                         message.run_key,
                         terminate.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut None,
                         config.max_occ_retries,
                         cache,
                         &mut write_admission,
                         clock,
-                    )
+                    ))
                     .instrument(processing_span.clone())
                     .await;
                     if let Err(error) = &terminated {
@@ -1698,6 +1704,17 @@ async fn run_activation_with_cache<K, R, P, C>(
                 None => (result, committed_command),
             };
 
+            // Close clears pending operations in the kernel. Only the
+            // winning pre-commit image can tell us whether to visit the
+            // broker. For a growth breach this must be the termination's
+            // own image, which may have changed since the refused write.
+            let had_nexus = result.as_ref().is_ok_and(|outcome| {
+                outcome
+                    .effects
+                    .as_ref()
+                    .is_some_and(|effects| effects.had_nexus)
+            });
+            let result = result.map(LaneOutcome::into_effects);
             let stop_draining = result.is_err() || breach.is_some();
             let mut replacement_state = None;
             let reply = match result {
@@ -1924,7 +1941,12 @@ async fn run_activation_with_cache<K, R, P, C>(
                             // against a run that can no longer transition.
                             workflow_timeout_tracking.remove(message.run_key);
                             wft_timeout_tracking.remove(message.run_key);
-                            nexus_timeout_tracking.remove_all_for_run(message.run_key);
+                            if had_nexus {
+                                nexus_timeout_tracking.remove_all_for_run(message.run_key);
+                                if let Some(broker) = &nexus_timeout_tracking.broker {
+                                    broker.remove_run(message.run_key).await;
+                                }
+                            }
                             update_registry.drain_for_run(
                                 message.run_key,
                                 close_continues_into_successor(&history_events),
@@ -1968,12 +1990,23 @@ async fn run_activation_with_cache<K, R, P, C>(
                                     tokeira_kernel::NexusResolution::Completed { .. }
                                         | tokeira_kernel::NexusResolution::Failed { .. }
                                         | tokeira_kernel::NexusResolution::Canceled
+                                        | tokeira_kernel::NexusResolution::CanceledWithFailure { .. }
                                         | tokeira_kernel::NexusResolution::CompletionReceived { .. }
                                         | tokeira_kernel::NexusResolution::TimedOut { .. }
                                 )
                             {
                                 nexus_timeout_tracking
                                     .remove(message.run_key, &request.operation_id);
+                                // Completion or the operation timer can win before a
+                                // worker answers, even with no dispatch to publish.
+                                if let Some(broker) = &nexus_timeout_tracking.broker {
+                                    broker
+                                        .remove_operation(
+                                            message.run_key,
+                                            request.scheduled_event_id,
+                                        )
+                                        .await;
+                                }
                             }
                             // Retry authority lives in durable operation discovery. Keep
                             // timeout tracking aligned with the original deadline while
@@ -2203,6 +2236,7 @@ fn reconcile_held_updates(
 /// won the previous commit race, never replayed blindly. Returns the dispatch
 /// ops and history events from the *committed* transition so the caller can
 /// publish derived effects only after durability is established.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_message_with_cache<K, R, C>(
     kernel: &K,
@@ -2248,6 +2282,7 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_message_with_successor<K, R, C>(
     kernel: &K,
@@ -2333,6 +2368,7 @@ struct LaneOutcome {
 
 // The committed transition's effects, cloned before its commit takes it.
 struct CommitEffects {
+    had_nexus: bool,
     nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
     timer_due: Option<time::OffsetDateTime>,
     dispatch_ops: SmallVec<[DispatchOp; 4]>,
@@ -2421,8 +2457,10 @@ fn commit_effects(
     transition: &tokeira_kernel::Transition,
     command: &Command,
     nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
+    had_nexus: bool,
 ) -> Box<CommitEffects> {
     Box::new(CommitEffects {
+        had_nexus,
         nexus_metric,
         timer_due: crate::scanner::earliest_timer_write(&transition.timer_ops),
         dispatch_ops: transition.dispatch_ops.clone(),
@@ -2747,6 +2785,8 @@ where
         // while the override is on. Keep the image only then, so the usual
         // commit takes no extra state copy.
         let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
+        let had_nexus =
+            matches!(&loaded, LoadedRun::Existing(run) if !run.pending_nexus_operations.is_empty());
         let nexus_metric = runtime_metrics::NexusOperationMetric::for_attempt(&loaded, &command);
         let mut transition = match apply_attempt(
             kernel,
@@ -2804,7 +2844,7 @@ where
                 new_state: transition.next_state,
             }));
         }
-        let effects = commit_effects(&transition, &command, nexus_metric);
+        let effects = commit_effects(&transition, &command, nexus_metric, had_nexus);
 
         let successor_start = if replacement.is_none() && outbound.is_none() {
             boxed_successor_start(&transition, successor_plan, successor_now)?
@@ -3276,7 +3316,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::NexusOperationStarted { .. } => "NexusOperationStarted",
         HistoryEventKind::NexusOperationCompleted { .. } => "NexusOperationCompleted",
         HistoryEventKind::NexusOperationFailed { .. } => "NexusOperationFailed",
-        HistoryEventKind::NexusOperationCanceled { .. } => "NexusOperationCanceled",
+        HistoryEventKind::NexusOperationCanceled { .. }
+        | HistoryEventKind::NexusOperationCanceledWithFailure { .. } => "NexusOperationCanceled",
         HistoryEventKind::NexusOperationTimedOut { .. } => "NexusOperationTimedOut",
         HistoryEventKind::NexusOperationCancelRequested { .. } => "NexusOperationCancelRequested",
         HistoryEventKind::NexusOperationCancelRequestCompleted { .. } => {
@@ -5916,6 +5957,7 @@ mod tests {
                                 started: false,
                                 started_at: None,
                                 attempt: 1,
+                                last_attempt_complete_time: None,
                                 last_attempt_failure: None,
                                 next_attempt_at: None,
                                 operation_token: String::new(),

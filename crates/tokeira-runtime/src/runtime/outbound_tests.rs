@@ -25,7 +25,8 @@ proptest! {
                 service: "service".into(), operation: "operation".into(), input: Payloads::default(),
                 schedule_to_close_timeout: None, schedule_to_start_timeout: None, start_to_close_timeout: None,
                 scheduled_at, started: cancel, started_at: cancel.then_some(scheduled_at),
-                attempt: generation, last_attempt_failure: None, next_attempt_at: None,
+                attempt: generation, last_attempt_complete_time: None,
+ last_attempt_failure: None, next_attempt_at: None,
                 operation_token: if cancel { "handler-token".into() } else { String::new() },
                 cancellation: cancel.then_some(tokeira_kernel::NexusOperationCancellation {
                     requested_event_id: 14, requested_time: Some(scheduled_at),
@@ -40,7 +41,11 @@ proptest! {
             let row = tokeira_storage::derive_operations(&source, ShardId(0)).unwrap().into_iter()
                 .find(|row| row.incarnation.key.kind == kind).unwrap();
             let attempt = crate::outbound::driver::Attempt::capture(&runtime.shard_owner, ShardId(0)).unwrap();
-            let old = crate::NexusDeliveryAuthority::new(row.clone(), attempt.clone());
+            let expiring = crate::NexusDeliveryAuthority::new(row.clone(), attempt.clone(), scheduled_at, std::time::Duration::from_millis(1500));
+            prop_assert!(expiring.active());
+            tokio::time::advance(std::time::Duration::from_millis(500)).await;
+            prop_assert!(!expiring.active());
+            let old = crate::NexusDeliveryAuthority::new(row.clone(), attempt.clone(), scheduled_at, crate::NEXUS_REQUEST_TIMEOUT.unsigned_abs());
             {
                 let mut owner = runtime.shard_owner.write().unwrap();
                 let epoch = if same_epoch { attempt.acquisition.epoch } else { ShardEpoch(attempt.acquisition.epoch.0 + 1) };
@@ -52,7 +57,7 @@ proptest! {
             prop_assert!(!runtime.resolve_nexus_worker_result(old, outcome.clone()).await.unwrap());
             prop_assert_eq!(repo.load_run(source.run_key).await.unwrap(), LoadedRun::Existing(source.clone()));
             let replacement = crate::outbound::driver::Attempt::capture(&runtime.shard_owner, ShardId(0)).unwrap();
-            prop_assert!(runtime.resolve_nexus_worker_result(crate::NexusDeliveryAuthority::new(row, replacement), outcome).await.unwrap());
+            prop_assert!(runtime.resolve_nexus_worker_result(crate::NexusDeliveryAuthority::new(row, replacement, scheduled_at, crate::NEXUS_REQUEST_TIMEOUT.unsigned_abs()), outcome).await.unwrap());
             let LoadedRun::Existing(result) = repo.load_run(source.run_key).await.unwrap() else { panic!("run remains"); };
             if cancel {
                 prop_assert!(result.pending_nexus_operations.contains_key("operation"));

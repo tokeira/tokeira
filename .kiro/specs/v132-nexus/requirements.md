@@ -28,9 +28,9 @@ successors, `TestNexusStandaloneTestSuite`, `TestNexusWorkflowTestSuiteHSM`,
 `TestLinksTestSuite` (shared with `v132-lifecycle-fidelity`), and the leaf
 `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`.
 
-This spec adds no crate, no dependency and no migration. It adds one kernel command
-sentinel and one field on an existing history event kind; the design names both, says
-why each is pure, and states the stored-format change the event field brings.
+This spec adds no crate, dependency or migration. The kernel records admission
+refusals, callback attachments, attempt times and cancellation failures. The
+design states which records require a newer reader.
 
 ### Sibling work this spec depends on or defers to
 
@@ -401,8 +401,7 @@ sees the target's run and the link between the two workflows.
    `started` and `signal_link` (`:52-56`; `tests/signal_with_start_from_workflow_test.go:83-148
    @ v1.32.0`), and the handler link added to the operation SHALL name the target's
    signal event (`:46-50`).
-4. WHEN it fails with a non-retryable service error or the next attempt
-   reaches the schedule-to-close deadline,
+4. WHEN it fails with a non-retryable service error,
    THE caller's history SHALL record `NexusOperationFailed` with the failure
    `startOnHistoryService` builds from that error
    (`components/nexusoperations/executors.go:1112 @ v1.32.0`;
@@ -417,12 +416,12 @@ sees the target's run and the link between the two workflows.
    `SignalWithStartWorkflowExecution` with the same link gives it (`v132-lifecycle-fidelity` Requirements on
    signal links and request ids apply unchanged).
 7. WHEN the history client returns Canceled, Unknown, Unavailable, DeadlineExceeded,
-   ResourceExhausted, Aborted or Internal and a retry fits the deadline, THE
-   engine SHALL record the failed attempt, its server failure and the next
-   attempt time without emitting a terminal event. For example, a target whose owner
-   is unavailable returns Unavailable and retries with backoff subject to the
-   operation timeouts (`common/util.go:766-790` and
-   `components/nexusoperations/executors.go:530-575,1050-1061 @ v1.32.0`).
+   ResourceExhausted, Aborted or Internal, THE engine SHALL record the failed
+   attempt, its server failure and the next attempt time without a terminal
+   event. For example, Unavailable with a four-second interval can schedule
+   a retry 3.5 seconds later even if the operation will time out in three seconds
+   (`common/util.go:766-790`, `components/nexusoperations/executors.go:530-575,1050-1061`
+   and `components/nexusoperations/statemachine.go:276-288 @ v1.32.0`).
 8. WHEN a system operation carries an unparseable cron schedule, THE engine
    SHALL start without cron delay. A valid schedule delays the first task until
    the next occurrence (`chasm/lib/workflow/nexus_service.go:39-42`,
@@ -649,8 +648,11 @@ complete a pending operation even when its caller has been reset.
    frontend SHALL preserve the cause in the Nexus operation failure. For example,
    an operation error with message `test operation failed` gives the caller that
    message and the accepted operation token. IF the failure is malformed, THEN
-   THE frontend SHALL return HTTP 400 without resolving the operation
+   THE frontend SHALL return HTTP 400 without resolving the operation.
+   WHEN a canceled completion supplies a failure, THE caller SHALL receive
+   the cancellation message, stack and cause inside the operation failure
    (`common/nexus/nexusrpc/completion.go:256-291`, `common/nexus/failure.go:192-287`,
+   `components/nexusoperations/completion.go:55-114` and
    `components/nexusoperations/executors.go:944-960 @ v1.32.0`).
 5. THE server SHALL accept the optional TOML field
    `policy.nexus_completion.callback_url_template` with no default URL. Omission
@@ -798,3 +800,160 @@ on any node so that placement does not change the answer.
     another invocation with no recorded failure, just like a failed save
     (`components/nexusoperations/executors.go:339-345` and
     `chasm/lib/nexusoperation/operation_tasks.go:61-68,199-212 @ v1.32.0`).
+
+### Requirement 14: Nexus operation timeouts and attempt failures
+
+As a workflow author, I want the timeouts in history to govern each attempt so
+that retries cannot give a handler more time than the operation has left.
+
+#### Acceptance Criteria
+
+1. WHEN scheduling passes endpoint, name, duration, input, header and pending-count
+   checks, THE engine SHALL use a positive effective run timeout for an absent,
+   zero or longer schedule-to-close. A positive execution timeout fills a missing
+   or zero run timeout and caps a longer one. For example, an execution timeout
+   of ten seconds alone gives an unbounded operation ten seconds. A negative
+   duration or mismatched signs fail the task before this step
+   (`service/history/api/create_workflow_util.go:333-338,363-374`,
+   `components/nexusoperations/workflow/commands.go:53-205` and
+   `common/primitives/timestamp/duration.go:67-87 @ v1.32.0`).
+2. WHERE schedule-to-close is positive, THE engine SHALL cap each longer
+   schedule-to-start and start-to-close at that duration. For example, a four-second
+   close turns five seconds into four and leaves zero unchanged
+   (`components/nexusoperations/workflow/commands.go:206-218` and
+   `chasm/lib/workflow/nexus_commands.go:186-224 @ v1.32.0`).
+3. WHEN scheduling, THE engine SHALL use the same three values in history, pending
+   state, timers and dispatch. WHEN replaying, THE engine SHALL keep the recorded
+   values even when they exceed the run timeout
+   (`components/nexusoperations/statemachine.go:46-62,140-169 @ v1.32.0`).
+4. WHEN starting an operation, THE caller SHALL cap ten seconds by the time
+   left since scheduling under a positive schedule-to-start, otherwise a positive
+   schedule-to-close. For example, three seconds spent waiting for a five-second
+   start leave two seconds for the call
+   (`components/nexusoperations/executors.go:220-230,382-385 @ v1.32.0`).
+5. WHEN starting an HTTP or worker operation, THE caller SHALL forward the
+   scheduled headers and fill a missing or empty `Operation-Timeout` with the
+   smaller of positive start-to-close and remaining positive schedule-to-close
+   in whole milliseconds, using the sole limit if only one applies. With
+   neither limit, only a missing key is omitted and an empty value goes
+   through empty. A nonempty value such as `3s` always wins
+   (`components/nexusoperations/executors.go:231-259,387-393`,
+   `common/nexus/nexusrpc/api.go:122-126` and `common/nexus/util.go:14-16 @ v1.32.0`).
+6. WHEN canceling an HTTP or worker operation, THE caller SHALL cap ten seconds
+   by both remaining start-to-close since start and remaining schedule-to-close
+   since scheduling where positive limits exist. THE caller SHALL forward all
+   scheduled headers without creating an operation timeout header
+   (`components/nexusoperations/executors.go:715-726,773,836-851` and
+   `common/nexus/nexusrpc/handle.go:30-34 @ v1.32.0`).
+7. IF less than 1.5 seconds remain for a call, THEN THE caller SHALL skip
+   dispatch, log at debug and record the outbound outcome `operation-timeout`.
+   Exactly 1.5 seconds permits the call, including on worker and system targets
+   (`components/nexusoperations/config.go:15-26`,
+   `components/nexusoperations/executors.go:271-278,318-337,734-737,784-792,962-968,998-1006 @ v1.32.0`).
+8. WHEN a start falls below that minimum, THE engine SHALL time out the operation
+   and report the selected timeout type on the committed timeout counter
+   (`components/nexusoperations/executors.go:502-510,555-557,646-669 @ v1.32.0`).
+9. WHEN a cancel falls below that minimum, THE engine SHALL fail only the
+   cancellation with a non-retryable `CallError`. A positive schedule-to-close
+   names the timeout even when start-to-close leaves less time
+   (`components/nexusoperations/executors.go:45-47,718-725,858-889,1081-1089 @ v1.32.0`).
+10. WHEN scheduling an operation, THE engine SHALL record the caller's
+    `nexus_header` on `NexusOperationScheduledEventAttributes` with lowercase
+    keys and unchanged values. For example, `X-Tenant: Acme` becomes
+    `x-tenant: Acme` (`components/nexusoperations/workflow/commands.go:162-167,231`
+    and `chasm/lib/workflow/nexus_commands.go:157-162,224 @ v1.32.0`).
+11. WHEN an HTTP request reaches its deadline, THE engine SHALL record
+    `request-timeout` and a retryable `CallError` for that attempt. Start
+    reports `request timed out`. For example, a cancel reports
+    `Post "https://h/svc/op/cancel": context deadline exceeded`
+    (`components/nexusoperations/executors.go:50,558-576,861-865,890-895,975-977,1007-1009,1081-1089 @ v1.32.0`
+    and `net/http/client.go:622-638` and `net/url/url.go:40` in Go 1.26.8).
+12. IF an admitted header is invalid for HTTP, THEN THE engine SHALL record
+    a retryable request failure without sending the request or exposing the
+    value. For example, a newline in `x-tenant` on cancellation produces
+    `Post "https://example.org/svc/op/cancel": net/http: invalid header field value for "X-Tenant"`
+    (`components/nexusoperations/workflow/commands.go:162-181`,
+    `components/nexusoperations/executors.go:558-576,861-865 @ v1.32.0` and
+    `net/http/transport.go:573-585,607-610`, `net/http/client.go:622-638,729-739`
+    and `net/url/url.go:40` in Go 1.26.8).
+13. WHEN a worker polls, THE engine SHALL return eligible caller headers,
+    the remaining request timeout under both `request-timeout` and
+    `Request-Timeout`, and a parseable operation timeout reduced by queue
+    time in whole milliseconds. For example, half a second in matching
+    turns `3s` into `2500ms`. An unparseable value passes through unchanged
+    (`service/frontend/nexus_handler.go:254-265,418-429,642-658`,
+    `service/matching/task_queue_partition_manager.go:1099-1113` and
+    `service/matching/matching_engine.go:2781-2790 @ v1.32.0`).
+14. WHEN an HTTP or worker call can start, THE caller SHALL check the budget
+    again after loading the scheduled event and compute all outgoing timeouts
+    from the time left. For example, a 501 ms read from a two-second budget
+    leaves too little time to send the request
+    (`components/nexusoperations/executors.go:220-247,382-393,715-736,844-851 @ v1.32.0`).
+15. WHEN issuing a request, THE caller SHALL set `user-agent` to
+    `temporalio/server`, add the request id and scheduled event link on start
+    or the operation token on cancel, and apply the scheduled headers.
+    Start SHALL set `temporal-nexus-failure-support` to `true` even when the
+    caller supplied `false`. THE frontend SHALL remove the internal headers
+    and separate content and callback headers on start
+    (`common/nexus/nexusrpc/client.go:37,276-284`, `common/nexus/nexusrpc/handle.go:25-34`,
+    `components/nexusoperations/executors.go:248-266,773`,
+    `common/nexus/nexusrpc/server.go:206-211,247-250` and
+    `common/dynamicconfig/constants.go:1061-1071 @ v1.32.0`).
+16. WHEN matching expires before a worker answers a start or cancel, THE
+    engine SHALL record a retryable handler failure with type `UPSTREAM_TIMEOUT`,
+    message `upstream timeout` and outcome `handler-error:UPSTREAM_TIMEOUT`.
+    THE engine SHALL use the buffered deadline for the failure and backoff.
+    For example, a first request with a ten-second budget expires after nine
+    seconds. Describe shows completion at nine seconds and the next attempt
+    at or after 9.8 seconds and before ten seconds even if discovery runs late
+    (`service/matching/matching_engine.go:2663-2665,2713-2717`,
+    `service/frontend/nexus_handler.go:483-486,702-705`,
+    `components/nexusoperations/statemachine.go:91-95,276-288,537-541,626-638` and
+    `service/history/api/describeworkflow/api.go:761-764,801-804 @ v1.32.0`).
+17. WHEN a handler returns a retryable error or an unexpected response, THE
+    engine SHALL record the direct failure and schedule backoff on start or
+    cancel even when the operation timer can fire first. For example, a 503
+    backs off with `UNAVAILABLE`, and a 201 with an empty token backs off with
+    `CallError`. A non-retryable handler error ends only the request it
+    rejects. An oversized result or operation token fails the start
+    (`common/nexus/nexusrpc/client.go:291-345,425-462` and
+    `components/nexusoperations/executors.go:308-315,529-576,858-895,962-1021,1050-1089 @ v1.32.0`).
+18. WHEN the operation resolves or its run closes, THE broker SHALL withdraw
+    queued offers and accept a polled task's first reply before its deadline.
+    For example, when an async callback completes first, the worker's start
+    reply succeeds without another transition. WHEN a reply arrives at or
+    after expiry, THE broker SHALL refuse it with `Nexus task not found or already expired`.
+    IF cleanup misses a route, THEN THE broker SHALL reclaim it on the first
+    full scan at least one maximum request interval past expiry
+    (`service/matching/matching_engine.go:2669-2671,2693-2718,2803-2820` and
+    `tests/nexus_workflow_test.go:1457-1474 @ v1.32.0`).
+19. WHEN reporting a POST send failure other than a start deadline,
+    THE caller SHALL include the quoted URL and the cause with any URL
+    password masked. For example, a refused request reports
+    `Post "http://user:***@127.0.0.1:8181/svc/op": dial tcp 127.0.0.1:8181: connect: connection refused`
+    (`components/nexusoperations/executors.go:1081-1089 @ v1.32.0` and
+    `net/http/client.go:622-638,1047-1054`, `net/url/url.go:40` in Go 1.26.8).
+20. WHEN a synchronous start returns a failed `nexus.OperationError`, THE
+    engine SHALL record the handler message in a non-retryable application
+    failure of type `OperationError`, unless the wrapper identifies its cause
+    as the original failure. For example, a wrapper marked `unwrap-error: true`
+    with a cause reports that cause directly inside the operation failure
+    (`components/nexusoperations/completion.go:55-82` and
+    `common/nexus/failure.go:192-230 @ v1.32.0`).
+21. WHEN a Nexus failure identifies `temporal.api.failure.v1.Failure`, THE
+    engine SHALL decode its proto JSON details and restore the message, stack
+    and nested causes. For example, a handler error wrapping `MyError` retains
+    that application type and its encoded attributes
+    (`common/nexus/failure.go:109-183,192-207,251-259,280-287 @ v1.32.0`).
+22. WHEN a start returns a synchronous cancellation, THE engine SHALL record
+    the handler failure on `NexusOperationCanceled`. For example, an older
+    handler's application error becomes a cancellation with the same message,
+    stack and cause (`components/nexusoperations/completion.go:55-114 @ v1.32.0`).
+23. WHEN a start or cancellation backs off, THE runtime SHALL choose a delay
+    of at least 80 percent and less than 100 percent of the capped interval.
+    WHEN the operation is pending, Describe SHALL report the last start attempt's
+    stored completion time across backoff, rescheduling and async acceptance.
+    IF the record lacks that time, THEN Describe SHALL omit the field
+    (`common/backoff/retrypolicy.go:141-184`,
+    `components/nexusoperations/statemachine.go:91-95,259-288,364-375,626-638` and
+    `service/history/api/describeworkflow/api.go:759-765,798-805 @ v1.32.0`).

@@ -1847,6 +1847,14 @@ impl NexusFailure {
     }
 }
 
+/// Worker dispatch bypasses the HTTP hop. Decode the same Nexus chain
+/// the frontend would forward (service/frontend/nexus_handler.go:510-526 @ v1.32.0).
+pub(crate) fn worker_failure(
+    failure: &nexus_v1::Failure,
+) -> Result<failure_proto::Failure, String> {
+    proto_nexus_failure(failure).into_temporal()
+}
+
 fn proto_nexus_failure(failure: &nexus_v1::Failure) -> NexusFailure {
     NexusFailure {
         message: failure.message.clone(),

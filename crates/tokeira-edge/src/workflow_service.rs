@@ -36,12 +36,9 @@ use tokeira_kernel::{
     WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_proto::{
-    conversions::{ProtoConversionError, common::failure_to_payload},
+    conversions::ProtoConversionError,
     enums::TaskQueueType,
-    public::temporal::api::{
-        failure::v1 as failure_proto,
-        rules::v1::{WorkflowRule, WorkflowRuleSpec},
-    },
+    public::temporal::api::rules::v1::{WorkflowRule, WorkflowRuleSpec},
 };
 use tokeira_runtime::{
     ActivityTokenResolutionError, AdmittedUpdateRequest, BatchActivityOptionsPatch, BatchError,
@@ -59,8 +56,8 @@ use tokeira_runtime::{
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
     ValidateComputeConfig, VersionMetadataView, VersionView, WorkerRegistrationKey, WorkerRegistry,
     WorkerVersionMetadata, WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound,
-    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, nexus_operation_next_attempt_at,
-    schedule_backfill_times, schedule_workflow_id, scheduled_workflow_search_attributes,
+    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, schedule_backfill_times,
+    schedule_workflow_id, scheduled_workflow_search_attributes,
 };
 use tokeira_storage::{
     AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
@@ -579,38 +576,6 @@ pub(crate) fn option_field_exact_selected(update_mask: &[String], field: &str) -
             || path == &format!("activity_options.{field}")
             || path == &format!("activityOptions.{camel}")
     })
-}
-
-/// Classify a worker-reported Nexus cancellation failure using the same runtime
-/// policy and schedule-to-close cap as External-endpoint delivery. The edge sees
-/// the worker's public `Failure`; the kernel receives only the durable outcome and
-/// a precomputed deadline.
-fn worker_cancellation_failure_outcome(
-    pending: &PendingNexusOperation,
-    failure: failure_proto::Failure,
-    retryable: bool,
-    now: OffsetDateTime,
-) -> NexusCancellationAttemptOutcome {
-    let failure = failure_to_payload(&failure);
-    let failed_attempts = pending
-        .cancellation
-        .as_ref()
-        .map(|cancellation| cancellation.attempt)
-        .unwrap_or_default();
-    if retryable
-        && let Some(next_attempt_at) = nexus_operation_next_attempt_at(
-            failed_attempts,
-            pending.scheduled_at,
-            pending.schedule_to_close_timeout,
-            now,
-        )
-    {
-        return NexusCancellationAttemptOutcome::RetryableFailure {
-            failure,
-            next_attempt_at,
-        };
-    }
-    NexusCancellationAttemptOutcome::NonRetryableFailure { failure }
 }
 
 /// A shared poll serves exactly one activity kind after its start has completed.
@@ -1580,7 +1545,7 @@ pub struct WorkflowService {
     workflow_pause_gate: Option<bool>,
 }
 
-pub(crate) const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
+pub(crate) use tokeira_runtime::MAX_NEXUS_OPERATION_TOKEN_LENGTH;
 
 /// One node's admission of the original wire bytes. Routing may borrow it,
 /// but only local handling or forwarding can consume it. In particular, a
@@ -3234,6 +3199,7 @@ impl WorkflowService {
                         Ok(Some(crate::translate::nexus::PollNexusTaskQueueResponse {
                             task_token,
                             request: task.request,
+                            header: task.header,
                             poller_scaling_decision,
                         }))
                     }
@@ -3390,23 +3356,25 @@ impl WorkflowService {
                     return Ok(());
                 }
 
-                // Load the pending op so an operation-unsuccessful response can be wrapped
-                // in NexusOperationFailureInfo (endpoint/service/operation), exactly as the
-                // worker handler-error path does. A missing/raced pending op leaves them
-                // empty — the inner cause chain the SDK decodes is still intact.
-                let op_ctx = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
-                    LoadedRun::Existing(state) => state
-                        .pending_nexus_operations
-                        .get(&operation_id)
+                // Matching has already accepted this reply. If a callback
+                // won, the worker still succeeds and there is nothing left to
+                // resolve (service/matching/matching_engine.go:2803-2813 and
+                // tests/nexus_workflow_test.go:1457-1474 @ v1.32.0).
+                let pending = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
+                    LoadedRun::Existing(state) => state.pending_nexus_operations.get(&operation_id)
+                        .filter(|op| op.scheduled_event_id == scheduled_event_id)
                         .map(|op| crate::translate::nexus::NexusOperationContext {
                             endpoint: op.endpoint.clone(),
                             service: op.service.clone(),
                             operation: op.operation.clone(),
                             scheduled_event_id,
-                        })
-                        .unwrap_or_default(),
-                    LoadedRun::Absent => Default::default(),
+                        }),
+                    LoadedRun::Absent => None,
                 };
+                if authority.is_some() && pending.is_none() {
+                    return Ok(());
+                }
+                let op_ctx = pending.unwrap_or_default();
                 let resolution = match crate::translate::nexus::proto_response_to_resolution(
                     response, &op_ctx,
                 ) {
@@ -3555,10 +3523,9 @@ impl WorkflowService {
                         ..
                     } => (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority),
                 };
-                // A failed worker response is the terminal result of an outbound
-                // StartOperation (a worker-reported handler error); capture its
-                // `nexus_outbound_requests` outcome before the failure is consumed into the
-                // resolution below.
+                // Both wire formats name a handler failure. A retryable one
+                // leaves the operation pending (service/frontend/nexus_handler.go:461-481,679-700
+                // and components/nexusoperations/executors.go:543-576,861-895 @ v1.32.0).
                 let outbound_tags = crate::translate::nexus::nexus_failed_outbound_tags(
                     req.failure.as_ref(),
                     req.error.as_ref(),
@@ -3593,11 +3560,12 @@ impl WorkflowService {
                                     "request must contain error or failure".to_string(),
                                 )
                             })?,
-                        )
+                        ).map_err(EdgeError::BadRequest)?
                     };
                     let retryable =
                         crate::translate::nexus::nexus_handler_failure_retryable(&failure);
-                    let outcome = worker_cancellation_failure_outcome(
+                    let outcome = tokeira_runtime::publisher::cancellation_failure_outcome(
+                        self.identities().as_ref(),
                         &pending,
                         failure,
                         retryable,
@@ -3632,16 +3600,15 @@ impl WorkflowService {
                     }
                     return Ok(());
                 }
-                // Prefer the v1.62 structured `failure` (field 5) modern SDKs send;
-                // fall back to the deprecated `error` (field 4). v1.31.0 requires
-                // one of them, and a `failure` must carry a NexusHandlerFailureInfo
-                // (`workflow_handler.go:6096 @ v1.31.0`).
-                let resolution = if let Some(failure) = req.failure {
-                    // Load the pending op once: it supplies both the NexusOperationFailureInfo
-                    // wrap context (endpoint/service/operation) for a terminal failure AND the
-                    // backoff inputs (attempt/scheduled_at/schedule-to-close) for a retryable
-                    // one. A missing pending op (already resolved/raced) forces a terminal
-                    // resolution — there is nothing to back off.
+                let failure = match req.failure {
+                    Some(failure) => failure,
+                    None => crate::translate::nexus::legacy_handler_error_to_failure(req.error.ok_or_else(|| {
+                        EdgeError::BadRequest(
+                            "request Failure must contain error or failure with NexusHandlerFailureInfo".to_string(),
+                        )
+                    })?).map_err(EdgeError::BadRequest)?,
+                };
+                let resolution = {
                     let pending = match self
                         .repo
                         .load_run(run_key)
@@ -3653,26 +3620,19 @@ impl WorkflowService {
                         }
                         LoadedRun::Absent => None,
                     };
-                    // v1.31.0 (`components/nexusoperations/executors.go:499-532`): a *retryable*
-                    // handler error backs the operation off (BACKING_OFF) — it stays pending
-                    // with the failure on LastAttemptFailure — while a non-retryable one (or a
-                    // retry past schedule-to-close) fails the operation terminally.
-                    let next_attempt_at = if crate::translate::nexus::nexus_handler_failure_retryable(
-                        &failure,
-                    ) {
-                        pending.as_ref().and_then(|op| {
-                            tokeira_runtime::nexus::nexus_operation_next_attempt_at(
-                                op.attempt,
-                                op.scheduled_at,
-                                op.schedule_to_close_timeout,
-                                self.clock().now(),
-                            )
-                        })
-                    } else {
-                        None
-                    };
+                    if authority.is_some() && pending.as_ref().is_none_or(|op| op.scheduled_event_id != scheduled_event_id) {
+                        return Ok(());
+                    }
+                    // The timer can beat a scheduled retry without turning a
+                    // retryable handler error into a terminal failure
+                    // (components/nexusoperations/statemachine.go:276-288 @ v1.32.0).
+                    let completed_at = self.clock().now();
+                    let next_attempt_at = pending.as_ref()
+                        .filter(|_| crate::translate::nexus::nexus_handler_failure_retryable(&failure))
+                        .map(|op| tokeira_runtime::nexus_backoff_at(self.identities().as_ref(), op.attempt, completed_at));
                     match next_attempt_at {
                         Some(next_attempt_at) => NexusResolution::AttemptFailed {
+                            completed_at,
                             // LastAttemptFailure is the handler's own failure (the Describe
                             // surface), NOT the terminal NexusOperationFailureInfo wrapper.
                             failure: tokeira_proto::conversions::common::failure_to_payload(
@@ -3693,15 +3653,6 @@ impl WorkflowService {
                             )
                         }
                     }
-                } else {
-                    let error = req.error.ok_or_else(|| {
-                        EdgeError::BadRequest(
-                            "request Failure must contain error or failure with NexusHandlerFailureInfo"
-                                .to_string(),
-                        )
-                    })?;
-                    crate::translate::nexus::proto_handler_error_to_resolution(error)
-                        .map_err(|error| EdgeError::BadRequest(error.to_string()))?
                 };
                 tokeira_runtime::metrics::record_nexus_outbound_request(
                     &req.namespace,

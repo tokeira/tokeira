@@ -78,27 +78,27 @@ flowchart LR
 
 ### Where the design touches §2, §3 and storage
 
-- **Kernel purity (§2).** The kernel gains one command variant carrying a refusal
-  reason, one field on an event kind and a map of held update callbacks. The
-  endpoint registry and the SWS gate are read only by the edge and the runtime.
-- **History is authority (§3).** Every new outcome is a kernel transition: the
-  workflow-task failure, the caller's `NexusOperationCompleted` or `NexusOperationFailed`,
-  the target's signal-with-start, and each update-callback attachment event. Metrics
-  are derived.
-- **Storage.** No table, column or migration changes, but the stored format does,
-  under the umbrella's shared rule (`.kiro/specs/temporal-v1.32-compatibility/design.md`
-  § Stored history across the delta specs). This spec adds an event kind, so it follows
-  that rule's first point: `HistoryEventKind::WorkflowUpdateCallbacksAttached` is
-  appended as the last variant. Postcard writes a variant's index
-  (`crates/tokeira-storage/src/codec.rs:1-11`), so every stored batch reads unchanged
-  and the history-batch envelope version does not move. The existing
-  `WorkflowExecutionOptionsUpdated` variant keeps its layout. The held callbacks are
-  not part of `WorkflowState`'s positional layout: they go in a new state-extension
-  section (`codec.rs:13-27`), which a release that does not know the tag skips.
-- **Rollback.** An older release cannot read a run holding an update callback
-  attachment event, either in a history batch or buffered in the state during a
-  workflow task. Postcard rejects the unknown variant. A run with only held
-  callbacks is readable, but an older writer drops those requests on rewrite.
+- **Kernel purity (§2).** The kernel receives the refusal, callback inputs,
+  failure, observed time and selected retry time. Only the runtime draws jitter.
+- **History is authority (§3).** The lane commits the workflow-task failure,
+  the caller's operation events, the target's signal-with-start and each update
+  callback attachment under the run fence. Attempt failures update the pending
+  state under that same fence without a history event.
+- **Storage.** No table, column or migration changes. The rules in
+  `.kiro/specs/temporal-v1.32-compatibility/design.md` under Stored history
+  across the delta specs apply. `WorkflowUpdateCallbacksAttached` has its
+  own appended discriminant. The held callbacks occupy optional state
+  extension section 10. The cancellation failure and start attempt time
+  use the conditional formats described under Data Models.
+- **Rollback.** A reader without the update callback attachment variant
+  rejects that event in history or buffered state. An older writer can
+  read a run with only held callbacks and drops them on rewrite.
+  A node without the Nexus attempt extension refuses TKW5 state or a
+  version 9 snapshot before decoding the positional data. A node without
+  TKH3 refuses a history batch containing a cancellation failure. A node
+  that understands TKH3 but lacks the cancellation discriminant rejects
+  the unknown variant, including in buffered state. These limits apply
+  both during a rolling upgrade and after going back.
 
 ## Components and Interfaces
 
@@ -339,9 +339,10 @@ The caller first checks the request timeout as described in Requirement 13.
 5. A retryable error returned by the history client records `AttemptFailed` with the server failure,
    incremented attempt count and next time from the operation retry policy.
    Canceled, Unknown, Unavailable, DeadlineExceeded, ResourceExhausted, Aborted
-   and Internal retry. Other codes and retries at or past schedule-to-close
-   produce a terminal failure (`common/util.go:766-790` and
-   `components/nexusoperations/executors.go:530-575,1050-1061 @ v1.32.0`).
+   and Internal retry. A retry can fall after schedule-to-close because the
+   operation timer runs independently. Other codes produce a terminal failure
+   (`common/util.go:766-790`, `components/nexusoperations/executors.go:530-575,1050-1061`
+   and `components/nexusoperations/statemachine.go:276-288 @ v1.32.0`).
    For example, disabling the operation after admission gives
    the non-retryable server failure `Unimplemented: SignalWithStart operation is disabled`
    (`components/nexusoperations/executors.go:1026-1028,1050-1060 @ v1.32.0`).
@@ -428,9 +429,10 @@ The source sets the same deadline for local execution, peer delivery and
 its own wait. Both executors start with ten seconds, subtract elapsed time
 from a positive schedule-to-start timeout or otherwise a positive
 schedule-to-close timeout, and take the smaller duration. Schedule-to-start
-is capped by schedule-to-close, which is itself capped by a positive run
-timeout. The caller applies those bounds to its invocation copy so they
-also hold for untrimmed stored durations
+is capped by schedule-to-close. A positive run timeout supplies an absent
+or zero schedule-to-close and caps a longer one. The kernel applies both
+bounds when scheduling. A retry or
+replay uses the durations recorded on that event
 (`components/nexusoperations/workflow/commands.go:193-218` and
 `chasm/lib/workflow/nexus_commands.go:186-211 @ v1.32.0`).
 A budget below 1.5 seconds records
@@ -625,16 +627,269 @@ flush updates only the outer request id, so the nested id remains marked
 buffered on the running execution (`service/history/historybuilder/event_store.go:97-105,297-359,441-445`
 and `service/history/workflow/mutable_state_impl.go:5912-5917,8632-8635 @ v1.32.0`).
 
+### Operation timeouts and attempt failures (Requirement 14)
+
+The scheduled event sets all three operation deadlines. For example, a run timeout
+of eight seconds and a command with no schedule-to-close and a twelve-second
+schedule-to-start give both fields eight seconds. The kernel bounds the durations
+once after validation and before emitting the event. It uses the smaller
+positive duration present on the run, taking the sole positive value when
+only one is present. For example, a stored run timeout of eight seconds
+and an execution timeout of six seconds give a six-second bound regardless
+of time spent in the run
+(`service/history/api/create_workflow_util.go:333-338,363-374 @ v1.32.0`).
+The stock
+`MaxOperationScheduleToCloseTimeout` is zero, so no additional cap applies
+(`components/nexusoperations/workflow/commands.go:130-234`,
+`components/nexusoperations/config.go:106-112 @ v1.32.0`).
+
+| Field | Scheduling and replay | Request use |
+|---|---|---|
+| Schedule-to-close | Default and cap by positive run timeout | Remaining since the scheduled event bounds the operation header and cancel, and bounds start without a positive schedule-to-start |
+| Schedule-to-start | Cap by positive schedule-to-close | Remaining since the scheduled event takes precedence for start |
+| Start-to-close | Cap by positive schedule-to-close | Full duration bounds the start header. Remaining since the started event bounds cancel |
+| Nexus headers | Record lowercase keys and original values on the scheduled event | Forward all headers on start and cancel. Only start fills a missing or empty Operation-Timeout when a limit applies |
+
+The pending projection, dispatch and timers use the event values. Replay copies
+them verbatim. The publisher checks the budget before reading headers.
+A start or cancel that passes this check reads the scheduled event once
+and checks the budget again. A slow read can shorten the request and the
+operation header or leave too little time for a call. Repeated discovery
+while a worker request is outstanding skips the read, including when
+recording its expiry. Losing the broker or failing before a request is
+recorded can require a fresh read of the same event. This keeps headers
+out of stored pending state and computed values out of later requests.
+A read error leaves the attempt pending. With no applicable duration,
+a missing key stays absent and an empty caller value stays empty.
+The wire name is `operation-timeout` (`nexus/api.go:37` in Nexus SDK Go v0.6.0,
+`common/nexus/nexusrpc/api.go:122-135` and
+`components/nexusoperations/executors.go:231-247,382-393,836-851 @ v1.32.0`).
+For example, a six-second start-to-close with four seconds left to close
+sends `4000ms`, even if the request itself has only two seconds left.
+
+HTTP, worker and system starts share the ten-second request bound and 1.5-second
+minimum. On HTTP the request deadline also sets `Request-Timeout`. Below
+the minimum the publisher logs at debug and records `operation-timeout` without
+dispatch (`components/nexusoperations/executors.go:271-278,318-337,784-792 @ v1.32.0`).
+A start resolves through the fenced timeout transition so the caller counter
+uses the committed type. A cancel records `NexusOperationCancelRequestFailed`
+and the operation remains eligible for completion or its own timeout. The
+second cancel check sets the type to ScheduleToClose whenever that limit
+is positive, independently of which check shortened the call. This follows
+the stock workflow executor. The optional CHASM executor changes the type
+only when the second cap shortens the call
+(`components/nexusoperations/executors.go:220-230,271-276,502-510,555-557,715-737,858-889,962-968,998-1006`,
+`chasm/lib/workflow/nexus_commands.go:38-45`,
+`chasm/lib/nexusoperation/config.go:38-47,60-65` and
+`chasm/lib/nexusoperation/cancellation_tasks.go:124-138 @ v1.32.0`).
+
+HTTP and worker calls share the same headers. Both methods set
+`user-agent: temporalio/server`. Start adds `nexus-request-id` and
+`nexus-link` with the caller's scheduled event. Cancel adds
+`nexus-operation-token`. Scheduled headers replace these defaults.
+The executor sets `temporal-nexus-failure-support: true` on start.
+For example, a caller's user agent reaches both methods but the internal
+failure header never reaches a worker
+(`components/nexusoperations/executors.go:248-266,394-404,773`,
+`common/nexus/link_converter.go:142-163,234-241`,
+`common/nexus/nexusrpc/client.go:37,276-284`,
+`common/nexus/nexusrpc/handle.go:25-34` and
+`chasm/lib/nexusoperation/config.go:229-233 @ v1.32.0`).
+
+An expired HTTP request fails one attempt. Both methods record
+`request-timeout` and back off with a retryable `CallError`. Start substitutes
+`request timed out` and cancel keeps the transport error. The operation
+timer can still win during backoff. Command validation checks disallowed
+keys and header size. Invalid HTTP syntax fails the attempt at dispatch,
+with the POST URL and the canonical field name, without disclosing the value.
+For local worker dispatch the URL uses the configured frontend listener
+and endpoint id, including the system callback on start
+(`chasm/lib/nexusoperation/fx.go:155-157`, `common/nexus/routes.go:18-22`,
+`components/nexusoperations/workflow/commands.go:162-181`,
+`components/nexusoperations/executors.go:50,558-576,861-865,890-895,975-977,1007-1009,1081-1089`,
+`components/nexusoperations/statemachine.go:276-288,626-635 @ v1.32.0` and
+`net/http/transport.go:573-585,607-610`, `net/http/client.go:622-638,729-739`,
+`net/textproto/reader.go:653-671` and `net/url/url.go:40` in Go 1.26.8).
+
+A POST send error identifies the destination and cause. For example, cancellation
+can report `Post "https://user:***@h/svc/op/cancel": context deadline exceeded`.
+Only the URL formatter renders the destination. It masks the password
+before quoting the URL and excludes the HTTP library's copy from the cause
+(`net/http/client.go:622-638,1047-1054`, `net/url/url.go:40` and
+`context/context.go:175` in Go 1.26.8).
+Once response headers arrive, a body read failure keeps the underlying
+cause without the POST prefix. For example, a cancellation can report
+`unexpected EOF` (`common/nexus/nexusrpc/client.go:323-327,404-412`
+and `common/nexus/nexusrpc/handle.go:34-43 @ v1.32.0`).
+
+**Decision on transport diagnostics.** Use Go's cause text for deadlines,
+refused connections, unknown hosts, certificate trust failures, handshake
+failures and resets. Use the endpoint host and port when the resolved peer
+is unavailable. Omit the local address and DNS server when unavailable.
+For example, a reset can read `read tcp h:443: read: connection reset by peer`.
+The HTTP client does not expose all of Go's socket or resolver details.
+Looking up the host again could report a different peer. Keep the underlying
+diagnostic for other causes, including certificate details specific to the
+TLS library, so the operator can diagnose the failure
+(`net/net.go:198,501-523,649,717-727`, `net/dial.go:541,806`,
+`crypto/tls/common.go:1817`, `crypto/x509/verify.go:157` in Go 1.26.8).
+
+The failure determines whether the caller retries. For example, a 503
+records the handler failure directly on the attempt. A 400 without a retry
+override ends the start and wraps the cause in the operation failure.
+Cancel stores the direct failure in either case.
+
+| Answer | Outcome | Effect |
+|---|---|---|
+| Retryable handler error | `handler-error:<type>` | Record the handler type, message, retry override and cause, then back off |
+| Non-retryable handler error | `handler-error:<type>` | Fail the operation on start or only the cancellation on cancel |
+| Unexpected response, including an empty token or malformed link | `unknown-error` | Back off with a retryable `CallError` |
+| Oversized response | `unknown-error` | Fail a start with a non-retryable `CallError`. Cancel backs off |
+| Oversized start token | `invalid-operation-token` | Fail the operation with a non-retryable `CallError` |
+| Unsuccessful operation | `operation-unsuccessful:<state>` | Resolve the operation as failed or canceled |
+
+A typed synchronous failure preserves the handler's message, stack and
+cause. A failed `nexus.OperationError` becomes a non-retryable application
+failure of type `OperationError`. A marked wrapper with a cause and an older
+424 response carrying only a state header both expose the underlying
+failure. For example, a message-only legacy body retains just its message
+(`common/nexus/nexusrpc/client.go:346-374`, `common/nexus/nexusrpc/api.go:289-296`,
+`components/nexusoperations/completion.go:55-82` and
+`common/nexus/failure.go:192-230,261-287 @ v1.32.0`).
+
+A handler's explicit retry override takes precedence. Without one,
+`BAD_REQUEST`, `UNAUTHENTICATED`, `UNAUTHORIZED`, `NOT_FOUND`,
+`NOT_IMPLEMENTED` and `CONFLICT` are terminal. Other types are retryable.
+A missing endpoint gives `NOT_FOUND` with message `endpoint not registered`,
+no cause and no override (`components/nexusoperations/executors.go:178-188,698-709`,
+`common/nexus/nexusrpc/failure_converter.go:67-96,202-212 @ v1.32.0` and
+`nexus/errors.go:240-279` in Nexus SDK Go v0.6.0).
+
+A Temporal handler sends `temporal.api.failure.v1.Failure` details as
+proto JSON. For example, the cause of a marked wrapper can be an application
+failure of type `MyError`. Decode the details, restore the message and stack
+from the enclosing Nexus failure and prefer its explicit cause when present.
+The proto retains its encoded attributes. A `nexus.HandlerError` instead
+carries attributes as unpadded URL-safe base64 of a JSON Payload. A canceled
+start or completion keeps an existing cancellation failure intact. For
+other causes copy the message, stack and nested cause into a cancellation
+failure. The operation wrapper carries the scheduled event and the accepted
+token, if any (`service/frontend/nexus_handler.go:458-481,510-557`,
+`common/nexus/failure.go:109-183,192-287` and
+`components/nexusoperations/completion.go:55-114 @ v1.32.0`).
+
+The start and cancellation interval begins at one second and doubles up to
+one hour. The runtime adds a uniform whole number of nanoseconds from zero
+up to, but excluding, one fifth of this interval to four fifths of it.
+It uses the stack's identity source so tests can supply exact draws.
+The command carries the completion time and the retry time derived from it.
+A fence check can delay submission without shortening the recorded delay.
+The kernel never samples again on an ownership conflict or replay
+(`common/backoff/retrypolicy.go:141-184` and
+`components/nexusoperations/statemachine.go:279-286,629-635 @ v1.32.0`).
+The operation timer can still resolve the pending
+operation before the next attempt. A retryable cancellation failure
+after schedule-to-close still enters `BACKING_OFF` if the timer has yet to
+commit. It emits no cancellation failure event
+(`common/nexus/nexusrpc/client.go:89-134,291-376,425-462`,
+`components/nexusoperations/executors.go:308-315,529-576,858-895,962-1021,1050-1089`,
+`components/nexusoperations/statemachine.go:276-288,626-638` and
+`components/nexusoperations/config.go:122-132,189-196 @ v1.32.0`).
+
+Worker dispatch uses the disposable delivery deadline. Matching reserves one
+second of the call budget for the reply. A ten-second call leaves at most
+nine seconds for the worker. Expiry prevents handout and fences late replies.
+The broker retains the deadline when it skips an expired offer and counts
+one removal for an offer never dispatched. Rediscovery uses the publishing
+acquisition and attempt to commit the failure. A missing route permits
+redispatch and cannot establish a timeout. A start or cancellation that
+expires records `upstream timeout` with handler type `UPSTREAM_TIMEOUT`,
+unspecified retry override and no cause. The type makes the failure
+retryable. The outcome is `handler-error:UPSTREAM_TIMEOUT`
+(`service/frontend/nexus_handler.go:483-486,702-705`,
+`common/nexus/nexusrpc/failure_converter.go:67-96`,
+`common/nexus/failure.go:231-250`,
+`components/nexusoperations/config.go:15-33`,
+`service/matching/matching_engine.go:2663-2665,2713-2717,2803-2808` and
+`common/contextutil/deadline.go:32-38 @ v1.32.0`).
+
+Expiry uses the dispatch time plus the buffered interval. The monotonic
+clock fences polling and replies. The dispatch wall clock gives the same
+deadline for the stored failure and the retry. For example, a ten-second
+request dispatched at noon expires at 12:00:09. Rediscovery at 12:00:09.750
+leaves the first retry in the interval [12:00:09.800, 12:00:10).
+Describe reads both stored completion times. Rescheduling keeps the last
+start time. Async acceptance records a completed attempt and replaces
+that time with the time of the started event
+(`components/nexusoperations/statemachine.go:91-95,259-288,364-375,537-541,626-638`
+and `service/history/api/describeworkflow/api.go:761-764,801-804 @ v1.32.0`).
+
+**Decision on worker cleanup.** Matching removes its reply channel when
+the call returns (`service/matching/matching_engine.go:2669-2671 @ v1.32.0`).
+Tokeira releases the driver slot while the worker runs. It keeps the
+expired route for up to one more maximum request interval of ten seconds
+before the next full timeout scan reclaims it. This gives the driver
+several one-second discovery cycles to record the failure. Losing the
+route can lose at most one attempt record. The driver rediscovers and
+redispatches any pending work. A failed expiry write can be retried
+while the incarnation remains current and within the grace period.
+
+A run close or resolution withdraws queued offers indexed by run and
+scheduled event. A poll removes that index entry under the same mutex.
+The response route stays indexed by incarnation until consumed or
+retired. A worker that replies before expiry after a callback won receives
+success and the caller writes nothing. Polling counts a single dispatch.
+Only withdrawing a queued offer counts a removal
+(`service/matching/matching_engine.go:2669-2671,2693-2718,2803-2820 @ v1.32.0`).
+A driver that loaded the run before close can still publish after cleanup.
+Discovery can also find the operation gone and return obsolete. Both routes
+expire at the original deadline and the full scan reclaims them after
+the same grace period.
+
+**Decision on worker headers.** Temporal applies the configurable
+`frontend.nexusRequestHeadersBlacklist`. Tokeira uses the default list
+without a setting because it has no dynamic configuration for this filter.
+It removes `accept-encoding`, `x-forwarded-for`, `xdc-redirection`,
+`xdc-redirection-api` and `temporal-nexus-failure-support` on both methods.
+Start also separates content and callback fields. On poll the
+broker writes both spellings of the remaining request timeout and subtracts
+queue time from a parseable operation timeout, preserving other values.
+Matching accepts Go's `time.ParseDuration` syntax. For example, `1m2.5s`
+becomes `62000ms` after half a second. A malformed value passes through
+(`common/nexus/nexusrpc/server.go:206-211,247-250`,
+`common/dynamicconfig/constants.go:1061-1071`,
+`service/frontend/nexus_handler.go:254-265,418-429,642-658`,
+`service/matching/task_queue_partition_manager.go:1099-1113` and
+`service/matching/matching_engine.go:2781-2790 @ v1.32.0`).
+
 ## Data Models
 
 | Type | Change | Wire counterpart |
 |---|---|---|
+| `CommandAnnotations.nexus_header` | The edge lowercases keys and the kernel moves the map into the scheduled event | `ScheduleNexusOperationCommandAttributes.nexus_header` (6) to `NexusOperationScheduledEventAttributes.nexus_header` (6) |
 | `tokeira_kernel::WorkflowCommand` | `InvalidNexusOperation { refusal: NexusCommandRefusal }` | `WorkflowTaskFailedEventAttributes` with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` |
-| `HistoryEventKind::WorkflowUpdateCallbacksAttached` | new variant, appended last: `{ workflow_update_options: Vec<WorkflowUpdateOptionsUpdate> }`; the envelope version does not change; the serializer writes it as event type `WORKFLOW_EXECUTION_OPTIONS_UPDATED` with only field 8 set | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) |
+| `HistoryEventKind::WorkflowUpdateCallbacksAttached` | The appended variant carries `workflow_update_options: Vec<WorkflowUpdateOptionsUpdate>` under its own discriminant. The serializer writes `WORKFLOW_EXECUTION_OPTIONS_UPDATED` with only field 8 set in the existing envelope. | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) |
 | `WorkflowUpdateOptionsUpdate` (kernel) | new: `update_id`, `attached_request_id`, `attached_completion_callbacks` | `WorkflowExecutionOptionsUpdatedEventAttributes.WorkflowUpdateOptionsUpdate` |
 | `WorkflowState` | `held_update_callbacks: BTreeMap<String, Vec<WorkflowUpdateOptionsUpdate>>` in extension section 10 only. Each callback retains its protobuf bytes and links. | none |
 | edge constants | `MAX_CALLBACKS_PER_EXECUTION = 2000`; keys renamed | `callback.maxPerExecution`, `callback.allowedAddresses` |
 | edge metric | `+ tokeira_edge_nexus_request_errors_total` | `nexus_request_errors` |
+
+`PendingNexusOperation.last_attempt_complete_time` lives outside the
+positional layout. TKW5 requires section 11 with triples of operation id,
+scheduled event id and completion time in operation id order. A mismatched
+schedule, duplicate id or missing section fails decoding. Writers choose
+TKW5 only while a pending start has a stored time. Without one they write
+TKW4. Memory snapshots use version 9 only when they contain these times,
+otherwise version 8. An older record without the field gives no completion
+time in Describe. Jitter makes inference from the retry time unreliable.
+
+A cancellation with a handler failure selects TKH3 for its batch.
+`NexusOperationCanceledWithFailure` carries the wrapped failure under an
+appended discriminant, so even a buffered cancellation has an unambiguous
+layout. The public event is `NexusOperationCanceled` with field 2 populated.
+The legacy cancellation keeps its original fields. Caller headers already
+fit TKH2. A batch without failures on cancellations, event markers or user
+metadata keeps TKH2 bytes and History Size.
 
 The callback URL, token, start time and links use the transport and command types.
 The existing history events carry the resulting links and event time.
@@ -810,6 +1065,14 @@ SHALL leave no failed attempt. A failed verification read SHALL leave the
 same attempt pending.
 
 **Validates: Requirements 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7, 13.8, 13.9, 13.10, 13.11, 13.12, 13.13, 13.14**
+
+### Property 16: Scheduled timeouts respect the run and operation
+
+For any nonnegative run and operation timeouts, a positive run timeout bounds
+schedule-to-close and a positive schedule-to-close bounds both secondary
+timeouts. History, pending state and dispatch agree on all three durations.
+
+**Validates: Requirements 14.1, 14.2, 14.3**
 
 ## Error Handling
 

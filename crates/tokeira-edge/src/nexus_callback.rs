@@ -186,7 +186,10 @@ pub(crate) async fn resolve_callback(
                     failure: tokeira_proto::conversions::common::failure_to_payload(&cause),
                 }
             } else {
-                NexusCompletionOutcome::Canceled
+                let cause = tokeira_runtime::normalize_nexus_cancellation(cause);
+                NexusCompletionOutcome::Canceled {
+                    failure: tokeira_proto::conversions::common::failure_to_payload(&cause),
+                }
             }
         }
         other => {

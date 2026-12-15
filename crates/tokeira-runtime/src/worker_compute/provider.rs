@@ -129,9 +129,9 @@ impl NexusWorkerComputeProvider {
                     Ok(NexusStartResult::SyncCompleted { result, .. }) => {
                         WorkerComputeProviderCompletion::Synchronous(result)
                     }
-                    Ok(NexusStartResult::SyncFailed { .. }) => {
-                        WorkerComputeProviderCompletion::OperationUnsuccessful
-                    }
+                    Ok(
+                        NexusStartResult::SyncFailed { .. } | NexusStartResult::SyncCanceled { .. },
+                    ) => WorkerComputeProviderCompletion::OperationUnsuccessful,
                     Ok(NexusStartResult::AsyncAccepted { .. }) => {
                         WorkerComputeProviderCompletion::Asynchronous
                     }
@@ -309,7 +309,10 @@ mod tests {
                     links: Vec::new(),
                 }),
                 TestHttpOutcome::OperationUnsuccessful => Ok(NexusStartResult::SyncFailed {
-                    message: "provider rejected request".to_owned(),
+                    failure: crate::NexusHttpFailureBody {
+                        message: "provider rejected request".to_owned(),
+                        ..Default::default()
+                    },
                 }),
                 TestHttpOutcome::RetryableHandler => Ok(NexusStartResult::HandlerError {
                     error_type: "TEST".to_owned(),
@@ -331,6 +334,7 @@ mod tests {
             _service: &str,
             _operation: &str,
             _operation_token: &str,
+            _timeouts: crate::NexusRequestOptions,
             _trace_headers: &[KeyValue],
         ) -> Result<NexusCancelResult> {
             Ok(NexusCancelResult::Succeeded)

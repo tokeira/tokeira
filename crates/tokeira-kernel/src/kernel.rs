@@ -3280,6 +3280,12 @@ impl BasicKernel {
                     .get_mut(&pending.operation_id)
                 {
                     current.started = true;
+                    // Async acceptance completes an attempt even when the prior
+                    // failure is still visible (components/nexusoperations/statemachine.go:91-95,364-368 @ v1.32.0).
+                    current.attempt = current.attempt.saturating_add(1);
+                    current.last_attempt_complete_time = Some(builder.now);
+                    current.last_attempt_failure = None;
+                    current.next_attempt_at = None;
                     // Anchor start-to-close at acceptance time; the scanner reads
                     // this to fire start-to-close (`statemachine.go:159-167 @ v1.31.0`).
                     current.started_at = Some(builder.now);
@@ -3358,6 +3364,7 @@ impl BasicKernel {
             }
             NexusResolution::AttemptFailed {
                 failure,
+                completed_at,
                 next_attempt_at,
             } => {
                 // Retryable attempt failure: the operation stays pending and backs
@@ -3373,23 +3380,36 @@ impl BasicKernel {
                     .get_mut(&pending.operation_id)
                 {
                     current.attempt = current.attempt.saturating_add(1);
+                    // Jitter means the retry time cannot recover this observation
+                    // (components/nexusoperations/statemachine.go:276-287 @ v1.32.0).
+                    current.last_attempt_complete_time = Some(completed_at);
                     current.last_attempt_failure = Some(failure);
                     current.next_attempt_at = Some(next_attempt_at);
                 }
             }
-            NexusResolution::Canceled => {
-                builder.append_external(HistoryEventKind::NexusOperationCanceled {
-                    operation_id: pending.operation_id.clone(),
-                    scheduled_event_id: pending.scheduled_event_id,
-                    // Carry the operation identity so the edge wraps the canceled event in a
-                    // NexusOperationFailureInfo (cause: CanceledFailureInfo) — without it the
-                    // caller decodes no failure (`createNexusOperationFailure`,
-                    // `completion.go:88-104 @ v1.31.0`).
-                    endpoint: pending.endpoint.clone(),
-                    service: pending.service.clone(),
-                    operation: pending.operation.clone(),
-                    operation_token: pending.operation_token.clone(),
-                });
+            NexusResolution::Canceled | NexusResolution::CanceledWithFailure { .. } => {
+                let event = if let NexusResolution::CanceledWithFailure { failure } = req.resolution
+                {
+                    HistoryEventKind::NexusOperationCanceledWithFailure {
+                        operation_id: pending.operation_id.clone(),
+                        scheduled_event_id: pending.scheduled_event_id,
+                        failure,
+                    }
+                } else {
+                    HistoryEventKind::NexusOperationCanceled {
+                        operation_id: pending.operation_id.clone(),
+                        scheduled_event_id: pending.scheduled_event_id,
+                        // Carry the operation identity so the edge wraps the canceled event in a
+                        // NexusOperationFailureInfo (cause: CanceledFailureInfo) — without it the
+                        // caller decodes no failure (`createNexusOperationFailure`,
+                        // `completion.go:88-104 @ v1.31.0`).
+                        endpoint: pending.endpoint.clone(),
+                        service: pending.service.clone(),
+                        operation: pending.operation.clone(),
+                        operation_token: pending.operation_token.clone(),
+                    }
+                };
+                builder.append_external(event);
                 builder
                     .state
                     .pending_nexus_operations
@@ -3439,19 +3459,14 @@ impl BasicKernel {
                             failure,
                         });
                     }
-                    NexusCompletionOutcome::Canceled => {
-                        builder.append_external(HistoryEventKind::NexusOperationCanceled {
-                            operation_id: pending.operation_id.clone(),
-                            scheduled_event_id: pending.scheduled_event_id,
-                            endpoint: pending.endpoint.clone(),
-                            service: pending.service.clone(),
-                            operation: pending.operation.clone(),
-                            operation_token: if pending.started {
-                                pending.operation_token.clone()
-                            } else {
-                                operation_token
+                    NexusCompletionOutcome::Canceled { failure } => {
+                        builder.append_external(
+                            HistoryEventKind::NexusOperationCanceledWithFailure {
+                                operation_id: pending.operation_id.clone(),
+                                scheduled_event_id: pending.scheduled_event_id,
+                                failure,
                             },
-                        });
+                        );
                     }
                 }
 
@@ -3604,7 +3619,12 @@ impl BasicKernel {
             .and_then(|operation| operation.cancellation.as_mut())
         {
             current.attempt = current.attempt.saturating_add(1);
-            current.last_attempt_complete_time = Some(builder.now);
+            current.last_attempt_complete_time = Some(match &req.outcome {
+                NexusCancellationAttemptOutcome::RetryableFailure { completed_at, .. } => {
+                    *completed_at
+                }
+                _ => builder.now,
+            });
             current.last_attempt_failure = None;
             current.next_attempt_at = None;
             match req.outcome {
@@ -3618,6 +3638,7 @@ impl BasicKernel {
                 NexusCancellationAttemptOutcome::RetryableFailure {
                     failure,
                     next_attempt_at,
+                    ..
                 } => {
                     current.state = NexusOperationCancellationState::BackingOff;
                     current.last_attempt_failure = Some(failure);
@@ -5116,6 +5137,7 @@ impl BasicKernel {
                         // replay-from-history op starts un-backed-off; the live
                         // persisted projection is the authority while running.
                         attempt: 0,
+                        last_attempt_complete_time: None,
                         last_attempt_failure: None,
                         next_attempt_at: None,
                         operation_token: String::new(),
@@ -5137,6 +5159,8 @@ impl BasicKernel {
                     // time so replay reconstructs the same deadline the live
                     // path set (`statemachine.go:159-167 @ v1.31.0`).
                     operation.started_at = Some(event.happened_at);
+                    operation.last_attempt_complete_time = Some(event.happened_at);
+                    operation.attempt = operation.attempt.saturating_add(1);
                     // Rebuild the handler async token from the event so a replayed op can
                     // still round-trip it on cancel.
                     operation.operation_token = operation_token.clone();
@@ -5150,6 +5174,7 @@ impl BasicKernel {
             }
             HistoryEventKind::NexusOperationCompleted { operation_id, .. }
             | HistoryEventKind::NexusOperationFailed { operation_id, .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { operation_id, .. }
             | HistoryEventKind::NexusOperationCanceled { operation_id, .. }
             | HistoryEventKind::NexusOperationTimedOut { operation_id, .. } => {
                 state.pending_nexus_operations.remove(operation_id);
@@ -7058,8 +7083,7 @@ fn apply_workflow_command(
             }
             // The input (the edge leaves it unmeasured for the system
             // endpoint), then the pending count, which earlier operations of
-            // this completion are in (components/nexusoperations/workflow/
-            // commands.go:144-181 @ v1.31.0).
+            // this completion are in (components/nexusoperations/workflow/commands.go:154-191 @ v1.32.0).
             reject_if_over_limit(
                 sizes.and_then(|sizes| sizes.payload),
                 limits.blob_size_limit,
@@ -7076,6 +7100,43 @@ fn apply_workflow_command(
                     )),
                 });
             }
+            // Bound the accepted command once. History, the timer projection and
+            // dispatch must agree, including when replaying an older event whose
+            // durations exceed these bounds (components/nexusoperations/workflow/commands.go:193-234,
+            // components/nexusoperations/statemachine.go:46-62 @ v1.32.0).
+            // Use the full durations present on this run. The execution limit
+            // fills or caps the run limit before Nexus scheduling
+            // (service/history/api/create_workflow_util.go:333-338,363-374 @ v1.32.0).
+            let run_timeout = [
+                builder.state.workflow_run_timeout,
+                builder.state.workflow_execution_timeout,
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|d| d.is_positive())
+            .min();
+            let mut schedule_to_close_timeout = schedule_to_close_timeout;
+            if let Some(run) = run_timeout
+                && schedule_to_close_timeout.is_none_or(|d| d.is_zero() || d > run)
+            {
+                schedule_to_close_timeout = Some(run);
+            }
+            // MaxOperationScheduleToCloseTimeout adds no further cap at
+            // its zero default (components/nexusoperations/workflow/commands.go:201-204,
+            // components/nexusoperations/config.go:106-112 @ v1.32.0).
+            let cap_secondary = |timeout: Option<Duration>| match schedule_to_close_timeout
+                .filter(|d| d.is_positive())
+            {
+                Some(close) => timeout.map(|d| d.min(close)),
+                None => timeout,
+            };
+            let schedule_to_start_timeout = cap_secondary(schedule_to_start_timeout);
+            let start_to_close_timeout = cap_secondary(start_to_close_timeout);
+            let nexus_header = builder
+                .command_annotations
+                .as_mut()
+                .map(|annotations| std::mem::take(&mut annotations.nexus_header))
+                .unwrap_or_default();
             let scheduled_event_id = builder.emit(HistoryEventKind::NexusOperationScheduled {
                 workflow_task_completed_event_id,
                 operation_id: operation_id.clone(),
@@ -7090,7 +7151,7 @@ fn apply_workflow_command(
                 service: service.clone(),
                 operation: operation.clone(),
                 input: input.clone(),
-                nexus_header: BTreeMap::new(),
+                nexus_header,
                 schedule_to_close_timeout,
                 schedule_to_start_timeout,
                 start_to_close_timeout,
@@ -7110,6 +7171,7 @@ fn apply_workflow_command(
                     started: false,
                     started_at: None,
                     attempt: 0,
+                    last_attempt_complete_time: None,
                     last_attempt_failure: None,
                     next_attempt_at: None,
                     operation_token: String::new(),
@@ -7921,6 +7983,7 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
         | HistoryEventKind::NexusOperationStarted { .. }
         | HistoryEventKind::NexusOperationCompleted { .. }
         | HistoryEventKind::NexusOperationFailed { .. }
+        | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
         | HistoryEventKind::NexusOperationCanceled { .. }
         | HistoryEventKind::NexusOperationTimedOut { .. }
         | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
@@ -7975,6 +8038,7 @@ fn is_buffered_resolution_class(kind: &HistoryEventKind) -> bool {
             | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. }
             | HistoryEventKind::NexusOperationCompleted { .. }
             | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
             | HistoryEventKind::NexusOperationCanceled { .. }
             | HistoryEventKind::NexusOperationTimedOut { .. }
     )

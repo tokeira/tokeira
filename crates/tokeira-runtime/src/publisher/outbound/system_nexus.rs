@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use tokeira_kernel::{
-    Link, LinkWorkflowEventReference, LoadedRun, NexusResolution, NexusTimeoutType, OperationKind,
+    Link, LinkWorkflowEventReference, LoadedRun, NexusResolution, OperationKind,
     PendingNexusOperation, limits::SYSTEM_NEXUS_ENDPOINT,
 };
 use tokeira_proto::enums::EventType;
@@ -23,7 +23,6 @@ use crate::{
     DeliveryPhase, OutboundDeliveryOutcome as Outcome, OutboundDeliveryReference as Reference,
     SystemNexusDelivery, SystemNexusFailure,
     lane::OutboundSubmission,
-    nexus::{NEXUS_MIN_REQUEST_TIMEOUT, NEXUS_REQUEST_TIMEOUT},
     outbound::{
         delivery::{
             SystemRequestMismatch, committed_by_attempt, system_request_record, system_run_id,
@@ -32,34 +31,6 @@ use crate::{
     },
     shard::ShardOwner,
 };
-
-// Schedule-to-start is already capped by schedule-to-close. Prefer it
-// so a short budget reports the correct timeout type before invoking history
-// (components/nexusoperations/executors.go:220-230,271-276,555-557 and
-// chasm/lib/nexusoperation/operation_tasks.go:115-126 @ v1.32.0).
-fn request_timeout(
-    pending: &PendingNexusOperation,
-    now: time::OffsetDateTime,
-) -> Result<std::time::Duration, NexusTimeoutType> {
-    let limit = pending
-        .schedule_to_start_timeout
-        .filter(|d| d.is_positive())
-        .map(|d| (d, NexusTimeoutType::ScheduleToStart))
-        .or_else(|| {
-            pending
-                .schedule_to_close_timeout
-                .filter(|d| d.is_positive())
-                .map(|d| (d, NexusTimeoutType::ScheduleToClose))
-        });
-    let Some((duration, kind)) = limit else {
-        return Ok(NEXUS_REQUEST_TIMEOUT.unsigned_abs());
-    };
-    let remaining = duration.saturating_sub(now - pending.scheduled_at);
-    if remaining < NEXUS_MIN_REQUEST_TIMEOUT {
-        return Err(kind);
-    }
-    Ok(remaining.min(NEXUS_REQUEST_TIMEOUT).unsigned_abs())
-}
 
 // The history client converts the gRPC deadline into a service error
 // before Nexus adds its type (common/rpc/grpc.go:114-125,
@@ -133,7 +104,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .resolve_namespace_name(namespace_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("system Nexus namespace unavailable"))?;
-        let timeout = match request_timeout(pending, self.clock.now()) {
+        let timeout = match self.start_budget(row, pending, self.clock.now()).await {
             Ok(timeout) => timeout,
             Err(timeout_type) => return Ok(NexusResolution::TimedOut { timeout_type }),
         };

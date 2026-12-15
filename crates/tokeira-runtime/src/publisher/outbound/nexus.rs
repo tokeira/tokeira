@@ -4,33 +4,240 @@
 
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     sync::{Arc, RwLock},
 };
 
 use anyhow::{Result, ensure};
+use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    Command, Link, LinkWorkflowEventReference, NexusCancellationAttemptOutcome,
+    Command, HistoryEventKind, Link, LinkWorkflowEventReference, NexusCancellationAttemptOutcome,
     NexusCancellationAttemptedRequest, NexusCancellationRetryRequest,
-    NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, OperationKind,
-    PendingNexusOperation, WorkerDeploymentVersionRef, limits::SYSTEM_NEXUS_ENDPOINT,
+    NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
+    OperationKind, PendingNexusOperation, WorkerDeploymentVersionRef,
+    limits::SYSTEM_NEXUS_ENDPOINT,
 };
 use tokeira_proto::{conversions::common::failure_to_payload, enums::EventType};
-use tokeira_storage::{OperationRow, RecoveryError, RunRepository};
+use tokeira_storage::{CommitResult, OperationRow, RecoveryError, RunRepository};
 
 use super::super::{
     RuntimeDispatchPublisher, call_error_failure, cancellation_failure_outcome,
-    external_handler_error_resolution, external_handler_failure,
-    terminal_nexus_call_failure_resolution,
+    external_handler_failure, handler_failure, terminal_nexus_failure,
 };
 use crate::{
     nexus::{
-        EndpointTarget, NexusCancelResult, NexusDeliveryAuthority, NexusHttpFailureBody,
-        NexusQueueKey, NexusStartCallback, NexusStartResult, NexusTaskRequest,
-        NexusWorkflowAttempt, evaluate_nexus_timeout,
+        EndpointTarget, NEXUS_MIN_REQUEST_TIMEOUT, NEXUS_REQUEST_TIMEOUT, NexusCancelResult,
+        NexusDeliveryAuthority, NexusQueueKey, NexusRequestOptions, NexusStartCallback,
+        NexusStartResult, NexusTaskRequest, NexusTransportError, NexusWorkflowAttempt,
+        evaluate_nexus_timeout, nexus_backoff_at,
+    },
+    nexus_http::{
+        HEADER_OPERATION_TIMEOUT, NexusResponseError, cancel_headers, http_headers, post_error,
+        start_headers,
     },
     outbound::driver::Attempt,
     shard::ShardOwner,
 };
+
+fn remaining(limit: Option<Duration>, elapsed: Duration) -> Option<Duration> {
+    limit
+        .filter(|d| d.is_positive())
+        .map(|d| d.saturating_sub(elapsed))
+}
+
+fn request_timeout(
+    limit: Option<(Duration, NexusTimeoutType)>,
+) -> Result<std::time::Duration, NexusTimeoutType> {
+    let Some((left, kind)) = limit else {
+        return Ok(NEXUS_REQUEST_TIMEOUT.unsigned_abs());
+    };
+    if left < NEXUS_MIN_REQUEST_TIMEOUT {
+        return Err(kind);
+    }
+    Ok(left.min(NEXUS_REQUEST_TIMEOUT).unsigned_abs())
+}
+
+/// A positive schedule-to-start takes precedence even for an untrimmed
+/// event. HTTP and history both resolve the returned type without calling
+/// the handler (components/nexusoperations/executors.go:220-230,271-276,555-557 @ v1.32.0).
+pub(super) fn start_request_timeout(
+    pending: &PendingNexusOperation,
+    now: OffsetDateTime,
+) -> Result<std::time::Duration, NexusTimeoutType> {
+    let elapsed = now - pending.scheduled_at;
+    request_timeout(
+        remaining(pending.schedule_to_start_timeout, elapsed)
+            .map(|d| (d, NexusTimeoutType::ScheduleToStart))
+            .or_else(|| {
+                remaining(pending.schedule_to_close_timeout, elapsed)
+                    .map(|d| (d, NexusTimeoutType::ScheduleToClose))
+            }),
+    )
+}
+
+fn set_operation_timeout(
+    pending: &PendingNexusOperation,
+    now: OffsetDateTime,
+    headers: &mut BTreeMap<String, String>,
+) {
+    if headers
+        .get(HEADER_OPERATION_TIMEOUT)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return;
+    }
+    // Start-to-close has not begun. Only the whole operation has spent
+    // time waiting for dispatch (components/nexusoperations/executors.go:231-247
+    // and common/nexus/util.go:14-16 @ v1.32.0).
+    let computed = pending
+        .start_to_close_timeout
+        .filter(|d| d.is_positive())
+        .into_iter()
+        .chain(remaining(
+            pending.schedule_to_close_timeout,
+            now - pending.scheduled_at,
+        ))
+        .min();
+    if let Some(timeout) = computed {
+        headers.insert(
+            HEADER_OPERATION_TIMEOUT.into(),
+            format!("{}ms", timeout.whole_milliseconds()),
+        );
+    }
+}
+
+fn cancel_request_timeout(
+    pending: &PendingNexusOperation,
+    now: OffsetDateTime,
+) -> Result<std::time::Duration, NexusTimeoutType> {
+    // The second cap sets the error type even if the first left less time.
+    // Cancel only forwards the original header (components/nexusoperations/executors.go:715-736,773,836-851 @ v1.32.0).
+    let started = pending
+        .started_at
+        .and_then(|at| remaining(pending.start_to_close_timeout, now - at));
+    let limit = match remaining(
+        pending.schedule_to_close_timeout,
+        now - pending.scheduled_at,
+    ) {
+        Some(close) => Some((
+            started.map_or(close, |d| d.min(close)),
+            NexusTimeoutType::ScheduleToClose,
+        )),
+        None => started.map(|d| (d, NexusTimeoutType::StartToClose)),
+    };
+    request_timeout(limit)
+}
+
+fn transport_outcome(error: &anyhow::Error) -> &'static str {
+    // The deadline belongs to the call, not the operation timer
+    // (components/nexusoperations/executors.go:975-977,1007-1009 @ v1.32.0).
+    match error.downcast_ref::<NexusTransportError>() {
+        Some(NexusTransportError::Deadline(_)) => "request-timeout",
+        _ => "unknown-error",
+    }
+}
+
+// The retry decision and metric must agree about what kind of request
+// failed (components/nexusoperations/executors.go:529-576,962-995 @ v1.32.0).
+fn start_outcome(result: &Result<NexusStartResult>) -> Cow<'static, str> {
+    match result {
+        Ok(NexusStartResult::SyncCompleted { .. }) => "successful",
+        Ok(NexusStartResult::AsyncAccepted { .. }) => "pending",
+        Ok(NexusStartResult::SyncFailed { .. }) => "operation-unsuccessful:failed",
+        Ok(NexusStartResult::SyncCanceled { .. }) => "operation-unsuccessful:canceled",
+        Ok(NexusStartResult::HandlerError { error_type, .. }) => {
+            return format!("handler-error:{error_type}").into();
+        }
+        Err(error)
+            if matches!(
+                error.downcast_ref::<NexusResponseError>(),
+                Some(NexusResponseError::InvalidToken(_))
+            ) =>
+        {
+            "invalid-operation-token"
+        }
+        Err(error) => transport_outcome(error),
+    }
+    .into()
+}
+
+fn start_resolution(
+    identities: &dyn tokeira_types::IdentitySource,
+    pending: &PendingNexusOperation,
+    result: Result<NexusStartResult>,
+    now: OffsetDateTime,
+) -> Result<NexusResolution> {
+    let failure = match result {
+        Ok(NexusStartResult::SyncCompleted { result, links }) => {
+            return Ok(NexusResolution::Completed { result, links });
+        }
+        Ok(NexusStartResult::AsyncAccepted {
+            operation_token,
+            links,
+        }) => {
+            return Ok(NexusResolution::Started {
+                operation_token,
+                links,
+            });
+        }
+        Ok(NexusStartResult::SyncCanceled { failure }) => {
+            let cause = super::super::http_failure(&failure)?;
+            let cause = crate::normalize_nexus_cancellation(cause);
+            return Ok(NexusResolution::CanceledWithFailure {
+                failure: super::super::wrapped_operation_failure(pending, cause),
+            });
+        }
+        Ok(NexusStartResult::SyncFailed { failure }) => {
+            return Ok(terminal_nexus_failure(
+                pending,
+                super::super::http_failure(&failure)?,
+            ));
+        }
+        Ok(NexusStartResult::HandlerError {
+            error_type,
+            failure,
+            retryable,
+        }) => {
+            let failure = external_handler_failure(&error_type, failure.as_ref())?;
+            if !retryable {
+                return Ok(terminal_nexus_failure(pending, failure));
+            }
+            failure
+        }
+        Err(error) if error.is::<NexusResponseError>() => {
+            return Ok(terminal_nexus_failure(
+                pending,
+                call_error_failure(error.to_string(), true),
+            ));
+        }
+        Err(error) => {
+            // Only start replaces a deadline error with the public timeout text.
+            let message = match error.downcast_ref::<NexusTransportError>() {
+                Some(NexusTransportError::Deadline(_)) => "request timed out".to_owned(),
+                _ => error.to_string(),
+            };
+            call_error_failure(message, false)
+        }
+    };
+    Ok(NexusResolution::AttemptFailed {
+        failure: failure_to_payload(&failure),
+        completed_at: now,
+        next_attempt_at: nexus_backoff_at(identities, pending.attempt, now),
+    })
+}
+
+fn cancel_transport_failure(
+    identities: &dyn tokeira_types::IdentitySource,
+    attempt: u32,
+    error: &anyhow::Error,
+    now: OffsetDateTime,
+) -> NexusCancellationAttemptOutcome {
+    NexusCancellationAttemptOutcome::RetryableFailure {
+        failure: failure_to_payload(&call_error_failure(error.to_string(), false)),
+        completed_at: now,
+        next_attempt_at: nexus_backoff_at(identities, attempt, now),
+    }
+}
 
 impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     pub(super) async fn drive_nexus(
@@ -40,17 +247,44 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         owner: &Arc<RwLock<ShardOwner>>,
     ) -> Result<()> {
         acquisition.validate(owner)?;
-        let source = self.operation_source(&row, &acquisition, owner).await?;
+        // Rediscovery can run many times while a worker has the task. The
+        // disposable deadline may suppress a duplicate send, but only the
+        // durable source can authorize a result, including a timeout.
+        let delivery = self.nexus_broker.workflow_delivery(&row).await;
+        if delivery
+            .as_ref()
+            .is_some_and(NexusDeliveryAuthority::active)
+        {
+            return Ok(());
+        }
+        let source = match self.operation_source(&row, &acquisition, owner).await {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<RecoveryError>(),
+                    Some(RecoveryError::Obsolete)
+                ) =>
+            {
+                if let Some(delivery) = delivery {
+                    self.nexus_broker.retire_delivery(&delivery).await;
+                }
+                return Err(error);
+            }
+            other => other?,
+        };
         let pending = source
             .pending_nexus_operations
             .values()
             .find(|operation| operation.scheduled_event_id == row.incarnation.key.initiating_event)
             .cloned()
             .ok_or(RecoveryError::Obsolete)?;
+        if let Some(delivery) = delivery {
+            return self
+                .expire_worker_delivery(delivery, &pending, source.namespace_id, owner)
+                .await;
+        }
         let now = self.clock.now();
-        // Invocation timeout precedence follows executeInvocationTask in
-        // components/nexusoperations/executors.go @ v1.31.0. Discovery can be
-        // delayed indefinitely without granting a new timeout anchor.
+        // An already due timer takes priority over redispatch. Discovery
+        // can be delayed indefinitely without granting a new timeout anchor.
         if let Some(timeout_type) = evaluate_nexus_timeout(&pending, now) {
             self.source_outcome(
                 &row,
@@ -120,11 +354,187 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         }
     }
 
+    // Rediscovery settles the original call without holding an outbound
+    // driver slot while matching waits. A lost broker has no deadline to
+    // settle. The acquisition and incarnation that published the delivery
+    // must still be current when the lane commits its failure.
+    async fn expire_worker_delivery(
+        &self,
+        delivery: NexusDeliveryAuthority,
+        pending: &PendingNexusOperation,
+        namespace_id: tokeira_types::NamespaceId,
+        owner: &Arc<RwLock<ShardOwner>>,
+    ) -> Result<()> {
+        // Both frontend methods return the same handler error, with no
+        // explicit retry override (service/matching/matching_engine.go:2713-2717,
+        // service/frontend/nexus_handler.go:483-486,702-705 and
+        // common/nexus/failure.go:231-250 @ v1.32.0).
+        let row = &delivery.row;
+        let now = delivery.deadline();
+        let failure = failure_to_payload(&handler_failure("UPSTREAM_TIMEOUT", "upstream timeout"));
+        let attempt = row.incarnation.attempt;
+        let next_attempt_at = nexus_backoff_at(self.identities.as_ref(), attempt, now);
+        let operation_id = pending.operation_id.clone();
+        let scheduled_event_id = pending.scheduled_event_id;
+        let (method, command) = match row.incarnation.key.kind {
+            OperationKind::NexusStart => (
+                "StartOperation",
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    operation_id,
+                    scheduled_event_id,
+                    expected_attempt: Some(attempt),
+                    resolution: NexusResolution::AttemptFailed {
+                        failure,
+                        completed_at: now,
+                        next_attempt_at,
+                    },
+                    now,
+                }),
+            ),
+            OperationKind::NexusCancel => (
+                "CancelOperation",
+                Command::NexusCancellationAttempted(NexusCancellationAttemptedRequest {
+                    operation_id,
+                    scheduled_event_id,
+                    expected_attempt: attempt,
+                    requested_event_id: row.incarnation.requested_event,
+                    outcome: NexusCancellationAttemptOutcome::RetryableFailure {
+                        failure,
+                        completed_at: now,
+                        next_attempt_at,
+                    },
+                    now,
+                }),
+            ),
+            _ => return Err(RecoveryError::Obsolete.into()),
+        };
+        let result = self
+            .source_outcome(row, command, &delivery.attempt, owner)
+            .await;
+        if matches!(
+            result,
+            Ok(CommitResult::Applied { .. } | CommitResult::Duplicate)
+        ) {
+            self.nexus_broker.retire_delivery(&delivery).await;
+            if let Some(namespace) = self.resolve_namespace_name(namespace_id).await {
+                crate::metrics::record_nexus_outbound_request(
+                    &namespace,
+                    method,
+                    "worker",
+                    "handler-error:UPSTREAM_TIMEOUT",
+                );
+                crate::metrics::record_nexus_outbound_latency(
+                    &namespace,
+                    method,
+                    delivery.latency(),
+                );
+            }
+        } else {
+            // An OCC loss can be unrelated. Retain evidence across transient
+            // failures, but a superseding incarnation will never rediscover
+            // this route. Only discard the exact delivery that lost the race.
+            if !delivery.attempt.acquisition.valid()
+                || matches!(self.operation_source(row, &delivery.attempt, owner).await,
+                    Err(ref error) if matches!(error.downcast_ref::<RecoveryError>(), Some(RecoveryError::Obsolete)))
+            {
+                self.nexus_broker.retire_delivery(&delivery).await;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    // Each admitted attempt reloads exactly one event. The pending
+    // projection carries durations and anchors but no headers. A failed read
+    // must leave the attempt pending rather than silently change its request
+    // (components/nexusoperations/executors.go:382-393,844-851 @ v1.32.0).
+    async fn scheduled_headers(
+        &self,
+        row: &OperationRow,
+        pending: &PendingNexusOperation,
+    ) -> Result<BTreeMap<String, String>> {
+        let run = row.incarnation.key.source_run;
+        let event = self.delivery_event(run, pending.scheduled_event_id).await?;
+        match event.kind {
+            HistoryEventKind::NexusOperationScheduled {
+                operation_id,
+                nexus_header,
+                ..
+            } if operation_id == pending.operation_id => Ok(nexus_header),
+            _ => Err(RecoveryError::InvalidIdentity {
+                run,
+                detail: "Nexus scheduled event does not match pending operation",
+            }
+            .into()),
+        }
+    }
+
+    // All three targets use the same pre-call gate. Count a skipped call
+    // here, but count the operation timeout only after the fenced commit
+    // (components/nexusoperations/executors.go:271-278,318-337,502-510 @ v1.32.0).
+    pub(super) async fn start_budget(
+        &self,
+        row: &OperationRow,
+        pending: &PendingNexusOperation,
+        now: OffsetDateTime,
+    ) -> Result<std::time::Duration, NexusTimeoutType> {
+        let budget = start_request_timeout(pending, now);
+        if let Err(timeout_type) = budget {
+            tracing::debug!(operation_id = %pending.operation_id, ?timeout_type, "Nexus start below minimum request timeout");
+            self.record_nexus_outbound_metric(
+                row.incarnation.key.source_run,
+                "StartOperation",
+                "operation-timeout",
+                std::time::Duration::ZERO,
+            )
+            .await;
+        }
+        budget
+    }
+
+    // Worker dispatch is local. For a pre-send error, describe the equivalent
+    // POST through the configured frontend listener (chasm/lib/nexusoperation/fx.go:155-157
+    // and common/nexus/routes.go:18-22 @ v1.32.0).
+    fn worker_request_error(
+        &self,
+        pending: &PendingNexusOperation,
+        cancel: bool,
+        error: NexusTransportError,
+    ) -> NexusTransportError {
+        let Some(id) = self.nexus_registry.endpoint_id(&pending.endpoint) else {
+            return error;
+        };
+        let Ok(mut url) = url::Url::parse(&self.nexus_completion_config.system_callback_url) else {
+            return error;
+        };
+        {
+            let Ok(mut path) = url.path_segments_mut() else {
+                return error;
+            };
+            path.pop_if_empty().extend([
+                "nexus",
+                "endpoints",
+                &id,
+                "services",
+                &pending.service,
+                &pending.operation,
+            ]);
+            if cancel {
+                path.push("cancel");
+            }
+        }
+        if !cancel {
+            url.query_pairs_mut()
+                .append_pair("callback", crate::SYSTEM_CALLBACK_URL);
+        }
+        post_error(url, error)
+    }
+
     async fn invoke_nexus_start(
         &self,
         row: &OperationRow,
         source: &tokeira_kernel::WorkflowState,
-        mut pending: PendingNexusOperation,
+        pending: PendingNexusOperation,
         originator_version: Option<WorkerDeploymentVersionRef>,
         acquisition: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
@@ -174,26 +584,12 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         // if the caller loses ownership before source_outcome can commit
         // (components/nexusoperations/executors.go:274-276,1118-1145 @ v1.32.0).
         let resolution = if endpoint_name == SYSTEM_NEXUS_ENDPOINT {
-            // Temporal trims both timeouts at scheduling. Apply the same
-            // bounds to the invocation copy so a stored untrimmed duration
-            // cannot extend the call or its retry window
-            // (components/nexusoperations/workflow/commands.go:193-218 and
-            // chasm/lib/workflow/nexus_commands.go:186-211 @ v1.32.0).
-            let close = pending
-                .schedule_to_close_timeout
-                .filter(|d| d.is_positive());
-            let run = source.workflow_run_timeout.filter(|d| d.is_positive());
-            if let Some(limit) = close.into_iter().chain(run).min() {
-                pending.schedule_to_close_timeout = Some(limit);
-                pending.schedule_to_start_timeout =
-                    pending.schedule_to_start_timeout.map(|d| d.min(limit));
-            }
             self.invoke_system(row, source.namespace_id, &pending, acquisition, owner)
                 .await?
         } else {
             match self.nexus_registry.resolve(&endpoint_name) {
-                Some(config) => match &config.target {
-                    EndpointTarget::External { address } => {
+                Some(config) => 'start: {
+                    let callback = if matches!(config.target, EndpointTarget::External { .. }) {
                         // Missing configuration fails the invocation task before the call
                         // (components/nexusoperations/executors.go:143-146,194-197 @ v1.32.0).
                         // Returning an error leaves the operation intact and lets the
@@ -223,148 +619,153 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             token: token()?,
                             link,
                         };
-                        let trace_headers = self.nexus_trace_headers();
-                        let started_at = std::time::Instant::now();
-                        let start_result = self
-                            .nexus_client
-                            .start_with_callback(address, &pending, &callback, &trace_headers)
-                            .await;
-                        let latency = started_at.elapsed();
-                        // Record the outbound StartOperation outcome (`startCallOutcomeTag @
-                        // v1.31.0`). External calls do not flow through tokeira's own frontend,
-                        // so the failure source stays unset → `_unknown_`
-                        // (`SetFailureSourceOnContext` is worker-path only,
-                        // `components/nexusoperations/fx.go @ v1.31.0`).
-                        let outcome = match &start_result {
-                            Ok(NexusStartResult::SyncCompleted { .. }) => "successful".to_string(),
-                            Ok(NexusStartResult::AsyncAccepted { .. }) => "pending".to_string(),
-                            Ok(NexusStartResult::SyncFailed { .. }) => {
-                                "operation-unsuccessful:failed".to_string()
-                            }
-                            Ok(NexusStartResult::HandlerError { error_type, .. }) => {
-                                format!("handler-error:{error_type}")
-                            }
-                            Err(_) => "unknown-error".to_string(),
-                        };
-                        self.record_external_outbound_metric(
-                            originator_run_key,
-                            "StartOperation",
-                            &outcome,
-                            latency,
-                        )
-                        .await;
-
-                        // Preserve the existing External-endpoint failure classification.
-                        // The source outcome below is still bound to the original
-                        // acquisition and scheduled-attempt identity.
-                        match start_result {
-                            Ok(NexusStartResult::SyncCompleted { result, links }) => {
-                                tokeira_kernel::NexusResolution::Completed { result, links }
-                            }
-                            Ok(NexusStartResult::AsyncAccepted {
-                                operation_token,
-                                links,
-                            }) => tokeira_kernel::NexusResolution::Started {
-                                operation_token,
-                                links,
-                            },
-                            Ok(NexusStartResult::SyncFailed { message }) => {
-                                terminal_nexus_call_failure_resolution(
-                                    message,
-                                    "NexusOperationFailure",
-                                    false,
-                                    &endpoint_name,
-                                    &service,
-                                    &operation,
-                                    scheduled_event_id,
-                                )
-                            }
-                            Ok(NexusStartResult::HandlerError {
-                                error_type,
-                                failure,
-                                ..
-                            }) => external_handler_error_resolution(
-                                &error_type,
-                                failure.as_ref(),
-                                &endpoint_name,
-                                &service,
-                                &operation,
-                                scheduled_event_id,
-                            ),
-                            Err(error) => terminal_nexus_call_failure_resolution(
-                                error.to_string(),
-                                "CallError",
-                                true,
-                                &endpoint_name,
-                                &service,
-                                &operation,
-                                scheduled_event_id,
-                            ),
-                        }
+                        Some(callback)
+                    } else {
+                        None
+                    };
+                    let worker_link = if callback.is_none() && self.namespace_resolver.is_some() {
+                        Some(caller().await?)
+                    } else {
+                        None
+                    };
+                    if let Err(timeout_type) =
+                        self.start_budget(row, &pending, self.clock.now()).await
+                    {
+                        break 'start NexusResolution::TimedOut { timeout_type };
                     }
-                    EndpointTarget::Worker {
-                        namespace_id,
-                        task_queue,
-                    } => {
-                        // The handler copies this URL onto its backing workflow. Resolve
-                        // the listener only when that workflow closes, so admission needs
-                        // no external address rule for worker callbacks (components/nexusoperations/executors.go:124-141,
-                        // 258-265 @ v1.32.0). The token and request share the operation id
-                        // so completion can identify the original scheduled event.
-                        let (callback_url, callback_token) = match token() {
-                            Ok(encoded) => (
-                                Some(crate::nexus::SYSTEM_CALLBACK_URL.to_owned()),
-                                Some(encoded),
-                            ),
-                            Err(error) => {
-                                // Encoding a small struct cannot realistically fail; if it
-                                // somehow does, dispatch without a callback rather than
-                                // dropping the operation (the caller would then rely on its
-                                // schedule-to-close timeout). Never abort the dispatch.
-                                tracing::warn!(
-                                    ?error,
-                                    operation_id = %operation_id,
-                                    "failed to encode nexus completion token; dispatching without callback"
-                                );
-                                (None, None)
-                            }
-                        };
-                        let request = NexusTaskRequest::StartOperation {
-                            service,
-                            operation,
-                            request_id: operation_id.clone(),
-                            payload: input.0.first().cloned(),
-                            scheduled_time: Some(scheduled_at),
-                            callback_url,
-                            callback_token,
-                        };
-                        self.nexus_broker
-                            .publish_recoverable_workflow(
-                                NexusQueueKey::from_version(
-                                    *namespace_id,
-                                    task_queue.clone(),
-                                    originator_version.as_ref(),
-                                ),
+                    let mut headers = self.scheduled_headers(row, &pending).await?;
+                    // Storage latency spends the same budget as queue time
+                    // (components/nexusoperations/executors.go:220-247,387-393 @ v1.32.0).
+                    let now = self.clock.now();
+                    let request = match self.start_budget(row, &pending, now).await {
+                        Ok(request) => request,
+                        Err(timeout_type) => {
+                            break 'start NexusResolution::TimedOut { timeout_type };
+                        }
+                    };
+                    set_operation_timeout(&pending, now, &mut headers);
+                    let timeouts = NexusRequestOptions { request, headers };
+                    match &config.target {
+                        EndpointTarget::External { address } => {
+                            let trace_headers = self.nexus_trace_headers();
+                            let started_at = std::time::Instant::now();
+                            let start_result = self
+                                .nexus_client
+                                .start_with_callback(
+                                    address,
+                                    &pending,
+                                    callback
+                                        .as_ref()
+                                        .expect("external callback prepared before dispatch"),
+                                    timeouts,
+                                    &trace_headers,
+                                )
+                                .await;
+                            let latency = started_at.elapsed();
+                            let outcome = start_outcome(&start_result);
+                            self.record_nexus_outbound_metric(
                                 originator_run_key,
-                                operation_id,
-                                scheduled_event_id,
-                                delivery,
-                                request,
-                                NexusDeliveryAuthority::new(row.clone(), acquisition.clone()),
+                                "StartOperation",
+                                &outcome,
+                                latency,
                             )
                             .await;
-                        return Ok(());
+
+                            start_resolution(
+                                self.identities.as_ref(),
+                                &pending,
+                                start_result,
+                                self.clock.now(),
+                            )?
+                        }
+                        EndpointTarget::Worker {
+                            namespace_id,
+                            task_queue,
+                        } => {
+                            let mut timeouts = timeouts;
+                            start_headers(
+                                &mut timeouts.headers,
+                                &operation_id,
+                                worker_link.as_ref(),
+                            );
+                            if let Err(error) = http_headers(&timeouts.headers) {
+                                let error = self.worker_request_error(&pending, false, error);
+                                self.record_nexus_outbound_metric(
+                                    originator_run_key,
+                                    "StartOperation",
+                                    "unknown-error",
+                                    std::time::Duration::ZERO,
+                                )
+                                .await;
+                                break 'start start_resolution(
+                                    self.identities.as_ref(),
+                                    &pending,
+                                    Err(error.into()),
+                                    self.clock.now(),
+                                )?;
+                            }
+                            // The handler copies this URL onto its backing workflow. Resolve
+                            // the listener only when that workflow closes, so admission needs
+                            // no external address rule for worker callbacks (components/nexusoperations/executors.go:124-141,
+                            // 258-265 @ v1.32.0). The token and request share the operation id
+                            // so completion can identify the original scheduled event.
+                            let (callback_url, callback_token) = match token() {
+                                Ok(encoded) => (
+                                    Some(crate::nexus::SYSTEM_CALLBACK_URL.to_owned()),
+                                    Some(encoded),
+                                ),
+                                Err(error) => {
+                                    // Encoding a small struct cannot realistically fail; if it
+                                    // somehow does, dispatch without a callback rather than
+                                    // dropping the operation (the caller would then rely on its
+                                    // schedule-to-close timeout). Never abort the dispatch.
+                                    tracing::warn!(
+                                        ?error,
+                                        operation_id = %operation_id,
+                                        "failed to encode nexus completion token; dispatching without callback"
+                                    );
+                                    (None, None)
+                                }
+                            };
+                            let request = NexusTaskRequest::StartOperation {
+                                service,
+                                operation,
+                                request_id: operation_id.clone(),
+                                payload: input.0.first().cloned(),
+                                scheduled_time: Some(scheduled_at),
+                                callback_url,
+                                callback_token,
+                            };
+                            self.nexus_broker
+                                .publish_recoverable_workflow(
+                                    NexusQueueKey::from_version(
+                                        *namespace_id,
+                                        task_queue.clone(),
+                                        originator_version.as_ref(),
+                                    ),
+                                    originator_run_key,
+                                    operation_id,
+                                    scheduled_event_id,
+                                    delivery,
+                                    request,
+                                    NexusDeliveryAuthority::new(
+                                        row.clone(),
+                                        acquisition.clone(),
+                                        now,
+                                        timeouts.request,
+                                    ),
+                                    timeouts.headers,
+                                )
+                                .await;
+                            return Ok(());
+                        }
                     }
-                },
+                }
                 // Deletion between admission and delivery is terminal
                 // (components/nexusoperations/executors.go:174-191 @ v1.32.0).
-                None => external_handler_error_resolution(
-                    "NOT_FOUND",
-                    Some(&missing_endpoint()),
-                    &endpoint_name,
-                    &service,
-                    &operation,
-                    scheduled_event_id,
+                None => terminal_nexus_failure(
+                    &pending,
+                    handler_failure("NOT_FOUND", "endpoint not registered"),
                 ),
             }
         };
@@ -417,7 +818,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         let Some(config) = self.nexus_registry.resolve(&endpoint_name) else {
             // The cancellation records the handler failure directly
             // (components/nexusoperations/executors.go:694-709,864-871 @ v1.32.0).
-            let failure = external_handler_failure("NOT_FOUND", Some(&missing_endpoint()));
+            let failure = handler_failure("NOT_FOUND", "endpoint not registered");
             self.persist_nexus_cancel(
                 row,
                 acquisition,
@@ -432,6 +833,50 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             return Ok(());
         };
 
+        // Skip history when the call cannot start, then charge the read
+        // against both clocks (components/nexusoperations/executors.go:715-736,844-851 @ v1.32.0).
+        let options = match cancel_request_timeout(&pending, self.clock.now()) {
+            Err(kind) => Err(kind),
+            Ok(_) => {
+                let headers = self.scheduled_headers(row, &pending).await?;
+                let now = self.clock.now();
+                cancel_request_timeout(&pending, now)
+                    .map(|request| (now, NexusRequestOptions { request, headers }))
+            }
+        };
+        let (sent_at, timeouts) = match options {
+            Ok(request) => request,
+            Err(timeout_type) => {
+                // A failed cancellation leaves the operation running. The
+                // operation timer or completion can still win the race
+                // (components/nexusoperations/executors.go:45-47,784-792,858-889,998-1006,1081-1089 @ v1.32.0).
+                tracing::debug!(%operation_id, ?timeout_type, "Nexus cancel below minimum request timeout");
+                self.record_nexus_outbound_metric(
+                    originator_run_key,
+                    "CancelOperation",
+                    "operation-timeout",
+                    std::time::Duration::ZERO,
+                )
+                .await;
+                let name = crate::nexus::nexus_timeout_name(timeout_type);
+                let failure = call_error_failure(
+                    format!("not enough time to execute another request before {name} timeout"),
+                    true,
+                );
+                return self
+                    .persist_nexus_cancel(
+                        row,
+                        acquisition,
+                        owner,
+                        &pending,
+                        requested_event_id,
+                        NexusCancellationAttemptOutcome::NonRetryableFailure {
+                            failure: failure_to_payload(&failure),
+                        },
+                    )
+                    .await;
+            }
+        };
         match &config.target {
             EndpointTarget::External { address } => {
                 let trace_headers = self.nexus_trace_headers();
@@ -443,6 +888,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         &service,
                         &pending.operation,
                         &pending.operation_token,
+                        timeouts,
                         &trace_headers,
                     )
                     .await;
@@ -452,11 +898,10 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     Ok(NexusCancelResult::HandlerError { error_type, .. }) => {
                         format!("handler-error:{error_type}")
                     }
-                    Ok(NexusCancelResult::UnexpectedResponse { .. }) | Err(_) => {
-                        "unknown-error".to_string()
-                    }
+                    Err(error) => transport_outcome(error).to_string(),
+                    Ok(NexusCancelResult::UnexpectedResponse { .. }) => "unknown-error".to_string(),
                 };
-                self.record_external_outbound_metric(
+                self.record_nexus_outbound_metric(
                     originator_run_key,
                     "CancelOperation",
                     &metric_outcome,
@@ -472,23 +917,25 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         failure,
                         retryable,
                     }) => cancellation_failure_outcome(
+                        self.identities.as_ref(),
                         &pending,
-                        external_handler_failure(&error_type, failure.as_ref()),
+                        external_handler_failure(&error_type, failure.as_ref())?,
                         retryable,
                         now,
                     ),
                     Ok(NexusCancelResult::UnexpectedResponse { message }) => {
                         cancellation_failure_outcome(
+                            self.identities.as_ref(),
                             &pending,
                             call_error_failure(message, false),
                             true,
                             now,
                         )
                     }
-                    Err(error) => cancellation_failure_outcome(
-                        &pending,
-                        call_error_failure(error.to_string(), false),
-                        true,
+                    Err(error) => cancel_transport_failure(
+                        self.identities.as_ref(),
+                        cancellation.attempt,
+                        &error,
                         now,
                     ),
                 };
@@ -506,6 +953,34 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 namespace_id,
                 task_queue,
             } => {
+                let mut timeouts = timeouts;
+                cancel_headers(&mut timeouts.headers, &pending.operation_token);
+                if let Err(error) = http_headers(&timeouts.headers) {
+                    let error = self.worker_request_error(&pending, true, error);
+                    self.record_nexus_outbound_metric(
+                        originator_run_key,
+                        "CancelOperation",
+                        "unknown-error",
+                        std::time::Duration::ZERO,
+                    )
+                    .await;
+                    let outcome = cancel_transport_failure(
+                        self.identities.as_ref(),
+                        cancellation.attempt,
+                        &error.into(),
+                        self.clock.now(),
+                    );
+                    return self
+                        .persist_nexus_cancel(
+                            row,
+                            acquisition,
+                            owner,
+                            &pending,
+                            requested_event_id,
+                            outcome,
+                        )
+                        .await;
+                }
                 let request = NexusTaskRequest::CancelOperation {
                     service,
                     operation_id: operation_id.clone(),
@@ -524,7 +999,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         scheduled_event_id,
                         delivery,
                         request,
-                        NexusDeliveryAuthority::new(row.clone(), acquisition.clone()),
+                        NexusDeliveryAuthority::new(
+                            row.clone(),
+                            acquisition.clone(),
+                            sent_at,
+                            timeouts.request,
+                        ),
+                        timeouts.headers,
                     )
                     .await;
             }
@@ -556,13 +1037,6 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         )
         .await?;
         Ok(())
-    }
-}
-
-fn missing_endpoint() -> NexusHttpFailureBody {
-    NexusHttpFailureBody {
-        message: "endpoint not registered".into(),
-        ..Default::default()
     }
 }
 
@@ -608,7 +1082,603 @@ fn render_callback(mut template: &str, name: &str, id: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nexus_http::{handler_response, start_response};
     use proptest::prelude::*;
+    use reqwest::{StatusCode, header::HeaderMap};
+    use tokeira_proto::{conversions::common::payload_to_failure, failure::failure::FailureInfo};
+
+    fn pending() -> PendingNexusOperation {
+        PendingNexusOperation {
+            operation_id: "operation".into(),
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "work".into(),
+            scheduled_event_id: 5,
+            input: Default::default(),
+            schedule_to_close_timeout: Some(Duration::seconds(12)),
+            schedule_to_start_timeout: Some(Duration::seconds(6)),
+            start_to_close_timeout: Some(Duration::seconds(9)),
+            scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            started: false,
+            started_at: None,
+            attempt: 0,
+            last_attempt_complete_time: None,
+            last_attempt_failure: None,
+            next_attempt_at: None,
+            operation_token: String::new(),
+            cancellation: None,
+        }
+    }
+
+    #[test]
+    fn start_hides_only_the_deadline_and_cancel_keeps_the_post_error() {
+        let op = pending();
+        let url = url::Url::parse("https://h/svc/op/cancel").unwrap();
+        let error: anyhow::Error = post_error(
+            url,
+            NexusTransportError::Deadline("context deadline exceeded".into()),
+        )
+        .into();
+        let NexusCancellationAttemptOutcome::RetryableFailure { failure, .. } =
+            cancel_transport_failure(&tokeira_types::RandomIdentities, 0, &error, op.scheduled_at)
+        else {
+            panic!("expected retry")
+        };
+        assert_eq!(
+            payload_to_failure(&failure).message,
+            r#"Post "https://h/svc/op/cancel": context deadline exceeded"#
+        );
+        for (error, expected) in [
+            (error, "request timed out"),
+            (
+                post_error(
+                    url::Url::parse("https://h/svc/op").unwrap(),
+                    NexusTransportError::Request("dial tcp: lookup h: no such host".into()),
+                )
+                .into(),
+                r#"Post "https://h/svc/op": dial tcp: lookup h: no such host"#,
+            ),
+        ] {
+            let NexusResolution::AttemptFailed { failure, .. } = start_resolution(
+                &tokeira_types::RandomIdentities,
+                &op,
+                Err(error),
+                op.scheduled_at,
+            )
+            .unwrap() else {
+                panic!("expected retry")
+            };
+            assert_eq!(payload_to_failure(&failure).message, expected);
+        }
+    }
+
+    #[test]
+    fn synchronous_failure_preserves_typed_and_unwrapped_causes() {
+        let op = pending();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("nexus-operation-state", "failed".parse().unwrap());
+        let resolve = |body| {
+            let result = start_response(StatusCode::FAILED_DEPENDENCY, &headers, body);
+            assert_eq!(start_outcome(&result), "operation-unsuccessful:failed");
+            let NexusResolution::Failed { failure } = start_resolution(
+                &tokeira_types::RandomIdentities,
+                &op,
+                result,
+                op.scheduled_at,
+            )
+            .unwrap() else {
+                panic!("expected terminal failure")
+            };
+            let wrapper = payload_to_failure(&failure);
+            assert!(matches!(
+                wrapper.failure_info,
+                Some(FailureInfo::NexusOperationExecutionFailureInfo(_))
+            ));
+            wrapper.cause.unwrap()
+        };
+        let typed = resolve(br#"{"message":"rejected","metadata":{"type":"nexus.OperationError"},"details":{"state":"failed"},"cause":{"message":"detail"}}"#);
+        assert_eq!(typed.message, "rejected");
+        assert!(
+            matches!(typed.failure_info, Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "OperationError" && info.non_retryable)
+        );
+        assert_eq!(typed.cause.unwrap().message, "detail");
+        let legacy = resolve(br#"{"message":"detail"}"#);
+        assert_eq!(legacy.message, "detail");
+        assert!(legacy.failure_info.is_none());
+        assert_eq!(resolve(br#"{"metadata":{"type":"nexus.OperationError","unwrap-error":"true"},"details":{"state":"failed"},"cause":{"message":"detail"}}"#), legacy);
+    }
+
+    fn temporal_cause() -> serde_json::Value {
+        serde_json::json!({
+            "message":"handler detail","stackTrace":"worker.go:17",
+            "metadata":{"type":"temporal.api.failure.v1.Failure"},
+            "details":{
+                "source":"GoSDK","message":"omitted","stackTrace":"omitted",
+                "encodedAttributes":{"metadata":{"encoding":"AP8="},"data":"YWJj"},
+                "applicationFailureInfo":{
+                    "type":"MyError","nonRetryable":true,"nextRetryDelay":"1.250s",
+                    "details":{"payloads":[{"data":"AAE=","externalPayloads":[{"sizeBytes":"500"}]}]}
+                },
+                "futureField":true,
+                "cause":{"message":"duplicate"}
+            },
+            "cause":{
+                "metadata":{"type":"temporal.api.failure.v1.Failure"},
+                "message":"root",
+                "details":{"timeoutFailureInfo":{"timeoutType":"TIMEOUT_TYPE_START_TO_CLOSE"}}
+            }
+        })
+    }
+
+    fn assert_temporal_cause(cause: &tokeira_proto::failure::Failure) {
+        assert_eq!(cause.message, "handler detail");
+        assert_eq!(cause.stack_trace, "worker.go:17");
+        assert_eq!(cause.source, "GoSDK");
+        let attrs = cause.encoded_attributes.as_ref().unwrap();
+        assert_eq!(attrs.data, b"abc");
+        assert_eq!(attrs.metadata["encoding"], [0, 255]);
+        let Some(FailureInfo::ApplicationFailureInfo(info)) = &cause.failure_info else {
+            panic!("missing application cause")
+        };
+        assert_eq!(info.r#type, "MyError");
+        assert!(info.non_retryable);
+        assert_eq!(
+            info.next_retry_delay,
+            Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 250_000_000
+            })
+        );
+        let detail = &info.details.as_ref().unwrap().payloads[0];
+        assert_eq!(detail.data, [0, 1]);
+        assert_eq!(detail.external_payloads[0].size_bytes, 500);
+        let root = cause.cause.as_ref().unwrap();
+        assert_eq!(root.message, "root");
+        assert!(
+            matches!(&root.failure_info,Some(FailureInfo::TimeoutFailureInfo(info)) if info.timeout_type == 1)
+        );
+    }
+
+    fn operation_reply(state: &str, cause: serde_json::Value) -> NexusResolution {
+        let op = pending();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "metadata":{"type":"nexus.OperationError","unwrap-error":"true"},
+            "details":{"state":state},
+            "cause":cause,
+        }))
+        .unwrap();
+        let headers = HeaderMap::from_iter([(
+            reqwest::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]);
+        let response = start_response(StatusCode::FAILED_DEPENDENCY, &headers, &body);
+        assert!(response.is_ok(), "{response:?}");
+        start_resolution(
+            &tokeira_types::RandomIdentities,
+            &op,
+            response,
+            op.scheduled_at,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn temporal_operation_failure_preserves_proto_details_and_nested_cause() {
+        let NexusResolution::Failed { failure } = operation_reply("failed", temporal_cause())
+        else {
+            panic!()
+        };
+        assert_temporal_cause(&payload_to_failure(&failure).cause.unwrap());
+        let mut broken = temporal_cause();
+        broken["details"]["encodedAttributes"]["data"] = serde_json::json!("invalid!");
+        let body = serde_json::from_value(broken).unwrap();
+        assert!(super::super::super::http_failure(&body).is_err());
+    }
+
+    #[test]
+    fn temporal_handler_failure_preserves_encoded_attributes_and_cause_on_both_methods() {
+        let op = pending();
+        let headers = HeaderMap::from_iter([(
+            reqwest::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "metadata":{"type":"nexus.HandlerError"},
+            "details":{"type":"UNAVAILABLE","encodedAttributes":"eyJkYXRhIjoiWVdKaiJ9"},
+            "cause":temporal_cause()
+        }))
+        .unwrap();
+        let result = start_response(StatusCode::SERVICE_UNAVAILABLE, &headers, &body);
+        let NexusResolution::AttemptFailed { failure, .. } = start_resolution(
+            &tokeira_types::RandomIdentities,
+            &op,
+            result,
+            op.scheduled_at,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let (kind, body, retry) =
+            handler_response(StatusCode::SERVICE_UNAVAILABLE, &headers, &body).unwrap();
+        let handler = external_handler_failure(&kind, body.as_ref()).unwrap();
+        let NexusCancellationAttemptOutcome::RetryableFailure {
+            failure: cancel, ..
+        } = cancellation_failure_outcome(
+            &tokeira_types::RandomIdentities,
+            &op,
+            handler,
+            retry,
+            op.scheduled_at,
+        )
+        else {
+            panic!()
+        };
+        assert_eq!(failure, cancel);
+        let handler = payload_to_failure(&failure);
+        assert_eq!(handler.encoded_attributes.unwrap().data, b"abc");
+        assert_temporal_cause(&handler.cause.unwrap());
+    }
+
+    #[test]
+    fn synchronous_cancellation_normalizes_only_non_canceled_causes() {
+        for native in [false, true] {
+            let mut cause = temporal_cause();
+            if native {
+                cause["details"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("applicationFailureInfo");
+                cause["details"]["canceledFailureInfo"] = serde_json::json!({"identity":"caller","details":{"payloads":[{"data":"YQ=="}]}});
+            }
+            let NexusResolution::CanceledWithFailure { failure } =
+                operation_reply("canceled", cause)
+            else {
+                panic!()
+            };
+            let wrapper = payload_to_failure(&failure);
+            assert!(matches!(
+                wrapper.failure_info,
+                Some(FailureInfo::NexusOperationExecutionFailureInfo(_))
+            ));
+            let canceled = wrapper.cause.unwrap();
+            assert_eq!(canceled.message, "handler detail");
+            assert_eq!(canceled.stack_trace, "worker.go:17");
+            assert_eq!(canceled.cause.unwrap().message, "root");
+            let Some(FailureInfo::CanceledFailureInfo(info)) = canceled.failure_info else {
+                panic!()
+            };
+            if native {
+                assert_eq!(info.identity, "caller");
+                assert_eq!(info.details.unwrap().payloads[0].data, b"a");
+                assert_eq!(canceled.encoded_attributes.unwrap().data, b"abc");
+            } else {
+                assert_eq!(info, Default::default());
+                assert!(canceled.encoded_attributes.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_handler_defaults_include_non_retryable_conflict() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        for kind in [
+            "BAD_REQUEST",
+            "UNAUTHENTICATED",
+            "UNAUTHORIZED",
+            "NOT_FOUND",
+            "NOT_IMPLEMENTED",
+            "CONFLICT",
+            "INTERNAL",
+            "UPSTREAM_TIMEOUT",
+            "UNKNOWN",
+        ] {
+            let body = serde_json::json!({"metadata":{"type":"nexus.HandlerError"}, "details":{"type":kind}});
+            let (actual, _, retryable) = handler_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &headers,
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(actual, kind);
+            assert_eq!(
+                retryable,
+                matches!(kind, "INTERNAL" | "UPSTREAM_TIMEOUT" | "UNKNOWN")
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_backs_off_with_direct_handler_failure() {
+        let op = pending();
+        let headers = HeaderMap::from_iter([(
+            reqwest::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]);
+        let body = br#"{"message":"overloaded","metadata":{"type":"nexus.HandlerError"},"details":{"type":"UNAVAILABLE"}}"#;
+        let result = start_response(StatusCode::SERVICE_UNAVAILABLE, &headers, body);
+        assert_eq!(start_outcome(&result), "handler-error:UNAVAILABLE");
+        let NexusResolution::AttemptFailed {
+            failure,
+            completed_at,
+            next_attempt_at,
+        } = start_resolution(
+            &tokeira_types::RandomIdentities,
+            &op,
+            result,
+            op.scheduled_at,
+        )
+        .unwrap()
+        else {
+            panic!("expected backoff")
+        };
+        assert_eq!(completed_at, op.scheduled_at);
+        assert!(
+            (Duration::milliseconds(800)..Duration::SECOND)
+                .contains(&(next_attempt_at - completed_at))
+        );
+        let cause = payload_to_failure(&failure);
+        assert_eq!(cause.message, "overloaded");
+        assert!(
+            matches!(cause.failure_info, Some(FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == "UNAVAILABLE" && info.retry_behavior == 0)
+        );
+        assert!(cause.cause.is_none());
+        let plain = start_response(StatusCode::SERVICE_UNAVAILABLE, &HeaderMap::new(), b"");
+        assert!(matches!(
+            start_resolution(
+                &tokeira_types::RandomIdentities,
+                &op,
+                plain,
+                op.scheduled_at
+            )
+            .unwrap(),
+            NexusResolution::AttemptFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn bad_request_terminates_unless_overridden() {
+        let op = pending();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let body = br#"{"message":"bad input"}"#;
+        let result = start_response(StatusCode::BAD_REQUEST, &headers, body);
+        assert_eq!(start_outcome(&result), "handler-error:BAD_REQUEST");
+        let NexusResolution::Failed { failure } = start_resolution(
+            &tokeira_types::RandomIdentities,
+            &op,
+            result,
+            op.scheduled_at,
+        )
+        .unwrap() else {
+            panic!("expected terminal failure")
+        };
+        let wrapped = payload_to_failure(&failure);
+        let handler = wrapped.cause.unwrap();
+        assert!(
+            matches!(handler.failure_info, Some(FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == "BAD_REQUEST")
+        );
+        assert_eq!(handler.cause.unwrap().message, "bad input");
+        headers.insert("nexus-request-retryable", "true".parse().unwrap());
+        let result = start_response(StatusCode::BAD_REQUEST, &headers, body);
+        let NexusResolution::AttemptFailed { failure, .. } = start_resolution(
+            &tokeira_types::RandomIdentities,
+            &op,
+            result,
+            op.scheduled_at,
+        )
+        .unwrap() else {
+            panic!("expected backoff")
+        };
+        assert!(
+            matches!(payload_to_failure(&failure).failure_info, Some(FailureInfo::NexusHandlerFailureInfo(info)) if info.retry_behavior == 1)
+        );
+    }
+
+    #[test]
+    fn cancel_handler_response_uses_retry_override_and_direct_failure() {
+        let op = pending();
+        for (status, override_value, retry, kind) in [
+            (StatusCode::SERVICE_UNAVAILABLE, None, true, "UNAVAILABLE"),
+            (StatusCode::BAD_REQUEST, None, false, "BAD_REQUEST"),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("false"),
+                false,
+                "UNAVAILABLE",
+            ),
+            (StatusCode::BAD_REQUEST, Some("true"), true, "BAD_REQUEST"),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = override_value {
+                headers.insert("nexus-request-retryable", value.parse().unwrap());
+            }
+            let (error_type, body, retryable) = handler_response(status, &headers, b"").unwrap();
+            assert_eq!(retryable, retry);
+            let failure = external_handler_failure(&error_type, body.as_ref()).unwrap();
+            let outcome = cancellation_failure_outcome(
+                &tokeira_types::RandomIdentities,
+                &op,
+                failure,
+                retryable,
+                op.scheduled_at,
+            );
+            let failure = match outcome {
+                NexusCancellationAttemptOutcome::RetryableFailure { failure, .. } if retry => {
+                    failure
+                }
+                NexusCancellationAttemptOutcome::NonRetryableFailure { failure } if !retry => {
+                    failure
+                }
+                _ => panic!("unexpected cancellation outcome"),
+            };
+            assert!(
+                matches!(payload_to_failure(&failure).failure_info, Some(FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == kind)
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_responses_retry_as_call_errors() {
+        let op = pending();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("nexus-request-retryable", "false".parse().unwrap());
+        let mut malformed = headers.clone();
+        malformed.insert("nexus-link", "bad".parse().unwrap());
+        for result in [
+            start_response(StatusCode::CREATED, &headers, b"no"),
+            start_response(StatusCode::CREATED, &HeaderMap::new(), b"{}"),
+            start_response(
+                StatusCode::CREATED,
+                &headers,
+                br#"{"state":"done","token":"a"}"#,
+            ),
+            start_response(StatusCode::CREATED, &headers, br#"{"state":"running"}"#),
+            start_response(StatusCode::OK, &malformed, b""),
+            start_response(StatusCode::IM_A_TEAPOT, &headers, b""),
+        ] {
+            assert_eq!(start_outcome(&result), "unknown-error");
+            let message = result.as_ref().unwrap_err().to_string();
+            let NexusResolution::AttemptFailed { failure, .. } = start_resolution(
+                &tokeira_types::RandomIdentities,
+                &op,
+                result,
+                op.scheduled_at,
+            )
+            .unwrap() else {
+                panic!("expected backoff")
+            };
+            let failure = payload_to_failure(&failure);
+            assert_eq!(failure.message, message);
+            assert!(
+                matches!(failure.failure_info, Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "CallError" && !info.non_retryable)
+            );
+        }
+        assert!(handler_response(StatusCode::IM_A_TEAPOT, &headers, b"").is_err());
+    }
+
+    #[test]
+    fn oversized_response_and_token_end_start_only() {
+        let op = pending();
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let info = serde_json::to_vec(&serde_json::json!({"state":"running","token":"a".repeat(crate::MAX_NEXUS_OPERATION_TOKEN_LENGTH+1)})).unwrap();
+        let large = vec![b'a'; crate::nexus_http::NEXUS_PAYLOAD_SIZE_LIMIT];
+        for (result, outcome, expected) in [
+            (
+                start_response(StatusCode::OK, &headers, &large),
+                "unknown-error",
+                "http: response body too large",
+            ),
+            (
+                start_response(StatusCode::CREATED, &headers, &info),
+                "invalid-operation-token",
+                "invalid operation token: length exceeds allowed limit (4097/4096)",
+            ),
+        ] {
+            assert_eq!(start_outcome(&result), outcome);
+            let error = result.as_ref().unwrap_err();
+            assert!(matches!(
+                cancel_transport_failure(
+                    &tokeira_types::RandomIdentities,
+                    0,
+                    error,
+                    op.scheduled_at
+                ),
+                NexusCancellationAttemptOutcome::RetryableFailure { .. }
+            ));
+            let NexusResolution::Failed { failure } = start_resolution(
+                &tokeira_types::RandomIdentities,
+                &op,
+                result,
+                op.scheduled_at,
+            )
+            .unwrap() else {
+                panic!("expected terminal failure")
+            };
+            let cause = payload_to_failure(&failure).cause.unwrap();
+            assert_eq!(cause.message, expected);
+            assert!(
+                matches!(cause.failure_info, Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "CallError" && info.non_retryable)
+            );
+        }
+    }
+
+    #[test]
+    fn start_timeout_uses_scheduled_time_and_separate_operation_header() {
+        let mut op = pending();
+        let now = op.scheduled_at + Duration::milliseconds(4500);
+        assert_eq!(
+            start_request_timeout(&op, now).unwrap(),
+            std::time::Duration::from_millis(1500)
+        );
+        let header = |op: &PendingNexusOperation, at, original: Option<&str>| {
+            let mut headers = BTreeMap::new();
+            if let Some(value) = original {
+                headers.insert(HEADER_OPERATION_TIMEOUT.into(), value.to_owned());
+            }
+            set_operation_timeout(op, at, &mut headers);
+            headers.remove(HEADER_OPERATION_TIMEOUT)
+        };
+        assert_eq!(header(&op, now, None).as_deref(), Some("7500ms"));
+        assert_eq!(header(&op, now, Some("30s")).as_deref(), Some("30s"));
+        assert_eq!(header(&op, now, Some("")).as_deref(), Some("7500ms"));
+        assert_eq!(
+            start_request_timeout(&op, now + Duration::NANOSECOND),
+            Err(NexusTimeoutType::ScheduleToStart)
+        );
+        op.schedule_to_start_timeout = Some(Duration::ZERO);
+        assert_eq!(
+            start_request_timeout(&op, now).unwrap(),
+            std::time::Duration::from_millis(7500)
+        );
+        assert_eq!(
+            start_request_timeout(&op, op.scheduled_at + Duration::seconds(11)),
+            Err(NexusTimeoutType::ScheduleToClose)
+        );
+        assert_eq!(
+            start_request_timeout(&op, op.scheduled_at).unwrap(),
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            header(&op, op.scheduled_at, None).as_deref(),
+            Some("9000ms")
+        );
+        op.schedule_to_close_timeout = None;
+        assert_eq!(header(&op, now, None).as_deref(), Some("9000ms"));
+        op.start_to_close_timeout = None;
+        assert_eq!(header(&op, now, None), None);
+        assert_eq!(header(&op, now, Some("")).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn cancel_timeout_uses_both_anchors() {
+        let mut op = pending();
+        op.started = true;
+        op.started_at = Some(op.scheduled_at + Duration::seconds(2));
+        let now = op.scheduled_at + Duration::seconds(9);
+        assert_eq!(
+            cancel_request_timeout(&op, now).unwrap(),
+            std::time::Duration::from_secs(2)
+        );
+        let later = now + Duration::seconds(1);
+        assert_eq!(
+            cancel_request_timeout(&op, later),
+            Err(NexusTimeoutType::ScheduleToClose)
+        );
+        op.schedule_to_close_timeout = None;
+        assert_eq!(
+            cancel_request_timeout(&op, later),
+            Err(NexusTimeoutType::StartToClose)
+        );
+        op.schedule_to_close_timeout = Some(Duration::milliseconds(10500));
+        assert_eq!(
+            cancel_request_timeout(&op, now).unwrap(),
+            std::time::Duration::from_millis(1500)
+        );
+    }
 
     proptest! {
         // Feature: v132-nexus, Property 12: namespace substitution is single-pass

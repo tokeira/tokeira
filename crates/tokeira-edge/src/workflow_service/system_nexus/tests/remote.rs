@@ -2,6 +2,7 @@
 //! discovery holds the source outcome open until the duplicate is observed.
 
 use super::*;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -138,6 +139,7 @@ impl SystemNexusHandler for Enabled {
                         operation_id: pending.operation_id.clone(),
                         scheduled_event_id: pending.scheduled_event_id,
                         resolution: service_failure(
+                            &RandomIdentities,
                             pending,
                             SystemNexusFailure {
                                 system_resource_exhausted: false,
@@ -800,7 +802,7 @@ async fn exercise_policy(
                     "system Nexus target owner unavailable".into(),
                 )),
             };
-            match service_failure(&op, error, op.scheduled_at) {
+            match service_failure(&RandomIdentities, &op, error, op.scheduled_at) {
                 NexusResolution::AttemptFailed { failure, .. } => {
                     let saved = &state.pending_nexus_operations[&op.operation_id];
                     assert_eq!(saved.attempt, 1, "{case:?}");
@@ -1238,36 +1240,32 @@ async fn system_nexus_repeat_validates_use_existing() {
 
 #[tokio::test(start_paused = true)]
 async fn system_nexus_minimum_precedes_delivery() {
+    let recorder = DebuggingRecorder::new();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let mut skipped = 0;
     for local in [true, false] {
         for millis in [1499, 1500, 1501] {
             let req = valid();
             let timeout = time::Duration::milliseconds(millis + 1000);
             let longer = time::Duration::minutes(1);
-            for (start, close, scenario, timeout_type) in [
-                (
-                    Some(timeout),
-                    Some(longer),
-                    Case::Deliver,
-                    NexusTimeoutType::ScheduleToStart,
-                ),
-                (
-                    Some(longer),
-                    Some(timeout),
-                    Case::Deliver,
-                    NexusTimeoutType::ScheduleToStart,
-                ),
+            let start_timeout = (millis < 1500).then_some(NexusTimeoutType::ScheduleToStart);
+            let close_timeout = (millis < 1500).then_some(NexusTimeoutType::ScheduleToClose);
+            for (start, close, scenario, expected_timeout) in [
+                (Some(timeout), Some(longer), Case::Deliver, start_timeout),
+                (Some(timeout), Some(timeout), Case::Deliver, start_timeout),
+                (None, Some(timeout), Case::Deliver, close_timeout),
                 (
                     None,
                     Some(timeout),
-                    Case::Deliver,
-                    NexusTimeoutType::ScheduleToClose,
-                ),
-                (
-                    None,
-                    None,
                     Case::RunTimeout(timeout),
-                    NexusTimeoutType::ScheduleToClose,
+                    close_timeout,
                 ),
+                // The fixture writes history directly. A recorded longer start or
+                // absent close survives recovery on either owner. Only the
+                // command handler applies the bounds (components/nexusoperations/workflow/commands.go:193-234,
+                // components/nexusoperations/executors.go:220-230 @ v1.32.0).
+                (Some(longer), Some(timeout), Case::Deliver, None),
+                (None, None, Case::RunTimeout(timeout), None),
             ] {
                 let mut op = pending(&req);
                 op.schedule_to_start_timeout = start;
@@ -1282,7 +1280,8 @@ async fn system_nexus_minimum_precedes_delivery() {
                     .read_history_to_end(case.source, 0)
                     .await
                     .unwrap();
-                let admitted = millis >= 1500;
+                let admitted = expected_timeout.is_none();
+                skipped += u64::from(!admitted);
                 assert_eq!(
                     case.target_handler.executions.load(Ordering::SeqCst),
                     usize::from(admitted)
@@ -1297,13 +1296,31 @@ async fn system_nexus_minimum_precedes_delivery() {
                     HistoryEventKind::NexusOperationTimedOut {
                         timeout_type: actual,
                         ..
-                    } => !admitted && actual == timeout_type,
+                    } => Some(actual) == expected_timeout,
                     _ => false,
                 }));
                 case.shutdown();
             }
         }
     }
+    let count = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| {
+            key.key().name() == tokeira_runtime::metrics::NEXUS_OUTBOUND_REQUESTS_TOTAL
+                && key
+                    .key()
+                    .labels()
+                    .any(|l| l.key() == "outcome" && l.value() == "operation-timeout")
+        })
+        .map(|(_, _, _, value)| match value {
+            DebugValue::Counter(count) => count,
+            _ => unreachable!(),
+        })
+        .sum::<u64>();
+    assert_eq!(count, skipped);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1330,6 +1347,7 @@ async fn system_nexus_call_wait_respects_source_budget() {
             };
             let saved = &source.pending_nexus_operations[&case.op.operation_id];
             let NexusResolution::AttemptFailed { failure, .. } = service_failure(
+                &RandomIdentities,
                 &case.op,
                 SystemNexusFailure {
                     system_resource_exhausted: false,
@@ -1571,7 +1589,7 @@ async fn system_nexus_history_retry_is_inside_one_attempt() {
                     "service answer",
                 ))));
                 let NexusResolution::AttemptFailed { failure, .. } =
-                    service_failure(&case.op, failure, case.op.scheduled_at)
+                    service_failure(&RandomIdentities, &case.op, failure, case.op.scheduled_at)
                 else {
                     panic!()
                 };

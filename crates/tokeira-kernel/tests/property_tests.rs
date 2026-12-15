@@ -379,6 +379,7 @@ fn arb_annotations() -> impl Strategy<Value = CommandAnnotations> {
         prop::option::of(metadata),
     )
         .prop_map(|(event_group_markers, user_metadata)| CommandAnnotations {
+            nexus_header: Default::default(),
             event_group_markers,
             user_metadata,
         })
@@ -670,6 +671,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),
@@ -7340,7 +7342,9 @@ proptest! {
     #[test]
     fn property_64_schedule_nexus_operation_event_and_state_pass_through(cmd in arb_schedule_nexus_operation_command()) {
         let now = fixed_now();
-        let state = with_pending_wft(make_open_state(now), 84, Some(33), 1);
+        let mut state = with_pending_wft(make_open_state(now), 84, Some(33), 1);
+        state.workflow_run_timeout = None;
+        state.workflow_execution_timeout = None;
         let transition = kernel().apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
@@ -9693,6 +9697,7 @@ fn wakes_the_workflow(kind: &HistoryEventKind) -> bool {
             | HistoryEventKind::NexusOperationStarted { .. }
             | HistoryEventKind::NexusOperationCompleted { .. }
             | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
             | HistoryEventKind::NexusOperationCanceled { .. }
             | HistoryEventKind::NexusOperationTimedOut { .. }
             | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
@@ -9714,6 +9719,7 @@ fn is_completion(kind: &HistoryEventKind) -> bool {
             | HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
             | HistoryEventKind::NexusOperationCompleted { .. }
             | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
             | HistoryEventKind::NexusOperationCanceled { .. }
             | HistoryEventKind::NexusOperationTimedOut { .. }
     )

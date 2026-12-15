@@ -832,7 +832,7 @@ impl InMemoryStore {
     /// writes no extension, so its snapshot is byte-identical to one written by
     /// Tokeira 0.2.0–0.5.1 (activity-heartbeat-time, Requirement 7).
     pub async fn snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
-        let (doc, extension) = {
+        let (version, doc, extension) = {
             let store = self.inner.lock().await;
             if store.runs.values().any(|run| {
                 run.outbound.as_ref().is_some_and(|outbound| {
@@ -843,10 +843,13 @@ impl InMemoryStore {
                     "unsupported outbound state version",
                 ));
             }
-            (SnapshotDoc::capture(&store), snapshot_extension(&store)?)
+            (
+                snapshot_version(&store),
+                SnapshotDoc::capture(&store),
+                snapshot_extension(&store)?,
+            )
         };
-        let mut bytes =
-            postcard::to_allocvec(&SNAPSHOT_FORMAT_VERSION).map_err(SnapshotError::Encode)?;
+        let mut bytes = postcard::to_allocvec(&version).map_err(SnapshotError::Encode)?;
         bytes.extend_from_slice(&postcard::to_allocvec(&doc).map_err(SnapshotError::Encode)?);
         bytes.extend_from_slice(&extension);
         Ok(bytes)
@@ -874,7 +877,7 @@ impl InMemoryStore {
     /// # Errors
     ///
     /// [`SnapshotError::VersionMismatch`] when the version stamp differs from
-    /// [`SNAPSHOT_FORMAT_VERSION`] (checked before any payload decoding);
+    /// both supported versions (checked before any payload decoding);
     /// [`SnapshotError::Decode`] for truncated or corrupt input;
     /// [`SnapshotError::TrailingBytes`] when decodable payload is followed by
     /// bytes that do not open a snapshot extension;
@@ -883,7 +886,7 @@ impl InMemoryStore {
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let (found, rest) =
             postcard::take_from_bytes::<u32>(bytes).map_err(SnapshotError::Decode)?;
-        if found != SNAPSHOT_FORMAT_VERSION {
+        if !matches!(found, SNAPSHOT_FORMAT_VERSION | SNAPSHOT_WITH_NEXUS_TIMES) {
             return Err(SnapshotError::VersionMismatch {
                 found,
                 supported: SNAPSHOT_FORMAT_VERSION,
@@ -907,6 +910,11 @@ impl InMemoryStore {
                 return Err(SnapshotError::TrailingBytes(trailing.len()));
             }
             apply_snapshot_extension(&mut state, trailing).map_err(SnapshotError::Extension)?;
+        }
+        if found != snapshot_version(&state) {
+            return Err(SnapshotError::Extension(
+                "Nexus attempt times and snapshot version disagree",
+            ));
         }
         for (key, bytes) in &state.retained_runs {
             let retained = crate::codec::decode_workflow_state(*key, bytes)
@@ -977,7 +985,23 @@ impl InMemoryStore {
     }
 }
 
-/// Current snapshot format version.
+// Snapshots embed positional run state and the same extensions as hot
+// storage. A v8 reader would accept and silently discard section 11.
+const SNAPSHOT_WITH_NEXUS_TIMES: u32 = 9;
+
+fn snapshot_version(store: &StoreState) -> u32 {
+    if store
+        .runs
+        .values()
+        .any(crate::codec::has_nexus_attempt_times)
+    {
+        SNAPSHOT_WITH_NEXUS_TIMES
+    } else {
+        SNAPSHOT_FORMAT_VERSION
+    }
+}
+
+/// Default snapshot format for runs without stored Nexus attempt times.
 ///
 /// Bump on ANY change to the snapshot document or a type reachable from it. Old
 /// snapshots are refused with [`SnapshotError::VersionMismatch`], never
@@ -8881,7 +8905,7 @@ mod tests {
             trailing in prop::collection::vec(any::<u8>(), 1..16),
             cut in any::<prop::sample::Index>(),
         ) {
-            prop_assume!(other_version != SNAPSHOT_FORMAT_VERSION);
+            prop_assume!(!matches!(other_version, SNAPSHOT_FORMAT_VERSION | SNAPSHOT_WITH_NEXUS_TIMES));
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -8989,12 +9013,83 @@ mod tests {
         assert_eq!(restored.snapshot().await.unwrap(), snapshot);
     }
 
+    #[tokio::test]
+    async fn nexus_attempt_snapshot_protects_the_required_extension() {
+        let store = InMemoryStore::default();
+        let key = RunKey::new();
+        let mut run = sample_state(key);
+        let now = run.started_at;
+        run.pending_nexus_operations.insert(
+            "op".into(),
+            tokeira_kernel::PendingNexusOperation {
+                operation_id: "op".into(),
+                scheduled_event_id: 7,
+                endpoint: "e".into(),
+                service: "s".into(),
+                operation: "n".into(),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
+                scheduled_at: now,
+                started: true,
+                started_at: Some(now),
+                attempt: 1,
+                last_attempt_complete_time: None,
+                last_attempt_failure: None,
+                next_attempt_at: None,
+                operation_token: "token".into(),
+                input: Default::default(),
+                cancellation: None,
+            },
+        );
+        store.inner.lock().await.runs.insert(key, run);
+        let old = store.snapshot().await.unwrap();
+        assert_eq!(old[0], 8);
+        assert!(
+            InMemoryStore::from_snapshot(&old)
+                .unwrap()
+                .inner
+                .lock()
+                .await
+                .runs[&key]
+                .pending_nexus_operations["op"]
+                .last_attempt_complete_time
+                .is_none()
+        );
+        store
+            .inner
+            .lock()
+            .await
+            .runs
+            .get_mut(&key)
+            .unwrap()
+            .pending_nexus_operations
+            .get_mut("op")
+            .unwrap()
+            .last_attempt_complete_time = Some(now);
+        let mut new = store.snapshot().await.unwrap();
+        assert_eq!(new[0], 9);
+        assert_eq!(
+            InMemoryStore::from_snapshot(&new)
+                .unwrap()
+                .inner
+                .lock()
+                .await
+                .runs[&key]
+                .pending_nexus_operations["op"]
+                .last_attempt_complete_time,
+            Some(now)
+        );
+        new[0] = 8;
+        assert!(InMemoryStore::from_snapshot(&new).is_err());
+    }
+
     #[test]
     fn from_snapshot_refuses_other_format_versions() {
-        let bytes = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION + 1)).unwrap();
+        let bytes = postcard::to_allocvec(&(SNAPSHOT_WITH_NEXUS_TIMES + 1)).unwrap();
         match InMemoryStore::from_snapshot(&bytes) {
             Err(SnapshotError::VersionMismatch { found, supported }) => {
-                assert_eq!(found, SNAPSHOT_FORMAT_VERSION + 1);
+                assert_eq!(found, SNAPSHOT_WITH_NEXUS_TIMES + 1);
                 assert_eq!(supported, SNAPSHOT_FORMAT_VERSION);
             }
             other => panic!("expected VersionMismatch, got {other:?}"),

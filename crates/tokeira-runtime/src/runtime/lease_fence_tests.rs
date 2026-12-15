@@ -423,6 +423,7 @@ mod system_nexus {
                 started: false,
                 started_at: None,
                 attempt: 0,
+                last_attempt_complete_time: None,
                 last_attempt_failure: None,
                 next_attempt_at: None,
                 operation_token: String::new(),

@@ -657,7 +657,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::NexusOperationStarted { .. } => E::NexusOperationStarted,
         HistoryEventKind::NexusOperationCompleted { .. } => E::NexusOperationCompleted,
         HistoryEventKind::NexusOperationFailed { .. } => E::NexusOperationFailed,
-        HistoryEventKind::NexusOperationCanceled { .. } => E::NexusOperationCanceled,
+        HistoryEventKind::NexusOperationCanceled { .. }
+        | HistoryEventKind::NexusOperationCanceledWithFailure { .. } => E::NexusOperationCanceled,
         HistoryEventKind::NexusOperationTimedOut { .. } => E::NexusOperationTimedOut,
         HistoryEventKind::NexusOperationCancelRequested { .. } => E::NexusOperationCancelRequested,
         HistoryEventKind::NexusOperationCancelRequestCompleted { .. } => {
@@ -1849,6 +1850,12 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 ..Default::default()
             },
         ),
+        HistoryEventKind::NexusOperationCanceledWithFailure {operation_id, scheduled_event_id, failure} =>
+            Attributes::NexusOperationCanceledEventAttributes(history::NexusOperationCanceledEventAttributes {
+                request_id: operation_id.clone(),
+                scheduled_event_id: *scheduled_event_id,
+                failure: Some(payload_to_failure(failure)),
+            }),
         HistoryEventKind::NexusOperationCanceled {
             operation_id,
             scheduled_event_id,

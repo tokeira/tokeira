@@ -1098,6 +1098,10 @@ where
             NexusTaskBroker::default().with_stack(identities.clone(), runtime_shutdown.clone());
         #[cfg(feature = "test-support")]
         let nexus_task_broker = nexus_task_broker.with_hint_gate(hint_gate.clone());
+        let nexus_timeout_tracking = NexusTimeoutTrackingState {
+            broker: Some(nexus_task_broker.clone()),
+            ..nexus_timeout_tracking
+        };
         #[cfg(feature = "test-support")]
         let pass_configs = (
             timer_config.clone(),
@@ -3945,6 +3949,7 @@ pub(crate) mod tests {
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),

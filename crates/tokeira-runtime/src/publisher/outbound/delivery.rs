@@ -79,7 +79,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         }
     }
 
-    async fn delivery_event(&self, run: RunKey, id: i64) -> Result<HistoryEvent> {
+    /// Missing history cannot authorize sending a request with default
+    /// attributes. The caller must leave the same attempt available for retry.
+    pub(super) async fn delivery_event(&self, run: RunKey, id: i64) -> Result<HistoryEvent> {
         ensure!(id > 0, RecoveryError::Obsolete);
         self.repo
             .read_history(run, id - 1, 1)

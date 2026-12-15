@@ -8489,6 +8489,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn describe_sticky_task_queue_keeps_the_pollers_deployment_options() {
+        let grpc = worker_deployment_test_service();
+        let queue = tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue {
+            name: "sticky-a".into(),
+            kind: tokeira_proto::enums::TaskQueueKind::Sticky as i32,
+            normal_name: "queue".into(),
+            ..Default::default()
+        };
+        let options = scoped_deployment_options();
+        grpc.poll_workflow_task_queue(with_grpc_timeout(
+            workflowservice::PollWorkflowTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: Some(queue.clone()),
+                identity: "worker-a".into(),
+                deployment_options: Some(options.clone()),
+                ..Default::default()
+            },
+            "70S",
+        ))
+        .await
+        .expect("versioned sticky poll");
+
+        let workflow = tokeira_proto::enums::TaskQueueType::Workflow as i32;
+        let request = workflowservice::DescribeTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(queue),
+            task_queue_type: workflow,
+            report_pollers: true,
+            ..Default::default()
+        };
+        let describe = grpc
+            .describe_task_queue(Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(describe.pollers.len(), 1);
+        assert_eq!(describe.pollers[0].identity, "worker-a");
+        assert_eq!(
+            describe.pollers[0].deployment_options.as_ref(),
+            Some(&options)
+        );
+
+        let enhanced = grpc
+            .describe_task_queue(Request::new(workflowservice::DescribeTaskQueueRequest {
+                api_mode: tokeira_proto::enums::DescribeTaskQueueMode::Enhanced as i32,
+                ..request
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            enhanced.versions_info[""].types_info[&workflow].pollers,
+            describe.pollers
+        );
+    }
+
+    #[tokio::test]
     async fn describe_task_queue_lists_active_pollers() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache.insert(ResolvedNamespace::default()).await.unwrap();

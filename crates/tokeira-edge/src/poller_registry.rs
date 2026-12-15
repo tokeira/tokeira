@@ -19,8 +19,8 @@
 //! removal (`service/matching/task_queue_partition_manager.go:853-857 @ v1.32.0`).
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use time::{Duration, OffsetDateTime};
@@ -28,6 +28,10 @@ use tokeira_runtime::NexusQueueKey;
 use tokeira_types::{BuildId, DeploymentId, QueueKey, WorkerIdentity};
 
 const POLLER_HISTORY_TTL: Duration = Duration::minutes(5);
+// Matching bounds each physical history independently, even when a queue
+// sees a fresh identity on every poll (service/matching/poller_history.go:12-14,30-43
+// and service/matching/physical_task_queue_manager.go:170 @ v1.32.0).
+const MAX_POLLERS: usize = 1_000;
 
 #[cfg(not(feature = "conformance"))]
 fn poller_history_ttl() -> Duration {
@@ -66,145 +70,124 @@ enum PollerQueue {
 
 #[derive(Debug, Default)]
 struct PollerRegistryState {
-    pollers: RwLock<HashMap<PollerQueue, HashMap<WorkerIdentity, ActivePoller>>>,
+    // Oldest observation first. A refresh moves the worker to the back,
+    // including ties on a coarse clock (common/cache/lru.go:333-341,393-410 @ v1.32.0).
+    pollers: HashMap<PollerQueue, VecDeque<ActivePoller>>,
+    last_sweep: Option<OffsetDateTime>,
 }
 
 impl PollerRegistryState {
-    fn record(&self, queue: PollerQueue, identity: WorkerIdentity, observed_at: OffsetDateTime) {
-        if identity.0.is_empty() {
-            // Anonymous polls receive the limiter floor and leave no history
+    fn prune(&mut self, now: OffsetDateTime, cutoff: OffsetDateTime) {
+        self.last_sweep = Some(now);
+        self.pollers.retain(|_, entries| {
+            entries.retain(|poller| poller.last_accessed_at > cutoff);
+            !entries.is_empty()
+        });
+    }
+
+    fn record(&mut self, queue: PollerQueue, poller: ActivePoller) {
+        let now = poller.last_accessed_at;
+        let ttl = poller_history_ttl();
+        let cutoff = now.saturating_sub(ttl);
+        // A queue that goes idle may never be described or polled again.
+        // Amortize that cleanup over the history lifetime, which defaults to
+        // the matching idle timeout (common/dynamicconfig/constants.go:549-552,1320-1323
+        // and service/matching/physical_task_queue_manager.go:170-176 @ v1.32.0).
+        if self.last_sweep.is_none_or(|last| now - last >= ttl) {
+            self.prune(now, cutoff);
+        }
+        if poller.identity.0.is_empty() {
+            // Anonymous polls leave no history
             // (service/matching/task_queue_partition_manager.go:832-835,853-857 @ v1.32.0).
             return;
         }
-        let (deployment, build_id) = match &queue {
-            PollerQueue::Task(q) => (q.deployment.clone(), q.build_id.clone()),
-            PollerQueue::Nexus(q) => (q.deployment.clone(), q.build_id.clone()),
-        };
-        self.pollers
-            .write()
-            .expect("poller registry poisoned")
-            .entry(queue)
-            .or_default()
-            .insert(
-                identity.clone(),
-                ActivePoller {
-                    identity,
-                    last_accessed_at: observed_at,
-                    deployment,
-                    build_id,
-                },
-            );
+        let entries = self.pollers.entry(queue).or_default();
+        entries
+            .retain(|entry| entry.last_accessed_at > cutoff && entry.identity != poller.identity);
+        if entries.len() == MAX_POLLERS {
+            entries.pop_front();
+        }
+        entries.push_back(poller);
     }
 
-    /// Identities recorded on exactly `queue` (one physical queue, not the
-    /// family) within `history_ttl`. A read lock and no pruning: callers ask on
-    /// every matched poll, and [`Self::pollers_at`] prunes on Describe.
-    fn count_at(&self, queue: &PollerQueue, now: OffsetDateTime, history_ttl: Duration) -> usize {
-        let cutoff = now - history_ttl;
-        self.pollers
-            .read()
-            .expect("poller registry poisoned")
-            .get(queue)
-            .map_or(0, |entries| {
-                entries
-                    .values()
-                    .filter(|poller| poller.last_accessed_at > cutoff)
-                    .count()
-            })
+    // Temporal's Size includes expired identities until eviction
+    // (common/cache/lru.go:287-292 @ v1.32.0). Deliberately count only live
+    // identities so idle workers cannot increase the decision budget just
+    // because no one has described the queue recently.
+    fn count_at(
+        &mut self,
+        queue: &PollerQueue,
+        now: OffsetDateTime,
+        history_ttl: Duration,
+    ) -> usize {
+        let cutoff = now.saturating_sub(history_ttl);
+        let Some(entries) = self.pollers.get_mut(queue) else {
+            return 0;
+        };
+        entries.retain(|poller| poller.last_accessed_at > cutoff);
+        let count = entries.len();
+        if count == 0 {
+            self.pollers.remove(queue);
+        }
+        count
     }
 
     fn pollers_at(
-        &self,
+        &mut self,
         queue: &QueueKey,
         now: OffsetDateTime,
         history_ttl: Duration,
-    ) -> Vec<ActivePoller> {
-        let cutoff = now - history_ttl;
-        let mut pollers = self.pollers.write().expect("poller registry poisoned");
-        let mut by_identity_and_version =
-            HashMap::<(WorkerIdentity, Option<DeploymentId>, Option<BuildId>), ActivePoller>::new();
-        pollers.retain(|registered_queue, entries| {
-            entries.retain(|_, poller| poller.last_accessed_at > cutoff);
-            // Describe aggregates physical queues of the selected task type
-            // (service/matching/matching_engine.go:1508-1534 @ v1.32.0).
-            if let PollerQueue::Task(registered_queue) = registered_queue
-                && registered_queue.namespace_id == queue.namespace_id
-                && registered_queue.task_queue == queue.task_queue
-                && registered_queue.task_kind == queue.task_kind
+    ) -> Vec<(String, ActivePoller)> {
+        self.prune(now, now.saturating_sub(history_ttl));
+        let mut recent = Vec::new();
+        for (registered, entries) in &self.pollers {
+            // The version selected by Describe is the physical queue's. A
+            // sticky worker's own deployment belongs only in its PollerInfo
+            // (service/matching/task_queue_partition_manager.go:749-756,1420-1436
+            // and service/matching/poller_history.go:60-66 @ v1.32.0).
+            if let PollerQueue::Task(key) = registered
+                && key.namespace_id == queue.namespace_id
+                && key.task_queue == queue.task_queue
+                && key.task_kind == queue.task_kind
             {
-                for poller in entries.values() {
-                    // The same worker can poll multiple deployment versions.
-                    let observed = by_identity_and_version
-                        .entry((
-                            poller.identity.clone(),
-                            poller.deployment.clone(),
-                            poller.build_id.clone(),
-                        ))
-                        .or_insert_with(|| poller.clone());
-                    if poller.last_accessed_at > observed.last_accessed_at {
-                        *observed = poller.clone();
-                    }
-                }
+                let id = match (&key.deployment, &key.build_id) {
+                    (Some(deployment), Some(build)) => format!("{}:{}", deployment.0, build.0),
+                    _ => String::new(),
+                };
+                recent.extend(entries.iter().map(|poller| (id.clone(), poller.clone())));
             }
-            !entries.is_empty()
-        });
-
-        let mut recent = by_identity_and_version.into_values().collect::<Vec<_>>();
-        // Hash iteration must not leak into public response ordering. Temporal
-        // does not promise an order, but stable output keeps tests and operator
-        // diffs deterministic.
-        recent.sort_by(|left, right| {
-            left.identity
-                .0
-                .cmp(&right.identity.0)
-                .then_with(|| {
-                    left.deployment
-                        .as_ref()
-                        .map(|deployment| deployment.0.as_str())
-                        .cmp(
-                            &right
-                                .deployment
-                                .as_ref()
-                                .map(|deployment| deployment.0.as_str()),
-                        )
-                })
-                .then_with(|| {
-                    left.build_id
-                        .as_ref()
-                        .map(|build_id| build_id.0.as_str())
-                        .cmp(&right.build_id.as_ref().map(|build_id| build_id.0.as_str()))
-                })
-        });
+        }
+        // Keep response ordering independent of map iteration and refreshes.
+        recent
+            .sort_by(|(a, left), (b, right)| left.identity.0.cmp(&right.identity.0).then(a.cmp(b)));
         recent
     }
 
     fn remove_worker(
-        &self,
+        &mut self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: &tokeira_types::TaskQueueName,
         identity: &WorkerIdentity,
     ) {
-        let mut pollers = self.pollers.write().expect("poller registry poisoned");
-        pollers.retain(|queue, entries| {
+        self.pollers.retain(|queue, entries| {
             let (ns, name) = match queue {
                 PollerQueue::Task(q) => (q.namespace_id, &q.task_queue),
                 PollerQueue::Nexus(q) => (q.namespace_id, &q.task_queue),
             };
             if ns == namespace_id && name == task_queue {
-                entries.remove(identity);
+                entries.retain(|poller| &poller.identity != identity);
             }
             !entries.is_empty()
         });
     }
 
-    fn remove(&self, queue: &PollerQueue, identity: &WorkerIdentity) {
-        let mut pollers = self.pollers.write().expect("poller registry poisoned");
-        let remove_queue = pollers.get_mut(queue).is_some_and(|entries| {
-            entries.remove(identity);
+    fn remove(&mut self, queue: &PollerQueue, identity: &WorkerIdentity) {
+        let remove_queue = self.pollers.get_mut(queue).is_some_and(|entries| {
+            entries.retain(|poller| &poller.identity != identity);
             entries.is_empty()
         });
         if remove_queue {
-            pollers.remove(queue);
+            self.pollers.remove(queue);
         }
     }
 }
@@ -212,10 +195,14 @@ impl PollerRegistryState {
 /// Ephemeral recent-poller history shared by poll and Describe handlers.
 #[derive(Clone, Debug, Default)]
 pub struct PollerRegistry {
-    state: Arc<PollerRegistryState>,
+    state: Arc<Mutex<PollerRegistryState>>,
 }
 
 impl PollerRegistry {
+    fn state(&self) -> MutexGuard<'_, PollerRegistryState> {
+        self.state.lock().expect("poller registry poisoned")
+    }
+
     /// Record a poll start and return a finalizer for non-cancelled completion.
     ///
     /// Call [`PollerGuard::completed`] after the poll future resolves, including
@@ -227,7 +214,31 @@ impl PollerRegistry {
         identity: WorkerIdentity,
         observed_at: OffsetDateTime,
     ) -> PollerGuard {
-        self.register_queue(PollerQueue::Task(queue), identity, observed_at)
+        self.register_task(queue, identity, observed_at, false)
+    }
+
+    /// Sticky polls share one physical history across deployments. Preserve
+    /// the options for both observations, including the completion refresh
+    /// (service/matching/task_queue_partition_manager.go:749-756,832-835,853-857
+    /// and service/matching/poller_history.go:60-66 @ v1.32.0).
+    pub(crate) fn register_task(
+        &self,
+        mut queue: QueueKey,
+        identity: WorkerIdentity,
+        observed_at: OffsetDateTime,
+        sticky: bool,
+    ) -> PollerGuard {
+        let poller = ActivePoller {
+            identity,
+            last_accessed_at: observed_at,
+            deployment: queue.deployment.clone(),
+            build_id: queue.build_id.clone(),
+        };
+        if sticky {
+            queue.deployment = None;
+            queue.build_id = None;
+        }
+        self.register_queue(PollerQueue::Task(queue), poller)
     }
 
     /// Maintain an independent history for each Nexus deployment version.
@@ -237,29 +248,39 @@ impl PollerRegistry {
         identity: WorkerIdentity,
         observed_at: OffsetDateTime,
     ) -> PollerGuard {
-        self.register_queue(PollerQueue::Nexus(queue), identity, observed_at)
+        let poller = ActivePoller {
+            identity,
+            last_accessed_at: observed_at,
+            deployment: queue.deployment.clone(),
+            build_id: queue.build_id.clone(),
+        };
+        self.register_queue(PollerQueue::Nexus(queue), poller)
     }
 
-    fn register_queue(
-        &self,
-        queue: PollerQueue,
-        identity: WorkerIdentity,
-        observed_at: OffsetDateTime,
-    ) -> PollerGuard {
-        self.state
-            .record(queue.clone(), identity.clone(), observed_at);
-
+    fn register_queue(&self, queue: PollerQueue, poller: ActivePoller) -> PollerGuard {
+        self.state().record(queue.clone(), poller.clone());
         PollerGuard {
-            state: self.state.clone(),
+            registry: self.clone(),
             queue,
-            identity,
+            poller,
         }
     }
 
-    /// Return identities observed on `queue` during the five-minute history
-    /// window, deduplicated by worker identity.
+    /// Each recent identity appears once per physical queue of the requested type.
     pub fn pollers(&self, queue: &QueueKey, now: OffsetDateTime) -> Vec<ActivePoller> {
-        self.state.pollers_at(queue, now, poller_history_ttl())
+        self.pollers_by_version(queue, now)
+            .into_iter()
+            .map(|(_, poller)| poller)
+            .collect()
+    }
+
+    /// Enhanced Describe selects by physical version even for sticky workers.
+    pub(crate) fn pollers_by_version(
+        &self,
+        queue: &QueueKey,
+        now: OffsetDateTime,
+    ) -> Vec<(String, ActivePoller)> {
+        self.state().pollers_at(queue, now, poller_history_ttl())
     }
 
     /// Eagerly remove one worker identity from every physical version and task
@@ -270,18 +291,18 @@ impl PollerRegistry {
         task_queue: &tokeira_types::TaskQueueName,
         identity: &WorkerIdentity,
     ) {
-        self.state.remove_worker(namespace_id, task_queue, identity);
+        self.state()
+            .remove_worker(namespace_id, task_queue, identity);
     }
 
     #[cfg(test)]
     fn record_at(&self, queue: QueueKey, identity: WorkerIdentity, observed_at: OffsetDateTime) {
-        self.state
-            .record(PollerQueue::Task(queue), identity, observed_at);
+        drop(self.register(queue, identity, observed_at));
     }
 
     #[cfg(test)]
     fn pollers_at(&self, queue: &QueueKey, now: OffsetDateTime) -> Vec<ActivePoller> {
-        self.state.pollers_at(queue, now, POLLER_HISTORY_TTL)
+        self.pollers(queue, now)
     }
 }
 
@@ -293,16 +314,18 @@ impl PollerRegistry {
 #[must_use = "call completed after a non-cancelled poll result"]
 #[derive(Debug)]
 pub struct PollerGuard {
-    state: Arc<PollerRegistryState>,
+    registry: PollerRegistry,
     queue: PollerQueue,
-    identity: WorkerIdentity,
+    poller: ActivePoller,
 }
 
 impl PollerGuard {
     /// Including identities from another version would inflate this queue's
     /// decision budget (service/matching/physical_task_queue_manager.go:902-910 @ v1.32.0).
     pub(crate) fn recent_count(&self, now: OffsetDateTime) -> usize {
-        self.state.count_at(&self.queue, now, poller_history_ttl())
+        self.registry
+            .state()
+            .count_at(&self.queue, now, poller_history_ttl())
     }
 
     /// Refresh the identity after the poll resolves normally, including a
@@ -318,13 +341,16 @@ impl PollerGuard {
         // matching has explicitly removed this worker from poller history, so
         // an admission racing that removal must be deleted as the poll unwinds
         // (`service/matching/matching_engine.go:1416-1428 @ v1.32.0`).
-        self.state.remove(&self.queue, &self.identity);
+        self.registry
+            .state()
+            .remove(&self.queue, &self.poller.identity);
     }
 
-    fn completed_at(self, observed_at: OffsetDateTime) {
+    fn completed_at(mut self, observed_at: OffsetDateTime) {
         // Dropping the future on cancellation skips this refresh
         // (service/matching/task_queue_partition_manager.go:853-857 @ v1.32.0).
-        self.state.record(self.queue, self.identity, observed_at);
+        self.poller.last_accessed_at = observed_at;
+        self.registry.state().record(self.queue, self.poller);
     }
 }
 
@@ -340,7 +366,7 @@ mod tests {
     };
     use uuid::Uuid;
 
-    use super::{POLLER_HISTORY_TTL, PollerRegistry};
+    use super::{MAX_POLLERS, POLLER_HISTORY_TTL, PollerQueue, PollerRegistry};
 
     fn queue() -> QueueKey {
         QueueKey {
@@ -350,6 +376,76 @@ mod tests {
             deployment: None,
             build_id: None,
         }
+    }
+
+    #[test]
+    fn a_full_history_evicts_the_least_recent_identity_even_on_a_clock_tie() {
+        let registry = PollerRegistry::default();
+        let queue = queue();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        for i in 0..MAX_POLLERS {
+            registry.record_at(queue.clone(), WorkerIdentity(i.to_string()), now);
+        }
+        registry.record_at(queue.clone(), WorkerIdentity("0".into()), now);
+        let newest = registry.register(queue.clone(), WorkerIdentity("newest".into()), now);
+        assert_eq!(newest.recent_count(now), 1_000);
+        let pollers = registry.pollers(&queue, now);
+        assert_eq!(pollers.len(), 1_000);
+        assert!(pollers.iter().any(|p| p.identity.0 == "0"));
+        assert!(!pollers.iter().any(|p| p.identity.0 == "1"));
+        assert!(pollers.iter().any(|p| p.identity.0 == "newest"));
+    }
+
+    #[test]
+    fn recording_prunes_expired_workers_and_reclaims_idle_nexus_queues_without_describe() {
+        let registry = PollerRegistry::default();
+        let queue = queue();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let key = NexusQueueKey::unversioned(queue.namespace_id, queue.task_queue.clone());
+        drop(registry.register_nexus(key.clone(), WorkerIdentity("idle".into()), now));
+        registry.record_at(
+            queue.clone(),
+            WorkerIdentity("first".into()),
+            now + Duration::SECOND,
+        );
+        registry.record_at(
+            queue.clone(),
+            WorkerIdentity("second".into()),
+            now + POLLER_HISTORY_TTL,
+        );
+        assert!(
+            !registry
+                .state()
+                .pollers
+                .contains_key(&PollerQueue::Nexus(key))
+        );
+        let last = now + POLLER_HISTORY_TTL + Duration::SECOND;
+        let poll = registry.register(queue.clone(), WorkerIdentity("third".into()), last);
+        assert_eq!(registry.state().pollers[&PollerQueue::Task(queue)].len(), 2);
+        assert_eq!(poll.recent_count(last + POLLER_HISTORY_TTL), 0);
+        assert!(registry.state().pollers.is_empty());
+    }
+
+    #[test]
+    fn sticky_versions_share_a_single_history_for_scaling() {
+        let registry = PollerRegistry::default();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let poll = |build: &str| {
+            registry.register_task(
+                QueueKey {
+                    deployment: Some(DeploymentId("orders".into())),
+                    build_id: Some(BuildId(build.into())),
+                    ..queue()
+                },
+                WorkerIdentity(build.into()),
+                now,
+                true,
+            )
+        };
+        let blue = poll("blue");
+        poll("green").completed(now);
+        assert_eq!(blue.recent_count(now), 2);
+        assert_eq!(registry.state().pollers.len(), 1);
     }
 
     #[test]

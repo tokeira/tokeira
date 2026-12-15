@@ -988,9 +988,10 @@ where
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let polled = match self
                 .broker
-                .poll_workflow_activation(
+                .poll_workflow_activation_with_kind(
                     &queue,
                     normal_queue.as_ref(),
+                    is_sticky,
                     &worker_identity,
                     remaining,
                 )

@@ -149,7 +149,7 @@ proptest! {
                 });
             }
             while let Some(result) = attempts.join_next().await { result.unwrap(); }
-            let stamp = broker.try_take(&queue, None, &WorkerIdentity("worker".into()), None).await.unwrap().unwrap().1;
+            let stamp = broker.try_take(&queue, None, false, &WorkerIdentity("worker".into()), None, Instant::now()).await.unwrap().unwrap().1;
             prop_assert_eq!(broker.admit_workflow_offer(task.clone(), OfferSource::Pushed, None, None, false).await, OfferAdmission::Known);
             prop_assert!(broker.try_claim_workflow_task(&queue, task.run_key).await.is_none());
             broker.finish_offer((task.run_key, task.logical_seq), stamp.entered_at).await;
@@ -175,7 +175,7 @@ proptest! {
             };
             prop_assert_eq!(broker.admit_workflow_offer(sticky_task.clone(), OfferSource::Pushed, None, None, false).await, OfferAdmission::Admitted);
             let old = if in_flight {
-                broker.try_take(&sticky, None, &worker, None).await.unwrap().unwrap().1
+                broker.try_take(&sticky, None, true, &worker, None, Instant::now()).await.unwrap().unwrap().1
             } else {
                 broker.inner.lock().await.sticky_ready[&sticky].front().unwrap().entered_at.into()
             };
@@ -183,7 +183,7 @@ proptest! {
             for _ in 0..copies { broker.publish_workflow_task(normal_task.clone(), None).await; }
             if let Some(cancel) = old.cancel { prop_assert!(cancel.is_cancelled()); }
             prop_assert_eq!(broker.admit_workflow_offer(sticky_task.clone(), OfferSource::Pushed, None, None, false).await, OfferAdmission::Known);
-            let current = broker.try_take(&normal, None, &worker, None).await.unwrap().unwrap().1;
+            let current = broker.try_take(&normal, None, false, &worker, None, Instant::now()).await.unwrap().unwrap().1;
             prop_assert_ne!(current.entered_at, old.entered_at);
             broker.finish_offer((normal_task.run_key, normal_task.logical_seq), old.entered_at).await;
             prop_assert_eq!(broker.admit_workflow_offer(normal_task.clone(), OfferSource::Pushed, None, None, false).await, OfferAdmission::Known);
@@ -256,7 +256,7 @@ proptest! {
             let ready_hint = task(&queue, index + 1000);
             broker.publish_workflow_task(hint.clone(), None).await;
             broker.publish_workflow_task(ready_hint.clone(), None).await;
-            let stamp = broker.try_take(&queue, None, &WorkerIdentity("worker".into()), None).await.unwrap().unwrap().1;
+            let stamp = broker.try_take(&queue, None, false, &WorkerIdentity("worker".into()), None, Instant::now()).await.unwrap().unwrap().1;
             let old_reservation = broker.reserve_offers(&old_home, slots).await;
             let _old_demand = registry.register_poll(queue.clone(), old_home.clone(), Instant::now());
             let stop = CancellationToken::new();
@@ -306,7 +306,7 @@ proptest! {
             let hint = task(&normal, index);
             broker.publish_workflow_task(hint.clone(), None).await;
             let worker = WorkerIdentity("worker".into());
-            prop_assert!(broker.try_take(&sticky, Some(&normal), &worker, None).await.unwrap().is_none());
+            prop_assert!(broker.try_take(&sticky, Some(&normal), true, &worker, None, Instant::now()).await.unwrap().is_none());
             prop_assert!(broker.try_claim_workflow_task_for_worker_with_normal(&sticky, Some(&normal), hint.run_key, Some(&worker)).await.is_none());
             prop_assert!(broker.try_claim_workflow_task(&normal, hint.run_key).await.is_some());
             Ok(())

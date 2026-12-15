@@ -53,6 +53,10 @@ pub struct PollMatch {
     /// (service/matching/pri_task_reader.go:139-153 @ v1.32.0).
     /// Sync matches, queries and work from another queue carry no age.
     pub taken_age: Option<Duration>,
+    /// Whether the polled queue had aged work at the match, including
+    /// the task taken. A slow start or a concurrent take cannot change it
+    /// (service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0).
+    pub aged_backlog: bool,
 }
 
 impl PollMatch {
@@ -65,8 +69,14 @@ impl PollMatch {
     /// Evaluate age at the match, before time spent starting the task
     /// (service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0).
     pub fn took_aged_backlog(&self) -> bool {
-        self.taken_age.is_some_and(|age| age > SCALING_BACKLOG_AGE)
+        self.taken_age.is_some_and(is_aged)
     }
+}
+
+/// A task at exactly the threshold still leaves the decision to rates
+/// (service/matching/physical_task_queue_manager.go:915-929 @ v1.32.0).
+pub(crate) fn is_aged(age: Duration) -> bool {
+    age > SCALING_BACKLOG_AGE
 }
 
 /// The decision a poll gets when it waited `waited` for its match. A wait of
@@ -121,20 +131,24 @@ impl QueueScaling {
         self.band(key, now).dispatched.inc(now, 1);
     }
 
-    pub(crate) fn limited(&mut self, key: i32, at: Instant) {
-        let now = at.duration_since(self.origin);
-        // A promoted task can be delayed before its first dispatch here.
-        // Its admission belongs to the source, but its delay belongs here.
-        self.band(key, now);
-        self.rate_limited.inc(now, 1);
+    pub(crate) fn limited(&mut self, at: Instant) {
+        // A delay belongs to the queue. Creating a priority here would
+        // start its rate window before the first add or dispatch
+        // (service/matching/physical_task_queue_manager.go:551-555,687-701 @ v1.32.0).
+        self.rate_limited.inc(at.duration_since(self.origin), 1);
     }
 
     fn snapshot(&self, now: Instant) -> PriorityBacklogStats {
+        self.snapshot_with_limit(now).0
+    }
+
+    fn snapshot_with_limit(&self, now: Instant) -> (PriorityBacklogStats, bool) {
         let now = now.duration_since(self.origin);
         // Matching applies the same flag to every priority band
         // (service/matching/physical_task_queue_manager.go:687-701 @ v1.32.0).
         let rate_limiting_active = self.rate_limited.rate(now) > 0.0;
-        self.bands
+        let bands = self
+            .bands
             .iter()
             .map(|(&key, band)| {
                 (
@@ -147,7 +161,8 @@ impl QueueScaling {
                     },
                 )
             })
-            .collect()
+            .collect();
+        (bands, rate_limiting_active)
     }
 
     fn allow(&mut self, now: Instant, recent_pollers: usize) -> bool {
@@ -223,12 +238,22 @@ impl<K: Clone + Eq + Hash> ScalingBook<K> {
     }
 
     pub(crate) fn snapshot(&mut self, queue: &K, now: Instant) -> PriorityBacklogStats {
+        self.snapshot_with_limit(queue, now).0
+    }
+
+    // A delay can precede the first add or dispatch on a promoted queue.
+    // Preserve the flag even when only the backlog supplies priority keys.
+    pub(crate) fn snapshot_with_limit(
+        &mut self,
+        queue: &K,
+        now: Instant,
+    ) -> (PriorityBacklogStats, bool) {
         self.sweep(now);
         self.queues
             .get_mut(queue)
             .map(|state| {
                 state.used = now;
-                state.snapshot(now)
+                state.snapshot_with_limit(now)
             })
             .unwrap_or_default()
     }
@@ -274,12 +299,27 @@ pub async fn scope_poll_match<F: Future>(
 /// holds a match belongs to a poll retrying after a task it could not start,
 /// so this match's wait runs from `began`.
 pub fn record_poll_match(began: Instant, at: Instant, taken_age: Option<Duration>) {
+    record_backlog_match(began, at, taken_age, || false);
+}
+
+// Only a scoped poll needs to inspect the ready list. Sample it before
+// releasing the take lock so a competing poll cannot change the result.
+pub(crate) fn record_backlog_match(
+    began: Instant,
+    at: Instant,
+    taken_age: Option<Duration>,
+    remaining_aged: impl FnOnce() -> bool,
+) {
     let _ = POLL_MATCH.try_with(|slot| {
         let retried_at = slot.get().is_some().then_some(began);
         slot.set(Some(PollMatch {
             at,
             retried_at,
             taken_age,
+            // A single aged task is sufficient. Avoid walking the ready list
+            // on every take while draining an old backlog under the broker lock
+            // (service/matching/physical_task_queue_manager.go:915-922 @ v1.32.0).
+            aged_backlog: taken_age.is_some_and(is_aged) || remaining_aged(),
         }));
     });
 }
@@ -287,6 +327,19 @@ pub fn record_poll_match(began: Instant, at: Instant, taken_age: Option<Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_does_not_open_a_priority_window() {
+        let now = Instant::now();
+        let mut scaling = QueueScaling::new(now);
+        scaling.limited(now);
+        let later = now + Duration::from_secs(1);
+        assert!(scaling.snapshot(later).is_empty());
+        scaling.dispatched(2, later);
+        let stats = scaling.snapshot(later + Duration::from_secs(1));
+        assert_eq!(stats[&2].dispatch_rate, 1.0);
+        assert!(stats[&2].rate_limiting_active);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_long_wait_drops_a_poller_before_the_limiter() {
@@ -464,9 +517,25 @@ mod tests {
             at,
             retried_at: None,
             taken_age: Some(SCALING_BACKLOG_AGE),
+            aged_backlog: false,
         };
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(!matched.took_aged_backlog());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_aged_take_skips_the_ready_list() {
+        let at = Instant::now();
+        let (_, matched) = scope_poll_match(None, async {
+            record_backlog_match(
+                at,
+                at,
+                Some(SCALING_BACKLOG_AGE + Duration::from_nanos(1)),
+                || panic!("the taken task already qualifies"),
+            );
+        })
+        .await;
+        assert!(matched.unwrap().aged_backlog);
     }
 
     #[tokio::test]

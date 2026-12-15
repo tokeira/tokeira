@@ -269,15 +269,21 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         members: &BTreeMap<String, QueueKey>,
     ) -> TaskQueueVersionStats {
         let mut stats = BTreeMap::new();
+        let mut limited = Vec::new();
         for (id, member) in members {
             // Broker snapshots omit retained offers. Their dispatch rows
             // remain authoritative until start, even after handout.
             let bands = match queue.task_kind {
                 TaskKind::Workflow => self.broker.backlog_stats_by_priority(member).await,
                 TaskKind::Activity => {
-                    self.activity_broker
+                    let (bands, rate_limited) = self
+                        .activity_broker
                         .volatile_backlog_stats_by_priority(member)
-                        .await
+                        .await;
+                    if rate_limited {
+                        limited.push(id);
+                    }
+                    bands
                 }
             };
             stats.insert(id.clone(), bands);
@@ -289,11 +295,11 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         if let Err(error) = result {
             tracing::warn!(?error, ?queue, "failed to read dispatch statistics");
         }
-        // Durable work can introduce a band absent from the broker window.
-        // The flag belongs to the physical queue, including those bands
+        // A delayed match may have only a durable backlog and no rate
+        // bands yet. Apply its physical flag after adding those rows
         // (service/matching/physical_task_queue_manager.go:687-701 @ v1.32.0).
-        for bands in stats.values_mut() {
-            if bands.values().any(|band| band.rate_limiting_active) {
+        for id in limited {
+            if let Some(bands) = stats.get_mut(id) {
                 for band in bands.values_mut() {
                     band.rate_limiting_active = true;
                 }

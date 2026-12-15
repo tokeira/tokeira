@@ -5679,25 +5679,18 @@ impl WorkflowService {
                 ) else {
                     return Ok(None);
                 };
-                // Sticky workers share a physical queue across versions
-                // (common/tqid/task_queue_id.go:314 and
-                // service/matching/task_queue_partition_manager.go:739-760 @ v1.32.0).
-                let (deployment, build_id) = if req.is_sticky {
-                    (None, None)
-                } else {
-                    (req.deployment.clone(), req.build_id.clone())
-                };
                 let poller_queue = queue_key_for_poll(
                     namespace_id,
                     &req.task_queue,
                     TaskKind::Workflow,
-                    deployment,
-                    build_id,
+                    req.deployment.clone(),
+                    req.build_id.clone(),
                 );
-                let poller = self.poller_registry.register(
+                let poller = self.poller_registry.register_task(
                     poller_queue,
                     WorkerIdentity(req.worker_identity.clone()),
                     self.clock().now(),
+                    req.is_sticky,
                 );
                 self.record_worker_poll(
                     namespace_id,
@@ -7027,11 +7020,10 @@ impl WorkflowService {
                 .await?;
             let mut pollers = BTreeMap::<String, Vec<_>>::new();
             if selection.report_pollers {
-                for poller in self.poller_registry.pollers(&physical, self.clock().now()) {
-                    let id = match (&poller.deployment, &poller.build_id) {
-                        (Some(deployment), Some(build)) => format!("{}:{}", deployment.0, build.0),
-                        _ => String::new(),
-                    };
+                for (id, poller) in self
+                    .poller_registry
+                    .pollers_by_version(&physical, self.clock().now())
+                {
                     pollers
                         .entry(id)
                         .or_default()

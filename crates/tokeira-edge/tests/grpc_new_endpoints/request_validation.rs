@@ -3305,7 +3305,7 @@ async fn routing_without_pollers_masks_version_capacity_as_internal() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refused_root_polls_share_one_queue_and_wait_only_until_the_poll_deadline() {
+async fn eight_refused_root_polls_finish_four_at_a_time_and_a_waiter_can_time_out() {
     let (grpc, writes) = deployment_queues_observed(false).await;
     writes.fail_registration.store(true, Ordering::Relaxed);
     let mut short = deployment_poll("new", QUEUE);
@@ -3323,14 +3323,19 @@ async fn refused_root_polls_share_one_queue_and_wait_only_until_the_poll_deadlin
     tokio::join!(
         biased;
         refused("first", 5),
+        refused("second", 5),
+        refused("third", 5),
+        refused("fourth", 5),
         async {
             let error = grpc.poll_workflow_task_queue(short).await.unwrap_err();
             assert_eq!(error.code(), Code::DeadlineExceeded);
             assert_eq!(error.message(), "context deadline exceeded");
             assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
         },
-        refused("second", 10),
-        refused("third", 15),
+        refused("fifth", 10),
+        refused("sixth", 10),
+        refused("seventh", 10),
+        refused("eighth", 10),
     );
 }
 
@@ -3354,13 +3359,16 @@ async fn registration_deadline_releases_the_queue_and_other_failures_are_unavail
     let mut short = deployment_poll("new", QUEUE);
     short.set_timeout(std::time::Duration::from_secs(3));
     let start = tokio::time::Instant::now();
-    let (first, next) = tokio::join!(
+    let (first, _, _, _, next) = tokio::join!(
         biased;
         async {
             let error = grpc.poll_workflow_task_queue(short).await.unwrap_err();
             assert_eq!(start.elapsed(), std::time::Duration::from_secs(3));
             error
         },
+        grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
+        grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
+        grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
         grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
     );
     assert_eq!(first.code(), Code::DeadlineExceeded);
@@ -3962,6 +3970,100 @@ async fn check_child_override(form: &str, member: bool, cross_queue: bool, idle:
             WorkerDeploymentVersionStatus::Inactive
         }
     );
+}
+
+// An explicit child choice excludes the parent's pin. A one-time target
+// clears on the first completion on that build, so the next task can move.
+// service/history/transfer_queue_active_task_executor.go:949-966 and
+// service/history/workflow/workflow_task_state_machine.go:1382-1390 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn explicit_child_overrides_take_precedence_and_a_one_time_target_clears() {
+    for one_time in [false, true] {
+        let service = build_service_with_deployments(
+            Arc::new(InMemoryStore::default()),
+            vec![ResolvedNamespace::default()],
+            Arc::new(EmptyVisibilityApi),
+            |runtime| runtime,
+        )
+        .await;
+        let grpc = WorkflowServiceGrpc::new(service);
+        for build in ["b1", "b2"] {
+            let mut request = deployment_poll(build, QUEUE);
+            request.set_timeout(std::time::Duration::from_secs(3));
+            let empty = grpc
+                .poll_workflow_task_queue(request)
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(empty.task_token.is_empty());
+        }
+        grpc.set_worker_deployment_current_version(Request::new(
+            workflowservice::SetWorkerDeploymentCurrentVersionRequest {
+                namespace: "default".into(),
+                deployment_name: "d".into(),
+                build_id: "b2".into(),
+                identity: "operator".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let (parent, first, choice) = if one_time {
+            ("b2", "b1", route_to("one_time", "b1"))
+        } else {
+            (
+                "b1",
+                "b2",
+                RouteOverride {
+                    r#override: Some(Route::AutoUpgrade(true)),
+                    ..Default::default()
+                },
+            )
+        };
+        let mut start = start_request("parent");
+        start.versioning_override = Some(route_to("pinned", parent));
+        grpc.start_workflow_execution(Request::new(start))
+            .await
+            .unwrap();
+        let task = poll_workflow_on(&grpc, parent, "parent").await;
+        let command = child_command(StartChildWorkflowExecutionCommandAttributes {
+            workflow_id: "child".into(),
+            workflow_type: start_request("child").workflow_type,
+            task_queue: queue(),
+            versioning_override: Some(choice.clone()),
+            ..Default::default()
+        });
+        grpc.respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: task.task_token,
+            identity: parent.into(),
+            versioning_behavior: enums::VersioningBehavior::Pinned as i32,
+            deployment_options: Some(worker_deployment_options("d", parent)),
+            commands: vec![command],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let confirmation = poll_workflow_on(&grpc, parent, "child started").await;
+        assert_eq!(
+            confirmation.workflow_execution.unwrap().workflow_id,
+            "parent"
+        );
+        let child = poll_workflow_on(&grpc, first, "first child").await;
+        let execution = child.workflow_execution.unwrap();
+        assert_eq!(execution.workflow_id, "child");
+        let history = child_test_history(&grpc, "child").await;
+        let Some(Attributes::WorkflowExecutionStartedEventAttributes(started)) =
+            &history[0].attributes
+        else {
+            panic!("missing child start")
+        };
+        assert_eq!(started.versioning_override.as_ref(), Some(&choice));
+        assert!(started.inherited_pinned_version.is_none());
+        complete_on(&grpc, child.task_token, first, vec![], true).await;
+        let next = poll_workflow_on(&grpc, "b2", "upgraded child").await;
+        assert_eq!(next.workflow_execution.unwrap(), execution);
+    }
 }
 
 #[tokio::test]

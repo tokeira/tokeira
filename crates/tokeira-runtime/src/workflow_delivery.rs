@@ -48,12 +48,8 @@ pub(crate) async fn fallback_target(
         return Ok(queue);
     }
     if let Some(registry) = registry {
-        let preferred = state
-            .effective_deployment()
-            .map(|v| v.deployment_name.as_str())
-            .or(state.worker_deployment_name.as_deref());
         let routing = registry
-            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0, preferred)
+            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
             .await?;
         if let Some(version) =
             resolve_workflow_task_target_version(&routing, state).deployment_version
@@ -309,15 +305,7 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
             .as_ref()
             .map_or(&offer.hint.task.queue, |origin| &origin.normal_queue);
         let routing = registry
-            .workflow_task_routing_config(
-                queue.namespace_id,
-                &queue.task_queue.0,
-                offer
-                    .directive
-                    .deployment
-                    .as_ref()
-                    .map(|version| version.deployment_name.as_str()),
-            )
+            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
             .await
             .map_err(|_| WorkflowOfferError::Routing)?;
         Ok(directive_target_with_revision(

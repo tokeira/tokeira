@@ -152,9 +152,9 @@ run, preserving the attempt and scheduled event. Paused activities wait for
 unpause. Started activities keep their stamp and worker
 (`service/history/api/updateworkflowoptions/api.go:158-167`,
 `service/history/workflow/mutable_state_impl.go:5885-5892,6086,9825-9856`,
-`service/history/workflow/workflow_task_state_machine.go:1382-1405`,
+`service/history/workflow/workflow_task_state_machine.go:1341-1355,1382-1405`,
 `service/history/transfer_queue_active_task_executor.go:254-263` and
-`service/history/api/recordactivitytaskstarted/api.go:178-184 @ v1.32.0`).
+`service/history/api/recordactivitytaskstarted/api.go:198-202 @ v1.32.0`).
 
 A live completion shifts the current attempt's schedule by the workflow task's
 schedule-to-close duration. For example, three seconds spent waiting for the
@@ -327,21 +327,26 @@ For example, with a limit of five, a sixth version can register and a
 seventh receives `RESOURCE_EXHAUSTED` with `limit = 5`
 (`tests/versioning_3_test.go:4538-4568,4575-4594 @ v1.32.0`).
 
-**Decision on read partitions.** Tokeira sends every poll for a root queue
-name to the same queue owner. The broker keeps that name. Registrations
-for one version and queue type therefore share one lock on that root.
-For example, three refused polls for `q` can finish after five, ten and
-fifteen seconds. A poll for `/_sys/q/1` has its own lock. Splitting the
-root lock would let several workers retry the same physical queue at once.
-Temporal spreads ordinary root polls across read partitions, four by
-default, and each partition has its own physical queue for that version
+**Decision on read partitions.** A root queue admits four registrations
+at once for the same deployment, build and queue type. Each refusal holds
+one permit for five seconds. For example, eight refused polls for `q`
+finish four after five seconds and four after ten. An explicit partition
+such as `/_sys/q/1` keeps a single permit under its own name.
+
+Temporal spreads root polls across four read partitions by default. Each
+partition has its own physical queue for that version. Four permits preserve
+that refusal rate while keeping one broker queue and owner for the root.
+Concurrent registrations can cost extra compare-and-swap retries on one
+deployment. Each losing writer reloads the winning record and checks
+membership again. A repeat succeeds without writing, and a new member
+receives the configuration from the same record it changes
 (`client/matching/client.go:419,440-454`,
 `client/matching/loadbalancer.go:191-212,239-261`,
 `common/dynamicconfig/constants.go:1356-1360`,
 `common/dynamicconfig/shared_constants.go:9-11,48-51` and
 `service/matching/task_queue_partition_manager.go:749-757,848,2026-2037 @ v1.32.0`).
 
-Matching checks membership before waiting for the lock. The wait ends
+Matching checks membership before waiting for a permit. The wait ends
 at the jittered poll deadline or one second before the caller's deadline,
 whichever comes first. For example, a queued poll with three seconds left
 receives `DEADLINE_EXCEEDED` after two seconds. Without a caller deadline
@@ -352,14 +357,18 @@ rejects a poll missing its deadline with `INVALID_ARGUMENT` before matching
 `service/matching/matching_engine.go:3036-3050,3069` and
 `service/matching/physical_task_queue_manager.go:41,758-800 @ v1.32.0`).
 
-**Decision on cancellation during registration.** A refused poll holds its
-physical queue's registration lock for five seconds. Temporal sleeps for
-the full interval once the hold starts. Tokeira releases the lock if the
-request ends or the runtime shuts down, so a departed caller cannot delay
-a live poll or keep shutdown waiting. For example, a three-second RPC
-deadline ends an immediate hold after three seconds. Shutdown cancels
-the lock wait and the hold. An existing member can still poll and a
-registration write in progress can finish
+**Decision on cancellation during registration.** Temporal sleeps for
+the full interval once a refusal hold starts. Tokeira releases the permit
+if the request ends or the runtime shuts down, so a departed caller cannot
+delay a live poll or keep shutdown waiting. For example, a three-second
+RPC deadline ends an immediate hold after three seconds.
+
+Shutdown cancels the permit wait and the hold. A queued poll is cancelled
+even if the poll ahead of it registered the same member in the meantime.
+Shutdown does not race either membership read or the registration write.
+Each read has a 60-second matching timeout. The caller's deadline bounds
+the write and can end a read earlier. A poll that finds its membership on
+the first read needs no permit
 (`service/matching/physical_task_queue_manager.go:52,758-786,802-838 @ v1.32.0`).
 
 **Decision for concurrent starts with the same name.** At capacity Tokeira
@@ -596,8 +605,10 @@ queues can keep routing to C while the namespace stays active and C is the
 latest delivery. Without a delivery from a read started after the local
 write, the workflow root returns errors on timeout, failure and during the
 retry delay. Durable work stays pending. The registry checks routing writes
-against durable state and the workflow start fence reads the selected
-deployment directly.
+against durable state. Workflow start captures the queue's routing from
+one complete listing before lane submission. The lane checks the offered
+task against the run and that same routing on every retry. A separate
+read of the worker's deployment could miss a winner in another deployment.
 
 In Temporal the workflow root is the only writer. It installs R in memory
 under the lock used to read routing. Other partitions keep serving their
@@ -1111,8 +1122,9 @@ wins over a different build's ramp delivered at 11:00. The first ramp's
 percentage changed more recently even though its build has been ramping
 longer.
 
-For each deployment in the namespace, read the queue record and check
-each named target against the queue's membership. A named nonmember
+Use the namespace snapshot shared by dispatch, registration and describe.
+For each deployment, check the delivered targets against membership of the
+requested queue name and type in that same snapshot. A named nonmember
 contributes no candidate. Select current by `current_version_changed_time`
 and ramp independently by `ramping_version_percentage_changed_time`.
 Prefer a serving build for each choice. If none serves, use the most
@@ -1122,9 +1134,21 @@ Each winner supplies its own revision and change time to dispatch,
 notification, describe and backlog attribution
 (`common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1048 @ v1.32.0`).
 
-For equal timestamps use deployment name order to keep repeated reads
-deterministic. Temporal keeps the first candidate encountered in map
-iteration, whose order is unspecified.
+**Decision on equal times.** For equally eligible targets with the same
+change time, the first deployment in ascending name order wins. This keeps
+dispatch, notification and backlog attribution consistent across readers.
+Temporal retains the first candidate encountered in map iteration, whose
+order is unspecified
+(`common/worker_versioning/worker_versioning.go:1013-1036 @ v1.32.0`).
+
+A pin decides which worker receives a task. Its notification still uses
+the queue's selected target and revision, even if both winners are outside
+the pinned deployment. When a different activity worker could start a
+transition, the runtime checks the workflow queue's selection. For example,
+an independent activity on deployment B cannot by itself move a workflow
+whose queue selects A
+(`service/matching/task_queue_partition_manager.go:2156-2172,2198-2209` and
+`service/history/api/recordactivitytaskstarted/api.go:198-234,315-342 @ v1.32.0`).
 
 ## Existing criteria this spec changes
 

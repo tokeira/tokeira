@@ -834,3 +834,121 @@ async fn both_describes_keep_unaffected_routing_times_through_promotion_ramp_and
     assert_eq!(b.routing_changed_time, Some(clock.now()));
     assert_eq!(b.ramping_since_time, None);
 }
+
+// The routing update and demotion share one deployment CAS, so even a
+// reader immediately following the write sees the new routing and drainage.
+// service/worker/workerdeployment/workflow.go:1082-1101,1469-1508 and
+// service/worker/workerdeployment/version_workflow.go:951-965 @ v1.32.0
+#[tokio::test]
+async fn replacing_current_or_ramp_commits_drainage_in_the_routing_write() {
+    for ramp in [false, true] {
+        let ns = NamespaceId::new();
+        let store = Arc::new(ReactivationStore {
+            allow_writes: true,
+            ..Default::default()
+        });
+        let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+        for build in ["old", "new"] {
+            registry
+                .register_polled_deployment(poll(ns, build))
+                .await
+                .unwrap();
+        }
+        let set = async |build: &str| {
+            if ramp {
+                registry
+                    .set_ramping_version(set_ramping_cmd(ns, "d", Some(build), 25.0, None))
+                    .await
+                    .unwrap();
+            } else {
+                registry
+                    .set_current_version(set_current_cmd(ns, "d", Some(build), None))
+                    .await
+                    .unwrap();
+            }
+        };
+        set("old").await;
+        let writes = store.writes.load(Ordering::Relaxed);
+        set("new").await;
+        assert_eq!(store.writes.load(Ordering::Relaxed), writes + 1);
+        let record = store
+            .inner
+            .load_deployment(&deployment_key(ns, "d"))
+            .await
+            .unwrap()
+            .unwrap();
+        let target = if ramp {
+            record.routing_config.ramping_version
+        } else {
+            record.routing_config.current_version
+        };
+        assert_eq!(target.unwrap().build_id.0, "new");
+        let old = &record.versions[&BuildId("old".into())];
+        assert_eq!(old.status, WorkerDeploymentVersionStatus::Draining);
+        assert_eq!(
+            old.drainage_info.as_ref().unwrap().status,
+            VersionDrainageStatus::Draining
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+
+    // Feature: v132-worker-deployments, Property 8: registry answers without per-version processes
+    // Every page lists each live name once and Describe contains exactly its surviving builds.
+    #[test]
+    fn list_and_describe_follow_creates_deletes_and_recreates(
+        operations in prop::collection::vec((0u8..4, 0u8..3, 0u8..3), 1..24),
+        page_size in 1i32..=3,
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (registry, _) = registry_with_store();
+            let ns = NamespaceId::new();
+            let mut model = BTreeMap::<String, BTreeSet<String>>::new();
+            for (op, deployment, version) in operations {
+                let name = format!("d{deployment}");
+                let build = format!("b{version}");
+                match op {
+                    0 => {
+                        registry.create_deployment(create_cmd(ns, &name, &name)).await.unwrap();
+                        model.entry(name.clone()).or_default();
+                    }
+                    1 if model.get(&name).is_none_or(BTreeSet::is_empty) => {
+                        registry.delete_deployment(delete_cmd(ns, &name, None)).await.unwrap();
+                        model.remove(&name);
+                    }
+                    2 => {
+                        if !model.contains_key(&name) {
+                            registry.create_deployment(create_cmd(ns, &name, &name)).await.unwrap();
+                        }
+                        registry.create_version(create_version_cmd(ns, &name, &build, &build)).await.unwrap();
+                        model.entry(name.clone()).or_default().insert(build);
+                    }
+                    _ => {
+                        registry.delete_version(delete_version_cmd(ns, &name, Some(&build), "", false)).await.unwrap();
+                        if let Some(builds) = model.get_mut(&name) {
+                            builds.remove(&build);
+                        }
+                    }
+                }
+                let mut names = Vec::new();
+                let mut token = String::new();
+                loop {
+                    let page = registry.list_deployments(list_cmd(ns, page_size, token)).await.unwrap();
+                    names.extend(page.deployments.into_iter().map(|d| d.name.0));
+                    token = page.next_page_token;
+                    if token.is_empty() { break; }
+                    prop_assert!(names.len() < model.len());
+                }
+                prop_assert!(names.iter().eq(model.keys()));
+                if let Some(builds) = model.get(&name) {
+                    let view = registry.describe_deployment(deployment_key(ns, &name)).await.unwrap();
+                    let actual: BTreeSet<_> = view.versions.into_iter().map(|v| v.build_id.0).collect();
+                    prop_assert_eq!(&actual, builds);
+                }
+            }
+            Ok(())
+        })?;
+    }
+}

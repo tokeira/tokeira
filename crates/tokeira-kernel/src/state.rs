@@ -627,7 +627,7 @@ impl WorkflowState {
         (changed, replay_revision)
     }
 
-    /// Apply the completion and report whether the effective activity route changed.
+    /// Apply the completion and report whether waiting activities need fresh delivery.
     ///
     /// Live application and replay both use the completed event's version.
     /// Comparing the effective version would consume a move on the old worker
@@ -643,11 +643,14 @@ impl WorkflowState {
         let info = self
             .versioning_info
             .get_or_insert_with(WorkflowVersioningInfo::default);
-        // Complete the transition only when this WFT actually completed on the
-        // transition's target deployment. A WFT that was already started when
-        // the transition began can complete on the *old* deployment; that does
-        // not finish the transition, and a fresh WFT is scheduled to drive it.
-        if info.version_transition.as_ref() == deployment_version.as_ref() {
+        // Matching can discard activities during a transition, even if the
+        // target returns to the original build. A task already running on a
+        // different build leaves the transition open and cannot release them.
+        // service/history/workflow/workflow_task_state_machine.go:1341-1355,1391-1405
+        // and service/history/workflow/mutable_state_impl.go:9825-9856 @ v1.32.0
+        let completed_transition =
+            info.version_transition.is_some() && info.version_transition == deployment_version;
+        if completed_transition {
             info.version_transition = None;
         }
         if matches!(&info.versioning_override, Some(VersioningOverride::OneTime { target })
@@ -671,7 +674,8 @@ impl WorkflowState {
         // An unversioned worker that reports a deployment name still records it.
         self.worker_deployment_name = worker_deployment_name;
         self.compact_versioning_info();
-        self.effective_behavior() != previous_behavior
+        completed_transition
+            || self.effective_behavior() != previous_behavior
             || self.effective_deployment() != previous.as_ref()
     }
 

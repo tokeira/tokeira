@@ -23,6 +23,7 @@
 mod registration;
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     future::Future,
@@ -655,37 +656,21 @@ impl RoutingSnapshot {
         }
     }
 
-    /// Nexus has no originating workflow directive or preferred deployment.
-    /// service/matching/task_queue_partition_manager.go:1118-1128 @ v1.32.0
+    /// Nexus uses the same selection as workflow and activity queues but
+    /// only Nexus memberships count (service/matching/task_queue_partition_manager.go:1118-1128 @ v1.32.0).
     pub(crate) fn nexus_routing(&self, queue: &str) -> StoredRoutingConfig {
-        self.routing(queue, DeploymentTaskQueueType::Nexus, None)
+        self.routing(queue, DeploymentTaskQueueType::Nexus)
+            .unwrap_or_default()
     }
 
-    fn routing(
-        &self,
-        queue: &str,
-        kind: DeploymentTaskQueueType,
-        preferred: Option<&str>,
-    ) -> StoredRoutingConfig {
-        let records = &self.records;
-        let queue = task_queue_family_name(queue);
-        if let Some(name) = preferred {
-            let preferred = records.iter().find(|record| record.name.0 == name);
-            // A workflow stays in its deployment. An activity without
-            // membership falls through to its own independent deployment.
-            if kind == DeploymentTaskQueueType::Workflow
-                || preferred.is_some_and(|record| deployment_has_task_queue(record, queue, kind))
-            {
-                return preferred
-                    .map(|record| queue_routing(record, queue, kind))
-                    .unwrap_or_default();
-            }
-        }
-        records
-            .iter()
-            .find(|record| deployment_has_task_queue(record, queue, kind))
-            .map(|record| queue_routing(record, queue, kind))
-            .unwrap_or_default()
+    fn routing(&self, queue: &str, kind: DeploymentTaskQueueType) -> Option<StoredRoutingConfig> {
+        queue_routing(
+            &self.records,
+            &VersionTaskQueue {
+                name: task_queue_family_name(queue).to_owned(),
+                task_queue_type: kind,
+            },
+        )
     }
 }
 
@@ -1686,15 +1671,9 @@ impl DeploymentRegistry {
         } else {
             self.routing_after_local_writes(namespace_id).await?
         };
-        let deployments = &snapshot.records;
-        let task_queue = family;
-        for record in deployments.iter() {
-            if !deployment_has_task_queue(record, task_queue, queue_type) {
-                continue;
-            }
-            let config = queue_routing(record, task_queue, queue_type);
+        Ok(snapshot.routing(task_queue, queue_type).map(|config| {
             let ramping = config.ramping_version.is_some() || config.ramping_to_unversioned;
-            return Ok(Some(TaskQueueVersioningView {
+            TaskQueueVersioningView {
                 update_time: config.current_version_changed_time.max(
                     ramping
                         .then_some(config.ramping_version_percentage_changed_time)
@@ -1704,55 +1683,42 @@ impl DeploymentRegistry {
                 ramping_version: config.ramping_version,
                 ramping_to_unversioned: config.ramping_to_unversioned,
                 ramping_percentage: config.ramping_version_percentage,
-            }));
-        }
-        Ok(None)
+            }
+        }))
     }
 
-    /// Resolve the durable routing config governing a workflow task queue.
-    ///
-    /// A workflow that already names a deployment takes that deployment's
-    /// routing config. Before the first versioned task starts, the run has no
-    /// deployment name, so Tokeira discovers the deployment through the
-    /// version/task-queue membership written by worker polls. This keeps queue
-    /// selection a derived runtime effect of durable registry state rather than
-    /// an edge decision.
+    /// Dispatch and notification use the queue's winners even on a run
+    /// pinned to a different deployment. The directive applies afterwards.
+    /// service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0
     pub(crate) async fn workflow_task_routing_config(
         &self,
         namespace_id: NamespaceId,
         task_queue: &str,
-        preferred_deployment: Option<&str>,
     ) -> Result<StoredRoutingConfig, RegistryError> {
         let source = if task_queue_family_name(task_queue) == task_queue {
             RoutingSource::WorkflowRoot
         } else {
             RoutingSource::Parent
         };
-        Ok(self.routing_from(namespace_id, source).await?.routing(
-            task_queue,
-            DeploymentTaskQueueType::Workflow,
-            preferred_deployment,
-        ))
+        Ok(self
+            .routing_from(namespace_id, source)
+            .await?
+            .routing(task_queue, DeploymentTaskQueueType::Workflow)
+            .unwrap_or_default())
     }
 
-    /// Resolve the durable routing config governing an activity task queue.
-    ///
-    /// The workflow's deployment is preferred only when one of its versions has
-    /// actually polled this activity queue. Otherwise the activity is independent
-    /// and follows the deployment registered on its own queue. This is the
-    /// observable distinction made while adding an activity to matching
-    /// (service/matching/task_queue_partition_manager.go:2144-2165,2186-2196 @ v1.32.0).
+    /// Auto-upgrade and independent activities use this queue's own split.
+    /// service/matching/task_queue_partition_manager.go:2144-2165,2186-2196 @ v1.32.0
     pub(crate) async fn activity_task_routing_config(
         &self,
         namespace_id: NamespaceId,
         task_queue: &str,
-        preferred_deployment: Option<&str>,
     ) -> Result<StoredRoutingConfig, RegistryError> {
-        Ok(self.routing_snapshot(namespace_id).await?.routing(
-            task_queue,
-            DeploymentTaskQueueType::Activity,
-            preferred_deployment,
-        ))
+        Ok(self
+            .routing_snapshot(namespace_id)
+            .await?
+            .routing(task_queue, DeploymentTaskQueueType::Activity)
+            .unwrap_or_default())
     }
 
     /// Whether one concrete deployment version has polled an activity queue.
@@ -3937,114 +3903,82 @@ fn report_seeded_routes(key: &DeploymentKey, seeded: Option<usize>) {
     }
 }
 
-/// Preserve named nonmembers until the caller checks membership. Treating
-/// one as an explicit unversioned answer would let it win a timestamp comparison.
-/// common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0
-pub(crate) fn queue_config(
-    deployment: &StoredWorkerDeployment,
+/// Select independently from the deliveries to this queue name and type.
+/// No membership means no Describe view. A member without a delivery uses
+/// implicit unversioned routing with revision zero.
+/// common/worker_versioning/worker_versioning.go:401-419,899-934,1013-1048 @ v1.32.0
+pub(crate) fn queue_routing(
+    deployments: &[StoredWorkerDeployment],
     queue: &VersionTaskQueue,
-) -> StoredRoutingConfig {
-    let route = if deployment.queue_routing.is_empty()
-        && deployment_has_task_queue(deployment, &queue.name, queue.task_queue_type)
-    {
-        legacy_queue_route(deployment, queue)
-    } else if let Some(route) = deployment.queue_routing.get(queue) {
-        route.clone()
-    } else {
-        return StoredRoutingConfig::default();
-    };
-    let version = |build_id| WorkerDeploymentVersionKey {
-        deployment_name: deployment.name.clone(),
-        build_id,
-    };
-    StoredRoutingConfig {
-        current_version: route.current.map(version),
-        current_version_changed_time: route.current_changed_time,
-        ramping_to_unversioned: route.ramping.is_none() && route.ramp_percentage > 0.0,
-        ramping_version: route.ramping.map(version),
-        ramping_version_percentage: route.ramp_percentage,
-        ramping_version_percentage_changed_time: route.ramp_percentage_changed_time,
-        revision_number: route.revision_number,
-        // Before the first current change the implicit unversioned fallback
-        // has no revision, even on a queue that received a named ramp.
-        // common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1036 @ v1.32.0
-        current_version_revision_number: if route.current_changed_time.is_some() {
-            route.revision_number
+) -> Option<StoredRoutingConfig> {
+    let mut answer = None;
+    let mut current = None;
+    let mut ramp = None;
+    for deployment in deployments {
+        let fallback;
+        let route = if let Some(route) = deployment.queue_routing.get(queue) {
+            route
         } else {
-            0
-        },
-        ramping_version_revision_number: if route.ramp_percentage_changed_time.is_some() {
-            route.revision_number
-        } else {
-            0
-        },
-        ..Default::default()
+            if !deployment
+                .versions
+                .values()
+                .any(|v| v.polled_task_queues.contains(queue))
+            {
+                continue;
+            }
+            // Only an entirely absent table calls for legacy reconstruction.
+            // A missing entry in a partial table means no delivery yet.
+            fallback = if deployment.queue_routing.is_empty() {
+                legacy_queue_route(deployment, queue)
+            } else {
+                StoredQueueRouting::default()
+            };
+            &fallback
+        };
+        // Revisions belong to a deployment. A combined answer has no
+        // aggregate revision, so dispatch must use the selected side's.
+        let sole = answer.is_none();
+        let config = answer.get_or_insert_with(StoredRoutingConfig::default);
+        config.revision_number = if sole { route.revision_number } else { 0 };
+        let version = |build: &BuildId| WorkerDeploymentVersionKey {
+            deployment_name: deployment.name.clone(),
+            build_id: build.clone(),
+        };
+        // A named nonmember cannot stand in for an explicit unversioned
+        // change. Named members outrank any unversioned change. Temporal
+        // keeps the first equal time in map order. Use ascending names so
+        // different readers agree even if the listing order differs.
+        // common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0
+        let rank = |build: Option<&BuildId>, changed: Option<OffsetDateTime>| {
+            let time = changed?;
+            build
+                .is_none_or(|id| serves_queue(deployment, id, queue))
+                .then_some((build.is_some(), time, Reverse(&deployment.name)))
+        };
+        if let Some(candidate) = rank(route.current.as_ref(), route.current_changed_time)
+            && Some(candidate) > current
+        {
+            current = Some(candidate);
+            config.current_version = route.current.as_ref().map(version);
+            config.current_version_changed_time = route.current_changed_time;
+            config.current_version_revision_number = route.revision_number;
+        }
+        if let Some(candidate) = rank(route.ramping.as_ref(), route.ramp_percentage_changed_time)
+            && Some(candidate) > ramp
+        {
+            ramp = Some(candidate);
+            config.ramping_version = route.ramping.as_ref().map(version);
+            config.ramping_version_percentage = route.ramp_percentage;
+            config.ramping_to_unversioned = route.ramping.is_none() && route.ramp_percentage > 0.0;
+            config.ramping_version_percentage_changed_time = route.ramp_percentage_changed_time;
+            config.ramping_version_revision_number = route.revision_number;
+        }
     }
+    answer
 }
 
-/// Match each named target against live workflow membership in the same
-/// registry read. A missing build contributes neither a target nor a revision.
-/// common/worker_versioning/worker_versioning.go:401-419,1013-1048 @ v1.32.0
-pub(crate) fn workflow_queue_routing(
-    deployment: &StoredWorkerDeployment,
-    task_queue: &str,
-) -> StoredRoutingConfig {
-    queue_routing(
-        deployment,
-        task_queue_family_name(task_queue),
-        DeploymentTaskQueueType::Workflow,
-    )
-}
-
-fn queue_routing(
-    deployment: &StoredWorkerDeployment,
-    queue: &str,
-    queue_type: DeploymentTaskQueueType,
-) -> StoredRoutingConfig {
-    let key = VersionTaskQueue {
-        name: queue.to_owned(),
-        task_queue_type: queue_type,
-    };
-    let mut config = queue_config(deployment, &key);
-    let absent =
-        |version: &WorkerDeploymentVersionKey| !serves_queue(deployment, &version.build_id, &key);
-    if config.current_version.as_ref().is_some_and(absent) {
-        config.current_version = None;
-        config.current_version_changed_time = None;
-        config.current_version_revision_number = 0;
-    }
-    // An explicit unversioned ramp participates even when no current build
-    // serves this type. Only a named target requires membership.
-    // common/worker_versioning/worker_versioning.go:1027-1048 @ v1.32.0
-    if config.ramping_version.as_ref().is_some_and(absent) {
-        config.ramping_version = None;
-        config.ramping_to_unversioned = false;
-        config.ramping_version_percentage = 0.0;
-        config.ramping_version_percentage_changed_time = None;
-        config.ramping_version_revision_number = 0;
-    }
-    config
-}
-
-fn deployment_has_task_queue(
-    deployment: &StoredWorkerDeployment,
-    task_queue: &str,
-    task_queue_type: DeploymentTaskQueueType,
-) -> bool {
-    let key = VersionTaskQueue {
-        name: task_queue.to_owned(),
-        task_queue_type,
-    };
-    // A delivery only exists for a live member. Missing deliveries are
-    // possible for old records and for zero indices in a partial table.
-    deployment.queue_routing.contains_key(&key)
-        || deployment
-            .versions
-            .values()
-            .any(|version| version.polled_task_queues.contains(&key))
-}
-
-fn task_queue_family_name(task_queue: &str) -> &str {
+/// Explicit matching partitions share the root queue's routing and membership.
+pub(crate) fn task_queue_family_name(task_queue: &str) -> &str {
     let Some(physical) = task_queue.strip_prefix("/_sys/") else {
         return task_queue;
     };

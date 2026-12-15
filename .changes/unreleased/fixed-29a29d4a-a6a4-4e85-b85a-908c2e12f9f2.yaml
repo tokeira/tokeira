@@ -1,0 +1,5 @@
+kind: fixed
+body: Shared queues select current and ramping builds independently, root polls can register four at once, and completing a deployment transition requeues waiting activities.
+time: 2026-12-15T19:22:34+00:00
+custom:
+    Slice: 29a29d4a-a6a4-4e85-b85a-908c2e12f9f2

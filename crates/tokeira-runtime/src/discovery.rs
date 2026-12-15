@@ -228,16 +228,8 @@ impl<R: RunRepository + 'static> WorkflowSource<R> {
                     .expect("deployment registry lock poisoned")
                     .clone();
                 if let Some(registry) = registry {
-                    let preferred = state
-                        .effective_deployment()
-                        .map(|version| version.deployment_name.as_str())
-                        .or(state.worker_deployment_name.as_deref());
                     let routing = registry
-                        .workflow_task_routing_config(
-                            state.namespace_id,
-                            &queue.task_queue.0,
-                            preferred,
-                        )
+                        .workflow_task_routing_config(state.namespace_id, &queue.task_queue.0)
                         .await?;
                     let target = resolve_workflow_task_target_version(&routing, &state);
                     if let Some(version) = target.deployment_version {

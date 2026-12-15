@@ -409,8 +409,6 @@ pub struct TokeiraRuntime<R> {
     worker_compute_queue_metrics: crate::WorkerComputeQueueMetrics,
     /// Runtime-local backlog fairness state.
     fairness_state: FairnessState,
-    /// Optional durable Worker Deployment registry used for v2 routing decisions.
-    worker_deployment_repository: Option<Arc<dyn WorkerDeploymentRepository>>,
     /// Share positive and negative membership observations across RPCs
     /// (common/worker_versioning/worker_versioning.go:711-743 @ v1.32.0).
     worker_deployment_registry: Arc<RwLock<Option<DeploymentRegistry>>>,
@@ -1503,7 +1501,6 @@ where
             owner_identity,
             node_endpoint,
             runtime_shutdown,
-            worker_deployment_repository: None,
             worker_deployment_registry,
             workflow_delivery,
             activity_delivery,
@@ -1625,7 +1622,7 @@ where
     /// (v2) task routing. Without it traffic is dispatched unversioned;
     /// routing must not depend on this being present.
     pub fn with_worker_deployment_repository(
-        mut self,
+        self,
         repository: Arc<dyn WorkerDeploymentRepository>,
     ) -> Self {
         *self
@@ -1633,7 +1630,7 @@ where
             .write()
             .expect("worker deployment registry lock poisoned") = Some(
             DeploymentRegistry::with_clock_and_repositories(
-                repository.clone(),
+                repository,
                 self.repo.clone(),
                 self.worker_registry.clone(),
                 self.clock.clone(),
@@ -1641,7 +1638,6 @@ where
             .with_shutdown(self.runtime_shutdown.clone())
             .with_identity_source(self.identities.clone()),
         );
-        self.worker_deployment_repository = Some(repository);
         self
     }
 

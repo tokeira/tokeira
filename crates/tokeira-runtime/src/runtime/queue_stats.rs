@@ -40,7 +40,8 @@ fn version_id(version: &WorkerDeploymentVersionKey) -> String {
 impl Versions {
     fn for_queue(queue: &QueueKey, deployments: &[StoredWorkerDeployment]) -> Self {
         let membership = VersionTaskQueue {
-            name: queue.task_queue.0.clone(),
+            name: crate::deployment_registry::task_queue_family_name(&queue.task_queue.0)
+                .to_owned(),
             task_queue_type: match queue.task_kind {
                 TaskKind::Workflow => DeploymentTaskQueueType::Workflow,
                 TaskKind::Activity => DeploymentTaskQueueType::Activity,
@@ -55,12 +56,9 @@ impl Versions {
                 ..queue.clone()
             },
         );
-        let mut configs = Vec::new();
         for deployment in deployments {
-            let mut serves = false;
             for version in deployment.versions.values() {
                 if version.polled_task_queues.contains(&membership) {
-                    serves = true;
                     versions.members.insert(
                         format_external_version_string(&deployment.name, &version.build_id),
                         QueueKey {
@@ -71,37 +69,11 @@ impl Versions {
                     );
                 }
             }
-            if serves {
-                configs.push(crate::deployment_registry::queue_config(
-                    deployment,
-                    &membership,
-                ));
-            }
         }
-
-        // A named target must serve this type. A newer unversioned setting
-        // only wins when no named target qualifies. Current and ramp can
-        // come from different deployments (common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0).
-        let eligible = |target: &WorkerDeploymentVersionKey| {
-            versions.members.contains_key(&version_id(target))
-        };
-        versions.current = configs
-            .iter()
-            .filter(|rc| rc.current_version.as_ref().is_some_and(eligible))
-            .max_by_key(|rc| rc.current_version_changed_time)
-            .and_then(|rc| rc.current_version.as_ref().map(version_id));
-        if let Some(rc) = configs
-            .iter()
-            .filter(|rc| rc.ramping_version.as_ref().is_none_or(eligible))
-            .max_by_key(|rc| {
-                (
-                    rc.ramping_version.is_some(),
-                    rc.ramping_version_percentage_changed_time,
-                )
-            })
-        {
-            versions.ramping = rc.ramping_version.as_ref().map(version_id);
-            versions.percentage = rc.ramping_version_percentage;
+        if let Some(config) = crate::deployment_registry::queue_routing(deployments, &membership) {
+            versions.current = config.current_version.as_ref().map(version_id);
+            versions.ramping = config.ramping_version.as_ref().map(version_id);
+            versions.percentage = config.ramping_version_percentage;
         }
         versions
     }
@@ -542,6 +514,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_describe_and_backlog_share_winners_from_different_deployments() {
+        let clock = Arc::new(crate::test_clock::TestClock::new());
+        let registry = crate::DeploymentRegistry::with_clock(
+            Arc::new(InMemoryStore::default()),
+            Default::default(),
+            clock,
+        );
+        let queue = activity_queue();
+        let ns = queue.namespace_id;
+        let name = &queue.task_queue.0;
+        let kinds = [
+            DeploymentTaskQueueType::Workflow,
+            DeploymentTaskQueueType::Activity,
+            DeploymentTaskQueueType::Nexus,
+        ];
+        let ramp = |deployment: &str, percentage| SetRamping {
+            namespace_id: ns,
+            deployment_name: DeploymentName(deployment.into()),
+            build_id: Some(StoredBuildId("r".into())),
+            ramping_percentage: percentage,
+            identity: "operator".into(),
+            conflict_token: None,
+            allow_no_pollers: false,
+            ignore_missing_task_queues: false,
+        };
+        for deployment in ["a", "b"] {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for build in ["c", "r"] {
+                for kind in kinds {
+                    registry
+                        .register_polled_deployment(RegisterPolledDeployment {
+                            namespace_id: ns,
+                            deployment_name: DeploymentName(deployment.into()),
+                            build_id: StoredBuildId(build.into()),
+                            task_queue: name.clone(),
+                            task_queue_type: kind,
+                            identity: build.into(),
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+            registry
+                .set_current_version(SetCurrent {
+                    namespace_id: ns,
+                    deployment_name: DeploymentName(deployment.into()),
+                    build_id: Some(StoredBuildId("c".into())),
+                    identity: "operator".into(),
+                    conflict_token: None,
+                    allow_no_pollers: false,
+                    ignore_missing_task_queues: false,
+                })
+                .await
+                .unwrap();
+            registry
+                .set_ramping_version(ramp(deployment, 10.0))
+                .await
+                .unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        registry.set_ramping_version(ramp("a", 25.0)).await.unwrap();
+        let config = registry
+            .workflow_task_routing_config(ns, name)
+            .await
+            .unwrap();
+        assert_eq!(config.current_version_revision_number, 2);
+        assert_eq!(config.ramping_version_revision_number, 3);
+        assert_eq!(
+            registry
+                .activity_task_routing_config(ns, name)
+                .await
+                .unwrap(),
+            config
+        );
+        assert_eq!(
+            registry
+                .routing_snapshot(ns)
+                .await
+                .unwrap()
+                .nexus_routing(name),
+            config
+        );
+        for kind in kinds {
+            let view = registry
+                .task_queue_versioning(ns, name, kind)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.current_version, config.current_version);
+            assert_eq!(view.ramping_version, config.ramping_version);
+            assert_eq!(view.ramping_percentage, 25.0);
+            assert_eq!(
+                view.update_time,
+                config.ramping_version_percentage_changed_time
+            );
+        }
+        let versions = Versions::for_queue(&queue, &registry.stats_deployments(ns).await.unwrap());
+        let source = BrokerBacklogStats {
+            count: 20,
+            ..Default::default()
+        };
+        let mut stats = BTreeMap::from([(String::new(), BTreeMap::from([(2, source)]))]);
+        versions.attribute(&mut stats);
+        assert_eq!(stats["b:c"][&2].count, 15);
+        assert_eq!(stats["a:r"][&2].count, 5);
     }
 
     #[tokio::test]

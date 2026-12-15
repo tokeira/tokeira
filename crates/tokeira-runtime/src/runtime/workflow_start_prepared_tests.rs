@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokeira_kernel::{Kernel, ResetStickyRequest};
 use tokeira_storage::{
-    ConflictToken, DeploymentCasResult, DeploymentTaskQueueType, InMemoryStore,
-    StoredWorkerDeployment, WriteFence,
+    ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
+    InMemoryStore, StoredWorkerDeployment, WriteFence,
 };
 use tokio::sync::Notify;
 
@@ -161,6 +161,55 @@ async fn prepare(f: &Fixture) -> (PolledWorkflowTaskTarget, WorkflowStartCheck) 
         routing,
     };
     (target, check)
+}
+
+#[tokio::test]
+async fn a_pinned_start_observes_another_deployments_current_and_revision() {
+    let repo = Arc::new(InMemoryStore::with_shard_count(8));
+    let f = fixture(0, false, repo.clone(), repo).await;
+    let ns = f.offered.queue.namespace_id;
+    let name = DeploymentName("another".into());
+    for build in ["first", "second"] {
+        f.registry
+            .register_polled_deployment(RegisterPolledDeployment {
+                namespace_id: ns,
+                deployment_name: name.clone(),
+                build_id: tokeira_storage::BuildId(build.into()),
+                task_queue: f.offered.queue.task_queue.0.clone(),
+                task_queue_type: DeploymentTaskQueueType::Workflow,
+                identity: "worker".into(),
+            })
+            .await
+            .unwrap();
+        f.registry
+            .set_current_version(SetCurrent {
+                deployment_name: name.clone(),
+                ..current(ns, build)
+            })
+            .await
+            .unwrap();
+    }
+    let mut prepared = f
+        .runtime
+        .prepare_workflow_start(f.offered.run_key)
+        .await
+        .unwrap();
+    prepared.state.versioning_info.as_mut().unwrap().behavior = VersioningBehavior::Pinned;
+    let (target, _) = f
+        .runtime
+        .resolve_prepared_start(&prepared, &f.offered, true)
+        .await
+        .unwrap();
+    assert_eq!(target.resolved.deployment_version, Some(version("v1")));
+    assert_eq!(
+        target.routing_target,
+        Some(WorkerDeploymentVersionRef {
+            deployment_name: name.0,
+            build_id: "second".into(),
+        })
+    );
+    assert_eq!(target.target_revision_number, 2);
+    super::super::discovery_tests::stop(&f.runtime).await;
 }
 
 async fn start(

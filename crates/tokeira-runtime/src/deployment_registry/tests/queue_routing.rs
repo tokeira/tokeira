@@ -32,7 +32,7 @@ async fn answer(
     queue: &str,
 ) -> StoredRoutingConfig {
     registry
-        .workflow_task_routing_config(ns, queue, None)
+        .workflow_task_routing_config(ns, queue)
         .await
         .unwrap()
 }
@@ -284,8 +284,8 @@ async fn routing_cache_coalesces_all_types_including_empty_namespaces() {
     let broker = routing_broker(&registry);
     store.pause_listing.store(true, Ordering::Relaxed);
     let (workflow, activity, nexus, ()) = tokio::join!(
-        registry.workflow_task_routing_config(ns, "q", Some("d")),
-        registry.activity_task_routing_config(ns, "q", Some("d")),
+        registry.workflow_task_routing_config(ns, "q"),
+        registry.activity_task_routing_config(ns, "q"),
         broker.dispatch_queue(ns, TaskQueueName("q".into())),
         async {
             store.captured.notified().await;
@@ -406,7 +406,7 @@ async fn first_hanging_refresh_leaves_loaded_routing_available_to_dispatch() {
         tokio::time::timeout(StdDuration::ZERO, async {
             assert_eq!(answer(&registry, ns, "C").await, before);
             let activity = registry
-                .activity_task_routing_config(ns, "C", None)
+                .activity_task_routing_config(ns, "C")
                 .await
                 .unwrap();
             assert_eq!(activity.current_version.unwrap().build_id.0, "C");
@@ -445,8 +445,8 @@ async fn failed_refresh_serves_the_last_delivery_until_the_shared_retry() {
     store.fail_listing.store(true, Ordering::Relaxed);
     let broker = routing_broker(&registry);
     let (workflow, activity, nexus, stats, describe, ()) = tokio::join!(
-        registry.workflow_task_routing_config(ns, "C", None),
-        registry.activity_task_routing_config(ns, "C", None),
+        registry.workflow_task_routing_config(ns, "C"),
+        registry.activity_task_routing_config(ns, "C"),
         broker.dispatch_queue(ns, TaskQueueName("C".into())),
         registry.stats_deployments(ns),
         registry.task_queue_versioning(ns, "C", DeploymentTaskQueueType::Nexus),
@@ -627,11 +627,11 @@ async fn first_load_failure_never_dispatches_unversioned_and_http_waits_only_to_
     let queue = TaskQueueName("q".into());
     store.fail_listing.store(true, Ordering::Relaxed);
     assert_eq!(
-        registry.workflow_task_routing_config(ns, "q", None).await,
+        registry.workflow_task_routing_config(ns, "q").await,
         Err(RegistryError::RoutingUnavailable)
     );
     assert_eq!(
-        registry.activity_task_routing_config(ns, "q", None).await,
+        registry.activity_task_routing_config(ns, "q").await,
         Err(RegistryError::RoutingUnavailable)
     );
     let err = broker.dispatch_queue(ns, queue.clone()).await.unwrap_err();
@@ -1056,7 +1056,7 @@ async fn children_dispatch_while_workflow_roots_wait_for_a_post_write_refresh() 
         store.captured.notified().await;
         tokio::time::timeout(StdDuration::ZERO, async {
             let activity = registry
-                .activity_task_routing_config(ns, "q", None)
+                .activity_task_routing_config(ns, "q")
                 .await
                 .unwrap();
             assert_eq!(activity.current_version.unwrap().build_id.0, "C");
@@ -1189,7 +1189,7 @@ async fn remote_promotion_reaches_the_root_after_a_hanging_refresh_and_retry() {
     store.pause_listing.store(true, Ordering::Relaxed);
     let start = tokio::time::Instant::now();
     let activity = registry
-        .activity_task_routing_config(ns, "q", None)
+        .activity_task_routing_config(ns, "q")
         .await
         .unwrap();
     assert_eq!(activity.current_version.unwrap().build_id.0, "C");
@@ -1268,7 +1268,7 @@ async fn detached_success_advances_parent_fallback_but_cannot_route_the_workflow
     );
     assert_eq!(
         registry
-            .activity_task_routing_config(ns, "q", None)
+            .activity_task_routing_config(ns, "q")
             .await
             .unwrap()
             .current_version
@@ -1279,7 +1279,7 @@ async fn detached_success_advances_parent_fallback_but_cannot_route_the_workflow
     );
     assert_eq!(
         registry
-            .workflow_task_routing_config(ns, "q", None)
+            .workflow_task_routing_config(ns, "q")
             .await
             .unwrap_err(),
         RegistryError::RoutingUnavailable
@@ -1319,8 +1319,8 @@ async fn promotion_clears_a_failed_refresh_once_and_workflow_roots_share_the_ret
     store.pause_listing.store(true, Ordering::Relaxed);
     let (root, parent, ()) = tokio::join!(
         biased;
-        registry.workflow_task_routing_config(ns, "q", None),
-        registry.activity_task_routing_config(ns, "q", None),
+        registry.workflow_task_routing_config(ns, "q"),
+        registry.activity_task_routing_config(ns, "q"),
         async {
             store.captured.notified().await;
             store.resume.notify_one();
@@ -1331,7 +1331,7 @@ async fn promotion_clears_a_failed_refresh_once_and_workflow_roots_share_the_ret
     for _ in 0..32 {
         assert_eq!(
             registry
-                .workflow_task_routing_config(ns, "q", None)
+                .workflow_task_routing_config(ns, "q")
                 .await
                 .unwrap_err(),
             RegistryError::RoutingUnavailable
@@ -1767,9 +1767,9 @@ async fn skipped_activity_and_nexus_keep_their_split_when_the_workflow_queue_rec
             assert_eq!(view.ramping_percentage, 10.0);
         }
     }
-    for preferred in [None, Some("d"), Some("independent")] {
+    {
         let config = registry
-            .activity_task_routing_config(ns, "same", preferred)
+            .activity_task_routing_config(ns, "same")
             .await
             .unwrap();
         assert_eq!(
@@ -2299,7 +2299,7 @@ async fn run_sequence(operations: Vec<(u8, usize, usize, u8)>) {
             if !record.queue_routing.is_empty() {
                 assert_eq!(record.queue_routing.contains_key(k), !q.members.is_empty());
             }
-            q.check(queue_routing(&record, &k.name, k.task_queue_type));
+            q.check(queue_routing(std::slice::from_ref(&record), k).unwrap_or_default());
         }
     }
 }
@@ -2314,5 +2314,156 @@ proptest! {
     ) {
         tokio::runtime::Builder::new_current_thread()
             .enable_all().build().unwrap().block_on(run_sequence(operations));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Implicit,
+    Unversioned,
+    Member,
+    OtherQueue,
+    OtherType,
+}
+
+fn target() -> impl Strategy<Value = Target> {
+    prop_oneof![
+        Just(Target::Implicit),
+        Just(Target::Unversioned),
+        Just(Target::Member),
+        Just(Target::OtherQueue),
+        Just(Target::OtherType),
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Delivery {
+    current: (Target, u8),
+    ramp: (Target, u8),
+    percentage: u8,
+}
+
+fn generated_delivery() -> impl Strategy<Value = Delivery> {
+    (
+        (target(), 1u8..6),
+        (target(), 1u8..6),
+        prop_oneof![Just(0u8), 1u8..=100],
+    )
+        .prop_map(|(current, ramp, percentage)| Delivery {
+            current,
+            ramp,
+            percentage,
+        })
+}
+
+fn change_time(seconds: u8) -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH + Duration::seconds(i64::from(seconds))
+}
+
+fn check_winners(deliveries: &[Delivery], queue: &VersionTaskQueue, reverse_names: bool) {
+    let ns = NamespaceId::new();
+    let name = |index: usize| {
+        DeploymentName(format!(
+            "d{}",
+            if reverse_names {
+                deliveries.len() - index
+            } else {
+                index
+            }
+        ))
+    };
+    let mut records = Vec::new();
+    for (index, delivery) in deliveries.iter().enumerate() {
+        let mut record = auto_created_deployment(ns, &name(index), OffsetDateTime::UNIX_EPOCH);
+        let mut add = |id: &str, target| {
+            let mut served = queue.clone();
+            match target {
+                Target::Member => (),
+                Target::OtherQueue => served.name.push('x'),
+                Target::OtherType => {
+                    served.task_queue_type = *TYPES
+                        .iter()
+                        .find(|kind| **kind != queue.task_queue_type)
+                        .unwrap()
+                }
+                _ => return None,
+            }
+            let mut version = stored_version(id);
+            version.polled_task_queues.insert(served);
+            let build = version.build_id.clone();
+            record.versions.insert(build.clone(), version);
+            Some(build)
+        };
+        add("inactive", Target::Member);
+        let when =
+            |(target, seconds)| (!matches!(target, Target::Implicit)).then(|| change_time(seconds));
+        record.queue_routing.insert(
+            queue.clone(),
+            StoredQueueRouting {
+                revision_number: index as i64 + 1,
+                current: add("c", delivery.current.0),
+                current_changed_time: when(delivery.current),
+                ramping: add("r", delivery.ramp.0),
+                ramp_percentage: if matches!(delivery.ramp.0, Target::Implicit) {
+                    0.0
+                } else {
+                    f32::from(delivery.percentage)
+                },
+                ramp_percentage_changed_time: when(delivery.ramp),
+            },
+        );
+        records.push(record);
+    }
+
+    let mut expected = StoredRoutingConfig::default();
+    for ramp in [false, true] {
+        let side = |d: &Delivery| if ramp { d.ramp } else { d.current };
+        let mut ordered: Vec<_> = deliveries.iter().enumerate().collect();
+        ordered.sort_by_key(|(i, d)| (Reverse(side(d).1), name(*i)));
+        let find = |member| {
+            ordered.iter().copied().find(|(_, d)| {
+                matches!(
+                    (member, side(d).0),
+                    (true, Target::Member) | (false, Target::Unversioned)
+                )
+            })
+        };
+        if let Some((index, winner)) = find(true).or_else(|| find(false)) {
+            let (target, seconds) = side(winner);
+            let version = matches!(target, Target::Member).then(|| WorkerDeploymentVersionKey {
+                deployment_name: name(index),
+                build_id: BuildId(if ramp { "r".into() } else { "c".into() }),
+            });
+            if ramp {
+                expected.ramping_to_unversioned = version.is_none() && winner.percentage > 0;
+                expected.ramping_version = version;
+                expected.ramping_version_percentage = f32::from(winner.percentage);
+                expected.ramping_version_percentage_changed_time = Some(change_time(seconds));
+                expected.ramping_version_revision_number = index as i64 + 1;
+            } else {
+                expected.current_version = version;
+                expected.current_version_changed_time = Some(change_time(seconds));
+                expected.current_version_revision_number = index as i64 + 1;
+            }
+        }
+    }
+    assert_eq!(queue_routing(&records, queue).unwrap(), expected);
+    records.reverse();
+    assert_eq!(queue_routing(&records, queue).unwrap(), expected);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // Feature: v132-worker-deployments, Property 10: current and ramping version across deployments
+    // Each side uses its latest serving build or its latest explicit fallback, regardless of listing order.
+    #[test]
+    fn current_and_ramp_match_independent_time_ordered_searches(
+        deliveries in prop::collection::vec(generated_delivery(), 2..9),
+        name in "[a-z]{1,5}", kind in 0usize..3,
+    ) {
+        let queue = VersionTaskQueue { name, task_queue_type: TYPES[kind] };
+        check_winners(&deliveries, &queue, false);
+        check_winners(&deliveries, &queue, true);
     }
 }

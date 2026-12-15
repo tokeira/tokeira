@@ -10,7 +10,7 @@ use std::{
 
 use tokeira_storage::{BuildId, DeploymentKey, VersionTaskQueue};
 use tokio::{
-    sync::Mutex as AsyncMutex,
+    sync::Semaphore,
     time::{Instant, sleep, timeout_at},
 };
 
@@ -39,23 +39,25 @@ fn max_versions_in_task_queue() -> usize {
         .unwrap_or(MAX_VERSIONS_IN_TASK_QUEUE)
 }
 
-// Temporal spreads root polls over read partitions before selecting the
-// versioned queue. Tokeira routes a name to one home and uses that same
-// name in the broker. Root polls therefore share one lock. Inventing extra
-// partitions here would allow concurrent retries against one physical queue.
-// An explicit /_sys/q/1 is a separate queue even though membership spans q.
-// client/matching/client.go:419,440-454, client/matching/loadbalancer.go:191-212,239-261 and
-// service/matching/task_queue_partition_manager.go:749-757,848,2026-2037 @ v1.32.0
+// Four permits match the default number of independent refusal holds on
+// a root queue without partitioning the broker. An explicit /_sys/q/1 keeps
+// its own single permit. Concurrent first polls can cost extra CAS retries,
+// but a loser reloads the deployment and a repeat membership is a no-op.
+// client/matching/client.go:419,440-454, common/dynamicconfig/constants.go:1356-1360,
+// common/dynamicconfig/shared_constants.go:9-11,48-51 and
+// service/matching/physical_task_queue_manager.go:758-817 @ v1.32.0
+const ROOT_REGISTRATIONS: usize = 4;
+
 type PhysicalQueue = (DeploymentKey, BuildId, VersionTaskQueue);
 
-/// Only live polls retain a registration, including polls awaiting the lock.
+/// Only live polls retain a registration, including polls awaiting admission.
 pub(super) type Registrations = Mutex<BTreeMap<PhysicalQueue, Weak<Registration>>>;
 
-/// A physical queue owns its lock until the last poll finishes or is cancelled.
+/// A physical queue owns its permits until the last poll finishes or is cancelled.
 pub(super) struct Registration {
     queues: Arc<Registrations>,
     key: PhysicalQueue,
-    lock: AsyncMutex<()>,
+    permits: Semaphore,
 }
 
 impl Registration {
@@ -75,7 +77,13 @@ impl Registration {
         let queue = Arc::new(Self {
             queues: queues.clone(),
             key,
-            lock: AsyncMutex::new(()),
+            permits: Semaphore::new(
+                if task_queue_family_name(&cmd.task_queue) == cmd.task_queue {
+                    ROOT_REGISTRATIONS
+                } else {
+                    1
+                },
+            ),
         });
         active.insert(queue.key.clone(), Arc::downgrade(&queue));
         queue
@@ -116,8 +124,8 @@ impl DeploymentRegistry {
     }
 
     /// Admit an existing member immediately. A new member can wait for the
-    /// physical queue's lock until matching's poll deadline. A refusal holds
-    /// the lock for five seconds unless the caller drops the future or the
+    /// physical queue's permit until matching's poll deadline. A refusal holds
+    /// the permit for five seconds unless the caller drops the future or the
     /// runtime shuts down.
     pub async fn ensure_poll_registered(
         &self,
@@ -142,7 +150,7 @@ impl DeploymentRegistry {
         };
         // Another partition can deliver membership during a hold. A poll
         // that sees it need not queue behind that refusal. Consult the shared
-        // snapshot again under the lock in case a predecessor registered us.
+        // snapshot again after admission in case a predecessor registered us.
         // User-data read errors precede the deployment call and pass through.
         // service/matching/physical_task_queue_manager.go:758-800 @ v1.32.0
         if registered(
@@ -153,13 +161,14 @@ impl DeploymentRegistry {
             return Ok(());
         }
         let queue = Registration::for_poll(&self.registrations, &cmd);
-        // The poll context bounds lock acquisition. Once a refusal starts
+        // The poll context bounds permit acquisition. Once a refusal starts
         // its hold, expiry of that context cannot turn it into a timeout.
         // service/matching/physical_task_queue_manager.go:771-786,809-817,835-838 @ v1.32.0
         let _guard = self
-            .registration_wait(timeout_at(poll_deadline, queue.lock.lock()))
+            .registration_wait(timeout_at(poll_deadline, queue.permits.acquire()))
             .await?
-            .map_err(|_| RegistryError::RoutingTimedOut)?;
+            .map_err(|_| RegistryError::RoutingTimedOut)?
+            .expect("registration permits are never closed");
         let snapshot = self.routing_after_local_writes(cmd.namespace_id).await?;
         if registered(&snapshot) {
             return Ok(());
@@ -200,7 +209,7 @@ impl DeploymentRegistry {
                 }
             }
         };
-        // Hold only this physical queue's async lock through the delay.
+        // Keep the registration permit through the delay.
         // Otherwise parallel polls could hammer storage throughout the backoff.
         // service/matching/physical_task_queue_manager.go:771-786,802-838 @ v1.32.0
         self.registration_wait(sleep(REGISTRATION_BACKOFF)).await?;

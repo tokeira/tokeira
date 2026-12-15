@@ -8162,6 +8162,65 @@ fn routing_refresh_fences_only_waiting_activities_and_preserves_backoff() {
 }
 
 #[test]
+fn only_completing_the_transition_reissues_waiting_activities_on_the_original_build() {
+    let version = |build: &str| WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: build.into(),
+    };
+    for returns in [false, true] {
+        let mut state = make_open_state_with_started_wft();
+        state.activities = make_open_state_with_activity("waiting").activities;
+        let stamp = state.activities["waiting"].stamp;
+        state.versioning_info = Some(WorkflowVersioningInfo {
+            deployment_version: Some(version("b1")),
+            behavior: VersioningBehavior::AutoUpgrade,
+            ..Default::default()
+        });
+        state.start_version_transition(version("b2"), 2).unwrap();
+        if returns {
+            state.start_version_transition(version("b1"), 3).unwrap();
+        }
+        let mut request = speculative_completion_request(&state, vec![]);
+        request.deployment_version = Some(version("b1"));
+        request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        let next = &completed.next_state;
+        assert_eq!(
+            next.versioning_info.as_ref().unwrap().version_transition,
+            (!returns).then(|| version("b2"))
+        );
+        assert_eq!(
+            next.activities["waiting"].stamp,
+            if returns { stamp + 1 } else { stamp }
+        );
+        assert_eq!(completed.activity_ops.len(), usize::from(returns));
+        let offers: Vec<_> = completed
+            .dispatch_ops
+            .iter()
+            .filter_map(|op| match op {
+                DispatchOp::EnqueueActivityTask {
+                    activity_id, stamp, ..
+                } => Some((activity_id.as_str(), *stamp)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            offers,
+            if returns {
+                vec![("waiting", stamp + 1)]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
+#[test]
 fn override_reschedules_only_an_unstarted_task_on_an_effective_change() {
     for started in [false, true] {
         for transitioning in [false, true] {

@@ -232,34 +232,50 @@ built with `--features conformance`.
     - _Requirements: 10.9–10.10_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence
-  - [ ] 4.1 Property test: Property 8 — registry answers without per-version processes
+  - [x] 4.1 Property test: Property 8 — registry answers without per-version processes
+    - DONE. Generated create, delete and recreate sequences check each list page
+      and the surviving builds in Describe.
     - Tag: `// Feature: v132-worker-deployments, Property 8: registry answers without per-version processes`
     - _Requirements: 10.1, 10.2, 10.3_
-  - [ ] 4.2 Demotion and V1/V2 posture tests
+  - [x] 4.2 Demotion and V1/V2 posture tests
+    - DONE. Tests check drainage in the routing write, the five disabled APIs and
+      the Cloud Run capability.
     - A unit test that set-current and set-ramping commit the demoted version's
       `DRAINING` status with the routing change; a test that the V1/V2 APIs keep their
       Stock_Rejection and `server_scaled_provider_cloud_run` stays `false`.
     - _Requirements: 9.2, 12.1, 12.3_
-  - [ ] 4.3 Skip the two routing-revision tests by name; cover the child override on public paths
+  - [x] 4.3 Skip the two routing-revision tests by name; cover the child override on public paths
+    - DONE. Both named exclusions are documented for the fork. Public worker
+      polls and a current change exercise child auto-upgrade and one-time routing
+      through completion.
     - Fork registry entries on the conformance branch, with the existing reason, for
       `TestVersioning3FunctionalSuite/TestChildWorkflowExplicitAutoUpgradeOverrideTakesPrecedence`
       and `TestVersioning3OneTimeOverrideFunctionalSuite/TestChildWorkflowExplicitOverrideRoutesToTargetAndClears`;
       a Tokeira integration test that starts a child with an explicit override.
     - _Requirements: 13.1, 13.2_
-  - [ ] 4.4 Choose the current and ramping version across deployments
+  - [x] 4.4 Choose the current and ramping version across deployments
+    - DONE. Dispatch, start, notification, describe and backlog use the same
+      queue deliveries. Tests cover different winners and a pin outside the
+      current deployment.
     - Select from each queue's stored deliveries for dispatch, describe
       and backlog. Use current change time and ramp percentage change time
       (`common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0`).
     - _Requirements: 14.1–14.5_
-  - [ ] 4.5 Property test: Property 10 — current and ramping version across deployments
+  - [x] 4.5 Property test: Property 10 — current and ramping version across deployments
+    - DONE. Generated deliveries check both selections against independent
+      searches, including ties, renaming and queue membership.
     - Tag: `// Feature: v132-worker-deployments, Property 10: current and ramping version across deployments`
     - _Requirements: 14.1–14.3_
-  - [ ] 4.6 Skip registry
+  - [x] 4.6 Skip registry
+    - DONE. The fork hand-off identifies each rollback hook caller and the
+      disabled versioning suite with its classified reason.
     - Skip by name, with a cited reason, each test that injects the
       rolled-back-partition hook; keep `TestVersioningFunctionalSuite` skipped with the
       umbrella's reason.
     - _Requirements: 12.2, 13.3_
-  - [ ] 4.6a Refresh pending activities when a deployment transition finishes
+  - [x] 4.6a Refresh pending activities when a deployment transition finishes
+    - DONE. A matching completion refreshes waiting activities once even on a
+      return to the original build. A missed target keeps the transition open.
     - Use the same stamp and delivery path even if the effective deployment
       and behavior stay unchanged. Test a transition whose target returns to
       the original build and a completion that misses the target

@@ -25,9 +25,13 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    DeploymentRegistry, LaneConfig, RegisterPolledDeployment, TimerScannerConfig, TokeiraRuntime,
+    WorkerRegistry, WorkflowTimeoutScannerConfig,
 };
-use tokeira_storage::{InMemoryStore, RunRepository, WorkerDeploymentRepository};
+use tokeira_storage::{
+    BuildId, DeploymentName, DeploymentTaskQueueType, InMemoryStore, RunRepository,
+    WorkerDeploymentRepository,
+};
 use tokeira_types::{ExecutionRef, NamespaceId, WorkflowId};
 use tonic::{Code, Request};
 
@@ -640,6 +644,82 @@ async fn workflow_task_token_rejects_a_different_request_namespace() {
 }
 
 #[tokio::test]
+async fn first_empty_identity_current_and_unset_keep_the_polled_deployments_token() {
+    let store = Arc::new(InMemoryStore::default());
+    let registry = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    let grpc = build_grpc(store).await;
+    for name in ["current", "unset"] {
+        registry
+            .register_polled_deployment(RegisterPolledDeployment {
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+                deployment_name: DeploymentName(name.into()),
+                build_id: BuildId("build".into()),
+                task_queue: "queue".into(),
+                task_queue_type: DeploymentTaskQueueType::Workflow,
+                identity: "worker".into(),
+            })
+            .await
+            .unwrap();
+        let describe = async || {
+            grpc.describe_worker_deployment(Request::new(
+                workflowservice::DescribeWorkerDeploymentRequest {
+                    namespace: "default".into(),
+                    deployment_name: name.into(),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+        };
+        let before = describe().await;
+        assert!(
+            before
+                .worker_deployment_info
+                .as_ref()
+                .unwrap()
+                .last_modifier_identity
+                .is_empty()
+        );
+        assert!(!before.conflict_token.is_empty());
+        if name == "current" {
+            let response = grpc
+                .set_worker_deployment_current_version(Request::new(
+                    workflowservice::SetWorkerDeploymentCurrentVersionRequest {
+                        namespace: "default".into(),
+                        deployment_name: name.into(),
+                        conflict_token: b"stale".to_vec(),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.conflict_token, before.conflict_token);
+            assert_eq!(response.previous_version, "__unversioned__");
+            assert!(response.previous_deployment_version.is_none());
+        } else {
+            let response = grpc
+                .set_worker_deployment_ramping_version(Request::new(
+                    workflowservice::SetWorkerDeploymentRampingVersionRequest {
+                        namespace: "default".into(),
+                        deployment_name: name.into(),
+                        conflict_token: b"stale".to_vec(),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.conflict_token, before.conflict_token);
+            assert!(response.previous_version.is_empty());
+            assert!(response.previous_deployment_version.is_none());
+            assert_eq!(response.previous_percentage, 0.0);
+        }
+        assert_eq!(describe().await, before);
+    }
+}
+
+#[tokio::test]
 async fn worker_deployment_registry_roundtrip_via_grpc() {
     let store = Arc::new(InMemoryStore::default());
     let grpc = build_grpc(store).await;
@@ -739,6 +819,9 @@ async fn worker_deployment_registry_roundtrip_via_grpc() {
     );
     assert!(routing.ramping_deployment_version.is_none());
     assert_eq!(routing.ramping_version_percentage, 0.0);
+    let promotion = routing
+        .current_version_changed_time
+        .expect("promotion time");
 
     grpc.set_worker_deployment_ramping_version(Request::new(
         workflowservice::SetWorkerDeploymentRampingVersionRequest {
@@ -755,6 +838,42 @@ async fn worker_deployment_registry_roundtrip_via_grpc() {
     .await
     .expect("set second ramping version");
 
+    let deployment = grpc
+        .describe_worker_deployment(Request::new(
+            workflowservice::DescribeWorkerDeploymentRequest {
+                namespace: "default".into(),
+                deployment_name: "deployment-a".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .worker_deployment_info
+        .unwrap();
+    let summary = deployment
+        .version_summaries
+        .iter()
+        .find(|entry| entry.version == "deployment-a.build-b")
+        .unwrap();
+    let version = grpc
+        .describe_worker_deployment_version(Request::new(
+            workflowservice::DescribeWorkerDeploymentVersionRequest {
+                namespace: "default".into(),
+                deployment_version: Some(deployment_version("deployment-a", "build-b")),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .worker_deployment_version_info
+        .unwrap();
+    assert_eq!(summary.current_since_time, Some(promotion));
+    assert_eq!(summary.routing_update_time, Some(promotion));
+    assert_eq!(summary.last_current_time, Some(promotion));
+    assert_eq!(version.current_since_time, summary.current_since_time);
+    assert_eq!(version.routing_changed_time, summary.routing_update_time);
+
     grpc.set_worker_deployment_manager(Request::new(
         workflowservice::SetWorkerDeploymentManagerRequest {
             namespace: "default".to_string(),
@@ -770,6 +889,24 @@ async fn worker_deployment_registry_roundtrip_via_grpc() {
     ))
     .await
     .expect("set manager");
+
+    let missing = grpc
+        .set_worker_deployment_current_version(Request::new(
+            workflowservice::SetWorkerDeploymentCurrentVersionRequest {
+                namespace: "default".into(),
+                deployment_name: "deployment-a".into(),
+                build_id: "unknown".into(),
+                identity: "operator-b".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+    assert_eq!(
+        missing.message(),
+        "build ID 'unknown' not found in Worker Deployment 'deployment-a'"
+    );
 
     let mismatch = grpc
         .set_worker_deployment_current_version(Request::new(

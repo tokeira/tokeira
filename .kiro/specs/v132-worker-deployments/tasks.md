@@ -208,6 +208,12 @@ built with `--features conformance`.
       refresh, watcher handout on the shared result, wake-up during retry,
       shutdown of a pending read and the HTTP deadline without a timeout header.
     - _Requirements: 16.14, 16.15, 16.17_
+  - [x] 3.10 Match deployment modifiers, validation order and version times
+    - DONE. Registry and gRPC tests cover first requests after a poll,
+      explicit creation, stored modifiers, overlapping validation errors
+      and both Describe responses across promotions, ramps and unsets.
+      The design specifies watcher pacing and shutdown with a handle.
+    - _Requirements: 10.4–10.8, 16.15_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence
   - [ ] 4.1 Property test: Property 8 — registry answers without per-version processes
@@ -324,7 +330,7 @@ built with `--features conformance`.
   "2.1": ["1.2"], "2.2": ["2.1"], "2.3": ["1.2"], "2.4": ["2.3"], "2.5": ["2.3"],
   "2.6": ["2.2"], "2.7": ["2.3"],
   "3.1": ["1.1"], "3.2": ["3.1"], "3.3": ["3.1"], "3.4": ["3.2"], "3.5": ["3.2"],
-  "3.6": ["3.2"], "3.7": ["3.6"], "3.8": ["3.7"],
+  "3.6": ["3.2"], "3.7": ["3.6"], "3.8": ["3.7"], "3.9": ["3.7"], "3.10": ["3.9"],
   "4.1": [], "4.2": [], "4.3": ["3.2"], "4.4": ["3.7"], "4.5": ["4.4"],
   "4.6": ["4.3"], "4.6a": ["1.6f", "4.4"],
   "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6a"],

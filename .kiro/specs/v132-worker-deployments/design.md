@@ -272,6 +272,82 @@ ramp to unversioned workers, clears it in the same revision
 (`service/worker/workerdeployment/workflow.go:795-824,895-938,964-965,1303-1320,1410-1447,1531-1532`
 and `service/worker/workerdeployment/client.go:905-913,1022-1033 @ v1.32.0`).
 
+#### Deployment modifiers and validation
+
+A poll starts a deployment and its version with empty modifiers. Explicit
+creation records the creator on the object created. For example, if Pat
+creates a deployment and Sam creates a version, Describe reports Pat on
+the deployment and Sam on the version. Metadata and compute updates record
+their caller on the version alone. Routing, manager changes and user deletion
+of a version record the caller on the deployment, including an empty identity.
+Automatic eviction leaves that identity intact
+(`service/worker/workerdeployment/client.go:376-379,1207-1215,1429-1432,1537-1545,1604-1610,2033-2037`,
+`service/worker/workerdeployment/workflow.go:627-635,650-663,881-885,964-965,1213-1215,1292-1294,1381-1385,1531-1532`
+and `service/worker/workerdeployment/version_workflow.go:424,471-474 @ v1.32.0`).
+
+Read the stored modifier as written, including on a deployment created by
+an earlier build. The document cannot distinguish a first poller from a
+later operator using that identity. Guessing would change which retries
+succeed. For example, a record with modifier `worker` keeps it until a
+deployment write replaces it. The existing identity and time fields suffice.
+The decoder preserves the recorded routing times without trying to infer
+when a version first took its role.
+
+With `allow_no_pollers`, a missing deployment starts with unversioned
+current, no ramp, an empty modifier and its own conflict token. The registry
+creates that record conditionally before validating the update. A failed
+update leaves the deployment in place. If another writer wins creation or
+changes the record, the registry reloads it and repeats validation
+(`service/worker/workerdeployment/client.go:859-879,978-995,1537-1554`,
+`service/history/api/multioperation/api.go:344-376` and
+`service/worker/workerdeployment/workflow.go:281-295,853-861,1358-1365 @ v1.32.0`).
+
+An exact repeat succeeds even for a caller who is no longer the manager.
+For other current and ramp requests, including unsets, the first applicable
+answer wins.
+
+| Condition | Answer |
+|---|---|
+| Supplied token differs | `FAILED_PRECONDITION` with `conflict token mismatch` |
+| Requested ramp targets current, including unversioned current | `FAILED_PRECONDITION` naming the version already current |
+| Named version is absent and creation is disabled | `NOT_FOUND` naming the build and deployment |
+| Another identity manages the deployment | `FAILED_PRECONDITION` naming the manager and caller |
+
+Clearing the ramp at zero has no target. Setting current to unversioned
+needs no version record. Allowing creation skips only the missing version
+error. Authorization precedes version creation, eviction and queue checks
+(`service/frontend/workflow_handler.go:4084-4096,4129-4157`,
+`service/worker/workerdeployment/workflow.go:796-823,869-886,1303-1319,1371-1395`
+and `service/worker/workerdeployment/client.go:406-410,905-915,1022-1035 @ v1.32.0`).
+
+Deletion by a non-manager succeeds for an absent version. A current or
+ramping version returns `FAILED_PRECONDITION` with “cannot be deleted
+since it is current or ramping”.
+Any other existing version returns the manager mismatch before drainage
+or poller checks. Setting the manager itself checks an exact repeat first,
+then the token. Transfer needs no permission from the existing manager
+(`service/worker/workerdeployment/workflow.go:1163-1206,1250-1258,1284-1299`
+and `service/worker/workerdeployment/client.go:309-322,1102-1109 @ v1.32.0`).
+
+#### Version routing times
+
+Both Describe responses use the times of the version's own routing change.
+Promotion sets current since, last current and routing change to the current
+change time. A ramp takes its start from the ramp target change and its
+routing change from the percentage change. A demotion clears both active
+start times and uses the latest of the three routing times. Promotion of
+the ramp displaces only the former current. The first activation survives
+every subsequent change
+(`service/worker/workerdeployment/workflow.go:899-929,1421-1459,1485-1496`,
+`service/worker/workerdeployment/version_workflow.go:952-971,1005-1029`
+and `service/worker/workerdeployment/client.go:1720-1728,1832-1844 @ v1.32.0`).
+
+For example, starting a ramp to R, increasing it and clearing it leave
+current C's promotion time intact. C also keeps its times when it delivers
+a ramp to unversioned workers. Changing current from C to B leaves a
+continuing ramp to R untouched
+(`service/worker/workerdeployment/workflow.go:996-1005,1063-1098,1421-1430 @ v1.32.0`).
+
 #### Routing received by a task queue
 
 Each queue name and type keeps its last delivery within the deployment. For
@@ -369,7 +445,8 @@ root caller and a Nexus watcher refreshing invalidated data wait for that
 read. A non-root caller with a delivery takes a new result if it is ready
 immediately. Otherwise it uses its last delivery, even if it started the
 read. The pending read continues under its own one-minute matching
-deadline and is cancelled on runtime shutdown.
+deadline. A registry with a shutdown handle cancels it on runtime shutdown.
+The production runtime supplies that handle.
 
 The workflow root is the workflow partition named for the queue family.
 For example, workflow partition `/_sys/q/1` and the activity and Nexus
@@ -488,10 +565,10 @@ again (`service/matching/matcher_data.go:403-417` and
 `service/matching/task_queue_partition_manager.go:1116-1156 @ v1.32.0`).
 
 One watcher per namespace refreshes on invalidation or expiry even without
-another request. If another caller is already replacing an invalidated
-delivery, the watcher joins that read and can move live tasks as soon as
-it succeeds. It waits at least one second after each attempt before
-starting another so slow or failing storage cannot cause continuous reads.
+another request. The watcher waits at least one second after each attempt
+before starting another so slow or failing storage cannot cause continuous
+reads. Once that interval passes, it joins any read still replacing the
+invalidated delivery and can move live tasks when the read succeeds.
 It removes expired tasks it watches before reading and exits if that
 check finds no live tasks to watch.
 Only a changed revision or changed routing for this queue triggers a new
@@ -930,6 +1007,7 @@ iteration, whose order is unspecified.
 | Spec and criterion | New wording |
 |--------------------|-------------|
 | `worker-deployments` Req 3.1, 3.4, 3.7, 4.1, 4.5, 4.8 and Properties 5–6 | Only changes to current, ramp or percentage advance routing. An exact repeat returns the existing token before conflict validation. A modifier-only write checks and replaces the token without changing routing or its timestamps. |
+| `worker-deployments` Req 7.5–7.7, 12.1 and Property 15 | Deployment and version modifiers are independent. Exact repeats precede token checks, and target errors precede manager checks as specified in Requirement 10. |
 | `worker-deployments` Req 14.2 | The membership cache holds 10,000 entries. Waiters share a failed read and a new admission retries. |
 | `worker-deployments` Req 14.3 | Reactivation defaults on for eligible starts, child starts, post-reset overrides and committed options changes. Options use the merged target and the request's eligibility. |
 | `worker-deployments` Req 14.4 | One move per drain. A successful attempt covers observations only through the deployment generation it read or stored. |

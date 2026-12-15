@@ -528,10 +528,10 @@ adds a mechanism `1.32.0` keeps off.
    routing change and the demoted version's `DRAINING` status in one transition, which
    is the answer both `1.32.0` paths reach; this spec adds no signal.
 
-### Requirement 10: List deduplication and deletion of a missing version
+### Requirement 10: Deployment registry responses
 
-**User Story:** As a maintainer, I want the two `1.32.0` fixes confirmed, so that their
-absence in Tokeira is known to be correct rather than overlooked.
+**User Story:** As an operator, I want to see who last changed routing, when
+each version started serving traffic and why a requested update failed.
 
 #### Acceptance Criteria
 
@@ -541,6 +541,40 @@ absence in Tokeira is known to be correct rather than overlooked.
    per-version process (`service/worker/workerdeployment/activities.go:175-197 @ v1.32.0`);
    Tokeira's version is a field of its deployment record.
 3. A property test SHALL pin each answer.
+4. WHEN a poll starts a deployment, THE registry SHALL leave its last
+   modifier empty. WHEN `CreateWorkerDeployment` starts it, THE registry
+   SHALL record the creator. Version creation, metadata and compute changes
+   SHALL leave the deployment modifier intact
+   (`service/worker/workerdeployment/client.go:376-379,1207-1215,1537-1545`,
+   `service/worker/workerdeployment/workflow.go:627-635,650-663` and
+   `service/worker/workerdeployment/version_workflow.go:424,471-474 @ v1.32.0`).
+5. WHEN a current, ramp or manager request repeats the target, applicable
+   percentage and last modifier, THE registry SHALL return the previous
+   values and existing token before validating a supplied token. For example,
+   after the first poll, an empty identity setting current to unversioned
+   or clearing the absent ramp keeps the token
+   (`service/worker/workerdeployment/workflow.go:290-295,796-804,1250-1258,1303-1310`
+   and `service/worker/workerdeployment/client.go:309-322,905-913,1022-1033 @ v1.32.0`).
+6. WHEN a routing request differs, THE registry SHALL check the token,
+   a ramp conflict with current, version existence unless creation is allowed,
+   then the manager, in that order. An unset skips the existence check.
+   For example, a non-manager requesting a missing build gets `NOT_FOUND`
+   with a matching token and `FAILED_PRECONDITION` with a stale one
+   (`service/worker/workerdeployment/workflow.go:796-823,1303-1319` and
+   `service/worker/workerdeployment/client.go:406-410 @ v1.32.0`).
+7. WHEN a user deletes a version, THE registry SHALL succeed for an absent
+   version and reject a current or ramping one before checking the manager.
+   THE registry SHALL check the manager before drainage and pollers
+   (`service/worker/workerdeployment/workflow.go:1163-1206` and
+   `service/worker/workerdeployment/client.go:1102-1109 @ v1.32.0`).
+8. WHEN routing changes, THE registry SHALL update only the versions whose
+   roles or ramp percentages change. Both Describe responses SHALL report
+   the current change time for current, the ramp target and percentage
+   change times for ramping, and the latest routing change for a demotion.
+   For example, increasing a ramp keeps its start time and all times on
+   the current version
+   (`service/worker/workerdeployment/version_workflow.go:1005-1029` and
+   `service/worker/workerdeployment/client.go:1720-1728,1832-1844 @ v1.32.0`).
 
 ### Requirement 11: Version compute status
 

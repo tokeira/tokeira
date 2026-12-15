@@ -214,6 +214,11 @@ built with `--features conformance`.
       and both Describe responses across promotions, ramps and unsets.
       The design specifies watcher pacing and shutdown with a handle.
     - _Requirements: 10.4–10.8, 16.15_
+  - [x] 3.11 Preserve starts on routing rejection and identify anonymous deletes
+    - DONE. Registry tests cover delete UUIDs, versions retained after
+      queue checks, namespace capacity and races with a poll or another
+      routing request. The edge test checks the limit detail and headers.
+    - _Requirements: 10.5–10.7, 10.9–10.10_
 
 - [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence
   - [ ] 4.1 Property test: Property 8 — registry answers without per-version processes

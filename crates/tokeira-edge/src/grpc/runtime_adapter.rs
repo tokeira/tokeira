@@ -1239,6 +1239,9 @@ pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
         RegistryError::NotFound => EdgeError::NotFound("worker deployment not found".to_string()),
         RegistryError::NotFoundMessage(message) => EdgeError::NotFound(message),
         RegistryError::FailedPrecondition(message) => EdgeError::FailedPrecondition(message),
+        RegistryError::DeploymentLimitReached => EdgeError::ForwardedStatus(Box::new(
+            super::errors::deployment_limit_status(error.to_string()),
+        )),
         RegistryError::ResourceExhausted(message) => EdgeError::ResourceExhausted(message),
         RegistryError::InvalidArgument(message) => EdgeError::BadRequest(message),
     }

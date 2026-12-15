@@ -564,9 +564,12 @@ each version started serving traffic and why a requested update failed.
    `service/worker/workerdeployment/client.go:406-410 @ v1.32.0`).
 7. WHEN a user deletes a version, THE registry SHALL succeed for an absent
    version and reject a current or ramping one before checking the manager.
-   THE registry SHALL check the manager before drainage and pollers
-   (`service/worker/workerdeployment/workflow.go:1163-1206` and
-   `service/worker/workerdeployment/client.go:1102-1109 @ v1.32.0`).
+   THE registry SHALL check the manager before drainage and pollers.
+   IF the caller omits its identity, THEN THE registry SHALL use the
+   request UUID for the manager check and as the modifier on success.
+   For example, a manager mismatch names the UUID
+   (`service/worker/workerdeployment/workflow.go:1163-1206,1213-1215` and
+   `service/worker/workerdeployment/client.go:1063-1070,1102-1109 @ v1.32.0`).
 8. WHEN routing changes, THE registry SHALL update only the versions whose
    roles or ramp percentages change. Both Describe responses SHALL report
    the current change time for current, the ramp target and percentage
@@ -575,6 +578,20 @@ each version started serving traffic and why a requested update failed.
    the current version
    (`service/worker/workerdeployment/version_workflow.go:1005-1029` and
    `service/worker/workerdeployment/client.go:1720-1728,1832-1844 @ v1.32.0`).
+9. WHEN a request would start a deployment in a namespace with at least
+   100 deployments, THE registry SHALL return `RESOURCE_EXHAUSTED` with
+   the namespace scope and worker deployment limits cause. For example,
+   a poll can register another version of an existing deployment but
+   cannot start a new deployment
+   (`common/dynamicconfig/constants.go:1518-1522` and
+   `service/worker/workerdeployment/client.go:376-382,398-403,1184-1202,1521-1535 @ v1.32.0`).
+10. WHEN an update with `allow_no_pollers` fails after a start, THE registry
+    SHALL keep the deployment or version it started and leave routing and
+    the modifier unchanged. For example, a token mismatch can leave an
+    empty deployment, and a failed queue check can leave a version that
+    receives no traffic
+    (`service/history/api/multioperation/api.go:344-374` and
+    `service/worker/workerdeployment/workflow.go:869-888,946-965,1031-1049,1371-1406 @ v1.32.0`).
 
 ### Requirement 11: Version compute status
 

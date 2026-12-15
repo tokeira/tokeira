@@ -2,6 +2,340 @@
 //! both Describe views across changes at distinct clock times.
 
 use super::*;
+use tokeira_types::{IdentitySource, SeededIdentities};
+
+fn poll(ns: NamespaceId, build: &str) -> RegisterPolledDeployment {
+    register_polled_cmd(ns, "d", build, "q", DeploymentTaskQueueType::Workflow)
+}
+
+#[tokio::test]
+async fn anonymous_delete_records_its_request_uuid_and_breaks_a_routing_repeat() {
+    let (registry, store) = registry_with_store();
+    let registry = registry.with_identity_source(Arc::new(SeededIdentities::new(7)));
+    let expected = SeededIdentities::new(7);
+    let ns = NamespaceId::new();
+    let key = deployment_key(ns, "d");
+    for build in ["C", "old", "other"] {
+        registry
+            .register_polled_deployment(poll(ns, build))
+            .await
+            .unwrap();
+    }
+    registry
+        .apply_version_drainage(
+            ns,
+            key.deployment_name.clone(),
+            BuildId("old".into()),
+            VersionDrainageStatus::Drained,
+        )
+        .await
+        .unwrap();
+    let before = registry.describe_deployment(key.clone()).await.unwrap();
+    let mut current = set_current_cmd(ns, "d", Some("C"), Some(before.conflict_token));
+    current.identity.clear();
+    let promoted = registry.set_current_version(current.clone()).await.unwrap();
+    assert!(promoted.deployment.last_modifier_identity.is_empty());
+    registry
+        .delete_version(delete_version_cmd_with_auth(ns, "d", Some("old"), None, ""))
+        .await
+        .unwrap();
+    let record = store.load_deployment(&key).await.unwrap().unwrap();
+    assert!(!record.versions.contains_key(&BuildId("old".into())));
+    assert_eq!(
+        record.last_modifier_identity,
+        expected.next_uuid().to_string()
+    );
+    assert_eq!(
+        registry.set_current_version(current).await.unwrap_err(),
+        RegistryError::FailedPrecondition("conflict token mismatch".into())
+    );
+
+    registry
+        .set_manager(set_manager_cmd(
+            ns,
+            "d",
+            Some(NewManagerIdentity::SelfIdentity),
+            None,
+            "owner",
+        ))
+        .await
+        .unwrap();
+    let managed = store.load_deployment(&key).await.unwrap().unwrap();
+    let error = registry
+        .delete_version(delete_version_cmd_with_auth(
+            ns,
+            "d",
+            Some("other"),
+            None,
+            "",
+        ))
+        .await
+        .unwrap_err();
+    let RegistryError::FailedPrecondition(message) = error else {
+        panic!("{error:?}");
+    };
+    assert!(message.starts_with(&format!(
+        "ManagerIdentity 'owner' is set and does not match user identity '{}'",
+        expected.next_uuid()
+    )));
+    assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), managed);
+}
+
+#[tokio::test]
+async fn deployment_limit_precedes_update_validation_only_for_new_names() {
+    let (registry, store) = registry_with_store();
+    let ns = NamespaceId::new();
+    for index in 0..99 {
+        registry
+            .create_deployment(create_cmd(ns, &format!("d-{index}"), "create"))
+            .await
+            .unwrap();
+    }
+    let mut last = set_current_cmd(ns, "d", Some("C"), None);
+    last.allow_no_pollers = true;
+    registry.set_current_version(last).await.unwrap();
+    let mut current = set_current_cmd(ns, "full", Some("C"), Some(ConflictToken::default()));
+    current.allow_no_pollers = true;
+    let mut ramp = set_ramping_cmd(ns, "full", Some("R"), 10.0, None);
+    ramp.allow_no_pollers = true;
+    let mut first_poll = poll(ns, "C");
+    first_poll.deployment_name = DeploymentName("full".into());
+    for error in [
+        registry
+            .set_current_version(current.clone())
+            .await
+            .unwrap_err(),
+        registry
+            .set_ramping_version(ramp.clone())
+            .await
+            .unwrap_err(),
+        registry
+            .register_polled_deployment(first_poll)
+            .await
+            .unwrap_err(),
+        registry
+            .create_deployment(create_cmd(ns, "full", "new"))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error, RegistryError::DeploymentLimitReached);
+        assert_eq!(
+            error.to_string(),
+            "reached maximum deployments in namespace (100)"
+        );
+    }
+    assert!(
+        store
+            .load_deployment(&deployment_key(ns, "full"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    registry
+        .create_deployment(create_cmd(ns, "d-0", "create"))
+        .await
+        .unwrap();
+    registry
+        .register_polled_deployment(poll(ns, "C"))
+        .await
+        .unwrap();
+    ramp.deployment_name = DeploymentName("d".into());
+    registry.set_ramping_version(ramp).await.unwrap();
+    current.namespace_id = NamespaceId::new();
+    current.conflict_token = None;
+    registry.set_current_version(current).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_queue_checks_keep_the_new_version_without_routing_to_it() {
+    for ramp in [false, true] {
+        let (registry, store) = registry_with_store();
+        let ns = NamespaceId::new();
+        let key = deployment_key(ns, "d");
+        registry
+            .register_polled_deployment(poll(ns, "C"))
+            .await
+            .unwrap();
+        registry
+            .set_current_version(set_current_cmd(ns, "d", Some("C"), None))
+            .await
+            .unwrap();
+        seed_open_pinned_workflow(&store, ns, "d", "C", "q", "pressure").await;
+        let before = store.load_deployment(&key).await.unwrap().unwrap();
+        let attempt = || async {
+            if ramp {
+                let mut cmd = set_ramping_cmd(ns, "d", Some("new"), 10.0, None);
+                cmd.allow_no_pollers = true;
+                cmd.ignore_missing_task_queues = false;
+                cmd.identity = "other".into();
+                registry.set_ramping_version(cmd).await.unwrap_err()
+            } else {
+                let mut cmd = set_current_cmd(ns, "d", Some("new"), None);
+                cmd.allow_no_pollers = true;
+                cmd.ignore_missing_task_queues = false;
+                cmd.identity = "other".into();
+                registry.set_current_version(cmd).await.unwrap_err()
+            }
+        };
+        let error = attempt().await;
+        assert!(
+            matches!(&error, RegistryError::FailedPrecondition(text) if text.contains("missing active task queues"))
+        );
+        let after = store.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(after.routing_config, before.routing_config);
+        assert_eq!(after.queue_routing, before.queue_routing);
+        assert_eq!(after.last_modifier_identity, before.last_modifier_identity);
+        assert_eq!(after.versions.len(), 2);
+        assert_eq!(
+            after.versions[&BuildId("C".into())],
+            before.versions[&BuildId("C".into())]
+        );
+        let registry_after_restart = registry_for_store_at(store.clone(), registry.now());
+        let version = registry_after_restart
+            .describe_version(describe_version_cmd(ns, "d", Some("new"), "", false))
+            .await
+            .unwrap();
+        assert_eq!(
+            version.record.status,
+            WorkerDeploymentVersionStatus::Created
+        );
+        assert!(version.record.last_modifier_identity.is_empty());
+        assert!(version.record.routing_changed_time.is_none());
+        let deployment = registry_after_restart
+            .describe_deployment(key.clone())
+            .await
+            .unwrap();
+        let summary = deployment
+            .versions
+            .iter()
+            .find(|v| v.build_id == version.build_id)
+            .unwrap();
+        assert_eq!(
+            summary.record.status,
+            WorkerDeploymentVersionStatus::Inactive
+        );
+        assert_eq!(attempt().await, error);
+        assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), after);
+    }
+}
+
+fn racing_registries() -> (
+    DeploymentRegistry,
+    DeploymentRegistry,
+    Arc<ReactivationStore>,
+) {
+    let store = Arc::new(ReactivationStore {
+        allow_writes: true,
+        pause_next_read: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let contender = DeploymentRegistry::new(store.clone(), WorkerRegistry::default());
+    let winner = registry_for_store_at(store.inner.clone(), contender.now());
+    (contender, winner, store)
+}
+
+#[tokio::test]
+async fn a_poll_can_satisfy_the_queue_check_during_a_version_start() {
+    let (contender, winner, store) = racing_registries();
+    let ns = NamespaceId::new();
+    winner
+        .register_polled_deployment(poll(ns, "C"))
+        .await
+        .unwrap();
+    winner
+        .set_current_version(set_current_cmd(ns, "d", Some("C"), None))
+        .await
+        .unwrap();
+    store.pause_next_read.store(false, Ordering::Relaxed);
+    store.pause_listing.store(true, Ordering::Relaxed);
+    let mut ramp = set_ramping_cmd(ns, "d", Some("R"), 10.0, None);
+    ramp.allow_no_pollers = true;
+    ramp.ignore_missing_task_queues = false;
+    let (result, ()) = tokio::join!(contender.set_ramping_version(ramp), async {
+        store.captured.notified().await;
+        winner
+            .register_polled_deployment(poll(ns, "R"))
+            .await
+            .unwrap();
+        store.resume.notify_one();
+    });
+    let applied = result.unwrap();
+    assert_eq!(store.writes.load(Ordering::Relaxed), 2);
+    assert_eq!(applied.deployment.routing_config.revision_number, 2);
+    let version = described(&winner, ns, "R").await;
+    assert_eq!(version.status, WorkerDeploymentVersionStatus::Ramping);
+    assert_eq!(version.polled_task_queues.len(), 1);
+}
+
+#[tokio::test]
+async fn competing_updates_with_start_recheck_the_winning_current() {
+    let (contender, winner, store) = racing_registries();
+    let ns = NamespaceId::new();
+    let mut ramp = set_ramping_cmd(ns, "d", Some("C"), 10.0, None);
+    ramp.allow_no_pollers = true;
+    let mut current = set_current_cmd(ns, "d", Some("C"), None);
+    current.allow_no_pollers = true;
+    let (result, applied) = tokio::join!(contender.set_ramping_version(ramp), async {
+        store.captured.notified().await;
+        let applied = winner.set_current_version(current).await.unwrap();
+        store.resume.notify_one();
+        applied
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        RegistryError::FailedPrecondition(
+            "requested ramping version d.C is already current".into()
+        )
+    );
+    assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        winner
+            .describe_deployment(deployment_key(ns, "d"))
+            .await
+            .unwrap(),
+        applied.deployment
+    );
+}
+
+#[tokio::test]
+async fn update_with_start_preserves_a_winning_poll_and_delivers_the_new_route() {
+    let (contender, winner, store) = racing_registries();
+    let ns = NamespaceId::new();
+    let mut current = set_current_cmd(ns, "d", Some("C"), None);
+    current.allow_no_pollers = true;
+    let (result, ()) = tokio::join!(contender.set_current_version(current), async {
+        store.captured.notified().await;
+        winner
+            .register_polled_deployment(poll(ns, "C"))
+            .await
+            .unwrap();
+        store.resume.notify_one();
+    });
+    let applied = result.unwrap();
+    assert_eq!(store.writes.load(Ordering::Relaxed), 2);
+    let record = store
+        .inner
+        .load_deployment(&deployment_key(ns, "d"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.conflict_token, applied.conflict_token);
+    assert_eq!(record.routing_config.revision_number, 1);
+    assert_eq!(record.queue_routing.len(), 1);
+    let queue = VersionTaskQueue {
+        name: "q".into(),
+        task_queue_type: DeploymentTaskQueueType::Workflow,
+    };
+    assert!(
+        record.versions[&BuildId("C".into())]
+            .polled_task_queues
+            .contains(&queue)
+    );
+    assert_eq!(
+        record.queue_routing[&queue],
+        delivered_route(&record.routing_config)
+    );
+}
 
 #[tokio::test]
 async fn stored_poller_identity_survives_reload_until_a_deployment_write() {

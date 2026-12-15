@@ -6,22 +6,19 @@
 //! # Placement
 //!
 //! Temporal implements Worker Deployments as system workflows
-//! (`service/worker/workerdeployment/workflow.go @ v1.31.0`). Tokeira deliberately does
-//! not port that: holding control-plane correctness in the per-run history of a
-//! synthetic workflow would collide with "history is authority" for user runs. Instead
-//! the registry is durable single-document state in `tokeira-storage`
-//! (`WorkerDeploymentRepository`) guarded by compare-and-swap, with the decision logic
-//! living here as pure transition functions — the same split the codebase already uses
-//! for shard leases and control/budget rows. It is *not* per-run kernel state.
+//! (`service/worker/workerdeployment/workflow.go:281-295 @ v1.32.0`).
+//! Tokeira keeps this control-plane state separate from user run history.
+//! The runtime owns the decisions and `WorkerDeploymentRepository` in
+//! `tokeira-storage` commits one document per deployment by compare-and-swap.
 //!
 //! # Mutation discipline
 //!
-//! Every mutating method runs a load → validate → CAS-commit loop (see
-//! [`DeploymentRegistry::mutate_deployment`]): load the record with its current
-//! conflict token, evaluate all preconditions against that exact snapshot, then commit
-//! conditioned on that token. A lost CAS reloads and re-validates, so a request that a
-//! fresher snapshot would reject never leaves a partial mutation behind. This mirrors
-//! the optimistic-concurrency model used by `RunRepository::commit_transition`.
+//! Each conditional write validates the snapshot it replaces and retries
+//! from a fresh read on conflict. A routing rejection preserves earlier
+//! starts. A deployment can outlive a rejected update, and a version can
+//! outlive a failed queue check without taking traffic
+//! (`service/history/api/multioperation/api.go:344-374` and
+//! `service/worker/workerdeployment/workflow.go:869-888,946-957,1031-1049,1371-1406 @ v1.32.0`).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -55,6 +52,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{DisabledWorkerComputeSink, WorkerComputeReconcileSink, WorkerRegistry};
 
 const MAX_CAS_ATTEMPTS: usize = 32;
+// Bound the namespace scan by the deployment admission limit, independent
+// of the page size requested by List (common/dynamicconfig/constants.go:1518-1522
+// and service/worker/workerdeployment/client.go:1525-1535 @ v1.32.0).
+const MAX_DEPLOYMENTS_PER_NAMESPACE: usize = 100;
 const MAX_DEPLOYMENT_PAGE_SIZE: usize = 100;
 const MAX_VERSIONS_PER_DEPLOYMENT: usize = 100;
 const MAX_TASK_QUEUE_FAMILIES_PER_VERSION: usize = 100;
@@ -469,12 +470,6 @@ impl<'a> RoutingChange<'a> {
             Self::Current(target) | Self::Ramping(target, _) => Ok(target),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum MissingTaskQueueGuard {
-    Current,
-    Ramping,
 }
 
 #[cfg(feature = "conformance")]
@@ -2021,7 +2016,9 @@ impl DeploymentRegistry {
             .clone())
     }
 
-    pub async fn delete_version(&self, cmd: DeleteVersion) -> Result<(), RegistryError> {
+    /// An anonymous delete has one request identity for authorization and
+    /// attribution, including across retries of the conditional write.
+    pub async fn delete_version(&self, mut cmd: DeleteVersion) -> Result<(), RegistryError> {
         let Some(version) =
             resolve_version_selector(&cmd.deployment_name, cmd.build_id.as_ref(), &cmd.version)?
         else {
@@ -2032,6 +2029,13 @@ impl DeploymentRegistry {
             namespace_id: cmd.namespace_id,
             deployment_name: version.deployment_name.clone(),
         };
+        // Only version deletion substitutes the request UUID. An empty
+        // modifier would incorrectly let an anonymous routing retry bypass
+        // token validation (service/worker/workerdeployment/client.go:1063-1070
+        // and service/worker/workerdeployment/workflow.go:1182-1184,1213-1215,1305-1310 @ v1.32.0).
+        if cmd.identity.is_empty() {
+            cmd.identity = self.identities.next_uuid().to_string();
+        }
         let poller_window = active_poller_window();
         self.mutate_deployment(&key, |loaded, now| {
             // An absent version is an idempotent success before authorization.
@@ -2056,8 +2060,6 @@ impl DeploymentRegistry {
             )?;
 
             let mut next = record.clone();
-            // User deletion records even an empty identity. Eviction never
-            // takes this path (service/worker/workerdeployment/workflow.go:1213-1215 @ v1.32.0).
             next.last_modifier_identity.clone_from(&cmd.identity);
             remove_version(&mut next, &version.build_id);
             Ok(RegistryMutation::Put(next, ()))
@@ -2083,20 +2085,9 @@ impl DeploymentRegistry {
                 &cmd.identity,
                 cmd.conflict_token,
                 cmd.allow_no_pollers,
+                cmd.ignore_missing_task_queues,
                 RoutingChange::Current(target.as_ref()),
-                async |mut next, now| {
-                    if let Some(target) = &target
-                        && !cmd.ignore_missing_task_queues
-                    {
-                        self.validate_missing_task_queues(
-                            &next,
-                            next.routing_config.current_version.as_ref(),
-                            target,
-                            MissingTaskQueueGuard::Current,
-                            now,
-                        )
-                        .await?;
-                    }
+                |next, now| {
                     next.routing_config.current_version = target.clone();
                     next.routing_config.current_version_changed_time = Some(now);
                     next.routing_config.revision_number += 1;
@@ -2116,7 +2107,6 @@ impl DeploymentRegistry {
                         next.routing_config.ramping_version_revision_number =
                             next.routing_config.revision_number;
                     }
-                    Ok(next)
                 },
             )
             .await?;
@@ -2156,25 +2146,11 @@ impl DeploymentRegistry {
                 &cmd.identity,
                 cmd.conflict_token,
                 cmd.allow_no_pollers,
+                cmd.ignore_missing_task_queues,
                 RoutingChange::Ramping(target.as_ref(), cmd.ramping_percentage),
-                async |mut next, now| {
+                |next, now| {
                     let ramping_changed = next.routing_config.ramping_version != target
                         || next.routing_config.ramping_to_unversioned != to_unversioned;
-                    // Percentage changes retain the same queues.
-                    // service/worker/workerdeployment/workflow.go:1031-1038 @ v1.32.0
-                    if let Some(target) = &target
-                        && ramping_changed
-                        && !cmd.ignore_missing_task_queues
-                    {
-                        self.validate_missing_task_queues(
-                            &next,
-                            next.routing_config.current_version.as_ref(),
-                            target,
-                            MissingTaskQueueGuard::Ramping,
-                            now,
-                        )
-                        .await?;
-                    }
                     let unset_unversioned = next.routing_config.ramping_to_unversioned
                         && target.is_none()
                         && !to_unversioned;
@@ -2200,7 +2176,6 @@ impl DeploymentRegistry {
                         next.routing_config.current_version_revision_number =
                             next.routing_config.revision_number;
                     }
-                    Ok(next)
                 },
             )
             .await?;
@@ -2513,22 +2488,25 @@ impl DeploymentRegistry {
             .await
     }
 
-    /// Reject a routing change only when a target-missing historical task queue still
-    /// carries live work for the comparison version.
-    ///
-    /// Historical membership alone is insufficient: v1.31.0 permits the change when
-    /// the queue is idle or has moved to another deployment's current version, and
-    /// rejects only backlog/non-zero-add-rate queues that would become unversioned
-    /// (`service/worker/workerdeployment/client.go:1822-1926 @ v1.31.0`).
+    /// A historical queue missing from the target blocks routing only while
+    /// it still carries work for the current version. An idle queue or one
+    /// that has moved to a different deployment can safely be omitted
+    /// (`service/worker/workerdeployment/client.go:1889-1922,1950-1954,1983-1992 @ v1.32.0`).
     async fn validate_missing_task_queues(
         &self,
         deployment: &StoredWorkerDeployment,
-        comparison_version: Option<&WorkerDeploymentVersionKey>,
         target: &WorkerDeploymentVersionKey,
-        guard: MissingTaskQueueGuard,
+        change: RoutingChange<'_>,
         now: OffsetDateTime,
     ) -> Result<(), RegistryError> {
-        let Some(comparison_version) = comparison_version else {
+        // Percentage changes retain the same queues.
+        // service/worker/workerdeployment/workflow.go:1031-1038 @ v1.32.0
+        if matches!(change, RoutingChange::Ramping(..))
+            && deployment.routing_config.ramping_version.as_ref() == Some(target)
+        {
+            return Ok(());
+        }
+        let Some(comparison_version) = deployment.routing_config.current_version.as_ref() else {
             return Ok(());
         };
         let Some(comparison) = deployment.versions.get(&comparison_version.build_id) else {
@@ -2585,11 +2563,11 @@ impl DeploymentRegistry {
             if has_pressure {
                 let version =
                     format_external_version_string(&target.deployment_name, &target.build_id);
-                let message = match guard {
-                    MissingTaskQueueGuard::Current => format!(
+                let message = match change {
+                    RoutingChange::Current(_) => format!(
                         "proposed current version '{version}' is missing active task queues from the current version; these would become unversioned if it is set as the current version"
                     ),
-                    MissingTaskQueueGuard::Ramping => format!(
+                    RoutingChange::Ramping(..) => format!(
                         "proposed ramping version '{version}' is missing active task queues from the current version; these would become unversioned if it is set as the ramping version"
                     ),
                 };
@@ -2600,7 +2578,36 @@ impl DeploymentRegistry {
         Ok(())
     }
 
-    /// Core load → validate → CAS-commit loop shared by every mutating method.
+    // Explicit creation and update-with-start both count deployments only
+    // for a new name. Like the visibility count, this check can race with
+    // starts under other names. A concurrent creator of the same name gets
+    // the ordinary retry even if it filled the last slot.
+    // service/worker/workerdeployment/client.go:376-382,1184-1202,1521-1535,1566-1584 @ v1.32.0
+    async fn put_deployment(
+        &self,
+        record: StoredWorkerDeployment,
+        expected: Option<ConflictToken>,
+    ) -> Result<DeploymentCasResult, RegistryError> {
+        if expected.is_none() {
+            let deployments = self
+                .repository
+                .list_deployments(record.namespace_id, None, MAX_DEPLOYMENTS_PER_NAMESPACE)
+                .await
+                .map_err(RegistryError::from_storage_error)?;
+            if deployments.len() >= MAX_DEPLOYMENTS_PER_NAMESPACE {
+                if deployments.iter().any(|other| other.name == record.name) {
+                    return Ok(DeploymentCasResult::AlreadyExists);
+                }
+                return Err(RegistryError::DeploymentLimitReached);
+            }
+        }
+        self.repository
+            .put_deployment(record, expected)
+            .await
+            .map_err(RegistryError::from_storage_error)
+    }
+
+    /// Core load → validate → CAS-commit loop for a single registry mutation.
     ///
     /// `validate` is a pure closure run against the freshly loaded snapshot (and the
     /// current time): it returns either [`RegistryMutation::Unchanged`] (no write,
@@ -2649,12 +2656,7 @@ impl DeploymentRegistry {
                     });
                 }
                 RegistryMutation::Put(record, value) => {
-                    match self
-                        .repository
-                        .put_deployment(record, expected)
-                        .await
-                        .map_err(RegistryError::from_storage_error)?
-                    {
+                    match self.put_deployment(record, expected).await? {
                         DeploymentCasResult::Applied { token } => {
                             self.invalidate_routing(key.namespace_id);
                             report_seeded_routes(key, seeded);
@@ -2689,19 +2691,16 @@ impl DeploymentRegistry {
     /// service/worker/workerdeployment/workflow.go:795-804,895-897,964-965,
     /// 1303-1310,1410-1412,1531-1532 and
     /// service/worker/workerdeployment/client.go:905-913,1022-1033 @ v1.32.0
-    async fn mutate_routing<F, Fut>(
+    async fn mutate_routing(
         &self,
         key: &DeploymentKey,
         identity: &str,
         supplied_token: Option<ConflictToken>,
         allow_no_pollers: bool,
+        ignore_missing_task_queues: bool,
         change: RoutingChange<'_>,
-        mut apply: F,
-    ) -> Result<(DeploymentView, StoredRoutingConfig), RegistryError>
-    where
-        F: FnMut(StoredWorkerDeployment, OffsetDateTime) -> Fut,
-        Fut: Future<Output = Result<StoredWorkerDeployment, RegistryError>>,
-    {
+        apply: impl Fn(&mut StoredWorkerDeployment, OffsetDateTime),
+    ) -> Result<(DeploymentView, StoredRoutingConfig), RegistryError> {
         for _ in 0..MAX_CAS_ATTEMPTS {
             let loaded = self
                 .repository
@@ -2719,11 +2718,7 @@ impl DeploymentRegistry {
                     // service/worker/workerdeployment/workflow.go:281-295 @ v1.32.0
                     let mut record =
                         auto_created_deployment(key.namespace_id, &key.deployment_name, now);
-                    let result = self
-                        .repository
-                        .put_deployment(record.clone(), None)
-                        .await
-                        .map_err(RegistryError::from_storage_error)?;
+                    let result = self.put_deployment(record.clone(), None).await?;
                     let DeploymentCasResult::Applied { token } = result else {
                         continue;
                     };
@@ -2761,28 +2756,42 @@ impl DeploymentRegistry {
                 )));
             }
             validate_manager_identity(&next, identity)?;
-            // An empty identity also replaces the previous modifier.
-            // service/worker/workerdeployment/workflow.go:964-965,1531-1532 @ v1.32.0
-            identity.clone_into(&mut next.last_modifier_identity);
             let seeded = seed_legacy_queue_routes(&mut next);
-            if changed {
-                if let Some(version) = missing {
-                    create_routing_version(&mut next, version, now, self.worker_registry())?;
-                }
-                next = apply(next, now).await?;
-                refresh_version_routing_state(&mut next, &previous);
-                deliver_routing_change(&mut next, &previous);
+            if let Some(version) = missing {
+                create_routing_version(&mut next, version, now, self.worker_registry())?;
             }
-            let mut view = deployment_view(&next);
-            match self
-                .repository
-                .put_deployment(next, Some(expected))
-                .await
-                .map_err(RegistryError::from_storage_error)?
+            // Version start precedes queue validation. On failure, commit only
+            // the start (including any eviction) and return the error only if
+            // this snapshot wins. A racing poll can satisfy the guard on retry.
+            // service/worker/workerdeployment/workflow.go:678-693,869-888,946-965,
+            // 1031-1049,1371-1406,1531-1532 @ v1.32.0
+            let checked = if changed
+                && !ignore_missing_task_queues
+                && let Some(target) = target
             {
+                self.validate_missing_task_queues(&next, target, change, now)
+                    .await
+            } else {
+                Ok(())
+            };
+            let result = match checked {
+                Err(error) if missing.is_none() => return Err(error),
+                Err(error) => Err(error),
+                Ok(()) => {
+                    identity.clone_into(&mut next.last_modifier_identity);
+                    if changed {
+                        apply(&mut next, now);
+                        refresh_version_routing_state(&mut next, &previous);
+                        deliver_routing_change(&mut next, &previous);
+                    }
+                    Ok(deployment_view(&next))
+                }
+            };
+            match self.put_deployment(next, Some(expected)).await? {
                 DeploymentCasResult::Applied { token } => {
                     self.invalidate_routing(key.namespace_id);
                     report_seeded_routes(key, seeded);
+                    let mut view = result?;
                     view.conflict_token = token;
                     return Ok((view, previous));
                 }
@@ -3138,6 +3147,10 @@ pub enum RegistryError {
     NotFoundMessage(String),
     #[error("worker deployment precondition failed: {0}")]
     FailedPrecondition(String),
+    /// Deployment admission has a namespace-scoped gRPC detail that
+    /// contention in the registry's retry loop must never produce.
+    #[error("reached maximum deployments in namespace ({MAX_DEPLOYMENTS_PER_NAMESPACE})")]
+    DeploymentLimitReached,
     #[error("{0}")]
     ResourceExhausted(String),
     #[error("invalid worker deployment argument: {0}")]
@@ -3162,7 +3175,21 @@ pub fn deployment_view(record: &StoredWorkerDeployment) -> DeploymentView {
         versions: record
             .versions
             .values()
-            .map(|version| version_view(&record.name, version))
+            .map(|version| {
+                let mut summary = version_view(&record.name, version);
+                // A routing-created version has no explicit create request.
+                // Before activation or a poll its deployment summary starts
+                // inactive, while DescribeVersion sees the created version.
+                // service/frontend/workflow_handler.go:198-210,
+                // service/worker/workerdeployment/workflow.go:650-657,687-691,
+                // service/worker/workerdeployment/client.go:1431,1720-1724,1831-1845 @ v1.32.0
+                if version.status == WorkerDeploymentVersionStatus::Created
+                    && version.create_request_ids.is_empty()
+                {
+                    summary.record.status = WorkerDeploymentVersionStatus::Inactive;
+                }
+                summary
+            })
             .collect(),
         conflict_token: record.conflict_token,
     }
@@ -3617,12 +3644,11 @@ fn recompute_version_drainage(
     changed
 }
 
-/// Enforces the three v1.31.0 delete-version gates, all `FAILED_PRECONDITION`: a
-/// version may not be deleted while it is Current/Ramping, while it is still draining
-/// (unless `skip_drainage` bypasses that gate), or while it has a poller seen within the
-/// configured active-poller window. Poller presence is read from the live `WorkerRegistry`, so
-/// this is the one delete check that depends on transient runtime state rather than the
-/// durable record.
+/// Current and ramping versions reject deletion before the manager check.
+/// Only automatic eviction omits the caller. An authorized caller can skip
+/// drainage, but a recent poll in the live registry still prevents deletion.
+/// service/worker/workerdeployment/workflow.go:1168-1206 and
+/// service/worker/workerdeployment/version_workflow.go:555-567 @ v1.32.0
 fn validate_version_delete_preconditions(
     deployment: &StoredWorkerDeployment,
     caller: Option<&str>,
@@ -3642,10 +3668,6 @@ fn validate_version_delete_preconditions(
         )));
     }
 
-    // Current and ramping are deployment checks. Only user deletion needs
-    // authorization before the version checks drainage and active pollers.
-    // service/worker/workerdeployment/workflow.go:1168-1199 and
-    // service/worker/workerdeployment/version_workflow.go:555-567 @ v1.32.0
     if let Some(identity) = caller {
         validate_manager_identity(deployment, identity)?;
     }
@@ -5200,7 +5222,9 @@ mod tests {
             RegistryError::NotFound => RegistryErrorKind::NotFound,
             RegistryError::NotFoundMessage(_) => RegistryErrorKind::NotFound,
             RegistryError::FailedPrecondition(_) => RegistryErrorKind::FailedPrecondition,
-            RegistryError::ResourceExhausted(_) => RegistryErrorKind::ResourceExhausted,
+            RegistryError::DeploymentLimitReached | RegistryError::ResourceExhausted(_) => {
+                RegistryErrorKind::ResourceExhausted
+            }
             RegistryError::InvalidArgument(_) => RegistryErrorKind::InvalidArgument,
         }
     }

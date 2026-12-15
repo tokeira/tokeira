@@ -355,6 +355,26 @@ fn busy_workflow_resource_exhausted_status(message: String) -> Status {
     )
 }
 
+/// The namespace's deployment limit is distinct from exhausted CAS retries.
+/// service/worker/workerdeployment/client.go:398-403,1531-1534 @ v1.32.0
+pub(super) fn deployment_limit_status(message: String) -> Status {
+    let mut status = resource_exhausted_status(
+        ResourceExhaustedCause::WorkerDeploymentLimits,
+        ResourceExhaustedScope::Namespace,
+        message,
+    );
+    // The frontend calls String() on both enums. Go spells these names
+    // differently from the proto constants (enums/v1/failed_cause.pb.go:590-591,648-649
+    // in go.temporal.io/api v1.63.5, common/rpc/interceptor/frontend_service_error.go:45-49 @ v1.32.0).
+    let headers = status.metadata_mut();
+    headers.insert(
+        CAUSE_HEADER,
+        MetadataValue::from_static("WorkerDeploymentLimits"),
+    );
+    headers.insert(SCOPE_HEADER, MetadataValue::from_static("Namespace"));
+    status
+}
+
 /// Build a RESOURCE_EXHAUSTED status carrying a `ResourceExhaustedFailure`
 /// detail with `cause` and `scope`. The Go SDK reconstructs
 /// `serviceerror.ResourceExhausted` — including the Cause and Scope the corpus
@@ -606,7 +626,39 @@ pub fn proto_conversion_status(err: ProtoConversionError) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grpc::runtime_adapter::registry_error_to_edge;
+    use tokeira_proto::public::temporal::api::errordetails::v1::ResourceExhaustedFailure;
+    use tokeira_runtime::RegistryError;
     use tonic::Code;
+
+    #[test]
+    fn deployment_limit_reports_namespace_scope_and_worker_deployment_cause() {
+        let status: Status = registry_error_to_edge(RegistryError::DeploymentLimitReached).into();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(
+            status.message(),
+            "reached maximum deployments in namespace (100)"
+        );
+        let rpc = RpcStatus::decode(status.details()).unwrap();
+        assert_eq!(rpc.message, status.message());
+        assert_eq!(rpc.details.len(), 1);
+        let detail = &rpc.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
+        );
+        let failure = ResourceExhaustedFailure::decode(detail.value.as_slice()).unwrap();
+        assert_eq!(
+            failure.cause,
+            ResourceExhaustedCause::WorkerDeploymentLimits as i32
+        );
+        assert_eq!(failure.scope, ResourceExhaustedScope::Namespace as i32);
+        assert_eq!(
+            status.metadata().get(CAUSE_HEADER).unwrap(),
+            "WorkerDeploymentLimits"
+        );
+        assert_eq!(status.metadata().get(SCOPE_HEADER).unwrap(), "Namespace");
+    }
 
     #[test]
     fn edge_errors_map_to_expected_grpc_codes() {

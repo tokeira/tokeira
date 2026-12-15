@@ -278,9 +278,16 @@ A poll starts a deployment and its version with empty modifiers. Explicit
 creation records the creator on the object created. For example, if Pat
 creates a deployment and Sam creates a version, Describe reports Pat on
 the deployment and Sam on the version. Metadata and compute updates record
-their caller on the version alone. Routing, manager changes and user deletion
-of a version record the caller on the deployment, including an empty identity.
-Automatic eviction leaves that identity intact
+their caller on the version alone. Routing and manager changes record the
+caller on the deployment. A user deleting a version without an identity
+gets a fresh request UUID. That UUID identifies the caller to the manager
+check and becomes the deployment modifier on success. For example, after
+that deletion, a caller with an empty identity setting the same current
+version must pass the token check. Automatic eviction leaves the modifier
+intact
+(`service/worker/workerdeployment/client.go:1063-1070` and
+`service/worker/workerdeployment/workflow.go:1182-1184,1213-1215,1305-1310 @ v1.32.0`).
+Routing records the supplied identity even when it is empty
 (`service/worker/workerdeployment/client.go:376-379,1207-1215,1429-1432,1537-1545,1604-1610,2033-2037`,
 `service/worker/workerdeployment/workflow.go:627-635,650-663,881-885,964-965,1213-1215,1292-1294,1381-1385,1531-1532`
 and `service/worker/workerdeployment/version_workflow.go:424,471-474 @ v1.32.0`).
@@ -292,6 +299,17 @@ succeed. For example, a record with modifier `worker` keeps it until a
 deployment write replaces it. The existing identity and time fields suffice.
 The decoder preserves the recorded routing times without trying to infer
 when a version first took its role.
+
+Explicit creation, a first poll and routing with `allow_no_pollers` check
+the namespace limit before starting a deployment. At 100 deployments a
+new name returns `RESOURCE_EXHAUSTED` with
+`reached maximum deployments in namespace (100)`, cause
+`WORKER_DEPLOYMENT_LIMITS` and scope `NAMESPACE`. An existing deployment
+can still register a version. The check counts at most 100 deployments
+and precedes the conditional write, so concurrent starts under different
+names can both observe room
+(`common/dynamicconfig/constants.go:1518-1522` and
+`service/worker/workerdeployment/client.go:376-382,398-403,1184-1202,1521-1535,1566-1584 @ v1.32.0`).
 
 With `allow_no_pollers`, a missing deployment starts with unversioned
 current, no ramp, an empty modifier and its own conflict token. The registry
@@ -319,6 +337,20 @@ error. Authorization precedes version creation, eviction and queue checks
 (`service/frontend/workflow_handler.go:4084-4096,4129-4157`,
 `service/worker/workerdeployment/workflow.go:796-823,869-886,1303-1319,1371-1395`
 and `service/worker/workerdeployment/client.go:406-410,905-915,1022-1035 @ v1.32.0`).
+
+A missing queue can prevent routing to a version after the version starts.
+For example, if C serves a busy queue and the operator allows creation of
+R, a rejected ramp to R keeps R and any eviction needed to admit it. The
+routing revision, change times and deployment modifier stay unchanged.
+The deployment summary shows R as `INACTIVE` and the version itself reports
+`CREATED`. An explicit create always records a request ID. A created version
+without one identifies a start by a routing request. The registry commits
+the version under the same fence as a successful routing update. If a poll
+wins that write, the retry checks the queues again before returning an error
+(`service/frontend/workflow_handler.go:198-210`,
+`service/worker/workerdeployment/workflow.go:650-657,678-693,869-888,946-965,1031-1049,1371-1406`,
+`service/worker/workerdeployment/activities.go:293-300` and
+`service/worker/workerdeployment/client.go:1431,1720-1724,1831-1845 @ v1.32.0`).
 
 Deletion by a non-manager succeeds for an absent version. A current or
 ramping version returns `FAILED_PRECONDITION` with “cannot be deleted
@@ -1006,8 +1038,12 @@ iteration, whose order is unspecified.
 
 | Spec and criterion | New wording |
 |--------------------|-------------|
-| `worker-deployments` Req 3.1, 3.4, 3.7, 4.1, 4.5, 4.8 and Properties 5–6 | Only changes to current, ramp or percentage advance routing. An exact repeat returns the existing token before conflict validation. A modifier-only write checks and replaces the token without changing routing or its timestamps. |
-| `worker-deployments` Req 7.5–7.7, 12.1 and Property 15 | Deployment and version modifiers are independent. Exact repeats precede token checks, and target errors precede manager checks as specified in Requirement 10. |
+| `worker-deployments` Req 3.1, 3.4, 3.7, 4.1, 4.5, 4.8 and Property 5 | Only changes to current, ramp or percentage advance routing. A modifier-only write checks and replaces the token without changing routing or its timestamps (`service/worker/workerdeployment/workflow.go:895-897,964-965,1410-1412,1531-1532 @ v1.32.0`). |
+| `worker-deployments` Property 6 | An exact repeat returns the existing token before conflict validation. A token mismatch rejects the update but keeps a deployment started for it (`service/worker/workerdeployment/workflow.go:796-804,1250-1258,1303-1310` and `service/history/api/multioperation/api.go:344-374 @ v1.32.0`). |
+| `worker-deployments` Property 7 | A failed queue check preserves the version started by a current or ramp request and leaves routing unchanged (`service/worker/workerdeployment/workflow.go:869-888,946-965,1031-1049,1371-1406 @ v1.32.0`). |
+| `worker-deployments` Req 7.5–7.7 and Property 10 | An exact current or ramp repeat succeeds even for a non-manager. Otherwise target errors precede manager checks. An exact manager repeat returns the existing token and the same manager. Other manager updates check the token and allow transfer by any caller (`service/worker/workerdeployment/workflow.go:796-824,1250-1258,1291-1299,1303-1320` and `service/worker/workerdeployment/client.go:309-322 @ v1.32.0`). |
+| `worker-deployments` Req 12.1 and Property 15 | Deployment and version modifiers are independent. Deleting a version without an identity uses the request UUID for authorization and attribution (`service/worker/workerdeployment/client.go:1063-1070` and `service/worker/workerdeployment/workflow.go:1182-1184,1213-1215 @ v1.32.0`). |
+| `worker-deployments` Req 12.4 and Property 16 | Rejection leaves successful starts intact. For example, a failed update with start can leave an empty deployment, and a failed queue check can leave a version (`service/history/api/multioperation/api.go:344-374` and `service/worker/workerdeployment/workflow.go:869-888,1031-1049,1371-1406 @ v1.32.0`). |
 | `worker-deployments` Req 14.2 | The membership cache holds 10,000 entries. Waiters share a failed read and a new admission retries. |
 | `worker-deployments` Req 14.3 | Reactivation defaults on for eligible starts, child starts, post-reset overrides and committed options changes. Options use the merged target and the request's eligibility. |
 | `worker-deployments` Req 14.4 | One move per drain. A successful attempt covers observations only through the deployment generation it read or stored. |

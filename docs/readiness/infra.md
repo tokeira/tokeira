@@ -74,7 +74,7 @@ for what tokeira actually does.
 ## CI substrate
 
 `dagger check` runs these checks from `dagger.toml`, through the `ci` module in `.dagger/modules/ci`,
-on stock Dagger. Local runs and Dagger Cloud run the same module, so their verdicts never diverge.
+on stock Dagger. Local runs and CI ([ci.md](../ci.md)) run the same modules, so their verdicts never diverge.
 
 ## Source
 

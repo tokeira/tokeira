@@ -3861,8 +3861,23 @@ mod tests {
         assert!(after_revision > before_revision);
     }
 
+    #[test]
+    fn an_activity_on_the_effective_deployment_never_requests_a_transition() {
+        for (state, name, build) in [
+            (open_state(None), None, None),
+            (auto_upgrade_state("v1"), Some("deployment"), Some("v1")),
+        ] {
+            let workflow = wft_target(name, build, 10, false);
+            let poller = activity_queue(name, build);
+            assert_eq!(
+                transition_for_polled_activity_task(&state, &workflow, &poller, 11),
+                None
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn unversioned_activity_starts_the_transition_once_and_waits_for_workflow_completion() {
+    async fn unversioned_activity_starts_one_transition_and_suppresses_repeated_offers() {
         let repo = Arc::new(InMemoryStore::default());
         let runtime = inputs_runtime(repo.clone()).with_worker_deployment_repository(repo.clone());
         let (mut state, _, task) = seed_scheduled_activity_with_versioning(

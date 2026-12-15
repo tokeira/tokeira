@@ -311,8 +311,15 @@ built with `--features conformance`.
     - _Requirements: 18.4, 18.6_
   - [x] 4.6h Check conditional routing updates during registration
     - DONE. A setter retries after losing its write to registration.
-      A paused clock exercises the full registration refusal delay.
+      With a paused clock the fifth refused poll is pending at 4.999
+      seconds and releases its permit at five seconds.
     - _Requirements: 16.6, 17.4, 17.5_
+  - [x] 4.6i Keep sticky completion and redispatch consistent during a move
+    - DONE. Golden tests cover recorded, discarded and timed-out completions
+      for named and unversioned targets. A routing change before publication
+      reaches the new build and passes forwarded start validation. Both poll
+      paths skip redundant moves. Property 14 checks rejection without mutation.
+    - _Requirements: 18.8–18.11_
   - [ ] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
     and `TestWorkerDeploymentSuite` clean or classified three times; Ledger rows
@@ -399,7 +406,8 @@ built with `--features conformance`.
   "4.6": ["4.3"], "4.6a": ["1.6f", "4.4"],
   "4.6b": ["3.6"], "4.6c": ["4.6b"], "4.6d": ["4.6a"],
   "4.6e": ["4.6a"], "4.6f": ["4.6e"], "4.6g": ["4.6e"], "4.6h": ["4.6b"],
-  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6c", "4.6d", "4.6f", "4.6g", "4.6h"],
+  "4.6i": ["4.6f", "4.6g", "4.6h"],
+  "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6c", "4.6d", "4.6i"],
   "5.1": [], "5.2": ["5.1"], "5.3": [], "5.4": ["5.2", "5.3"], "5.5": ["5.4"],
   "5.6": ["5.2"], "5.7": ["5.4", "5.5", "5.6"], "5.8": ["5.4"],
   "5.9": ["4.7", "5.7", "5.8"]

@@ -1016,3 +1016,29 @@ unpinned workflows can continue on unversioned workers.
    can reach unversioned workers
    (`service/history/worker_versioning_util.go:200-211` and
    `common/worker_versioning/worker_versioning.go:268-285 @ v1.32.0`).
+8. WHEN a worker supplies a sticky queue on completion, THE kernel SHALL
+   set it only if any assigned legacy build matches the worker's stamp and
+   any pending transition matches the worker's deployment name and build ID.
+   Two unversioned deployments match. This applies to a recorded completion,
+   a discarded speculative task and an expired heartbeat. For example, if
+   an activity starts a move to unversioned workers while v1 runs a task,
+   v1's completion leaves the next task on the normal queue
+   (`service/history/api/respondworkflowtaskcompleted/api.go:221-232,317-365` and
+   `service/history/workflow/mutable_state_impl.go:9705-9720 @ v1.32.0`).
+9. WHEN a transition replaces a waiting workflow task, THE runtime SHALL
+   select its queue using the same auto-upgrade routing as recovery and
+   forwarded start validation. For example, if current advances from v2
+   to v3 before publication, the replacement goes to v3
+   (`service/history/workflow/mutable_state_impl.go:9861-9892`,
+   `service/history/workflow/util.go:216-225` and
+   `service/matching/task_queue_partition_manager.go:2355-2374 @ v1.32.0`).
+10. WHEN the poller matches the effective deployment, THE runtime SHALL
+    skip the transition request for both workflow and activity starts.
+    For example, a v2 poller during a move to v2 needs no second move
+    (`service/history/api/recordworkflowtaskstarted/api.go:180-195` and
+    `service/history/api/recordactivitytaskstarted/api.go:198-206 @ v1.32.0`).
+11. IF asked to move an unpinned run to its effective deployment, THE
+    kernel SHALL return an internal error without changing the run.
+    For example, asking an unversioned run to move to unversioned workers
+    leaves its sticky queue and revision intact
+    (`service/history/workflow/mutable_state_impl.go:9741-9759 @ v1.32.0`).

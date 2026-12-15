@@ -8564,6 +8564,12 @@ proptest! {
         };
         state.start_version_transition(first.clone(), revision).unwrap();
         state.start_version_transition(last.clone(), revision + 1).unwrap();
+        let before = state.clone();
+        prop_assert_eq!(
+            state.start_version_transition(last.clone(), revision),
+            Err(tokeira_kernel::state::VersionTransitionError::AlreadyEffective)
+        );
+        prop_assert_eq!(&state, &before);
         let complete = |state: &mut WorkflowState, target: &VersionTarget| {
             let behavior = if target.deployment().is_none() {
                 VersioningBehavior::Unspecified

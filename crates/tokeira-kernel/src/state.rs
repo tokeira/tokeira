@@ -511,8 +511,10 @@ impl WorkflowState {
     }
 
     /// Replace any pending target with the poller's target, including unversioned.
-    /// The caller compares deployments first. A pin rejects the move before
-    /// stickiness or delivery can change (service/history/workflow/mutable_state_impl.go:9741-9789 @ v1.32.0).
+    /// A pin or a redundant target rejects the move before stickiness, revision
+    /// or delivery can change. A pending target already counts as effective
+    /// (service/history/workflow/mutable_state_impl.go:9741-9789 and
+    /// service/history/workflow/util.go:180-189 @ v1.32.0).
     pub fn start_version_transition(
         &mut self,
         target: VersionTarget,
@@ -520,6 +522,9 @@ impl WorkflowState {
     ) -> Result<(), VersionTransitionError> {
         if self.effective_behavior() == VersioningBehavior::Pinned {
             return Err(VersionTransitionError::PinnedWorkflowCannotTransition);
+        }
+        if self.effective_deployment() == target.deployment() {
+            return Err(VersionTransitionError::AlreadyEffective);
         }
 
         let info = self
@@ -855,6 +860,9 @@ pub enum VersionTransitionError {
     /// Pinned workflows cannot start deployment-version transitions.
     #[error("pinned workflow cannot start a deployment-version transition")]
     PinnedWorkflowCannotTransition,
+    /// An internal caller failed to compare the poller with the effective deployment.
+    #[error("start transition should receive a version different from effective version")]
+    AlreadyEffective,
 }
 
 /// Authoritative record of a pending workflow task.
@@ -1502,7 +1510,7 @@ pub(crate) mod versioning_with_revisions {
     //! recovery. Commands and TKH3 include the revisions directly, while
     //! the positional hot state and TKH2 share the frozen, revisionless type.
 
-    use super::WorkflowVersioningInfo;
+    use super::{VersionTarget, WorkflowVersioningInfo};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     /// Preserve absent wrappers, including on a mixed TKH3 batch.
@@ -1510,6 +1518,14 @@ pub(crate) mod versioning_with_revisions {
         value: &Option<WorkflowVersioningInfo>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
+        // Named targets can round-trip through positional history. Commands
+        // and events have no workflow-state section 12 for the unversioned case.
+        debug_assert!(
+            value
+                .as_ref()
+                .is_none_or(|info| info.version_transition != Some(VersionTarget::Unversioned)),
+            "an inherited move to unversioned would be lost"
+        );
         value
             .as_ref()
             .map(|info| (info, info.last_notified_revision, info.declined_revision))

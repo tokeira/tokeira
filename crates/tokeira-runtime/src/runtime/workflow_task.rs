@@ -566,6 +566,9 @@ pub(crate) fn resolve_continue_as_new_versioning(
         info.revision_number = revision_number;
         info.continue_as_new_initial_versioning_behavior = initial_behavior;
     }
+    // A pending move belongs to the predecessor. Successor history can carry
+    // its effective version but has no section for a move to unversioned.
+    debug_assert!(info.version_transition.is_none());
     Some(info)
 }
 
@@ -634,6 +637,8 @@ pub(crate) fn resolve_child_versioning(
         info.continue_as_new_initial_versioning_behavior =
             ContinueAsNewVersioningBehavior::Unspecified;
     }
+    // Child starts use the same positional inheritance as continue-as-new.
+    debug_assert!(info.version_transition.is_none());
     Some(info)
 }
 
@@ -2650,6 +2655,8 @@ fn retry_successor_versioning_info(
             .unwrap_or_default();
     }
 
+    // A retry can inherit a source version, never the previous run's pending move.
+    debug_assert!(inherited.version_transition.is_none());
     (inherited.has_execution_versioning_info()
         || inherited.declined_target_version_upgrade.is_some())
     .then_some(inherited)
@@ -4616,13 +4623,9 @@ pub(crate) mod tests {
         let state = open_state("workflow".into(), None);
         let target = resolve_workflow_task_target_version(&routing, &state);
 
-        // Unversioned run (effective deployment None): any versioned poller
-        // differs from the effective deployment and starts a transition toward
-        // the poller's version — matching v1.31.0's `!pollerDeployment.Equal(
-        // wfDeployment)`. This holds even when the poller is NOT the current
-        // routing target ("stale"): Matching already dispatched the task here,
-        // and re-checking against the routing config would suppress a
-        // legitimate transition.
+        // Routing may have changed since dispatch. History compares the
+        // actual poller with the effective deployment even for a stale offer
+        // (service/history/api/recordworkflowtaskstarted/api.go:180-195 @ v1.32.0).
         assert_eq!(
             transition_for_polled_workflow_task(
                 &state,
@@ -4765,6 +4768,88 @@ pub(crate) mod tests {
                 transition_for_polled_workflow_task(&state, &resolved, &queue, false).is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn named_transition_redispatch_and_forwarded_start_follow_the_new_current_build() {
+        let (_, registry, registered, _) = pinned_workflow_at_revision_five().await;
+        let mut start = crate::runtime::tests::sample_start_request(None, None);
+        start.namespace_id = registered.namespace_id;
+        start.task_queue = registered.task_queue;
+        let state = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(start))
+            .unwrap()
+            .next_state;
+        let before = registry
+            .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
+            .await
+            .unwrap();
+        let target = resolve_workflow_task_target_version(&before, &state);
+        assert_eq!(target.deployment_version, Some(version_ref("d", "C")));
+        let command =
+            Command::StartDeploymentTransition(tokeira_kernel::StartDeploymentTransitionRequest {
+                target: VersionTarget::from_deployment(target.deployment_version),
+                revision_number: target.revision_number,
+                now: state.started_at,
+            });
+        let transition = BasicKernel
+            .apply(LoadedRun::Existing(state), command)
+            .unwrap();
+        let state = transition.next_state;
+        let [
+            tokeira_kernel::DispatchOp::EnqueueWorkflowTask {
+                queue, logical_seq, ..
+            },
+        ] = transition.dispatch_ops.as_slice()
+        else {
+            panic!("expected one replacement workflow task");
+        };
+        registry
+            .set_current_version(SetCurrent {
+                namespace_id: state.namespace_id,
+                deployment_name: DeploymentName("d".into()),
+                build_id: Some(StorageBuildId("R".into())),
+                identity: "operator".into(),
+                conflict_token: None,
+                allow_no_pollers: false,
+                ignore_missing_task_queues: true,
+            })
+            .await
+            .unwrap();
+        let queue =
+            crate::workflow_delivery::fallback_target(Some(&registry), &state, queue.clone())
+                .await
+                .unwrap();
+        assert_eq!(
+            poller_deployment_version(&queue),
+            Some(version_ref("d", "R"))
+        );
+        let offer = DispatchableWorkflowTask {
+            run_key: state.run_key,
+            logical_seq: *logical_seq,
+            queue,
+            sticky_preferred: None,
+            normal_queue: None,
+            sticky_deadline: None,
+            priority: None,
+            order: None,
+        };
+        let after = registry
+            .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
+            .await
+            .unwrap();
+        let accepted =
+            resolve_start_target(&state, 0, ShardId(0), &offer, true, Some(&after)).unwrap();
+        assert_eq!(
+            accepted.resolved.deployment_version,
+            Some(version_ref("d", "R"))
+        );
+        assert_eq!(
+            accepted.deployment_transition,
+            Some(VersionTarget::Deployment(version_ref("d", "R")))
+        );
+        assert_eq!(accepted.resolved.revision_number, 6);
+        assert_eq!(state.effective_deployment(), Some(&version_ref("d", "C")));
     }
 
     #[test]

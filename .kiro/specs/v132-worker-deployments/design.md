@@ -1248,6 +1248,28 @@ This leaves that task running. A pin prevents the move
 `service/matching/task_queue_partition_manager.go:2139,2156-2166,2214-2230,2263-2267,2355-2374`
 and `service/history/api/recordworkflowtaskstarted/api.go:151-205 @ v1.32.0`).
 
+The kernel leaves the replacement task's normal queue free of a deployment
+and build ID. The run keeps the transition target and revision. Publication,
+recovery and forwarded start validation each use
+`resolve_workflow_task_target_version` with the routing data available at
+that point. For example, a move to v2 at revision 5 can deliver to v3 at
+revision 6 if current advances before publication. A start on v3 replaces
+the pending target. Naming v2 on the delivery would bypass that lookup
+(`service/history/workflow/mutable_state_impl.go:9861-9892`,
+`service/history/transfer_queue_active_task_executor.go:325-337`,
+`service/history/worker_versioning_util.go:200-211` and
+`service/matching/task_queue_partition_manager.go:2355-2374 @ v1.32.0`).
+
+Workflow and activity starts skip a move when the poller already matches
+the effective deployment. A pending move counts as effective, even when
+it targets unversioned workers. After checking for a pin, the kernel
+rejects a redundant request with `DeploymentAlreadyEffective`, an internal
+error. For example, a repeated request for v2 during a move to v2 cannot
+replace its revision or invalidate another task
+(`service/history/api/recordworkflowtaskstarted/api.go:180-195`,
+`service/history/api/recordactivitytaskstarted/api.go:198-206` and
+`service/history/workflow/mutable_state_impl.go:9741-9759 @ v1.32.0`).
+
 A different activity worker can start the same move if the workflow queue
 also selects that worker. Two absent versions match. An independent
 unversioned activity leaves a workflow whose queue selects v1 on v1.
@@ -1260,6 +1282,18 @@ activity start for the worker
 `service/history/workflow/mutable_state_impl.go:9741-9792,9861-9892`
 and `service/matching/matching_engine.go:1067-1083 @ v1.32.0`).
 
+Completion can install a sticky queue only when the worker matches any
+remaining transition. The kernel compares both the deployment name and
+build ID. Two absent deployments match. An assigned legacy build also
+requires a matching worker stamp. Missing sticky attributes clear affinity.
+The same check runs after recording a completion, discarding a speculative
+task or timing out a heartbeat, before scheduling the next task. For example,
+v1 cannot restore its cache queue after an activity starts a move to
+unversioned workers. Matching has no named target to compare in that case
+(`service/history/api/respondworkflowtaskcompleted/api.go:221-232,317-365`,
+`service/history/workflow/mutable_state_impl.go:9705-9720` and
+`service/matching/task_queue_partition_manager.go:2214-2225,2263-2267 @ v1.32.0`).
+
 Only completion on the latest target ends the transition. An unversioned
 completion with unspecified behavior clears the reported deployment.
 The kernel refreshes waiting activities even when the move returns to its
@@ -1270,6 +1304,9 @@ inferring the poller from the queue's notification target
 `service/history/workflow/workflow_task_state_machine.go:204-253,1337-1405`
 and `service/history/workflow/mutable_state_impl.go:9825-9856 @ v1.32.0`).
 
+Only the run that begins a move carries the transition. A child or
+successor can inherit an effective version, but its start command and
+history have no workflow-state section for a pending move.
 The positional version stays optional. An empty workflow-state section 12
 marks a pending move to unversioned workers. A nonempty marker, a marker
 without versioning information or a marker beside a named transition is
@@ -1445,10 +1482,11 @@ the token and stored record after each attempt.
 
 *For any* named version and routing revision, after replacing a transition
 between that version and unversioned workers in either direction, the
-kernel SHALL keep the new target through a completion on the displaced
+kernel SHALL reject a repeat of the new target without mutation, keep
+the new target through a completion on the displaced
 target and release waiting activities exactly once on the matching completion.
 
-**Validates: Requirements 18.4, 18.6**
+**Validates: Requirements 18.4, 18.6, 18.11**
 
 ## Data models
 

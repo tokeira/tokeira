@@ -3668,9 +3668,11 @@ mod tests {
         #[test]
         fn property_unknown_sections_and_activities_are_ignored(
             state in arb_state(),
-            // Unknown optional sections must survive framing checks.
+            // Zero is also unknown. Only the contiguous assigned tags have payload rules.
             unknown in proptest::collection::btree_map(
-                (TARGET_REVISIONS_SECTION + 1)..64,
+                (0u32..64).prop_filter("unknown workflow-state tag", |tag| {
+                    !(ACTIVITY_HEARTBEAT_SECTION..=TARGET_REVISIONS_SECTION).contains(tag)
+                }),
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

@@ -3620,8 +3620,8 @@ fn start_deployment_transition_fences_and_redispatches_pending_wft_without_histo
             speculative: false,
             ..
         } if queue.task_queue.0 == "queue"
-            && queue.deployment.as_ref().map(|value| value.0.as_str()) == Some("deployment")
-            && queue.build_id.as_ref().map(|value| value.0.as_str()) == Some("build-a")
+            && queue.deployment.is_none()
+            && queue.build_id.is_none()
     ));
     assert_eq!(transition.next_state.sticky, None);
     let pending = transition.next_state.pending_workflow_task.unwrap();
@@ -3633,6 +3633,50 @@ fn start_deployment_transition_fences_and_redispatches_pending_wft_without_histo
         Some(VersionTarget::Deployment(target))
     );
     assert_eq!(info.revision_number, 43);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "an inherited move to unversioned would be lost")]
+fn a_start_command_cannot_serialize_an_inherited_move_to_unversioned() {
+    let mut start = make_start_request();
+    start.inherited_versioning_info = Some(WorkflowVersioningInfo {
+        version_transition: Some(VersionTarget::Unversioned),
+        ..Default::default()
+    });
+    let _ = postcard::to_allocvec(&start);
+}
+
+#[test]
+fn transition_to_the_effective_deployment_is_an_internal_error() {
+    let version = WorkerDeploymentVersionRef {
+        deployment_name: "workers".into(),
+        build_id: "v1".into(),
+    };
+    for target in [
+        VersionTarget::Unversioned,
+        VersionTarget::Deployment(version),
+    ] {
+        let mut state = make_open_state_with_pending_wft();
+        if let Some(version) = target.deployment() {
+            state.apply_wft_versioning(
+                VersioningBehavior::AutoUpgrade,
+                Some(version.clone()),
+                None,
+            );
+        }
+        let reject = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::StartDeploymentTransition(StartDeploymentTransitionRequest {
+                    target,
+                    revision_number: 43,
+                    now: now(),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(reject, Reject::DeploymentAlreadyEffective);
+    }
 }
 
 #[test]
@@ -12190,28 +12234,173 @@ fn completion_inline_speculative_materialization_uses_pre_completion_queue() {
     }
 }
 
+fn sticky_request(state: &WorkflowState) -> WorkflowTaskCompletedRequest {
+    let mut request = speculative_completion_request(state, vec![]);
+    request.sticky = Some(tokeira_kernel::StickySpec {
+        queue: TaskQueueName("cache".into()),
+        schedule_to_start_timeout: Duration::seconds(5),
+    });
+    request
+}
+
+fn check_displaced_completion(
+    state: WorkflowState,
+    mut request: WorkflowTaskCompletedRequest,
+    check_path: impl Fn(&Transition),
+) {
+    let version = |deployment: &str, build: &str| WorkerDeploymentVersionRef {
+        deployment_name: deployment.into(),
+        build_id: build.into(),
+    };
+    request.deployment_version = Some(version("workers", "v1"));
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    for target in [
+        VersionTarget::Unversioned,
+        VersionTarget::Deployment(version("workers", "v2")),
+        VersionTarget::Deployment(version("other", "v1")),
+    ] {
+        let mut state = state.clone();
+        state.apply_wft_versioning(
+            request.versioning_behavior,
+            request.deployment_version.clone(),
+            None,
+        );
+        state.start_version_transition(target.clone(), 2).unwrap();
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request.clone()),
+            )
+            .unwrap();
+        check_path(&completed);
+        let next = &completed.next_state;
+        assert_eq!(
+            next.versioning_info.as_ref().unwrap().version_transition,
+            Some(target)
+        );
+        assert!(next.sticky.is_none());
+        let pending = next.pending_workflow_task.as_ref().unwrap();
+        assert!(pending.schedule_to_start_deadline.is_none());
+        assert!(completed.dispatch_ops.iter().any(|op| matches!(op,
+            DispatchOp::EnqueueWorkflowTask { queue, sticky_preferred: None, speculative: false, .. }
+                if queue.task_queue == next.task_queue
+        )));
+    }
+}
+
 #[test]
-fn completion_with_ongoing_deployment_transition_schedules_normal_followup() {
+fn recorded_completion_cannot_restore_sticky_during_a_move() {
+    let state = make_open_state_with_started_wft();
+    let request = sticky_request(&state);
+    check_displaced_completion(state, request, |completed| {
+        assert!(
+            completed
+                .history_events
+                .iter()
+                .any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { .. }))
+        );
+    });
+}
+
+#[test]
+fn expired_heartbeat_cannot_restore_sticky_during_a_move() {
     let mut state = make_open_state_with_started_wft();
+    let mut request = sticky_request(&state);
     state
-        .start_version_transition(
-            VersionTarget::Deployment(WorkerDeploymentVersionRef {
-                deployment_name: "workers".into(),
-                build_id: "next".into(),
+        .pending_workflow_task
+        .as_mut()
+        .unwrap()
+        .original_scheduled_at = Some(now());
+    request.heartbeat.wire_empty = true;
+    request.force_new_workflow_task = true;
+    request.now += request.heartbeat.timeout + Duration::seconds(1);
+    check_displaced_completion(state, request, |completed| {
+        assert!(completed.workflow_task_heartbeat_timed_out);
+    });
+}
+
+#[test]
+fn discarded_speculative_completion_cannot_restore_sticky_during_a_move() {
+    let state = start_pending_task(admit_update(
+        make_quiescent_state_after_first_wft(),
+        "update",
+    ))
+    .next_state;
+    let request = sticky_request(&state);
+    check_displaced_completion(state, request, |completed| {
+        assert!(completed.dispatch_ops.iter().any(|op| matches!(
+            op,
+            DispatchOp::RecordSpeculativeOutcome {
+                committed: false,
+                ..
+            }
+        )));
+    });
+}
+
+#[test]
+fn matching_speculative_completion_can_set_sticky_while_the_move_is_pending() {
+    let named = WorkerDeploymentVersionRef {
+        deployment_name: "workers".into(),
+        build_id: "v1".into(),
+    };
+    for target in [
+        VersionTarget::Unversioned,
+        VersionTarget::Deployment(named.clone()),
+    ] {
+        let mut state = start_pending_task(admit_update(
+            make_quiescent_state_after_first_wft(),
+            "update",
+        ))
+        .next_state;
+        if target == VersionTarget::Unversioned {
+            state.apply_wft_versioning(VersioningBehavior::AutoUpgrade, Some(named.clone()), None);
+        }
+        state.start_version_transition(target.clone(), 2).unwrap();
+        let mut request = sticky_request(&state);
+        request.deployment_version = target.deployment().cloned();
+        if request.deployment_version.is_some() {
+            request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+        }
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        assert_eq!(completed.next_state.sticky.unwrap().sticky_queue.0, "cache");
+        assert_eq!(
+            completed
+                .next_state
+                .versioning_info
+                .unwrap()
+                .version_transition,
+            Some(target)
+        );
+    }
+}
+
+#[test]
+fn sticky_completion_requires_the_assigned_legacy_build_when_present() {
+    for build in ["assigned", "old"] {
+        let mut state = make_open_state_with_started_wft();
+        state.build_id = Some(tokeira_types::BuildId("assigned".into()));
+        let mut request = sticky_request(&state);
+        request.worker_version = Some(WorkflowTaskWorkerVersion {
+            stamp: Some(WorkerVersionStamp {
+                build_id: build.into(),
+                use_versioning: true,
             }),
-            1,
-        )
-        .unwrap();
-    let transition = kernel()
-        .apply(
-            LoadedRun::Existing(state.clone()),
-            Command::WorkflowTaskCompleted(speculative_completion_request(&state, Vec::new())),
-        )
-        .unwrap();
-    assert!(
-        transition.next_state.pending_workflow_task.is_some(),
-        "an ongoing deployment transition requires a normal follow-up"
-    );
+            ..Default::default()
+        });
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        assert_eq!(completed.next_state.sticky.is_some(), build == "assigned");
+    }
 }
 
 #[test]

@@ -129,14 +129,22 @@ impl NexusHttpFailureBody {
     // failures also preserve the original spelling for the history payload.
     pub(super) fn from_http(bytes: &[u8]) -> Result<Self> {
         let mut body: Self = serde_json::from_slice(bytes)?;
-        // An overlong wire chain must still pass client classification.
-        // Skip extraction entirely and let history reject it, otherwise a
-        // handler response could fall back to its HTTP status and commit.
+        // History never needs opaque bytes from an overlong chain. The
+        // client still decodes typed errors at every depth before history
+        // enforces its limit (common/nexus/nexusrpc/failure_converter.go:134-186
+        // and common/nexus/nexusrpc/client.go:121-133,346-355 @ v1.32.0).
         let root = body.operation_cause();
         let limit = MAX_NEXUS_FAILURE_DEPTH + usize::from(root.is_handler());
-        if std::iter::successors(Some(root), |f| f.cause.as_deref())
+        let fits = std::iter::successors(Some(root), |f| f.cause.as_deref())
             .nth(limit)
-            .is_none()
+            .is_none();
+        if fits
+            || std::iter::successors(Some(&body), |f| f.cause.as_deref()).any(|node| {
+                matches!(
+                    node.metadata_value("type"),
+                    Some("nexus.HandlerError" | "nexus.OperationError")
+                )
+            })
         {
             retain_raw_details(&mut body, bytes)?;
         }
@@ -194,37 +202,47 @@ impl NexusHttpFailureBody {
     pub fn from_worker(failure: &nexus_v1::Failure) -> Result<Self, NexusWorkerFailureError> {
         let mut body = Self::default();
         let mut current = &mut body;
+        let mut typed = Ok(());
+        let mut too_deep = false;
         for (depth, node) in
             std::iter::successors(Some(failure), |f| f.cause.as_deref()).enumerate()
         {
-            if depth > MAX_NEXUS_FAILURE_DEPTH {
-                return Err(anyhow::anyhow!("Nexus failure cause chain too deep").into());
-            }
-            if depth != 0 {
-                current = current.cause.insert(Box::default());
-            }
-            current.message.clone_from(&node.message);
-            current.stack_trace.clone_from(&node.stack_trace);
-            if !node.metadata.is_empty() {
-                current.metadata = Some(node.metadata.clone());
-            }
+            let mut decoded = Self {
+                metadata: (!node.metadata.is_empty()).then(|| node.metadata.clone()),
+                ..Self::default()
+            };
             if !node.details.is_empty() {
-                current.details = Some(
+                decoded.details = Some(
                     serde_json::from_slice(&node.details)
                         .map_err(|_| NexusWorkerFailureError::Marshal)?,
                 );
-                current.raw_details = Some(
+                decoded.raw_details = Some(
                     std::str::from_utf8(&node.details)
                         .map_err(|_| NexusWorkerFailureError::Marshal)?
                         .to_owned(),
                 );
             }
+            // A malformed JSON suffix prevents the frontend from sending
+            // anything. Save the first client error until marshalling succeeds,
+            // even past the depth we can retain for history
+            // (common/nexus/nexusrpc/server.go:172-176 and
+            // common/nexus/nexusrpc/failure_converter.go:134-186 @ v1.32.0).
+            typed = typed.and_then(|()| decoded.validate_error_type());
+            if depth > MAX_NEXUS_FAILURE_DEPTH {
+                too_deep = true;
+                continue;
+            }
+            if depth != 0 {
+                current = current.cause.insert(Box::default());
+            }
+            decoded.message.clone_from(&node.message);
+            decoded.stack_trace.clone_from(&node.stack_trace);
+            *current = decoded;
         }
-        // Marshal the entire response before the client sees any of its
-        // typed fields (service/frontend/nexus_handler.go:513-526,812-829
-        // and common/nexus/nexusrpc/server.go:172-176 @ v1.32.0).
-        body.validate_error_types()
-            .map_err(|error| NexusWorkerFailureError::Client(error.to_string()))?;
+        typed.map_err(|error| NexusWorkerFailureError::Client(error.to_string()))?;
+        if too_deep {
+            return Err(anyhow::anyhow!("Nexus failure cause chain too deep").into());
+        }
         Ok(body)
     }
 
@@ -235,64 +253,46 @@ impl NexusHttpFailureBody {
     // common/nexus/nexusrpc/client.go:120-133,346-355 and
     // common/nexus/failure.go:231-259 @ v1.32.0).
     pub(super) fn validate_error_types(&self) -> Result<()> {
-        for node in std::iter::successors(Some(self), |node| node.cause.as_deref()) {
-            match node.metadata_value("type") {
-                Some("nexus.HandlerError") => {
-                    node.handler_fields()?;
-                }
-                Some("nexus.OperationError") => {
-                    node.operation_state()?;
-                }
-                _ => {}
-            }
+        std::iter::successors(Some(self), |node| node.cause.as_deref())
+            .try_for_each(Self::validate_error_type)
+    }
+
+    fn validate_error_type(&self) -> Result<()> {
+        match self.metadata_value("type") {
+            Some("nexus.HandlerError") => self.handler_fields().map(|_| ()),
+            Some("nexus.OperationError") => self.operation_state().map(|_| ()),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     // Go exposes the JSON type and the destination field in CallError
     // (encoding/json/decode.go:135-140 in Go 1.26.8 and
     // common/nexus/nexusrpc/failure_converter.go:27-44,137-165 @ v1.32.0).
-    fn typed_details(&self, name: &str) -> Result<&Value> {
-        let Some(value) = self.details.as_ref() else {
+    fn typed_fields(
+        &self,
+        name: &str,
+        fields: &[&str],
+        mut visit: impl FnMut(&str, &Value) -> Result<()>,
+    ) -> Result<()> {
+        let Some(details) = self.details.as_ref() else {
             anyhow::bail!("failed to deserialize {name}: unexpected end of JSON input");
         };
         ensure!(
-            value.is_object() || value.is_null(),
+            details.is_object() || details.is_null(),
             "failed to deserialize {name}: json: cannot unmarshal {} into Go value of type nexusrpc.serialized{name}",
-            json_kind(value)
+            json_kind(details)
         );
-        Ok(value)
-    }
-
-    pub(crate) fn handler_fields(&self) -> Result<(String, Option<bool>)> {
-        let details = self.typed_details("HandlerError")?;
-        let mut kind = String::new();
-        let mut retry = None;
-        // The SDK decodes into a string and a *bool. A null clears only
-        // the pointer. Both names have only ASCII case equivalents under
-        // Go's simple folding (common/nexus/nexusrpc/failure_converter.go:27-39,137-148
-        // @ v1.32.0 and encoding/json/decode.go:699-703,897-908 in Go 1.26.8).
-        let mut field = |name: &str, value: &Value| -> Result<()> {
-            if name.eq_ignore_ascii_case("type") && !value.is_null() {
-                kind = value
-                    .as_str()
-                    .ok_or_else(|| field_error("HandlerError", "type", value, "string"))?
-                    .to_owned();
-            } else if name.eq_ignore_ascii_case("retryableOverride") {
-                retry = match value {
-                    Value::Null => None,
-                    Value::Bool(value) => Some(*value),
-                    _ => {
-                        return Err(field_error(
-                            "HandlerError",
-                            "retryableOverride",
-                            value,
-                            "bool",
-                        ));
-                    }
-                };
-            }
-            Ok(())
+        // Among these names only the s in state has a non-ASCII fold
+        // (encoding/json/fold.go:22-49 and unicode/tables.go:9349-9356
+        // in Go 1.26.8). Diagnostics use the canonical field name.
+        let canonical = |key: &str| {
+            fields.iter().copied().find(|&field| {
+                key.eq_ignore_ascii_case(field)
+                    || (field == "state"
+                        && key
+                            .strip_prefix('ſ')
+                            .is_some_and(|tail| tail.eq_ignore_ascii_case("tate")))
+            })
         };
         if let Some(mut rest) = self
             .raw_details
@@ -301,15 +301,13 @@ impl NexusHttpFailureBody {
         {
             // A Value map loses repeated members and their order. Go keeps
             // the first type error even when a later value is valid
-            // (encoding/json/decode.go:248-252,666-685,737-738,767-770 in Go 1.26.8).
+            // (encoding/json/decode.go:248-252,666-703,737-738,767-770 in Go 1.26.8).
             while !rest.trim_ascii_start().starts_with(b"}") {
                 rest = rest.trim_ascii_start();
-                let name = take_key(&mut rest)?;
+                let key = take_key(&mut rest)?;
                 let value = take_value(&mut rest)?;
-                if name.eq_ignore_ascii_case("type")
-                    || name.eq_ignore_ascii_case("retryableOverride")
-                {
-                    field(&name, &serde_json::from_slice(value)?)?;
+                if let Some(field) = canonical(&key) {
+                    visit(field, &serde_json::from_slice(value)?)?;
                 }
                 rest = rest.trim_ascii_start();
                 if let Some(next) = rest.strip_prefix(b",") {
@@ -317,21 +315,55 @@ impl NexusHttpFailureBody {
                 }
             }
         } else if let Some(members) = details.as_object() {
-            for (name, value) in members {
-                field(name, value)?;
+            for (key, value) in members {
+                if let Some(field) = canonical(key) {
+                    visit(field, value)?;
+                }
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn handler_fields(&self) -> Result<(String, Option<bool>)> {
+        let mut kind = String::new();
+        let mut retry = None;
+        // A null clears only the *bool. It leaves strings unchanged
+        // (common/nexus/nexusrpc/failure_converter.go:27-44,137-165
+        // @ v1.32.0 and encoding/json/decode.go:897-908 in Go 1.26.8).
+        self.typed_fields(
+            "HandlerError",
+            &["type", "retryableOverride"],
+            |name, value| {
+                if name == "type" && !value.is_null() {
+                    kind = value
+                        .as_str()
+                        .ok_or_else(|| field_error("HandlerError", name, value, "string"))?
+                        .to_owned();
+                } else if name == "retryableOverride" {
+                    retry = match value {
+                        Value::Null => None,
+                        Value::Bool(value) => Some(*value),
+                        _ => return Err(field_error("HandlerError", name, value, "bool")),
+                    };
+                }
+                Ok(())
+            },
+        )?;
         Ok((kind, retry))
     }
 
-    pub(crate) fn operation_state(&self) -> Result<&str> {
-        let details = self.typed_details("OperationError")?;
-        match &details["state"] {
-            Value::Null => Ok(""),
-            value => value
-                .as_str()
-                .ok_or_else(|| field_error("OperationError", "state", value, "string")),
-        }
+    pub(crate) fn operation_state(&self) -> Result<String> {
+        let mut state = String::new();
+        self.typed_fields("OperationError", &["state"], |name, value| {
+            if !value.is_null() {
+                state = value
+                    .as_str()
+                    .ok_or_else(|| field_error("OperationError", name, value, "string"))?
+                    .to_owned();
+            }
+            Ok(())
+        })?;
+        Ok(state)
     }
 
     // Omit empty members and suppress only the outer text. The SDK keeps
@@ -556,6 +588,135 @@ fn handler_fields_apply_valid_duplicates_in_order_with_go_null_semantics() {
             assert_eq!(parsed.handler_fields().unwrap(), (kind.to_owned(), retry));
         }
     }
+}
+
+#[test]
+fn operation_state_follows_wire_order_for_http_and_worker_replies() {
+    let mut headers = super::HeaderMap::new();
+    headers.insert(
+        "content-type",
+        super::HeaderValue::from_static("application/json"),
+    );
+    let parse = |raw: &str| {
+        let body = format!(r#"{{"metadata":{{"type":"nexus.OperationError"}},"details":{raw}}}"#);
+        let http = super::start_response(
+            reqwest::StatusCode::FAILED_DEPENDENCY,
+            &headers,
+            body.as_bytes(),
+        );
+        let worker = NexusHttpFailureBody::from_worker(&nexus_v1::Failure {
+            metadata: [("type".into(), "nexus.OperationError".into())].into(),
+            details: raw.as_bytes().to_vec(),
+            ..Default::default()
+        });
+        (http, worker)
+    };
+    for raw in [
+        r#"{"State":"canceled"}"#,
+        r#"{"state":"failed","STATE":"canceled","state":null}"#,
+        r#"{"nested":{"state":1},"\u017ftate":"canceled"}"#,
+    ] {
+        let (http, worker) = parse(raw);
+        assert!(matches!(
+            http.unwrap(),
+            super::NexusStartResult::SyncCanceled { .. }
+        ));
+        assert_eq!(worker.unwrap().operation_state().unwrap(), "canceled");
+    }
+    for raw in [r#"{"State":1}"#, r#"{"state":1,"state":"failed"}"#] {
+        let (http, worker) = parse(raw);
+        let message = "failed to deserialize OperationError: json: cannot unmarshal number into Go struct field serializedOperationError.state of type string";
+        assert_eq!(http.unwrap_err().to_string(), message);
+        assert!(
+            matches!(worker.unwrap_err(), NexusWorkerFailureError::Client(text) if text == message)
+        );
+    }
+}
+
+#[test]
+fn deep_http_and_worker_errors_validate_typed_members_before_history_depth() {
+    let mut headers = super::HeaderMap::new();
+    headers.insert(
+        "content-type",
+        super::HeaderValue::from_static("application/json"),
+    );
+    let depth = MAX_NEXUS_FAILURE_DEPTH + 2;
+    for (kind, raw, field) in [
+        ("HandlerError", r#"{"type":1}"#, "type"),
+        ("HandlerError", r#"{"type":1,"type":"x"}"#, "type"),
+        ("OperationError", r#"{"state":1,"state":"failed"}"#, "state"),
+    ] {
+        for offset in [0, 1, depth] {
+            let body = format!(
+                r#"{}{{"metadata":{{"type":"nexus.{kind}"}},"details":{raw},"cause":{}{{}}}}"#,
+                r#"{"cause":"#.repeat(offset),
+                r#"{"cause":"#.repeat(depth - offset),
+            ) + &"}".repeat(depth);
+            let message = format!("serialized{kind}.{field} of type string");
+            RAW_SCANS.set(0);
+            let error = super::handler_response(
+                reqwest::StatusCode::BAD_REQUEST,
+                &headers,
+                body.as_bytes(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(&message), "{error}");
+            assert_eq!(RAW_SCANS.get(), 1);
+            assert!(
+                admit_nexus_completion_failure(body.as_bytes())
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&message)
+            );
+            let mut worker = nexus_v1::Failure::default();
+            let mut node = &mut worker;
+            for index in 0..=depth {
+                if index == offset {
+                    node.metadata.insert("type".into(), format!("nexus.{kind}"));
+                    node.details = raw.as_bytes().to_vec();
+                }
+                if index != depth {
+                    node = node.cause.insert(Box::default());
+                }
+            }
+            let error = NexusHttpFailureBody::from_worker(&worker).unwrap_err();
+            assert!(
+                matches!(&error, NexusWorkerFailureError::Client(text) if text.contains(&message))
+            );
+            let failure = error.attempt_failure(true).unwrap();
+            assert!(matches!(
+                failure.failure_info,
+                Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(info))
+                    if info.r#type == "CallError" && !info.non_retryable
+            ));
+        }
+    }
+}
+
+#[test]
+fn deep_worker_marshal_errors_precede_client_and_history_errors() {
+    let mut worker = nexus_v1::Failure::default();
+    let mut node = &mut worker;
+    for _ in 0..MAX_NEXUS_FAILURE_DEPTH + 2 {
+        node = node.cause.insert(Box::default());
+    }
+    assert!(matches!(
+        NexusHttpFailureBody::from_worker(&worker),
+        Err(NexusWorkerFailureError::History(_))
+    ));
+    worker
+        .metadata
+        .insert("type".into(), "nexus.HandlerError".into());
+    worker.details = br#"{"type":1}"#.to_vec();
+    let mut node = &mut worker;
+    while let Some(ref mut cause) = node.cause {
+        node = cause;
+    }
+    node.details = b"{".to_vec();
+    assert!(matches!(
+        NexusHttpFailureBody::from_worker(&worker),
+        Err(NexusWorkerFailureError::Marshal)
+    ));
 }
 
 #[test]

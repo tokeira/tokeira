@@ -558,8 +558,10 @@ pub(crate) fn start_response(
         STATUS_OPERATION_UNSUCCESSFUL => {
             let failure = NexusHttpFailureBody::from_http(body)?;
             failure.validate_error_types()?;
+            let operation_state;
             let state = if failure.metadata_value("type") == Some("nexus.OperationError") {
-                Some(failure.operation_state()?)
+                operation_state = failure.operation_state()?;
+                Some(operation_state.as_str())
             } else {
                 headers
                     .get(HEADER_OPERATION_STATE)

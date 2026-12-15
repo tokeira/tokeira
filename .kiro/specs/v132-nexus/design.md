@@ -804,14 +804,22 @@ A malformed typed response records a retryable `CallError` attempt. For
 example, the client rejects a numeric handler type or an array of operation
 error details even inside a worker's legacy cause. A handler response
 prefixes the diagnostic with `failed to convert Failure to error: `.
-The first mistyped handler field in document order determines the diagnostic.
-For example, `{"type":"a","RetryableOverride":1,"type":2}` names
-`retryableOverride`, and `{"type":1,"type":"x"}` names `type`. The runtime
-reads each top-level member of the original details, decodes escaped names
+The first mistyped handler or operation error field in document order
+determines the diagnostic. For example, `{"type":"a","RetryableOverride":1,"type":2}`
+names `retryableOverride`, and `{"State":1,"state":"failed"}` names `state`.
+The client checks typed details throughout HTTP and worker cause chains
+before history applies its depth limit. For example, a worker's handler
+error with 92 causes and `{"type":1}` at the root records a retryable
+`CallError`. A malformed JSON value deeper in the chain prevents the
+frontend from sending that response at all. The runtime reads each
+top-level member of the original details, decodes escaped names
 and matches them without regard to case. A map alone would lose repeated
 members. Each valid value replaces the preceding value. A JSON null clears
 the optional retry override and leaves a string unchanged
-(`common/nexus/nexusrpc/failure_converter.go:27-39,137-148 @ v1.32.0` and
+(`common/nexus/nexusrpc/failure_converter.go:27-44,134-186`,
+`common/nexus/nexusrpc/client.go:121-133,346-355`,
+`common/nexus/nexusrpc/server.go:172-176 @ v1.32.0`,
+`encoding/json/fold.go:22-49` and
 `encoding/json/decode.go:248-252,666-703,737-738,767-770,897-908` in Go 1.26.8).
 
 Invalid JSON in a worker's top-level legacy details returns `INVALID_ARGUMENT`
@@ -875,27 +883,54 @@ example, the first delayed retry waits about 2.075 to 2.594 seconds
 `common/util.go:69-71,250-256` and `common/backoff/retrypolicy.go:153-184 @ v1.32.0`).
 
 **Decision on repeated conversion failures.** After 70 unexpected errors
-Temporal sends the task to its dead-letter queue with stock settings
-(`service/history/queues/executable.go:367-384,574-581,613-623` and
+Temporal marks the task for its dead-letter queue with stock settings.
+The next execution attempts the write
+(`service/history/queues/executable.go:367-384,402-421,574-581,613-623` and
 `common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`). Tokeira stops
-sending that task for the rest of the acquisition. The count belongs to
-the delivery task because a conversion error leaves workflow history
-unchanged. A new acquisition starts a fresh count and respects the ordinary
-delivery delay. A timeout or valid callback can still resolve the operation.
+sending that task for the rest of the acquisition. A conversion error
+leaves workflow history unchanged, so the count belongs to the delivery
+task. Storing the stop in a derived queue would lose it on reconstruction.
+A new acquisition starts a fresh count. A timeout or valid callback can
+still resolve the operation.
 
-Parked operations and unanswered workers cannot block new deliveries.
-For example, after 5,000 starts in one namespace reach the limit, a start
-in another namespace can dispatch as soon as discovery reaches it. Each
-acquisition keeps one entry per discovered pending Nexus start or cancellation,
-keyed by operation, request and attempt. It holds the failure count, retry
-time and worker reply hold. The deadline index has at most one timer per
-entry and no timers for parked tasks. A worker can install a hold after
-dispatch returns, so its route refers to the same entry until the operation
-leaves discovery or ownership changes. A complete scan that misses an
-incarnation retires its entry. A partial scan, failed read or read for a
-single deadline cannot establish absence. This bounds memory by the durable
-pending operations observed since the last complete scan, including those
-awaiting confirmation of removal.
+Discovery reads at most eight descriptors per visit and 128 across the
+sixteen visits in a driver tick. Eight can fill every delivery slot on
+one shard. The first page asks for exactly the free slots, so an eligible
+backlog costs one descriptor per admission. Only a full page that skipped
+a parked operation can use the rest of the eight. That second read waits
+until the other streams have had their first reads and yields to due
+deadlines. The pending counter counts only the first page. A targeted
+deadline read uses a single page limited by admission.
+
+Each parked operation costs one descriptor and an ordered lookup as the
+cursor advances. With room to dispatch and the full budget available,
+a start behind P parked starts in the captured range takes
+`ceil((P + 1) / 8)` visits from the start of the range. For example,
+4,104 parked starts put the next start in the 514th visit. If other work
+takes the remaining capacity or a deadline preempts the second read, the
+next visit resumes at the cursor. An eligible descriptor read beyond
+capacity is read again, starting immediately after its predecessor.
+
+A temporary lease lapse suspends dispatch. The driver drops the discovery
+cursor and ordinary cooldowns for the inactive shard. Renewal of the same
+acquisition preserves conversion counts, retry times and worker reply
+holds. For example, if conversion of an accepted reply fails during the
+lapse, the driver counts it and re-arms the timer on renewal. An expired
+lease cannot authorize a delivery. Canceling the acquisition detaches the
+old replies.
+
+Each acquisition keeps one entry per observed Nexus start or cancellation,
+keyed by operation, request and attempt. The deadline index has at most
+one timer per entry and none for parked tasks. A worker can install a
+hold after dispatch returns, so its route refers to the same entry.
+Each complete scan removes entries unseen since the preceding scan ended
+and clears the marks on the others. A partial scan, failed read or read
+for a single deadline cannot establish absence. The bound is the number
+of distinct incarnations observed since the end of the second most recent
+complete scan, or since acquisition if fewer than two scans have finished.
+For example, a mark from a partial scan abandoned during a lease lapse
+survives the next complete scan even if the operation is absent. Another
+complete scan without a sighting retires it.
 
 The ordinary cooldown table and its eviction index each hold at most 4,096
 entries across all outbound deliveries. Every completion records its delay.
@@ -905,6 +940,12 @@ progress carries its failure count within the existing admission limit.
 For example, a failed delivery waits two seconds even if the table is full
 when it finishes. Repeated failures double the delay up to 64 seconds.
 Cooldown capacity never decides whether a new operation may dispatch.
+
+The same ordered deadlines serve eviction and wakeup. The driver indexes
+the earliest pending retry per shard so a full shard costs one comparison
+even if it owns thousands of timers. A consumed timer keeps its place in
+eviction order. Each stream publishes its earliest available conversion
+timer when it changes. Selecting the next deadline needs no Nexus lock.
 
 **Decision on depth.** Tokeira allows 90 failures plus a root handler
 so the entire workflow task can be decoded. For example, 45 Nexus failures
@@ -917,9 +958,9 @@ causes recursively without this depth limit
 `common/nexus/failure.go:198-207,280-287 @ v1.32.0`). Prost allows 100
 nested messages. Five levels reach the operation failure through the
 workflow task, history, event and attributes. The handler takes one more
-and the deepest application details take four. The runtime checks HTTP
-depth before extracting raw values in a single pass through the wire
-body. A deeper chain can prevent the client from decoding the response.
+and the deepest application details take four. The runtime extracts raw
+details in one pass. It skips extraction on an overlong HTTP chain only
+when the chain contains no typed handler or operation error.
 
 **Decision on size.** Tokeira limits the converted failure to half the history
 transaction limit, 2 MiB by default. The other half accommodates the

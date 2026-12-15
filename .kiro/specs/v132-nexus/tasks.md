@@ -286,6 +286,10 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 11.4, 14.16, 14.25–14.28_
     - DONE. Tests cover dispatch across namespaces with parked operations, backoff at capacity, ownership changes, cancel responses, unanswered workers, repeated and mixed-case handler fields and callbacks after completion or close.
 
+  - [x] 6.15 Check typed HTTP and worker errors, bound discovery reads and preserve conversion retries through lease renewal.
+    - _Requirements: 14.25–14.27_
+    - DONE. Tests cover repeated operation states, deep typed errors, read limits with and without parked starts, signal delivery and retry on another shard, replies during lease renewal and indexed deadlines at capacity.
+
 ## Task Dependency Graph
 
 ```mermaid

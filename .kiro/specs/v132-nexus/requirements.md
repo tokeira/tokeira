@@ -976,13 +976,14 @@ that retries cannot give a handler more time than the operation has left.
     `nexus/api.go:15-26` in Nexus SDK Go v0.6.0).
 25. IF the client cannot decode a typed handler or operation error, THEN THE
     engine SHALL record a retryable `CallError` attempt, including for a worker
-    reply. THE client SHALL check each occurrence of `type` and
-    `retryableOverride` in document order, ignoring case, and name the first
-    mistyped field in the diagnostic. For example, `{"Type":1,"type":"x"}`
-    reports `type` and `{"type":"a","RetryableOverride":1,"type":2}` reports
-    `retryableOverride` (`common/nexus/nexusrpc/failure_converter.go:27-39,137-148
-    @ v1.32.0` and `encoding/json/decode.go:248-252,666-703,737-738,767-770`
-    in Go 1.26.8).
+    reply. THE client SHALL check each occurrence of the handler fields
+    `type` and `retryableOverride` and the operation error field `state` in
+    document order, ignoring case, and name the first mistyped field in the
+    diagnostic. For example, `{"State":"canceled"}` reports cancellation,
+    `{"state":1,"state":"failed"}` reports a type error for `state`, and
+    `{"type":"a","RetryableOverride":1,"type":2}` reports `retryableOverride`
+    (`common/nexus/nexusrpc/failure_converter.go:27-44,134-186 @ v1.32.0`
+    and `encoding/json/decode.go:248-252,666-703,737-738,767-770` in Go 1.26.8).
     IF the frontend cannot marshal a worker's nested details or receives no
     start outcome, THEN THE engine SHALL record a retryable `INTERNAL` attempt
     (`service/frontend/nexus_handler.go:488-526,560-564,812-829`,

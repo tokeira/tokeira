@@ -53,7 +53,7 @@ pub mod nexus_store_hooks;
 mod outbound;
 pub use outbound::delivery::{
     DeliveryPhase, OutboundDeliveryOutcome, OutboundDeliveryReference, OutboundDeliveryTransport,
-    OutboundTerminalCause,
+    OutboundTerminalCause, SystemNexusDelivery, SystemNexusFailure,
 };
 pub mod poller_scaling;
 pub mod publisher;

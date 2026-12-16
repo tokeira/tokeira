@@ -17,7 +17,7 @@ use tokeira_proto::{
     },
     workflowservice,
 };
-use tokeira_runtime::{NexusHttpTaskRequestVariant, NexusTaskRequest};
+use tokeira_runtime::{NexusHttpTaskRequestVariant, NexusTaskRequest, NexusWorkerFailureError};
 use tokeira_types::{Payload, Payloads, TaskQueueName};
 
 #[derive(Debug, Error)]
@@ -66,7 +66,11 @@ pub struct PollNexusTaskQueueRequest {
 pub struct PollNexusTaskQueueResponse {
     pub task_token: Vec<u8>,
     pub request: NexusTaskRequest,
-    /// SDK poller-count hint derived from remaining Nexus queue pressure.
+    /// Caller headers and remaining deadlines set by workflow dispatch.
+    pub header: BTreeMap<String, String>,
+    /// A long wait can signal fewer pollers. Since Nexus tasks match
+    /// synchronously, the ratio of arrivals to dispatches can signal more
+    /// (service/matching/physical_task_queue_manager.go:617-624,892-932 @ v1.32.0).
     pub poller_scaling_decision: Option<i32>,
 }
 
@@ -173,10 +177,12 @@ pub fn poll_response_to_proto(
     resp: PollNexusTaskQueueResponse,
     now: OffsetDateTime,
 ) -> Result<workflowservice::PollNexusTaskQueueResponse, NexusTranslateError> {
+    let mut request = nexus_task_to_proto_request(&resp.request, now)?;
+    request.header.extend(resp.header);
     Ok(workflowservice::PollNexusTaskQueueResponse {
         poller_groups_info: None,
         task_token: resp.task_token,
-        request: Some(nexus_task_to_proto_request(&resp.request, now)?),
+        request: Some(request),
         poller_group_id: String::new(),
         poller_group_infos: Vec::new(),
         poller_scaling_decision: resp.poller_scaling_decision.map(|delta| {
@@ -362,13 +368,13 @@ pub fn nexus_task_to_proto_request(
 pub fn proto_response_to_resolution(
     response: nexus_v1::Response,
     op: &NexusOperationContext,
-) -> Result<Option<NexusResolution>, NexusTranslateError> {
+) -> Result<Option<NexusResolution>, NexusWorkerFailureError> {
     match response.variant {
         Some(nexus_v1::response::Variant::StartOperation(start)) => {
             proto_start_response_to_resolution(start, op).map(Some)
         }
         Some(nexus_v1::response::Variant::CancelOperation(_)) => Ok(None),
-        None => Err(NexusTranslateError::MissingField("response.variant")),
+        None => Err(NexusWorkerFailureError::EmptyOutcome),
     }
 }
 
@@ -415,44 +421,41 @@ pub struct NexusOperationContext {
     pub scheduled_event_id: i64,
 }
 
-/// Build a terminal `NexusResolution::Failed` for a worker operation-unsuccessful response,
-/// wrapping the operation failure in `NexusOperationFailureInfo` exactly as
-/// `wrap_handler_failure_as_resolution` does for handler errors, so the caller decodes a
-/// `NexusOperationError`. Mirrors v1.31.0's `createNexusOperationFailure` +
-/// `NexusFailureToTemporalFailure` `nexus.OperationError` case (`common/nexus/failure.go @
-/// v1.31.0`): a failed operation becomes a non-retryable `ApplicationFailureInfo{Type:
-/// "OperationError"}` carrying the failure message; a canceled one becomes a
-/// `CanceledFailureInfo`.
+// Matching exposes the handler's original cause through the wrapper
+// (service/frontend/nexus_handler.go:510-557 and
+// components/nexusoperations/completion.go:55-109 @ v1.32.0).
 fn operation_error_to_resolution(
-    operation_state: &str,
-    failure: Option<&nexus_v1::Failure>,
+    canceled: bool,
+    cause: failure_proto::Failure,
     op: &NexusOperationContext,
 ) -> NexusResolution {
-    let cause_info = if operation_state == "canceled" {
-        failure_proto::failure::FailureInfo::CanceledFailureInfo(
-            failure_proto::CanceledFailureInfo::default(),
-        )
+    let cause = if canceled {
+        tokeira_runtime::normalize_nexus_cancellation(cause)
     } else {
-        failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-            failure_proto::ApplicationFailureInfo {
-                r#type: "OperationError".to_string(),
-                non_retryable: true,
-                ..Default::default()
-            },
-        )
+        cause
     };
-    let cause = failure_proto::Failure {
-        message: failure.map(|f| f.message.clone()).unwrap_or_default(),
-        failure_info: Some(cause_info),
-        ..Default::default()
-    };
-    wrap_handler_failure_as_resolution(
+    let failure = wrap_handler_failure(
         cause,
         op.endpoint.clone(),
         op.service.clone(),
         op.operation.clone(),
         op.scheduled_event_id,
-    )
+        String::new(),
+    );
+    if canceled {
+        NexusResolution::CanceledWithFailure { failure }
+    } else {
+        NexusResolution::Failed { failure }
+    }
+}
+
+// Worker dispatch skips the HTTP hop but the cause still has Nexus SDK
+// semantics (service/frontend/nexus_handler.go:510-526 @ v1.32.0).
+fn worker_failure(
+    failure: &nexus_v1::Failure,
+) -> Result<failure_proto::Failure, NexusWorkerFailureError> {
+    let body = tokeira_runtime::NexusHttpFailureBody::from_worker(failure)?;
+    Ok(tokeira_runtime::nexus_failure_to_temporal(&body)?)
 }
 
 // v1.62-sync: reads deprecated `start_operation_response::Async::operation_id`
@@ -464,7 +467,7 @@ fn operation_error_to_resolution(
 pub fn proto_start_response_to_resolution(
     response: nexus_v1::StartOperationResponse,
     op: &NexusOperationContext,
-) -> Result<NexusResolution, NexusTranslateError> {
+) -> Result<NexusResolution, NexusWorkerFailureError> {
     match response.variant {
         Some(nexus_v1::start_operation_response::Variant::SyncSuccess(sync)) => {
             // Worker-handler (gRPC) path: the SDK's `Sync.links` are Nexus links
@@ -496,33 +499,27 @@ pub fn proto_start_response_to_resolution(
             })
         }
         Some(nexus_v1::start_operation_response::Variant::OperationError(error)) => {
-            // Operation-unsuccessful: wrap in NexusOperationFailureInfo so the caller
-            // decodes a NexusOperationError (v1.31.0 handleOperationError /
-            // createNexusOperationFailure), rather than the bare json envelope.
+            let cause = error
+                .failure
+                .as_ref()
+                .map(worker_failure)
+                .transpose()?
+                .unwrap_or_default();
             Ok(operation_error_to_resolution(
-                &error.operation_state,
-                error.failure.as_ref(),
+                error.operation_state == "canceled",
+                cause,
                 op,
             ))
         }
         Some(nexus_v1::start_operation_response::Variant::Failure(failure)) => {
-            // A bare `Failure` start response is an operation-unsuccessful outcome carrying
-            // the handler's already-built temporal failure as the cause (e.g. an SDK that
-            // sends `nexus.NewOperationFailedError` as an ApplicationFailure here rather than
-            // via the OperationError variant). Wrap it in NexusOperationFailureInfo so the
-            // caller decodes a NexusOperationError, exactly like the OperationError arm and
-            // the worker handler-error path; storing it raw would surface only the cause.
-            Ok(wrap_handler_failure_as_resolution(
-                failure,
-                op.endpoint.clone(),
-                op.service.clone(),
-                op.operation.clone(),
-                op.scheduled_event_id,
-            ))
+            tokeira_runtime::validate_nexus_failure(&failure)?;
+            let canceled = matches!(
+                failure.failure_info,
+                Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
+            );
+            Ok(operation_error_to_resolution(canceled, failure, op))
         }
-        None => Err(NexusTranslateError::MissingField(
-            "start_operation_response.variant",
-        )),
+        None => Err(NexusWorkerFailureError::EmptyOutcome),
     }
 }
 
@@ -534,26 +531,18 @@ pub fn proto_handler_error_to_resolution(
     })
 }
 
-/// Convert the deprecated Nexus `HandlerError` response into the modern public
-/// Temporal failure shape used by cancellation attempt state. v1.31.0 accepts
-/// both the deprecated error and structured failure fields; retaining the
-/// `NexusHandlerFailureInfo` makes retry classification identical for either wire
-/// form (`workflow_handler.go:6081-6104 @ v1.31.0`).
-pub fn legacy_handler_error_to_failure(error: nexus_v1::HandlerError) -> failure_proto::Failure {
-    let cause = error.failure.map(|failure| {
-        Box::new(failure_proto::Failure {
-            message: failure.message,
-            stack_trace: failure.stack_trace,
-            failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-                failure_proto::ApplicationFailureInfo {
-                    r#type: "NexusFailure".to_string(),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        })
-    });
-    failure_proto::Failure {
+/// Restore a deprecated worker reply with the same nested failure as
+/// HTTP dispatch (service/frontend/nexus_handler.go:476-481,695-700 @ v1.32.0).
+pub fn legacy_handler_error_to_failure(
+    error: nexus_v1::HandlerError,
+) -> Result<failure_proto::Failure, NexusWorkerFailureError> {
+    let cause = error
+        .failure
+        .as_ref()
+        .map(worker_failure)
+        .transpose()?
+        .map(Box::new);
+    let handler = failure_proto::Failure {
         message: cause
             .as_ref()
             .map(|failure| failure.message.clone())
@@ -568,7 +557,9 @@ pub fn legacy_handler_error_to_failure(error: nexus_v1::HandlerError) -> failure
         ),
         cause,
         ..Default::default()
-    }
+    };
+    tokeira_runtime::validate_nexus_failure(&handler)?;
+    Ok(handler)
 }
 
 /// `failure_source` metric-tag values for an outbound Nexus request. `worker` marks a
@@ -628,14 +619,21 @@ pub fn nexus_completed_outbound_tags(response: &nexus_v1::Response) -> Option<Ne
                         failure_source: FAILURE_SOURCE_WORKER,
                     }
                 }
-                // A bare `Failure` start response (no Nexus operation state) is still an
-                // unsuccessful operation; v1.31.0's `nexus.OperationError` carries a state,
-                // so default to `failed` when none is present.
-                nexus_v1::start_operation_response::Variant::Failure(_) => NexusOutboundTags {
-                    method: "StartOperation",
-                    outcome: "operation-unsuccessful:failed".to_string(),
-                    failure_source: FAILURE_SOURCE_WORKER,
-                },
+                nexus_v1::start_operation_response::Variant::Failure(failure) => {
+                    NexusOutboundTags {
+                        method: "StartOperation",
+                        outcome: if matches!(
+                            failure.failure_info,
+                            Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
+                        ) {
+                            "operation-unsuccessful:canceled"
+                        } else {
+                            "operation-unsuccessful:failed"
+                        }
+                        .to_string(),
+                        failure_source: FAILURE_SOURCE_WORKER,
+                    }
+                }
             };
             Some(tags)
         }
@@ -779,31 +777,6 @@ pub fn wrap_handler_failure_as_resolution(
             String::new(),
         ),
     }
-}
-
-/// Wrap a handler failure for an asynchronous completion callback.
-///
-/// The completion's operation token is part of the outer
-/// `NexusOperationFailureInfo`, including when the completion arrives before the
-/// async-start response (`createNexusOperationFailure` after
-/// `fabricateStartedEventIfMissing`, `components/nexusoperations/completion.go @
-/// v1.31.0`).
-pub(crate) fn wrap_completion_failure(
-    cause: failure_proto::Failure,
-    endpoint: String,
-    service: String,
-    operation: String,
-    scheduled_event_id: i64,
-    operation_token: String,
-) -> Payload {
-    wrap_handler_failure(
-        cause,
-        endpoint,
-        service,
-        operation,
-        scheduled_event_id,
-        operation_token,
-    )
 }
 
 fn wrap_handler_failure(
@@ -1196,6 +1169,60 @@ mod tests {
             nexus_failed_outbound_tags(None, None).outcome,
             "handler-error:INTERNAL"
         );
+    }
+
+    #[test]
+    fn worker_temporal_failure_keeps_nested_causes_for_failed_and_canceled_starts_and_handler_errors()
+     {
+        let original = nexus_v1::Failure {
+            message: "declined".into(), stack_trace:"frame".into(),
+            metadata: [("type".into(),"temporal.api.failure.v1.Failure".into())].into(),
+            details: br#"{"applicationFailureInfo":{"type":"MyError"},"encodedAttributes":{"data":"YQ=="}}"#.to_vec(),
+            cause: Some(Box::new(nexus_v1::Failure{message:"reason".into(),..Default::default()})),
+        };
+        let handler = legacy_handler_error_to_failure(nexus_v1::HandlerError {
+            error_type: "UNAVAILABLE".into(),
+            failure: Some(original.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let cause = handler.cause.unwrap();
+        assert!(
+            matches!(&cause.failure_info, Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(info)) if info.r#type=="MyError")
+        );
+        assert_eq!(cause.encoded_attributes.as_ref().unwrap().data, b"a");
+        for state in ["failed", "canceled"] {
+            let resolution = proto_start_response_to_resolution(
+                nexus_v1::StartOperationResponse {
+                    variant: Some(nexus_v1::start_operation_response::Variant::OperationError(
+                        nexus_v1::UnsuccessfulOperationError {
+                            operation_state: state.into(),
+                            failure: Some(original.clone()),
+                        },
+                    )),
+                },
+                &NexusOperationContext::default(),
+            )
+            .unwrap();
+            let failure = match resolution {
+                NexusResolution::Failed { failure } if state == "failed" => failure,
+                NexusResolution::CanceledWithFailure { failure } if state == "canceled" => failure,
+                _ => panic!(),
+            };
+            let inner = tokeira_proto::conversions::common::payload_to_failure(&failure)
+                .cause
+                .unwrap();
+            assert_eq!(inner.stack_trace, "frame");
+            assert_eq!(inner.cause.as_ref().unwrap().message, "reason");
+            if state == "failed" {
+                assert_eq!(inner, cause)
+            } else {
+                assert!(matches!(
+                    inner.failure_info,
+                    Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
+                ));
+            }
+        }
     }
 
     #[test]

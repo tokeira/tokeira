@@ -37,6 +37,9 @@ pub struct WorkerComputeQueueCounters {
     pub adds: u64,
     /// Successful task handouts observed by this queue home.
     pub dispatches: u64,
+    /// Queued offers removed before handout. These balance publications
+    /// without inflating the worker throughput used for capacity planning.
+    pub removals: u64,
 }
 
 /// Fail-open process-local counters used by the periodic queue sampler.
@@ -61,6 +64,12 @@ impl WorkerComputeQueueMetrics {
     pub fn record_dispatch(&self, key: WorkerComputeQueueKey) {
         self.record(key, |counters| {
             counters.dispatches = counters.dispatches.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn record_removal(&self, key: WorkerComputeQueueKey) {
+        self.record(key, |counters| {
+            counters.removals = counters.removals.saturating_add(1);
         });
     }
 
@@ -483,6 +492,7 @@ mod tests {
             Some(&WorkerComputeQueueCounters {
                 adds: 2,
                 dispatches: 1,
+                removals: 0,
             })
         );
     }

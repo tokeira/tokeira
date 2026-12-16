@@ -786,6 +786,12 @@ pub struct NexusCompletionConfig {
     pub http_addr: String,
     #[serde(default = "default_nexus_completion_system_callback_url")]
     pub system_callback_url: String,
+    /// Public completion URL sent to external Nexus handlers. Without a template,
+    /// even synchronous starts wait for configuration. Only `{{.NamespaceName}}`
+    /// and `{{.NamespaceID}}` expand (components/nexusoperations/executors.go:124-159,
+    /// 194-197 @ v1.32.0).
+    #[serde(default)]
+    pub callback_url_template: Option<String>,
     #[serde(default = "default_nexus_completion_retry_initial_interval_ms")]
     pub retry_initial_interval_ms: u64,
     #[serde(default = "default_nexus_completion_retry_max_interval_ms")]
@@ -802,12 +808,34 @@ impl Default for NexusCompletionConfig {
         Self {
             http_addr: default_nexus_completion_http_addr(),
             system_callback_url: default_nexus_completion_system_callback_url(),
+            callback_url_template: None,
             retry_initial_interval_ms: default_nexus_completion_retry_initial_interval_ms(),
             retry_max_interval_ms: default_nexus_completion_retry_max_interval_ms(),
             retry_backoff_coefficient: default_nexus_completion_retry_backoff_coefficient(),
             retry_max_attempts: default_nexus_completion_retry_max_attempts(),
         }
     }
+}
+
+// Keep the accepted fields in sync with the runtime's single-pass renderer.
+// Reject expressions here so a typo cannot strand every external invocation.
+fn validate_callback_url_template(mut template: &str) -> Result<(), ValidationError> {
+    let invalid = |message| ValidationError::Field {
+        field: "policy.nexus_completion.callback_url_template".into(),
+        message,
+    };
+    while let Some((_, expression)) = template.split_once("{{") {
+        let Some((field, rest)) = expression.split_once("}}") else {
+            return Err(invalid(format!("unterminated expression {{{{{expression}")));
+        };
+        if !matches!(field.trim(), ".NamespaceName" | ".NamespaceID") {
+            return Err(invalid(format!(
+                "unsupported expression {{{{{field}}}}}, use {{{{.NamespaceName}}}} or {{{{.NamespaceID}}}}"
+            )));
+        }
+        template = rest;
+    }
+    Ok(())
 }
 
 fn default_nexus_completion_http_addr() -> String {
@@ -1483,6 +1511,11 @@ impl TokeiraConfig {
             });
         }
         let nexus_completion = &self.policy.nexus_completion;
+        if let Some(template) = &nexus_completion.callback_url_template
+            && let Err(error) = validate_callback_url_template(template)
+        {
+            errors.push(error);
+        }
         if nexus_completion
             .http_addr
             .parse::<std::net::SocketAddr>()
@@ -2160,6 +2193,7 @@ mod tests {
         // choice. Not a Temporal key, so no v1.31.0 conformance obligation on the bind.
         assert_eq!(cfg.http_addr, "127.0.0.1:7253");
         assert_eq!(cfg.system_callback_url, "http://127.0.0.1:7253");
+        assert_eq!(cfg.callback_url_template, None);
         assert_eq!(cfg.retry_initial_interval_ms, 1_000);
         assert_eq!(cfg.retry_max_interval_ms, 3_600_000);
         assert!((cfg.retry_backoff_coefficient - 2.0).abs() < f64::EPSILON);
@@ -2170,6 +2204,52 @@ mod tests {
 
         // A default config is valid.
         assert!(TokeiraConfig::default().validate().is_ok());
+    }
+
+    proptest! {
+        // Feature: v132-nexus, Property 14: callback templates round-trip
+        // Valid templates survive TOML unchanged, including repeated fields and whitespace.
+        #[test]
+        fn callback_url_template_round_trips(parts in prop::collection::vec(
+            prop_oneof![Just("{{.NamespaceName}}"), Just("{{ .NamespaceID }}"), Just("path")], 0..10
+        )) {
+            let mut config = TokeiraConfig::default();
+            config.policy.nexus_completion.callback_url_template =
+                Some(format!("https://example.org/{}", parts.join("/")));
+            config.validate().unwrap();
+            let loaded: TokeiraConfig = toml::from_str(&config.to_toml().unwrap()).unwrap();
+            prop_assert_eq!(loaded, config);
+        }
+    }
+
+    #[test]
+    fn callback_url_template_rejects_bad_expressions_at_load() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for bad in [
+            "{{.Other}}",
+            "{{ }}",
+            "{{.NamespaceID | urlquery}}",
+            "{{.NamespaceName",
+            "{{",
+        ] {
+            let template = format!("https://example.org/{{{{.NamespaceName}}}}/{bad}");
+            std::fs::write(
+                file.path(),
+                format!("[policy.nexus_completion]\ncallback_url_template = '{template}'\n"),
+            )
+            .unwrap();
+            let error = TokeiraConfig::load(file.path()).unwrap_err().to_string();
+            assert!(
+                error.contains("policy.nexus_completion.callback_url_template"),
+                "{error}"
+            );
+            assert!(error.contains(bad), "{error}");
+        }
+        let error = toml::from_str::<TokeiraConfig>(
+            "[policy.nexus_completion]\ncallback_url_templete = 'https://example.org'",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field"), "{error}");
     }
 
     #[test]

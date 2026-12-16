@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus discovery reads past skipped work on ticks and wakes. Each returned row or empty page counts against the same follow-on read limit.
+time: 2026-12-15T19:10:03+00:00
+custom:
+    Slice: d41098f6-77c6-4f8a-a29d-f7e983c1bcbf

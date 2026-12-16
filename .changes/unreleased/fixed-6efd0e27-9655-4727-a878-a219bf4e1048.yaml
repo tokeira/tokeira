@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus delivery stays stopped across restarts after 70 answer conversion failures. Previous releases cannot read runs or snapshots containing a stop.
+time: 2026-12-15T19:38:18+00:00
+custom:
+    Slice: 6efd0e27-9655-4727-a878-a219bf4e1048

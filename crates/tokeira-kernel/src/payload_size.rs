@@ -125,6 +125,7 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         | HistoryEventKind::NexusOperationCompleted { result, .. } => payloads_encoded_len(result),
         HistoryEventKind::ActivityTaskFailed { failure, .. }
         | HistoryEventKind::ChildWorkflowExecutionFailed { failure, .. }
+        | HistoryEventKind::NexusOperationCanceledWithFailure { failure, .. }
         | HistoryEventKind::NexusOperationFailed { failure, .. }
         | HistoryEventKind::NexusOperationCancelRequestFailed { failure, .. }
         | HistoryEventKind::WorkflowExecutionUpdateRejected { failure, .. } => failure_len(failure),
@@ -173,6 +174,7 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
         | HistoryEventKind::WorkflowExecutionPaused { .. }
         | HistoryEventKind::WorkflowExecutionUnpaused { .. }
+        | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
         | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => 0,
         // Kinds that never buffer.
         HistoryEventKind::WorkflowExecutionStarted { .. }

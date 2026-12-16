@@ -634,21 +634,21 @@ pub enum HistoryEventKind {
         scheduled_event_id: i64,
         failure: Payload,
     },
-    /// The Nexus operation was canceled.
+    /// A cancellation recorded without a handler failure. Buffered events
+    /// embed this kind directly in positional run state. Appending even an
+    /// optional field here would consume the next field of an older buffer.
     NexusOperationCanceled {
         operation_id: String,
         scheduled_event_id: i64,
-        /// Endpoint/service/operation identity, carried so the edge can build the
-        /// outer `NexusOperationExecutionFailureInfo` whose cause is a
-        /// `CanceledFailureInfo` (`createNexusOperationFailure` + the
-        /// `OperationStateCanceled` branch, `components/nexusoperations/completion.go:88-104
-        /// @ v1.31.0`). Without this wrapper the caller's `fut.Get` sees no failure and
-        /// returns nil instead of a `NexusOperationError` wrapping `CanceledError`.
+        /// The edge needs the original identity to supply the SDK's
+        /// Nexus operation wrapper when there is no recorded failure.
         endpoint: String,
         service: String,
         operation: String,
-        /// Async operation token if the operation had started; empty otherwise,
-        /// matching v1.31.0's `op.OperationToken`.
+        /// Empty unless the operation started. A completion that arrives
+        /// before the start response can supply the token
+        /// (components/nexusoperations/completion.go:126-163 and
+        /// components/nexusoperations/executors.go:944-960 @ v1.32.0).
         operation_token: String,
     },
     /// The Nexus operation exceeded its timeout.
@@ -1078,6 +1078,36 @@ pub enum HistoryEventKind {
         /// Success result or post-acceptance handler failure.
         outcome: UpdateEventOutcome,
     },
+    /// A second caller attached callbacks to an accepted update.
+    WorkflowUpdateCallbacksAttached {
+        /// Field 8 of WorkflowExecutionOptionsUpdatedEventAttributes.
+        workflow_update_options: Vec<WorkflowUpdateOptionsUpdate>,
+    },
+    /// The same public cancellation with its recorded failure. The wrapper
+    /// already contains the operation identity and accepted token, which
+    /// replay cannot recover from a removed pending operation
+    /// (components/nexusoperations/completion.go:90-114 @ v1.32.0).
+    NexusOperationCanceledWithFailure {
+        /// Request id of the original start.
+        operation_id: String,
+        /// Identifies the matching schedule even when operation ids are reused.
+        scheduled_event_id: i64,
+        /// Wrapped failure from the handler, including its nested causes.
+        failure: Payload,
+    },
+}
+
+/// One caller's contribution to an update, separate from the original request
+/// the worker received (temporal/api/history/v1/message.proto:898-905).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowUpdateOptionsUpdate {
+    /// The update that must be accepted before this request enters history.
+    pub update_id: String,
+    /// Deduplicated across the run once the attachment is recorded.
+    pub attached_request_id: String,
+    /// Encoded Callback messages in request order. As with the original
+    /// update, arbitrary callback variants and links must survive a reload.
+    pub attached_completion_callbacks: Vec<Vec<u8>>,
 }
 
 impl HistoryEventKind {

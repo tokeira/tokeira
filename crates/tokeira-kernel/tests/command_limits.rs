@@ -11,8 +11,8 @@ use proptest::prelude::*;
 use prost::Message;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    BasicKernel, Command, CommandPayloadSizes, ContinueAsNewVersioningBehavior, FieldChange,
-    LoadedRun, MemoPatch, ParentClosePolicy, PayloadSize, PendingNexusOperation,
+    BasicKernel, Command, CommandPayloadSizes, ContinueAsNewVersioningBehavior, DispatchOp,
+    FieldChange, LoadedRun, MemoPatch, ParentClosePolicy, PayloadSize, PendingNexusOperation,
     PendingWorkflowTask, ProtocolMessageSize, Reject, SearchAttributeSizes, SearchAttributesPatch,
     SignalRequest, Transition, UpdateProtocolBody, UpsertedFieldSizes, WorkflowCommand,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
@@ -105,6 +105,7 @@ fn open_state() -> WorkflowState {
         pending_updates: BTreeMap::new(),
         admitted_updates: HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -280,6 +281,153 @@ fn schedule_nexus(index: usize, endpoint: &str) -> WorkflowCommand {
         schedule_to_close_timeout: None,
         schedule_to_start_timeout: None,
         start_to_close_timeout: None,
+    }
+}
+
+fn scheduled_timeouts(
+    run: Option<Duration>,
+    timeouts: [Option<Duration>; 3],
+) -> [Option<Duration>; 3] {
+    scheduled_with_execution(run, None, timeouts)
+}
+
+fn scheduled_with_execution(
+    run: Option<Duration>,
+    execution: Option<Duration>,
+    timeouts: [Option<Duration>; 3],
+) -> [Option<Duration>; 3] {
+    let mut state = started(open_state());
+    state.workflow_run_timeout = run;
+    state.workflow_execution_timeout = execution;
+    let mut command = schedule_nexus(0, "endpoint");
+    let WorkflowCommand::ScheduleNexusOperation {
+        schedule_to_close_timeout,
+        schedule_to_start_timeout,
+        start_to_close_timeout,
+        ..
+    } = &mut command
+    else {
+        unreachable!()
+    };
+    [
+        *schedule_to_close_timeout,
+        *schedule_to_start_timeout,
+        *start_to_close_timeout,
+    ] = timeouts;
+    let transition = apply(&state, vec![command], vec![]).unwrap();
+    let pending = &transition.next_state.pending_nexus_operations["operation-0"];
+    let expected = [
+        pending.schedule_to_close_timeout,
+        pending.schedule_to_start_timeout,
+        pending.start_to_close_timeout,
+    ];
+    let event = transition
+        .history_events
+        .iter()
+        .find(|event| event.event_id == pending.scheduled_event_id)
+        .unwrap();
+    let HistoryEventKind::NexusOperationScheduled {
+        schedule_to_close_timeout,
+        schedule_to_start_timeout,
+        start_to_close_timeout,
+        ..
+    } = event.kind
+    else {
+        panic!("missing scheduled event")
+    };
+    assert_eq!(
+        [
+            schedule_to_close_timeout,
+            schedule_to_start_timeout,
+            start_to_close_timeout
+        ],
+        expected
+    );
+    assert_eq!(pending.scheduled_at, event.happened_at);
+    let [
+        DispatchOp::ScheduleNexusOperation {
+            schedule_to_close_timeout,
+            schedule_to_start_timeout,
+            start_to_close_timeout,
+            scheduled_at,
+            ..
+        },
+    ] = transition.dispatch_ops.as_slice()
+    else {
+        panic!("missing schedule dispatch")
+    };
+    assert_eq!(
+        [
+            *schedule_to_close_timeout,
+            *schedule_to_start_timeout,
+            *start_to_close_timeout
+        ],
+        expected
+    );
+    assert_eq!(*scheduled_at, event.happened_at);
+    expected
+}
+
+#[test]
+fn nexus_timeout_uses_execution_timeout_when_run_is_absent_zero_or_longer() {
+    let execution = Some(Duration::seconds(4));
+    let long = Some(Duration::seconds(9));
+    for run in [None, Some(Duration::ZERO), long] {
+        assert_eq!(
+            scheduled_with_execution(run, execution, [None, long, long]),
+            [execution; 3]
+        );
+    }
+    assert_eq!(
+        scheduled_with_execution(execution, long, [long; 3]),
+        [execution; 3]
+    );
+}
+
+#[test]
+fn nexus_timeout_defaults_and_caps_preserve_absence_and_zero() {
+    let zero = Some(Duration::ZERO);
+    let short = Some(Duration::seconds(3));
+    let long = Some(Duration::seconds(8));
+    assert_eq!(
+        scheduled_timeouts(zero, [None, short, long]),
+        [None, short, long]
+    );
+    assert_eq!(
+        scheduled_timeouts(None, [zero, long, short]),
+        [zero, long, short]
+    );
+    assert_eq!(
+        scheduled_timeouts(short, [None, zero, None]),
+        [short, zero, None]
+    );
+    assert_eq!(scheduled_timeouts(short, [zero, long, long]), [short; 3]);
+    assert_eq!(scheduled_timeouts(short, [long; 3]), [short; 3]);
+    assert_eq!(
+        scheduled_timeouts(long, [short, long, zero]),
+        [short, short, zero]
+    );
+    assert_eq!(scheduled_timeouts(zero, [short, short, long]), [short; 3]);
+}
+
+proptest! {
+    // Feature: v132-nexus, Property 16
+    // The run bounds close and close bounds both secondary durations on every output.
+    #[test]
+    fn nexus_timeout_bounds(values in prop::array::uniform4(prop::option::of(0i64..100))) {
+        let [run, close, schedule, start] = values.map(|v| v.map(Duration::milliseconds));
+        let [bounded, before, after] = scheduled_timeouts(run, [close, schedule, start]);
+        if let Some(limit) = run.filter(|d| d.is_positive()) {
+            prop_assert!(bounded.is_some_and(|d| d.is_positive() && d <= limit));
+        } else {
+            prop_assert_eq!(bounded, close);
+        }
+        if let Some(limit) = bounded.filter(|d| d.is_positive()) {
+            prop_assert_eq!(before, schedule.map(|d| d.min(limit)));
+            prop_assert_eq!(after, start.map(|d| d.min(limit)));
+        } else {
+            prop_assert_eq!([before, after], [schedule, start]);
+        }
     }
 }
 
@@ -783,6 +931,7 @@ fn an_oversized_protocol_message_terminates_before_it_is_processed() {
 
 fn pending_nexus_operation(index: usize) -> PendingNexusOperation {
     PendingNexusOperation {
+        delivery_stopped: false,
         operation_id: format!("pending-{index}"),
         scheduled_event_id: 12,
         endpoint: "endpoint".into(),
@@ -795,6 +944,7 @@ fn pending_nexus_operation(index: usize) -> PendingNexusOperation {
         started: false,
         started_at: None,
         attempt: 0,
+        last_attempt_complete_time: None,
         last_attempt_failure: None,
         next_attempt_at: None,
         operation_token: String::new(),

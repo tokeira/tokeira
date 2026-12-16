@@ -122,15 +122,19 @@
     },
     {
       "temporal_key": "callback.allowedAddresses",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target callback policy consolidates both older address keys. The existing bridge still reads component.callbacks.allowedAddresses; this target key is not wired until the Nexus delta migrates admission and its temporal://internal semantics.",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "The stock empty list admits only temporal://system and temporal://internal. Conformance builds can supply ordered host and port rules.",
       "owner": ".kiro/specs/v132-nexus",
-      "conformance_override": "none",
+      "conformance_override": "wired",
       "evidence": [
         "chasm/lib/callback/config.go:82 @ v1.32.0",
         ".kiro/specs/v132-nexus",
         "chasm/lib/callback/config.go:55 @ v1.31.0",
-        "components/callbacks/config.go:55 @ v1.31.0"
+        "components/callbacks/config.go:55 @ v1.31.0",
+        "chasm/lib/callback/config.go:100-149 @ v1.32.0",
+        "service/frontend/fx.go:906-912 @ v1.32.0",
+        "crates/tokeira-edge/src/grpc/translate.rs",
+        "crates/tokeira-conformance/src/lib.rs"
       ],
       "added_in": "v1.32.0",
       "temporal_default": "AddressMatchRules{}",
@@ -139,7 +143,7 @@
         "chasm.callback.allowedAddresses",
         "component.callbacks.allowedAddresses"
       ],
-      "change_notes": "Target callback policy consolidates both older address keys. The existing bridge still reads component.callbacks.allowedAddresses; this target key is not wired until the Nexus delta migrates admission and its temporal://internal semantics."
+      "change_notes": "The stock empty list admits only temporal://system and temporal://internal. Conformance builds can supply ordered host and port rules."
     },
     {
       "temporal_key": "callback.encodeInternalTokenWithEnvelope",
@@ -171,14 +175,18 @@
     },
     {
       "temporal_key": "callback.maxPerExecution",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target maximum 2000 callbacks per execution. The Nexus delta owns callback admission across workflows and standalone executions; existing public workflow limits remain independently classified.",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "A workflow start and any attachment to a running workflow share a limit of 2000 callbacks. Conformance builds can override the limit.",
       "owner": ".kiro/specs/v132-nexus",
-      "conformance_override": "none",
+      "conformance_override": "wired",
       "evidence": [
         "chasm/lib/callback/config.go:17 @ v1.32.0",
         ".kiro/specs/v132-nexus",
-        "common/dynamicconfig/constants.go:1005 @ v1.31.0"
+        "common/dynamicconfig/constants.go:1005 @ v1.31.0",
+        "chasm/lib/callback/validator.go:42-47 @ v1.32.0",
+        "service/history/workflow/mutable_state_impl.go:3470-3471 @ v1.32.0",
+        "crates/tokeira-edge/src/grpc/translate.rs",
+        "crates/tokeira-conformance/src/lib.rs"
       ],
       "added_in": "v1.32.0",
       "temporal_default": "2000",
@@ -186,7 +194,7 @@
       "renamed_from": [
         "system.maxCHASMCallbacksPerWorkflow"
       ],
-      "change_notes": "Target maximum 2000 callbacks per execution. The Nexus delta owns callback admission across workflows and standalone executions; existing public workflow limits remain independently classified."
+      "change_notes": "A workflow start and any attachment to a running workflow share a limit of 2000 callbacks. Conformance builds can override the limit."
     },
     {
       "temporal_key": "callback.request.timeout",
@@ -284,13 +292,17 @@
       "temporal_key": "component.nexusoperations.callback.endpoint.template",
       "temporal_default": "\"unset\"",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_completion.callback_url_template for external Nexus starts. If unset, the publisher retries without contacting the handler.",
+      "owner": ".kiro/specs/v132-nexus",
+      "conformance_override": "wired",
       "evidence": [
         "components/nexusoperations/config.go:114 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        "components/nexusoperations/executors.go:124-159,194-197 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
+        ".kiro/specs/v132-nexus",
+        "crates/tokeira-conformance/src/lib.rs",
+        "crates/tokeira-runtime/src/publisher/outbound/nexus.rs"
       ]
     },
     {
@@ -3171,13 +3183,15 @@
     },
     {
       "temporal_key": "history.enableSignalWithStartFromWorkflow",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default false keeps SignalWithStart-from-workflow gated; the lifecycle delta owns stock rejection.",
-      "owner": ".kiro/specs/v132-lifecycle-fidelity",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "Signal-with-start through the system endpoint is disabled in production. Conformance builds can enable it.",
+      "owner": ".kiro/specs/v132-nexus",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:3218 @ v1.32.0",
-        ".kiro/specs/v132-lifecycle-fidelity"
+        ".kiro/specs/v132-nexus",
+        "crates/tokeira-conformance/src/lib.rs",
+        "crates/tokeira-edge/src/workflow_service/system_nexus.rs"
       ],
       "added_in": "v1.32.0",
       "temporal_default": "false",
@@ -7002,18 +7016,20 @@
       "temporal_key": "nexusoperation.callback.endpoint.template",
       "temporal_default": "nil",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "Source default changes from the string \"unset\" to nil and the constructor now returns a parsed template. Explicit \"unset\" still converts to nil; external endpoints still need a template. The Nexus delta owns URL handling. No production raw-key control is added.",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_completion.callback_url_template for external Nexus starts. If unset, the publisher retries without contacting the handler.",
       "owner": ".kiro/specs/v132-nexus",
-      "conformance_override": "none",
+      "conformance_override": "wired",
       "evidence": [
         "chasm/lib/nexusoperation/config.go:161 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md",
-        "chasm/lib/nexusoperation/config.go:110 @ v1.31.0",
-        ".kiro/specs/v132-nexus"
+        "chasm/lib/nexusoperation/task_handler_base.go:89-102 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
+        ".kiro/specs/v132-nexus",
+        "crates/tokeira-conformance/src/lib.rs",
+        "crates/tokeira-runtime/src/publisher/outbound/nexus.rs"
       ],
       "default_changed_from": "\"unset\"",
-      "change_notes": "Source default changes from the string \"unset\" to nil and the constructor now returns a parsed template. Explicit \"unset\" still converts to nil; external endpoints still need a template. The Nexus delta owns URL handling."
+      "change_notes": "The constructor parses the template. Both nil and explicit \"unset\" mean no template. External starts require policy.nexus_completion.callback_url_template."
     },
     {
       "temporal_key": "nexusoperation.chasmWorkflowOperationsRolloutPercent",
@@ -7921,13 +7937,18 @@
       "temporal_key": "system.maxCallbacksPerWorkflow",
       "temporal_default": "32",
       "temporal_scope": "Namespace",
-      "classification": "conformance-only-override",
-      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
-      "owner": "crates/tokeira-conformance",
-      "conformance_override": "wired",
+      "classification": "architecturally-irrelevant-or-excluded",
+      "tokeira_treatment": "The HSM limit of 32 does not bound workflow starts. Tokeira uses callback.maxPerExecution for admission and attachment.",
+      "owner": ".kiro/specs/v132-nexus",
+      "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:1095 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        "service/frontend/fx.go:906-912 @ v1.32.0",
+        "service/history/workflow/mutable_state_impl.go:3400-3418 @ v1.32.0",
+        "service/history/workflow/mutable_state_impl.go:3470-3471 @ v1.32.0",
+        ".kiro/specs/v132-nexus",
+        "crates/tokeira-edge/src/grpc/translate.rs",
+        "crates/tokeira-conformance/src/lib.rs"
       ]
     },
     {
@@ -9139,19 +9160,20 @@
       "temporal_key": "component.callbacks.allowedAddresses",
       "temporal_default": "AddressMatchRules{}",
       "temporal_scope": "Namespace",
-      "classification": "conformance-only-override",
-      "tokeira_treatment": "Consolidated into callback.allowedAddresses. Tokeira still reads this old key at its edge consult site; the Nexus delta must migrate that bridge and admission semantics together.",
+      "classification": "architecturally-irrelevant-or-excluded",
+      "tokeira_treatment": "Retired in favor of callback.allowedAddresses. Tokeira reads only the consolidated key.",
       "owner": ".kiro/specs/v132-nexus",
-      "conformance_override": "wired",
+      "conformance_override": "none",
       "evidence": [
         "components/callbacks/config.go:55 @ v1.31.0",
-        "components/callbacks/config.go @ v1.32.0",
         ".kiro/specs/v132-nexus",
         "chasm/lib/callback/config.go:82 @ v1.32.0",
-        "crates/tokeira-edge/src/grpc/translate.rs"
+        "crates/tokeira-edge/src/grpc/translate.rs",
+        "service/frontend/fx.go:906-912 @ v1.32.0",
+        "crates/tokeira-conformance/src/lib.rs"
       ],
       "removed_in": "v1.32.0",
-      "change_notes": "Consolidated into callback.allowedAddresses. Tokeira still reads this old key at its edge consult site; the Nexus delta must migrate that bridge and admission semantics together."
+      "change_notes": "Retired in favor of callback.allowedAddresses. Tokeira reads only the consolidated key."
     },
     {
       "temporal_key": "component.nexusoperations.useSystemCallbackURL",

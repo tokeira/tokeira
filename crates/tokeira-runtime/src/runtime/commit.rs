@@ -45,7 +45,7 @@ where
     /// the edge maps to the retryable not-owner status. Routing is by run key,
     /// so the same run always serializes on the same lane.
     pub async fn submit(&self, run_key: RunKey, command: Command) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, false, None, None, None)
+        self.submit_admitted(run_key, command, false, None, None, None, None)
             .await
     }
 
@@ -67,9 +67,18 @@ where
         run_key: RunKey,
         command: Command,
         reservation: SubmitReservation,
+        outbound: Option<crate::lane::OutboundSubmission>,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, false, Some(reservation), None, None)
-            .await
+        self.submit_admitted(
+            run_key,
+            command,
+            false,
+            Some(reservation),
+            None,
+            None,
+            outbound,
+        )
+        .await
     }
 
     /// Submit a workflow start as [`submit`](Self::submit) does. With
@@ -81,8 +90,9 @@ where
         run_key: RunKey,
         command: Command,
         reserve_poller: bool,
+        outbound: Option<crate::lane::OutboundSubmission>,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, reserve_poller, None, None, None)
+        self.submit_admitted(run_key, command, reserve_poller, None, None, None, outbound)
             .await
     }
 
@@ -93,21 +103,30 @@ where
         command: Command,
         check: Option<super::workflow_task::WorkflowStartCheck>,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, false, None, check, None)
+        self.submit_admitted(run_key, command, false, None, check, None, None)
             .await
     }
 
-    /// A replacement uses ordinary external admission on the incumbent's lane.
-    /// Return the new image only after reconciling the incumbent's close.
+    /// A replacement uses ordinary admission on the incumbent's lane.
+    /// The guard covers both the incumbent close and the new execution.
     pub(super) async fn submit_replacement(
         &self,
         run_key: RunKey,
         terminate: Command,
         start: Command,
         reserve_poller: bool,
+        outbound: Option<crate::lane::OutboundSubmission>,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, terminate, reserve_poller, None, None, Some(start))
-            .await
+        self.submit_admitted(
+            run_key,
+            terminate,
+            reserve_poller,
+            None,
+            None,
+            Some(start),
+            outbound,
+        )
+        .await
     }
 
     // All admission variants share the same ownership and post-commit boundary.
@@ -120,6 +139,7 @@ where
         reservation: Option<SubmitReservation>,
         check: Option<super::workflow_task::WorkflowStartCheck>,
         replacement: Option<Command>,
+        outbound: Option<crate::lane::OutboundSubmission>,
     ) -> impl std::future::Future<Output = Result<CommitResult>> + '_ {
         // Keep two-run admission's owned commands and reply images out of each
         // caller's future, including callers that only submit a single run.
@@ -162,12 +182,12 @@ where
             let (result, successor) = match replacement {
                 Some(start) => {
                     reservation
-                        .submit_replacement(command, start, reserve_poller)
+                        .submit_replacement(command, start, reserve_poller, outbound)
                         .await?
                 }
                 None => (
                     reservation
-                        .submit_checked_start(command, reserve_poller, check)
+                        .submit_checked_start(command, reserve_poller, check, outbound)
                         .await?,
                     None,
                 ),

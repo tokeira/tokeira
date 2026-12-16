@@ -152,6 +152,32 @@ pub enum Command {
         /// Lineage and terminal attributes verified from the committed child.
         metadata: ChildOutcomeMetadata,
     },
+    /// A repeat update request carrying completion callbacks. Only the
+    /// lane can distinguish an admitted request from one sent to a worker.
+    AttachUpdateCallbacks {
+        /// The caller's callbacks, held apart from the worker's request.
+        options: crate::WorkflowUpdateOptionsUpdate,
+        /// Sampled from the update registry on each fenced attempt.
+        sent: bool,
+        /// Admission time of the repeat request.
+        now: OffsetDateTime,
+        /// Attribution for an immediately recorded event.
+        principal: Option<EventPrincipal>,
+    },
+    /// A completion rejected by the server aborts sent updates, even
+    /// when a transient failure leaves the task running until timeout.
+    /// An explicit worker failure instead preserves them for redelivery.
+    WorkflowTaskCompletionFailed(WorkflowTaskFailedRequest),
+    /// History exhausted conversion retries for one invocation. The
+    /// operation remains pending for its independent timeout or callback.
+    NexusDeliveryStopped {
+        /// Source operation whose handler answered.
+        operation_id: String,
+        /// The exact start or cancellation that exhausted retries.
+        incarnation: crate::OperationIncarnation,
+        /// Runtime observation time for the fenced transition.
+        now: OffsetDateTime,
+    },
 }
 
 /// Source-event fields needed on external resolution history, hydrated by runtime
@@ -1721,6 +1747,11 @@ pub struct CommandAnnotations {
     pub event_group_markers: Vec<EventGroupMarker>,
     /// Both payloads are optional and opaque.
     pub user_metadata: Option<UserMetadata>,
+    /// The edge lowercases the keys. The kernel moves the map into the
+    /// scheduled event so retries always recover the caller's original values
+    /// (components/nexusoperations/workflow/commands.go:162-167,231 @ v1.32.0).
+    #[serde(default)]
+    pub nexus_header: BTreeMap<String, String>,
 }
 
 /// Request from a worker that has finished processing a
@@ -2149,6 +2180,10 @@ pub enum NexusResolution {
     /// backoff deadline (the kernel does no backoff math).
     AttemptFailed {
         failure: Payload,
+        /// The same clock sample that anchors the retry. Rechecking the
+        /// worker's delivery fence can delay submission of the command
+        /// (components/nexusoperations/statemachine.go:279-286 @ v1.32.0).
+        completed_at: OffsetDateTime,
         next_attempt_at: OffsetDateTime,
     },
     /// The operation was canceled.
@@ -2159,9 +2194,18 @@ pub enum NexusResolution {
     /// event in the same transition (`fabricateStartedEventIfMissing`,
     /// `components/nexusoperations/completion.go @ v1.31.0`).
     CompletionReceived {
+        /// The authorized namespace, including for a callback issued without workflow identity.
+        namespace_id: Option<NamespaceId>,
+        /// Allows a reset to be located even after the original run is deleted.
+        workflow_id: Option<WorkflowId>,
         /// Handler-issued token forwarded by the completion protocol's
         /// `Nexus-Operation-Token` header.
         operation_token: String,
+        /// A callback can win the race with the start reply. These fields
+        /// belong only on the missing start event (components/nexusoperations/completion.go:138-163 @ v1.32.0).
+        start_links: Vec<Link>,
+        /// The handler's start time when supplied, otherwise the transition time.
+        start_time: Option<OffsetDateTime>,
         /// Terminal outcome carried by the callback.
         outcome: NexusCompletionOutcome,
     },
@@ -2169,6 +2213,12 @@ pub enum NexusResolution {
     TimedOut {
         /// Which of the three Nexus timeouts fired.
         timeout_type: NexusTimeoutType,
+    },
+    /// A synchronous cancellation carries the caller-facing failure chain
+    /// (components/nexusoperations/completion.go:90-109 @ v1.32.0).
+    CanceledWithFailure {
+        /// The operation wrapper and normalized cancellation cause.
+        failure: Payload,
     },
 }
 
@@ -2179,16 +2229,17 @@ pub enum NexusCompletionOutcome {
     Succeeded {
         /// Completion result payloads.
         result: Payloads,
-        /// Links the handler returned on the completion response.
-        links: Vec<Link>,
     },
-    /// The operation failed with a caller-facing, Nexus-operation-wrapped failure.
+    /// The lane wraps the handler cause using the operation in the loaded run.
     Failed {
-        /// Caller-facing, Nexus-operation-wrapped failure payload.
+        /// The handler cause on submission, the caller-facing failure at kernel entry.
         failure: Payload,
     },
-    /// The operation was canceled.
-    Canceled,
+    /// The lane wraps the normalized cancellation with the accepted token.
+    Canceled {
+        /// The handler cause on submission, the operation failure at kernel entry.
+        failure: Payload,
+    },
 }
 
 /// Request from the runtime when a Nexus operation reaches a
@@ -2237,6 +2288,9 @@ pub enum NexusCancellationAttemptOutcome {
     RetryableFailure {
         /// Public failure surfaced by Describe while backing off.
         failure: Payload,
+        /// Completion observed before submission, also the base of the retry
+        /// (components/nexusoperations/statemachine.go:629-635 @ v1.32.0).
+        completed_at: OffsetDateTime,
         /// Runtime-computed next-attempt deadline.
         next_attempt_at: OffsetDateTime,
     },
@@ -2599,6 +2653,20 @@ pub enum WorkflowCommand {
     /// Anchor a validated timeout at the transition clock so history records
     /// the exact capped duration.
     StartTimerWithTimeout { timer_id: String, timeout: Duration },
+    /// Preserve command order and the task fence without consulting the registry in the kernel.
+    InvalidNexusOperation { refusal: NexusCommandRefusal },
+}
+
+/// The command position decides whether a Nexus refusal can take effect
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185 @ v1.32.0).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum NexusCommandRefusal {
+    /// Endpoint, system input and duration checks precede ordinary payload limits.
+    Attributes(String),
+    /// An ordinary header fault yields to an oversized input.
+    Header(String),
+    /// Return the RPC error without committing the tentative task completion.
+    Disabled(String),
 }
 
 impl WorkflowCommand {

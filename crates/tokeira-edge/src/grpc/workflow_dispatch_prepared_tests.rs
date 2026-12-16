@@ -264,7 +264,7 @@ proptest! {
             assert_eq!(delivered.queries, decoration.queries);
             assert_eq!(delivered.messages.len(), 1);
             assert_eq!(delivered.messages[0].protocol_instance_id, "prepared-update");
-            assert!(f.runtime.update_registry().mark_prepared_updates_sent(f.key, &updates, false).is_empty());
+            assert!(f.runtime.pending_update_transports(f.key, false).is_empty());
             assert!(response.encoded_len() <= MAX_START_RESPONSE_BYTES);
             assert!(matches!(waiter.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
             let report = probe.report();

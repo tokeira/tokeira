@@ -380,9 +380,9 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
-    // Callback limits are frontend admission policy, read live before a start is
-    // translated into runtime state (`validateWorkflowCompletionCallbacks`,
-    // service/frontend/workflow_handler.go:6300-6350 @ v1.31.0).
+    // The frontend and history share the execution cap. The HSM workflow
+    // limit does not govern start admission (service/frontend/fx.go:906-912
+    // and service/history/configs/config.go:511-512 @ v1.32.0).
     KeySpec {
         key: "frontend.callbackURLMaxLength",
         value_type: ValueType::Int,
@@ -394,15 +394,30 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     KeySpec {
-        key: "system.maxCallbacksPerWorkflow",
+        key: "history.enableSignalWithStartFromWorkflow",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "component.nexusoperations.callback.endpoint.template",
+        value_type: ValueType::Text,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "nexusoperation.callback.endpoint.template",
+        value_type: ValueType::Text,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "callback.maxPerExecution",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
     // Temporal models callback address policy as a namespace-scoped typed
-    // setting. The conformance bridge transports the Go rule slice as JSON;
+    // setting. The conformance bridge transports the ordered rules as JSON;
     // tokeira-edge owns its schema and wildcard semantics.
     KeySpec {
-        key: "component.callbacks.allowedAddresses",
+        key: "callback.allowedAddresses",
         value_type: ValueType::Json,
         disposition: Disposition::Wired,
     },
@@ -771,7 +786,7 @@ mod tests {
 
     const REPORTED_PROBLEMS_KEY: &str =
         "system.numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute";
-    const CALLBACK_ALLOWED_ADDRESSES_KEY: &str = "component.callbacks.allowedAddresses";
+    const CALLBACK_ALLOWED_ADDRESSES_KEY: &str = "callback.allowedAddresses";
     const STANDALONE_ACTIVITIES_KEY: &str = "activity.enableStandalone";
     const AUTH_BOOL_KEYS: &[&str] = &[
         "frontend.enablePrincipalPropagation",
@@ -818,6 +833,22 @@ mod tests {
                 spec.key
             );
         }
+        for (key, value_type) in [
+            ("callback.allowedAddresses", ValueType::Json),
+            ("history.enableSignalWithStartFromWorkflow", ValueType::Bool),
+            (
+                "component.nexusoperations.callback.endpoint.template",
+                ValueType::Text,
+            ),
+            ("nexusoperation.callback.endpoint.template", ValueType::Text),
+            ("callback.maxPerExecution", ValueType::Int),
+        ] {
+            let spec = classification(key).expect("callback override classified");
+            assert_eq!(spec.disposition, Disposition::Wired);
+            assert_eq!(spec.value_type, value_type);
+        }
+        assert!(classification("component.callbacks.allowedAddresses").is_none());
+        assert!(classification("system.maxCallbacksPerWorkflow").is_none());
         let reported = classification(REPORTED_PROBLEMS_KEY).expect("reported-problems classified");
         assert_eq!(reported.disposition, Disposition::Wired);
         assert_eq!(reported.value_type, ValueType::Int);

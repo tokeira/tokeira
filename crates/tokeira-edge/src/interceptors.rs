@@ -99,6 +99,30 @@ pub enum Action {
     /// Update requires namespace write access even with worker commands disabled
     /// (common/api/metadata.go:191 @ v1.32.0).
     UpdateWorkerConfig,
+    /// Starting an operation requires namespace write access
+    /// (common/api/metadata.go:104 @ v1.32.0).
+    StartNexusOperationExecution,
+    /// Describing an operation requires namespace read access
+    /// (common/api/metadata.go:96 @ v1.32.0).
+    DescribeNexusOperationExecution,
+    /// Polling for a result requires namespace read access, unlike polling a task queue
+    /// (common/api/metadata.go:98 @ v1.32.0).
+    PollNexusOperationExecution,
+    /// Listing operations requires namespace read access
+    /// (common/api/metadata.go:100 @ v1.32.0).
+    ListNexusOperationExecutions,
+    /// Counting operations requires namespace read access
+    /// (common/api/metadata.go:92 @ v1.32.0).
+    CountNexusOperationExecutions,
+    /// Requesting cancellation requires namespace write access
+    /// (common/api/metadata.go:102 @ v1.32.0).
+    RequestCancelNexusOperationExecution,
+    /// Terminating an operation requires namespace write access
+    /// (common/api/metadata.go:106 @ v1.32.0).
+    TerminateNexusOperationExecution,
+    /// Deleting an operation requires namespace write access
+    /// (common/api/metadata.go:94 @ v1.32.0).
+    DeleteNexusOperationExecution,
     PollNexusTaskQueue,
     RespondNexusTaskCompleted,
     RespondNexusTaskFailed,
@@ -222,6 +246,14 @@ impl Action {
         Self::CountWorkers,
         Self::FetchWorkerConfig,
         Self::UpdateWorkerConfig,
+        Self::StartNexusOperationExecution,
+        Self::DescribeNexusOperationExecution,
+        Self::PollNexusOperationExecution,
+        Self::ListNexusOperationExecutions,
+        Self::CountNexusOperationExecutions,
+        Self::RequestCancelNexusOperationExecution,
+        Self::TerminateNexusOperationExecution,
+        Self::DeleteNexusOperationExecution,
         Self::PollNexusTaskQueue,
         Self::RespondNexusTaskCompleted,
         Self::RespondNexusTaskFailed,
@@ -339,6 +371,16 @@ impl Action {
             Action::CountWorkers => "count_workers",
             Action::FetchWorkerConfig => "fetch_worker_config",
             Action::UpdateWorkerConfig => "update_worker_config",
+            Action::StartNexusOperationExecution => "start_nexus_operation_execution",
+            Action::DescribeNexusOperationExecution => "describe_nexus_operation_execution",
+            Action::PollNexusOperationExecution => "poll_nexus_operation_execution",
+            Action::ListNexusOperationExecutions => "list_nexus_operation_executions",
+            Action::CountNexusOperationExecutions => "count_nexus_operation_executions",
+            Action::RequestCancelNexusOperationExecution => {
+                "request_cancel_nexus_operation_execution"
+            }
+            Action::TerminateNexusOperationExecution => "terminate_nexus_operation_execution",
+            Action::DeleteNexusOperationExecution => "delete_nexus_operation_execution",
             Action::PollNexusTaskQueue => "poll_nexus_task_queue",
             Action::RespondNexusTaskCompleted => "respond_nexus_task_completed",
             Action::RespondNexusTaskFailed => "respond_nexus_task_failed",
@@ -479,6 +521,14 @@ impl Action {
             Action::CountWorkers => "CountWorkers",
             Action::FetchWorkerConfig => "FetchWorkerConfig",
             Action::UpdateWorkerConfig => "UpdateWorkerConfig",
+            Action::StartNexusOperationExecution => "StartNexusOperationExecution",
+            Action::DescribeNexusOperationExecution => "DescribeNexusOperationExecution",
+            Action::PollNexusOperationExecution => "PollNexusOperationExecution",
+            Action::ListNexusOperationExecutions => "ListNexusOperationExecutions",
+            Action::CountNexusOperationExecutions => "CountNexusOperationExecutions",
+            Action::RequestCancelNexusOperationExecution => "RequestCancelNexusOperationExecution",
+            Action::TerminateNexusOperationExecution => "TerminateNexusOperationExecution",
+            Action::DeleteNexusOperationExecution => "DeleteNexusOperationExecution",
             Action::PollNexusTaskQueue => "PollNexusTaskQueue",
             Action::RespondNexusTaskCompleted => "RespondNexusTaskCompleted",
             Action::RespondNexusTaskFailed => "RespondNexusTaskFailed",
@@ -707,6 +757,30 @@ impl Action {
                 }
                 "UpdateWorkerConfig" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerConfig"
+                }
+                "StartNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/StartNexusOperationExecution"
+                }
+                "DescribeNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeNexusOperationExecution"
+                }
+                "PollNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/PollNexusOperationExecution"
+                }
+                "ListNexusOperationExecutions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListNexusOperationExecutions"
+                }
+                "CountNexusOperationExecutions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CountNexusOperationExecutions"
+                }
+                "RequestCancelNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/RequestCancelNexusOperationExecution"
+                }
+                "TerminateNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/TerminateNexusOperationExecution"
+                }
+                "DeleteNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteNexusOperationExecution"
                 }
                 "PollNexusTaskQueue" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue"
@@ -941,6 +1015,10 @@ impl Action {
             | Action::ListWorkers
             | Action::CountWorkers
             | Action::FetchWorkerConfig
+            | Action::DescribeNexusOperationExecution
+            | Action::PollNexusOperationExecution
+            | Action::ListNexusOperationExecutions
+            | Action::CountNexusOperationExecutions
             | Action::DescribeActivityExecution
             | Action::PollActivityExecution
             | Action::DescribeSchedule
@@ -983,6 +1061,10 @@ impl Action {
             | Action::RecordWorkerHeartbeat
             | Action::ShutdownWorker
             | Action::UpdateWorkerConfig
+            | Action::StartNexusOperationExecution
+            | Action::RequestCancelNexusOperationExecution
+            | Action::TerminateNexusOperationExecution
+            | Action::DeleteNexusOperationExecution
             | Action::PollNexusTaskQueue
             | Action::RespondNexusTaskCompleted
             | Action::RespondNexusTaskFailed
@@ -1079,6 +1161,14 @@ impl Action {
             | Self::CountWorkers
             | Self::FetchWorkerConfig
             | Self::UpdateWorkerConfig
+            | Self::StartNexusOperationExecution
+            | Self::DescribeNexusOperationExecution
+            | Self::PollNexusOperationExecution
+            | Self::ListNexusOperationExecutions
+            | Self::CountNexusOperationExecutions
+            | Self::RequestCancelNexusOperationExecution
+            | Self::TerminateNexusOperationExecution
+            | Self::DeleteNexusOperationExecution
             | Self::RecordActivityTaskHeartbeatById
             | Self::TerminateWorkflowExecution
             | Self::RequestCancelWorkflowExecution
@@ -2340,8 +2430,48 @@ mod tests {
         );
     }
 
-    /// `common/api/metadata.go:126,133-140,148-149,167-179,189-191 @ v1.32.0`.
-    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 27] = [
+    /// `common/api/metadata.go:92-106,126,133-140,148-149,167-179,189-191 @ v1.32.0`.
+    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 35] = [
+        (
+            Action::StartNexusOperationExecution,
+            "StartNexusOperationExecution",
+            Access::Write,
+        ),
+        (
+            Action::DescribeNexusOperationExecution,
+            "DescribeNexusOperationExecution",
+            Access::ReadOnly,
+        ),
+        (
+            Action::PollNexusOperationExecution,
+            "PollNexusOperationExecution",
+            Access::ReadOnly,
+        ),
+        (
+            Action::ListNexusOperationExecutions,
+            "ListNexusOperationExecutions",
+            Access::ReadOnly,
+        ),
+        (
+            Action::CountNexusOperationExecutions,
+            "CountNexusOperationExecutions",
+            Access::ReadOnly,
+        ),
+        (
+            Action::RequestCancelNexusOperationExecution,
+            "RequestCancelNexusOperationExecution",
+            Access::Write,
+        ),
+        (
+            Action::TerminateNexusOperationExecution,
+            "TerminateNexusOperationExecution",
+            Access::Write,
+        ),
+        (
+            Action::DeleteNexusOperationExecution,
+            "DeleteNexusOperationExecution",
+            Access::Write,
+        ),
         (
             Action::FetchWorkerConfig,
             "FetchWorkerConfig",

@@ -704,4 +704,14 @@ enum Kind {
         accepted_event_id: i64,
         outcome: UpdateEventOutcome,
     },
+    WorkflowUpdateCallbacksAttached {
+        workflow_update_options: Vec<tokeira_kernel::WorkflowUpdateOptionsUpdate>,
+    },
+    // Only TKH3 can carry the handler's cancellation failure.
+    #[serde(skip)]
+    NexusOperationCanceledWithFailure {
+        operation_id: String,
+        scheduled_event_id: i64,
+        failure: Payload,
+    },
 }

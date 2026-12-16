@@ -1,0 +1,5 @@
+kind: changed
+body: During rolling upgrades, system Nexus calls retry with backoff until timeout or, with no timeout, until the node that owns the target workflow is upgraded.
+time: 2026-12-14T19:38:00+00:00
+custom:
+    Slice: ef70f465-1c64-4dab-b3ab-05d956788028

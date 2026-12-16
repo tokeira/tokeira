@@ -1094,7 +1094,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: NEXUS_OPERATION_EXECUTION_RPCS,
-        notes: "These eight RPCs exist only in vendored API v1.62.11 and are absent from the v1.31.0 server's API v1.62.8.",
+        notes: "These eight RPCs are outside the v1.31.0 claim. After namespace validation they return UNIMPLEMENTED with the stock v1.32.0 refusal ‘Standalone Nexus operation is disabled’ (.kiro/specs/v132-nexus/).",
         evidence: MATRIX_AUDIT_EVIDENCE,
     },
     FeatureEntry {

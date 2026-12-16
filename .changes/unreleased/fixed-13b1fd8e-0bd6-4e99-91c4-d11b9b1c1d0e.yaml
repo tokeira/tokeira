@@ -1,0 +1,5 @@
+kind: fixed
+body: Standalone Nexus operation RPCs authorize the caller before checking the namespace and returning Temporal's disabled-operation error.
+time: 2026-12-14T13:22:45+00:00
+custom:
+    Slice: 13b1fd8e-0bd6-4e99-91c4-d11b9b1c1d0e

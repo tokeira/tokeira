@@ -1,36 +1,12 @@
-//! Inbound `/nexus/callback` completion handler (Wave 5).
-//!
-//! Receives an async Nexus operation's eventual outcome — `POST`ed by the handler side
-//! to the callback URL the caller minted at schedule time — and resolves the originator
-//! (caller) workflow's pending operation. This is the inbound half of the loopback the
-//! firing client (Wave 4, `tokeira-runtime`) drives: in single-cluster operation the
-//! firing `POST` lands right back here.
-//!
-//! Mirrors `completionHTTPHandler.ServeHTTP` + `nexusoperations.CompletionHandler`
-//! (`common/nexus/nexusrpc/completion.go`, `components/nexusoperations/completion.go @
-//! v1.31.0`):
-//!
-//! - the `nexus-operation-state` header selects the resolution shape (succeeded / failed /
-//!   canceled); any other value is a bad request;
-//! - the `Nexus-Operation-Token` header is retained so a completion that arrives before
-//!   the async-start response atomically records Started before the terminal event;
-//! - `failed`/`canceled` require `Content-Type: application/json` and a decodable failure
-//!   body, matching the server's `isMediaTypeJSON` + `json.Unmarshal` guards;
-//! - a missing / undecodable / wrong-version callback token is a bad request
-//!   (`DecodeCallbackToken` → `InvalidArgument`);
-//! - an already-resolved or absent operation resolves to "not found" (v1.31.0 maps the
-//!   `hsm.ErrInvalidTransition` from a closed operation to `serviceerror.NewNotFound`,
-//!   completion.go:198-200) — idempotent, no second terminal event.
-//!
-//! The handler is deliberately transport-agnostic: it takes already-extracted header
-//! values and the raw body, so it is unit-testable without an HTTP server and the
-//! `tokeirad` hyper listener (Wave 5.3) only has to extract headers and map the
-//! [`CallbackResponse`] status onto the wire.
+//! Shared completion admission for the local listener and the namespaced
+//! frontend route. A valid callback can win the race with the start reply.
+//! Its token, links and start time then supply the missing start in the
+//! same transition as the terminal event
+//! (components/nexusoperations/completion.go:138-163,211-223 @ v1.32.0).
 
 use tokeira_kernel::{NexusCompletionOutcome, NexusResolution};
 use tokeira_runtime::{
-    NexusCompletionFailureBody, NexusCompletionToken, NexusContentHeaders, body_to_payloads,
-    parse_media_type,
+    NexusCompletionToken, NexusContentHeaders, body_to_payloads, parse_media_type,
 };
 
 use crate::workflow_service::WorkflowRuntimeApi;
@@ -92,6 +68,39 @@ pub async fn handle_nexus_callback(
     content_headers: &NexusContentHeaders,
     body: &[u8],
 ) -> CallbackResponse {
+    handle_nexus_callback_with_start(
+        runtime,
+        callback_token_header,
+        operation_token_header,
+        operation_state_header,
+        content_headers,
+        body,
+        CallbackStart::default(),
+    )
+    .await
+}
+
+/// The operation handler can supply the missing start's event metadata on
+/// any terminal outcome (components/nexusoperations/completion.go:138-163 @ v1.32.0).
+#[derive(Debug, Default)]
+pub struct CallbackStart {
+    /// Links returned by the backing workflow or activity.
+    pub links: Vec<tokeira_kernel::Link>,
+    /// The handler's reported start time, if available.
+    pub time: Option<time::OffsetDateTime>,
+}
+
+/// Resolve an early completion with its start metadata under the same
+/// operation fence as a completion following an accepted start.
+pub async fn handle_nexus_callback_with_start(
+    runtime: &dyn WorkflowRuntimeApi,
+    callback_token_header: Option<&str>,
+    operation_token_header: Option<&str>,
+    operation_state_header: Option<&str>,
+    content_headers: &NexusContentHeaders,
+    body: &[u8],
+    start: CallbackStart,
+) -> CallbackResponse {
     // Decode and version-check the callback token. A missing, malformed, or
     // wrong-version token is a bad request (`DecodeCallbackToken` → `InvalidArgument`).
     let Some(token_str) = callback_token_header
@@ -106,13 +115,42 @@ pub async fn handle_nexus_callback(
             return CallbackResponse::bad_request(format!("invalid callback token: {error}"));
         }
     };
-    // The operation token may be empty for old senders, but it must still travel with
-    // the callback: if completion wins the race with the async-start response, v1.31.0
-    // uses this value to fabricate the Started event before the terminal event.
-    let operation_token = operation_token_header
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
+    if let Some(message) = operation_token_error(operation_token_header) {
+        return CallbackResponse::bad_request(message);
+    }
+    resolve_callback(
+        runtime,
+        token,
+        operation_token_header,
+        operation_state_header,
+        content_headers,
+        body,
+        start,
+    )
+    .await
+}
+
+// The callback and the start response share the namespace's byte limit
+// (components/nexusoperations/config.go:61-66 @ v1.32.0).
+pub(crate) fn operation_token_error(header: Option<&str>) -> Option<String> {
+    let len = header.unwrap_or_default().len();
+    let limit = crate::workflow_service::MAX_NEXUS_OPERATION_TOKEN_LENGTH;
+    (len > limit).then(|| format!("operation token length exceeds allowed limit ({len}/{limit})"))
+}
+
+pub(crate) async fn resolve_callback(
+    runtime: &dyn WorkflowRuntimeApi,
+    token: NexusCompletionToken,
+    operation_token_header: Option<&str>,
+    operation_state_header: Option<&str>,
+    content_headers: &NexusContentHeaders,
+    body: &[u8],
+    start: CallbackStart,
+) -> CallbackResponse {
+    if token.request_id.is_empty() || token.request_id != token.operation_id {
+        return CallbackResponse::not_found();
+    }
+    let operation_token = operation_token_header.unwrap_or_default().to_owned();
 
     // The operation state selects the resolution shape; it is mandatory.
     let Some(state) = operation_state_header
@@ -125,49 +163,22 @@ pub async fn handle_nexus_callback(
     let outcome = match state {
         "succeeded" => NexusCompletionOutcome::Succeeded {
             result: body_to_payloads(body, content_headers),
-            // Nexus-Link parsing is deferred to `nexus-multi-cluster` (design "Out of
-            // Scope"); a single-cluster loopback carries no inbound links.
-            links: Vec::new(),
         },
         "failed" | "canceled" => {
-            // v1.31.0 requires JSON content-type and a decodable failure for both states
-            // (completion.go:257-268). We validate identically; `canceled` discards the
-            // decoded failure (`NexusResolution::Canceled` carries none) but a malformed
-            // body is still a bad request, matching the server's strictness.
+            // Both states require a decodable JSON failure, even when the
+            // cancellation carries no result (common/nexus/nexusrpc/completion.go:257-276 @ v1.32.0).
             if !content_type_is_json(content_headers) {
                 return CallbackResponse::bad_request(format!(
                     "{state} completion requires Content-Type: application/json"
                 ));
             }
-            let failure_body = match NexusCompletionFailureBody::decode(body) {
-                Ok(failure_body) => failure_body,
-                Err(error) => {
-                    return CallbackResponse::bad_request(format!(
-                        "invalid completion failure body: {error}"
-                    ));
-                }
+            let Ok(failure) = tokeira_runtime::admit_nexus_completion_failure(body) else {
+                return CallbackResponse::bad_request("failed to decode Failure from request body");
             };
             if state == "failed" {
-                // Wrap the handler's failure (the cause) in a NexusOperationFailureInfo so
-                // the caller decodes a NexusOperationError, exactly as the worker
-                // handler-error and External start paths do — storing it raw would surface
-                // only the inner ApplicationError/Terminated/Timeout. The operation target
-                // rides on the (opaque, version-checked) completion token, so no run load is
-                // needed here. v1.31.0 createNexusOperationFailure.
-                let cause =
-                    tokeira_proto::conversions::common::payload_to_failure(&failure_body.failure);
-                NexusCompletionOutcome::Failed {
-                    failure: crate::translate::nexus::wrap_completion_failure(
-                        cause,
-                        token.endpoint.clone(),
-                        token.service.clone(),
-                        token.operation.clone(),
-                        token.scheduled_event_id,
-                        operation_token.clone(),
-                    ),
-                }
+                NexusCompletionOutcome::Failed { failure }
             } else {
-                NexusCompletionOutcome::Canceled
+                NexusCompletionOutcome::Canceled { failure }
             }
         }
         other => {
@@ -177,6 +188,10 @@ pub async fn handle_nexus_callback(
         }
     };
     let resolution = NexusResolution::CompletionReceived {
+        namespace_id: token.namespace_id,
+        workflow_id: token.workflow_id,
+        start_links: start.links,
+        start_time: start.time,
         operation_token,
         outcome,
     };
@@ -197,6 +212,12 @@ pub async fn handle_nexus_callback(
         // already resolved. Idempotent — report not-found and record no second event,
         // matching v1.31.0's `serviceerror.NewNotFound` for `ErrInvalidTransition`.
         Ok(false) => CallbackResponse::not_found(),
+        // A malformed cause is visible only after history matches a live
+        // operation (service/frontend/nexus_completion_http_handler.go:236-249
+        // and common/nexus/failure.go:338-348 @ v1.32.0).
+        Err(error) if error.is::<tokeira_runtime::InvalidNexusCompletion>() => {
+            CallbackResponse::bad_request("bad request")
+        }
         // A transient internal failure (lane submit / load); the firing client retries.
         Err(_) => CallbackResponse::internal(),
     }

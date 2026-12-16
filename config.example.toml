@@ -85,6 +85,7 @@
 # @field policy.http_api.additional_forwarded_headers | configured parity | default=[] | Additional exact or trailing-star header rules forwarded to gRPC.
 # @field policy.http_api.allowed_hosts | stock parity | default=["*"] | Case-sensitive host patterns admitted by the HTTP/JSON gateway.
 # @field policy.namespace_creation | configured parity | default="open" | Choose open or controlled namespace creation.
+# @field policy.nexus_completion.callback_url_template | configured parity | default=<unset> | Set a frontend URL reachable by external Nexus handlers, such as https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback. Only {{.NamespaceName}} and {{.NamespaceID}} expand. Without it, even synchronous external operations cannot start.
 # @field policy.nexus_completion.http_addr | Tokeira native | default="127.0.0.1:7253" | Inbound Nexus completion-callback listener.
 # @field policy.nexus_completion.retry_backoff_coefficient | stock parity | default=2.0 | Asynchronous Nexus completion retry multiplier.
 # @field policy.nexus_completion.retry_initial_interval_ms | stock parity | default=1000 | Initial asynchronous Nexus completion retry interval.

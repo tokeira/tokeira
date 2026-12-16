@@ -6538,6 +6538,7 @@ mod tests {
                         == crate::WorkerComputeQueueCounters {
                             adds: 1,
                             dispatches: 1,
+                            removals: 0,
                         }
                 });
                 prop_assert!(all_counted_once);

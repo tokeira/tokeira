@@ -241,6 +241,11 @@ pub struct WorkflowState {
     /// section. A state stored before the set existed reads it as empty.
     #[serde(skip)]
     pub history_admitted_updates: BTreeSet<String>,
+    /// Requests in arrival order per sent update. PendingUpdate exists only
+    /// after acceptance, when these have already entered history. The storage
+    /// extension keeps them out of the positional state layout.
+    #[serde(skip)]
+    pub held_update_callbacks: BTreeMap<String, Vec<crate::WorkflowUpdateOptionsUpdate>>,
     /// The id of each update that has completed in this run: the updates whose
     /// WorkflowExecutionUpdateCompleted event, in either form, is in its
     /// history. v1.31.0's mutable state keeps every completed update's record,
@@ -301,8 +306,9 @@ pub struct WorkflowState {
     /// the `WorkflowExecutionOptionsUpdated` event it authored; and an update's
     /// request id maps to the `WorkflowExecutionUpdateAdmitted` or
     /// `WorkflowExecutionUpdateAccepted` event that carries the update's
-    /// request (`mutable_state_impl.go:5640-5643, 5717-5721 @ v1.32.0`). A
-    /// start that reuses any of these ids is answered from the run instead of
+    /// request. A repeat caller's id belongs to its options event
+    /// (`service/history/workflow/mutable_state_impl.go:5640-5643,5717-5721,5912-5917 @ v1.32.0`).
+    /// A start that reuses any of these ids is answered from the run instead of
     /// starting another. Surfaced through `DescribeWorkflowExecution`'s
     /// `WorkflowExtendedInfo.request_id_infos`.
     ///
@@ -1287,10 +1293,46 @@ pub enum NexusOperationCancellationState {
     Failed,
 }
 
+mod nexus_extension {
+    //! A standalone JSON round trip has no state extension. Postcard stores
+    //! a zero-byte unit in the frozen layout and restores the actual value
+    //! from the required versioned extension.
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer, T: Serialize>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            value.serialize(serializer)
+        } else {
+            serializer.serialize_unit()
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        if deserializer.is_human_readable() {
+            T::deserialize(deserializer)
+        } else {
+            <()>::deserialize(deserializer).map(|()| T::default())
+        }
+    }
+}
+
 /// Tracks a Nexus operation that has been scheduled but not
 /// yet reached a terminal state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PendingNexusOperation {
+    /// Suppress the current invocation after repeated conversion errors.
+    /// Start and cancellation are eligible in disjoint phases, so they
+    /// share this flag. Neither stop changes Describe or the operation timers
+    /// (service/history/api/describeworkflow/api.go:748-767 and
+    /// components/nexusoperations/tasks.go:50-63 @ v1.32.0).
+    #[serde(default, with = "nexus_extension")]
+    pub delivery_stopped: bool,
     /// Operation identifier.
     pub operation_id: String,
     /// Event ID of the `NexusOperationScheduled` event.
@@ -1303,12 +1345,11 @@ pub struct PendingNexusOperation {
     pub operation: String,
     /// Maximum time from schedule to completion.
     pub schedule_to_close_timeout: Option<Duration>,
-    /// Caller's tolerance for the handler to start the operation; only applies
-    /// while `started` is false. v1.31.0 wire field 16 on
-    /// `PendingNexusOperationInfo`.
+    /// Bounds waiting for a start while the operation is scheduled
+    /// (components/nexusoperations/statemachine.go:150-154 @ v1.32.0).
     pub schedule_to_start_timeout: Option<Duration>,
-    /// Caller's tolerance for an async operation to complete after starting;
-    /// only applies once `started`. v1.31.0 wire field 17.
+    /// Async acceptance anchors this deadline
+    /// (components/nexusoperations/statemachine.go:161-169 @ v1.32.0).
     pub start_to_close_timeout: Option<Duration>,
     /// When the operation was scheduled.
     pub scheduled_at: OffsetDateTime,
@@ -1319,19 +1360,17 @@ pub struct PendingNexusOperation {
     /// authority the timeout scanner reads to fire start-to-close even across a
     /// shard takeover (the derived tracking index is rebuilt from this state).
     pub started_at: Option<OffsetDateTime>,
-    /// Failed invocation attempts so far (0 until the first failure). Bumped by a
-    /// retryable `NexusResolution::AttemptFailed`; the runtime reads it to compute
-    /// the next backoff. Mirrors v1.31.0 `recordAttempt`
-    /// (`components/nexusoperations/statemachine.go:91-94`). Derived backoff state,
-    /// not replayed from history (no `EventAttemptFailed` event exists).
+    /// Completed starts, including the attempt that accepted an async operation.
+    /// Retry failures have no history event, so only hot state knows the full count.
     #[serde(default)]
     pub attempt: u32,
-    /// Failure of the most recent failed-but-retryable attempt — the handler's own
-    /// failure (NexusHandlerFailureInfo + cause), *not* the NexusOperationFailureInfo
-    /// wrapper used for the terminal `NexusOperationFailed` event. Surfaced on
-    /// `DescribeWorkflowExecution.PendingNexusOperations[].LastAttemptFailure`. `None`
-    /// while no attempt has failed and **cleared on re-dispatch** so Describe shows
-    /// nothing while an attempt is in flight (v1.31.0 `recordAttempt`).
+    /// Completion of the latest start attempt, retained across redispatch.
+    #[serde(default, with = "nexus_extension")]
+    pub last_attempt_complete_time: Option<OffsetDateTime>,
+    /// Describe pairs the direct failure with its completion time even while
+    /// the next start is in flight. A new failed attempt replaces it and
+    /// async acceptance clears it (components/nexusoperations/statemachine.go:91-95,259-288,364-368
+    /// and service/history/api/describeworkflow/api.go:759-765 @ v1.32.0).
     #[serde(default)]
     pub last_attempt_failure: Option<Payload>,
     /// When a backing-off operation is next eligible for re-dispatch. `Some` iff the
@@ -1341,11 +1380,9 @@ pub struct PendingNexusOperation {
     /// `now >= next_attempt_at`; the schedule-to-close timeout scanner dominates.
     #[serde(default)]
     pub next_attempt_at: Option<OffsetDateTime>,
-    /// Handler-issued async operation token (from the `NexusOperationStarted`
-    /// response), retained so cancel/get re-send it verbatim. v1.31.0 keeps this in
-    /// the NexusOperation mutable-state data (not only on the event); tokeira must
-    /// too, because the runtime cancel path works off this projection, which carries
-    /// no history. Empty until the operation transitions to async-started.
+    /// The cancellation path reads this projection without history, so it
+    /// needs the handler's token here once an async start is accepted
+    /// (components/nexusoperations/statemachine.go:364-376 @ v1.32.0).
     #[serde(default)]
     pub operation_token: String,
     /// The StartOperation input, retained so a backing-off operation can be
@@ -1764,6 +1801,7 @@ pub(crate) mod tests {
             pending_updates: BTreeMap::new(),
             admitted_updates: HashSet::new(),
             history_admitted_updates: BTreeSet::new(),
+            held_update_callbacks: Default::default(),
             completed_updates: BTreeSet::new(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),

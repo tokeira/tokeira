@@ -54,6 +54,7 @@ fn reference(seed: u128, phase: u8) -> OutboundDeliveryReference {
                 0 | 1 => OperationKind::ChildStart,
                 2 => OperationKind::ChildRelease,
                 3 => OperationKind::ExternalSignal,
+                7 => OperationKind::NexusStart,
                 _ => OperationKind::ExternalCancel,
             },
             initiating_event: 4,
@@ -99,6 +100,9 @@ fn reference(seed: u128, phase: u8) -> OutboundDeliveryReference {
             2 => DeliveryPhase::ChildRelease,
             3 | 4 => DeliveryPhase::External,
             5 => DeliveryPhase::ParentClose,
+            7 => DeliveryPhase::SystemNexus {
+                call_id: Uuid::from_u128(11),
+            },
             _ => DeliveryPhase::ChildResult,
         },
     }
@@ -151,7 +155,7 @@ proptest! {
 
     // Feature: outbound-dispatch-recovery, Property 18: Remote delivery grants no extra authority.
     #[test]
-    fn references_round_trip_and_reject_unknown_authority(seed in any::<u128>(), phase in 0u8..7, mutation in 0u8..7) {
+    fn references_round_trip_and_reject_unknown_authority(seed in any::<u128>(), phase in 0u8..8, mutation in 0u8..7) {
         let reference = reference(seed, phase);
         let mut encoded = encode_reference(&reference).unwrap();
         prop_assert_eq!(decode_reference(encoded.clone()).unwrap(), reference.clone());
@@ -176,5 +180,222 @@ proptest! {
         let mut response = encode_outcome(OutboundDeliveryOutcome::Retryable);
         response.outcome = 99;
         prop_assert!(decode_outcome(response, &reference).is_err());
+    }
+}
+
+#[test]
+fn system_nexus_distinguishes_unknown_phase_transport_and_service_refusals() {
+    let reference = reference(12, 7);
+    let mut unknown = encode_reference(&reference).unwrap();
+    assert_eq!(unknown.phase, 7);
+    unknown.phase = 99;
+    let status = decode_reference(unknown).unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status.message(), "malformed outbound reference");
+    assert_eq!(
+        peer_refusal(status, reference.phase).unwrap(),
+        OutboundDeliveryOutcome::Retryable
+    );
+    assert!(peer_refusal(invalid(), DeliveryPhase::External).is_err());
+    for message in [
+        "malformed outbound reference ",
+        "different refusal",
+        &"a".repeat(5_000),
+    ] {
+        let error = peer_refusal(Status::invalid_argument(message), reference.phase).unwrap_err();
+        let status = error.downcast::<Status>().unwrap();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message().len(), message.len().min(4_000));
+    }
+    assert!(
+        peer_refusal(
+            Status::internal("malformed outbound reference"),
+            reference.phase
+        )
+        .is_err()
+    );
+    for outcome in [
+        OutboundDeliveryOutcome::DuplicateVerified {
+            run_id: RunId::new(),
+            seq: TransitionSeq(5),
+        },
+        OutboundDeliveryOutcome::SystemFailure(SystemNexusFailure {
+            system_resource_exhausted: true,
+            code: tonic::Code::ResourceExhausted,
+            message: "ResourceExhausted: overload".into(),
+        }),
+        OutboundDeliveryOutcome::SystemFailure(SystemNexusFailure {
+            system_resource_exhausted: false,
+            code: tonic::Code::Unavailable,
+            message: "Unavailable: unavailable".into(),
+        }),
+        OutboundDeliveryOutcome::SystemFailure(SystemNexusFailure {
+            system_resource_exhausted: false,
+            code: tonic::Code::InvalidArgument,
+            message: "InvalidArgument: malformed outbound reference".into(),
+        }),
+    ] {
+        let response = encode_outcome(outcome.clone());
+        assert_eq!(
+            decode_outcome(response.clone(), &reference).unwrap(),
+            outcome
+        );
+        assert!(decode_outcome(response, &self::reference(12, 3)).is_err());
+    }
+}
+
+#[test]
+fn system_nexus_rejects_bad_known_references_distinctly() {
+    let mut external = encode_reference(&reference(12, 3)).unwrap();
+    external.system_call_id = Some(Uuid::from_u128(11).as_bytes().to_vec());
+    assert_eq!(
+        decode_reference(external).unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    for mutation in 0..9 {
+        let mut encoded = encode_reference(&reference(12, 7)).unwrap();
+        let Some(Reference::Operation(operation)) = encoded.reference.as_mut() else {
+            panic!()
+        };
+        match mutation {
+            0 => encoded.source_run_key = vec![0; 16],
+            1 => encoded.destination_run_key = vec![0; 16],
+            2 => operation.requested_event_id = 1,
+            3 => operation.kind = 3,
+            4 => encoded.reference = encode_reference(&reference(12, 6)).unwrap().reference,
+            5 => encoded.expected_current_run_key = Some(Uuid::from_u128(9).as_bytes().to_vec()),
+            6 => encoded.system_call_id = None,
+            7 => encoded.system_call_id = Some(vec![0; 16]),
+            _ => encoded.source_epoch = 0,
+        }
+        let status = decode_reference(encoded).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "invalid system Nexus delivery reference");
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) mod channel {
+    use super::*;
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
+    use tokeira_types::{
+        BundleOwner, IncarnationId, NodeEndpoint, PlacementConfig, RoutingSnapshot,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tonic::transport::Server;
+
+    struct ClientIo(DuplexStream);
+
+    impl hyper::rt::Read for ClientIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut bytes = [0; MAX_REFERENCE_BYTES];
+            let len = bytes.len().min(buf.remaining());
+            let mut read = ReadBuf::new(&mut bytes[..len]);
+            ready!(Pin::new(&mut self.0).poll_read(cx, &mut read))?;
+            buf.put_slice(read.filled());
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for ClientIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Refusal {
+        Legacy,
+        Intermediary,
+    }
+
+    #[tonic::async_trait]
+    impl wire::outbound_delivery_server::OutboundDelivery for Refusal {
+        async fn deliver(
+            &self,
+            request: Request<wire::OutboundDeliveryRequest>,
+        ) -> Result<Response<wire::OutboundDeliveryResponse>, Status> {
+            assert_eq!(request.get_ref().phase, 7);
+            match self {
+                Self::Legacy => Err(Status::invalid_argument("malformed outbound reference")),
+                Self::Intermediary => Err(Status::invalid_argument("invalid request at proxy")),
+            }
+        }
+    }
+
+    pub(crate) fn system_peer(
+        runtime: Arc<TokeiraRuntime<tokeira_storage::InMemoryStore>>,
+        refusal: Option<Refusal>,
+    ) -> RemoteOutboundDelivery {
+        let placement = PlacementConfig {
+            shard_count: 8,
+            bundle_count: 8,
+            partition_count: 8,
+            hash_version: 1,
+        };
+        let cache = Arc::new(RoutingCache::new(placement));
+        let node = IncarnationId(Uuid::from_u128(9));
+        let mut snapshot = RoutingSnapshot::new(placement);
+        for id in 0..placement.bundle_count {
+            snapshot.execution_bundle_owners.insert(
+                ShardId(id),
+                BundleOwner {
+                    node_id: node,
+                    epoch: ShardEpoch(1),
+                },
+            );
+        }
+        snapshot.node_endpoints.insert(
+            node,
+            NodeEndpoint {
+                host: "destination.invalid".into(),
+                port: 7233,
+            },
+        );
+        cache.replace_snapshot(snapshot);
+        let peer = endpoint();
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let incoming = UnboundedReceiverStream::new(receive);
+        let mut builder = Server::builder();
+        let server = match refusal {
+            Some(refusal) => builder.add_service(OfferGate::new(
+                wire::outbound_delivery_server::OutboundDeliveryServer::new(refusal),
+                Some(peer.clone()),
+            )),
+            None => builder
+                .add_service(OutboundDeliveryGrpc::new(runtime, Some(peer.clone())).into_service()),
+        };
+        tokio::spawn(server.serve_with_incoming(incoming));
+        RemoteOutboundDelivery::new(cache, peer).with_peer_connector(Arc::new(move |endpoint| {
+            assert_eq!(
+                endpoint.uri().authority().unwrap().as_str(),
+                "destination.invalid:7233"
+            );
+            let send = send.clone();
+            endpoint.connect_with_connector_lazy(tower::service_fn(move |_| {
+                let (client, server) = tokio::io::duplex(MAX_REFERENCE_BYTES);
+                send.send(Ok::<_, io::Error>(server)).unwrap();
+                std::future::ready(Ok::<_, io::Error>(ClientIo(client)))
+            }))
+        }))
     }
 }

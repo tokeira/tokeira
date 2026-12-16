@@ -58,6 +58,7 @@ async fn mirrored_calendars_fail_matching_times_after_create_and_update() {
         read_bool: |_| None,
         read_f64: |_| None,
         read_duration: |_| None,
+        read_text: |key| overrides().get_str(key),
         read_scope_generation: || overrides().scope_generation(),
     });
     let key = "scheduler.specMaxIterations";

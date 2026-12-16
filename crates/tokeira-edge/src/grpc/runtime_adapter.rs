@@ -156,6 +156,16 @@ where
             .await
     }
 
+    async fn signal_with_start_for_system(
+        &self,
+        req: tokeira_kernel::SignalWithStartRequest,
+        delivery: tokeira_runtime::SystemNexusDelivery,
+    ) -> Result<SignalWithStartResult> {
+        self.runtime
+            .signal_with_start_for_system(req, delivery)
+            .await
+    }
+
     async fn signal_workflow(
         &self,
         run_key: tokeira_types::RunKey,
@@ -840,6 +850,13 @@ where
         self.runtime
             .poll_workflow_update(execution, update_id, wait_policy, timeout)
             .await
+    }
+
+    async fn started_update_transports(
+        &self,
+        token: &tokeira_types::WorkflowTaskToken,
+    ) -> Result<Vec<AdmittedUpdateRequest>> {
+        Ok(self.runtime.update_registry().take_task_updates(token))
     }
 
     async fn pending_update_transports(

@@ -1,7 +1,11 @@
 //! Discovery properties drive the actual bounded worker against committed rows.
 
 use super::*;
-use crate::test_clock::TestClock;
+use crate::{
+    nexus::{STOP_ERROR_BYTES, STOP_ERROR_MARKER},
+    runtime::repair_tests::{OutboundRead, Repo},
+    test_clock::TestClock,
+};
 use proptest::prelude::*;
 use std::{
     future::{Future, poll_fn},
@@ -193,8 +197,10 @@ proptest! {
         let mut reads = 0;
         for budget in rounds.iter().cycle() {
             discovery.refresh(&owner, operation_kinds);
-            for _ in 0..(*budget).min(count) {
+            let mut visited = BTreeSet::new();
+            for _ in 0..(*budget).min(discovery.visit_budget()) {
                 let stream = discovery.next().unwrap();
+                prop_assert!(visited.insert(stream), "a stream was visited twice in a pass");
                 let index = ordered.binary_search(&stream).unwrap();
                 let home = index / kinds;
                 let kind = index % kinds;
@@ -351,29 +357,33 @@ async fn admission_is_bounded_and_shutdown_drops_blocked_attempts() {
     assert_eq!(executor.active.load(Ordering::SeqCst), 0);
 }
 
+fn start_on_home(home: ShardId, homes: u32, now: OffsetDateTime) -> Transition {
+    let mut start = crate::runtime::tests::sample_start_request(None, None);
+    start.now = now;
+    start.request.received_at = start.now;
+    start.workflow_id = (0..10_000)
+        .map(|n| WorkflowId(format!("home-{n}")))
+        .find(|id| {
+            tokeira_types::execution_home_bundle(
+                start.namespace_id.0.as_bytes(),
+                id.0.as_bytes(),
+                homes,
+            ) == home
+        })
+        .unwrap();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    BasicKernel
+        .apply(LoadedRun::Absent, Command::Start(start))
+        .unwrap()
+}
+
 #[tokio::test(start_paused = true)]
 async fn blocked_home_cannot_take_another_homes_admission() {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let repo = Arc::new(InMemoryStore::with_shard_count(2).with_clock(clock.clone()));
     let mut ownership = ShardOwner::new(2);
     for home in [ShardId(0), ShardId(1)] {
-        let mut start = crate::runtime::tests::sample_start_request(None, None);
-        start.now = clock.now();
-        start.request.received_at = start.now;
-        start.workflow_id = (0..10_000)
-            .map(|n| WorkflowId(format!("home-{n}")))
-            .find(|id| {
-                tokeira_types::execution_home_bundle(
-                    start.namespace_id.0.as_bytes(),
-                    id.0.as_bytes(),
-                    2,
-                ) == home
-            })
-            .unwrap();
-        start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
-        let mut transition = BasicKernel
-            .apply(LoadedRun::Absent, Command::Start(start))
-            .unwrap();
+        let mut transition = start_on_home(home, 2, clock.now());
         for event in 100..200 {
             insert(&mut transition.next_state, event);
         }
@@ -502,7 +512,8 @@ async fn many_homes_discover_new_row_within_one_cycle() {
     ));
 
     // N + K - 2 = 262 other reads can intervene. Include the delivery read
-    // and round up at 16 reads per tick: 17 ticks, even across an offset wrap.
+    // and allow 16 visits per discovery pass (tick or wake). This executor
+    // only runs on ticks, even across an offset wrap.
     let deadline_rounds = (256u32 + 8 - 2 + 1).div_ceil(16);
     let delivered =
         tokio::time::timeout(TICK * deadline_rounds, executor.delivered.notified()).await;
@@ -599,7 +610,7 @@ async fn backlogged_first_kind_cannot_starve_another_kind() {
     ));
     // Home zero is visited in rounds 1, 9, 17 and 25. Stop after that fourth
     // visit, before round 33 could give a broken walk a fifth opportunity.
-    let cycle_rounds = (HOMES * KINDS).div_ceil(u32::try_from(PAGES_PER_TICK).unwrap());
+    let cycle_rounds = (HOMES * KINDS).div_ceil(u32::try_from(VISITS_PER_PASS).unwrap());
     let delivered = tokio::time::timeout(
         TICK * ((KINDS - 1) * cycle_rounds + 1),
         executor.delivered.notified(),
@@ -642,6 +653,7 @@ impl Executor for DeadlineExecutor {
 
 fn deadline_operation(due: OffsetDateTime) -> tokeira_kernel::PendingNexusOperation {
     tokeira_kernel::PendingNexusOperation {
+        delivery_stopped: false,
         operation_id: "retry".into(),
         scheduled_event_id: 100,
         endpoint: "endpoint".into(),
@@ -654,12 +666,1297 @@ fn deadline_operation(due: OffsetDateTime) -> tokeira_kernel::PendingNexusOperat
         started: false,
         started_at: None,
         attempt: 1,
+        last_attempt_complete_time: None,
         last_attempt_failure: None,
         next_attempt_at: Some(due),
         operation_token: String::new(),
         input: Default::default(),
         cancellation: None,
     }
+}
+
+async fn commit_starts(
+    repo: &Repo,
+    home: ShardId,
+    homes: u32,
+    now: OffsetDateTime,
+    due: usize,
+    future: usize,
+) -> RunKey {
+    let mut start = start_on_home(home, homes, now);
+    for event in 0..due + future {
+        let mut op = deadline_operation(if event < due {
+            now
+        } else {
+            now + time::Duration::hours(1)
+        });
+        op.scheduled_event_id += event as i64;
+        op.operation_id = event.to_string();
+        start
+            .next_state
+            .pending_nexus_operations
+            .insert(op.operation_id.clone(), op);
+    }
+    let run = start.next_state.run_key;
+    assert!(matches!(
+        repo.commit_transition(run, start, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+        CommitResult::Applied { .. }
+    ));
+    run
+}
+
+fn take_limits(repo: &Repo, kind: OperationKind) -> Vec<usize> {
+    std::mem::take(&mut *repo.outbound_reads.lock().unwrap())
+        .into_iter()
+        .filter_map(|read| match read {
+            OutboundRead::Operation {
+                kind: observed,
+                limit,
+                ..
+            } if kind == observed => Some(limit),
+            _ => None,
+        })
+        .collect()
+}
+
+struct HoldStarts(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl Executor for HoldStarts {
+    fn wakeup(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.0.clone())
+    }
+    fn operation_kinds(&self) -> &'static [OperationKind] {
+        &[OperationKind::NexusStart]
+    }
+    fn accepts_intent(&self, _: IntentKind) -> bool {
+        false
+    }
+    async fn deliver(&self, _: Work, _: Attempt) -> Result<()> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn alternating_ticks_and_wakes_share_unspent_follow_on_reads() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::with_shard_count(16).with_clock(clock.clone()),
+    ));
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(ManyHomesExecutor::default()),
+        Arc::new(RwLock::new(ShardOwner::new(16))),
+        CancellationToken::new(),
+        clock.clone(),
+        None,
+    );
+    for home in (0..16).map(ShardId) {
+        commit_starts(&repo, home, 16, clock.now(), 0, 2 * ROWS_PER_VISIT).await;
+        let mut owner = pass.owner.write().unwrap();
+        owner.record_acquired(home, ShardEpoch(1));
+        owner.mark_active(home);
+        pass.home_in_flight.insert(home, MAX_PER_HOME - 1);
+    }
+    for _ in 0..2 {
+        for _ in 0..4 {
+            pass.discover(DiscoveryPass::Tick).await;
+            pass.discover(DiscoveryPass::Wake).await;
+            tokio::time::advance(TICK).await;
+        }
+        let reads = std::mem::take(&mut *repo.outbound_reads.lock().unwrap());
+        for home in (0..16).map(ShardId) {
+            let limits: Vec<_> = reads
+                .iter()
+                .filter_map(|read| match read {
+                    OutboundRead::Operation {
+                        home: h,
+                        kind: OperationKind::NexusStart,
+                        limit,
+                        ..
+                    } if *h == home => Some(*limit),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(limits, [1, 7], "home {home:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wake_bursts_share_one_follow_on_allowance_between_ticks() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let bursts = 10;
+    commit_starts(
+        &repo,
+        ShardId(0),
+        1,
+        clock.now(),
+        MAX_PER_HOME - 1,
+        (2 * bursts + 2) * ROWS_PER_VISIT,
+    )
+    .await;
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(run(
+        repo.clone(),
+        Arc::new(HoldStarts(wake.clone())),
+        owner(),
+        cancel.clone(),
+        clock,
+    ));
+    let started = Instant::now();
+    for round in 0..=bursts {
+        if round != 0 {
+            for _ in 0..32 {
+                wake.notify_one();
+            }
+        }
+        // Notify wakes the registered waiter and retains one permit
+        // from the rest of the burst. Each pass visits three streams.
+        let first_pages = if round == 0 { 3 } else { 6 };
+        while repo.outbound_reads.lock().unwrap().len() < first_pages {
+            repo.outbound_read.notified().await;
+        }
+        tokio::task::yield_now().await;
+        let limits = take_limits(&repo, OperationKind::NexusStart);
+        match round {
+            0 => assert_eq!(limits, [8]),
+            1..=8 => assert_eq!(limits, [1, 7, 1, 7]),
+            _ => assert_eq!(limits, [1, 1]),
+        }
+    }
+    assert!(started.elapsed() < TICK);
+    tokio::time::advance(TICK).await;
+    while repo.outbound_reads.lock().unwrap().len() < 3 {
+        repo.outbound_read.notified().await;
+    }
+    cancel.cancel();
+    worker.await.unwrap();
+    assert_eq!(take_limits(&repo, OperationKind::NexusStart), [1, 7]);
+}
+
+#[test]
+fn resume_preserves_the_captured_intent_and_publication_bounds() {
+    let last = IntentKey {
+        source_run: RunKey::new(),
+        close_seq: tokeira_types::TransitionSeq(2),
+        kind: IntentKind::ChildResult,
+        ordinal: 9,
+    };
+    let preceding = IntentKey { ordinal: 3, ..last };
+    let mut intent = Cursor::Intent {
+        bound: ScanBound::Through(last),
+        after: Some(last),
+    };
+    intent.resume(PageStart::Intent(Some(preceding)));
+    assert!(
+        matches!(intent, Cursor::Intent { bound: ScanBound::Through(b), after: Some(a) }
+        if b == last && a == preceding)
+    );
+    let last = uuid::Uuid::from_u128(9);
+    let mut publication = Cursor::Publication {
+        bound: ScanBound::Through(last),
+        after: Some(last),
+    };
+    publication.resume(PageStart::Publication(None));
+    assert!(
+        matches!(publication, Cursor::Publication { bound: ScanBound::Through(b), after: None }
+        if b == last)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_home_leaves_its_follow_on_allowance_for_the_next_wake() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let home = ShardId(0);
+    let mut start = start_on_home(home, 1, clock.now());
+    let run = start.next_state.run_key;
+    for event in 100..=103 {
+        insert(&mut start.next_state, event);
+    }
+    start
+        .next_state
+        .pending_external_cancels
+        .retain(|&id, _| id == 102);
+    assert!(matches!(
+        repo.commit_transition(run, start, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+        CommitResult::Applied { .. }
+    ));
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(RecordingExecutor::new(false)),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.home_in_flight.insert(home, MAX_PER_HOME - 1);
+    for initiating_event in [100, 101] {
+        pass.busy.insert(Key::Operation(
+            OperationKey {
+                source_run: run,
+                kind: OperationKind::ExternalSignal,
+                initiating_event,
+            },
+            0,
+            0,
+        ));
+    }
+
+    // The first signal is busy. The cancel takes the last slot before
+    // the signal stream gets its second page.
+    pass.discover(DiscoveryPass::Tick).await;
+    assert_eq!(take_limits(&repo, OperationKind::ExternalSignal), [1]);
+    assert_eq!(pass.discovery.follow_on_remaining, FOLLOW_ON_ALLOWANCE);
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+
+    pass.discover(DiscoveryPass::Wake).await;
+    assert_eq!(
+        take_limits(&repo, OperationKind::ExternalSignal),
+        [1, ROWS_PER_VISIT - 1]
+    );
+    // The short page returns two signals even though only one fits.
+    assert_eq!(pass.discovery.follow_on_remaining, FOLLOW_ON_ALLOWANCE - 2);
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    assert!(
+        pass.executor
+            .seen
+            .lock()
+            .unwrap()
+            .contains(&(OperationKind::ExternalSignal, 102))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_follow_on_spends_one_read_and_wakes_cannot_refill_it() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let home = ShardId(0);
+    commit_starts(&repo, home, 1, clock.now(), 0, 1).await;
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(HoldStarts(Default::default())),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.home_in_flight.insert(home, MAX_PER_HOME - 1);
+    pass.discovery.follow_on_remaining = 1;
+    pass.discover(DiscoveryPass::Wake).await;
+    assert_eq!(take_limits(&repo, OperationKind::NexusStart), [1, 1]);
+    assert_eq!(pass.discovery.follow_on_remaining, 0);
+    pass.discover(DiscoveryPass::Wake).await;
+    assert_eq!(take_limits(&repo, OperationKind::NexusStart), [1]);
+    assert!(pass.tasks.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cooldown_follow_on_preserves_the_next_signal_and_admission_limit() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let home = ShardId(0);
+    let mut start = start_on_home(home, 1, clock.now());
+    for event in 100..110 {
+        insert(&mut start.next_state, event);
+    }
+    start.next_state.pending_external_cancels.clear();
+    assert!(matches!(
+        repo.commit_transition(start.next_state.run_key, start, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+        CommitResult::Applied { .. }
+    ));
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(RecordingExecutor::new(false)),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.home_in_flight.insert(home, MAX_PER_HOME - 1);
+    let stream = (home, StreamKind::Operation(OperationKind::ExternalSignal));
+    for event in 100..=102 {
+        if event == 101 {
+            pass.discovery.streams.get_mut(&stream).unwrap().1 = Cursor::new(stream.1);
+        }
+        pass.discover(DiscoveryPass::Tick).await;
+        let limits = take_limits(&repo, OperationKind::ExternalSignal);
+        if event == 101 {
+            assert_eq!(limits, [1, 7]);
+        } else {
+            assert_eq!(limits, [1]);
+        }
+        assert_eq!(pass.tasks.len(), 1);
+        let result = pass.tasks.join_next_with_id().await.unwrap();
+        pass.complete(result);
+        assert!(
+            pass.executor
+                .seen
+                .lock()
+                .unwrap()
+                .contains(&(OperationKind::ExternalSignal, event))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_home_resumes_without_visiting_a_stream_twice() {
+    let repo = Arc::new(Repo::default());
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(DeadlineExecutor(tx, false, clock.clone())),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.discovery
+        .refresh(&pass.owner, pass.executor.operation_kinds());
+    assert_eq!(
+        pass.discovery.next(),
+        Some((ShardId(0), StreamKind::Operation(OperationKind::NexusStart)))
+    );
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(matches!(
+        &repo.outbound_reads.lock().unwrap()[..],
+        [
+            OutboundRead::Operation {
+                kind: OperationKind::NexusCancel,
+                ..
+            },
+            OutboundRead::Intent,
+            OutboundRead::Publication
+        ]
+    ));
+    assert_eq!(
+        pass.discovery.next(),
+        Some((
+            ShardId(0),
+            StreamKind::Operation(OperationKind::NexusCancel)
+        ))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn seventeen_nexus_streams_read_at_most_sixteen_full_visits_per_pass() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::with_shard_count(32).with_clock(clock.clone()),
+    ));
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(HoldStarts(Arc::default())),
+        Arc::new(RwLock::new(ShardOwner::new(32))),
+        CancellationToken::new(),
+        clock.clone(),
+        None,
+    );
+    for home in (0..17).map(ShardId) {
+        commit_starts(&repo, home, 32, clock.now(), 0, 8).await;
+        let mut owner = pass.owner.write().unwrap();
+        owner.record_acquired(home, ShardEpoch(1));
+        owner.mark_active(home);
+        pass.home_in_flight.insert(home, 1);
+    }
+    pass.discovery
+        .refresh(&pass.owner, pass.executor.operation_kinds());
+    pass.discovery
+        .streams
+        .retain(|(_, kind), _| matches!(kind, StreamKind::Operation(OperationKind::NexusStart)));
+    assert_eq!(pass.discovery.streams.len(), 17);
+    pass.visit_streams(DiscoveryPass::Tick).await;
+    let reads = std::mem::take(&mut *repo.outbound_reads.lock().unwrap());
+    assert_eq!(reads.len(), 32);
+    for (index, home) in (0..16).map(ShardId).enumerate() {
+        assert!(
+            matches!(reads[index], OutboundRead::Operation { home: h, limit: 7, after: None, .. } if h == home)
+        );
+        assert!(
+            matches!(reads[16 + index], OutboundRead::Operation { home: h, limit: 1, after: Some(key), .. } if h == home && key.initiating_event == 106)
+        );
+        let stream = (home, StreamKind::Operation(OperationKind::NexusStart));
+        assert!(matches!(pass.discovery.streams[&stream].1.start(),
+            PageStart::Operation(Some(key)) if key.initiating_event == 107));
+    }
+    assert_eq!(pass.discovery.next().unwrap().0, ShardId(16));
+}
+
+struct WorkerReplies {
+    wake: Arc<tokio::sync::Notify>,
+    issued: tokio::sync::mpsc::UnboundedSender<crate::NexusDeliveryAuthority>,
+}
+
+#[async_trait]
+impl Executor for WorkerReplies {
+    fn wakeup(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.wake.clone())
+    }
+    fn operation_kinds(&self) -> &'static [OperationKind] {
+        &[OperationKind::NexusStart]
+    }
+    fn accepts_intent(&self, _: IntentKind) -> bool {
+        false
+    }
+    async fn deliver(&self, work: Work, attempt: Attempt) -> Result<()> {
+        let Work::Operation(row) = work else { panic!() };
+        self.issued
+            .send(crate::NexusDeliveryAuthority::new(
+                row,
+                attempt,
+                OffsetDateTime::UNIX_EPOCH,
+                Duration::from_secs(10),
+            ))
+            .unwrap();
+        Ok(())
+    }
+}
+
+fn fill_cooldowns(retry: &mut Cooldowns) {
+    for id in 0..RETRY_SLOTS {
+        retry.insert(
+            Key::Publication(uuid::Uuid::from_u128(id as u128)),
+            Retry {
+                failures: 0,
+                stream: (ShardId(0), StreamKind::Publication),
+                due: Instant::now() + Duration::from_secs(1),
+                after: PageStart::Publication(None),
+                pending: false,
+            },
+        );
+    }
+    assert_eq!(retry.entries.len(), RETRY_SLOTS);
+    assert_eq!(
+        retry.eviction.len() + retry.pending.values().map(BTreeSet::len).sum::<usize>(),
+        RETRY_SLOTS
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopped_starts_cost_no_reads_before_another_namespaces_first_delivery() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    // Keep more stops than retry slots, spread across small runs so
+    // committing each stop does not repeatedly copy one enormous state.
+    let mut starts: Vec<_> = (0..RETRY_SLOTS / MAX_PER_HOME + 2)
+        .map(|_| start_on_home(ShardId(0), 1, clock.now()))
+        .collect();
+    starts.sort_by_key(|start| start.next_state.run_key);
+    let mut later = starts.pop().unwrap();
+    let fresh = later.next_state.run_key;
+    let mut op = deadline_operation(clock.now());
+    op.next_attempt_at = None;
+    later
+        .next_state
+        .pending_nexus_operations
+        .insert(op.operation_id.clone(), op.clone());
+    for mut start in starts {
+        assert_ne!(start.next_state.namespace_id, later.next_state.namespace_id);
+        let run = start.next_state.run_key;
+        for event in 0..MAX_PER_HOME {
+            let mut pending = op.clone();
+            pending.operation_id = event.to_string();
+            pending.scheduled_event_id += event as i64;
+            start
+                .next_state
+                .pending_nexus_operations
+                .insert(pending.operation_id.clone(), pending);
+        }
+        let CommitResult::Applied {
+            new_state: mut state,
+        } = repo
+            .commit_transition(run, start, WriteFence::Unfenced)
+            .await
+            .unwrap()
+        else {
+            panic!("start commit")
+        };
+        let rows = tokeira_storage::derive_operations(&state, ShardId(0)).unwrap();
+        assert_eq!(rows.len(), MAX_PER_HOME);
+        for (event, row) in rows.into_iter().enumerate() {
+            let stop = BasicKernel
+                .apply(
+                    LoadedRun::Existing(state),
+                    Command::NexusDeliveryStopped {
+                        operation_id: event.to_string(),
+                        incarnation: row.incarnation,
+                        now: clock.now(),
+                    },
+                )
+                .unwrap();
+            let CommitResult::Applied { new_state } = repo
+                .commit_transition(run, stop, WriteFence::Unfenced)
+                .await
+                .unwrap()
+            else {
+                panic!("stop commit")
+            };
+            state = new_state;
+        }
+    }
+
+    let (issued, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pass = OutboundPass::new(
+        repo,
+        Arc::new(WorkerReplies {
+            wake: Default::default(),
+            issued,
+        }),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    let stream = (ShardId(0), StreamKind::Operation(OperationKind::NexusStart));
+    let scan = || {
+        pass.repo.read_operation_page(
+            stream.0,
+            OperationKind::NexusStart,
+            ScanBound::Capture,
+            None,
+            ROWS_PER_VISIT,
+        )
+    };
+    assert!(scan().await.unwrap().rows.is_empty());
+    assert!(matches!(
+        pass.repo
+            .commit_transition(fresh, later, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+        CommitResult::Applied { .. }
+    ));
+    let rows = scan().await.unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].incarnation.key.source_run, fresh);
+    take_limits(&pass.repo, OperationKind::NexusStart);
+    pass.home_in_flight.insert(stream.0, MAX_PER_HOME - 1);
+    pass.discover(DiscoveryPass::Wake).await;
+    assert_eq!(take_limits(&pass.repo, OperationKind::NexusStart), [1]);
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    let delivery = rx.try_recv().unwrap();
+    assert_eq!(delivery.row.incarnation.key.source_run, fresh);
+    assert_eq!(pass.nexus[&stream].state().gates.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_reply_resumes_at_first_eligible_start_without_a_slot() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let run = commit_starts(&repo, ShardId(0), 1, clock.now(), 10, 0).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(DeadlineExecutor(tx, false, clock.clone())),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    let stream = (ShardId(0), StreamKind::Operation(OperationKind::NexusStart));
+    let key = Key::Operation(
+        OperationKey {
+            source_run: run,
+            kind: OperationKind::NexusStart,
+            initiating_event: 100,
+        },
+        0,
+        1,
+    );
+    {
+        let mut retries = pass.nexus.entry(stream).or_default().state();
+        retries.admit(key, PageStart::Operation(None));
+        retries.gates.get_mut(&key).unwrap().due = Some(Instant::now() + Duration::from_secs(9));
+    }
+    pass.home_in_flight.insert(stream.0, MAX_PER_HOME - 1);
+    for event in 101..=103 {
+        pass.discover(DiscoveryPass::Tick).await;
+        let limits = take_limits(&repo, OperationKind::NexusStart);
+        if event == 101 {
+            assert_eq!(limits, [1, 7]);
+        } else {
+            assert_eq!(limits, [1]);
+        }
+        assert_eq!(pass.tasks.len(), 1);
+        let result = pass.tasks.join_next_with_id().await.unwrap();
+        pass.complete(result);
+        assert_eq!(rx.try_recv().unwrap().0.initiating_event, event);
+    }
+}
+
+struct SignalAndNexus;
+
+#[async_trait]
+impl Executor for SignalAndNexus {
+    fn operation_kinds(&self) -> &'static [OperationKind] {
+        &[OperationKind::ExternalSignal, OperationKind::NexusStart]
+    }
+    fn accepts_intent(&self, _: IntentKind) -> bool {
+        false
+    }
+    async fn deliver(&self, work: Work, _: Attempt) -> Result<()> {
+        let Work::Operation(row) = work else { panic!() };
+        assert_eq!(row.incarnation.key.kind, OperationKind::ExternalSignal);
+        anyhow::bail!("retry the signal")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_and_future_starts_share_the_pass_with_signal_discovery_and_retry() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::with_shard_count(4).with_clock(clock.clone()),
+    ));
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(SignalAndNexus),
+        Arc::new(RwLock::new(ShardOwner::new(4))),
+        CancellationToken::new(),
+        clock.clone(),
+        None,
+    );
+    let signal_home = ShardId(3);
+    for home in (0..4).map(ShardId) {
+        let mut start = start_on_home(home, 4, clock.now());
+        let state = &mut start.next_state;
+        {
+            let mut owner = pass.owner.write().unwrap();
+            owner.record_acquired(home, ShardEpoch(1));
+            owner.mark_active(home);
+        }
+        if home == signal_home {
+            insert(state, 100);
+            state.pending_external_cancels.clear();
+        } else {
+            pass.home_in_flight.insert(home, MAX_PER_HOME - 1);
+            let stream = (home, StreamKind::Operation(OperationKind::NexusStart));
+            for event in 0..3 * ROWS_PER_VISIT {
+                let mut op = deadline_operation(clock.now());
+                op.operation_id = event.to_string();
+                op.scheduled_event_id += event as i64;
+                let key = Key::Operation(
+                    OperationKey {
+                        source_run: state.run_key,
+                        kind: OperationKind::NexusStart,
+                        initiating_event: op.scheduled_event_id,
+                    },
+                    0,
+                    op.attempt,
+                );
+                if home == ShardId(0) {
+                    op.next_attempt_at = Some(clock.now() + time::Duration::hours(1));
+                } else {
+                    let mut retries = pass.nexus.entry(stream).or_default().state();
+                    retries.admit(key, PageStart::Operation(None));
+                    retries.gates.get_mut(&key).unwrap().due =
+                        Some(Instant::now() + Duration::from_secs(9));
+                }
+                state
+                    .pending_nexus_operations
+                    .insert(op.operation_id.clone(), op);
+            }
+        }
+        assert!(matches!(
+            repo.commit_transition(state.run_key, start, WriteFence::Unfenced)
+                .await
+                .unwrap(),
+            CommitResult::Applied { .. }
+        ));
+    }
+
+    pass.discover(DiscoveryPass::Tick).await;
+    let reads = std::mem::take(&mut *repo.outbound_reads.lock().unwrap());
+    let requested: usize = reads
+        .iter()
+        .map(|read| match read {
+            OutboundRead::Operation { limit, .. } => *limit,
+            OutboundRead::Intent | OutboundRead::Publication => MAX_PER_HOME,
+        })
+        .sum();
+    assert!(requested <= 128);
+    assert_eq!(reads.len(), VISITS_PER_PASS + 3);
+    assert!(matches!(
+        reads[VISITS_PER_PASS],
+        OutboundRead::Operation {
+            home: ShardId(0),
+            kind: OperationKind::NexusStart,
+            limit: 7,
+            ..
+        }
+    ));
+    assert!(reads[..VISITS_PER_PASS].iter().any(|read| matches!(read,
+        OutboundRead::Operation { home, kind: OperationKind::ExternalSignal, .. } if *home == signal_home)));
+    for home in (0..3).map(ShardId) {
+        let limits: Vec<_> = reads
+            .iter()
+            .filter_map(|read| match read {
+                OutboundRead::Operation {
+                    home: h,
+                    kind: OperationKind::NexusStart,
+                    limit,
+                    ..
+                } if *h == home => Some(*limit),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limits, [1, 7]);
+    }
+    assert_eq!(pass.tasks.len(), 1);
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    assert!(result.as_ref().unwrap().1.is_err());
+    pass.complete(result);
+    let (due, source) = pass.deadline().unwrap();
+    assert!(matches!(
+        source,
+        DeadlineSource::Retry(Key::Operation(
+            OperationKey {
+                kind: OperationKind::ExternalSignal,
+                ..
+            },
+            _,
+            _
+        ))
+    ));
+    tokio::time::advance(due - Instant::now()).await;
+    pass.discover(DiscoveryPass::Tick).await;
+    assert_eq!(repo.outbound_reads.lock().unwrap().len(), VISITS_PER_PASS);
+    assert_eq!(pass.deadline(), Some((due, source)));
+    repo.outbound_reads.lock().unwrap().clear();
+    pass.read_deadline(source).await;
+    assert!(matches!(&repo.outbound_reads.lock().unwrap()[..],
+        [OutboundRead::Operation { home, kind: OperationKind::ExternalSignal, .. }] if *home == signal_home));
+    assert_eq!(pass.tasks.len(), 1);
+    pass.tasks.join_next().await.unwrap().unwrap().unwrap_err();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cooldown_deadlines_skip_full_homes_and_keep_eviction_order() {
+    let mut cooldowns = Cooldowns::default();
+    let now = Instant::now();
+    let key = |id| Key::Publication(uuid::Uuid::from_u128(id as u128));
+    let retry = |id: usize| Retry {
+        failures: 1,
+        stream: (
+            ShardId(u32::from(id >= RETRY_SLOTS - 1)),
+            StreamKind::Publication,
+        ),
+        due: now + Duration::from_millis(id as u64),
+        after: PageStart::Publication(None),
+        pending: true,
+    };
+    for id in 0..RETRY_SLOTS {
+        cooldowns.insert(key(id), retry(id));
+    }
+    let visited = std::cell::Cell::new(0);
+    let last = RETRY_SLOTS - 1;
+    assert_eq!(
+        cooldowns.deadline(|home| {
+            visited.set(visited.get() + 1);
+            home != ShardId(0)
+        }),
+        Some((retry(last).due, DeadlineSource::Retry(key(last))))
+    );
+    assert_eq!(visited.get(), 2);
+    cooldowns.consume(key(0)).unwrap();
+    assert_eq!(
+        cooldowns.deadline(|_| true),
+        Some((retry(1).due, DeadlineSource::Retry(key(1))))
+    );
+    cooldowns.insert(key(RETRY_SLOTS), retry(RETRY_SLOTS));
+    assert!(!cooldowns.entries.contains_key(&key(0)));
+    cooldowns.consume(key(last)).unwrap();
+    cooldowns.insert(key(RETRY_SLOTS + 1), retry(RETRY_SLOTS + 1));
+    assert!(!cooldowns.entries.contains_key(&key(1)));
+    assert!(cooldowns.entries.contains_key(&key(last)));
+    assert_eq!(
+        cooldowns.deadline(|_| true),
+        Some((retry(2).due, DeadlineSource::Retry(key(2))))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_selection_uses_published_timers_without_the_nexus_lock() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = pending_nexus_start(clock.clone()).await;
+    let (issued, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pass = OutboundPass::new(
+        repo,
+        Arc::new(WorkerReplies {
+            wake: Default::default(),
+            issued,
+        }),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.discover(DiscoveryPass::Tick).await;
+    let delivery = rx.recv().await.unwrap();
+    let stream = (ShardId(0), StreamKind::Operation(OperationKind::NexusStart));
+    let key = Work::Operation(delivery.row.clone()).key();
+    delivery
+        .attempt
+        .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
+    pass.refresh_timers();
+    assert!(pass.deadline().is_none(), "the delivery is still busy");
+    let (id, result) = pass.tasks.join_next_with_id().await.unwrap().unwrap();
+    result.unwrap();
+    pass.complete(Ok((id, Err(anyhow::anyhow!("conversion error")))));
+    pass.refresh_timers();
+    assert!(!pass.retry.entries[&key].pending);
+    let other = Key::Publication(uuid::Uuid::nil());
+    let due = Instant::now() + Duration::from_secs(1);
+    pass.retry.insert(
+        other,
+        Retry {
+            failures: 1,
+            stream,
+            due,
+            after: PageStart::Operation(None),
+            pending: true,
+        },
+    );
+    {
+        let _guard = pass.nexus[&stream].state();
+        assert_eq!(
+            pass.deadline(),
+            Some((Instant::now(), DeadlineSource::Conversion(stream, key)))
+        );
+    }
+    delivery.attempt.hold_nexus_reply(due);
+    pass.refresh_timers();
+    let _guard = pass.nexus[&stream].state();
+    assert_eq!(pass.deadline(), Some((due, DeadlineSource::Retry(other))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_failures_keep_backoff_when_cooldowns_are_full() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let (repo, state) = fixture(1, clock.clone()).await;
+    let mut pass = OutboundPass::new(
+        repo,
+        Arc::new(RecordingExecutor::new(false)),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    let keys = tokeira_storage::derive_operations(&state, ShardId(0))
+        .unwrap()
+        .into_iter()
+        .map(|row| Work::Operation(row).key())
+        .collect::<Vec<_>>();
+    fill_cooldowns(&mut pass.retry);
+    for failures in [1, 2, 3, 4, 5, 6, 6] {
+        pass.discover(DiscoveryPass::Tick).await;
+        assert_eq!(pass.tasks.len(), keys.len());
+        fill_cooldowns(&mut pass.retry);
+        while let Some(result) = pass.tasks.join_next_with_id().await {
+            pass.complete(result);
+        }
+        fill_cooldowns(&mut pass.retry);
+        let delay = Duration::from_secs(1 << failures);
+        for key in &keys {
+            let retry = &pass.retry.entries[key];
+            assert!(retry.pending);
+            assert_eq!(retry.failures, failures);
+            assert_eq!(retry.due, Instant::now() + delay);
+        }
+        // Finish the captured range, scan the still-cooling rows and
+        // return to the beginning for the next attempt.
+        for _ in 0..3 {
+            pass.discover(DiscoveryPass::Tick).await;
+            assert!(pass.tasks.is_empty());
+        }
+        tokio::time::advance(delay).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn settled_deliveries_preserve_nexus_conversion_and_reply_gates() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let (repo, state) = fixture(0, clock.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pass = OutboundPass::new(
+        repo,
+        Arc::new(DeadlineExecutor(tx, false, clock.clone())),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    let stream = (ShardId(0), StreamKind::Operation(OperationKind::NexusStart));
+    let key = |initiating_event| {
+        Key::Operation(
+            OperationKey {
+                source_run: state.run_key,
+                kind: OperationKind::NexusStart,
+                initiating_event,
+            },
+            0,
+            0,
+        )
+    };
+    let due = Instant::now() + Duration::from_secs(9);
+    let mut outstanding = None;
+    for event in 1..=RETRY_SLOTS as i64 + 5 {
+        let mut attempt = Attempt::capture(&pass.owner, stream.0).unwrap();
+        let nexus = pass.nexus.entry(stream).or_default();
+        nexus.state().admit(key(event), PageStart::Operation(None));
+        attempt.nexus_retry = Some(NexusRetry {
+            key: key(event),
+            wake: None,
+            retries: Arc::downgrade(&nexus.retries),
+            stream,
+            changed: pass.changed.clone(),
+        });
+        match event {
+            1 | 2 => {
+                nexus.state().gates.get_mut(&key(event)).unwrap().failures = if event == 1 {
+                    MAX_CONVERSION_FAILURES - 1
+                } else {
+                    9
+                };
+                attempt.retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
+            }
+            3 => attempt.hold_nexus_reply(due),
+            4 => outstanding = Some(attempt),
+            _ => {}
+        }
+        let task = pass.tasks.spawn(async { Ok(()) });
+        pass.task_keys.insert(
+            task.id(),
+            (key(event), stream, PageStart::Operation(None), 0),
+        );
+        pass.home_in_flight.insert(stream.0, 1);
+        pass.busy.insert(key(event));
+        let result = pass.tasks.join_next_with_id().await.unwrap();
+        pass.complete(result);
+    }
+    assert_eq!(pass.retry.entries.len(), RETRY_SLOTS);
+    outstanding.unwrap().hold_nexus_reply(due);
+    {
+        let state = pass.nexus[&stream].state();
+        assert_eq!(state.gates[&key(1)].failures, MAX_CONVERSION_FAILURES);
+        assert_eq!(state.gates[&key(2)].failures, 10);
+        assert_eq!(state.deadlines.len(), 1);
+        assert!(
+            state
+                .deadlines
+                .contains(&(state.gates[&key(2)].due.unwrap(), key(2)))
+        );
+        assert_eq!(state.gates[&key(3)].due, Some(due));
+        assert_eq!(state.gates[&key(4)].due, Some(due));
+    }
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(pass.nexus[&stream].state().gates.contains_key(&key(2)));
+    assert_eq!(
+        pass.nexus[&stream].state().gates[&key(1)]
+            .stop_error
+            .as_deref(),
+        Some("bad reply")
+    );
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(pass.nexus[&stream].state().gates.is_empty());
+    assert!(pass.deadline().is_none());
+}
+
+async fn pending_nexus_start(clock: Arc<dyn Clock>) -> Arc<InMemoryStore> {
+    let (repo, mut state) = fixture(0, clock.clone()).await;
+    let mut op = deadline_operation(clock.now());
+    op.next_attempt_at = None;
+    op.attempt = 0;
+    state.pending_nexus_operations.insert("retry".into(), op);
+    let expected_seq = state.transition_seq;
+    state.transition_seq = expected_seq.next();
+    repo.commit_transition(
+        state.run_key,
+        Transition {
+            expected_seq,
+            next_state: state,
+            history_events: Default::default(),
+            event_principals: Default::default(),
+            request_dedupe_ops: Default::default(),
+            activity_ops: Default::default(),
+            timer_ops: Default::default(),
+            dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
+        },
+        WriteFence::Unfenced,
+    )
+    .await
+    .unwrap();
+    repo
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_renewal_retries_an_interrupted_stop_write() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = pending_nexus_start(clock.clone()).await;
+    let (issued, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pass = OutboundPass::new(
+        repo,
+        Arc::new(WorkerReplies {
+            wake: Default::default(),
+            issued,
+        }),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.discover(DiscoveryPass::Tick).await;
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    let delivery = rx.try_recv().unwrap();
+    let stream = (ShardId(0), StreamKind::Operation(OperationKind::NexusStart));
+    let key = Work::Operation(delivery.row.clone()).key();
+    pass.nexus[&stream]
+        .state()
+        .gates
+        .get_mut(&key)
+        .unwrap()
+        .failures = MAX_CONVERSION_FAILURES - 1;
+    let prefix = "x".repeat(STOP_ERROR_BYTES - STOP_ERROR_MARKER.len() - 1);
+    delivery.attempt.retry_nexus_conversion(
+        &tokeira_types::RandomIdentities,
+        &format!("{prefix}界 followed by more handler text"),
+    );
+    let acquisition = &delivery.attempt.acquisition;
+    *acquisition.deadline.lock().unwrap() = Some(Instant::now());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(!pass.discovery.streams.contains_key(&stream));
+    assert!(pass.tasks.is_empty());
+    *acquisition.deadline.lock().unwrap() = Some(Instant::now() + Duration::from_secs(10));
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(pass.discovery.streams.contains_key(&stream));
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    let retry = rx.try_recv().unwrap();
+    assert_eq!(retry.row.incarnation, delivery.row.incarnation);
+    assert_eq!(
+        retry.attempt.nexus_stop(),
+        Some((
+            MAX_CONVERSION_FAILURES,
+            Some(format!("{prefix}{STOP_ERROR_MARKER}").into())
+        ))
+    );
+    pass.nexus[&stream]
+        .state()
+        .gates
+        .get_mut(&key)
+        .unwrap()
+        .stop_error = None;
+    assert_eq!(
+        retry.attempt.nexus_stop(),
+        Some((MAX_CONVERSION_FAILURES, None))
+    );
+    assert!(retry.attempt.nexus_reply_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn conversion_during_lease_lapse_counts_and_rearms_only_on_renewal() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = pending_nexus_start(clock.clone()).await;
+    let (issued, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pass = OutboundPass::new(
+        repo,
+        Arc::new(WorkerReplies {
+            wake: Default::default(),
+            issued,
+        }),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    pass.discover(DiscoveryPass::Tick).await;
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    let delivery = rx.try_recv().unwrap();
+    let stream = (ShardId(0), StreamKind::Operation(OperationKind::NexusStart));
+    let key = Work::Operation(delivery.row.clone()).key();
+    pass.nexus[&stream]
+        .state()
+        .gates
+        .get_mut(&key)
+        .unwrap()
+        .failures = 9;
+    let hold = Instant::now() + delivery.latency();
+    delivery.attempt.hold_nexus_reply(hold);
+    let lease = &delivery.attempt.acquisition.deadline;
+    *lease.lock().unwrap() = Some(Instant::now());
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(!pass.retry.entries.contains_key(&key));
+    delivery
+        .attempt
+        .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
+    pass.refresh_timers();
+    assert!(pass.deadline().is_none());
+    let due = {
+        let state = pass.nexus[&stream].state();
+        assert_eq!(state.gates[&key].failures, 10);
+        let due = state.gates[&key].due.unwrap();
+        assert!(due > Instant::now() && due < hold);
+        due
+    };
+    let source = DeadlineSource::Conversion(stream, key);
+    *lease.lock().unwrap() = Some(due);
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(pass.tasks.is_empty());
+    assert_eq!(pass.deadline(), Some((due, source)));
+
+    tokio::time::advance(due - Instant::now()).await;
+    pass.read_deadline(source).await;
+    assert!(pass.tasks.is_empty());
+    assert!(pass.deadline().is_none());
+    assert!(pass.nexus[&stream].state().deadlines.contains(&(due, key)));
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(pass.deadline().is_none());
+    *lease.lock().unwrap() = Some(due + Duration::from_secs(10));
+    pass.discover(DiscoveryPass::Tick).await;
+    pass.refresh_timers();
+    assert_eq!(pass.tasks.len(), 1);
+    assert!(pass.deadline().is_none());
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    assert_eq!(
+        rx.try_recv().unwrap().row.incarnation,
+        delivery.row.incarnation
+    );
+    assert_eq!(pass.nexus[&stream].state().gates[&key].failures, 10);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reacquisition_keeps_the_cooldown_and_detaches_old_worker_replies() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = pending_nexus_start(clock.clone()).await;
+    let (issued, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pass = OutboundPass::new(
+        repo,
+        Arc::new(WorkerReplies {
+            wake: Default::default(),
+            issued,
+        }),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    fill_cooldowns(&mut pass.retry);
+    pass.discover(DiscoveryPass::Tick).await;
+    assert_eq!(pass.retry.entries.len(), RETRY_SLOTS);
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    let first = rx.try_recv().unwrap();
+    first
+        .attempt
+        .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
+    pass.refresh_timers();
+    assert_eq!(pass.deadline().unwrap().0, Instant::now());
+    {
+        let mut owner = pass.owner.write().unwrap();
+        owner.record_acquired(ShardId(0), ShardEpoch(2));
+        owner.mark_active(ShardId(0));
+    }
+    assert!(pass.deadline().is_none());
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(pass.tasks.is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    pass.discover(DiscoveryPass::Tick).await;
+    pass.discover(DiscoveryPass::Tick).await;
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    let second = rx.try_recv().unwrap();
+    assert_eq!(second.row.incarnation, first.row.incarnation);
+    fill_cooldowns(&mut pass.retry);
+    first
+        .attempt
+        .hold_nexus_reply(Instant::now() + Duration::from_secs(9));
+    assert!(!second.attempt.nexus_reply_pending());
+    second
+        .attempt
+        .hold_nexus_reply(Instant::now() + Duration::from_secs(9));
+    assert!(second.attempt.nexus_reply_pending());
+    pass.discover(DiscoveryPass::Tick).await;
+    pass.discover(DiscoveryPass::Tick).await;
+    assert!(pass.tasks.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconvertible_worker_reply_retries_the_same_task_until_the_stop() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = pending_nexus_start(clock.clone()).await;
+    let (issued, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(run_with_interval(
+        repo,
+        Arc::new(WorkerReplies {
+            wake: Default::default(),
+            issued,
+        }),
+        owner(),
+        cancel.clone(),
+        clock,
+        Duration::from_secs(3600),
+    ));
+    let body = crate::NexusHttpFailureBody::from_completion(
+        br#"{"metadata":{"type":"nexus.HandlerError"},"details":{"encodedAttributes":"!"}}"#,
+    )
+    .unwrap();
+    let mut last = Instant::now();
+    for failures in 0..70 {
+        let delivery = tokio::time::timeout(Duration::from_secs(181), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.row.incarnation.attempt, 0);
+        let elapsed = last.elapsed();
+        if failures < 10 {
+            assert_eq!(elapsed, Duration::ZERO);
+        } else {
+            let cap = 1.1_f64.powi(failures).min(180.0);
+            assert!(
+                elapsed.as_secs_f64() >= 0.8 * cap - 1e-9 && elapsed.as_secs_f64() < cap + 0.002,
+                "{failures} {elapsed:?}"
+            );
+        }
+        last = Instant::now();
+        assert!(crate::nexus_failure_to_temporal(&body).is_err());
+        let stop = delivery
+            .attempt
+            .retry_nexus_conversion(&tokeira_types::RandomIdentities, &"bad reply");
+        assert_eq!(stop, failures == 69);
+    }
+    cancel.cancel();
+    worker.await.unwrap();
 }
 
 async fn nexus_driver_deadline(cancellation: bool, volatile_retry: bool, pages: bool) {
@@ -803,11 +2100,9 @@ impl Executor for WakingDeadlineExecutor {
 async fn targeted_page_read(target: i64, volatile: bool) {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let (store, mut state) = fixture(0, clock.clone()).await;
-    let repo = Arc::new(crate::runtime::repair_tests::Repo::with_inner(
-        Arc::try_unwrap(store).unwrap(),
-    ));
+    let repo = Arc::new(Repo::with_inner(Arc::try_unwrap(store).unwrap()));
     let due = clock.now() + time::Duration::milliseconds(500);
-    for id in 100..300 {
+    for id in 100..100 + 5 * MAX_PER_HOME as i64 {
         let mut op = deadline_operation(if id == target {
             due
         } else {
@@ -872,7 +2167,7 @@ async fn targeted_page_read(target: i64, volatile: bool) {
     .unwrap();
     let before = std::mem::take(&mut *repo.outbound_reads.lock().unwrap());
     assert!(before.iter().any(|read| matches!(read,
-        crate::runtime::repair_tests::OutboundRead::Operation { kind: OperationKind::NexusStart, after: Some(key), .. }
+        OutboundRead::Operation { kind: OperationKind::NexusStart, after: Some(key), .. }
         if key.initiating_event > target)));
     let (key, at) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
@@ -880,7 +2175,7 @@ async fn targeted_page_read(target: i64, volatile: bool) {
         .unwrap();
     assert_eq!(key.initiating_event, target);
     assert!(at >= due);
-    let expected = crate::runtime::repair_tests::OutboundRead::Operation {
+    let expected = OutboundRead::Operation {
         home: ShardId(0),
         kind: OperationKind::NexusStart,
         after: Some(OperationKey {
@@ -915,8 +2210,8 @@ async fn targeted_page_read(target: i64, volatile: bool) {
     .await
     .unwrap();
     assert!(repo.outbound_reads.lock().unwrap().iter().any(|read| matches!(read,
-        crate::runtime::repair_tests::OutboundRead::Operation { kind: OperationKind::NexusStart, after: Some(key), fresh_bound: false, .. }
-        if key.initiating_event == 131)));
+        OutboundRead::Operation { kind: OperationKind::NexusStart, after: Some(key), fresh_bound: false, .. }
+        if key.initiating_event == 99 + 4 * MAX_PER_HOME as i64)));
     cancel.cancel();
     worker.await.unwrap();
 }
@@ -936,9 +2231,7 @@ async fn volatile_retry_reads_one_page_from_saved_predecessor() {
 async fn advanced_attempt_settle_delay_does_not_read_a_page() {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let (store, mut state) = fixture(0, clock.clone()).await;
-    let repo = Arc::new(crate::runtime::repair_tests::Repo::with_inner(
-        Arc::try_unwrap(store).unwrap(),
-    ));
+    let repo = Arc::new(Repo::with_inner(Arc::try_unwrap(store).unwrap()));
     state.pending_nexus_operations.insert(
         "retry".into(),
         deadline_operation(clock.now() - time::Duration::seconds(1)),
@@ -1024,13 +2317,13 @@ pub(crate) async fn assert_retrying(error: anyhow::Error) {
     );
     let task = pass.tasks.spawn(async move { Err(error) });
     pass.task_keys
-        .insert(task.id(), (key, stream, PageStart::Operation(None)));
+        .insert(task.id(), (key, stream, PageStart::Operation(None), 0));
     pass.home_in_flight.insert(ShardId(0), 1);
     pass.busy.insert(key);
     let now = Instant::now();
     let result = pass.tasks.join_next_with_id().await.unwrap();
     pass.complete(result);
-    let retry = &pass.retry[&key];
+    let retry = &pass.retry.entries[&key];
     assert!(retry.pending);
     assert_eq!(retry.failures, 1);
     assert_eq!(retry.due, now + Duration::from_secs(2));

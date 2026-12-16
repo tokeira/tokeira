@@ -642,10 +642,12 @@ pub struct PendingNexusOperationDescription {
     pub start_to_close_timeout: Option<time::Duration>,
     pub started: bool,
     pub operation_token: Option<String>,
-    /// Failed invocation attempts so far (`PendingNexusOperationInfo.attempt`).
+    /// Completed start attempts, including async acceptance.
     pub attempt: u32,
-    /// The most recent retryable attempt's handler failure, surfaced on
-    /// `PendingNexusOperationInfo.last_attempt_failure`. `Some` iff backing off.
+    /// Absent for an unattempted operation or an older stored record.
+    pub last_attempt_complete_time: Option<OffsetDateTime>,
+    /// The latest completed start's failure survives rescheduling
+    /// (components/nexusoperations/statemachine.go:259-266 @ v1.32.0).
     pub last_attempt_failure: Option<tokeira_types::Payload>,
     /// When a backing-off op is next eligible for re-dispatch
     /// (`PendingNexusOperationInfo.next_attempt_schedule_time`); drives the
@@ -698,6 +700,7 @@ pub fn describe_pending_nexus_operations(
             started: operation.started,
             operation_token: operation.started.then(|| operation.operation_token.clone()),
             attempt: operation.attempt,
+            last_attempt_complete_time: operation.last_attempt_complete_time,
             last_attempt_failure: operation.last_attempt_failure.clone(),
             next_attempt_at: operation.next_attempt_at,
             cancellation: operation.cancellation.as_ref().map(|cancellation| {
@@ -755,9 +758,10 @@ pub struct SystemInfo {
 pub struct NamespaceCapabilities {
     /// Worker command support; deferred to v132-gated-surfaces.
     pub worker_commands: bool,
-    /// Standalone Nexus support; deferred to v132-nexus.
+    /// False under the stock standalone gate (chasm/lib/nexusoperation/config.go:32-36 @ v1.32.0).
     pub standalone_nexus_operation: bool,
-    /// Update callback support; deferred to v132-lifecycle-fidelity.
+    /// Recording update attachments does not enable callback delivery
+    /// (service/history/workflow/mutable_state_impl.go:3355-3373 @ v1.32.0).
     pub workflow_update_callbacks: bool,
     /// Poller auto-enrollment; deferred to v132-batch-operations-and-workers.
     pub poller_autoscaling_auto_enroll: bool,

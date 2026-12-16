@@ -365,6 +365,11 @@ pub fn derive_operations(
             );
         }
         for operation in state.pending_nexus_operations.values() {
+            // Commit and recovery derive the same absence. The operation
+            // itself still owns its timers and can accept a callback.
+            if operation.delivery_stopped {
+                continue;
+            }
             if !operation.started {
                 push(
                     OperationKind::NexusStart,

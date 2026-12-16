@@ -10,7 +10,10 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -42,7 +45,8 @@ pub const OFFER_TIMEOUT: Duration = Duration::from_millis(500);
 pub const OFFER_PATH: &str = "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/OfferWorkflowTask";
 /// Reference-only delivery has a separate credential purpose and handler budget.
 pub const OUTBOUND_PATH: &str = "/tokeira.internal.runtime.v1.OutboundDelivery/Deliver";
-/// Fixed end-to-end budget, including bounded authoritative recipe reads.
+/// Default peer budget including authoritative reads. System Nexus supplies
+/// its own gRPC deadline, bounded by the history request timeout.
 pub const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Validated bootstrap capability. Construction is restricted to peer startup.
@@ -192,6 +196,22 @@ fn peer_status(error: PeerError) -> Status {
     }
 }
 
+/// A longer peer timeout is provisional until the receiver decodes a
+/// system reference. The header alone must never extend a gate slot.
+#[derive(Clone, Debug, Default)]
+pub(super) struct OutboundBudget(Arc<AtomicBool>);
+
+impl OutboundBudget {
+    /// Only the decoded phase can authorize the longer history call.
+    pub(super) fn admit(extensions: &http::Extensions, phase: tokeira_runtime::DeliveryPhase) {
+        if phase.system_call_id().is_some()
+            && let Some(budget) = extensions.get::<Self>()
+        {
+            budget.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A service wrapper that removes the new route in no-peer modes and bounds
 /// active offer decode/verification work across all cloned connections.
 #[derive(Clone, Debug)]
@@ -224,7 +244,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: Request<B>) -> Self::Future {
+    fn call(&mut self, mut request: Request<B>) -> Self::Future {
         let activity_offer = request.uri().path() == super::activity_dispatch::offer::OFFER_PATH;
         let offer = request.uri().path() == OFFER_PATH;
         let outbound = request.uri().path() == OUTBOUND_PATH;
@@ -232,11 +252,24 @@ where
         if !offer && !activity_offer && !outbound && !activity_start {
             return Box::pin(self.inner.call(request));
         }
-        let deadline = tokio::time::Instant::now()
+        let start = tokio::time::Instant::now();
+        let mut extension = None;
+        let deadline = start
             + if activity_start {
                 Duration::from_secs(10)
             } else if outbound {
-                OUTBOUND_TIMEOUT
+                let requested =
+                    super::deadline::grpc_timeout(request.headers()).unwrap_or(OUTBOUND_TIMEOUT);
+                if requested > OUTBOUND_TIMEOUT {
+                    let budget = OutboundBudget::default();
+                    request.extensions_mut().insert(budget.clone());
+                    // Both ceilings include authentication and decoding. A peer
+                    // cannot restart the clock when it reveals the phase
+                    // (components/nexusoperations/config.go:15-19 @ v1.32.0).
+                    let cap = tokeira_runtime::nexus::NEXUS_REQUEST_TIMEOUT.unsigned_abs();
+                    extension = Some((budget, start + requested.min(cap)));
+                }
+                requested.min(OUTBOUND_TIMEOUT)
             } else {
                 OFFER_TIMEOUT
             };
@@ -267,7 +300,15 @@ where
         let response = self.inner.call(request);
         Box::pin(async move {
             let _permit = permit;
-            match tokio::time::timeout_at(deadline, response).await {
+            tokio::pin!(response);
+            let mut result = tokio::time::timeout_at(deadline, &mut response).await;
+            if result.is_err()
+                && let Some((budget, extended)) = extension
+                && budget.0.load(Ordering::Relaxed)
+            {
+                result = tokio::time::timeout_at(extended, response).await;
+            }
+            match result {
                 Ok(Ok(result))
                     if result
                         .headers()
@@ -600,7 +641,7 @@ mod tests {
 
     struct ReplyFixture(usize, bool);
 
-    struct PendingReply;
+    struct PendingReply(Option<tokeira_runtime::DeliveryPhase>);
 
     impl Service<Request<Body>> for PendingReply {
         type Response = Response<Body>;
@@ -611,8 +652,50 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn call(&mut self, _: Request<Body>) -> Self::Future {
+        fn call(&mut self, request: Request<Body>) -> Self::Future {
+            if let Some(phase) = self.0 {
+                OutboundBudget::admit(request.extensions(), phase);
+            }
             std::future::pending()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_gate_honors_the_request_budget_with_a_server_cap() {
+        let peer = Arc::new(endpoint());
+        let authorization = peer
+            .signer()
+            .outbound_token_at(peer.unix_seconds().unwrap())
+            .unwrap();
+        let ordinary = Some(tokeira_runtime::DeliveryPhase::External);
+        let system = Some(tokeira_runtime::DeliveryPhase::SystemNexus {
+            call_id: Uuid::new_v4(),
+        });
+        for (phase, timeout, expected) in [
+            (None, Some("60S"), 5),
+            (ordinary, None, 5),
+            (ordinary, Some("3S"), 3),
+            (ordinary, Some("60S"), 5),
+            (system, None, 5),
+            (system, Some("bad"), 5),
+            (system, Some("3S"), 3),
+            (system, Some("7S"), 7),
+            (system, Some("60S"), 10),
+        ] {
+            let mut builder = Request::builder()
+                .uri(OUTBOUND_PATH)
+                .header("authorization", authorization.authorization());
+            if let Some(timeout) = timeout {
+                builder = builder.header("grpc-timeout", timeout);
+            }
+            let mut gate = OfferGate::new(PendingReply(phase), Some(peer.clone()));
+            let start = tokio::time::Instant::now();
+            let response = gate
+                .call(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["grpc-status"], "4");
+            assert_eq!(start.elapsed(), Duration::from_secs(expected));
         }
     }
 
@@ -634,7 +717,7 @@ mod tests {
                 .body(Body::empty())
                 .unwrap()
         };
-        let mut gate = OfferGate::new(PendingReply, Some(peer.clone()));
+        let mut gate = OfferGate::new(PendingReply(None), Some(peer.clone()));
         let mut active = (0..32).map(|_| gate.call(request())).collect::<Vec<_>>();
         assert_eq!(
             gate.call(request()).await.unwrap().headers()["grpc-status"],

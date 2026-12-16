@@ -109,6 +109,7 @@ fn open_state() -> WorkflowState {
         pending_updates: BTreeMap::new(),
         admitted_updates: HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -413,6 +414,7 @@ fn a_nexus_operation_result_schedules_its_task_at_close() {
     state.pending_nexus_operations.insert(
         "operation".into(),
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: "operation".into(),
             scheduled_event_id: 12,
             endpoint: "endpoint".into(),
@@ -425,6 +427,7 @@ fn a_nexus_operation_result_schedules_its_task_at_close() {
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),

@@ -301,6 +301,7 @@ fn event_worker_may_ignore(event: &HistoryEvent) -> bool {
     matches!(
         event.kind,
         HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+            | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
             | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
             | HistoryEventKind::NexusOperationCancelRequestFailed { .. }
     )
@@ -656,7 +657,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::NexusOperationStarted { .. } => E::NexusOperationStarted,
         HistoryEventKind::NexusOperationCompleted { .. } => E::NexusOperationCompleted,
         HistoryEventKind::NexusOperationFailed { .. } => E::NexusOperationFailed,
-        HistoryEventKind::NexusOperationCanceled { .. } => E::NexusOperationCanceled,
+        HistoryEventKind::NexusOperationCanceled { .. }
+        | HistoryEventKind::NexusOperationCanceledWithFailure { .. } => E::NexusOperationCanceled,
         HistoryEventKind::NexusOperationTimedOut { .. } => E::NexusOperationTimedOut,
         HistoryEventKind::NexusOperationCancelRequested { .. } => E::NexusOperationCancelRequested,
         HistoryEventKind::NexusOperationCancelRequestCompleted { .. } => {
@@ -685,7 +687,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => {
             E::WorkflowExecutionUpdateRejected
         }
-        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
+        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+        | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. } => {
             E::WorkflowExecutionOptionsUpdated
         }
     };
@@ -1777,7 +1780,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         ),
         HistoryEventKind::NexusOperationScheduled {
             workflow_task_completed_event_id,
-            operation_id: _,
+            operation_id,
             endpoint,
             endpoint_id,
             service,
@@ -1789,6 +1792,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             start_to_close_timeout,
         } => Attributes::NexusOperationScheduledEventAttributes(
             history::NexusOperationScheduledEventAttributes {
+                // This same ID must identify every retry and the signal's
+                // request reference (components/nexusoperations/workflow/commands.go:220-234 @ v1.32.0).
+                request_id: operation_id.clone(),
                 endpoint: endpoint.clone(),
                 endpoint_id: endpoint_id.clone(),
                 service: service.clone(),
@@ -1844,6 +1850,17 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 ..Default::default()
             },
         ),
+        HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id,
+            scheduled_event_id,
+            failure,
+        } => Attributes::NexusOperationCanceledEventAttributes(
+            history::NexusOperationCanceledEventAttributes {
+                request_id: operation_id.clone(),
+                scheduled_event_id: *scheduled_event_id,
+                failure: Some(payload_to_failure(failure)),
+            },
+        ),
         HistoryEventKind::NexusOperationCanceled {
             operation_id,
             scheduled_event_id,
@@ -1855,11 +1872,10 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             history::NexusOperationCanceledEventAttributes {
                 request_id: operation_id.clone(),
                 scheduled_event_id: *scheduled_event_id,
-                // v1.31.0 wraps a CanceledFailureInfo cause inside the outer
-                // NexusOperationExecutionFailureInfo (`createNexusOperationFailure` +
-                // the OperationStateCanceled branch, `completion.go:88-104 @ v1.31.0`);
-                // the caller's `fut.Get` reads it to produce a NexusOperationError
-                // wrapping a CanceledError.
+                // Even without a handler failure the caller needs the operation
+                // wrapper and a canceled cause to recognize Nexus cancellation
+                // (components/nexusoperations/completion.go:90-114 and
+                // components/nexusoperations/executors.go:944-960 @ v1.32.0).
                 failure: Some(proto_failure::Failure {
                     message: "nexus operation completed unsuccessfully".to_string(),
                     failure_info: Some(
@@ -2103,6 +2119,23 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     failure: Some(payload_to_failure(failure)),
                     ..Default::default()
                 },
+            )
+        }
+        // Only field 8 carries these callbacks. Setting the outer fields
+        // would attach them to the workflow itself (service/history/workflow/update/update.go:487-494
+        // and service/history/historybuilder/event_factory.go:413-429 @ v1.32.0).
+        HistoryEventKind::WorkflowUpdateCallbacksAttached { workflow_update_options } => {
+            Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(
+                history::WorkflowExecutionOptionsUpdatedEventAttributes {
+                    workflow_update_options: workflow_update_options.iter().map(|entry|
+                        history::workflow_execution_options_updated_event_attributes::WorkflowUpdateOptionsUpdate {
+                            update_id: entry.update_id.clone(),
+                            attached_request_id: entry.attached_request_id.clone(),
+                            attached_completion_callbacks: decode_each(&entry.update_id, "attached_completion_callbacks", &entry.attached_completion_callbacks),
+                        }
+                    ).collect(),
+                    ..Default::default()
+                }
             )
         }
         HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -2447,7 +2480,10 @@ mod tests {
         event::{HistoryEvent, HistoryEventKind},
         state::{CallbackState, CallbackTrigger, ParentClosePolicy},
     };
-    use tokeira_proto::conversions::common::failure_to_payload;
+    use tokeira_proto::{
+        conversions::common::failure_to_payload,
+        workflowservice::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse},
+    };
     use tokeira_types::{
         Headers, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads, RetryPolicy, RunId, RunKey,
         SearchAttributes, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
@@ -3249,6 +3285,45 @@ mod tests {
             }
             other => panic!("unexpected attributes: {other:?}"),
         }
+    }
+
+    #[test]
+    fn update_attachment_sets_only_nested_options_and_is_ignorable() {
+        let callback = proto_common::Callback {
+            variant: Some(proto_common::callback::Variant::Nexus(
+                proto_common::callback::Nexus {
+                    url: "https://callback.test".into(),
+                    header: Default::default(),
+                },
+            )),
+            links: vec![proto_common::Link::default()],
+        };
+        let event = history_event_to_proto(&HistoryEvent {
+            kind: HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options: vec![tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                    update_id: "update".into(),
+                    attached_request_id: "second".into(),
+                    attached_completion_callbacks: vec![callback.encode_to_vec(), Vec::new()],
+                }],
+            },
+            ..options_updated_event()
+        });
+        assert!(event.worker_may_ignore);
+        assert!(event.links.is_empty());
+        assert_eq!(
+            event.event_type,
+            enums::EventType::WorkflowExecutionOptionsUpdated as i32
+        );
+        assert_eq!(event.attributes, Some(Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(
+            history::WorkflowExecutionOptionsUpdatedEventAttributes {
+                workflow_update_options: vec![history::workflow_execution_options_updated_event_attributes::WorkflowUpdateOptionsUpdate {
+                    update_id: "update".into(),
+                    attached_request_id: "second".into(),
+                    attached_completion_callbacks: vec![callback, proto_common::Callback::default()],
+                }],
+                ..Default::default()
+            }
+        )));
     }
 
     fn options_updated_event() -> HistoryEvent {
@@ -4293,6 +4368,65 @@ mod tests {
             }
             other => panic!("unexpected attributes: {other:?}"),
         }
+    }
+
+    #[test]
+    fn nexus_failure_depth_fits_a_workflow_task_returned_with_history() {
+        let mut failure = proto_failure::Failure {
+            message: "leaf".into(),
+            failure_info: Some(proto_failure::failure::FailureInfo::ApplicationFailureInfo(
+                proto_failure::ApplicationFailureInfo {
+                    details: Some(proto_common::Payloads {
+                        payloads: vec![proto_common::Payload {
+                            external_payloads: vec![
+                                proto_common::payload::ExternalPayloadDetails { size_bytes: 3 },
+                            ],
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        // The deepest reply contains both generated wrappers and the
+        // handler's chain (temporal/api/workflowservice/v1/request_response.proto:343,470).
+        for _ in 1..(90 + 2) {
+            failure = proto_failure::Failure {
+                cause: Some(Box::new(failure)),
+                ..Default::default()
+            };
+        }
+        let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 5,
+            happened_at: OffsetDateTime::UNIX_EPOCH,
+            kind: HistoryEventKind::NexusOperationFailed {
+                operation_id: "op".into(),
+                scheduled_event_id: 4,
+                failure: make_failure_payload(&failure),
+            },
+        };
+        let response = RespondWorkflowTaskCompletedResponse {
+            workflow_task: Some(PollWorkflowTaskQueueResponse {
+                history: Some(history::History {
+                    events: vec![history_event_to_proto(&event)],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decoded =
+            RespondWorkflowTaskCompletedResponse::decode(response.encode_to_vec().as_slice())
+                .unwrap();
+        let history = decoded.workflow_task.unwrap().history.unwrap();
+        let Some(Attributes::NexusOperationFailedEventAttributes(attrs)) =
+            &history.events[0].attributes
+        else {
+            panic!()
+        };
+        assert_eq!(attrs.failure.as_ref(), Some(&failure));
     }
 
     #[test]

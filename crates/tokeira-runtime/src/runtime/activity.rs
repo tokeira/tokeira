@@ -1717,12 +1717,23 @@ where
 
     /// Persist a worker outcome using the acquisition that published its task.
     /// A stale, expired or consumed incarnation is acknowledged without changing
-    /// history; a transient repository error leaves discovery responsible for retry.
+    /// history. A conversion error returns false until the stop commits.
+    /// Discovery retries a failed write under the original acquisition.
     pub async fn resolve_nexus_worker_result(
         &self,
         authority: crate::NexusDeliveryAuthority,
         result: crate::NexusWorkerResult,
     ) -> Result<bool> {
+        // Count a consumed reply even during a temporary lease lapse.
+        // Only a valid acquisition can commit. On renewal the same
+        // acquisition retries the stop without calling the handler.
+        if let crate::NexusWorkerResult::ConversionFailed(error) = &result
+            && !authority
+                .attempt
+                .retry_nexus_conversion(self.identities.as_ref(), error)
+        {
+            return Ok(false);
+        }
         if !authority.active() {
             return Ok(false);
         }
@@ -1746,6 +1757,11 @@ where
             return Ok(false);
         };
         let command = match (row.incarnation.key.kind, result) {
+            (_, crate::NexusWorkerResult::ConversionFailed(_)) => Command::NexusDeliveryStopped {
+                operation_id: pending.operation_id.clone(),
+                incarnation: row.incarnation,
+                now: self.clock.now(),
+            },
             (
                 tokeira_kernel::OperationKind::NexusStart,
                 crate::NexusWorkerResult::Start(resolution),
@@ -1815,19 +1831,64 @@ where
         expected_attempt: Option<u32>,
         resolution: tokeira_kernel::NexusResolution,
     ) -> Result<bool> {
-        match self
-            .submit_for_owned_shard(
-                run_key,
-                Command::NexusOperationResolved(tokeira_kernel::NexusOperationResolvedRequest {
-                    expected_attempt,
-                    operation_id,
-                    scheduled_event_id,
-                    resolution,
-                    now: self.clock.now(),
-                }),
-            )
-            .await
+        // A reset can close the original run between a read and the lane
+        // commit. Retry only a callback rejected by that fence, never a stale
+        // attempt, timeout or mismatched request. The reset prefix preserves
+        // the request ID (operation_id) and scheduled event, both checked by
+        // the kernel again on the current run
+        // (components/nexusoperations/completion.go:199-217,238-247 @ v1.32.0).
+        let callback = match &resolution {
+            tokeira_kernel::NexusResolution::CompletionReceived {
+                namespace_id,
+                workflow_id,
+                ..
+            } if !operation_id.is_empty() => Some(namespace_id.zip(workflow_id.clone())),
+            _ => None,
+        };
+        let command =
+            Command::NexusOperationResolved(tokeira_kernel::NexusOperationResolvedRequest {
+                expected_attempt,
+                operation_id,
+                scheduled_event_id,
+                resolution,
+                now: self.clock.now(),
+            });
+        let retry = callback.map(|target| (target, command.clone()));
+        let mut result = self.submit_for_owned_shard(run_key, command).await;
+        if let Some((target, command)) = retry
+            && let Err(error) = &result
+            && let Some(KernelRejected(rejection)) = error.downcast_ref::<KernelRejected>()
         {
+            // A deleted original has no identity to recover from storage.
+            // A legacy token can follow a reset only while that run exists.
+            let identity = match rejection {
+                tokeira_kernel::Reject::MissingRun => target,
+                tokeira_kernel::Reject::RunClosed(_) => match target {
+                    Some(identity) => Some(identity),
+                    None => match self.repo.load_run(run_key).await? {
+                        LoadedRun::Existing(original) => {
+                            Some((original.namespace_id, original.workflow_id))
+                        }
+                        LoadedRun::Absent => None,
+                    },
+                },
+                _ => None,
+            };
+            if let Some((namespace_id, workflow_id)) = identity
+                && let Some(current) = self
+                    .repo
+                    .resolve_execution(&ExecutionRef {
+                        namespace_id,
+                        workflow_id,
+                        run_id: None,
+                    })
+                    .await?
+                && current != run_key
+            {
+                result = self.submit_for_owned_shard(current, command).await;
+            }
+        }
+        match result {
             Ok(_) => Ok(true),
             Err(error)
                 if error
@@ -2835,6 +2896,7 @@ where
             );
         }
         crate::outbound::driver::Attempt {
+            nexus_retry: None,
             acquisition: acquisition.clone(),
             fence: fence.clone(),
         }
@@ -3311,6 +3373,7 @@ mod tests {
             pending_updates: BTreeMap::new(),
             admitted_updates: HashSet::new(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),

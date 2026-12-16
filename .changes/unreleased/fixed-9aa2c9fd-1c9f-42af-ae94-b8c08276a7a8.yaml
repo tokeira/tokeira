@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus checks error fields in wire order, keeps conversion retries through lease renewal and limits discovery reads so parked operations cannot monopolize the driver.
+time: 2026-12-15T18:17:09+00:00
+custom:
+    Slice: 9aa2c9fd-1c9f-42af-ae94-b8c08276a7a8

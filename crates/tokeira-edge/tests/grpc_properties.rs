@@ -402,6 +402,7 @@ proptest! {
             WorkflowCommand::UpdateCompleted { .. }
             | WorkflowCommand::UpdateRejected { .. }
             | WorkflowCommand::RequestNewWorkflowTask
+            | WorkflowCommand::InvalidNexusOperation { .. }
             | WorkflowCommand::InvalidSearchAttributes { .. }
             | WorkflowCommand::InvalidDuration { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_err());
@@ -422,6 +423,7 @@ proptest! {
             WorkflowCommand::UpdateCompleted { .. }
             | WorkflowCommand::UpdateRejected { .. }
             | WorkflowCommand::RequestNewWorkflowTask
+            | WorkflowCommand::InvalidNexusOperation { .. }
             | WorkflowCommand::InvalidSearchAttributes { .. }
             | WorkflowCommand::InvalidDuration { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_err());

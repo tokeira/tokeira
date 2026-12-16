@@ -17,13 +17,14 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use opentelemetry::{
     KeyValue,
     propagation::{Injector, TextMapPropagator},
     trace::TraceContextExt as _,
 };
+use prost::Message as _;
 use time::OffsetDateTime;
 use tokeira_clock::{Clock, system_clock};
 use tokeira_kernel::{
@@ -35,7 +36,9 @@ use tokeira_kernel::{
 use tokeira_observability::ChannelTraceContext;
 use tokeira_proto::{
     conversions::common::{failure_to_payload, payloads_from_domain},
-    public::temporal::api::failure::v1 as failure_proto,
+    public::temporal::api::{
+        enums::v1::NexusHandlerErrorRetryBehavior, failure::v1 as failure_proto,
+    },
 };
 use tokeira_storage::{
     CommitResult, DispatchableActivityTask, DispatchableWorkflowTask, RunRepository,
@@ -56,8 +59,8 @@ use crate::{
         NexusCompletion, NexusCompletionClient, NexusCompletionFailureBody,
         NexusCompletionRuntimeConfig, NexusEndpointRegistry, NexusHttpClient, NexusHttpFailureBody,
         NexusNamespaceResolver, NexusTaskBroker, NexusTimeoutEntry, NexusTimeoutTrackingState,
-        SYSTEM_CALLBACK_URL, TEMPORAL_CALLBACK_TOKEN_HEADER, nexus_completion_backoff,
-        nexus_operation_next_attempt_at,
+        SYSTEM_CALLBACK_URL, TEMPORAL_CALLBACK_TOKEN_HEADER, nexus_backoff_at,
+        nexus_completion_backoff,
     },
     scanner::pick_lane_for_run_key,
     shard::ShardOwner,
@@ -67,6 +70,7 @@ use tracing::Instrument as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 mod outbound;
+mod temporal_failure;
 
 /// Invoke a Nexus completion with the workflow plane's header and local-listener
 /// rules (`components/callbacks/nexus_invocation.go @ v1.31.0`). Classification and
@@ -78,6 +82,22 @@ pub async fn invoke_nexus_callback(
     header: &HashMap<String, String>,
     completion: NexusCompletion,
     links: &[Link],
+) -> Result<CompletionDeliveryOutcome> {
+    invoke_nexus_callback_with_start_time(client, config, url, header, completion, links, None)
+        .await
+}
+
+/// Carry the workflow start or activity schedule time so a completion
+/// delivered before the start reply can date the caller's start event
+/// (common/nexus/nexusrpc/completion.go:166-177 @ v1.32.0).
+pub async fn invoke_nexus_callback_with_start_time(
+    client: &dyn NexusCompletionClient,
+    config: &NexusCompletionRuntimeConfig,
+    url: &str,
+    header: &HashMap<String, String>,
+    completion: NexusCompletion,
+    links: &[Link],
+    start_time: Option<OffsetDateTime>,
 ) -> Result<CompletionDeliveryOutcome> {
     // Look the token header up case-INSENSITIVELY. HTTP header names are
     // case-insensitive, and the inbound `StartWorkflowExecution` path lowercases
@@ -114,9 +134,9 @@ pub async fn invoke_nexus_callback(
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
 
-    // Resolve the `temporal://system` sentinel to the configured local listener (the
-    // loopback v1.31.0 performs via `routeSystemCallbackRequest`), appending the fixed
-    // completion path; external URLs already encode their own path and are posted as-is.
+    // Only the exact system URL selects the local listener. A caller-supplied
+    // source header must never redirect an external request to it
+    // (chasm/lib/callback/config.go:41-48 and chasm/lib/callback/request.go:116-122 @ v1.32.0).
     let target = if url == SYSTEM_CALLBACK_URL {
         crate::nexus::system_callback_post_url(&config.system_callback_url)
     } else {
@@ -124,7 +144,14 @@ pub async fn invoke_nexus_callback(
     };
 
     client
-        .complete_operation(&target, &token, &operation_token, completion, links)
+        .complete_with_start_time(
+            &target,
+            &token,
+            &operation_token,
+            completion,
+            links,
+            start_time,
+        )
         .await
 }
 
@@ -500,13 +527,13 @@ where
         injector.values
     }
 
-    /// Record an External-endpoint outbound Nexus request metric
+    /// Record an outbound Nexus request metric
     /// (`nexus_outbound_requests` + `_latency`), resolving the originator namespace *name*
     /// via the injected resolver (the publisher holds only the [`RunKey`]/[`NamespaceId`]).
     /// A no-op when no resolver is wired (unit harnesses) or the namespace cannot be
     /// resolved — the metric is observability and never blocks the operation. Runs in the
     /// schedule dispatch's spawned task, off the commit path.
-    async fn record_external_outbound_metric(
+    async fn record_nexus_outbound_metric(
         &self,
         originator_run_key: RunKey,
         method: &str,
@@ -524,7 +551,7 @@ where
         let Ok(Some(namespace)) = resolver.name_for_id(namespace_id).await else {
             return;
         };
-        // External endpoints are not worker-via-frontend, so the failure source is unset.
+        // Pre-dispatch rejections and direct HTTP calls have no worker failure source.
         runtime_metrics::record_nexus_outbound_request(&namespace, method, "_unknown_", outcome);
         runtime_metrics::record_nexus_outbound_latency(&namespace, method, latency);
     }
@@ -618,6 +645,98 @@ where
         ))
     }
 
+    // Closing flushes buffered updates, so their event IDs give registration
+    // order. Count backwards from the final list to distinguish identical
+    // registrations, including requests attaching zero or several callbacks
+    // (service/history/workflow/mutable_state_impl.go:881-912 @ v1.32.0).
+    async fn callback_attachments(&self, state: &WorkflowState) -> Result<Vec<Option<Arc<str>>>> {
+        let mut attachments = vec![None; state.completion_callbacks.len()];
+        let mut updates: Vec<_> = state
+            .request_id_infos
+            .iter()
+            .filter(|(_, info)| {
+                !info.buffered
+                    && info.event_type
+                        == tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32
+            })
+            .collect();
+        updates.sort_unstable_by_key(|(_, info)| std::cmp::Reverse(info.event_id));
+        let mut end = state.completion_callbacks.len();
+        for (request_id, info) in updates {
+            let Some(event) = self
+                .repo
+                .read_history_event(state.run_key, info.event_id)
+                .await?
+            else {
+                anyhow::bail!("missing callback attachment event {}", info.event_id);
+            };
+            let tokeira_kernel::HistoryEventKind::WorkflowExecutionOptionsUpdated {
+                attached_completion_callbacks,
+                completion_callbacks,
+                ..
+            } = event.kind
+            else {
+                continue;
+            };
+            let Some(first) = end.checked_sub(attached_completion_callbacks.len()) else {
+                // A replacement can detach registrations from older updates.
+                break;
+            };
+            let request: Arc<str> = Arc::from(request_id.as_str());
+            for (index, original) in (first..end).zip(attached_completion_callbacks) {
+                let callback = &state.completion_callbacks[index];
+                if original.spec == callback.spec
+                    && original.registration_time == callback.registration_time
+                {
+                    attachments[index] = Some(request.clone());
+                }
+            }
+            if first == 0 || !matches!(completion_callbacks, tokeira_kernel::FieldChange::Unchanged)
+            {
+                break;
+            }
+            end = first;
+        }
+        Ok(attachments)
+    }
+
+    async fn callback_link(
+        &self,
+        state: &WorkflowState,
+        callback_index: usize,
+    ) -> Result<Option<Link>> {
+        let Some(resolver) = &self.namespace_resolver else {
+            return Ok(None);
+        };
+        let Some(namespace) = resolver.name_for_id(state.namespace_id).await? else {
+            return Ok(None);
+        };
+        let index = self
+            .completion_callback_tracking
+            .attachment_index(state.run_key);
+        // No tracker lock spans storage I/O. Concurrent first deliveries share
+        // one lookup, and an interrupted reconstruction never publishes a prefix.
+        let attachments = index
+            .get_or_try_init(|| self.callback_attachments(state))
+            .await?;
+        let reference = match &attachments[callback_index] {
+            Some(request_id) => tokeira_kernel::LinkWorkflowEventReference::RequestId {
+                request_id: request_id.to_string(),
+                event_type: tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32,
+            },
+            None => tokeira_kernel::LinkWorkflowEventReference::Event {
+                event_id: 1,
+                event_type: tokeira_proto::enums::EventType::WorkflowExecutionStarted as i32,
+            },
+        };
+        Ok(Some(Link::WorkflowEvent {
+            namespace,
+            workflow_id: state.workflow_id.0.clone(),
+            run_id: state.run_id.0.to_string(),
+            reference: Some(reference),
+        }))
+    }
+
     /// Fire one completion callback: build the Nexus completion from the terminal
     /// `outcome`, POST it to the callback URL (resolving `temporal://system` to the
     /// configured local listener), and record the attempt outcome on the closed run via
@@ -690,17 +809,27 @@ where
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
+        let links = match self.callback_link(&state, callback_index).await {
+            Ok(Some(link)) => vec![link],
+            // Registration links name the caller. Echoing them would make
+            // the missing start point back to its own scheduled event.
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(?error, "cannot read Nexus callback attachment");
+                return;
+            }
+        };
         let delivery = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
             _ = attempt.acquisition.cancel.cancelled() => return,
-            result = tokio::time::timeout(std::time::Duration::from_secs(60), invoke_nexus_callback(
+            result = tokio::time::timeout(std::time::Duration::from_secs(60), invoke_nexus_callback_with_start_time(
             self.nexus_completion_client.as_ref(),
             &self.nexus_completion_config,
             url,
             &headers,
             completion,
-            &callback.links,
+            &links, Some(state.started_at),
         )) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("callback delivery timed out"))),
         };
 
@@ -814,41 +943,30 @@ where
     }
 }
 
-/// Wrap a terminal outbound-call failure in the caller-visible Nexus operation failure.
-/// v1.31.0 records the operation identity on the outer `NexusOperationFailureInfo` and
-/// the concrete call error as its cause (`handleNonRetryableStartOperationError` and
-/// `createNexusOperationFailure`, `components/nexusoperations/executors.go:533-560,
-/// 878-899 @ v1.31.0`). Keeping that nesting matters to SDKs and to the functional
-/// corpus, which reads the cause rather than the generic outer message.
-fn terminal_nexus_call_failure_resolution(
-    message: String,
-    cause_type: &str,
-    non_retryable: bool,
-    endpoint: &str,
-    service: &str,
-    operation: &str,
-    scheduled_event_id: i64,
+// Only a terminal start wraps the cause in the operation identity
+// (components/nexusoperations/executors.go:579-604 @ v1.32.0).
+fn terminal_nexus_failure(
+    pending: &PendingNexusOperation,
+    cause: failure_proto::Failure,
 ) -> tokeira_kernel::NexusResolution {
-    let cause = failure_proto::Failure {
-        message,
-        failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-            failure_proto::ApplicationFailureInfo {
-                r#type: cause_type.to_string(),
-                non_retryable,
-                ..Default::default()
-            },
-        )),
-        ..Default::default()
-    };
+    tokeira_kernel::NexusResolution::Failed {
+        failure: wrapped_operation_failure(pending, cause),
+    }
+}
+
+fn wrapped_operation_failure(
+    pending: &PendingNexusOperation,
+    cause: failure_proto::Failure,
+) -> Payload {
     let wrapped = failure_proto::Failure {
         message: "nexus operation completed unsuccessfully".to_string(),
         failure_info: Some(
             failure_proto::failure::FailureInfo::NexusOperationExecutionFailureInfo(
                 failure_proto::NexusOperationFailureInfo {
-                    scheduled_event_id,
-                    endpoint: endpoint.to_string(),
-                    service: service.to_string(),
-                    operation: operation.to_string(),
+                    scheduled_event_id: pending.scheduled_event_id,
+                    endpoint: pending.endpoint.clone(),
+                    service: pending.service.clone(),
+                    operation: pending.operation.clone(),
                     ..Default::default()
                 },
             ),
@@ -857,15 +975,13 @@ fn terminal_nexus_call_failure_resolution(
         ..Default::default()
     };
 
-    tokeira_kernel::NexusResolution::Failed {
-        failure: failure_to_payload(&wrapped),
-    }
+    failure_to_payload(&wrapped)
 }
 
-/// Convert an untyped outbound call error to the public failure shape used by
-/// v1.31.0's `callErrToFailure`. Cancellation events store this direct failure;
-/// operation-terminal events wrap it separately in `NexusOperationFailureInfo`.
-fn call_error_failure(message: String, non_retryable: bool) -> failure_proto::Failure {
+/// Attempt state and cancellation events store a direct failure. A terminal
+/// operation event wraps it in `NexusOperationFailureInfo`
+/// (components/nexusoperations/executors.go:579-596,864-878,1081-1089 @ v1.32.0).
+pub(crate) fn call_error_failure(message: String, non_retryable: bool) -> failure_proto::Failure {
     failure_proto::Failure {
         message,
         failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
@@ -879,73 +995,196 @@ fn call_error_failure(message: String, non_retryable: bool) -> failure_proto::Fa
     }
 }
 
-/// Convert an external Nexus handler error without adding the parent operation
-/// wrapper. This direct failure is what cancellation attempt state and
-/// `NexusOperationCancelRequestFailed` carry in v1.31.0.
+// Locally generated frontend errors carry their own message and no cause
+// (common/nexus/nexusrpc/failure_converter.go:67-96 @ v1.32.0).
+pub(crate) fn handler_failure(error_type: &str, message: &str) -> failure_proto::Failure {
+    failure_proto::Failure {
+        message: message.to_owned(),
+        failure_info: Some(
+            failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
+                failure_proto::NexusHandlerFailureInfo {
+                    r#type: error_type.to_owned(),
+                    ..Default::default()
+                },
+            ),
+        ),
+        ..Default::default()
+    }
+}
+
+// A typed failure carries its own message. A status-derived handler
+// error wraps the response body as its cause and has no message itself
+// (common/nexus/nexusrpc/client.go:98-133, common/nexus/failure.go:192-205,231-288
+// and components/nexusoperations/executors.go:1062-1079 @ v1.32.0).
 fn external_handler_failure(
     error_type: &str,
     failure: Option<&NexusHttpFailureBody>,
-) -> failure_proto::Failure {
-    let app_cause = failure.map(|body| {
-        let details = if body.metadata.is_empty() && body.details.is_null() {
-            None
+) -> Result<failure_proto::Failure> {
+    if let Some(body) = failure
+        && body.metadata_value("type") == Some("nexus.HandlerError")
+    {
+        return nexus_failure_to_temporal(body);
+    }
+    let handler = failure_proto::Failure {
+        cause: failure
+            .map(nexus_failure_to_temporal)
+            .transpose()?
+            .map(Box::new),
+        ..handler_failure(error_type, "")
+    };
+    validate_nexus_failure(&handler)?;
+    Ok(handler)
+}
+
+// prost 0.14's private RECURSION_LIMIT is 100 (src/lib.rs:30). Reserve
+// five nested messages through a returned workflow task's history event
+// and its failure, one for a root handler inside the operation
+// wrapper, and four for application info → payloads → payload → external
+// details. Otherwise payload_to_failure can replace the chain with lossy
+// text, or the returned history itself can fail to decode.
+pub(crate) const MAX_NEXUS_FAILURE_DEPTH: usize = 100 - 5 - 1 - 4;
+
+// Each opaque node embeds its cause suffix (common/nexus/failure.go:290-309
+// @ v1.32.0). A small HTTP body can therefore exceed the whole history
+// batch limit enforced by storage::growth::check_commit. Check the proto
+// bytes stored in the payload, including tags and nested length prefixes.
+fn ensure_failure_size(failure: &failure_proto::Failure, limit: usize) -> Result<()> {
+    ensure!(
+        failure.encoded_len() <= limit,
+        "Nexus failure exceeds transaction size limit"
+    );
+    Ok(())
+}
+
+// Reserve half a transaction (2 MiB at the stock limit). A terminal
+// transition can also fabricate a start and schedule a workflow task.
+// Their envelopes, payload metadata, identifiers and repeated token fit
+// well within one Nexus payload. Storage still meters the complete batch.
+fn nexus_failure_budget() -> usize {
+    crate::run_growth::run_growth_limits().transaction_size / 2
+}
+
+/// Native Temporal failures from workers and loopback callbacks bypass
+/// Nexus JSON conversion but must fit the same history and decode limits.
+pub fn validate_nexus_failure(failure: &failure_proto::Failure) -> Result<()> {
+    let handler = matches!(
+        failure.failure_info,
+        Some(failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(_))
+    );
+    ensure!(
+        std::iter::successors(Some(failure), |f| f.cause.as_deref())
+            .nth(MAX_NEXUS_FAILURE_DEPTH + usize::from(handler))
+            .is_none(),
+        "Nexus failure cause chain too deep"
+    );
+    ensure_failure_size(failure, nexus_failure_budget())
+}
+
+/// Convert a Nexus failure for history or pending attempt state. Reject
+/// malformed details and unrepresentable chains before a resolution exists.
+pub fn nexus_failure_to_temporal(body: &NexusHttpFailureBody) -> Result<failure_proto::Failure> {
+    let limit = MAX_NEXUS_FAILURE_DEPTH + usize::from(body.is_handler());
+    let nodes: Vec<_> = std::iter::successors(Some(body), |f| f.cause.as_deref())
+        .take(limit + 1)
+        .collect();
+    ensure!(nodes.len() <= limit, "Nexus failure cause chain too deep");
+
+    // Build inside out so an oversized suffix stops conversion before
+    // another copy is made for every ancestor.
+    let bytes = nexus_failure_budget();
+    let mut cause = None;
+    for (depth, node) in nodes.into_iter().enumerate().rev() {
+        let mut failure = http_failure_node(node, limit - depth)?;
+        if let Some(explicit) = cause {
+            failure.cause = Some(explicit);
+        }
+        ensure_failure_size(&failure, bytes)?;
+        cause = Some(Box::new(failure));
+    }
+    Ok(*cause.expect("the chain includes its root"))
+}
+
+fn http_failure_node(
+    body: &NexusHttpFailureBody,
+    remaining: usize,
+) -> Result<failure_proto::Failure> {
+    let kind = body.metadata_value("type");
+    let details = || {
+        body.details
+            .as_ref()
+            .context("missing Nexus failure details")
+    };
+    let mut failure = failure_proto::Failure {
+        message: body.message.clone(),
+        stack_trace: body.stack_trace.clone(),
+        ..Default::default()
+    };
+    // The outer failure owns the text, even if a Temporal peer includes
+    // it inside its proto JSON (common/nexus/failure.go:198-207 @ v1.32.0).
+    if kind == Some("temporal.api.failure.v1.Failure") {
+        let mut embedded = temporal_failure::decode(details()?, remaining, body.cause.is_some())?;
+        embedded.message = failure.message;
+        embedded.stack_trace = failure.stack_trace;
+        return Ok(embedded);
+    }
+    // A malformed typed value must fail conversion before a terminal
+    // resolution is committed (common/nexus/failure.go:208-259 @ v1.32.0).
+    if kind == Some("nexus.OperationError") {
+        failure.failure_info = Some(if body.operation_state()? == "canceled" {
+            failure_proto::failure::FailureInfo::CanceledFailureInfo(Default::default())
         } else {
-            let mut object = serde_json::Map::new();
-            object.insert(
-                "message".to_string(),
-                serde_json::Value::String(String::new()),
-            );
-            if !body.metadata.is_empty() {
-                object.insert(
-                    "metadata".to_string(),
-                    serde_json::to_value(&body.metadata).unwrap_or(serde_json::Value::Null),
-                );
-            }
-            if !body.details.is_null() {
-                object.insert("details".to_string(), body.details.clone());
-            }
-            let data = serde_json::to_vec(&serde_json::Value::Object(object)).unwrap_or_default();
-            Some(payloads_from_domain(&Payloads(vec![Payload {
+            failure_proto::failure::FailureInfo::ApplicationFailureInfo(
+                failure_proto::ApplicationFailureInfo {
+                    r#type: "OperationError".into(),
+                    non_retryable: true,
+                    ..Default::default()
+                },
+            )
+        });
+    } else if kind == Some("nexus.HandlerError") {
+        let (error_type, retry_override) = body.handler_fields()?;
+        failure.encoded_attributes = temporal_failure::handler_attributes(details()?)?;
+        failure.failure_info = Some(
+            failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
+                failure_proto::NexusHandlerFailureInfo {
+                    r#type: error_type,
+                    retry_behavior: match retry_override {
+                        Some(true) => NexusHandlerErrorRetryBehavior::Retryable as i32,
+                        Some(false) => NexusHandlerErrorRetryBehavior::NonRetryable as i32,
+                        None => NexusHandlerErrorRetryBehavior::Unspecified as i32,
+                    },
+                },
+            ),
+        );
+    } else if body.metadata.is_some() || body.details.is_some() {
+        // A non-nil empty map selects NexusFailure, but does not by itself
+        // supply a details payload (common/nexus/failure.go:198,261-278,290-316 @ v1.32.0).
+        let details = body.generic_details()?.map(|data| {
+            payloads_from_domain(&Payloads(vec![Payload {
                 data,
                 metadata: std::collections::BTreeMap::from([(
                     "encoding".to_string(),
                     b"json/plain".to_vec(),
                 )]),
                 external_payloads: Vec::new(),
-            }])))
-        };
-        failure_proto::Failure {
-            message: body.message.clone(),
-            failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-                failure_proto::ApplicationFailureInfo {
-                    r#type: "NexusFailure".to_string(),
-                    details,
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }
-    });
-
-    failure_proto::Failure {
-        message: failure.map(|body| body.message.clone()).unwrap_or_default(),
-        failure_info: Some(
-            failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
-                failure_proto::NexusHandlerFailureInfo {
-                    r#type: error_type.to_string(),
-                    retry_behavior: 0,
-                },
-            ),
-        ),
-        cause: app_cause.map(Box::new),
-        ..Default::default()
+            }]))
+        });
+        failure.failure_info = Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
+            failure_proto::ApplicationFailureInfo {
+                r#type: "NexusFailure".to_owned(),
+                details,
+                ..Default::default()
+            },
+        ));
     }
+    Ok(failure)
 }
 
-/// Apply the runtime-owned retry decision to one cancellation call failure. The
-/// parent operation's schedule-to-close deadline remains the terminal cap; the
-/// kernel receives only the resulting deadline/outcome and performs no policy math.
-fn cancellation_failure_outcome(
+/// A timer may win while cancellation backs off. Only a non-retryable
+/// failure ends the cancellation (components/nexusoperations/executors.go:861-895
+/// and components/nexusoperations/statemachine.go:626-638 @ v1.32.0).
+pub fn cancellation_failure_outcome(
+    identities: &dyn tokeira_types::IdentitySource,
     pending: &PendingNexusOperation,
     failure: failure_proto::Failure,
     retryable: bool,
@@ -957,65 +1196,14 @@ fn cancellation_failure_outcome(
         .as_ref()
         .map(|cancellation| cancellation.attempt)
         .unwrap_or_default();
-    if retryable
-        && let Some(next_attempt_at) = nexus_operation_next_attempt_at(
-            failed_attempts,
-            pending.scheduled_at,
-            pending.schedule_to_close_timeout,
-            now,
-        )
-    {
+    if retryable {
         return NexusCancellationAttemptOutcome::RetryableFailure {
             failure,
-            next_attempt_at,
+            completed_at: now,
+            next_attempt_at: nexus_backoff_at(identities, failed_attempts, now),
         };
     }
     NexusCancellationAttemptOutcome::NonRetryableFailure { failure }
-}
-
-/// Rehydrate an External-endpoint Nexus *handler* error (a non-2xx HTTP response) into the
-/// caller's failure chain so the SDK decodes it as `NexusOperationError -> HandlerError ->
-/// ApplicationError(+details)`.
-///
-/// Mirrors v1.31.0's history-service conversion (`NexusFailureToTemporalFailure`,
-/// `common/nexus/failure.go:181-305 @ v1.31.0`) and the worker-path
-/// `wrap_handler_failure_as_resolution`: an outer `NexusOperationFailureInfo` (the operation
-/// failed) wraps a `NexusHandlerFailureInfo{type}` whose cause is a generic
-/// `ApplicationFailureInfo{type:"NexusFailure"}` carrying the handler's `nexus.Failure`
-/// (`{metadata, details}`, message cleared) as a `json/plain` details payload — so the SDK's
-/// `appErr.Details(&nexus.Failure)` recovers the original metadata and details.
-fn external_handler_error_resolution(
-    error_type: &str,
-    failure: Option<&NexusHttpFailureBody>,
-    endpoint: &str,
-    service: &str,
-    operation: &str,
-    scheduled_event_id: i64,
-) -> tokeira_kernel::NexusResolution {
-    let handler_failure = external_handler_failure(error_type, failure);
-
-    let wrapped = failure_proto::Failure {
-        message: "nexus operation completed unsuccessfully".to_string(),
-        failure_info: Some(
-            failure_proto::failure::FailureInfo::NexusOperationExecutionFailureInfo(
-                failure_proto::NexusOperationFailureInfo {
-                    scheduled_event_id,
-                    endpoint: endpoint.to_string(),
-                    service: service.to_string(),
-                    operation: operation.to_string(),
-                    // operation_id / operation_token are deprecated wire fields; leave them
-                    // defaulted (empty) rather than naming the deprecated fields.
-                    ..Default::default()
-                },
-            ),
-        ),
-        cause: Some(Box::new(handler_failure)),
-        ..Default::default()
-    };
-
-    tokeira_kernel::NexusResolution::Failed {
-        failure: failure_to_payload(&wrapped),
-    }
 }
 
 /// Wrap an originating failure `Payload` into the completion failure body bytes.
@@ -1129,6 +1317,10 @@ where
     ) -> Result<()> {
         self.publish_routed(committed.run_key, execution_home, Some(committed), ops)
             .await
+    }
+
+    async fn metric_namespace(&self, namespace_id: NamespaceId) -> Option<String> {
+        self.resolve_namespace_name(namespace_id).await
     }
 
     async fn submit_to_run(&self, run_key: RunKey, command: Command) -> Result<CommitResult> {

@@ -1053,7 +1053,8 @@ where
         let activity_tracking =
             ActivityTrackingState::default().with_metric_namespaces(namespace_resolver.clone());
         let nexus_timeout_tracking = NexusTimeoutTrackingState::default();
-        let completion_callback_tracking = CompletionCallbackTrackingState::default();
+        let completion_callback_tracking =
+            CompletionCallbackTrackingState::with_run_capacity(config.cache_max_entries);
         #[cfg(feature = "test-support")]
         {
             shard_owner
@@ -1097,6 +1098,10 @@ where
             NexusTaskBroker::default().with_stack(identities.clone(), runtime_shutdown.clone());
         #[cfg(feature = "test-support")]
         let nexus_task_broker = nexus_task_broker.with_hint_gate(hint_gate.clone());
+        let nexus_timeout_tracking = NexusTimeoutTrackingState {
+            broker: Some(nexus_task_broker.clone()),
+            ..nexus_timeout_tracking
+        };
         #[cfg(feature = "test-support")]
         let pass_configs = (
             timer_config.clone(),
@@ -1913,13 +1918,14 @@ where
         self.update_registry.clone()
     }
 
+    /// Take the committed start's update payloads once. The lane decides
+    /// redelivery from the start kind, independent of the caller's retry hint.
     pub fn pending_update_transports(
         &self,
         run_key: RunKey,
-        include_sent: bool,
+        _include_sent: bool,
     ) -> Vec<AdmittedUpdateRequest> {
-        self.update_registry
-            .drain_pending_updates(run_key, include_sent)
+        self.update_registry.drain_pending_updates(run_key, None)
     }
 
     pub fn resolve_update_transport(
@@ -2170,6 +2176,7 @@ fn is_externally_routed_command(command: &Command) -> bool {
         Command::Start(_)
             | Command::SignalWithStart(_)
             | Command::Update(_)
+            | Command::AttachUpdateCallbacks { .. }
             | Command::Signal(_)
             | Command::Cancel(_)
             | Command::Terminate(_)
@@ -3930,6 +3937,7 @@ pub(crate) mod tests {
 
         let scheduled_at = OffsetDateTime::now_utc() - Duration::seconds(10);
         let base = PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: "op".to_string(),
             scheduled_event_id: 11,
             endpoint: "ep".to_string(),
@@ -3942,6 +3950,7 @@ pub(crate) mod tests {
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),

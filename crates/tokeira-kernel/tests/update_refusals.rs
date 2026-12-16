@@ -341,8 +341,165 @@ fn a_response_after_a_response_in_the_same_task_is_provisionally_completed() {
     );
 }
 
+fn check_attachments(outcome: u8, arrivals: Vec<(u8, u8, u8)>) -> Result<(), TestCaseError> {
+    let mut run = Run::start();
+    run.admit("u").unwrap();
+    let mut expected = Vec::new();
+    let mut buffered = BTreeSet::new();
+    let mut arrivals = arrivals;
+    arrivals.extend([(1, 9, 42), (3, 10, 43), (4, 10, 44)]);
+    arrivals.sort_by_key(|(when, _, _)| *when);
+    let mut arrivals = arrivals.into_iter().peekable();
+    for when in 0..6 {
+        match when {
+            1 => run.started_task(),
+            2 if outcome == 0 => run.complete(vec![rejected("u")]).unwrap(),
+            2 if outcome == 1 => run
+                .apply(Command::Terminate(tokeira_kernel::TerminateRequest {
+                    reason: "closed".into(),
+                    details: None,
+                    identity: "operator".into(),
+                    links: vec![],
+                    request: request("close"),
+                    now: now(),
+                }))
+                .unwrap(),
+            2 => {
+                let mut acceptance = accepted("u");
+                if let UpdateProtocolBody::Accepted {
+                    accepted_request: Some(r),
+                    ..
+                } = &mut acceptance
+                {
+                    r.request_id = "original".into();
+                }
+                let mut messages = vec![acceptance];
+                if outcome == 2 {
+                    messages.push(responded("u"));
+                }
+                run.complete(messages).unwrap();
+            }
+            3 if outcome == 3 => run.started_task(),
+            4 if outcome == 3 => run.complete(vec![]).unwrap(),
+            5 if outcome == 3 => run.complete(vec![responded("u")]).unwrap(),
+            _ => {}
+        }
+        if when >= 2 {
+            prop_assert!(run.state.held_update_callbacks.is_empty());
+        }
+        while let Some((_, key, data)) = arrivals.next_if(|(stage, _, _)| *stage == when) {
+            let id = match key {
+                0 => "start".into(),
+                1 => "original".into(),
+                _ => key.to_string(),
+            };
+            let options = tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: id.clone(),
+                attached_completion_callbacks: vec![vec![data], vec![]],
+            };
+            let survives = (when == 1 && outcome >= 2) || ((2..=4).contains(&when) && outcome == 3);
+            if survives
+                && key > 1
+                && !expected
+                    .iter()
+                    .any(|r: &tokeira_kernel::WorkflowUpdateOptionsUpdate| {
+                        r.attached_request_id == id
+                    })
+            {
+                if when == 3 {
+                    buffered.insert(id.clone());
+                }
+                expected.push(options.clone());
+            }
+            let sent = run.state.admitted_updates.contains("u")
+                && run
+                    .state
+                    .pending_workflow_task
+                    .as_ref()
+                    .is_some_and(|task| task.started_event_id.is_some());
+            run.apply(Command::AttachUpdateCallbacks {
+                options,
+                sent,
+                now: now(),
+                principal: None,
+            })
+            .unwrap();
+            prop_assert!(run.state.completion_callbacks.is_empty());
+            if when < 2 || buffered.contains(&id) && when == 3 {
+                prop_assert!(!run.history.iter().any(|e| matches!(&e.kind, HistoryEventKind::WorkflowUpdateCallbacksAttached { workflow_update_options } if workflow_update_options[0].attached_request_id == id)), "premature attachment");
+            }
+        }
+        if when == 1 {
+            prop_assert!(run.state.held_update_callbacks.contains_key("u"));
+        }
+    }
+    let accepted_id = run
+        .history
+        .iter()
+        .find(|e| {
+            matches!(
+                e.kind,
+                HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. }
+            )
+        })
+        .map(|e| e.event_id);
+    let completed_id = run
+        .history
+        .iter()
+        .find(|e| {
+            matches!(
+                e.kind,
+                HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. }
+            )
+        })
+        .map(|e| e.event_id);
+    prop_assert_eq!(accepted_id.is_some(), outcome >= 2);
+    prop_assert_eq!(completed_id.is_some(), outcome >= 2);
+    let mut actual = Vec::new();
+    let mut numbered = run.state.request_id_infos.clone();
+    for event in &run.history {
+        if let HistoryEventKind::WorkflowUpdateCallbacksAttached {
+            workflow_update_options,
+        } = &event.kind
+        {
+            prop_assert_eq!(workflow_update_options.len(), 1);
+            let options = &workflow_update_options[0];
+            prop_assert!(
+                accepted_id.unwrap() < event.event_id && event.event_id < completed_id.unwrap()
+            );
+            let info = numbered.get_mut(&options.attached_request_id).unwrap();
+            // The live flush patches only the outer id. Replay applies
+            // the nested id from the numbered event (service/history/historybuilder/event_store.go:441-445,
+            // service/history/workflow/mutable_state_impl.go:5912-5917,8632-8635 @ v1.32.0).
+            if buffered.contains(&options.attached_request_id) {
+                prop_assert!(info.buffered);
+                prop_assert_eq!(info.event_id, 0);
+                info.buffered = false;
+                info.event_id = event.event_id;
+            } else {
+                prop_assert_eq!(info.event_id, event.event_id);
+            }
+            actual.push(options.clone());
+        }
+    }
+    prop_assert_eq!(actual, expected);
+    prop_assert_eq!(run.replayed().request_id_infos, numbered);
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
+
+    // Feature: v132-nexus, Property 11: update-callback attachment events
+    // Holds survive only acceptance. Buffered repeats dedupe before and after the flush.
+    #[test]
+    fn update_callback_attachment_events(
+        outcome in 0u8..4,
+        arrivals in prop::collection::vec((0u8..6, 0u8..9, any::<u8>()), 0..32),
+    ) {
+        check_attachments(outcome, arrivals)?;
+    }
 
     // Feature: update-refusals, Property 3: The completed ids are the history's
     /// Whatever the run's admissions, acceptances, responses and rejections, its

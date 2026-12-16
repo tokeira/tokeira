@@ -873,6 +873,7 @@ mod tests {
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
@@ -2202,6 +2203,7 @@ mod tests {
 
                 let mut t = start_transition(run_key);
                 let nexus_op = PendingNexusOperation {
+                    delivery_stopped: false,
                     operation_id: "nop-1".into(),
                     scheduled_event_id: 42,
                     endpoint: "ep".into(),
@@ -2216,6 +2218,7 @@ mod tests {
                     started: false,
                     started_at: None,
                     attempt: 0,
+                    last_attempt_complete_time: None,
                     last_attempt_failure: None,
                     next_attempt_at: None,
                     operation_token: String::new(),

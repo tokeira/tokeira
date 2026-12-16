@@ -50,7 +50,7 @@ const PUBLIC_API_PATH_PREFIX: &str = "/temporal.api.";
 /// digits and one of the units `H`, `M`, `S`, `m`, `u`, `n`. `None` when the header is
 /// absent or malformed, which is also when tonic's own timer sets no deadline, so the
 /// two timers always agree on whether a call has one.
-fn grpc_timeout(headers: &HeaderMap) -> Option<Duration> {
+pub(super) fn grpc_timeout(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get("grpc-timeout")?.to_str().ok()?;
     let (count, unit) = value.split_at(value.len().checked_sub(1)?);
     if count.len() > 8 {

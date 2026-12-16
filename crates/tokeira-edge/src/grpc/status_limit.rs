@@ -21,10 +21,10 @@ use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
 use http_body_util::BodyExt as _;
 use prost::Message as _;
+use tokeira_runtime::MAX_SERVICE_ERROR_MESSAGE_BYTES as MAX_MESSAGE_BYTES;
 use tonic::{Status, body::Body, server::NamedService};
 use tower::Service;
 
-const MAX_MESSAGE_BYTES: usize = 4_000;
 const TRUNCATED_SUFFIX: &str = "... <truncated>";
 const DETAILS_HEADER: &str = "grpc-status-details-bin";
 
@@ -69,10 +69,9 @@ fn details_with_message(details: &[u8], message: &str) -> Option<Bytes> {
     Some(status.encode_to_vec().into())
 }
 
-/// `status` with its message truncated to the bound, and the same message in
-/// the status its details encode; `None` when the message is within the bound.
-fn limited_status(status: &Status) -> Option<(Status, bool)> {
-    let message = status.message();
+/// History calls made inside the engine share the gRPC service error bound.
+/// Return only a replacement so the common short-message path need not allocate.
+pub(crate) fn limited_message(message: &str) -> Option<String> {
     if message.len() <= MAX_MESSAGE_BYTES {
         return None;
     }
@@ -83,7 +82,13 @@ fn limited_status(status: &Status) -> Option<(Status, bool)> {
     while !message.is_char_boundary(end) {
         end -= 1;
     }
-    let message = format!("{}{}", &message[..end], TRUNCATED_SUFFIX);
+    Some(format!("{}{}", &message[..end], TRUNCATED_SUFFIX))
+}
+
+/// `status` with its message truncated to the bound, and the same message in
+/// the status its details encode; `None` when the message is within the bound.
+fn limited_status(status: &Status) -> Option<(Status, bool)> {
+    let message = limited_message(status.message())?;
     let details = details_with_message(status.details(), &message);
     let rewrote_details = details.is_some();
     let limited = Status::with_details_and_metadata(

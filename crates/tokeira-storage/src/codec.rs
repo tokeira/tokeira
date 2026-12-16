@@ -13,7 +13,8 @@
 //! # History batches
 //!
 //! TKHB and TKH2 use the frozen event layout in `history_v2`. TKH3 uses the
-//! kernel envelope with markers and metadata appended. One event needing TKH3
+//! kernel envelope with markers and metadata appended. A cancellation with
+//! an explicit failure also requires TKH3. One event needing TKH3
 //! promotes the entire batch. All other batches keep TKH2 bytes and History Size.
 //! Older readers reject TKH3 before reading an event.
 //!
@@ -54,8 +55,9 @@
 //!
 //! # The envelope versions
 //!
-//! This release writes TKW4, protecting required activity-start receipts from
-//! older writers that would silently drop them. It also reads TKW3, TKWS and TKW2;
+//! TKW5 requires section 11 for Nexus start completion times and stopped
+//! deliveries. Other runs use TKW4. Both protect
+//! required activity-start receipts from older writers that would drop them. It also reads TKW3, TKWS and TKW2;
 //! each released envelope version freezes its positional layout. TKW3 and TKW4 both interpret
 //! an absent outbound section as empty prepared metadata. TKWS/TKW2 still mean
 //! unknown outbound preparation and require the checked cutover before writing.
@@ -76,6 +78,11 @@
 //! A reader without it can't tell a completed update from an unknown one, which is
 //! how every release before the set behaves; this release's stores recover the ids
 //! from history when they load an open run whose state lacks them (`update-refusals`).
+//!
+//! Section [`HELD_UPDATE_CALLBACKS_SECTION`] keeps repeat callers' callbacks
+//! in arrival order while their update awaits acceptance. Older writers
+//! discard the section on rewrite. An older reader cannot decode a buffered
+//! or recorded [`tokeira_kernel::HistoryEventKind::WorkflowUpdateCallbacksAttached`].
 //!
 //! Section [`ACTIVITY_PAUSE_IDS_SECTION`] is a frozen postcard
 //! `Vec<(String, String)>` of (activity id, pause request id) in activity-id
@@ -108,10 +115,12 @@ mod history_v2;
 #[cfg(test)]
 mod outbound_tests;
 
-pub(crate) use activity_receipts::validate_activity_receipts;
+use activity_receipts::validate_activity_receipts;
 
-/// Magic prefix of an enveloped `workflow_hot.state_data` blob that this release
-/// writes (`"TKW4"`). Older writers must not drop required activity-start receipts.
+/// A TKW4 reader would discard Nexus attempt times and stops on rewrite.
+const NEXUS_ATTEMPT_ENVELOPE: u32 = 0x544B_5735;
+
+/// Default envelope (`"TKW4"`). Older writers must not drop required activity-start receipts.
 pub const WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5734;
 
 /// Outbound-aware envelope (`"TKW3"`), with no activity-start receipts.
@@ -123,10 +132,10 @@ pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 /// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// History with command markers or metadata (`"TKH3"`).
+/// History with command markers, metadata or a recorded Nexus cancellation failure (`"TKH3"`).
 pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
 
-/// Default envelope for history expressible without annotations (`"TKH2"`).
+/// Default envelope for batches that fit the frozen event layout (`"TKH2"`).
 pub const HISTORY_BATCH_ENVELOPE_VERSION: u32 = 0x544B_4832;
 
 /// History before required child reuse-policy persistence (`"TKHB"`).
@@ -172,6 +181,31 @@ pub const WORKFLOW_TASK_ORIGINAL_SCHEDULE_SECTION: u32 = 8;
 
 /// Optional pause ownership, separate from the positional activity layout.
 pub const ACTIVITY_PAUSE_IDS_SECTION: u32 = 9;
+
+/// Optional postcard map keyed by update id. Values are ordered lists of
+/// (update id, request id, encoded callbacks). Older readers skip this tag.
+pub const HELD_UPDATE_CALLBACKS_SECTION: u32 = 10;
+
+// A time vector followed, only for stopped deliveries, by a nonempty
+// vector of (id, schedule). Keeping both in one required section makes
+// a time-only decoder reject the extra bytes instead of dropping a stop.
+// The schedule id prevents assigning a stale observation to a reused id.
+const NEXUS_ATTEMPTS_SECTION: u32 = 11;
+
+pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
+    state
+        .pending_nexus_operations
+        .values()
+        .any(|op| op.last_attempt_complete_time.is_some() || op.delivery_stopped)
+}
+
+fn state_envelope(state: &WorkflowState) -> u32 {
+    if has_nexus_attempt_extension(state) {
+        NEXUS_ATTEMPT_ENVELOPE
+    } else {
+        WORKFLOW_STATE_ENVELOPE_VERSION
+    }
+}
 
 /// Whether `state` lacks the ids of updates it has completed: an open run with
 /// completions but an empty set. Each completion this release applies adds its id,
@@ -359,12 +393,12 @@ const WORKFLOW_STATE_KIND: &str = "workflow_hot.state_data";
 /// an older writer from accepting the new required contract.
 pub fn encode_workflow_state(state: &WorkflowState) -> Result<Vec<u8>> {
     validate_outbound_state(state)?;
-    validate_activity_receipts(state).map_err(|defect| StateExtensionError {
+    validate_state_extension(state).map_err(|defect| StateExtensionError {
         kind: WORKFLOW_STATE_KIND,
         run_key: state.run_key,
         defect,
     })?;
-    let mut bytes = encode_enveloped(WORKFLOW_STATE_ENVELOPE_VERSION, state)?;
+    let mut bytes = encode_enveloped(state_envelope(state), state)?;
     bytes.extend(encode_state_extension(state)?);
     Ok(bytes)
 }
@@ -386,13 +420,12 @@ pub(crate) fn encode_workflow_state_as_previous_release(state: &WorkflowState) -
 /// encoding the state.
 pub fn workflow_state_encoded_len(state: &WorkflowState) -> Result<usize> {
     validate_outbound_state(state)?;
-    validate_activity_receipts(state).map_err(|defect| StateExtensionError {
+    validate_state_extension(state).map_err(|defect| StateExtensionError {
         kind: WORKFLOW_STATE_KIND,
         run_key: state.run_key,
         defect,
     })?;
-    let enveloped =
-        postcard::experimental::serialized_size(&(WORKFLOW_STATE_ENVELOPE_VERSION, state))?;
+    let enveloped = postcard::experimental::serialized_size(&(state_envelope(state), state))?;
     Ok(enveloped + encode_state_extension(state)?.len())
 }
 
@@ -419,11 +452,11 @@ const RETIRED_ACTIVITY_FIELDS_LEN: usize = 2;
 /// [`StateExtensionError`] for a malformed extension; it never returns a value
 /// decoded from such bytes.
 pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowState> {
-    // Both versions share the layout; the previous one's retired fields may hold
-    // inputs and headers, which decoding drops.
+    // All supported versions share the positional layout.
     let payload = envelope_payload(
         WORKFLOW_STATE_KIND,
         &[
+            NEXUS_ATTEMPT_ENVELOPE,
             WORKFLOW_STATE_ENVELOPE_VERSION,
             PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION,
             PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION,
@@ -443,14 +476,28 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
     let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
     if matches!(
         version,
-        WORKFLOW_STATE_ENVELOPE_VERSION | PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION
+        NEXUS_ATTEMPT_ENVELOPE
+            | WORKFLOW_STATE_ENVELOPE_VERSION
+            | PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION
     ) {
         // The new envelope itself distinguishes an empty prepared state from
         // missing legacy metadata. Nonempty selections always require section 6.
         state.outbound.get_or_insert_with(Default::default);
         validate_outbound_state(&state)?;
     }
-    if version != WORKFLOW_STATE_ENVELOPE_VERSION && !state.activity_start_receipts.is_empty() {
+    if (version == NEXUS_ATTEMPT_ENVELOPE) != has_nexus_attempt_extension(&state) {
+        return Err(StateExtensionError {
+            kind: WORKFLOW_STATE_KIND,
+            run_key,
+            defect: "Nexus attempt extension and TKW5 envelope disagree",
+        }
+        .into());
+    }
+    if !matches!(
+        version,
+        WORKFLOW_STATE_ENVELOPE_VERSION | NEXUS_ATTEMPT_ENVELOPE
+    ) && !state.activity_start_receipts.is_empty()
+    {
         return Err(StateExtensionError {
             kind: WORKFLOW_STATE_KIND,
             run_key,
@@ -476,6 +523,39 @@ fn validate_outbound_state(state: &WorkflowState) -> Result<()> {
             defect,
         }
         .into());
+    }
+    Ok(())
+}
+
+/// Both storage backends must refuse an inconsistent extension before a
+/// transition becomes visible, including when the in-memory store skips encoding.
+pub(crate) fn validate_state_extension(
+    state: &WorkflowState,
+) -> std::result::Result<(), &'static str> {
+    validate_activity_receipts(state)?;
+    for (id, requests) in &state.held_update_callbacks {
+        if !state.admitted_updates.contains(id) {
+            return Err("held callbacks without an admitted update");
+        }
+        validate_held_requests(id, requests)?;
+    }
+    Ok(())
+}
+
+fn validate_held_requests(
+    id: &str,
+    requests: &[tokeira_kernel::WorkflowUpdateOptionsUpdate],
+) -> std::result::Result<(), &'static str> {
+    let mut ids = BTreeSet::new();
+    if requests.is_empty()
+        || requests.iter().any(|r| {
+            r.update_id != id
+                || r.attached_request_id.is_empty()
+                || r.attached_completion_callbacks.is_empty()
+                || !ids.insert(&r.attached_request_id)
+        })
+    {
+        return Err("invalid held update callbacks");
     }
     Ok(())
 }
@@ -566,6 +646,37 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&pauses)?,
         });
     }
+    if !state.held_update_callbacks.is_empty() {
+        sections.push(ExtensionSection {
+            tag: HELD_UPDATE_CALLBACKS_SECTION,
+            payload: postcard::to_allocvec(&state.held_update_callbacks)?,
+        });
+    }
+    let times: Vec<_> = state
+        .pending_nexus_operations
+        .iter()
+        .filter_map(|(id, op)| {
+            op.last_attempt_complete_time
+                .map(|at| (id, op.scheduled_event_id, at))
+        })
+        .collect();
+    let stops: Vec<_> = state
+        .pending_nexus_operations
+        .iter()
+        .filter(|(_, op)| op.delivery_stopped)
+        .map(|(id, op)| (id, op.scheduled_event_id))
+        .collect();
+    if !times.is_empty() || !stops.is_empty() {
+        let payload = if stops.is_empty() {
+            postcard::to_allocvec(&times)?
+        } else {
+            postcard::to_allocvec(&(times, stops))?
+        };
+        sections.push(ExtensionSection {
+            tag: NEXUS_ATTEMPTS_SECTION,
+            payload,
+        });
+    }
     encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
 }
 
@@ -593,6 +704,26 @@ pub(crate) fn apply_state_extension(
             }
             HISTORY_ADMITTED_UPDATES_SECTION => {
                 apply_history_admitted_updates_section(state, &section.payload)?;
+            }
+            HELD_UPDATE_CALLBACKS_SECTION => {
+                // Decode the ordered map as pairs so duplicate keys cannot
+                // silently replace an earlier list of callers.
+                let holds = decode_exact::<
+                    Vec<(String, Vec<tokeira_kernel::WorkflowUpdateOptionsUpdate>)>,
+                >(&section.payload)
+                .ok_or("undecodable held update callbacks section")?;
+                if !holds.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    return Err("held update ids out of order or listed twice");
+                }
+                for (id, requests) in &holds {
+                    validate_held_requests(id, requests)?;
+                }
+                // As for history-admitted ids, stale metadata cannot revive
+                // an update or prevent loading the rest of the run.
+                state.held_update_callbacks = holds
+                    .into_iter()
+                    .filter(|(id, _)| state.admitted_updates.contains(id))
+                    .collect();
             }
             COMPLETED_UPDATES_SECTION => {
                 let update_ids = decode_exact::<Vec<String>>(&section.payload)
@@ -640,6 +771,41 @@ pub(crate) fn apply_state_extension(
                         .filter(|a| a.pause_info.is_some() && !request_id.is_empty())
                         .ok_or("activity pause id without a matching pause")?;
                     activity.pause_request_id = request_id;
+                }
+            }
+            NEXUS_ATTEMPTS_SECTION => {
+                let (times, tail) =
+                    postcard::take_from_bytes::<Vec<(String, i64, OffsetDateTime)>>(
+                        &section.payload,
+                    )
+                    .map_err(|_| "undecodable Nexus attempt times")?;
+                if (times.is_empty() && tail.is_empty())
+                    || !times.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                {
+                    return Err("empty, unordered or duplicate Nexus attempt times");
+                }
+                for (id, scheduled, at) in times {
+                    let op = state
+                        .pending_nexus_operations
+                        .get_mut(&id)
+                        .filter(|op| op.scheduled_event_id == scheduled)
+                        .ok_or("Nexus attempt time without its pending schedule")?;
+                    op.last_attempt_complete_time = Some(at);
+                }
+                if !tail.is_empty() {
+                    let stops = decode_exact::<Vec<(String, i64)>>(tail)
+                        .ok_or("undecodable Nexus delivery stops")?;
+                    if stops.is_empty() || !stops.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                        return Err("empty, unordered or duplicate Nexus delivery stops");
+                    }
+                    for (id, scheduled) in stops {
+                        let op = state
+                            .pending_nexus_operations
+                            .get_mut(&id)
+                            .filter(|op| op.scheduled_event_id == scheduled)
+                            .ok_or("Nexus delivery stop without its pending schedule")?;
+                        op.delivery_stopped = true;
+                    }
                 }
             }
             // A later release's section: its data is safe to drop by rule.
@@ -747,7 +913,12 @@ pub fn encode_history_events(events: &[HistoryEvent]) -> Result<Vec<u8>> {
 }
 
 fn requires_v3(event: &HistoryEvent) -> bool {
-    !event.event_group_markers.is_empty() || event.user_metadata.is_some()
+    !event.event_group_markers.is_empty()
+        || event.user_metadata.is_some()
+        || matches!(
+            event.kind,
+            tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
+        )
 }
 
 /// Deserialize a committed history batch.
@@ -772,8 +943,8 @@ pub fn decode_history_events(run_key: RunKey, bytes: &[u8]) -> Result<Vec<Histor
     }
 }
 
-// A late marker promotes even the unannotated prefix. Keep both candidate
-// sizes so a split can also demote the next batch without rescanning it.
+// A late marker or cancellation failure promotes the whole prefix. Keep
+// both sizes so a split can demote the next batch without rescanning it.
 #[derive(Clone, Copy)]
 struct EventBytes {
     v2: Option<usize>,
@@ -958,6 +1129,358 @@ mod tests {
                 },
             })
             .collect()
+    }
+
+    #[test]
+    fn frozen_nexus_attempt_times_require_a_new_envelope_only_while_present() {
+        let mut state = layout_state();
+        state.pending_nexus_operations.insert(
+            "op".into(),
+            tokeira_kernel::PendingNexusOperation {
+                delivery_stopped: false,
+                operation_id: "op".into(),
+                scheduled_event_id: 7,
+                endpoint: "e".into(),
+                service: "s".into(),
+                operation: "n".into(),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
+                scheduled_at: at(0),
+                started: false,
+                started_at: None,
+                attempt: 1,
+                last_attempt_complete_time: None,
+                last_attempt_failure: None,
+                next_attempt_at: Some(at(850_000_000)),
+                operation_token: String::new(),
+                input: Default::default(),
+                cancellation: None,
+            },
+        );
+        let old = encode_workflow_state(&state).unwrap();
+        assert_eq!(decode_workflow_state(run_key(), &old).unwrap(), state);
+        state
+            .pending_nexus_operations
+            .get_mut("op")
+            .unwrap()
+            .last_attempt_complete_time = Some(at(0));
+        let new = encode_workflow_state(&state).unwrap();
+        assert_eq!(workflow_state_encoded_len(&state).unwrap(), new.len());
+        assert_eq!(decode_workflow_state(run_key(), &new).unwrap(), state);
+        assert!(
+            envelope_payload(
+                WORKFLOW_STATE_KIND,
+                &[WORKFLOW_STATE_ENVELOPE_VERSION],
+                run_key(),
+                &new
+            )
+            .is_err()
+        );
+        let mut wrong = new.clone();
+        wrong[0] = old[0];
+        assert!(decode_workflow_state(run_key(), &wrong).is_err());
+        assert!(decode_workflow_state(run_key(), &new[..old.len()]).is_err());
+        let mut wrong_schedule = state.clone();
+        wrong_schedule
+            .pending_nexus_operations
+            .get_mut("op")
+            .unwrap()
+            .scheduled_event_id += 1;
+        assert!(apply_state_extension(&mut wrong_schedule, &new[old.len()..]).is_err());
+        const POSITIONAL: &str = concat!(
+            "aeada2051000000000000000000000000000000007100000000000000000000000000000000b08776f726b666c6f",
+            "77100000000000000000000000000000000c0277660571756575650000000000040e00000102010104ce1fbe0216",
+            "0d1400000000010601ce1fbe02160d1480cab5ee010000000100000000000000000601000000000001000001a038",
+            "0001901c0014000001000000000000000000000000010a61637469766974792d610a61637469766974792d610d61",
+            "637469766974792d747970650a0e61637469766974792d7175657565010a6465706c6f796d656e7401056275696c",
+            "640000030102000000000000000040017800050105466174616c01d80400013c0001f00100011400ce1fbe02160d",
+            "140000000001ce1fbe02160d160000000001ce1fbe02160d1700000000010e01076661696c7572650108656e636f",
+            "64696e670a6a736f6e2f706c61696e000108776f726b65722d610108776f726b65722d6201010870726f67726573",
+            "730108656e636f64696e670a6a736f6e2f706c61696e000101ce1fbe02160d1800000000086f70657261746f720b",
+            "6d61696e74656e616e6365010472756c6509010101040674656e616e740000c03f01ce1fbe02160d150000000001",
+            "0774696d65722d610774696d65722d610cce1fbe02160e1400000000000000000001026f70026f700e0165017301",
+            "6e000000ce1fbe02160d14000000000000010001ce1fbe02160d1480f1a795030000000000000000000000ce1fbe",
+            "02160d140000000000000000000000",
+        );
+        let frozen_old = unhex(&format!("b4{POSITIONAL}"));
+        let frozen_new = unhex(&format!(
+            "b5{POSITIONAL}d8aeada205010b1001026f700ece1fbe02160d1400000000"
+        ));
+        assert_eq!(old, frozen_old);
+        assert_eq!(new, frozen_new);
+        assert_eq!(
+            decode_workflow_state(run_key(), &frozen_new).unwrap(),
+            state
+        );
+        state
+            .pending_nexus_operations
+            .get_mut("op")
+            .unwrap()
+            .last_attempt_complete_time = None;
+        assert_eq!(
+            decode_workflow_state(run_key(), &frozen_old).unwrap(),
+            state
+        );
+        assert_eq!(encode_workflow_state(&state).unwrap(), frozen_old);
+
+        state
+            .pending_nexus_operations
+            .get_mut("op")
+            .unwrap()
+            .delivery_stopped = true;
+        let stopped = unhex(&format!("b5{POSITIONAL}d8aeada205010b060001026f700e"));
+        assert_eq!(encode_workflow_state(&state).unwrap(), stopped);
+        assert_eq!(workflow_state_encoded_len(&state).unwrap(), stopped.len());
+        assert_eq!(decode_workflow_state(run_key(), &stopped).unwrap(), state);
+        assert!(apply_state_extension(&mut wrong_schedule, &stopped[old.len()..]).is_err());
+        let mut wrong_version = stopped.clone();
+        wrong_version[0] = old[0];
+        assert!(decode_workflow_state(run_key(), &wrong_version).is_err());
+        state
+            .pending_nexus_operations
+            .get_mut("op")
+            .unwrap()
+            .last_attempt_complete_time = Some(at(0));
+        let both = unhex(&format!(
+            "b5{POSITIONAL}d8aeada205010b1501026f700ece1fbe02160d140000000001026f700e"
+        ));
+        assert_eq!(encode_workflow_state(&state).unwrap(), both);
+        assert_eq!(decode_workflow_state(run_key(), &both).unwrap(), state);
+        for tail in ["00", "01026f70", "02026f700e026f700e", "01026f700e00"] {
+            let section = ExtensionSection {
+                tag: NEXUS_ATTEMPTS_SECTION,
+                payload: unhex(&format!("00{tail}")),
+            };
+            let extension = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &[section]).unwrap();
+            assert!(apply_state_extension(&mut state.clone(), &extension).is_err());
+        }
+    }
+
+    #[test]
+    fn frozen_nexus_canceled_history_retains_failure_and_legacy_layout() {
+        let mut batch = events(1);
+        batch[0].kind = HistoryEventKind::NexusOperationCanceled {
+            operation_id: "op".into(),
+            scheduled_event_id: 7,
+            endpoint: "e".into(),
+            service: "s".into(),
+            operation: "n".into(),
+            operation_token: String::new(),
+        };
+        let old = unhex("b290ada2050102e41e010000000000000029026f700e01650173016e00");
+        assert_eq!(decode_history_events(run_key(), &old).unwrap(), batch);
+        assert_eq!(encode_history_events(&batch).unwrap(), old);
+        assert_eq!(history_batch_encoded_len(&batch).unwrap(), old.len() as i64);
+        let legacy = batch[0].clone();
+        batch[0].kind = HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id: "op".into(),
+            scheduled_event_id: 7,
+            failure: Payload::new(vec![1, 2, 3]),
+        };
+        let new = encode_history_events(&batch).unwrap();
+        assert_eq!(decode_history_events(run_key(), &new).unwrap(), batch);
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&new).unwrap().0,
+            HISTORY_BATCH_V3
+        );
+        assert!(
+            envelope_payload(
+                "history_batch.events_data",
+                &[HISTORY_BATCH_ENVELOPE_VERSION],
+                run_key(),
+                &new
+            )
+            .is_err()
+        );
+        assert_eq!(
+            new,
+            unhex("b390ada2050102e41e010000000000000045026f700e0301020300000000")
+        );
+
+        batch[0].event_id = 2;
+        batch.insert(0, legacy);
+        let mixed = unhex(concat!(
+            "b390ada20502",
+            "02e41e010000000000000029026f700e01650173016e000000",
+            "04e41e010000000000000045026f700e0301020300000000",
+        ));
+        assert_eq!(encode_history_events(&batch).unwrap(), mixed);
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            mixed.len() as i64
+        );
+        assert_eq!(decode_history_events(run_key(), &mixed).unwrap(), batch);
+        let cuts = reset_history_batches(&batch, &[None, None], mixed.len() - 1).unwrap();
+        assert_eq!(cuts, [0..1, 1..2]);
+        assert_eq!(encode_history_events(&batch[cuts[0].clone()]).unwrap(), old);
+    }
+
+    #[test]
+    fn frozen_update_completion_batch() {
+        let batch = vec![HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 8,
+            happened_at: OffsetDateTime::UNIX_EPOCH,
+            kind: HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "u".into(),
+                identity: "worker".into(),
+                update_name: "set".into(),
+                accepted_event_id: 7,
+                outcome: tokeira_kernel::UpdateEventOutcome::Success(Payloads::default()),
+            },
+        }];
+        // The last variant before update callback attachment, encoded with TKH2.
+        let frozen = [
+            178, 144, 173, 162, 5, 1, 16, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 67, 1, 117, 6, 119, 111,
+            114, 107, 101, 114, 3, 115, 101, 116, 14, 0, 0,
+        ];
+        assert_eq!(encode_history_events(&batch).unwrap(), frozen);
+        assert_eq!(decode_history_events(run_key(), &frozen).unwrap(), batch);
+    }
+
+    #[test]
+    fn frozen_update_callback_bytes() {
+        const OPTIONS: &str = "01750172020200ff00";
+        const BATCH: &str = "b290ada2050110e41e0100000000000000440101750172020200ff00";
+        const SECTION: &str = "0101750101750172020200ff00";
+        const EXTENSION: &str = "d8aeada205010a0d0101750101750172020200ff00";
+        let options = tokeira_kernel::WorkflowUpdateOptionsUpdate {
+            update_id: "u".into(),
+            attached_request_id: "r".into(),
+            attached_completion_callbacks: vec![vec![0, 255], vec![]],
+        };
+        assert_eq!(hex(&encode(&options).unwrap()), OPTIONS);
+        assert_eq!(decode_exact(&unhex(OPTIONS)), Some(options.clone()));
+        let batch = vec![HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 8,
+            happened_at: OffsetDateTime::UNIX_EPOCH,
+            kind: HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options: vec![options.clone()],
+            },
+        }];
+        assert_eq!(hex(&encode_history_events(&batch).unwrap()), BATCH);
+        assert_eq!(
+            decode_history_events(run_key(), &unhex(BATCH)).unwrap(),
+            batch
+        );
+        let mut state = layout_state();
+        state.outbound = None;
+        state.admitted_updates.insert("u".into());
+        let mut restored = state.clone();
+        state
+            .held_update_callbacks
+            .insert("u".into(), vec![options]);
+        assert_eq!(hex(&encode(&state.held_update_callbacks).unwrap()), SECTION);
+        assert_eq!(hex(&encode_state_extension(&state).unwrap()), EXTENSION);
+        apply_state_extension(&mut restored, &unhex(EXTENSION)).unwrap();
+        assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn held_update_callbacks_validate_writes_and_filter_stale_ids_on_read() {
+        let mut state = layout_state();
+        for id in ["live", "stale"] {
+            state.admitted_updates.insert(id.into());
+            state.held_update_callbacks.insert(
+                id.into(),
+                vec![tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                    update_id: id.into(),
+                    attached_request_id: format!("request-{id}"),
+                    attached_completion_callbacks: vec![vec![1]],
+                }],
+            );
+        }
+        let extension = encode_state_extension(&state).unwrap();
+        state.admitted_updates.remove("stale");
+        assert!(
+            encode_workflow_state(&state)
+                .unwrap_err()
+                .to_string()
+                .contains("without an admitted update")
+        );
+        assert!(workflow_state_encoded_len(&state).is_err());
+        state.held_update_callbacks.clear();
+        apply_state_extension(&mut state, &extension).unwrap();
+        assert_eq!(state.held_update_callbacks.len(), 1);
+        assert_eq!(
+            state.held_update_callbacks["live"][0].attached_request_id,
+            "request-live"
+        );
+        state.held_update_callbacks.get_mut("live").unwrap()[0]
+            .attached_request_id
+            .clear();
+        assert!(encode_workflow_state(&state).is_err());
+    }
+
+    #[test]
+    fn held_update_callbacks_use_only_the_extension_and_round_trip_in_order() {
+        let mut state = layout_state();
+        state.admitted_updates.insert("u".into());
+        let before = encode_workflow_state(&state).unwrap();
+        let entries: Vec<_> = ["second", "first"]
+            .map(|id| tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: id.into(),
+                attached_completion_callbacks: vec![vec![0, 255], vec![]],
+            })
+            .into();
+        state
+            .held_update_callbacks
+            .insert("u".into(), entries.clone());
+        let stored = encode_workflow_state(&state).unwrap();
+        assert_eq!(decode_workflow_state(run_key(), &stored).unwrap(), state);
+        assert!(
+            decode_workflow_state(run_key(), &before)
+                .unwrap()
+                .held_update_callbacks
+                .is_empty()
+        );
+        let mut without = state.clone();
+        without.held_update_callbacks.clear();
+        assert_eq!(encode(&state).unwrap(), encode(&without).unwrap());
+        assert_eq!(encode_workflow_state(&without).unwrap(), before);
+        let events = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, options)| HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
+                event_id: i as i64 + 1,
+                happened_at: OffsetDateTime::UNIX_EPOCH,
+                kind: HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                    workflow_update_options: vec![options],
+                },
+            })
+            .collect::<Vec<_>>();
+        let bytes = encode_history_events(&events).unwrap();
+        assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), events);
+    }
+
+    #[test]
+    fn held_update_callbacks_reject_malformed_or_unrelated_requests() {
+        let options = tokeira_kernel::WorkflowUpdateOptionsUpdate {
+            update_id: "other".into(),
+            attached_request_id: "second".into(),
+            attached_completion_callbacks: vec![vec![]],
+        };
+        let mut state = layout_state();
+        state.admitted_updates.insert("u".into());
+        let unrelated = BTreeMap::from([("u", vec![options])]);
+        for payload in [vec![255], postcard::to_allocvec(&unrelated).unwrap()] {
+            let extension = encode_extension(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: HELD_UPDATE_CALLBACKS_SECTION,
+                    payload,
+                }],
+            )
+            .unwrap();
+            assert!(apply_state_extension(&mut state.clone(), &extension).is_err());
+        }
     }
 
     #[test]
@@ -1319,6 +1842,7 @@ mod tests {
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
@@ -2429,7 +2953,7 @@ mod tests {
             state in arb_state(),
             // Unknown optional sections must survive framing checks.
             unknown in proptest::collection::btree_map(
-                (ACTIVITY_PAUSE_IDS_SECTION + 1)..64,
+                (NEXUS_ATTEMPTS_SECTION + 1)..64,
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

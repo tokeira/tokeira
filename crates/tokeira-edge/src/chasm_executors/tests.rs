@@ -141,6 +141,7 @@ struct Call {
     token: String,
     completion: NexusCompletion,
     links: Vec<tokeira_kernel::Link>,
+    start_time: Option<time::OffsetDateTime>,
 }
 #[derive(Default)]
 struct Client {
@@ -154,15 +155,29 @@ impl NexusCompletionClient for Client {
         &self,
         url: &str,
         token: &str,
+        operation_token: &str,
+        completion: NexusCompletion,
+        links: &[tokeira_kernel::Link],
+    ) -> anyhow::Result<CompletionDeliveryOutcome> {
+        self.complete_with_start_time(url, token, operation_token, completion, links, None)
+            .await
+    }
+
+    async fn complete_with_start_time(
+        &self,
+        url: &str,
+        token: &str,
         _: &str,
         completion: NexusCompletion,
         links: &[tokeira_kernel::Link],
+        start_time: Option<time::OffsetDateTime>,
     ) -> anyhow::Result<CompletionDeliveryOutcome> {
         self.calls.lock().unwrap().push(Call {
             url: url.into(),
             token: token.into(),
             completion,
             links: links.into(),
+            start_time,
         });
         anyhow::ensure!(!self.preflight_error, "preflight failure");
         Ok(self
@@ -508,6 +523,8 @@ async fn nexus_resolved_namespace_preserves_backlink_headers_and_first_payload()
     let (key, task) = fixture.ready_callback().await;
     fixture.deliver.execute(&key, &task).await.unwrap();
     fixture.deliver.execute(&key, &task).await.unwrap();
+    let state = fixture.state(&key).await;
+    assert_eq!(state.callbacks[0].links.len(), 1);
     {
         let calls = fixture.client.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -521,11 +538,10 @@ async fn nexus_resolved_namespace_preserves_backlink_headers_and_first_payload()
                 run_id: "run".into()
             }
         );
+        assert_eq!(calls[0].links.len(), 1);
         assert_eq!(
-            calls[0].links[1],
-            tokeira_kernel::Link::BatchJob {
-                job_id: "job".into()
-            }
+            calls[0].start_time.unwrap().unix_timestamp_nanos(),
+            i128::from(state.scheduled_time_nanos)
         );
         assert_eq!(
             calls[0].completion,
@@ -551,12 +567,8 @@ async fn nexus_missing_or_tombstoned_namespace_delivers_without_backlink() {
         let fixture = Fixture::new(namespace, false, Default::default());
         let (key, task) = fixture.ready_callback().await;
         fixture.deliver.execute(&key, &task).await.unwrap();
-        assert_eq!(
-            fixture.client.calls.lock().unwrap()[0].links,
-            vec![tokeira_kernel::Link::BatchJob {
-                job_id: "job".into()
-            }]
-        );
+        assert!(fixture.client.calls.lock().unwrap()[0].links.is_empty());
+        assert_eq!(fixture.state(&key).await.callbacks[0].links.len(), 1);
         assert_eq!(
             fixture.state(&key).await.callbacks[0].state(),
             CallbackState::Succeeded

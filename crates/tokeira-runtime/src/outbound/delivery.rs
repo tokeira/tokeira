@@ -3,8 +3,11 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tokeira_storage::{DeliveryGuard, WriteFence};
-use tokeira_types::{RunId, RunKey, ShardId, TransitionSeq};
+use tokeira_storage::{DeliveryGuard, RequestRecord, RunRepository, WriteFence};
+use tokeira_types::{
+    ExecutionRef, NamespaceId, RequestId, RunId, RunKey, ShardId, TransitionSeq, WorkflowId,
+};
+use tonic::Code;
 
 /// Narrow phase selector; each phase has one persisted source recipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +24,124 @@ pub enum DeliveryPhase {
     ParentClose,
     /// Resolve the exact parent initiation from a terminal child.
     ChildResult,
+    /// Execute the scheduled system operation at its workflow's home.
+    SystemNexus {
+        /// Stable for retransmissions of one invocation, fresh on rediscovery.
+        call_id: uuid::Uuid,
+    },
+}
+
+impl DeliveryPhase {
+    /// Each system invocation gets a new identity. Transport resends reuse it.
+    pub fn system_call_id(self) -> Option<uuid::Uuid> {
+        match self {
+            Self::SystemNexus { call_id } => Some(call_id),
+            _ => None,
+        }
+    }
+}
+
+/// A service answer, kept separate from a peer transport failure. The
+/// caller's clock and operation deadline determine whether it can retry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemNexusFailure {
+    /// History service status, before applying the operation retry policy.
+    pub code: Code,
+    /// Typed service error including its Temporal error name.
+    pub message: String,
+    /// Only a system-wide limit permits a throttled history client retry
+    /// (common/util.go:204-209,338-345 @ v1.32.0).
+    pub system_resource_exhausted: bool,
+}
+
+impl SystemNexusFailure {
+    /// Classify the history service code before considering the caller's
+    /// deadline (common/util.go:766-790 @ v1.32.0).
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self.code,
+            Code::Cancelled
+                | Code::Unknown
+                | Code::Unavailable
+                | Code::DeadlineExceeded
+                | Code::ResourceExhausted
+                | Code::Aborted
+                | Code::Internal
+        )
+    }
+}
+
+/// A successful read returned a record that cannot prove this request.
+/// Keep it distinct from a failed read so the source can charge the refusal
+/// to the attempt and the receiver cannot mistake corruption for absence.
+#[derive(Debug, thiserror::Error)]
+#[error("system Nexus request identity mismatch")]
+pub(crate) struct SystemRequestMismatch;
+
+/// Temporal recognizes a signal by request id on the selected running
+/// execution, even if a client sent it first. The origin answers a separate
+/// question, whether this attempt committed an effect under its source guard
+/// (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-66,333-339 @ v1.32.0).
+pub(crate) async fn system_request_record<R: RunRepository>(
+    repo: &R,
+    namespace_id: NamespaceId,
+    workflow_id: &WorkflowId,
+    request_id: &RequestId,
+) -> Result<Option<RequestRecord>> {
+    let execution = ExecutionRef {
+        namespace_id,
+        workflow_id: workflow_id.clone(),
+        run_id: None,
+    };
+    let record = repo.lookup_request_dedupe(&execution, request_id).await?;
+    if let Some(record) = &record {
+        anyhow::ensure!(
+            record.namespace_id == namespace_id
+                && &record.workflow_id == workflow_id
+                && &record.request_id == request_id
+                && record.first_seen_transition_seq.0 > 0,
+            SystemRequestMismatch
+        );
+    }
+    Ok(record)
+}
+
+/// An applied effect must carry this pending attempt's source guard.
+/// The origin alone cannot distinguish two calls on the same attempt.
+pub(crate) fn committed_by_attempt(record: &RequestRecord, authority: DeliveryGuard) -> bool {
+    record
+        .outbound_origin
+        .is_some_and(|origin| Some(origin.incarnation) == authority.operation())
+}
+
+/// A failed save re-executes the invocation and may need another new run
+/// (components/nexusoperations/executors.go:411-423 and
+/// service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-75,86-96 @ v1.32.0).
+/// Bind the proposal to the committed operation and a fresh call UUID so
+/// only retransmissions of the same call contend for the same start.
+/// The operation UUID stays the signal request id across all calls.
+pub(crate) fn system_run_id(
+    operation_id: &str,
+    attempt: u32,
+    call_id: uuid::Uuid,
+) -> Result<RunId> {
+    let id = operation_id.parse::<uuid::Uuid>()?;
+    Ok(RunId(tokeira_types::dsql_spread_uuid(&[
+        b"system-nexus-run",
+        id.as_bytes(),
+        &attempt.to_be_bytes(),
+        call_id.as_bytes(),
+    ])))
+}
+
+/// Authority passed only to the handler of a hydrated system operation.
+/// The proposed run is fixed even when policy selects an existing execution.
+#[derive(Debug)]
+pub struct SystemNexusDelivery {
+    pub(crate) proposed: RunKey,
+    pub(crate) run_id: RunId,
+    pub(crate) request_id: RequestId,
+    pub(crate) submission: crate::lane::OutboundSubmission,
 }
 
 /// Bounded identifiers pointing at committed authority. No workflow payload or
@@ -60,6 +181,15 @@ pub enum OutboundDeliveryOutcome {
         /// Committed destination sequence, checked against reloaded state.
         seq: TransitionSeq,
     },
+    /// The target verified the selected request under both delivery fences.
+    DuplicateVerified {
+        /// Execution whose signal already has this request id.
+        run_id: RunId,
+        /// First sequence recorded for this request.
+        seq: TransitionSeq,
+    },
+    /// System service error to classify on the caller, independently of transport.
+    SystemFailure(SystemNexusFailure),
     /// A typed, phase-specific destination refusal.
     Terminal(OutboundTerminalCause),
     /// The committed reference no longer describes pending work.
@@ -74,9 +204,11 @@ pub enum OutboundDeliveryOutcome {
 /// route from current placement and never forward receiver-supplied URLs.
 #[async_trait]
 pub trait OutboundDeliveryTransport: Send + Sync + std::fmt::Debug {
-    /// Perform one bounded owner attempt; discovery supplies further retries.
+    /// A system call supplies its own request timeout, already capped by
+    /// the caller. Other phases use the ordinary peer deadline.
     async fn deliver(
         &self,
         reference: OutboundDeliveryReference,
+        remaining: Option<std::time::Duration>,
     ) -> Result<OutboundDeliveryOutcome>;
 }

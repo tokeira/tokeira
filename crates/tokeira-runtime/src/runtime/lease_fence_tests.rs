@@ -331,6 +331,241 @@ async fn a_lapsed_owner_admits_nothing_and_is_taken_over() {
     );
 }
 
+mod system_nexus {
+    use super::*;
+    use crate::{
+        lane::{OutboundSubmission, verify_system_target},
+        outbound::{delivery::system_request_record, driver::Attempt},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokeira_kernel::{
+        Kernel, OperationKind, PendingNexusOperation, limits::SYSTEM_NEXUS_ENDPOINT,
+    };
+    use tokeira_storage::{
+        DeliveryGuard,
+        test_hooks::{
+            StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
+            repository::HookedRepository,
+        },
+    };
+
+    #[derive(Debug)]
+    struct BusyTarget {
+        store: Arc<InMemoryStore>,
+        key: RunKey,
+        fence: tokeira_storage::WriteFence,
+        observations: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl StoreHook for BusyTarget {
+        async fn before(&self, call: &StoreCall) -> StoreDecision {
+            if call.method == "commit_outbound_transition" {
+                assert!(call.declared_runs.is_empty());
+                match self.observations.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let loaded = self.store.load_run(self.key).await.unwrap();
+                        let transition = BasicKernel.apply(loaded, signal(1)).unwrap();
+                        assert!(matches!(
+                            self.store
+                                .commit_transition(self.key, transition, self.fence.clone())
+                                .await
+                                .unwrap(),
+                            CommitResult::Applied { .. }
+                        ));
+                    }
+                    1 => return StoreDecision::Fault(StoreFault::SerializationConflict),
+                    _ => {}
+                }
+            }
+            StoreDecision::Apply
+        }
+
+        fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
+
+        fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {}
+    }
+
+    async fn signaled_target() -> (
+        Arc<InMemoryStore>,
+        Arc<TokeiraRuntime<InMemoryStore>>,
+        ShardEpoch,
+        tokeira_storage::RequestRecord,
+        OutboundSubmission,
+    ) {
+        let store = Arc::new(InMemoryStore::with_shard_count(1));
+        let runtime = fenced_runtime(store.clone());
+        let epoch = runtime.acquire_shard(HOME).await.unwrap();
+        let attempt = Attempt::capture(&runtime.shard_owner, HOME).unwrap();
+        let mut target = start_request();
+        target.run_key = RunKey::derive(target.namespace_id, &target.workflow_id, target.run_id);
+        let mut source = target.clone();
+        source.workflow_id = WorkflowId("caller".into());
+        source.run_id = RunId::new();
+        source.run_key = RunKey::derive(source.namespace_id, &source.workflow_id, source.run_id);
+        let mut start = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(source))
+            .unwrap();
+        let operation_id = RunId::new().0.to_string();
+        start.next_state.pending_nexus_operations.insert(
+            operation_id.clone(),
+            PendingNexusOperation {
+                delivery_stopped: false,
+                operation_id: operation_id.clone(),
+                scheduled_event_id: 5,
+                endpoint: SYSTEM_NEXUS_ENDPOINT.into(),
+                service: "service".into(),
+                operation: "operation".into(),
+                input: Payloads::default(),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
+                scheduled_at: target.now,
+                started: false,
+                started_at: None,
+                attempt: 0,
+                last_attempt_complete_time: None,
+                last_attempt_failure: None,
+                next_attempt_at: None,
+                operation_token: String::new(),
+                cancellation: None,
+            },
+        );
+        let row = tokeira_storage::derive_operations(&start.next_state, HOME)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.incarnation.key.kind == OperationKind::NexusStart)
+            .unwrap();
+        store
+            .commit_transition(start.next_state.run_key, start, attempt.fence.clone())
+            .await
+            .unwrap();
+        let authority = DeliveryGuard::Operation {
+            incarnation: row.incarnation,
+        };
+        let key = target.run_key;
+        let start = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(target.clone()))
+            .unwrap();
+        store
+            .commit_transition(key, start, attempt.fence.clone())
+            .await
+            .unwrap();
+        let mut command = signal(0);
+        let Command::Signal(request) = &mut command else {
+            unreachable!()
+        };
+        let id = RequestId(operation_id);
+        request.request.request_id = id.clone();
+        let effect = BasicKernel
+            .apply(store.load_run(key).await.unwrap(), command)
+            .unwrap();
+        store
+            .commit_outbound_transition(
+                key,
+                effect,
+                authority,
+                attempt.fence.clone(),
+                attempt.fence.clone(),
+            )
+            .await
+            .unwrap();
+        let record = system_request_record(
+            store.as_ref(),
+            target.namespace_id,
+            &target.workflow_id,
+            &id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let submission = OutboundSubmission {
+            authority,
+            source_fence: attempt.fence.clone(),
+            attempt,
+        };
+        (store, runtime, epoch, record, submission)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observation_queues_behind_an_earlier_close_on_the_lane() {
+        let (_store, runtime, _, record, submission) = signaled_target().await;
+        let lane = runtime.pick_lane(record.run_key);
+        let now = OffsetDateTime::now_utc();
+        let close = Command::Terminate(tokeira_kernel::TerminateRequest {
+            reason: "closed".into(),
+            details: None,
+            identity: "client".into(),
+            links: Vec::new(),
+            request: request_context("close"),
+            now,
+        });
+        let key = record.run_key;
+        let (closed, observed, ()) = tokio::join!(
+            biased;
+            lane.submit(key, close),
+            lane.observe_system_request(record, RunKey::new(), submission),
+            async { assert_eq!(lane.queued_depth(), 2); }
+        );
+        assert!(matches!(closed.unwrap(), CommitResult::Applied { .. }));
+        assert_eq!(observed.unwrap(), None);
+        runtime.shutdown_handle().begin_shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_survives_a_busy_target_and_serialization_conflict() {
+        let (store, runtime, epoch, record, submission) = signaled_target().await;
+        let key = record.run_key;
+        let hook = Arc::new(BusyTarget {
+            store: store.clone(),
+            key,
+            fence: submission.attempt.fence.clone(),
+            observations: AtomicUsize::default(),
+        });
+        let hooked = HookedRepository::new(store.as_ref().clone(), hook.clone());
+        let first = in_task(
+            TaskKey::root("verify"),
+            verify_system_target(
+                &hooked,
+                &runtime.shard_owner,
+                &record,
+                RunKey::new(),
+                &submission,
+                runtime.pick_lane(key).max_occ_retries,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, Some(record.run_id));
+        assert_eq!(
+            runtime
+                .pick_lane(key)
+                .observe_system_request(record.clone(), RunKey::new(), submission.clone())
+                .await
+                .unwrap(),
+            first
+        );
+        take_over_behind_its_back(&store, epoch).await;
+        let error = runtime
+            .pick_lane(key)
+            .observe_system_request(record.clone(), RunKey::new(), submission)
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::NotShardOwner>());
+        assert!(Attempt::capture(&runtime.shard_owner, HOME).is_none());
+        assert_eq!(hook.observations.load(Ordering::SeqCst), 3);
+        let LoadedRun::Existing(state) = store.load_run(key).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(state.signal_count, 2);
+        assert_eq!(
+            state.transition_seq,
+            record.first_seen_transition_seq.next()
+        );
+        runtime.shutdown_handle().begin_shutdown();
+    }
+}
+
 /// The `src` files whose code is production code: not test modules.
 pub(super) fn production_sources(dir: &Path, files: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {

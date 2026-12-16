@@ -13,6 +13,8 @@
 //! WFT round-trips. Updates flow through the `UpdateRegistry` and are
 //! surfaced to workers as `ProtocolMessage` entries on the poll response.
 
+mod system_nexus;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
@@ -34,12 +36,9 @@ use tokeira_kernel::{
     WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_proto::{
-    conversions::{ProtoConversionError, common::failure_to_payload},
+    conversions::ProtoConversionError,
     enums::TaskQueueType,
-    public::temporal::api::{
-        failure::v1 as failure_proto,
-        rules::v1::{WorkflowRule, WorkflowRuleSpec},
-    },
+    public::temporal::api::rules::v1::{WorkflowRule, WorkflowRuleSpec},
 };
 use tokeira_runtime::{
     ActivityTokenResolutionError, AdmittedUpdateRequest, BatchActivityOptionsPatch, BatchError,
@@ -57,8 +56,8 @@ use tokeira_runtime::{
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
     ValidateComputeConfig, VersionMetadataView, VersionView, WorkerRegistrationKey, WorkerRegistry,
     WorkerVersionMetadata, WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound,
-    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, nexus_operation_next_attempt_at,
-    schedule_backfill_times, schedule_workflow_id, scheduled_workflow_search_attributes,
+    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, schedule_backfill_times,
+    schedule_workflow_id, scheduled_workflow_search_attributes,
 };
 use tokeira_storage::{
     AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
@@ -579,38 +578,6 @@ pub(crate) fn option_field_exact_selected(update_mask: &[String], field: &str) -
     })
 }
 
-/// Classify a worker-reported Nexus cancellation failure using the same runtime
-/// policy and schedule-to-close cap as External-endpoint delivery. The edge sees
-/// the worker's public `Failure`; the kernel receives only the durable outcome and
-/// a precomputed deadline.
-fn worker_cancellation_failure_outcome(
-    pending: &PendingNexusOperation,
-    failure: failure_proto::Failure,
-    retryable: bool,
-    now: OffsetDateTime,
-) -> NexusCancellationAttemptOutcome {
-    let failure = failure_to_payload(&failure);
-    let failed_attempts = pending
-        .cancellation
-        .as_ref()
-        .map(|cancellation| cancellation.attempt)
-        .unwrap_or_default();
-    if retryable
-        && let Some(next_attempt_at) = nexus_operation_next_attempt_at(
-            failed_attempts,
-            pending.scheduled_at,
-            pending.schedule_to_close_timeout,
-            now,
-        )
-    {
-        return NexusCancellationAttemptOutcome::RetryableFailure {
-            failure,
-            next_attempt_at,
-        };
-    }
-    NexusCancellationAttemptOutcome::NonRetryableFailure { failure }
-}
-
 /// A shared poll serves exactly one activity kind after its start has completed.
 #[derive(Debug)]
 pub(crate) enum ActivityPollResult {
@@ -658,6 +625,16 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         &self,
         req: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult>;
+
+    /// Only a hydrated operation can supply the delivery guard. A runtime
+    /// without fenced delivery must never fall back to the public start.
+    async fn signal_with_start_for_system(
+        &self,
+        _req: SignalWithStartRequest,
+        _delivery: tokeira_runtime::SystemNexusDelivery,
+    ) -> Result<SignalWithStartResult> {
+        anyhow::bail!("system Nexus delivery unavailable")
+    }
 
     async fn signal_workflow(
         &self,
@@ -1237,6 +1214,16 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         include_sent: bool,
     ) -> Result<Vec<AdmittedUpdateRequest>>;
 
+    /// Owners with a shared registry bind the response to the committed
+    /// start so a slow poll cannot drain a replacement worker's messages.
+    async fn started_update_transports(
+        &self,
+        token: &tokeira_types::WorkflowTaskToken,
+    ) -> Result<Vec<AdmittedUpdateRequest>> {
+        self.pending_update_transports(token.run_key, token.attempt > 1)
+            .await
+    }
+
     async fn resolve_update_transport(
         &self,
         run_key: RunKey,
@@ -1538,6 +1525,7 @@ pub struct WorkflowService {
     buffered_queries: BufferedQueryRegistry,
     broker: InMemoryBroker,
     nexus_broker: NexusTaskBroker,
+    nexus_registry: tokeira_runtime::NexusEndpointRegistry,
     nexus_http_waiters: NexusHttpWaiterRegistry,
     long_polls: LongPollGate,
     router: Arc<dyn EdgeRouter>,
@@ -1557,7 +1545,7 @@ pub struct WorkflowService {
     workflow_pause_gate: Option<bool>,
 }
 
-const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
+pub(crate) use tokeira_runtime::MAX_NEXUS_OPERATION_TOKEN_LENGTH;
 
 /// One node's admission of the original wire bytes. Routing may borrow it,
 /// but only local handling or forwarding can consume it. In particular, a
@@ -2164,6 +2152,7 @@ impl WorkflowService {
             buffered_queries,
             broker,
             nexus_broker,
+            nexus_registry: Default::default(),
             nexus_http_waiters: NexusHttpWaiterRegistry::default(),
             long_polls,
             router,
@@ -3210,6 +3199,7 @@ impl WorkflowService {
                         Ok(Some(crate::translate::nexus::PollNexusTaskQueueResponse {
                             task_token,
                             request: task.request,
+                            header: task.header,
                             poller_scaling_decision,
                         }))
                     }
@@ -3218,6 +3208,35 @@ impl WorkflowService {
             },
         )
         .await
+    }
+
+    async fn nexus_conversion_failed(
+        &self,
+        delivery: tokeira_runtime::NexusDeliveryAuthority,
+        run_key: RunKey,
+        operation_id: &str,
+        conversion_error: anyhow::Error,
+    ) {
+        // Matching already accepted the reply. Losing the acquisition
+        // cannot change the worker acknowledgement
+        // (service/matching/matching_engine.go:2803-2826 @ v1.32.0).
+        if let Err(error) = self
+            .runtime
+            .resolve_nexus_worker_result(
+                delivery,
+                tokeira_runtime::NexusWorkerResult::ConversionFailed(
+                    tokeira_runtime::nexus_conversion_diagnostic(&conversion_error),
+                ),
+            )
+            .await
+        {
+            tracing::warn!(
+                run_key = %run_key.0,
+                %operation_id,
+                %error,
+                "Nexus delivery stop failed. Discovery retries the write only on the same acquisition. A new owner restarts the failure count."
+            );
+        }
     }
 
     pub async fn respond_nexus_task_completed(
@@ -3234,13 +3253,18 @@ impl WorkflowService {
             None,
             async move {
                 let response = req.response.unwrap_or_default();
-                let (token, namespace, provenance) = self.admit_nexus_task_token(
-                    headers, &req.namespace, &req.task_token, Action::RespondNexusTaskCompleted, Some(&response),
-                ).await?;
+                let (token, namespace, provenance) = self
+                    .admit_nexus_task_token(
+                        headers,
+                        &req.namespace,
+                        &req.task_token,
+                        Action::RespondNexusTaskCompleted,
+                        Some(&response),
+                    )
+                    .await?;
                 req.namespace = namespace;
-                // v1.31.0 validates operation-error JSON only after the task token
-                // has been decoded and namespace-fenced, but before consuming its
-                // delivery correlation (`workflow_handler.go:6058-6077 @ v1.31.0`).
+                // Invalid details must leave the admitted task answerable
+                // (service/frontend/workflow_handler.go:6403-6441 @ v1.32.0).
                 validate_nexus_completed_response_failure_details(&response)?;
                 crate::metrics::record_nexus_task_request(
                     &req.namespace,
@@ -3257,17 +3281,13 @@ impl WorkflowService {
                                 "Nexus task not found or already expired".to_string(),
                             )
                         })?;
-                self.delete_consumed_task_provenance(
-                    provenance,
-                    Action::RespondNexusTaskCompleted,
-                )
-                .await;
-                let (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority) = match correlation {
+                self.delete_consumed_task_provenance(provenance, Action::RespondNexusTaskCompleted)
+                    .await;
+                let route = match correlation {
                     NexusTaskCorrelation::Http { waiter_id, .. } => {
-                        // Consuming the delivery correlation acknowledges the worker.
-                        // A concurrent caller disconnect may remove the edge waiter after
-                        // that point without turning the worker response into an RPC error,
-                        // which preserves RespondNexusTaskCompleted's v1.31.0 behavior.
+                        // Once matching accepts the reply, a caller disconnect
+                        // cannot turn it into a worker error
+                        // (service/matching/matching_engine.go:2803-2813 @ v1.32.0).
                         let _ = self
                             .nexus_http_waiters
                             .complete(&waiter_id, NexusHttpWorkerOutcome::Completed(response));
@@ -3294,45 +3314,39 @@ impl WorkflowService {
                         operation_id,
                         scheduled_event_id,
                         task_kind,
-                        attempt, authority,
+                        attempt,
+                        authority,
                         ..
-                    } => (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority),
+                    } => (
+                        run_key,
+                        operation_id,
+                        scheduled_event_id,
+                        task_kind,
+                        attempt,
+                        authority,
+                    ),
                 };
-
-                // Workflow-originated worker tasks are outbound Nexus attempts. HTTP
-                // dispatches above are caller-facing requests and are measured by the
-                // Nexus HTTP handler instead.
-                if let Some(tags) =
-                    crate::translate::nexus::nexus_completed_outbound_tags(&response)
-                {
-                    tokeira_runtime::metrics::record_nexus_outbound_request(
-                        &req.namespace,
-                        tags.method,
-                        tags.failure_source,
-                        &tags.outcome,
-                    );
-                }
+                let (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority) =
+                    route;
 
                 if task_kind == NexusWorkflowTaskKind::CancelOperation {
-                    if !matches!(
-                        response.variant.as_ref(),
-                        Some(tokeira_proto::public::temporal::api::nexus::v1::response::Variant::CancelOperation(_))
-                    ) {
-                        return Err(EdgeError::BadRequest(
-                            "cancel operation task requires a cancel operation response".to_string(),
-                        ));
-                    }
-                    let pending = match self
-                        .repo
-                        .load_run(run_key)
-                        .await
-                        .map_err(EdgeError::from)?
-                    {
-                        LoadedRun::Existing(state) => {
-                            state.pending_nexus_operations.get(&operation_id).cloned()
-                        }
-                        LoadedRun::Absent => None,
-                    };
+                    // Matching distinguishes a response from a failure or timeout.
+                    // Cancel succeeds for any response, even one carrying a start
+                    // variant (service/matching/matching_engine.go:2710-2717 and
+                    // service/frontend/nexus_handler.go:702-709 @ v1.32.0).
+                    tokeira_runtime::metrics::record_nexus_outbound_request(
+                        &req.namespace,
+                        "CancelOperation",
+                        crate::translate::nexus::FAILURE_SOURCE_UNKNOWN,
+                        "successful",
+                    );
+                    let pending =
+                        match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
+                            LoadedRun::Existing(state) => {
+                                state.pending_nexus_operations.get(&operation_id).cloned()
+                            }
+                            LoadedRun::Absent => None,
+                        };
                     let Some(pending) = pending else {
                         return Ok(());
                     };
@@ -3343,19 +3357,27 @@ impl WorkflowService {
                         return Ok(());
                     };
                     let applied = if let Some(authority) = authority {
-                        self.runtime.resolve_nexus_worker_result(authority,
-                            tokeira_runtime::NexusWorkerResult::Cancel(NexusCancellationAttemptOutcome::Succeeded)).await.map_err(EdgeError::from)?
-                    } else { self
-                        .runtime
-                        .record_nexus_cancellation_attempt(
-                            run_key,
-                            operation_id,
-                            scheduled_event_id,
-                            cancellation.requested_event_id,attempt.generation,
-                            NexusCancellationAttemptOutcome::Succeeded,
-                        )
-                        .await
-                        .map_err(EdgeError::from)? };
+                        self.runtime
+                            .resolve_nexus_worker_result(
+                                authority,
+                                tokeira_runtime::NexusWorkerResult::Cancel(
+                                    NexusCancellationAttemptOutcome::Succeeded,
+                                ),
+                            )
+                            .await
+                    } else {
+                        self.runtime
+                            .record_nexus_cancellation_attempt(
+                                run_key,
+                                operation_id,
+                                scheduled_event_id,
+                                cancellation.requested_event_id,
+                                attempt.generation,
+                                NexusCancellationAttemptOutcome::Succeeded,
+                            )
+                            .await
+                    }
+                    .map_err(EdgeError::from)?;
                     if applied {
                         self.notify_history_run_key(
                             run_key,
@@ -3366,52 +3388,109 @@ impl WorkflowService {
                     return Ok(());
                 }
 
-                // Load the pending op so an operation-unsuccessful response can be wrapped
-                // in NexusOperationFailureInfo (endpoint/service/operation), exactly as the
-                // worker handler-error path does. A missing/raced pending op leaves them
-                // empty — the inner cause chain the SDK decodes is still intact.
-                let op_ctx = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
+                // Matching has already accepted this reply. If a callback
+                // won, the worker still succeeds and there is nothing left to
+                // resolve (service/matching/matching_engine.go:2803-2813 and
+                // tests/nexus_workflow_test.go:1457-1474 @ v1.32.0).
+                let pending = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
                     LoadedRun::Existing(state) => state
                         .pending_nexus_operations
                         .get(&operation_id)
+                        .filter(|op| op.scheduled_event_id == scheduled_event_id)
                         .map(|op| crate::translate::nexus::NexusOperationContext {
                             endpoint: op.endpoint.clone(),
                             service: op.service.clone(),
                             operation: op.operation.clone(),
                             scheduled_event_id,
-                        })
-                        .unwrap_or_default(),
-                    LoadedRun::Absent => Default::default(),
+                        }),
+                    LoadedRun::Absent => None,
                 };
-                let resolution = match crate::translate::nexus::proto_response_to_resolution(
-                    response, &op_ctx,
-                ) {
-                    Ok(resolution) => resolution,
-                    // RespondNexusTaskCompleted in v1.31.0 accepts a response with no
-                    // variant and delegates it to the waiting consumer. Tokeira has no
-                    // separate history consumer to reject that outcome, so acknowledge
-                    // the worker while leaving the authoritative operation pending.
-                    Err(crate::translate::nexus::NexusTranslateError::MissingField(_)) => {
-                        return Ok(());
-                    }
-                    Err(error) => return Err(EdgeError::BadRequest(error.to_string())),
-                };
-
-                // A cancel-ack (None) does not resolve the operation — the operation resolves
-                // only via its completion when the backing workflow closes (v1.31.0 decouples
-                // EventCancelationSucceeded from operation resolution, statemachine.go:671).
-                let Some(resolution) = resolution else {
+                if authority.is_some() && pending.is_none() {
                     return Ok(());
+                }
+                let op_ctx = pending.unwrap_or_default();
+                // Matching acknowledges the delivery independently of the
+                // caller. Frontend and client errors count as calls. Only
+                // history conversion retries the same task without an attempt
+                // (service/matching/matching_engine.go:2803-2813,
+                // service/frontend/nexus_handler.go:510-526,560-564 and
+                // components/nexusoperations/executors.go:561-576 @ v1.32.0).
+                // A cancel acknowledgement on a start delivery also has
+                // no start variant (service/frontend/nexus_handler.go:488-490,560-564 @ v1.32.0).
+                let tags = crate::translate::nexus::nexus_completed_outbound_tags(&response);
+                let converted =
+                    crate::translate::nexus::proto_response_to_resolution(response, &op_ctx)
+                        .and_then(|resolution| {
+                            resolution.ok_or(tokeira_runtime::NexusWorkerFailureError::EmptyOutcome)
+                        });
+                let outcome = match &converted {
+                    Err(tokeira_runtime::NexusWorkerFailureError::Client(_)) => "unknown-error",
+                    Err(
+                        tokeira_runtime::NexusWorkerFailureError::Marshal
+                        | tokeira_runtime::NexusWorkerFailureError::EmptyOutcome,
+                    ) => "handler-error:INTERNAL",
+                    _ => tags
+                        .as_ref()
+                        .map_or("unknown-error", |tags| tags.outcome.as_str()),
+                };
+                tokeira_runtime::metrics::record_nexus_outbound_request(
+                    &req.namespace,
+                    "StartOperation",
+                    tags.as_ref().map_or("worker", |tags| tags.failure_source),
+                    outcome,
+                );
+                let resolution = match converted {
+                    Ok(resolution) => resolution,
+                    Err(error) => {
+                        let failure = match error.attempt_failure(false) {
+                            Ok(failure) => failure,
+                            Err(error) => {
+                                if let Some(delivery) = authority {
+                                    self.nexus_conversion_failed(
+                                        delivery,
+                                        run_key,
+                                        &operation_id,
+                                        error,
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
+                            }
+                        };
+                        let completed_at = self.clock().now();
+                        NexusResolution::AttemptFailed {
+                            failure: tokeira_proto::conversions::common::failure_to_payload(
+                                &failure,
+                            ),
+                            completed_at,
+                            next_attempt_at: tokeira_runtime::nexus_backoff_at(
+                                self.identities().as_ref(),
+                                attempt.generation,
+                                completed_at,
+                            ),
+                        }
+                    }
                 };
 
                 let applied = if let Some(authority) = authority {
-                        self.runtime.resolve_nexus_worker_result(authority,
-                            tokeira_runtime::NexusWorkerResult::Start(resolution)).await.map_err(EdgeError::from)?
-                    } else { self
-                    .runtime
-                    .resolve_nexus_operation(run_key, operation_id, scheduled_event_id,Some(attempt.generation), resolution)
-                    .await
-                    .map_err(EdgeError::from)? };
+                    self.runtime
+                        .resolve_nexus_worker_result(
+                            authority,
+                            tokeira_runtime::NexusWorkerResult::Start(resolution),
+                        )
+                        .await
+                } else {
+                    self.runtime
+                        .resolve_nexus_operation(
+                            run_key,
+                            operation_id,
+                            scheduled_event_id,
+                            Some(attempt.generation),
+                            resolution,
+                        )
+                        .await
+                }
+                .map_err(EdgeError::from)?;
                 if applied {
                     self.notify_history_run_key(
                         run_key,
@@ -3473,21 +3552,18 @@ impl WorkflowService {
                     &client_name,
                     is_internal_nexus_task_queue(&token.task_queue),
                 );
-                let correlation = self
-                    .nexus_broker
-                    .consume(&token.task_id)
-                    .await
-                    .ok_or_else(|| {
-                        EdgeError::NotFound(
-                            "Nexus task not found or already expired".to_string(),
-                        )
-                    })?;
-                self.delete_consumed_task_provenance(
-                    provenance,
-                    Action::RespondNexusTaskFailed,
-                )
-                .await;
-                let (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority) = match correlation {
+                let correlation =
+                    self.nexus_broker
+                        .consume(&token.task_id)
+                        .await
+                        .ok_or_else(|| {
+                            EdgeError::NotFound(
+                                "Nexus task not found or already expired".to_string(),
+                            )
+                        })?;
+                self.delete_consumed_task_provenance(provenance, Action::RespondNexusTaskFailed)
+                    .await;
+                let route = match correlation {
                     NexusTaskCorrelation::Http { waiter_id, .. } => {
                         let _ = self.nexus_http_waiters.complete(
                             &waiter_id,
@@ -3527,30 +3603,77 @@ impl WorkflowService {
                         operation_id,
                         scheduled_event_id,
                         task_kind,
-                        attempt, authority,
+                        attempt,
+                        authority,
                         ..
-                    } => (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority),
+                    } => (
+                        run_key,
+                        operation_id,
+                        scheduled_event_id,
+                        task_kind,
+                        attempt,
+                        authority,
+                    ),
                 };
-                // A failed worker response is the terminal result of an outbound
-                // StartOperation (a worker-reported handler error); capture its
-                // `nexus_outbound_requests` outcome before the failure is consumed into the
-                // resolution below.
-                let outbound_tags = crate::translate::nexus::nexus_failed_outbound_tags(
+                let (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority) =
+                    route;
+                // Both wire formats name a handler failure. A retryable one
+                // leaves the operation pending (service/frontend/nexus_handler.go:461-481,679-700
+                // and components/nexusoperations/executors.go:543-576,861-895 @ v1.32.0).
+                let mut outbound_tags = crate::translate::nexus::nexus_failed_outbound_tags(
                     req.failure.as_ref(),
                     req.error.as_ref(),
                 );
+                let converted = if let Some(failure) = req.failure {
+                    tokeira_runtime::validate_nexus_failure(&failure)
+                        .map(|()| failure)
+                        .map_err(tokeira_runtime::NexusWorkerFailureError::History)
+                } else {
+                    crate::translate::nexus::legacy_handler_error_to_failure(
+                        req.error
+                            .expect("admission requires a failure or handler error"),
+                    )
+                };
+                // A malformed client response supersedes even a terminal
+                // retry override on the discarded handler error
+                // (common/nexus/nexusrpc/client.go:121-133 and
+                // components/nexusoperations/executors.go:861-868 @ v1.32.0).
+                let failure = match converted {
+                    Ok(failure) => failure,
+                    Err(error) => {
+                        let failure = match error.attempt_failure(true) {
+                            Ok(failure) => failure,
+                            Err(error) => {
+                                if let Some(delivery) = authority {
+                                    self.nexus_conversion_failed(
+                                        delivery,
+                                        run_key,
+                                        &operation_id,
+                                        error,
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
+                            }
+                        };
+                        outbound_tags.outcome =
+                            if crate::translate::nexus::failure_has_nexus_handler_info(&failure) {
+                                "handler-error:INTERNAL"
+                            } else {
+                                "unknown-error"
+                            }
+                            .into();
+                        failure
+                    }
+                };
                 if task_kind == NexusWorkflowTaskKind::CancelOperation {
-                    let pending = match self
-                        .repo
-                        .load_run(run_key)
-                        .await
-                        .map_err(EdgeError::from)?
-                    {
-                        LoadedRun::Existing(state) => {
-                            state.pending_nexus_operations.get(&operation_id).cloned()
-                        }
-                        LoadedRun::Absent => None,
-                    };
+                    let pending =
+                        match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
+                            LoadedRun::Existing(state) => {
+                                state.pending_nexus_operations.get(&operation_id).cloned()
+                            }
+                            LoadedRun::Absent => None,
+                        };
                     let Some(pending) = pending else {
                         return Ok(());
                     };
@@ -3560,20 +3683,10 @@ impl WorkflowService {
                     }) else {
                         return Ok(());
                     };
-                    let failure = if let Some(failure) = req.failure {
-                        failure
-                    } else {
-                        crate::translate::nexus::legacy_handler_error_to_failure(
-                            req.error.ok_or_else(|| {
-                                EdgeError::BadRequest(
-                                    "request must contain error or failure".to_string(),
-                                )
-                            })?,
-                        )
-                    };
                     let retryable =
                         crate::translate::nexus::nexus_handler_failure_retryable(&failure);
-                    let outcome = worker_cancellation_failure_outcome(
+                    let outcome = tokeira_runtime::publisher::cancellation_failure_outcome(
+                        self.identities().as_ref(),
                         &pending,
                         failure,
                         retryable,
@@ -3586,19 +3699,25 @@ impl WorkflowService {
                         &outbound_tags.outcome,
                     );
                     let applied = if let Some(authority) = authority {
-                        self.runtime.resolve_nexus_worker_result(authority,
-                            tokeira_runtime::NexusWorkerResult::Cancel(outcome)).await.map_err(EdgeError::from)?
-                    } else { self
-                        .runtime
-                        .record_nexus_cancellation_attempt(
-                            run_key,
-                            operation_id,
-                            scheduled_event_id,
-                            cancellation.requested_event_id,attempt.generation,
-                            outcome,
-                        )
-                        .await
-                        .map_err(EdgeError::from)? };
+                        self.runtime
+                            .resolve_nexus_worker_result(
+                                authority,
+                                tokeira_runtime::NexusWorkerResult::Cancel(outcome),
+                            )
+                            .await
+                    } else {
+                        self.runtime
+                            .record_nexus_cancellation_attempt(
+                                run_key,
+                                operation_id,
+                                scheduled_event_id,
+                                cancellation.requested_event_id,
+                                attempt.generation,
+                                outcome,
+                            )
+                            .await
+                    }
+                    .map_err(EdgeError::from)?;
                     if applied {
                         self.notify_history_run_key(
                             run_key,
@@ -3608,49 +3727,40 @@ impl WorkflowService {
                     }
                     return Ok(());
                 }
-                // Prefer the v1.62 structured `failure` (field 5) modern SDKs send;
-                // fall back to the deprecated `error` (field 4). v1.31.0 requires
-                // one of them, and a `failure` must carry a NexusHandlerFailureInfo
-                // (`workflow_handler.go:6096 @ v1.31.0`).
-                let resolution = if let Some(failure) = req.failure {
-                    // Load the pending op once: it supplies both the NexusOperationFailureInfo
-                    // wrap context (endpoint/service/operation) for a terminal failure AND the
-                    // backoff inputs (attempt/scheduled_at/schedule-to-close) for a retryable
-                    // one. A missing pending op (already resolved/raced) forces a terminal
-                    // resolution — there is nothing to back off.
-                    let pending = match self
-                        .repo
-                        .load_run(run_key)
-                        .await
-                        .map_err(EdgeError::from)?
+                let resolution = {
+                    let pending =
+                        match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
+                            LoadedRun::Existing(state) => {
+                                state.pending_nexus_operations.get(&operation_id).cloned()
+                            }
+                            LoadedRun::Absent => None,
+                        };
+                    if authority.is_some()
+                        && pending
+                            .as_ref()
+                            .is_none_or(|op| op.scheduled_event_id != scheduled_event_id)
                     {
-                        LoadedRun::Existing(state) => {
-                            state.pending_nexus_operations.get(&operation_id).cloned()
-                        }
-                        LoadedRun::Absent => None,
-                    };
-                    // v1.31.0 (`components/nexusoperations/executors.go:499-532`): a *retryable*
-                    // handler error backs the operation off (BACKING_OFF) — it stays pending
-                    // with the failure on LastAttemptFailure — while a non-retryable one (or a
-                    // retry past schedule-to-close) fails the operation terminally.
-                    let next_attempt_at = if crate::translate::nexus::nexus_handler_failure_retryable(
+                        return Ok(());
+                    }
+                    // The timer can beat a scheduled retry without turning a
+                    // retryable handler error into a terminal failure
+                    // (components/nexusoperations/statemachine.go:276-288 @ v1.32.0).
+                    let completed_at = self.clock().now();
+                    let next_attempt_at = crate::translate::nexus::nexus_handler_failure_retryable(
                         &failure,
-                    ) {
-                        pending.as_ref().and_then(|op| {
-                            tokeira_runtime::nexus::nexus_operation_next_attempt_at(
-                                op.attempt,
-                                op.scheduled_at,
-                                op.schedule_to_close_timeout,
-                                self.clock().now(),
-                            )
-                        })
-                    } else {
-                        None
-                    };
+                    )
+                    .then(|| {
+                        tokeira_runtime::nexus_backoff_at(
+                            self.identities().as_ref(),
+                            attempt.generation,
+                            completed_at,
+                        )
+                    });
                     match next_attempt_at {
                         Some(next_attempt_at) => NexusResolution::AttemptFailed {
-                            // LastAttemptFailure is the handler's own failure (the Describe
-                            // surface), NOT the terminal NexusOperationFailureInfo wrapper.
+                            completed_at,
+                            // Describe exposes the direct handler failure
+                            // (components/nexusoperations/executors.go:565-576 @ v1.32.0).
                             failure: tokeira_proto::conversions::common::failure_to_payload(
                                 &failure,
                             ),
@@ -3669,15 +3779,6 @@ impl WorkflowService {
                             )
                         }
                     }
-                } else {
-                    let error = req.error.ok_or_else(|| {
-                        EdgeError::BadRequest(
-                            "request Failure must contain error or failure with NexusHandlerFailureInfo"
-                                .to_string(),
-                        )
-                    })?;
-                    crate::translate::nexus::proto_handler_error_to_resolution(error)
-                        .map_err(|error| EdgeError::BadRequest(error.to_string()))?
                 };
                 tokeira_runtime::metrics::record_nexus_outbound_request(
                     &req.namespace,
@@ -3687,18 +3788,24 @@ impl WorkflowService {
                 );
 
                 let applied = if let Some(authority) = authority {
-                        self.runtime.resolve_nexus_worker_result(authority,
-                            tokeira_runtime::NexusWorkerResult::Start(resolution)).await.map_err(EdgeError::from)?
-                    } else { self
-                    .runtime
-                    .resolve_nexus_operation(
-                        run_key,
-                        operation_id,
-                        scheduled_event_id,Some(attempt.generation),
-                        resolution,
-                    )
-                    .await
-                    .map_err(EdgeError::from)? };
+                    self.runtime
+                        .resolve_nexus_worker_result(
+                            authority,
+                            tokeira_runtime::NexusWorkerResult::Start(resolution),
+                        )
+                        .await
+                } else {
+                    self.runtime
+                        .resolve_nexus_operation(
+                            run_key,
+                            operation_id,
+                            scheduled_event_id,
+                            Some(attempt.generation),
+                            resolution,
+                        )
+                        .await
+                }
+                .map_err(EdgeError::from)?;
                 if applied {
                     self.notify_history_run_key(
                         run_key,
@@ -5899,12 +6006,11 @@ impl WorkflowService {
         )
         .await;
 
-        // Each update ships to the worker exactly once; already-sent updates
-        // are re-included only on transient retry attempts (`Send` with
-        // includeAlreadySent = attempt > 1, update.go:404-540 @ v1.31.0).
+        // Selection is fixed by the committed start. A slow poll response
+        // cannot consume a later admission (service/history/api/recordworkflowtaskstarted/api.go:452-457 @ v1.32.0).
         for update in self
             .runtime
-            .pending_update_transports(started.run_key, started.token.attempt > 1)
+            .started_update_transports(&started.token)
             .await
             .map_err(EdgeError::from)?
         {
@@ -7618,6 +7724,7 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: SignalWithStartWorkflowExecutionRequest,
     ) -> EdgeResult<SignalWithStartWorkflowExecutionResponse> {
+        let mut req = req;
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
             headers,
@@ -7640,100 +7747,123 @@ impl WorkflowService {
                         .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
-                let mut req = req;
-                if let Some(attributes) = self
-                    .admit_start_search_attributes(
-                        ctx.namespace_id()?,
-                        &req.namespace,
-                        req.search_attribute_admission.take(),
-                    )
-                    .await?
-                {
-                    req.search_attributes = attributes;
-                }
-                let internal = to_internal::signal_with_start_request_with_identities(
-                    req.clone(),
-                    &ctx,
-                    self.clock().now(),
-                    self.identities().as_ref(),
-                )?;
-                // History's order: the override's pinned version against the
-                // task queue, then the signal's size
-                // (service/history/api/signalwithstartworkflow/api.go:74;
-                // signal_with_start_workflow.go:36-43, 85-94 @ v1.31.0).
-                let pinned = self
-                    .validate_pinned_override(
-                        internal.namespace_id,
-                        &internal.task_queue.0,
-                        internal.versioning_override.as_ref(),
-                        req.versioning_override
-                            .as_ref()
-                            .is_some_and(VersioningOverride::checks_membership),
-                    )
-                    .await?;
-                if let Some(fault) = req.signal_refusal.clone() {
-                    return Err(EdgeError::BadRequest(fault));
-                }
+                let (internal, pinned) = self.prepare_signal_with_start(&ctx, &mut req).await?;
                 let signal_request_id = internal.request.request_id.0.clone();
                 let outcome = self
                     .runtime
                     .signal_with_start_workflow(internal)
                     .await
                     .map_err(EdgeError::from)?;
-                // Only a run this call started reactivates its pinned
-                // version, not a running workflow it signalled
-                // (service/history/api/signalwithstartworkflow/api.go:92-94
-                // @ v1.31.0).
-                if matches!(&outcome, SignalWithStartResult::Started { .. }) {
-                    self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
-                        .await;
-                }
-                match outcome {
-                    SignalWithStartResult::Started {
-                        run_key,
-                        run_id,
-                        first_execution_run_id,
-                    } => {
-                        let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
-                        self.notify_history_run_key(run_key, last_event_id).await;
-                        Ok(SignalWithStartWorkflowExecutionResponse {
-                            run_id,
-                            first_execution_run_id,
-                            request_id: signal_request_id,
-                            started: true,
-                        })
-                    }
-                    SignalWithStartResult::Signaled {
-                        run_key,
-                        run_id,
-                        first_execution_run_id,
-                    } => {
-                        let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
-                        self.notify_history_run_key(run_key, last_event_id).await;
-                        Ok(SignalWithStartWorkflowExecutionResponse {
-                            run_id,
-                            first_execution_run_id,
-                            request_id: signal_request_id,
-                            started: false,
-                        })
-                    }
-                    SignalWithStartResult::Rejected {
-                        run_id,
-                        first_execution_run_id,
-                        start_request_id,
-                        reason,
-                        ..
-                    } => Err(EdgeError::WorkflowStartRejected {
-                        message: start_reject_message(reason, &req.workflow_id, run_id),
-                        run_id: run_id.0.to_string(),
-                        first_execution_run_id: first_execution_run_id.0.to_string(),
-                        start_request_id,
-                    }),
-                }
+                self.finish_signal_with_start(&ctx, &req, pinned, signal_request_id, outcome)
+                    .await
             },
         )
         .await
         .map_err(public_start_error)
+    }
+
+    // The system endpoint has no client headers to authenticate. Its
+    // namespace and request ID are bound to the admitted caller operation
+    // (chasm/lib/workflow/nexus_service.go:35-42,86-108 @ v1.32.0).
+    async fn prepare_signal_with_start(
+        &self,
+        ctx: &EdgeContext,
+        req: &mut SignalWithStartWorkflowExecutionRequest,
+    ) -> EdgeResult<(SignalWithStartRequest, Option<(String, String)>)> {
+        if let Some(attributes) = self
+            .admit_start_search_attributes(
+                ctx.namespace_id()?,
+                &req.namespace,
+                req.search_attribute_admission.take(),
+            )
+            .await?
+        {
+            req.search_attributes = attributes;
+        }
+        let internal = to_internal::signal_with_start_request_with_identities(
+            req.clone(),
+            ctx,
+            self.clock().now(),
+            self.identities().as_ref(),
+        )?;
+        // History's order: the override's pinned version against the
+        // task queue, then the signal's size
+        // (service/history/api/signalwithstartworkflow/api.go:74;
+        // signal_with_start_workflow.go:36-43, 85-94 @ v1.31.0).
+        let pinned = self
+            .validate_pinned_override(
+                internal.namespace_id,
+                &internal.task_queue.0,
+                internal.versioning_override.as_ref(),
+                req.versioning_override
+                    .as_ref()
+                    .is_some_and(VersioningOverride::checks_membership),
+            )
+            .await?;
+        if let Some(fault) = req.signal_refusal.clone() {
+            return Err(EdgeError::BadRequest(fault));
+        }
+        Ok((internal, pinned))
+    }
+
+    async fn finish_signal_with_start(
+        &self,
+        ctx: &EdgeContext,
+        req: &SignalWithStartWorkflowExecutionRequest,
+        pinned: Option<(String, String)>,
+        signal_request_id: String,
+        outcome: SignalWithStartResult,
+    ) -> EdgeResult<SignalWithStartWorkflowExecutionResponse> {
+        // Only a run this call started reactivates its pinned
+        // version, not a running workflow it signalled
+        // (service/history/api/signalwithstartworkflow/api.go:92-94
+        // @ v1.31.0).
+        if matches!(&outcome, SignalWithStartResult::Started { .. }) {
+            self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
+                .await;
+        }
+        match outcome {
+            SignalWithStartResult::Started {
+                run_key,
+                run_id,
+                first_execution_run_id,
+            } => {
+                let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
+                self.notify_history_run_key(run_key, last_event_id).await;
+                Ok(SignalWithStartWorkflowExecutionResponse {
+                    run_id,
+                    first_execution_run_id,
+                    request_id: signal_request_id,
+                    started: true,
+                })
+            }
+            SignalWithStartResult::Signaled {
+                run_key,
+                run_id,
+                first_execution_run_id,
+            } => {
+                let last_event_id = read_last_event_id(self.repo.as_ref(), run_key).await?;
+                self.notify_history_run_key(run_key, last_event_id).await;
+                Ok(SignalWithStartWorkflowExecutionResponse {
+                    run_id,
+                    first_execution_run_id,
+                    request_id: signal_request_id,
+                    started: false,
+                })
+            }
+            SignalWithStartResult::Rejected {
+                run_id,
+                first_execution_run_id,
+                start_request_id,
+                reason,
+                ..
+            } => Err(EdgeError::WorkflowStartRejected {
+                message: start_reject_message(reason, &req.workflow_id, run_id),
+                run_id: run_id.0.to_string(),
+                first_execution_run_id: first_execution_run_id.0.to_string(),
+                start_request_id,
+            }),
+        }
     }
 
     /// Check the start's search attributes even if the update failed. The
@@ -12389,7 +12519,19 @@ mod tests {
         }
     }
 
-    async fn update_test_service() -> Result<(
+    pub(super) async fn update_test_service() -> Result<(
+        WorkflowService,
+        Arc<TokeiraRuntime<InMemoryStore>>,
+        NamespaceId,
+        WorkflowId,
+        RunId,
+    )> {
+        update_test_service_with_nexus(Default::default()).await
+    }
+
+    pub(super) async fn update_test_service_with_nexus(
+        registry: tokeira_runtime::NexusEndpointRegistry,
+    ) -> Result<(
         WorkflowService,
         Arc<TokeiraRuntime<InMemoryStore>>,
         NamespaceId,
@@ -12397,12 +12539,17 @@ mod tests {
         RunId,
     )> {
         let store = Arc::new(InMemoryStore::default());
-        let runtime = Arc::new(TokeiraRuntime::new(
+        let runtime = Arc::new(TokeiraRuntime::new_with_nexus(
             store.clone(),
             2,
             LaneConfig::default(),
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
+            Default::default(),
+            Default::default(),
+            registry.clone(),
+            Arc::new(tokeira_runtime::NoopNexusHttpClient),
+            Default::default(),
         ));
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache.insert(ResolvedNamespace::default()).await?;
@@ -12420,7 +12567,8 @@ mod tests {
             InMemoryBroker::default(),
             LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
-        );
+        )
+        .with_nexus_registry(registry);
 
         let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let workflow_id = WorkflowId("update-edge-workflow".to_string());
@@ -12635,6 +12783,7 @@ mod tests {
             read_i64: |_| None,
             read_f64: |_| None,
             read_duration: |_| None,
+            read_text: |key| tokeira_conformance::overrides().get_str(key),
             read_scope_generation: || tokeira_conformance::overrides().scope_generation(),
         });
         tokeira_conformance::overrides().set(
@@ -12889,9 +13038,15 @@ mod tests {
             rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(
+        assert!(
             runtime
                 .pending_update_transports(first.run_key, false)
+                .is_empty()
+        );
+        assert_eq!(
+            runtime
+                .update_registry()
+                .snapshot_pending_updates(first.run_key)
                 .iter()
                 .map(|update| update.update_id.as_str())
                 .collect::<Vec<_>>(),
@@ -13269,14 +13424,6 @@ mod tests {
             deployment: None,
             build_id: None,
         };
-        let first = runtime
-            .poll_workflow_task(
-                queue,
-                WorkerIdentity("worker-a".into()),
-                std::time::Duration::from_secs(1),
-            )
-            .await?
-            .expect("first");
         let execution = ExecutionRef {
             namespace_id,
             workflow_id,
@@ -13300,12 +13447,38 @@ mod tests {
                 false,
             )
             .await?;
+        let first = runtime
+            .poll_workflow_task(
+                queue,
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first");
         assert_eq!(
             runtime
                 .pending_update_transports(first.run_key, false)
                 .len(),
             1
         );
+        runtime
+            .update_workflow(
+                execution.clone(),
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "before-commit".to_string(),
+                    "handler".to_string(),
+                    Payloads::default(),
+                ),
+                RequestContext {
+                    request_id: RequestId("admit-before-commit".into()),
+                    ..RequestContext::unattributed(OffsetDateTime::now_utc())
+                },
+                Duration::seconds(1),
+                UpdateWaitPolicy::Admitted,
+                0,
+                false,
+            )
+            .await?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         service
             .buffered_queries
@@ -13369,7 +13542,14 @@ mod tests {
                 .iter()
                 .map(|message| message.protocol_instance_id.as_str())
                 .collect::<Vec<_>>(),
-            ["new-admission"]
+            ["before-commit"]
+        );
+        assert!(
+            runtime
+                .update_registry()
+                .snapshot_pending_updates(first.run_key)
+                .iter()
+                .any(|update| update.update_id == "new-admission")
         );
         assert!(inline.queries.is_empty());
         assert!(service.buffered_queries.has_buffered(first.run_key));
@@ -14839,53 +15019,60 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn start_use_existing_callback_total_exceeding_limit_is_failed_precondition() -> Result<()>
-    {
-        let (service, _runtime, _namespace_id, _workflow_id, _existing_run_id) =
-            update_test_service().await?;
-        let workflow_id = WorkflowId("callback-limit-workflow".to_string());
-        let callback = crate::translate::CompletionCallback {
-            url: "https://callback.example/run".to_string(),
-            header: Default::default(),
-            links: Vec::new(),
-        };
-        let mut first = start_request_for(
-            &workflow_id,
-            tokeira_kernel::WorkflowIdConflictPolicy::Fail,
-            "callback-limit-first",
-        );
-        first.completion_callbacks = vec![callback.clone()];
-        first.completion_callback_limit = 1;
-        service
-            .start_workflow_execution(&HeaderMap::new(), first)
-            .await?;
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
 
-        let mut second = start_request_for(
-            &workflow_id,
-            tokeira_kernel::WorkflowIdConflictPolicy::UseExisting,
-            "callback-limit-second",
-        );
-        second.completion_callbacks = vec![callback];
-        second.completion_callback_limit = 1;
-        second.on_conflict_options = Some(crate::translate::OnConflictOptions {
-            attach_request_id: true,
-            attach_completion_callbacks: true,
-            attach_links: false,
-        });
+        // Feature: v132-nexus, Property 4: execution cap
+        // Two individually admissible starts must respect the total on the existing run.
+        #[test]
+        fn callback_attachment_execution_cap(
+            (cap, existing, attaching) in (0usize..16).prop_flat_map(|cap| (Just(cap), 0..=cap, 0..=cap)),
+        ) {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let (service, _runtime, _, _, _) = update_test_service().await.unwrap();
+                let workflow_id = WorkflowId("callback-limit-workflow".into());
+                let callback = crate::translate::CompletionCallback {
+                    url: tokeira_runtime::SYSTEM_CALLBACK_URL.to_owned(),
+                    header: Default::default(),
+                    links: Vec::new(),
+                };
+                let mut first = start_request_for(
+                    &workflow_id,
+                    tokeira_kernel::WorkflowIdConflictPolicy::Fail,
+                    "callback-limit-first",
+                );
+                first.completion_callbacks = vec![callback.clone(); existing];
+                first.completion_callback_limit = cap;
+                let started = service.start_workflow_execution(&HeaderMap::new(), first).await.unwrap();
 
-        let error = service
-            .start_workflow_execution(&HeaderMap::new(), second)
-            .await
-            .expect_err("authoritative callback total exceeds the cap");
-        let EdgeError::FailedPrecondition(message) = error else {
-            panic!("callback limit must surface as failed precondition");
-        };
-        assert_eq!(
-            message,
-            "cannot attach more than 1 callbacks to a workflow (1 callbacks already attached)"
-        );
-        Ok(())
+                let mut second = start_request_for(
+                    &workflow_id,
+                    tokeira_kernel::WorkflowIdConflictPolicy::UseExisting,
+                    "callback-limit-second",
+                );
+                second.completion_callbacks = vec![callback; attaching];
+                second.completion_callback_limit = cap;
+                second.on_conflict_options = Some(crate::translate::OnConflictOptions {
+                    attach_request_id: true,
+                    attach_completion_callbacks: true,
+                    attach_links: false,
+                });
+                let result = service.start_workflow_execution(&HeaderMap::new(), second).await;
+                if existing + attaching > cap {
+                    let EdgeError::FailedPrecondition(message) = result.unwrap_err() else {
+                        panic!("callback limit must surface as failed precondition");
+                    };
+                    prop_assert_eq!(message, format!(
+                        "cannot attach more than {cap} callbacks to a workflow ({existing} callbacks already attached)"
+                    ));
+                } else {
+                    let attached = result.unwrap();
+                    prop_assert!(!attached.started);
+                    prop_assert_eq!(attached.run_id, started.run_id);
+                }
+                Ok(())
+            })?;
+        }
     }
 
     /// A start that reuses a request ID an earlier start attached to the
@@ -15877,7 +16064,7 @@ mod tests {
         }
     }
 
-    async fn terminate_run(
+    pub(super) async fn terminate_run(
         runtime: &TokeiraRuntime<InMemoryStore>,
         execution: &ExecutionRef,
     ) -> Result<()> {

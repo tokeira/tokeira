@@ -1246,6 +1246,7 @@ async fn nexus_timeout_history_precedes_later_activity_deadline() {
 
 fn cached_operation(id: usize, now: OffsetDateTime) -> tokeira_kernel::PendingNexusOperation {
     tokeira_kernel::PendingNexusOperation {
+        delivery_stopped: false,
         operation_id: format!("cached-{id}"),
         scheduled_event_id: 100 + id as i64,
         endpoint: "unused".into(),
@@ -1258,6 +1259,7 @@ fn cached_operation(id: usize, now: OffsetDateTime) -> tokeira_kernel::PendingNe
         started: false,
         started_at: None,
         attempt: 1,
+        last_attempt_complete_time: None,
         last_attempt_failure: None,
         next_attempt_at: Some(now + Duration::hours(1)),
         operation_token: String::new(),

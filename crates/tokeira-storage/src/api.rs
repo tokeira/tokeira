@@ -2433,6 +2433,8 @@ pub struct ReconstructibleNexusDelivery {
 /// Scheduled work is included even when it may already be in flight: the sampler
 /// deliberately prefers a conservative capacity hint after disposable broker loss.
 /// Backing-off work appears only once its durable retry deadline is due.
+/// A stopped delivery needs no worker capacity even though Describe still
+/// shows the operation as pending.
 #[must_use]
 pub fn reconstructible_nexus_deliveries(
     state: &WorkflowState,
@@ -2448,6 +2450,7 @@ pub fn reconstructible_nexus_deliveries(
     state
         .pending_nexus_operations
         .values()
+        .filter(|operation| !operation.delivery_stopped)
         .filter(|operation| {
             if !operation.started {
                 return operation.next_attempt_at.is_none_or(|due| due <= now);

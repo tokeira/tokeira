@@ -56,9 +56,11 @@ use tokeira_observability::{
     ChannelTraceContext, ErrorBiasedSamplingReason, NotShardOwnerOperationLabel, RetryOutcomeLabel,
     mark_error_biased_sample,
 };
-use tokeira_storage::{CommitResult, PairCommitResult, RunRepository, metrics as storage_metrics};
+use tokeira_storage::{
+    CommitResult, PairCommitResult, RequestRecord, RunRepository, metrics as storage_metrics,
+};
 use tokeira_types::{
-    NamespaceId, QueueKey, RunKey, ShardId, TaskKind, WorkflowId, execution_home_bundle,
+    NamespaceId, QueueKey, RunId, RunKey, ShardId, TaskKind, WorkflowId, execution_home_bundle,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::Instrument;
@@ -156,6 +158,12 @@ pub trait DispatchPublisher: Send + Sync {
         self.publish(committed.run_key, execution_home, ops).await
     }
 
+    /// Resolve the caller's namespace for metrics after commit. A publisher
+    /// without a namespace registry cannot supply an accurate label.
+    async fn metric_namespace(&self, _namespace_id: NamespaceId) -> Option<String> {
+        None
+    }
+
     /// Submit a command to a specific run, used by
     /// orchestration follow-up paths such as child
     /// resolution delivery.
@@ -230,11 +238,20 @@ struct OutboundMetadataRequest {
     reply: oneshot::Sender<Result<CommitResult>>,
 }
 
+#[derive(Debug)]
+struct SystemObservation {
+    record: RequestRecord,
+    proposed: RunKey,
+    submission: OutboundSubmission,
+    reply: oneshot::Sender<Result<Option<RunId>>>,
+}
+
 /// One unit of work in a run's queue. Outbound metadata commits share the
 /// run's queue so they apply in arrival order with the run's commands.
 enum LaneItem {
     Command(LaneMessage),
     OutboundMetadata(OutboundMetadataRequest),
+    SystemObservation(Box<SystemObservation>),
 }
 
 impl std::fmt::Debug for LaneItem {
@@ -245,6 +262,10 @@ impl std::fmt::Debug for LaneItem {
                 .field("run_key", &message.run_key)
                 .field("command", &command_type_name(&message.command))
                 .finish_non_exhaustive(),
+            Self::SystemObservation(request) => formatter
+                .debug_tuple("SystemObservation")
+                .field(&request.record.run_key)
+                .finish(),
             Self::OutboundMetadata(request) => formatter
                 .debug_tuple("OutboundMetadata")
                 .field(request)
@@ -353,7 +374,7 @@ impl SubmitReservation {
         command: Command,
         reserve_poller: bool,
     ) -> Result<CommitResult> {
-        self.submit_checked_start(command, reserve_poller, None)
+        self.submit_checked_start(command, reserve_poller, None, None)
             .await
     }
 
@@ -365,6 +386,7 @@ impl SubmitReservation {
         command: Command,
         replacement: Command,
         reserve_poller: bool,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<(CommitResult, Option<Box<tokeira_kernel::WorkflowState>>)> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let (replacement_tx, replacement_rx) = oneshot::channel();
@@ -372,6 +394,7 @@ impl SubmitReservation {
         message.reserve_poller = reserve_poller;
         message.replacement = Some(Box::new(replacement));
         message.replacement_reply = Some(replacement_tx);
+        message.outbound = outbound;
         self.enqueue(LaneItem::Command(message));
         let result = reply_rx.await??;
         Ok((result, replacement_rx.await?))
@@ -383,11 +406,13 @@ impl SubmitReservation {
         command: Command,
         reserve_poller: bool,
         check: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<CommitResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, self.run_key, command, reply_tx);
         message.reserve_poller = reserve_poller;
         message.workflow_start = check;
+        message.outbound = outbound;
         self.enqueue(LaneItem::Command(message));
         reply_rx.await?
     }
@@ -500,6 +525,26 @@ impl LaneHandle {
         );
         message.activity_check = Some(ActivityCheck::Response(check));
         self.send(message, received).await
+    }
+
+    /// Queue verification behind earlier commands on this run. The lane
+    /// reads the image after dequeue so its own writes cannot consume the
+    /// observation's OCC budget. A closed target needs policy resolution.
+    pub(crate) async fn observe_system_request(
+        &self,
+        record: RequestRecord,
+        proposed: RunKey,
+        submission: OutboundSubmission,
+    ) -> Result<Option<RunId>> {
+        let (reply, received) = oneshot::channel();
+        self.reserve(record.run_key)?
+            .enqueue(LaneItem::SystemObservation(Box::new(SystemObservation {
+                record,
+                proposed,
+                submission,
+                reply,
+            })));
+        received.await?
     }
 
     /// Persist runtime observations without inventing kernel commands or history.
@@ -1308,6 +1353,78 @@ where
     slot
 }
 
+/// Confirm the recorded request without appending history. An outside
+/// writer can still invalidate the target sequence. Keep the same leases
+/// and pending attempt through every reload and guarded no-op.
+pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
+    repo: &R,
+    owner: &Arc<RwLock<ShardOwner>>,
+    record: &RequestRecord,
+    proposed: RunKey,
+    submission: &OutboundSubmission,
+    max_occ_retries: u32,
+) -> Result<Option<RunId>> {
+    let home = submission.attempt.acquisition.shard_id;
+    submission.attempt.validate(owner)?;
+    let _permit = crate::serving_gate::admit(owner, home).await?;
+    let mut retries = 0;
+    loop {
+        submission.attempt.validate(owner)?;
+        let LoadedRun::Existing(target) = repo.load_outbound_source(record.run_key).await? else {
+            anyhow::bail!("system Nexus target unavailable")
+        };
+        anyhow::ensure!(
+            target.namespace_id == record.namespace_id
+                && target.workflow_id == record.workflow_id
+                && target.run_id == record.run_id
+                && target.transition_seq >= record.first_seen_transition_seq,
+            "system Nexus target record mismatch"
+        );
+        // Only a retransmission can observe its own successful start after
+        // close. A new invocation must apply reuse policy, even when this
+        // attempt recorded the signal (service/history/api/workflow_id_dedup.go:48-76 @ v1.32.0).
+        if !target.status.is_open()
+            && !(record.run_key == proposed
+                && crate::outbound::delivery::committed_by_attempt(record, submission.authority))
+        {
+            return Ok(None);
+        }
+        let first = target.first_execution_run_id.unwrap_or(target.run_id);
+        let observation = Box::new(tokeira_kernel::Transition {
+            expected_seq: target.transition_seq,
+            next_state: target,
+            history_events: Default::default(),
+            event_principals: Default::default(),
+            request_dedupe_ops: Default::default(),
+            activity_ops: Default::default(),
+            timer_ops: Default::default(),
+            dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
+        });
+        submission.attempt.validate(owner)?;
+        let result = single_commit(
+            repo,
+            record.run_key,
+            home,
+            observation,
+            Some(submission),
+            submission.attempt.fence.clone(),
+        )
+        .await
+        .map_err(|error| crate::errors::lease_loss(error, owner))?;
+        match result {
+            CommitResult::Applied { .. } => {
+                submission.attempt.validate(owner)?;
+                return Ok(Some(first));
+            }
+            CommitResult::Conflict { .. } if retries < max_occ_retries => retries += 1,
+            _ => anyhow::bail!("system Nexus target observation conflicted"),
+        }
+    }
+}
+
 /// Commit an outbound metadata transition; returns whether it committed.
 async fn commit_outbound_metadata<R: RunRepository, C: ActivationCache>(
     repo: &R,
@@ -1407,7 +1524,7 @@ where
     let next = state.queues.pop_ready()?;
     match state.queues.take_next(next)? {
         LaneItem::Command(message) => Some(message),
-        LaneItem::OutboundMetadata(_) => None,
+        LaneItem::OutboundMetadata(_) | LaneItem::SystemObservation(_) => None,
     }
 }
 
@@ -1454,6 +1571,23 @@ async fn run_activation_with_cache<K, R, P, C>(
         drained += 1;
         let mut message = match item {
             LaneItem::Command(message) => message,
+            LaneItem::SystemObservation(request) => {
+                let result = verify_system_target(
+                    repo,
+                    shard_owner,
+                    &request.record,
+                    request.proposed,
+                    &request.submission,
+                    config.max_occ_retries,
+                )
+                .await;
+                let failed = result.is_err();
+                let _ = request.reply.send(result);
+                if failed {
+                    break;
+                }
+                continue;
+            }
             LaneItem::OutboundMetadata(request) => {
                 if commit_outbound_metadata(repo, shard_owner, cache, request).await {
                     continue;
@@ -1478,6 +1612,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                 None
             };
             let committed_command = message.command.clone();
+            // Once the write lands, discovery can retire the acquisition's
+            // retry entry before the lane resumes. Keep the diagnostic out
+            // of the kernel command and take it before the commit.
+            let nexus_stop = match &message.command {
+                Command::NexusDeliveryStopped { .. } => message
+                    .outbound
+                    .as_ref()
+                    .and_then(|submission| submission.attempt.nexus_stop()),
+                _ => None,
+            };
             let command_type = command_type_name(&message.command);
             runtime_metrics::record_lane_queue_wait(message.enqueued_at.elapsed());
             let processing_start = std::time::Instant::now();
@@ -1504,8 +1648,19 @@ async fn run_activation_with_cache<K, R, P, C>(
                 clock,
             ))
             .instrument(processing_span.clone())
-            .await
-            .map(LaneOutcome::into_effects);
+            .await;
+            // A terminal event can still be buffered behind a started workflow
+            // task. Count the winning resolution once, independent of when the
+            // event becomes visible or whether dispatch succeeds.
+            if let Ok(LaneOutcome {
+                result: CommitResult::Applied { new_state },
+                effects: Some(effects),
+            }) = &result
+                && let Some(metric) = &effects.nexus_metric
+                && let Some(namespace) = publisher.metric_namespace(new_state.namespace_id).await
+            {
+                metric.record(&namespace, &new_state.workflow_type.0);
+            }
             // A commit refused for a limit that terminates the run: terminate the
             // run as stored in this activation, treat the terminate as the
             // committed command so every post-commit step runs for it, and answer
@@ -1525,18 +1680,25 @@ async fn run_activation_with_cache<K, R, P, C>(
                 Some(breach) => {
                     let terminate =
                         crate::run_growth::terminate_command(message.run_key, breach, clock.now());
-                    let terminated = handle_message_with_cache(
+                    let terminated = Box::pin(handle_message_with_replacement(
                         kernel,
                         repo,
                         shard_owner,
                         update_registry,
                         message.run_key,
                         terminate.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut None,
                         config.max_occ_retries,
                         cache,
                         &mut write_admission,
                         clock,
-                    )
+                    ))
                     .instrument(processing_span.clone())
                     .await;
                     if let Err(error) = &terminated {
@@ -1552,6 +1714,17 @@ async fn run_activation_with_cache<K, R, P, C>(
                 None => (result, committed_command),
             };
 
+            // Close clears pending operations in the kernel. Only the
+            // winning pre-commit image can tell us whether to visit the
+            // broker. For a growth breach this must be the termination's
+            // own image, which may have changed since the refused write.
+            let had_nexus = result.as_ref().is_ok_and(|outcome| {
+                outcome
+                    .effects
+                    .as_ref()
+                    .is_some_and(|effects| effects.had_nexus)
+            });
+            let result = result.map(LaneOutcome::into_effects);
             let stop_draining = result.is_err() || breach.is_some();
             let mut replacement_state = None;
             let reply = match result {
@@ -1563,6 +1736,49 @@ async fn run_activation_with_cache<K, R, P, C>(
                     heartbeat_timed_out,
                 )) => {
                     if let CommitResult::Applied { new_state } = &commit_result {
+                        // Both worker and HTTP replies can retry a stop write.
+                        // Only the winning commit replaces the terminal queue
+                        // disposition (service/history/queues/executable.go:614-620 @ v1.32.0).
+                        if let Command::NexusDeliveryStopped {
+                            operation_id,
+                            incarnation,
+                            ..
+                        } = &committed_command
+                        {
+                            let (kind, method) = match incarnation.key.kind {
+                                tokeira_kernel::OperationKind::NexusStart => {
+                                    ("start", "StartOperation")
+                                }
+                                tokeira_kernel::OperationKind::NexusCancel => {
+                                    ("cancel", "CancelOperation")
+                                }
+                                _ => unreachable!("the kernel fences stops to Nexus deliveries"),
+                            };
+                            let namespace =
+                                publisher.metric_namespace(new_state.namespace_id).await;
+                            let namespace = namespace.as_deref().unwrap_or("_unknown_");
+                            // The invocation's completed attempts stay unchanged
+                            // while history retries conversion of the reply.
+                            let (unexpected_error_attempts, error) = nexus_stop.unzip();
+                            // If storage commits but returns an error, the log
+                            // and count can be lost. The delivery_stopped guard
+                            // in apply_nexus_delivery_stopped rejects a second
+                            // stop, preventing a double count
+                            // (crates/tokeira-kernel/src/kernel.rs:3268-3278).
+                            tracing::error!(
+                                namespace,
+                                namespace_id = %new_state.namespace_id.0,
+                                workflow_id = %new_state.workflow_id.0,
+                                run_id = %new_state.run_id.0,
+                                %operation_id,
+                                kind,
+                                attempt = incarnation.attempt,
+                                unexpected_error_attempts,
+                                error = error.flatten().as_deref(),
+                                "Nexus delivery stopped after repeated conversion errors. The operation stays pending until it completes, times out or is canceled, or the run is reset."
+                            );
+                            runtime_metrics::record_nexus_delivery_stop(namespace, method);
+                        }
                         // Clear on every committed started-task closure, including
                         // transient failures with no history event. Do this in the
                         // lane before publishing a retry: an RPC/scanner callback
@@ -1571,6 +1787,10 @@ async fn run_activation_with_cache<K, R, P, C>(
                         // (service/history/workflow/workflow_task_state_machine.go:
                         // 923-925, 1094-1108 @ v1.31.0).
                         let closes_started_task = match &committed_command {
+                            Command::WorkflowTaskCompletionFailed(_) => !new_state
+                                .pending_workflow_task
+                                .as_ref()
+                                .is_some_and(|task| task.started_event_id.is_some()),
                             Command::WorkflowTaskFailed(_)
                             | Command::TerminateOnWorkflowTaskFailed(_) => true,
                             Command::WorkflowTaskTimedOut(request) => matches!(
@@ -1587,7 +1807,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                             if new_state.closed_at.is_none()
                                 && matches!(
                                     &committed_command,
-                                    Command::WorkflowTaskFailed(request)
+                                    Command::WorkflowTaskFailed(request) | Command::WorkflowTaskCompletionFailed(request)
                                         if request.failure_cause == tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand
                                 )
                             {
@@ -1692,15 +1912,6 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         event.event_id,
                                     );
                                 }
-                                // An attempt-1 workflow task ending without a
-                                // completion re-arms update delivery: the
-                                // replacement task must carry still-unaccepted
-                                // updates again (transient attempt>1 retries are
-                                // covered by include_sent at the poll edge).
-                                HistoryEventKind::WorkflowTaskFailed { .. }
-                                | HistoryEventKind::WorkflowTaskTimedOut { .. } => {
-                                    update_registry.reset_sent_for_run(message.run_key);
-                                }
                                 HistoryEventKind::WorkflowExecutionUpdateCompleted {
                                     update_id,
                                     result,
@@ -1764,6 +1975,18 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 _ => {}
                             }
                         }
+                        // Resolve the previous task before selecting an inline
+                        // successor. Otherwise its freshly sent updates would
+                        // be rejected as ignored by the previous worker.
+                        update_registry.commit_workflow_task(
+                            new_state,
+                            &committed_command,
+                            message
+                                .workflow_start
+                                .as_ref()
+                                .map(|check| check.updates.as_slice()),
+                            heartbeat_timed_out,
+                        );
                         if new_state.closed_at.is_some() {
                             // The run is durably closed; tear down its in-memory
                             // timeout/update tracking so background scanners can't
@@ -1771,7 +1994,12 @@ async fn run_activation_with_cache<K, R, P, C>(
                             // against a run that can no longer transition.
                             workflow_timeout_tracking.remove(message.run_key);
                             wft_timeout_tracking.remove(message.run_key);
-                            nexus_timeout_tracking.remove_all_for_run(message.run_key);
+                            if had_nexus {
+                                nexus_timeout_tracking.remove_all_for_run(message.run_key);
+                                if let Some(broker) = &nexus_timeout_tracking.broker {
+                                    broker.remove_run(message.run_key).await;
+                                }
+                            }
                             update_registry.drain_for_run(
                                 message.run_key,
                                 close_continues_into_successor(&history_events),
@@ -1815,12 +2043,23 @@ async fn run_activation_with_cache<K, R, P, C>(
                                     tokeira_kernel::NexusResolution::Completed { .. }
                                         | tokeira_kernel::NexusResolution::Failed { .. }
                                         | tokeira_kernel::NexusResolution::Canceled
+                                        | tokeira_kernel::NexusResolution::CanceledWithFailure { .. }
                                         | tokeira_kernel::NexusResolution::CompletionReceived { .. }
                                         | tokeira_kernel::NexusResolution::TimedOut { .. }
                                 )
                             {
                                 nexus_timeout_tracking
                                     .remove(message.run_key, &request.operation_id);
+                                // Completion or the operation timer can win before a
+                                // worker answers, even with no dispatch to publish.
+                                if let Some(broker) = &nexus_timeout_tracking.broker {
+                                    broker
+                                        .remove_operation(
+                                            message.run_key,
+                                            request.scheduled_event_id,
+                                        )
+                                        .await;
+                                }
                             }
                             // Retry authority lives in durable operation discovery. Keep
                             // timeout tracking aligned with the original deadline while
@@ -2013,12 +2252,6 @@ where
 /// no update can be admitted, accepted or completed between this look at the
 /// registry and the kernel's transition. A look taken before the command
 /// reached the lane could miss an update admitted in between.
-///
-/// A completion claims each update its worker rejected before it commits, so
-/// the forget finds that update without a request and drops it; the kernel then
-/// takes the rejection as one of an update the run doesn't hold, which the
-/// update's own admission keeps within the total limit, and the outcome is the
-/// same.
 fn reconcile_held_updates(
     mut loaded: LoadedRun,
     mut command: Command,
@@ -2031,6 +2264,13 @@ fn reconcile_held_updates(
     tokeira_kernel::forget_lost_updates(state, |update_id| {
         update_registry.contains_registered_update(run_key, update_id)
     });
+    if let Command::AttachUpdateCallbacks { options, sent, .. } = &mut command {
+        // Admission alone says nothing about worker delivery. Re-sample for
+        // each OCC attempt so acceptance can win the race with this request.
+        *sent = update_registry
+            .sent_update_ids(run_key)
+            .contains(&options.update_id);
+    }
     if let Command::Update(request) = &mut command {
         request.in_flight_request_bytes = update_registry.held_request_bytes(
             run_key,
@@ -2049,6 +2289,7 @@ fn reconcile_held_updates(
 /// won the previous commit race, never replayed blindly. Returns the dispatch
 /// ops and history events from the *committed* transition so the caller can
 /// publish derived effects only after durability is established.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_message_with_cache<K, R, C>(
     kernel: &K,
@@ -2094,6 +2335,7 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_message_with_successor<K, R, C>(
     kernel: &K,
@@ -2179,6 +2421,8 @@ struct LaneOutcome {
 
 // The committed transition's effects, cloned before its commit takes it.
 struct CommitEffects {
+    had_nexus: bool,
+    nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
     timer_due: Option<time::OffsetDateTime>,
     dispatch_ops: SmallVec<[DispatchOp; 4]>,
     history_events: SmallVec<[HistoryEvent; 8]>,
@@ -2247,8 +2491,13 @@ fn apply_attempt<K: Kernel>(
     run_key: RunKey,
     transition_span: &tracing::Span,
 ) -> Result<Box<tokeira_kernel::Transition>> {
-    let (loaded, attempt_command) =
+    let (loaded, mut attempt_command) =
         reconcile_held_updates(loaded, command.clone(), update_registry, run_key);
+    if let (LoadedRun::Existing(state), Command::NexusOperationResolved(request)) =
+        (&loaded, &mut attempt_command)
+    {
+        crate::nexus::prepare_callback(state, request)?;
+    }
     transition_span.in_scope(|| {
         kernel
             .apply(loaded, attempt_command)
@@ -2260,8 +2509,12 @@ fn apply_attempt<K: Kernel>(
 fn commit_effects(
     transition: &tokeira_kernel::Transition,
     command: &Command,
+    nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
+    had_nexus: bool,
 ) -> Box<CommitEffects> {
     Box::new(CommitEffects {
+        had_nexus,
+        nexus_metric,
         timer_due: crate::scanner::earliest_timer_write(&transition.timer_ops),
         dispatch_ops: transition.dispatch_ops.clone(),
         history_events: transition.history_events.clone(),
@@ -2585,6 +2838,9 @@ where
         // while the override is on. Keep the image only then, so the usual
         // commit takes no extra state copy.
         let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
+        let had_nexus =
+            matches!(&loaded, LoadedRun::Existing(run) if !run.pending_nexus_operations.is_empty());
+        let nexus_metric = runtime_metrics::NexusOperationMetric::for_attempt(&loaded, &command);
         let mut transition = match apply_attempt(
             kernel,
             loaded,
@@ -2641,7 +2897,7 @@ where
                 new_state: transition.next_state,
             }));
         }
-        let effects = commit_effects(&transition, &command);
+        let effects = commit_effects(&transition, &command, nexus_metric, had_nexus);
 
         let successor_start = if replacement.is_none() && outbound.is_none() {
             boxed_successor_start(&transition, successor_plan, successor_now)?
@@ -2883,6 +3139,7 @@ fn command_type_name(command: &Command) -> &'static str {
         Command::SignalWithStart(_) => "SignalWithStart",
         Command::StartAndUpdate(_) => "StartAndUpdate",
         Command::Update(_) => "Update",
+        Command::AttachUpdateCallbacks { .. } => "AttachUpdateCallbacks",
         Command::Signal(_) => "Signal",
         Command::Cancel(_) => "Cancel",
         Command::Terminate(_) => "Terminate",
@@ -2902,7 +3159,9 @@ fn command_type_name(command: &Command) -> &'static str {
         Command::WorkflowTaskCompleted(_)
         | Command::WorkflowTaskCompletedWithCron { .. }
         | Command::WorkflowTaskCompletedWithRetry { .. } => "WorkflowTaskCompleted",
-        Command::WorkflowTaskFailed(_) => "WorkflowTaskFailed",
+        Command::WorkflowTaskFailed(_) | Command::WorkflowTaskCompletionFailed(_) => {
+            "WorkflowTaskFailed"
+        }
         Command::WorkflowTaskTimedOut(_) => "WorkflowTaskTimedOut",
         Command::ActivityResolved(_) => "ActivityResolved",
         Command::ActivityCompletedById(_) => "ActivityResolved",
@@ -2916,6 +3175,7 @@ fn command_type_name(command: &Command) -> &'static str {
             "ExternalCancelResolved"
         }
         Command::NexusOperationResolved(_) => "NexusOperationResolved",
+        Command::NexusDeliveryStopped { .. } => "NexusDeliveryStopped",
         Command::NexusOperationRetry(_) => "NexusOperationRetry",
         Command::NexusCancellationAttempted(_) => "NexusCancellationAttempted",
         Command::NexusCancellationRetry(_) => "NexusCancellationRetry",
@@ -3110,7 +3370,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::NexusOperationStarted { .. } => "NexusOperationStarted",
         HistoryEventKind::NexusOperationCompleted { .. } => "NexusOperationCompleted",
         HistoryEventKind::NexusOperationFailed { .. } => "NexusOperationFailed",
-        HistoryEventKind::NexusOperationCanceled { .. } => "NexusOperationCanceled",
+        HistoryEventKind::NexusOperationCanceled { .. }
+        | HistoryEventKind::NexusOperationCanceledWithFailure { .. } => "NexusOperationCanceled",
         HistoryEventKind::NexusOperationTimedOut { .. } => "NexusOperationTimedOut",
         HistoryEventKind::NexusOperationCancelRequested { .. } => "NexusOperationCancelRequested",
         HistoryEventKind::NexusOperationCancelRequestCompleted { .. } => {
@@ -3135,7 +3396,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => {
             "WorkflowExecutionUpdateRejected"
         }
-        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
+        HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+        | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
             "WorkflowExecutionOptionsUpdated"
         }
         HistoryEventKind::WorkflowExecutionCompleted { .. } => "WorkflowExecutionCompleted",
@@ -3191,7 +3453,8 @@ pub(crate) fn collect_reset_reapply(
         .iter()
         .filter(|event| event.event_id > fork_event_id)
         .filter_map(|event| match &event.kind {
-            HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => Some(event.kind.clone()),
+            HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+            | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => Some(event.kind.clone()),
             HistoryEventKind::WorkflowExecutionSignaled { .. } if !exclude_signal => {
                 Some(event.kind.clone())
             }
@@ -4319,6 +4582,10 @@ mod tests {
 
     #[async_trait]
     impl DispatchPublisher for MockPublisher {
+        async fn metric_namespace(&self, _: NamespaceId) -> Option<String> {
+            Some("default".to_string())
+        }
+
         async fn publish(
             &self,
             run_key: RunKey,
@@ -4575,6 +4842,7 @@ mod tests {
             pending_updates: BTreeMap::new(),
             admitted_updates: std::collections::HashSet::new(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             versioning_info: None,
@@ -5706,6 +5974,121 @@ mod tests {
             publisher.snapshot().await.publishes,
             vec![(run_key, dispatch_ops.into_vec())]
         );
+    }
+
+    #[test]
+    fn nexus_operation_metrics_only_count_the_committed_attempt() {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for start in [false, true] {
+            for (results, expected) in [
+                (vec![CommitBehavior::Error], 0),
+                (vec![CommitBehavior::Duplicate], 0),
+                (vec![CommitBehavior::Conflict, CommitBehavior::Applied], 1),
+            ] {
+                let recorder = metrics_util::debugging::DebuggingRecorder::new();
+                metrics::with_local_recorder(&recorder, || {
+                    executor.block_on(async {
+                        let key = RunKey::new();
+                        let mut state = sample_state(key);
+                        state.transition_seq = DurableTransitionSeq::ZERO.next();
+                        state.last_event_id = 3;
+                        let now = OffsetDateTime::UNIX_EPOCH;
+                        state.pending_nexus_operations.insert(
+                            "op".into(),
+                            tokeira_kernel::PendingNexusOperation {
+                                delivery_stopped: false,
+                                operation_id: "op".into(),
+                                scheduled_event_id: 2,
+                                endpoint: "billing".into(),
+                                service: "service".into(),
+                                operation: "charge".into(),
+                                scheduled_at: now,
+                                schedule_to_close_timeout: None,
+                                schedule_to_start_timeout: None,
+                                start_to_close_timeout: None,
+                                started: false,
+                                started_at: None,
+                                attempt: 1,
+                                last_attempt_complete_time: None,
+                                last_attempt_failure: None,
+                                next_attempt_at: None,
+                                operation_token: String::new(),
+                                input: Default::default(),
+                                cancellation: None,
+                            },
+                        );
+                        let repo = MockRepo::new(LoadedRun::Existing(state), results);
+                        let (mut message, reply) = lane_message(key, "resolve");
+                        message.command = Command::NexusOperationResolved(
+                            tokeira_kernel::NexusOperationResolvedRequest {
+                                operation_id: "op".into(),
+                                scheduled_event_id: 2,
+                                expected_attempt: None,
+                                resolution: if start {
+                                    tokeira_kernel::NexusResolution::Started {
+                                        operation_token: "token".into(),
+                                        links: vec![],
+                                    }
+                                } else {
+                                    tokeira_kernel::NexusResolution::Completed {
+                                        result: Default::default(),
+                                        links: vec![],
+                                    }
+                                },
+                                now: now + Duration::seconds(3),
+                            },
+                        );
+                        let (_tx, mut rx) = mpsc::channel(1);
+                        run_activation(
+                            &tokeira_kernel::BasicKernel,
+                            &repo,
+                            &MockPublisher::new(),
+                            &test_shard_owner(),
+                            &Default::default(),
+                            &Default::default(),
+                            &Default::default(),
+                            &Default::default(),
+                            &crate::UpdateRegistry::new(),
+                            &mut rx,
+                            message,
+                            &LaneConfig::default(),
+                        )
+                        .await;
+                        let result = reply.await.unwrap();
+                        assert_eq!(
+                            matches!(result, Ok(CommitResult::Applied { .. })),
+                            expected == 1,
+                            "{result:?}"
+                        );
+                    })
+                });
+                let samples = recorder.snapshotter().snapshot().into_vec();
+                let mut found = 0;
+                for (key, _, _, value) in samples {
+                    match key.key().name() {
+                        runtime_metrics::NEXUS_OPERATION_SUCCESS_TOTAL => {
+                            assert_eq!(value, metrics_util::debugging::DebugValue::Counter(1));
+                            found += 1;
+                        }
+                        runtime_metrics::NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS
+                        | runtime_metrics::NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS => {
+                            assert!(
+                                matches!(value, metrics_util::debugging::DebugValue::Histogram(v) if v.len() == 1 && v[0].into_inner() == 3.0)
+                            );
+                            found += 1;
+                        }
+                        runtime_metrics::NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS => {
+                            panic!("unexpected async close")
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(found, if start { expected } else { expected * 3 });
+            }
+        }
     }
 
     #[tokio::test]

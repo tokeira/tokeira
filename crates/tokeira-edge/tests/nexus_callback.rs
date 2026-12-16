@@ -11,16 +11,20 @@ use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use proptest::prelude::*;
 use tokeira_edge::{
     CallbackResponse, WorkflowMutationOutcome, WorkflowRuntimeApi, handle_nexus_callback,
+    translate::nexus::nexus_task_to_proto_request,
 };
 use tokeira_kernel::{
     CancelRequest, NexusCompletionOutcome, NexusResolution, ResetRequest, SignalRequest,
     StartRequest, TerminateRequest, WorkflowTaskCompletedRequest,
 };
+use tokeira_proto::public::temporal::api::nexus::v1::request::Variant;
 use tokeira_runtime::{
-    AdmittedUpdateRequest, NexusCompletionFailureBody, NexusCompletionToken, QueryResult,
-    ResetWorkflowResult, SignalWithStartResult, StartWorkflowResult, UpdateLifecycleSnapshot,
+    AdmittedUpdateRequest, NexusCompletionFailureBody, NexusCompletionToken, NexusTaskRequest,
+    QueryResult, ResetWorkflowResult, SYSTEM_CALLBACK_URL, SignalWithStartResult,
+    StartWorkflowResult, TEMPORAL_CALLBACK_TOKEN_HEADER, UpdateLifecycleSnapshot,
     UpdateTransportResolution, UpdateWaitPolicy, nexus_content_type_header,
 };
 use tokeira_types::{
@@ -69,8 +73,19 @@ impl WorkflowRuntimeApi for FakeRuntime {
         operation_id: String,
         scheduled_event_id: i64,
         _expected_attempt: Option<u32>,
-        resolution: NexusResolution,
+        mut resolution: NexusResolution,
     ) -> Result<bool> {
+        if let NexusResolution::CompletionReceived { outcome, .. } = &mut resolution
+            && matches!(self.behavior, Behavior::Accepted)
+        {
+            let canceled = matches!(outcome, NexusCompletionOutcome::Canceled { .. });
+            if let NexusCompletionOutcome::Failed { failure }
+            | NexusCompletionOutcome::Canceled { failure } = outcome
+            {
+                let cause = tokeira_runtime::nexus_completion_cause(failure, canceled)?;
+                *failure = tokeira_proto::conversions::common::failure_to_payload(&cause);
+            }
+        }
         self.calls
             .lock()
             .unwrap()
@@ -257,10 +272,12 @@ impl WorkflowRuntimeApi for FakeRuntime {
 /// Build a valid encoded callback token for `(run_key, operation_id, scheduled_event_id)`.
 fn encoded_token(run_key: RunKey, operation_id: &str, scheduled_event_id: i64) -> String {
     NexusCompletionToken {
+        namespace_id: None,
+        workflow_id: None,
         originator_run_key: run_key,
         operation_id: operation_id.to_string(),
         scheduled_event_id,
-        request_id: "req-1".to_string(),
+        request_id: operation_id.to_string(),
         endpoint: "endpoint".to_string(),
         service: "service".to_string(),
         operation: "operation".to_string(),
@@ -283,6 +300,49 @@ fn failure_body(message: &str) -> Vec<u8> {
         },
     }
     .encode()
+}
+
+proptest! {
+    // Feature: v132-nexus, Property 5: worker handlers receive the system callback URL
+    // A worker can echo the wire callback header unchanged to resolve the scheduled operation.
+    #[test]
+    fn worker_callback_header_routes_to_scheduled_operation(
+        run in any::<u128>(),
+        operation_id in "[a-z0-9_-]{1,32}",
+        event_id in 1..=i64::MAX,
+    ) {
+        let run_key = RunKey(Uuid::from_u128(run));
+        let request = NexusTaskRequest::StartOperation {
+            service: "service".into(),
+            operation: "operation".into(),
+            request_id: operation_id.clone(),
+            payload: None,
+            scheduled_time: None,
+            callback_url: Some(SYSTEM_CALLBACK_URL.into()),
+            callback_token: Some(encoded_token(run_key, &operation_id, event_id)),
+        };
+        let wire = nexus_task_to_proto_request(&request, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+        let Some(Variant::StartOperation(start)) = wire.variant else {
+            panic!("expected a start operation");
+        };
+        prop_assert_eq!(start.callback, "temporal://system");
+        let runtime = FakeRuntime::new(Behavior::Accepted);
+        let response = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
+            handle_nexus_callback(
+                &runtime,
+                start.callback_header.get(TEMPORAL_CALLBACK_TOKEN_HEADER).map(String::as_str),
+                Some("operation-token"),
+                Some("succeeded"),
+                &nexus_content_type_header(None),
+                b"",
+            )
+        );
+        prop_assert_eq!(response.status, 200);
+        let calls = runtime.calls();
+        prop_assert_eq!(calls.len(), 1);
+        let (key, op, event, _) = &calls[0];
+        prop_assert_eq!((*key, op, *event), (run_key, &operation_id, event_id));
+    }
 }
 
 #[tokio::test]
@@ -320,6 +380,7 @@ async fn succeeded_completion_resolves_and_returns_200() {
             NexusResolution::CompletionReceived {
                 operation_token,
                 outcome: NexusCompletionOutcome::Succeeded { .. },
+                ..
             } if operation_token == "operation-token"
         ),
         "succeeded → completion callback with operation token, got {resolution:?}"
@@ -327,7 +388,36 @@ async fn succeeded_completion_resolves_and_returns_200() {
 }
 
 #[tokio::test]
-async fn failed_completion_wraps_failure_and_returns_200() {
+async fn external_operation_failure_keeps_the_handler_message_and_start_metadata() {
+    let runtime = FakeRuntime::new(Behavior::Accepted);
+    let token = encoded_token(RunKey::new(), "op-2", 11);
+    let start = tokeira_edge::CallbackStart {
+        links: vec![],
+        time: Some(time::OffsetDateTime::UNIX_EPOCH),
+    };
+    let response = tokeira_edge::handle_nexus_callback_with_start(
+        &runtime, Some(&token), None, Some("failed"),
+        &nexus_content_type_header(Some("application/json")),
+        br#"{"message":"test operation failed","metadata":{"type":"nexus.OperationError"},"details":{"state":"failed"}}"#,
+        start,
+    ).await;
+    assert_eq!(response.status, 200);
+    let calls = runtime.calls();
+    let NexusResolution::CompletionReceived {
+        start_time,
+        outcome: NexusCompletionOutcome::Failed { failure },
+        ..
+    } = &calls[0].3
+    else {
+        panic!("expected a failed completion")
+    };
+    assert_eq!(*start_time, Some(time::OffsetDateTime::UNIX_EPOCH));
+    let decoded = tokeira_proto::conversions::common::payload_to_failure(failure);
+    assert_eq!(decoded.message, "test operation failed");
+}
+
+#[tokio::test]
+async fn failed_completion_forwards_cause_and_token_for_fenced_wrapping() {
     let runtime = FakeRuntime::new(Behavior::Accepted);
     let token = encoded_token(RunKey::new(), "op-2", 11);
 
@@ -348,38 +438,66 @@ async fn failed_completion_wraps_failure_and_returns_200() {
         NexusResolution::CompletionReceived {
             operation_token,
             outcome: NexusCompletionOutcome::Failed { failure },
+            ..
         } => {
             assert_eq!(operation_token, "operation-token");
-            // Gap A: the handler failure is wrapped in a NexusOperationFailureInfo (so the
-            // caller decodes a NexusOperationError) and re-encoded as temporal/failure+proto
-            // — NOT forwarded as the raw json/plain completion payload. The wrapper's
-            // structure is asserted in translate::nexus tests and end-to-end by the
-            // TestNexusAsyncOperationErrorRehydration conformance leaf.
             assert_eq!(
                 failure.metadata.get("encoding").map(Vec::as_slice),
-                Some(b"temporal/failure+proto".as_slice()),
-                "completion failure must be wrapped as a temporal failure, got {:?}",
-                failure.metadata
+                Some(b"temporal/failure+proto".as_slice())
             );
-            assert_ne!(
-                failure.data, b"failure-detail",
-                "failure must be wrapped, not the raw forwarded payload"
-            );
-            let decoded = tokeira_proto::conversions::common::payload_to_failure(failure);
-            let Some(
-                tokeira_proto::public::temporal::api::failure::v1::failure::FailureInfo::NexusOperationExecutionFailureInfo(
-                    info,
-                ),
-            ) = decoded.failure_info
-            else {
-                panic!("completion failure must carry NexusOperationFailureInfo");
-            };
-            assert_eq!(info.operation_token, "operation-token");
-            #[allow(deprecated)]
-            let legacy_operation_id = &info.operation_id;
-            assert_eq!(legacy_operation_id, "operation-token");
         }
         other => panic!("failed → Failed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn callback_preserves_sdk_bytes_and_rejects_excess_depth_before_resolution() {
+    let runtime = FakeRuntime::new(Behavior::Accepted);
+    let token = encoded_token(RunKey::new(), "op-2", 11);
+    let leaf = r#"{"metadata":{"type":"other"},"details":{"z":1.00,"a":"<>&\"&"},"cause":{"message":"inner<&>","details":null}}"#;
+    for depth in [91, 110, 90] {
+        let wrappers = depth - 2;
+        let body = format!(
+            r#"{{"metadata":{{"type":"nexus.OperationError","unwrap-error":"true"}},"details":{{"state":"failed"}},"cause":{}{}{}}}"#,
+            r#"{"cause":"#.repeat(wrappers),
+            leaf,
+            "}".repeat(wrappers)
+        );
+        let response = handle_nexus_callback(
+            &runtime,
+            Some(&token),
+            None,
+            Some("failed"),
+            &nexus_content_type_header(Some("application/json")),
+            body.as_bytes(),
+        )
+        .await;
+        if depth > 90 {
+            assert_eq!(response.status, 400);
+            assert_eq!(response.body.as_deref(), Some(b"bad request".as_slice()));
+            assert!(runtime.calls().is_empty());
+            continue;
+        }
+        assert_eq!(response.status, 200);
+        let calls = runtime.calls();
+        let NexusResolution::CompletionReceived {
+            outcome: NexusCompletionOutcome::Failed { failure },
+            ..
+        } = &calls[0].3
+        else {
+            panic!()
+        };
+        let cause = tokeira_proto::conversions::common::payload_to_failure(failure);
+        let mut chain = std::iter::successors(Some(&cause), |f| f.cause.as_deref());
+        assert_eq!(chain.clone().count(), depth);
+        let opaque = chain.nth(wrappers).unwrap();
+        let Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(info)) =
+            &opaque.failure_info
+        else {
+            panic!()
+        };
+        assert_eq!(info.details.as_ref().unwrap().payloads[0].data,
+            br#"{"metadata":{"type":"other"},"details":{"z":1.00,"a":"\u003c\u003e\u0026\"\u0026"},"cause":{"message":"inner\u003c\u0026\u003e","details":null}}"#);
     }
 }
 
@@ -406,8 +524,12 @@ async fn canceled_completion_resolves_to_canceled_and_returns_200() {
         calls[0].3,
         NexusResolution::CompletionReceived {
             ref operation_token,
-            outcome: NexusCompletionOutcome::Canceled,
-        } if operation_token == "operation-token"
+            outcome: NexusCompletionOutcome::Canceled { ref failure },
+            ..
+        } if operation_token == "operation-token" && matches!(
+            tokeira_proto::conversions::common::payload_to_failure(failure).failure_info,
+            Some(tokeira_proto::failure::failure::FailureInfo::CanceledFailureInfo(_))
+        )
     ));
 }
 

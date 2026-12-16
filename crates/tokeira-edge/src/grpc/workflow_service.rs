@@ -392,6 +392,23 @@ impl WorkflowServiceGrpc {
             })
     }
 
+    // The disabled gate runs inside each handler, after authorization and
+    // namespace validation but before any operation-specific checks
+    // (service/frontend/fx.go:294-305 and chasm/lib/nexusoperation/frontend.go:34,
+    // 62-68,93-99,118-124,142-148,204-210,234-240,262-268,290-296 @ v1.32.0).
+    async fn refuse_standalone_nexus<T>(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        action: Action,
+    ) -> Result<Response<T>, Status> {
+        self.admit_namespace_call(headers, namespace, action)
+            .await?;
+        Err(Status::unimplemented(
+            "Standalone Nexus operation is disabled",
+        ))
+    }
+
     async fn resolve_namespace_id(&self, namespace: &str) -> Result<NamespaceId, Status> {
         // An empty namespace is rejected InvalidArgument "Namespace is empty." before
         // any lookup, matching v1.31.0's namespace registry
@@ -1238,35 +1255,6 @@ fn chasm_poll_response(
     }
 }
 
-macro_rules! deferred_unary {
-    ($name:ident, $request:ident, $response:ident, $spec:literal) => {
-        fn $name<'life0, 'async_trait>(
-            &'life0 self,
-            _request: Request<workflowservice::$request>,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<Response<workflowservice::$response>, Status>,
-                    > + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                debug!(rpc = stringify!($name), spec = $spec, "deferred rpc");
-                Err(Status::unimplemented(format!(
-                    "{} is not implemented; tracked in spec {}",
-                    stringify!($name),
-                    $spec
-                )))
-            })
-        }
-    };
-}
-
 #[tonic::async_trait]
 impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     async fn start_workflow_execution(
@@ -1366,12 +1354,20 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .map_err(Self::forwarded_workflow_reply_error);
         }
         let mut request = request.into_inner();
-        translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
-        let edge_req = translate::respond_completed_request_to_edge_with_identities(
-            request,
-            self.inner.identities().as_ref(),
-        )
-        .map_err(proto_conversion_status)?;
+        // A Nexus registry error must not mask the runtime's task, pause,
+        // versioning or pagination refusal. Only complete replies have commands
+        // to process (service/history/api/respondworkflowtaskcompleted/api.go:202-291,833-840 @ v1.32.0).
+        let refusal = if translate::is_completion_page(&request) {
+            None
+        } else {
+            translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
+            self.inner
+                .nexus_command_refusal(&reply, &request.commands)
+                .await?
+        };
+        let edge_req =
+            translate::translate_completion(request, self.inner.identities().as_ref(), refusal)
+                .map_err(proto_conversion_status)?;
         debug!(
             num_commands = edge_req.commands.len(),
             num_query_results = edge_req.query_results.len(),
@@ -4621,54 +4617,111 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     }
     // === End Activity Executions block ===
 
-    deferred_unary!(
-        start_nexus_operation_execution,
-        StartNexusOperationExecutionRequest,
-        StartNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        describe_nexus_operation_execution,
-        DescribeNexusOperationExecutionRequest,
-        DescribeNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        poll_nexus_operation_execution,
-        PollNexusOperationExecutionRequest,
-        PollNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        list_nexus_operation_executions,
-        ListNexusOperationExecutionsRequest,
-        ListNexusOperationExecutionsResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        count_nexus_operation_executions,
-        CountNexusOperationExecutionsRequest,
-        CountNexusOperationExecutionsResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        request_cancel_nexus_operation_execution,
-        RequestCancelNexusOperationExecutionRequest,
-        RequestCancelNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        terminate_nexus_operation_execution,
-        TerminateNexusOperationExecutionRequest,
-        TerminateNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
-    deferred_unary!(
-        delete_nexus_operation_execution,
-        DeleteNexusOperationExecutionRequest,
-        DeleteNexusOperationExecutionResponse,
-        "edge-nexus-task-transport"
-    );
+    async fn start_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::StartNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::StartNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::StartNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn describe_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::DescribeNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::DescribeNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::DescribeNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn poll_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::PollNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::PollNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::PollNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn list_nexus_operation_executions(
+        &self,
+        request: Request<workflowservice::ListNexusOperationExecutionsRequest>,
+    ) -> Result<Response<workflowservice::ListNexusOperationExecutionsResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::ListNexusOperationExecutions,
+        )
+        .await
+    }
+
+    async fn count_nexus_operation_executions(
+        &self,
+        request: Request<workflowservice::CountNexusOperationExecutionsRequest>,
+    ) -> Result<Response<workflowservice::CountNexusOperationExecutionsResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::CountNexusOperationExecutions,
+        )
+        .await
+    }
+
+    async fn request_cancel_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::RequestCancelNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::RequestCancelNexusOperationExecutionResponse>, Status>
+    {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::RequestCancelNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn terminate_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::TerminateNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::TerminateNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::TerminateNexusOperationExecution,
+        )
+        .await
+    }
+
+    async fn delete_nexus_operation_execution(
+        &self,
+        request: Request<workflowservice::DeleteNexusOperationExecutionRequest>,
+    ) -> Result<Response<workflowservice::DeleteNexusOperationExecutionResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        self.refuse_standalone_nexus(
+            &headers,
+            &request.get_ref().namespace,
+            Action::DeleteNexusOperationExecution,
+        )
+        .await
+    }
+
     async fn update_activity_options(
         &self,
         request: Request<workflowservice::UpdateActivityOptionsRequest>,
@@ -9759,6 +9812,7 @@ mod tests {
                 tokeira_types::DEFAULT_NAMESPACE_ID,
                 TaskQueueName("nexus-q".to_owned()),
                 NexusTask {
+                    header: Default::default(),
                     token: NexusTaskToken {
                         namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
                         task_queue: "nexus-q".to_owned(),
@@ -9875,6 +9929,12 @@ mod tests {
                 tokeira_types::DEFAULT_NAMESPACE_ID,
                 TaskQueueName("nexus-q".to_string()),
                 NexusTask {
+                    header: [
+                        ("x-tenant".into(), "acme".into()),
+                        ("operation-timeout".into(), "2500ms".into()),
+                        ("request-timeout".into(), "1.5s".into()),
+                    ]
+                    .into(),
                     token: NexusTaskToken {
                         namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
                         task_queue: "nexus-q".to_string(),
@@ -9901,6 +9961,9 @@ mod tests {
         let response = task.await.expect("join");
         assert!(!response.task_token.is_empty());
         let request = response.request.expect("request");
+        assert_eq!(request.header["x-tenant"], "acme");
+        assert_eq!(request.header["operation-timeout"], "2500ms");
+        assert_eq!(request.header["request-timeout"], "1.5s");
         match request.variant.expect("variant") {
             nexus_v1::request::Variant::StartOperation(start) => {
                 assert_eq!(start.service, "svc");
@@ -10281,6 +10344,62 @@ mod tests {
     // Feature: edge-nexus-task-transport, Property 5: any invalid JSON failure
     // is rejected before the worker's private delivery correlation is consumed.
     proptest! {
+        // Feature: v132-nexus, Property 9: standalone refusal
+        // After authorization, namespace errors precede the gate even for malformed operations.
+        #[test]
+        fn standalone_nexus_refusal(
+            namespace in prop_oneof![Just("default"), Just("external"), Just(""), Just("unknown")],
+            input in ".{0,64}",
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (grpc, _) = nexus_test_service(Arc::new(NexusRecordingRuntime::new(true)));
+                let errors = [
+                    grpc.start_nexus_operation_execution(Request::new(workflowservice::StartNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.describe_nexus_operation_execution(Request::new(workflowservice::DescribeNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.poll_nexus_operation_execution(Request::new(workflowservice::PollNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.list_nexus_operation_executions(Request::new(workflowservice::ListNexusOperationExecutionsRequest {
+                        namespace: namespace.into(), query: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.count_nexus_operation_executions(Request::new(workflowservice::CountNexusOperationExecutionsRequest {
+                        namespace: namespace.into(), query: input.clone(),
+                    })).await.unwrap_err(),
+                    grpc.request_cancel_nexus_operation_execution(Request::new(workflowservice::RequestCancelNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.terminate_nexus_operation_execution(Request::new(workflowservice::TerminateNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                    grpc.delete_nexus_operation_execution(Request::new(workflowservice::DeleteNexusOperationExecutionRequest {
+                        namespace: namespace.into(), operation_id: input.clone(), ..Default::default()
+                    })).await.unwrap_err(),
+                ];
+                for error in errors {
+                    match namespace {
+                        "" => {
+                            prop_assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                            prop_assert_eq!(error.message(), "Namespace not set on request.");
+                        }
+                        "unknown" => {
+                            prop_assert_eq!(error.code(), tonic::Code::NotFound);
+                            prop_assert_eq!(error.message(), "Namespace unknown is not found.");
+                        }
+                        _ => {
+                            prop_assert_eq!(error.code(), tonic::Code::Unimplemented);
+                            prop_assert_eq!(error.message(), "Standalone Nexus operation is disabled");
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
         #[test]
         fn property_nexus_validation_precedes_correlation_consumption(
             details in proptest::collection::vec(any::<u8>(), 1..64)
@@ -10331,6 +10450,202 @@ mod tests {
                 );
                 assert!(broker.consume(&decoded.task_id).await.is_some());
             });
+        }
+    }
+
+    #[tokio::test]
+    async fn nexus_worker_errors_record_only_frontend_and_client_attempts() {
+        for handler in [false, true] {
+            for (kind, details, message) in [
+                (
+                    "nexus.HandlerError",
+                    r#"{"type":1}"#,
+                    Some(
+                        "failed to deserialize HandlerError: json: cannot unmarshal number into Go struct field serializedHandlerError.type of type string",
+                    ),
+                ),
+                (
+                    "nexus.OperationError",
+                    "[]",
+                    Some(
+                        "failed to deserialize OperationError: json: cannot unmarshal array into Go value of type nexusrpc.serializedOperationError",
+                    ),
+                ),
+                ("other", "not-json", Some("")),
+                ("nexus.HandlerError", r#"{"encodedAttributes":"!"}"#, None),
+                ("temporal.api.failure.v1.Failure", r#"{"message":1}"#, None),
+            ] {
+                let runtime = Arc::new(NexusRecordingRuntime::new(true));
+                let (grpc, broker) = nexus_test_service(runtime.clone());
+                let token = publish_test_workflow_nexus_task(&broker, RunKey::new()).await;
+                let failure = Some(nexus_v1::Failure {
+                    cause: Some(Box::new(nexus_v1::Failure {
+                        metadata: [("type".into(), kind.into())].into(),
+                        details: details.as_bytes().to_vec(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+                if handler {
+                    grpc.respond_nexus_task_failed(Request::new(
+                        workflowservice::RespondNexusTaskFailedRequest {
+                            namespace: "default".into(),
+                            task_token: token,
+                            error: Some(nexus_v1::HandlerError {
+                                error_type: "BAD_REQUEST".into(),
+                                failure,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                } else {
+                    let error = nexus_v1::UnsuccessfulOperationError {
+                        operation_state: "failed".into(),
+                        failure,
+                    };
+                    let start = nexus_v1::StartOperationResponse {
+                        variant: Some(nexus_v1::start_operation_response::Variant::OperationError(
+                            error,
+                        )),
+                    };
+                    grpc.respond_nexus_task_completed(Request::new(
+                        workflowservice::RespondNexusTaskCompletedRequest {
+                            namespace: "default".into(),
+                            task_token: token,
+                            response: Some(nexus_v1::Response {
+                                variant: Some(nexus_v1::response::Variant::StartOperation(start)),
+                            }),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                }
+                let recorded = runtime.recorded();
+                let Some(message) = message else {
+                    assert!(recorded.is_empty());
+                    continue;
+                };
+                let NexusResolution::AttemptFailed {
+                    failure,
+                    completed_at,
+                    next_attempt_at,
+                } = &recorded[0].3
+                else {
+                    panic!()
+                };
+                assert!((*next_attempt_at - *completed_at).whole_milliseconds() >= 800);
+                let failure = tokeira_proto::conversions::common::payload_to_failure(failure);
+                assert!(failure.cause.is_none());
+                if message.is_empty() {
+                    assert!(failure.message.is_empty());
+                    assert!(
+                        matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == "INTERNAL" && info.retry_behavior == 0)
+                    );
+                } else {
+                    let prefix = if handler {
+                        "failed to convert Failure to error: "
+                    } else {
+                        ""
+                    };
+                    assert_eq!(failure.message, format!("{prefix}{message}"));
+                    assert!(
+                        matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "CallError" && !info.non_retryable)
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nexus_worker_replies_acknowledge_conversion_errors_and_keep_sdk_bytes_at_limit() {
+        for handler_error in [false, true] {
+            let runtime = Arc::new(NexusRecordingRuntime::new(true));
+            let (grpc, broker) = nexus_test_service(runtime.clone());
+            for depth in [91, 90] {
+                let mut cause = nexus_v1::Failure {
+                    metadata: [("type".into(), "other".into())].into(),
+                    details: br#"{"z": 1.00, "a": "<>&\"&"}"#.to_vec(),
+                    cause: Some(Box::new(nexus_v1::Failure {
+                        message: "inner<&>".into(),
+                        details: b"null".to_vec(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                for _ in 2..depth {
+                    cause = nexus_v1::Failure {
+                        cause: Some(Box::new(cause)),
+                        ..Default::default()
+                    };
+                }
+                let token = publish_test_workflow_nexus_task(&broker, RunKey::new()).await;
+                let decoded = NexusTaskToken::decode(&token).unwrap();
+                if handler_error {
+                    grpc.respond_nexus_task_failed(Request::new(
+                        workflowservice::RespondNexusTaskFailedRequest {
+                            namespace: "default".into(),
+                            task_token: token,
+                            error: Some(nexus_v1::HandlerError {
+                                error_type: "BAD_REQUEST".into(),
+                                failure: Some(cause),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                } else {
+                    let error = nexus_v1::UnsuccessfulOperationError {
+                        operation_state: "failed".into(),
+                        failure: Some(cause),
+                    };
+                    let start = nexus_v1::StartOperationResponse {
+                        variant: Some(nexus_v1::start_operation_response::Variant::OperationError(
+                            error,
+                        )),
+                    };
+                    grpc.respond_nexus_task_completed(Request::new(
+                        workflowservice::RespondNexusTaskCompletedRequest {
+                            namespace: "default".into(),
+                            task_token: token,
+                            response: Some(nexus_v1::Response {
+                                variant: Some(nexus_v1::response::Variant::StartOperation(start)),
+                            }),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                }
+                assert!(broker.consume(&decoded.task_id).await.is_none());
+                let recorded = runtime.recorded();
+                if depth > 90 {
+                    assert!(recorded.is_empty());
+                    continue;
+                }
+                let NexusResolution::Failed { failure } = &recorded[0].3 else {
+                    panic!()
+                };
+                let operation = tokeira_proto::conversions::common::payload_to_failure(failure);
+                let mut chain =
+                    std::iter::successors(operation.cause.as_deref(), |f| f.cause.as_deref())
+                        .skip(usize::from(handler_error));
+                assert_eq!(chain.clone().count(), depth);
+                let opaque = chain.nth(depth - 2).unwrap();
+                let Some(tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(
+                    info,
+                )) = &opaque.failure_info
+                else {
+                    panic!()
+                };
+                assert_eq!(info.details.as_ref().unwrap().payloads[0].data,
+                    br#"{"metadata":{"type":"other"},"details":{"z":1.00,"a":"\u003c\u003e\u0026\"\u0026"},"cause":{"message":"inner\u003c\u0026\u003e","details":null}}"#);
+            }
         }
     }
 
@@ -10436,35 +10751,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn respond_nexus_task_completed_cancel_ack_does_not_resolve() {
-        // A CancelOperation response received on a start-operation delivery does not
-        // resolve the parent operation. The workflow cancellation-delivery branch is
-        // exercised through the store-backed runtime integration tests.
-        let runtime = Arc::new(NexusRecordingRuntime::new(true));
-        let (grpc, broker) = nexus_test_service(runtime.clone());
-
-        let run_key = RunKey::new();
-        let token = publish_test_workflow_nexus_task(&broker, run_key).await;
-        grpc.respond_nexus_task_completed(Request::new(
-            workflowservice::RespondNexusTaskCompletedRequest {
-                namespace: "default".to_string(),
-                task_token: token,
-                response: Some(nexus_v1::Response {
-                    variant: Some(nexus_v1::response::Variant::CancelOperation(
-                        nexus_v1::CancelOperationResponse {},
-                    )),
-                }),
-                ..Default::default()
-            },
-        ))
-        .await
-        .expect("cancel-ack is acked");
-
-        assert_eq!(
-            runtime.recorded().len(),
-            0,
-            "cancel-ack must not resolve the operation"
-        );
+    async fn missing_start_outcome_records_internal_attempt_without_resolving() {
+        for variant in [
+            None,
+            Some(nexus_v1::response::Variant::StartOperation(
+                Default::default(),
+            )),
+            Some(nexus_v1::response::Variant::CancelOperation(
+                Default::default(),
+            )),
+        ] {
+            let runtime = Arc::new(NexusRecordingRuntime::new(true));
+            let (grpc, broker) = nexus_test_service(runtime.clone());
+            let token = publish_test_workflow_nexus_task(&broker, RunKey::new()).await;
+            grpc.respond_nexus_task_completed(Request::new(
+                workflowservice::RespondNexusTaskCompletedRequest {
+                    namespace: "default".into(),
+                    task_token: token,
+                    response: Some(nexus_v1::Response { variant }),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+            let NexusResolution::AttemptFailed { failure, .. } = &runtime.recorded()[0].3 else {
+                panic!()
+            };
+            let failure = tokeira_proto::conversions::common::payload_to_failure(failure);
+            assert_eq!(failure.message, "empty outcome");
+            assert!(
+                matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == "INTERNAL")
+            );
+        }
     }
 
     #[tokio::test]

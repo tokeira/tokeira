@@ -1,6 +1,6 @@
 //! Check authorization before namespace lookup and handler validation
 //! (`service/frontend/fx.go:285-305`, `common/authorization/interceptor.go:160-184`,
-//! `common/api/metadata.go:126,133-140,148-149,167-179,189-191 @ v1.32.0`).
+//! `common/api/metadata.go:92-106,126,133-140,148-149,167-179,189-191 @ v1.32.0`).
 
 use std::sync::{
     Mutex,
@@ -33,6 +33,7 @@ const NAMESPACE: &str = "default";
 const IDENTITY: &str = "operator";
 const DEPLOYMENT: &str = "deployment-a";
 const DENIED: &str = "Request unauthorized.";
+const NEXUS_DISABLED: &str = "Standalone Nexus operation is disabled";
 
 /// What the policy under test decides; `Configured` is the stock role
 /// authorizer behind a configured JWT issuer.
@@ -282,14 +283,168 @@ async fn worker_config_requires_namespace_admission_before_the_disabled_command(
 }
 
 #[tokio::test]
+async fn standalone_nexus_requires_namespace_admission_before_refusal() {
+    let too_long = "n".repeat(MAX_NAMESPACE_NAME_LENGTH + 1);
+    for (allow, authorization) in [
+        (false, None),
+        (true, None),
+        (true, Some("Bearer not-a-token")),
+    ] {
+        let probe = Arc::new(AdmissionProbe::default());
+        let grpc = probe.service(allow);
+        for namespace in [NAMESPACE, "missing", "", "deleted", &too_long] {
+            let check = |method, status: tonic::Status| {
+                // An unverifiable credential fails before the policy can allow it
+                // (common/authorization/interceptor.go:145-153 @ v1.32.0).
+                if authorization.is_some() {
+                    assert!(probe.policy.take().is_empty(), "{method}");
+                    assert!(probe.reads.lock().unwrap().is_empty(), "{method}");
+                } else {
+                    probe.assert_call(method, namespace, allow);
+                }
+                let expected = match namespace {
+                    _ if namespace == too_long => {
+                        (Code::InvalidArgument, "Namespace length exceeds limit.")
+                    }
+                    _ if !allow || authorization.is_some() => (Code::PermissionDenied, DENIED),
+                    "" => (Code::InvalidArgument, "Namespace not set on request."),
+                    "missing" => (Code::NotFound, "Namespace missing is not found."),
+                    "deleted" => (
+                        Code::FailedPrecondition,
+                        "Namespace has invalid state: Deleted. Must be Registered or Deprecated.",
+                    ),
+                    _ => (Code::Unimplemented, NEXUS_DISABLED),
+                };
+                assert_eq!(
+                    (status.code(), status.message()),
+                    expected,
+                    "{method} in {namespace}"
+                );
+            };
+            macro_rules! invoke {
+                ($rpc:ident, $request:ident) => {{
+                    let mut request = Request::new(workflowservice::$request {
+                        namespace: namespace.into(),
+                        ..Default::default()
+                    });
+                    if let Some(header) = authorization {
+                        request
+                            .metadata_mut()
+                            .insert("authorization", header.parse().unwrap());
+                    }
+                    let method = stringify!($request).strip_suffix("Request").unwrap();
+                    check(method, grpc.$rpc(request).await.unwrap_err());
+                }};
+            }
+            invoke!(
+                start_nexus_operation_execution,
+                StartNexusOperationExecutionRequest
+            );
+            invoke!(
+                describe_nexus_operation_execution,
+                DescribeNexusOperationExecutionRequest
+            );
+            invoke!(
+                poll_nexus_operation_execution,
+                PollNexusOperationExecutionRequest
+            );
+            invoke!(
+                list_nexus_operation_executions,
+                ListNexusOperationExecutionsRequest
+            );
+            invoke!(
+                count_nexus_operation_executions,
+                CountNexusOperationExecutionsRequest
+            );
+            invoke!(
+                request_cancel_nexus_operation_execution,
+                RequestCancelNexusOperationExecutionRequest
+            );
+            invoke!(
+                terminate_nexus_operation_execution,
+                TerminateNexusOperationExecutionRequest
+            );
+            invoke!(
+                delete_nexus_operation_execution,
+                DeleteNexusOperationExecutionRequest
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn worker_config_http_bindings_preserve_admission_and_refusal() {
+    assert_disabled_http_bindings(&[
+        (
+            "POST",
+            "workers/fetch-config",
+            "FetchWorkerConfig",
+            "FetchWorkerConfig command is not enabled.",
+        ),
+        (
+            "POST",
+            "workers/update-config",
+            "UpdateWorkerConfig",
+            "UpdateWorkerConfig command is not enabled.",
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn standalone_nexus_http_bindings_preserve_admission_and_refusal() {
+    // Delete has no HTTP binding (temporal/api/workflowservice/v1/service.proto:2041).
+    assert_disabled_http_bindings(&[
+        (
+            "POST",
+            "nexus-operations/op",
+            "StartNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+        (
+            "GET",
+            "nexus-operations/op",
+            "DescribeNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+        (
+            "GET",
+            "nexus-operations/op/poll",
+            "PollNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+        (
+            "GET",
+            "nexus-operations",
+            "ListNexusOperationExecutions",
+            NEXUS_DISABLED,
+        ),
+        (
+            "GET",
+            "nexus-operation-count",
+            "CountNexusOperationExecutions",
+            NEXUS_DISABLED,
+        ),
+        (
+            "POST",
+            "nexus-operations/op/cancel",
+            "RequestCancelNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+        (
+            "POST",
+            "nexus-operations/op/terminate",
+            "TerminateNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+    ])
+    .await;
+}
+
+async fn assert_disabled_http_bindings(bindings: &[(&str, &str, &str, &str)]) {
     let catalog = HttpApiCatalog::pinned().unwrap();
     let too_long = "n".repeat(MAX_NAMESPACE_NAME_LENGTH + 1);
-    for (route, method) in [
-        ("fetch-config", "FetchWorkerConfig"),
-        ("update-config", "UpdateWorkerConfig"),
-    ] {
-        let disabled = format!("{method} command is not enabled.");
+    for &(verb, route, method, disabled) in bindings {
         for (namespace, allow, http_code, code, message) in [
             (
                 too_long.as_str(),
@@ -298,6 +453,7 @@ async fn worker_config_http_bindings_preserve_admission_and_refusal() {
                 Code::InvalidArgument,
                 "Namespace length exceeds limit.",
             ),
+            (NAMESPACE, false, 403, Code::PermissionDenied, DENIED),
             ("missing", false, 403, Code::PermissionDenied, DENIED),
             (
                 "missing",
@@ -306,16 +462,16 @@ async fn worker_config_http_bindings_preserve_admission_and_refusal() {
                 Code::NotFound,
                 "Namespace missing is not found.",
             ),
-            (NAMESPACE, true, 501, Code::Unimplemented, &disabled),
+            (NAMESPACE, true, 501, Code::Unimplemented, disabled),
         ] {
             let probe = Arc::new(AdmissionProbe::default());
             let grpc = probe.service(allow).into_service();
             for prefix in ["", "/api/v1"] {
-                let path = format!("{prefix}/namespaces/{namespace}/workers/{route}");
-                let matched = catalog.recognize("POST", &path).unwrap().unwrap();
+                let path = format!("{prefix}/namespaces/{namespace}/{route}");
+                let matched = catalog.recognize(verb, &path).unwrap().unwrap();
                 let dispatch = HttpApiTranscoder::transcode(
                     &matched,
-                    b"{}",
+                    if verb == "POST" { b"{}" } else { b"" },
                     None,
                     JsonRepresentation::inbound(None),
                     JsonRepresentation::outbound(None, None),

@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus operations respect request deadlines, retry with jitter and keep handler failures. Older builds reject records with start attempt times or canceled operation failures.
+time: 2026-12-15T11:19:00+00:00
+custom:
+    Slice: fdc53c1f-e641-4796-8414-37603ac93be8

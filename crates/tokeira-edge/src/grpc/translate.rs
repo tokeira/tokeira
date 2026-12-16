@@ -26,7 +26,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use prost::Message as _;
-use serde::Deserialize;
 use time::OffsetDateTime;
 use tokeira_kernel::{
     CommandAnnotations, CommandPayloadSizes, EventGroupMarker, FieldChange, MemoPatch, PayloadSize,
@@ -134,13 +133,14 @@ use crate::{
 };
 use tokeira_kernel::state::ParentClosePolicy;
 use tokeira_proto::public::temporal::api::command::v1::command::Attributes;
+use tokeira_runtime::SYSTEM_CALLBACK_URL;
 
 const DEFAULT_STICKY_TTL: Duration = Duration::from_secs(30);
-// These are Temporal's v1.31.0 admission defaults, not deployment tuning:
-// `common/dynamicconfig/constants.go:988 @ v1.31.0`.
+// Frontend admission defaults (common/dynamicconfig/constants.go:1085-1094
+// and chasm/lib/callback/config.go:17-21 @ v1.32.0).
 const CALLBACK_URL_MAX_LENGTH: usize = 1000;
-const CALLBACK_HEADER_MAX_SIZE: usize = 8 * 1024;
-const MAX_CALLBACKS_PER_WORKFLOW: usize = 32;
+pub(crate) const CALLBACK_HEADER_MAX_SIZE: usize = 8 * 1024;
+const MAX_CALLBACKS_PER_EXECUTION: usize = 2000;
 // Both list handlers read FrontendVisibilityMaxPageSize (common/dynamicconfig/constants.go:709-712,
 // service/frontend/service.go:288 and chasm/lib/activity/config.go:86 @ v1.32.0).
 pub(crate) const FRONTEND_VISIBILITY_MAX_PAGE_SIZE: usize = 1000;
@@ -149,12 +149,12 @@ const CALLBACK_URL_MAX_LENGTH_KEY: &str = "frontend.callbackURLMaxLength";
 #[cfg(feature = "conformance")]
 const CALLBACK_HEADER_MAX_SIZE_KEY: &str = "frontend.callbackHeaderMaxLength";
 #[cfg(feature = "conformance")]
-const MAX_CALLBACKS_PER_WORKFLOW_KEY: &str = "system.maxCallbacksPerWorkflow";
+const MAX_CALLBACKS_PER_EXECUTION_KEY: &str = "callback.maxPerExecution";
 #[cfg(feature = "conformance")]
-const CALLBACK_ALLOWED_ADDRESSES_KEY: &str = "component.callbacks.allowedAddresses";
+const CALLBACK_ALLOWED_ADDRESSES_KEY: &str = "callback.allowedAddresses";
 #[cfg(feature = "conformance")]
 const FRONTEND_VISIBILITY_MAX_PAGE_SIZE_KEY: &str = "frontend.visibilityMaxPageSize";
-const SYSTEM_CALLBACK_URL: &str = "temporal://system";
+
 const CHASM_INTERNAL_CALLBACK_URL: &str = "temporal://internal";
 // `frontend.maxlinksPerRequest` / `frontend.linkMaxSize` defaults
 // (`common/dynamicconfig/constants.go:1010,1015 @ v1.31.0`). Behavioural limits,
@@ -607,15 +607,13 @@ fn callback_to_edge(
 
 fn validate_completion_callbacks(
     callbacks: &[proto_common::Callback],
+    max_callbacks: usize,
 ) -> Result<usize, ProtoConversionError> {
-    // Temporal performs callback admission at the frontend before history is
-    // written (`service/frontend/workflow_handler.go:6299 @ v1.31.0`). Keeping
-    // this in the edge preserves that validation order without making callback
-    // policy part of workflow semantics.
-    let max_callbacks = max_callbacks_per_workflow();
+    // An over-limit list fails even if the first URL is malformed
+    // (chasm/lib/callback/validator.go:42-84 @ v1.32.0).
     if callbacks.len() > max_callbacks {
         return Err(ProtoConversionError::InvalidArgument(format!(
-            "cannot attach more than {max_callbacks} callbacks to a workflow"
+            "cannot attach more than {max_callbacks} callbacks to an execution"
         )));
     }
     validate_callback_specs(callbacks)?;
@@ -631,7 +629,7 @@ pub(crate) fn validate_callback_specs(
     let address_rules = callback_address_rules();
     for callback in callbacks {
         if let Some(proto_common::callback::Variant::Nexus(nexus)) = callback.variant.as_ref() {
-            validate_callback_url(&nexus.url, url_max_length, address_rules.as_deref())?;
+            validate_callback_url(&nexus.url, url_max_length, &address_rules)?;
             let header_size: usize = nexus
                 .header
                 .iter()
@@ -810,43 +808,81 @@ fn callback_header_max_size() -> usize {
 }
 
 #[cfg(not(feature = "conformance"))]
-fn max_callbacks_per_workflow() -> usize {
-    MAX_CALLBACKS_PER_WORKFLOW
+fn max_callbacks_per_execution() -> usize {
+    MAX_CALLBACKS_PER_EXECUTION
 }
 
 #[cfg(feature = "conformance")]
-fn max_callbacks_per_workflow() -> usize {
+fn max_callbacks_per_execution() -> usize {
     crate::conformance::overrides::reads()
-        .get_i64(MAX_CALLBACKS_PER_WORKFLOW_KEY)
+        .get_i64(MAX_CALLBACKS_PER_EXECUTION_KEY)
         .and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(MAX_CALLBACKS_PER_WORKFLOW)
+        .unwrap_or(MAX_CALLBACKS_PER_EXECUTION)
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Debug)]
 struct CallbackAddressRule {
-    #[serde(default)]
     pattern: String,
-    #[serde(default)]
     allow_insecure: bool,
 }
 
 #[cfg(not(feature = "conformance"))]
-fn callback_address_rules() -> Option<Vec<CallbackAddressRule>> {
-    None
+fn callback_address_rules() -> Vec<CallbackAddressRule> {
+    // No address rules means only the two exact reserved URLs are admissible
+    // (chasm/lib/callback/config.go:82-85,100-125 @ v1.32.0).
+    Vec::new()
 }
 
 #[cfg(feature = "conformance")]
-fn callback_address_rules() -> Option<Vec<CallbackAddressRule>> {
-    let json = crate::conformance::overrides::reads().get_json(CALLBACK_ALLOWED_ADDRESSES_KEY)?;
-    Some(serde_json::from_str(&json).unwrap_or_else(|error| {
-        // Temporal's typed-setting converter falls back when the configured
-        // structure cannot be converted. Treating malformed conformance JSON as
-        // an empty rule set is the same fail-closed posture and avoids admitting
-        // an address under an uninterpretable policy.
-        tracing::warn!(%error, "invalid conformance callback-address override; using no rules");
+fn callback_address_rules() -> Vec<CallbackAddressRule> {
+    let Some(json) =
+        crate::conformance::overrides::reads().get_json(CALLBACK_ALLOWED_ADDRESSES_KEY)
+    else {
+        return Vec::new();
+    };
+    // A conversion failure discards the whole list, so a malformed restrictive
+    // rule cannot expose a later wildcard (chasm/lib/callback/config.go:152-178
+    // and common/dynamicconfig/collection.go:369-375 @ v1.32.0).
+    parse_callback_rules(&json).unwrap_or_else(|| {
+        tracing::warn!("invalid conformance callback-address override, using no rules");
         Vec::new()
-    }))
+    })
+}
+
+#[cfg(feature = "conformance")]
+fn parse_callback_rules(json: &str) -> Option<Vec<CallbackAddressRule>> {
+    // mapstructure decodes a struct from a map with case-insensitive field
+    // lookup (common/dynamicconfig/collection.go:678-703 @ v1.32.0,
+    // mapstructure.go:403-405,1222-1262,1363-1384 @ v1.5.0). A derived
+    // struct deserializer would also accept a positional array like ["*",true].
+    let entries: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    entries
+        .iter()
+        .filter(|entry| !entry.is_null())
+        .map(|entry| {
+            let fields = entry.as_object()?;
+            let field = |key: &str| {
+                fields.get(key).or_else(|| {
+                    fields
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .map(|(_, v)| v)
+                })
+            };
+            let pattern = match field("Pattern") {
+                None | Some(serde_json::Value::Null) => String::new(),
+                Some(value) => value.as_str()?.to_owned(),
+            };
+            let allow_insecure = match field("AllowInsecure") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(value) => value.as_bool()?,
+            };
+            Some(CallbackAddressRule {
+                pattern,
+                allow_insecure,
+            })
+        })
+        .collect()
 }
 
 fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
@@ -858,13 +894,15 @@ fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
     let mut star_host_index = 0;
 
     while host_index < host.len() {
-        if pattern_index < pattern.len() && pattern[pattern_index] == host[host_index] {
-            pattern_index += 1;
-            host_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        // A star always opens a wildcard, even when the host itself contains
+        // a literal star (chasm/lib/callback/config.go:181-195 @ v1.32.0).
+        if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
             last_star = Some(pattern_index);
             pattern_index += 1;
             star_host_index = host_index;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == host[host_index] {
+            pattern_index += 1;
+            host_index += 1;
         } else if let Some(star_index) = last_star {
             pattern_index = star_index + 1;
             star_host_index += 1;
@@ -882,7 +920,7 @@ fn wildcard_host_matches(pattern: &str, host: &str) -> bool {
 fn validate_callback_url(
     raw_url: &str,
     max_length: usize,
-    address_rules: Option<&[CallbackAddressRule]>,
+    address_rules: &[CallbackAddressRule],
 ) -> Result<(), ProtoConversionError> {
     if raw_url.len() > max_length {
         return Err(ProtoConversionError::InvalidArgument(format!(
@@ -892,54 +930,127 @@ fn validate_callback_url(
     if matches!(raw_url, SYSTEM_CALLBACK_URL | CHASM_INTERNAL_CALLBACK_URL) {
         return Ok(());
     }
-    let (rest, insecure) = if let Some(rest) = raw_url.strip_prefix("http://") {
-        (rest, true)
-    } else if let Some(rest) = raw_url.strip_prefix("https://") {
-        (rest, false)
-    } else {
-        return Err(ProtoConversionError::InvalidArgument(format!(
-            "invalid url: unknown scheme: {raw_url}"
-        )));
-    };
-    let host_end = rest
-        .find(|ch| ['/', '?', '#'].contains(&ch))
-        .unwrap_or(rest.len());
-    if rest[..host_end].is_empty() {
-        return Err(ProtoConversionError::InvalidArgument(
-            "invalid url: missing host".to_string(),
-        ));
-    }
-    let uri = raw_url.parse::<http::Uri>().map_err(|err| {
+    // Parsing precedes the scheme and host checks. In particular, a broken
+    // authority on an unknown scheme still reports a parse error
+    // (chasm/lib/callback/config.go:100-125,137-150 @ v1.32.0).
+    let uri = parse_callback_uri(raw_url).map_err(|err| {
         ProtoConversionError::InvalidArgument(format!("invalid callback url: {err}"))
     })?;
-    if uri.host().is_none_or(str::is_empty) {
+    // Refusals display the parsed URL. net/url lowercases the scheme while
+    // retaining host case and an explicit port (net/url/url.go:452-455,816-837
+    // in Go 1.26.8). The reserved URLs above require exact input bytes.
+    let display_url = || {
+        let mut url = raw_url.to_owned();
+        if let Some(scheme) = &uri.scheme {
+            url[..scheme.as_str().len()].make_ascii_lowercase();
+        }
+        url
+    };
+    let insecure = match uri.scheme.as_ref().map(http::uri::Scheme::as_str) {
+        Some("https") => false,
+        Some("http") => true,
+        _ => {
+            return Err(ProtoConversionError::InvalidArgument(format!(
+                "invalid url: unknown scheme: {}",
+                display_url()
+            )));
+        }
+    };
+    let host = callback_host(&uri);
+    if host.is_empty() {
         return Err(ProtoConversionError::InvalidArgument(
             "invalid url: missing host".to_string(),
         ));
     }
-    if let Some(rules) = address_rules {
-        let host = uri
-            .authority()
-            .map(http::uri::Authority::as_str)
-            .unwrap_or_default();
-        for rule in rules.iter().filter(|rule| !rule.pattern.is_empty()) {
-            if wildcard_host_matches(&rule.pattern, host) {
-                if insecure && !rule.allow_insecure {
-                    return Err(ProtoConversionError::InvalidArgument(format!(
-                        "invalid url: callback address does not allow insecure connections: {raw_url}"
-                    )));
-                }
-                return Ok(());
+    for rule in address_rules.iter().filter(|rule| !rule.pattern.is_empty()) {
+        if wildcard_host_matches(&rule.pattern, host) {
+            if insecure && !rule.allow_insecure {
+                return Err(ProtoConversionError::InvalidArgument(format!(
+                    "invalid url: callback address does not allow insecure connections: {}",
+                    display_url()
+                )));
+            }
+            return Ok(());
+        }
+    }
+    Err(ProtoConversionError::InvalidArgument(format!(
+        "invalid url: url does not match any configured callback address: {}",
+        display_url()
+    )))
+}
+
+fn callback_host(uri: &http::uri::Parts) -> &str {
+    // net/url keeps user information separate from URL.Host. Address rules
+    // must never match a username (net/url/url.go:512-547 in Go 1.26.8).
+    uri.authority.as_ref().map_or("", |authority| {
+        let value = authority.as_str();
+        value.rsplit_once('@').map_or(value, |(_, host)| host)
+    })
+}
+
+fn parse_callback_uri(raw: &str) -> Result<http::uri::Parts, String> {
+    // net/url accepts an absent authority ("https://" or "http:/path")
+    // and relative references. An HTTP request URI requires an authority
+    // with a scheme, so keep those components separate until validation
+    // (net/url/url.go:432-508 in Go 1.26.8).
+    let (path, fragment) = raw.split_once('#').unwrap_or((raw, ""));
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("invalid control character in URL".into());
+    }
+    for part in [path, fragment] {
+        for (i, _) in part.match_indices('%') {
+            if !part
+                .as_bytes()
+                .get(i + 1..i + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            {
+                return Err("invalid URL escape".into());
             }
         }
-        return Err(ProtoConversionError::InvalidArgument(format!(
-            "invalid url: url does not match any configured callback address: {raw_url}"
-        )));
     }
-    // Production address policy remains an explicit open decision. Feature-off
-    // builds preserve Tokeira's existing accept-after-shape-validation posture;
-    // conformance builds apply the corpus's supplied v1.31.0 rules above.
-    Ok(())
+    if let Some((scheme, rest)) = path.split_once(':')
+        && !scheme.contains('/')
+        && rest
+            .strip_prefix("//")
+            .is_none_or(|tail| tail.is_empty() || tail.starts_with('/'))
+    {
+        let mut parts = http::uri::Parts::default();
+        parts.scheme = Some(
+            scheme
+                .parse::<http::uri::Scheme>()
+                .map_err(|e| e.to_string())?,
+        );
+        return Ok(parts);
+    }
+    if !path.contains(':') && !path.starts_with("//") {
+        return Ok(http::uri::Parts::default());
+    }
+    let uri = raw
+        .parse::<http::Uri>()
+        .map_err(|e| e.to_string())?
+        .into_parts();
+    // http::Uri accepts a textual port and arbitrary bracketed literals.
+    // net/url checks both before matching rules (net/url/url.go:549-637
+    // in Go 1.26.8). An IPv6 zone, if present, starts at the escaped percent.
+    let host = callback_host(&uri);
+    let suffix = if let Some(literal) = host.strip_prefix('[') {
+        let (address, suffix) = literal.split_once(']').ok_or("missing ']' in host")?;
+        let ip = address.split_once("%25").map_or(address, |(ip, _)| ip);
+        ip.parse::<std::net::Ipv6Addr>()
+            .map_err(|e| e.to_string())?;
+        suffix
+    } else {
+        host.find(':').map_or("", |i| &host[i..])
+    };
+    if !suffix.is_empty()
+        && !suffix
+            .strip_prefix(':')
+            .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("invalid port after host".into());
+    }
+    Ok(uri)
 }
 
 fn callbacks_to_edge(
@@ -948,7 +1059,7 @@ fn callbacks_to_edge(
     callbacks.iter().map(callback_to_edge).collect()
 }
 
-fn priority_to_edge(
+pub(crate) fn priority_to_edge(
     priority: Option<&proto_common::Priority>,
 ) -> Result<Option<EdgePriority>, ProtoConversionError> {
     let Some(priority) = priority else {
@@ -1997,7 +2108,13 @@ fn stage_start_request(
     // now, stage by stage.
     let frontend = (|| {
         let priority = priority_to_edge(req.priority.as_ref())?;
-        let completion_callback_limit = validate_completion_callbacks(&req.completion_callbacks)?;
+        // Keep the admitted cap on the request so attachment uses the same value
+        // even if the override changes before the run is loaded (service/frontend/fx.go:906-912
+        // and service/history/workflow/mutable_state_impl.go:3470-3471 @ v1.32.0).
+        let completion_callback_limit = validate_completion_callbacks(
+            &req.completion_callbacks,
+            max_callbacks_per_execution(),
+        )?;
         validate_links(&collect_admission_links(
             &req.links,
             &req.completion_callbacks,
@@ -3701,17 +3818,34 @@ pub fn respond_completed_request_to_edge(
 }
 
 /// Translate command allocations through the stack source without changing validation order.
-#[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
 pub(crate) fn respond_completed_request_to_edge_with_identities(
-    mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
+    req: workflowservice::RespondWorkflowTaskCompletedRequest,
     identities: &dyn tokeira_types::IdentitySource,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
+    translate_completion(req, identities, None)
+}
+
+/// A negative page number alone is a complete reply. Command validation and
+/// translation must agree on which replies have effective commands
+/// (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
+pub(super) fn is_completion_page(
+    req: &workflowservice::RespondWorkflowTaskCompletedRequest,
+) -> bool {
+    req.intermediate_page || req.page_number > 0
+}
+
+/// Match refusals by wire index before inserting unreferenced protocol
+/// messages, which can change a command's position in history.
+#[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
+pub(crate) fn translate_completion(
+    mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
+    identities: &dyn tokeira_types::IdentitySource,
+    refusal: Option<(usize, tokeira_kernel::NexusCommandRefusal)>,
+) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
     let wire_completion_empty = req.commands.is_empty() && req.messages.is_empty();
-    // A negative number alone is an ordinary completion. A disabled page
-    // has no effective commands. Decoding them could reject a partial
-    // protocol message or allocate child IDs before even matching the task
-    // (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
-    let paginated = req.intermediate_page || req.page_number > 0;
+    // Decoding a page could reject a partial protocol message or allocate
+    // child IDs before even matching the task.
+    let paginated = is_completion_page(&req);
     if paginated {
         req.commands.clear();
         req.messages.clear();
@@ -3735,11 +3869,28 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
     // Leftover messages can shift a close command. Keep measurements and
     // annotations beside their command until its final index is known.
     let mut commands = Vec::new();
-    for mut cmd in req.commands {
-        let annotations = if cmd.event_group_markers.is_empty() && cmd.user_metadata.is_none() {
+    for (index, mut cmd) in req.commands.into_iter().enumerate() {
+        // The original header belongs to the scheduled event. A start can
+        // derive a different Operation-Timeout on each attempt, while cancel
+        // reads the caller's value (components/nexusoperations/workflow/commands.go:162-166,231
+        // and components/nexusoperations/executors.go:240-247,844-851 @ v1.32.0).
+        let nexus_header = match &mut cmd.attributes {
+            Some(command::command::Attributes::ScheduleNexusOperationCommandAttributes(attrs)) => {
+                std::mem::take(&mut attrs.nexus_header)
+                    .into_iter()
+                    .map(|(key, value)| (key.to_lowercase(), value))
+                    .collect()
+            }
+            _ => BTreeMap::new(),
+        };
+        let annotations = if cmd.event_group_markers.is_empty()
+            && cmd.user_metadata.is_none()
+            && nexus_header.is_empty()
+        {
             None
         } else {
             Some(CommandAnnotations {
+                nexus_header,
                 event_group_markers: std::mem::take(&mut cmd.event_group_markers)
                     .into_iter()
                     .map(marker_to_domain)
@@ -3753,6 +3904,18 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
             })
         };
         let sizes = command_payload_sizes(&cmd);
+        if let Some((failed, reason)) = &refusal
+            && *failed == index
+        {
+            commands.push((
+                WorkflowCommand::InvalidNexusOperation {
+                    refusal: reason.clone(),
+                },
+                sizes,
+                annotations,
+            ));
+            break;
+        }
         match proto_command_to_workflow_command_with_identities(cmd, &request_namespace, identities)
         {
             Ok(WorkflowCommand::ProtocolMessage { message_id, .. }) => {
@@ -4817,7 +4980,7 @@ fn kernel_callback_state_to_proto(state: &KernelCallbackState) -> enums::Callbac
     }
 }
 
-fn kernel_link_to_proto(link: &KernelLink) -> proto_common::Link {
+pub(crate) fn kernel_link_to_proto(link: &KernelLink) -> proto_common::Link {
     use proto_common::link::Variant;
     match link {
         KernelLink::WorkflowEvent {
@@ -5030,13 +5193,14 @@ fn pending_wft_to_proto(
     }
 }
 
-fn pending_nexus_operation_to_proto(
+/// Describe keeps the last completed attempt independent of the retry deadline
+/// (service/history/api/describeworkflow/api.go:759-765 @ v1.32.0).
+pub(crate) fn pending_nexus_operation_to_proto(
     op: &crate::translate::PendingNexusOperationDescription,
 ) -> workflow::PendingNexusOperationInfo {
     let operation_token = op.operation_token.clone().unwrap_or_default();
-    // State precedence: a started async op is Started; otherwise a backing-off op
-    // (next_attempt_at set) is BackingOff; otherwise Scheduled. `last_attempt_failure`
-    // is surfaced only while backing off, matching v1.31.0's BACKING_OFF op data.
+    // A retry can be scheduled with a prior failure. Only the deadline
+    // indicates backoff (components/nexusoperations/statemachine.go:259-288 @ v1.32.0).
     let state = if op.started {
         enums::PendingNexusOperationState::Started
     } else if op.next_attempt_at.is_some() {
@@ -5053,6 +5217,9 @@ fn pending_nexus_operation_to_proto(
         scheduled_time: Some(to_proto_timestamp(op.scheduled_time)),
         state: state as i32,
         attempt: op.attempt as i32,
+        // Independent of the retry deadline, even after rescheduling
+        // (service/history/api/describeworkflow/api.go:759-765 @ v1.32.0).
+        last_attempt_complete_time: op.last_attempt_complete_time.map(to_proto_timestamp),
         last_attempt_failure: op.last_attempt_failure.as_ref().map(payload_to_failure),
         next_attempt_schedule_time: op.next_attempt_at.map(to_proto_timestamp),
         scheduled_event_id: op.scheduled_event_id,
@@ -6113,15 +6280,12 @@ pub fn reset_response_to_proto(
     }
 }
 
-/// A signal-with-start checks the cron schedule before the workflow ID.
-/// As in [`start_request_to_edge`], search attribute faults take precedence
-/// over priority, links and time skipping, even for an existing run
-/// (service/frontend/workflow_handler.go:2345-2368,
-/// chasm/lib/workflow/validator.go:148-221 @ v1.32.0).
-pub fn signal_with_start_request_to_edge(
-    mut req: workflowservice::SignalWithStartWorkflowExecutionRequest,
-) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
-    validate_client_cron_schedule(non_empty(req.cron_schedule.clone()).as_deref())?;
+/// A system operation uses the shared workflow validator before it is
+/// scheduled. The public RPC also runs frontend-only checks
+/// (chasm/lib/workflow/validator.go:148-220 @ v1.32.0).
+pub(crate) fn validate_signal_with_start_fields(
+    req: &workflowservice::SignalWithStartWorkflowExecutionRequest,
+) -> Result<(&taskqueue_proto::TaskQueue, Option<RetryPolicy>), ProtoConversionError> {
     validate_workflow_id(&req.workflow_id)?;
     let task_queue = validate_signal_with_start_names(
         &req.signal_name,
@@ -6153,6 +6317,29 @@ pub fn signal_with_start_request_to_edge(
              for this operation.",
         ));
     }
+
+    Ok((task_queue, retry_policy))
+}
+
+/// A signal-with-start checks the cron schedule before the workflow ID.
+/// As in [`start_request_to_edge`], search attribute faults take precedence
+/// over priority, links and time skipping, even for an existing run
+/// (service/frontend/workflow_handler.go:2345-2368,
+/// chasm/lib/workflow/validator.go:148-221 @ v1.32.0).
+pub fn signal_with_start_request_to_edge(
+    req: workflowservice::SignalWithStartWorkflowExecutionRequest,
+) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
+    validate_client_cron_schedule(non_empty(req.cron_schedule.clone()).as_deref())?;
+    signal_with_start_history_request(req)
+}
+
+// The system handler enters history directly, bypassing frontend cron validation
+// (chasm/lib/workflow/nexus_service.go:39-42 @ v1.32.0).
+pub(crate) fn signal_with_start_history_request(
+    mut req: workflowservice::SignalWithStartWorkflowExecutionRequest,
+) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
+    let (task_queue, retry_policy) = validate_signal_with_start_fields(&req)?;
+    let task_queue = task_queue.clone();
 
     let mut conflict_policy = if matches!(
         enums::WorkflowIdConflictPolicy::try_from(req.workflow_id_conflict_policy).ok(),
@@ -6622,7 +6809,7 @@ fn invalid_continue_as_new_duration(
     })
 }
 
-fn invalid_nexus_duration(
+pub(crate) fn invalid_nexus_duration(
     attrs: &command::ScheduleNexusOperationCommandAttributes,
 ) -> Option<String> {
     [
@@ -7359,6 +7546,7 @@ pub fn workflow_command_to_proto(
         WorkflowCommand::UpdateCompleted { .. }
         | WorkflowCommand::UpdateRejected { .. }
         | WorkflowCommand::RequestNewWorkflowTask
+        | WorkflowCommand::InvalidNexusOperation { .. }
         | WorkflowCommand::InvalidSearchAttributes { .. }
         | WorkflowCommand::InvalidDuration { .. }
         | WorkflowCommand::ContinueAsNewWithBackoff { .. } => {
@@ -9972,10 +10160,83 @@ mod tests {
         );
     }
 
-    /// A `CompletionCallback` driven past `Standby` (one failed delivery attempt, now
-    /// backing off) surfaces its lifecycle on `CallbackInfo`: the `BackingOff` state, the
-    /// attempt count, the recorded failure, and the next-retry time the kernel tracks. This
-    /// is the read-side of the async-completion callback lifecycle (Wave 5, P7).
+    #[test]
+    fn backing_off_nexus_operation_surfaces_attempt_state_and_failure() {
+        let failure = failure_proto::Failure {
+            message: "upstream timeout".into(),
+            failure_info: Some(
+                failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
+                    failure_proto::NexusHandlerFailureInfo {
+                        r#type: "UPSTREAM_TIMEOUT".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let scheduled = time::OffsetDateTime::UNIX_EPOCH;
+        let next = scheduled + time::Duration::milliseconds(9850);
+        let mut op = crate::translate::PendingNexusOperationDescription {
+            last_attempt_complete_time: Some(scheduled + time::Duration::seconds(9)),
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "operation".into(),
+            scheduled_time: scheduled,
+            scheduled_event_id: 5,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            started: false,
+            operation_token: None,
+            attempt: 1,
+            last_attempt_failure: Some(tokeira_proto::conversions::common::failure_to_payload(
+                &failure,
+            )),
+            next_attempt_at: Some(next),
+            cancellation: None,
+        };
+        let info = pending_nexus_operation_to_proto(&op);
+        assert_eq!(
+            info.state,
+            enums::PendingNexusOperationState::BackingOff as i32
+        );
+        assert_eq!(info.attempt, 1);
+        assert_eq!(
+            info.last_attempt_complete_time,
+            Some(to_proto_timestamp(scheduled + time::Duration::seconds(9)))
+        );
+        assert_eq!(info.last_attempt_failure, Some(failure));
+        assert_eq!(
+            info.next_attempt_schedule_time,
+            Some(to_proto_timestamp(next))
+        );
+        op.next_attempt_at = None;
+        let retry = pending_nexus_operation_to_proto(&op);
+        assert_eq!(
+            retry.state,
+            enums::PendingNexusOperationState::Scheduled as i32
+        );
+        assert_eq!(retry.last_attempt_failure, info.last_attempt_failure);
+        assert_eq!(
+            retry.last_attempt_complete_time,
+            info.last_attempt_complete_time
+        );
+        op.started = true;
+        op.last_attempt_failure = None;
+        let started = pending_nexus_operation_to_proto(&op);
+        assert!(started.last_attempt_failure.is_none());
+        assert_eq!(
+            started.last_attempt_complete_time,
+            info.last_attempt_complete_time
+        );
+        op.last_attempt_complete_time = None;
+        op.next_attempt_at = Some(next);
+        assert_eq!(
+            pending_nexus_operation_to_proto(&op).last_attempt_complete_time,
+            None
+        );
+    }
+
     #[test]
     fn backing_off_completion_callback_surfaces_attempt_state_and_failure() {
         let next_attempt =
@@ -10990,7 +11251,7 @@ mod tests {
 
         let mut req = minimal_start_proto();
         req.completion_callbacks = vec![nexus_callback(
-            "https://callback.example/run",
+            SYSTEM_CALLBACK_URL,
             &[("x", &"v".repeat(CALLBACK_HEADER_MAX_SIZE))],
         )];
         let status = proto_conversion_status(start_request_to_edge(req).unwrap_err());
@@ -11003,18 +11264,18 @@ mod tests {
         let mut req = minimal_start_proto();
         req.completion_callbacks = vec![
             nexus_callback("https://callback.example/run", &[]);
-            MAX_CALLBACKS_PER_WORKFLOW + 1
+            MAX_CALLBACKS_PER_EXECUTION + 1
         ];
         let status = proto_conversion_status(start_request_to_edge(req).unwrap_err());
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(
             status.message(),
-            "cannot attach more than 32 callbacks to a workflow"
+            "cannot attach more than 2000 callbacks to an execution"
         );
     }
 
     #[test]
-    fn callback_address_rules_match_v1_31_policy_and_messages() {
+    fn callback_address_rules_match_policy_and_messages() {
         let rules = vec![
             CallbackAddressRule {
                 pattern: "some-ignored-*".to_string(),
@@ -11026,15 +11287,15 @@ mod tests {
             },
         ];
 
-        validate_callback_url("http://some-ignored-address", 1000, Some(&rules))
+        validate_callback_url("http://some-ignored-address", 1000, &rules)
             .expect("matching insecure-enabled rule");
-        validate_callback_url("https://some-secure-address", 1000, Some(&rules))
+        validate_callback_url("https://some-secure-address", 1000, &rules)
             .expect("secure URL matching secure-only rule");
-        validate_callback_url(SYSTEM_CALLBACK_URL, 1000, Some(&[]))
+        validate_callback_url(SYSTEM_CALLBACK_URL, 1000, &[])
             .expect("system callback bypasses external address rules");
 
         let status = proto_conversion_status(
-            validate_callback_url("http://some-secure-address", 1000, Some(&rules))
+            validate_callback_url("http://some-secure-address", 1000, &rules)
                 .expect_err("insecure URL must be rejected"),
         );
         assert_eq!(
@@ -11043,7 +11304,7 @@ mod tests {
         );
 
         let status = proto_conversion_status(
-            validate_callback_url("http://some-unconfigured-address", 1000, Some(&rules))
+            validate_callback_url("http://some-unconfigured-address", 1000, &rules)
                 .expect_err("unconfigured host must be rejected"),
         );
         assert_eq!(
@@ -11052,6 +11313,139 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stock_callback_admission_refuses_external_addresses_and_caps_starts() {
+        let mut req = minimal_start_proto();
+        req.completion_callbacks = vec![nexus_callback("http://example.com/cb", &[])];
+        let status = proto_conversion_status(start_request_to_edge(req).unwrap_err());
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "invalid url: url does not match any configured callback address: http://example.com/cb"
+        );
+
+        let mut req = minimal_start_proto();
+        req.completion_callbacks = vec![nexus_callback(SYSTEM_CALLBACK_URL, &[]); 2000];
+        let start = start_request_to_edge(req).unwrap();
+        assert_eq!(start.completion_callbacks.len(), 2000);
+        assert_eq!(start.completion_callback_limit, 2000);
+    }
+
+    #[cfg(feature = "conformance")]
+    #[test]
+    fn callback_overrides_apply_to_starts_and_malformed_rules_fail_closed() {
+        crate::conformance::overrides::install_registry_reads();
+        let overrides = tokeira_conformance::overrides();
+        let set_rules = |json: &str| {
+            overrides
+                .set(
+                    "callback.allowedAddresses",
+                    tokeira_conformance::OverrideValue::Json(json.into()),
+                )
+                .unwrap();
+        };
+        let start = |count| {
+            let mut req = minimal_start_proto();
+            req.completion_callbacks = vec![nexus_callback("http://example.com/cb", &[]); count];
+            start_request_to_edge(req)
+        };
+        set_rules(r#"[{"Pattern":""},{"Pattern":"example.com","AllowInsecure":true}]"#);
+        overrides
+            .set(
+                "callback.maxPerExecution",
+                tokeira_conformance::OverrideValue::Int(2),
+            )
+            .unwrap();
+        assert_eq!(start(2).unwrap().completion_callback_limit, 2);
+        let status = proto_conversion_status(start(3).unwrap_err());
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "cannot attach more than 2 callbacks to an execution"
+        );
+        set_rules(r#"[{"pattern":"*","allowInsecure":true}]"#);
+        assert!(start(1).is_ok());
+        for json in [
+            r#"{"Pattern":"*"}"#,
+            r#"[["*",true]]"#,
+            r#"[{"Pattern":42},{"Pattern":"*","AllowInsecure":true}]"#,
+        ] {
+            set_rules(json);
+            let status = proto_conversion_status(start(1).unwrap_err());
+            assert_eq!(
+                status.message(),
+                "invalid url: url does not match any configured callback address: http://example.com/cb"
+            );
+        }
+        overrides.clear(CALLBACK_ALLOWED_ADDRESSES_KEY);
+        overrides.clear(MAX_CALLBACKS_PER_EXECUTION_KEY);
+    }
+
+    #[test]
+    fn callback_url_checks_parsing_before_scheme_and_host() {
+        for url in [
+            "ftp://[",
+            "http://bad:port",
+            "http://[not-an-ip]/cb",
+            "https://host:80:90/cb",
+            "ftp://example.com/%zz",
+            "http://bad host",
+        ] {
+            let error = validate_callback_url(url, 1000, &[]).unwrap_err();
+            let status = proto_conversion_status(error);
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(
+                status.message().starts_with("invalid callback url: "),
+                "{url}: {status}"
+            );
+        }
+        for url in [
+            "invalid",
+            "temporal://system/x",
+            "temporal://internal?x",
+            "temporal://system#x",
+        ] {
+            let error = validate_callback_url(url, 1000, &[]).unwrap_err();
+            assert_eq!(
+                proto_conversion_status(error).message(),
+                format!("invalid url: unknown scheme: {url}")
+            );
+        }
+        for url in ["http:", "https://", "http:/path", "https:///path"] {
+            let error = validate_callback_url(url, 1000, &[]).unwrap_err();
+            assert_eq!(
+                proto_conversion_status(error).message(),
+                "invalid url: missing host"
+            );
+        }
+        let rules = [CallbackAddressRule {
+            pattern: "Example.com:443".into(),
+            allow_insecure: false,
+        }];
+        validate_callback_url("HTTPS://user@Example.com:443/cb", 1000, &rules).unwrap();
+        assert!(validate_callback_url("https://Example.com/cb", 1000, &rules).is_err());
+        validate_callback_url(
+            "http://[::1]:80/cb",
+            1000,
+            &[CallbackAddressRule {
+                pattern: "[::1]:80".into(),
+                allow_insecure: true,
+            }],
+        )
+        .unwrap();
+        let status = proto_conversion_status(
+            validate_callback_url("HTTP://Example.com/cb", 1000, &[]).unwrap_err(),
+        );
+        assert_eq!(
+            status.message(),
+            "invalid url: url does not match any configured callback address: http://Example.com/cb"
+        );
+        assert!(wildcard_host_matches("*", "*more"));
+    }
+
+    // Each literal extends one matching prefix. A star extends every matching
+    // prefix by zero or more characters, equivalent to the anchored quoted
+    // expression in chasm/lib/callback/config.go:181-195 @ v1.32.0.
     fn wildcard_host_matches_reference(pattern: &str, host: &str) -> bool {
         let pattern = pattern.as_bytes();
         let host = host.as_bytes();
@@ -11078,18 +11472,117 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(200))]
 
-        // Feature: callback-validation, Property: address wildcards are full-host matches.
-        // The linear matcher agrees with an independent dynamic-programming model for
-        // arbitrary literal/star patterns and hosts.
+        // Feature: v132-nexus, Property 1: address policy decision
+        // Only an exact reserved URL bypasses the first matching host and port rule.
+        #[test]
+        fn callback_address_policy_decision(
+            label in "[abc]{1,5}",
+            port in prop::option::of(1u16..=65535),
+            insecure in any::<bool>(),
+            kind in 0..10u8,
+            entries in prop::collection::vec((0..6u8, any::<bool>()), 0..8),
+        ) {
+            let host = format!("{label}.test{}", port.map(|n| format!(":{n}")).unwrap_or_default());
+            let patterns = ["", "*", "*.test", "a*.test:*", "other", &host];
+            let rules: Vec<_> = entries.into_iter().map(|(i, allow_insecure)| CallbackAddressRule {
+                pattern: patterns[usize::from(i)].to_owned(),
+                allow_insecure,
+            }).collect();
+            let url = match kind {
+                0 => "temporal://system".to_owned(),
+                1 => "temporal://internal".to_owned(),
+                2 => format!("temporal://system/{label}"),
+                3 => format!("http:///{label}"),
+                4 => format!("ftp://[{label}"),
+                _ => format!("{}://{host}/cb?x=1", if insecure { "http" } else { "https" }),
+            };
+            let result = validate_callback_url(&url, 1000, &rules).map_err(proto_conversion_status);
+            if let Err(status) = &result {
+                prop_assert_eq!(status.code(), Code::InvalidArgument);
+            }
+            if kind == 4 {
+                prop_assert!(result.unwrap_err().message().starts_with("invalid callback url: "));
+                return Ok(());
+            }
+            let expected = match kind {
+                0 | 1 => None,
+                2 => Some(format!("invalid url: unknown scheme: {url}")),
+                3 => Some("invalid url: missing host".into()),
+                _ => match rules.iter().find(|rule| wildcard_host_matches_reference(&rule.pattern, &host)) {
+                    None => Some(format!("invalid url: url does not match any configured callback address: {url}")),
+                    Some(rule) if insecure && !rule.allow_insecure =>
+                        Some(format!("invalid url: callback address does not allow insecure connections: {url}")),
+                    Some(_) => None,
+                },
+            };
+            prop_assert_eq!(result.err().map(|s| s.message().to_owned()), expected);
+        }
+
+        // Feature: v132-nexus, Property 2: wildcard pattern equivalence
+        // Only stars are special, including next to another star or a regex metacharacter.
         #[test]
         fn callback_address_wildcard_matches_reference_model(
-            pattern in "[a-c*]{0,12}",
-            host in "[a-c]{0,12}",
+            pattern in "[a-c*.:+?()|^$]{0,12}",
+            host in "[a-c*.:+?()|^$]{0,12}",
         ) {
             prop_assert_eq!(
                 wildcard_host_matches(&pattern, &host),
                 wildcard_host_matches_reference(&pattern, &host),
             );
+        }
+
+        // Feature: v132-nexus, Property 3: callback check order
+        // Count wins across the list, then the first fault in callback order wins.
+        #[test]
+        fn callback_check_order(
+            cap in 0usize..9,
+            cases in prop::collection::vec((0..5u8, any::<bool>()), 0..9),
+        ) {
+            let mut expected = (cases.len() > cap)
+                .then(|| format!("cannot attach more than {cap} callbacks to an execution"));
+            let mut callbacks = Vec::new();
+            for (kind, large_header) in cases {
+                if kind == 0 {
+                    callbacks.push(proto_common::Callback {
+                        variant: Some(proto_common::callback::Variant::Internal(Default::default())),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                let url = match kind {
+                    1 => "x".repeat(CALLBACK_URL_MAX_LENGTH + 1),
+                    2 => "https://example.com".to_owned(),
+                    _ => SYSTEM_CALLBACK_URL.to_owned(),
+                };
+                let value = if large_header { "v".repeat(CALLBACK_HEADER_MAX_SIZE) } else { String::new() };
+                callbacks.push(nexus_callback(&url, &[("k", &value)]));
+                if expected.is_none() {
+                    expected = match kind {
+                        1 => Some("invalid url: url length longer than max length allowed of 1000".to_owned()),
+                        2 => Some("invalid url: url does not match any configured callback address: https://example.com".to_owned()),
+                        _ if large_header => Some("invalid header: header size longer than max allowed size of 8192".to_owned()),
+                        _ => None,
+                    };
+                }
+            }
+            let actual = validate_completion_callbacks(&callbacks, cap).err().map(proto_conversion_status);
+            prop_assert_eq!(actual.as_ref().map(|s| s.code()), expected.as_ref().map(|_| Code::InvalidArgument));
+            prop_assert_eq!(actual.as_ref().map(|s| s.message()), expected.as_deref());
+        }
+
+        // Feature: v132-nexus, Property 4: execution cap
+        // An admitted start carries the exact cap used for its callback count.
+        #[test]
+        fn callback_start_execution_cap(cap in 0usize..64, count in 0usize..65) {
+            let callbacks = vec![nexus_callback(SYSTEM_CALLBACK_URL, &[]); count];
+            let result = validate_completion_callbacks(&callbacks, cap);
+            if count > cap {
+                let status = proto_conversion_status(result.unwrap_err());
+                prop_assert_eq!(status.code(), Code::InvalidArgument);
+                prop_assert_eq!(status.message(), format!("cannot attach more than {cap} callbacks to an execution"));
+            } else {
+                prop_assert_eq!(result.unwrap(), cap);
+            }
         }
     }
 
@@ -11097,7 +11590,7 @@ mod tests {
     fn start_request_lowercases_completion_callback_headers() {
         let mut req = minimal_start_proto();
         req.completion_callbacks = vec![nexus_callback(
-            "https://callback.example/run",
+            SYSTEM_CALLBACK_URL,
             &[("X-Tokeira", "value")],
         )];
 

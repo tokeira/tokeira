@@ -202,6 +202,7 @@ fn make_open_state(now: OffsetDateTime) -> WorkflowState {
         pending_updates: BTreeMap::new(),
         admitted_updates: std::collections::HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -378,6 +379,7 @@ fn arb_annotations() -> impl Strategy<Value = CommandAnnotations> {
         prop::option::of(metadata),
     )
         .prop_map(|(event_group_markers, user_metadata)| CommandAnnotations {
+            nexus_header: Default::default(),
             event_group_markers,
             user_metadata,
         })
@@ -657,6 +659,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
     state.pending_nexus_operations.insert(
         operation_id.into(),
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: operation_id.into(),
             scheduled_event_id: 12,
             endpoint: "endpoint".into(),
@@ -669,6 +672,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),
@@ -7339,7 +7343,9 @@ proptest! {
     #[test]
     fn property_64_schedule_nexus_operation_event_and_state_pass_through(cmd in arb_schedule_nexus_operation_command()) {
         let now = fixed_now();
-        let state = with_pending_wft(make_open_state(now), 84, Some(33), 1);
+        let mut state = with_pending_wft(make_open_state(now), 84, Some(33), 1);
+        state.workflow_run_timeout = None;
+        state.workflow_execution_timeout = None;
         let transition = kernel().apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
@@ -7564,12 +7570,20 @@ proptest! {
     }
 
     // Feature: nexus-async-completion, completion-before-start ordering invariant.
+    // Feature: v132-nexus, Property 13: only the fabricated start carries callback metadata
+    // The terminal event retains the commit clock even for a backdated start.
     #[test]
     fn completion_before_start_always_publishes_the_handler_token_first(
         operation_id in arb_small_string(),
         operation_token in arb_small_string(),
+        seconds in proptest::option::of(0i64..86400),
+        activities in proptest::collection::vec(arb_small_string(), 0..5),
     ) {
         let now = fixed_now();
+        let started = seconds.map(|delta| now - time::Duration::seconds(delta));
+        let links: Vec<_> = activities.into_iter().map(|activity_id| tokeira_kernel::Link::Activity {
+            namespace: "handler".into(), activity_id, run_id: "run".into(),
+        }).collect();
         let transition = kernel().apply(
             LoadedRun::Existing(with_pending_nexus_operation(make_open_state(now), &operation_id)),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
@@ -7577,10 +7591,12 @@ proptest! {
                 operation_id: operation_id.clone(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
+namespace_id: None, workflow_id: None,
+                    start_links: links.clone(),
+                    start_time: started,
                     operation_token: operation_token.clone(),
                     outcome: NexusCompletionOutcome::Succeeded {
                         result: Payloads::default(),
-                        links: Vec::new(),
                     },
                 },
                 now,
@@ -7588,18 +7604,20 @@ proptest! {
         ).unwrap();
 
         prop_assert_eq!(transition.history_events.len(), 3);
+        prop_assert_eq!(transition.history_events[0].happened_at, started.unwrap_or(now));
+        prop_assert_eq!(transition.history_events[1].happened_at, now);
         prop_assert_eq!(
             matches!(
                 &transition.history_events[0].kind,
-                HistoryEventKind::NexusOperationStarted { operation_token: recorded, .. }
-                    if recorded == &operation_token
+                HistoryEventKind::NexusOperationStarted { operation_token: recorded, links: actual, .. }
+                    if recorded == &operation_token && actual == &links
             ),
             true
         );
         prop_assert_eq!(
             matches!(
                 &transition.history_events[1].kind,
-                HistoryEventKind::NexusOperationCompleted { result, .. } if result.0.is_empty()
+                HistoryEventKind::NexusOperationCompleted { result, links, .. } if result.0.is_empty() && links.is_empty()
             ),
             true
         );
@@ -9680,6 +9698,7 @@ fn wakes_the_workflow(kind: &HistoryEventKind) -> bool {
             | HistoryEventKind::NexusOperationStarted { .. }
             | HistoryEventKind::NexusOperationCompleted { .. }
             | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
             | HistoryEventKind::NexusOperationCanceled { .. }
             | HistoryEventKind::NexusOperationTimedOut { .. }
             | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
@@ -9701,6 +9720,7 @@ fn is_completion(kind: &HistoryEventKind) -> bool {
             | HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
             | HistoryEventKind::NexusOperationCompleted { .. }
             | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
             | HistoryEventKind::NexusOperationCanceled { .. }
             | HistoryEventKind::NexusOperationTimedOut { .. }
     )

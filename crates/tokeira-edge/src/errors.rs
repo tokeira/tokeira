@@ -290,6 +290,19 @@ pub enum EdgeError {
 pub type EdgeResult<T> = Result<T, EdgeError>;
 
 impl EdgeError {
+    /// Only an unclassified database read failure takes the SQL operation
+    /// prefix. Registry lookups precede execution, and admission limits
+    /// keep RESOURCE_EXHAUSTED even on grouped reads
+    /// (common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,373-380,420-422,644-650,704-707,
+    /// common/persistence/visibility/visibility_manager_rate_limited.go:110-147,
+    /// common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0).
+    pub(crate) fn visibility_read(error: anyhow::Error, prefix: &str) -> Self {
+        match Self::from(error) {
+            Self::Internal(message) => Self::ServiceUnavailable(format!("{prefix}: {message}")),
+            classified => classified,
+        }
+    }
+
     /// Map edge errors to HTTP status codes.
     ///
     /// These status codes are also useful for gRPC translation later because they
@@ -390,6 +403,22 @@ impl EdgeError {
 
 impl From<anyhow::Error> for EdgeError {
     fn from(value: anyhow::Error) -> Self {
+        // Batch dispatch also lists workflows. Unwrap here so typed causes
+        // inside the provider's own anyhow chain reach every caller. A
+        // registry outage precedes SQL execution and has no list/count prefix
+        // (common/persistence/sql/cluster_metadata.go:62-70,
+        // common/persistence/sql/common.go:128-137,
+        // common/searchattribute/manager.go:123-144 and
+        // common/persistence/visibility/store/sql/visibility_store.go:373-376 @ v1.32.0).
+        let value = match value.downcast::<tokeira_projection::AttributeLookupError>() {
+            Ok(provider) => {
+                return match Self::from(provider.0) {
+                    Self::Internal(message) => Self::ServiceUnavailable(message),
+                    classified => classified,
+                };
+            }
+            Err(value) => value,
+        };
         if let Some(error) = value.downcast_ref::<tokeira_storage::NamespaceWriteError>() {
             return match error {
                 tokeira_storage::NamespaceWriteError::NameExists(name) => {
@@ -631,11 +660,6 @@ impl From<anyhow::Error> for EdgeError {
         if let Some(blackholed) = value.downcast_ref::<tokeira_runtime::BlackholedQuery>() {
             return Self::FailedPrecondition(blackholed.to_string());
         }
-        // The converter can succeed before SQL rejects a scalar tuple
-        // (common/persistence/visibility/store/sql/visibility_store.go:97-102,420-422 @ v1.32.0).
-        if let Some(failed) = value.downcast_ref::<tokeira_projection::VisibilityQueryFailed>() {
-            return Self::ServiceUnavailable(failed.to_string());
-        }
         // Visibility syntax/type/unknown-attribute failures are client query
         // errors, not projection failures (`List/CountActivityExecutions @ v1.31.0`).
         if let Some(invalid) = value.downcast_ref::<tokeira_projection::InvalidVisibilityQuery>() {
@@ -739,6 +763,14 @@ impl From<anyhow::Error> for EdgeError {
                 current_owner_node_id: not_owner.current_owner_node_id,
             },
             Err(value) => {
+                // Grouped counts attach their SQL message as context.
+                // Consult it last so no typed cause loses its status
+                // (common/persistence/visibility/store/sql/visibility_store.go:97-102,704-707 @ v1.32.0).
+                if let Some(failed) =
+                    value.downcast_ref::<tokeira_projection::VisibilityQueryFailed>()
+                {
+                    return Self::ServiceUnavailable(failed.to_string());
+                }
                 // Kernel rejections surface as stringified anyhow errors
                 // (`kernel rejected command: <Display of Reject>`) because the
                 // lane boundary does not preserve the typed `Reject`. Pause and

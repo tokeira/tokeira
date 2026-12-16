@@ -1,0 +1,5 @@
+kind: fixed
+body: Visibility queries accept more SQL forms and preserve persistence limits. Database and registry failures return Unavailable. Isolated image failures retry independently.
+time: 2026-12-16T20:30:19+00:00
+custom:
+    Slice: 1151f20c-2e87-41d3-92bd-1cd88e780653

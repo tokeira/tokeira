@@ -156,6 +156,24 @@ elements using JSON containment, preserving case and spaces
 (`common/persistence/sql/sqlplugin/sqlite/query_converter.go:37-148 @ v1.32.0`,
 `common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124,212-246 @ v1.32.0`).
 
+**Keyword and KeywordList literals follow PostgreSQL.** A zero byte in
+either kind of literal fails execution. For example, `Tags IN ('a','b\0')`
+returns `UNAVAILABLE`. PostgreSQL is the reference where SQL stores
+differ because DSQL uses its dialect. Text has the separate phrase rule
+above. Admission still accepts a zero byte in an otherwise valid string
+(`common/searchattribute/validator.go:79-198,203-231 @ v1.32.0`,
+`common/searchattribute/sadefs/encode_value.go:75-91 @ v1.32.0`).
+
+Temporal puts each quoted string into the SQL, including the values
+inside a JSON containment test. The escape map preserves NUL
+(`common/persistence/visibility/store/sql/query_converter.go:25-34,162-213,265-293 @ v1.32.0`,
+`common/persistence/sql/sqlplugin/postgresql/query_converter.go:135-139,183-191,212-246 @ v1.32.0`).
+The pgx terminator described above cuts the statement short. Tokeira
+binds values as parameters. Both Tokeira stores report the operation
+prefix and `PostgreSQL text cannot contain a zero byte`. This explains
+the restriction without exposing input or claiming a driver diagnostic
+for a statement Tokeira never sends.
+
 ### Departures from Temporal's mechanism
 
 | `1.32.0` mechanism | Tokeira mechanism | Effect on the query |
@@ -178,6 +196,19 @@ The frontend recovers the panic as `INTERNAL` with
 offending input because a recovered server panic is an implementation
 failure and gives the caller no useful location. A `UNION` inside a
 subquery follows the SQL grammar.
+
+**A tracked image waits independently.** A failing apply leaves the
+image in the projection log. Other runs and a later transition of that
+run remain eligible. A new run failing at capacity slows the partition
+so repeated scans during an outage preserve each tracked deadline.
+[Projection passes](../projection-passes/design.md#image-retries)
+defines the retry intervals, memory bound and ownership lifetime.
+Temporal marks a task for its dead-letter queue by default after 70
+unexpected failures (`service/history/queues/executable.go:367-384,613-620 @ v1.32.0`,
+`common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`). Tokeira logs
+and counts that threshold once per retained history and keeps retrying.
+The log is the only durable repair source. Removing an image without a
+successful apply or a durable handoff could leave the run invisible.
 
 **Endpoint scope.** Naming a division in Temporal suppresses the default
 archetype predicate. Tokeira always restricts the query to the endpoint's
@@ -233,9 +264,11 @@ only: no registry, no types.
   store. For example, `WorkflowId = 'a' LOCK IN SHARE MODE` reads the same
   rows as `WorkflowId = 'a'` (sqlparser v0.1.0 `sql.y:333-345,2717-2728`,
   `common/persistence/visibility/store/query/converter.go:257-324 @ v1.32.0`).
-- A parenthesised SELECT followed by `UNION` starts a union arm. Looking
-  ahead to the matching close distinguishes it from a tuple element or
-  a derived table. The parser reads flat unions and joins iteratively.
+- Each leading parenthesis around a SELECT must close immediately before
+  a `UNION` to start a parenthesised left arm. This check selects the
+  grammar to try. The parser still validates the entire arm. For example,
+  `((SELECT 1) + 1)` is a scalar expression and a following `UNION` fails
+  at that keyword. The parser reads flat unions and joins iteratively.
   It counts pending outer join conditions because the right side can
   itself contain joins without adding a nesting level. For example,
   `t LEFT JOIN u JOIN v ON a ON b` gives the first condition to the inner
@@ -256,7 +289,34 @@ only: no registry, no types.
   reader and prints `X'AB'` when it fails. An incomplete exponent belongs
   to the number (`github.com/temporalio/sqlparser` v0.1.0
   `token.go:463-485,507-511,627-650,681-749`, `ast.go:2349-2362`).
-- Output: a private syntax tree with field names as written, literals tagged
+- The scanner lowercases unquoted keywords and `dual`. All 201 spellings
+  of non-reserved keywords can name fields, including `offset`. After a
+  dot, the grammar also permits reserved keywords. Resolution strips
+  backquotes from the formatted column. A diagnostic for a column on the
+  right retains the quoting of each part. For example, `t.Select` resolves
+  as `t.select` and prints as `` t.`select` `` (sqlparser v0.1.0
+  `token.go:84-395,608-624`, `sql.y:2577-2590,2956-3199`,
+  `common/persistence/visibility/store/query/converter.go:494,586-591 @ v1.32.0`).
+- An `IS` suffix can follow a comparison, range, existence test or another
+  `IS`. The parser reads the suffixes in a loop. The outermost `IS` needs
+  only the preceding node's type when its operand is a condition, because
+  conversion checks the column first. For example, `a BETWEEN b AND c IS TRUE`
+  names `*sqlparser.RangeCond`. Signed operands retain the whole SQL spelling
+  (sqlparser v0.1.0 `sql.y:132-136,1903-1937,1961-2036`,
+  `common/persistence/visibility/store/query/converter.go:467-493,544-559 @ v1.32.0`).
+- A table partition list consumes one nesting level. `DEFAULT` can stand
+  inside parentheses and `SELECT NEXT VALUE FOR t` prints as
+  `select next 1 values from t`. A CHAR character set prints without
+  identifier quoting. A call to `db.rand()` omits its sort direction.
+  System variables beginning with `@@` may contain dots or quote marks.
+  The formatter tests the low 16 bits of each character when deciding
+  whether to quote a name (sqlparser v0.1.0
+  `sql.y:346-349,1707-1715,1936-1949,2483-2490,2625-2643`,
+  `ast.go:1567-1569,1615-1624,2905-2916,3019-3024,3111-3124,3444-3472`,
+  `token.go:887-893`). Error messages escape non-printable characters
+  according to Unicode 15.0, including `\u200b` for a zero-width space
+  (Go 1.26.8 `strconv/quote.go:64-114,518-558`).
+- Output: a private syntax tree with field names and SQL spellings, literals tagged
   string/int/float/bool, signed literals kept as a sign over a literal, and the
   `GROUP BY`, `ORDER BY` and `LIMIT` clauses.
 - Failure: `ParseError(String)` carrying the text after `invalid query: `. Unparsable
@@ -279,15 +339,14 @@ only: no registry, no types.
   parser formats the diagnostic at the outer boundary. It balances flat
   `AND` and `OR` chains while retaining left-to-right operand order so that
   conversion and disposal also fit on a worker stack.
-- The measured debug peak is **785 KiB** for the visibility service and
-  **769 KiB** for the batch syntax check. These are the largest minimum
-  requested thread stacks that complete the probes, measured in 1 KiB
-  steps. They leave at least 239 KiB on the 1 MiB stacks in the regression
-  tests. Both peaks occur with 199 nested `GROUP_CONCAT` calls or subqueries
-  whose `ORDER BY` contains `1 BETWEEN 0 AND …`. For comparison, nesting
-  `GROUP_CONCAT(DISTINCT 1 BETWEEN 0 AND …)` takes 753 KiB through the
-  service and 737 KiB for the syntax check. The nested
-  `SELECT 1 FROM t WHERE …` probe takes 625 KiB and 609 KiB respectively.
+- Both Boolean precedence levels share one expression frame. Conversion
+  of an ORDER BY item runs after parsing that item, so an enclosing sort
+  does not hold a full value on the stack during a nested sort.
+- The parser and service fit the 1 MiB regression test stacks.
+  Across 102 probes in the workspace debug profile on macOS arm64,
+  the largest minimum stack requests measured in 1 KiB steps are
+  673 KiB for Count and List on nested tuples and 593 KiB for batch
+  syntax on nested sorts, including `ORDER BY 1 BETWEEN 0 AND …`.
 
 The parser's private types (`Token`, the syntax-tree enum) are local to the module and
 are not part of any interface.
@@ -322,7 +381,9 @@ from KeywordList membership after validation. Equality against a record
 becomes membership in an empty set. Its negation requires a present value
 (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-104,212-246 @ v1.32.0`).
 
-The compiler saves the first `ScalarTuple` and validates the remaining
+The compiler records a `SqlFailure` for a scalar tuple or a zero byte
+in a Keyword or KeywordList literal. A zero byte prevents the statement
+from reaching operator resolution. The compiler validates the remaining
 expressions and clauses. A conversion refusal takes precedence. If conversion
 succeeds, the query service keeps a possible `VisibilityQueryFailed` in
 `PreparedQuery` while it decodes the list cursor. A malformed cursor takes
@@ -331,6 +392,36 @@ and SQL message without running invalid SQL or passing an empty filter to
 a store. The edge returns `UNAVAILABLE`. The embedder receives the same
 typed failure through `ComponentQueryError::Store`
 (`common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,383-423,644-650,704-707 @ v1.32.0`).
+
+The workflow and activity endpoints apply the SQL prefix only to an
+unclassified failure executing the query. Scan and archived List share List's prefix.
+Both grouped counts carry `CountExecutions` as context so the original
+cause remains available. For workflows, a lone division absence test uses
+the status rollup inside the store. The service can read the rollup
+directly for activities. A persistence limit on either path returns
+`RESOURCE_EXHAUSTED`. Invalid queries and cursors return `INVALID_ARGUMENT`
+(`common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,373-380,420-422,644-650,704-707 @ v1.32.0`,
+`common/persistence/visibility/visibility_manager_rate_limited.go:110-147 @ v1.32.0`,
+`common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0`,
+`service/frontend/workflow_handler.go:2756-2759,2884-2887 @ v1.32.0`,
+`chasm/lib/activity/frontend.go:191-199,246-252 @ v1.32.0`).
+
+A search attribute lookup can fail before the store executes the query.
+The shared edge conversion unwraps `AttributeLookupError` so the batch
+list and all public reads see the same typed cause. A provider error
+keeps its message and any specific status. For example, a persistence
+limit returns `RESOURCE_EXHAUSTED`. An unclassified registry failure
+returns `UNAVAILABLE` without a list or count prefix
+(`common/persistence/visibility/store/sql/visibility_store.go:259-262,373-376,610-613 @ v1.32.0`,
+`common/persistence/sql/cluster_metadata.go:62-70 @ v1.32.0`,
+`common/persistence/sql/common.go:128-137 @ v1.32.0`).
+
+Temporal can serve a cached definition when persistence is unavailable
+after the first successful load
+(`common/searchattribute/manager.go:76-88,123-144 @ v1.32.0`).
+Tokeira reads the namespace's registry directly. Its DSQL lookup has no
+cached definition to fall back on. Returning the provider's error avoids
+guessing an attribute's type or treating it as an unknown name.
 
 Steps, in the order requirements Requirement 1.5 fixes:
 
@@ -489,7 +580,7 @@ panicking, and every refusal's message starts with `invalid query: ` followed by
 `malformed SQL query`, `operation is not supported`, `invalid expression`,
 `invalid search attribute`.
 
-**Validates: Requirements 1.2, 1.4, 2.4, 13.1–13.5, 13.13–13.16**
+**Validates: Requirements 1.2, 1.4, 2.4, 13.1–13.5, 13.13–13.18, 13.21**
 
 ### Property 2: Operator acceptance matches the type table
 

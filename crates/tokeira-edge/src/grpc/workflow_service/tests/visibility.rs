@@ -1,0 +1,351 @@
+//! Workflow and standalone activity reads preserve the distinction between
+//! registry errors, admission failures and errors executing the SQL.
+
+use super::{standalone::visibility_service as service, *};
+use tokeira_projection::{
+    AttrDescriptor, AttrId, CompiledFilter, CountResult, ExecutionRow, FilterExpr, GroupByField,
+    InMemoryVisibilityStore, ListResult, PageBounds, RollupDelta, RollupDimension, SearchAttrType,
+    SortOrder, VisibilityQueryService, VisibilityStore,
+};
+use tokeira_storage::{PersistenceCapacityExhausted, ProjectionRecord};
+use tokeira_types::{ArchetypeId, NamespaceId, RunKey, SearchAttrValue};
+use tonic::Code;
+
+#[derive(Clone, Copy)]
+enum FailingStore {
+    Offline,
+    AtCapacity,
+    Deadline,
+}
+
+impl FailingStore {
+    fn service(self) -> WorkflowServiceGrpc {
+        service(Arc::new(VisibilityQueryService::new(self)))
+    }
+
+    fn failure(self, message: &'static str) -> anyhow::Error {
+        match self {
+            Self::Offline => anyhow::anyhow!(message),
+            Self::AtCapacity => anyhow::anyhow!(message).context(PersistenceCapacityExhausted),
+            Self::Deadline => Status::deadline_exceeded(message).into(),
+        }
+    }
+}
+
+#[async_trait]
+impl VisibilityStore for FailingStore {
+    async fn list_executions(
+        &self,
+        _: NamespaceId,
+        _: &CompiledFilter,
+        _: SortOrder,
+        _: &PageBounds,
+    ) -> Result<ListResult> {
+        Err(self.failure("database offline"))
+    }
+
+    async fn count_executions(
+        &self,
+        _: NamespaceId,
+        filter: &CompiledFilter,
+        group: Option<GroupByField>,
+    ) -> Result<CountResult> {
+        // Workflow status rollups subtract divided runs in the same
+        // snapshot. The implicit division predicate reaches the store.
+        if group.is_some() && matches!(filter.expr, Some(FilterExpr::IsNull { .. })) {
+            return Err(self.failure("rollup offline"));
+        }
+        Err(self.failure("database offline"))
+    }
+
+    async fn count_from_rollup(
+        &self,
+        _: NamespaceId,
+        _: ArchetypeId,
+        _: RollupDimension,
+    ) -> Result<CountResult> {
+        Err(self.failure("rollup offline"))
+    }
+
+    async fn resolve_attr(&self, _: NamespaceId, name: &str) -> Result<Option<AttrDescriptor>> {
+        if name == "ExecutionStatus" {
+            return Ok(None);
+        }
+        Err(self.failure("registry offline"))
+    }
+
+    fn division_attr_id(&self, _: NamespaceId) -> AttrId {
+        AttrId(1)
+    }
+    async fn register_attr(&self, _: NamespaceId, _: String, _: SearchAttrType) -> Result<AttrId> {
+        unreachable!()
+    }
+    async fn get_row(&self, _: RunKey) -> Option<ExecutionRow> {
+        unreachable!()
+    }
+    async fn upsert_execution(&self, _: &ExecutionRow) -> Result<()> {
+        unreachable!()
+    }
+    async fn apply_deletion(&self, _: &ProjectionRecord) -> Result<()> {
+        unreachable!()
+    }
+    async fn upsert_search_attr_index(
+        &self,
+        _: RunKey,
+        _: NamespaceId,
+        _: AttrId,
+        _: SearchAttrType,
+        _: &SearchAttrValue,
+    ) -> Result<()> {
+        unreachable!()
+    }
+    async fn remove_search_attr_index(
+        &self,
+        _: RunKey,
+        _: NamespaceId,
+        _: AttrId,
+        _: SearchAttrType,
+    ) -> Result<()> {
+        unreachable!()
+    }
+    async fn accumulate_rollup(&self, _: &[RollupDelta]) -> Result<()> {
+        unreachable!()
+    }
+}
+
+async fn activity_errors(service: &WorkflowServiceGrpc, query: &str) -> [Status; 2] {
+    let list = service
+        .list_activity_executions(Request::new(
+            workflowservice::ListActivityExecutionsRequest {
+                namespace: "default".into(),
+                page_size: 10,
+                query: query.into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    let count = service
+        .count_activity_executions(Request::new(
+            workflowservice::CountActivityExecutionsRequest {
+                namespace: "default".into(),
+                query: query.into(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    [list, count]
+}
+
+#[tokio::test]
+async fn activity_visibility_reads_use_the_sql_operation_prefix() {
+    let [list, count] = activity_errors(&FailingStore::Offline.service(), "").await;
+    assert_eq!(list.code(), Code::Unavailable);
+    assert_eq!(
+        list.message(),
+        "ListWorkflowExecutions operation failed.: database offline"
+    );
+    assert_eq!(count.code(), Code::Unavailable);
+    assert_eq!(
+        count.message(),
+        "CountChasmExecutions operation failed. Query failed: database offline"
+    );
+}
+
+#[tokio::test]
+async fn grouped_counts_preserve_typed_errors_on_both_store_paths() {
+    for (query, message) in [
+        ("GROUP BY ExecutionStatus", "rollup offline"),
+        (
+            "WorkflowId = 'a' GROUP BY ExecutionStatus",
+            "database offline",
+        ),
+    ] {
+        for (store, code) in [
+            (FailingStore::Offline, Code::Unavailable),
+            (FailingStore::AtCapacity, Code::ResourceExhausted),
+            (FailingStore::Deadline, Code::DeadlineExceeded),
+        ] {
+            let service = store.service();
+            let error = service
+                .count_workflow_executions(Request::new(
+                    workflowservice::CountWorkflowExecutionsRequest {
+                        namespace: "default".into(),
+                        query: query.into(),
+                    },
+                ))
+                .await
+                .unwrap_err();
+            let activity = service
+                .count_activity_executions(Request::new(
+                    workflowservice::CountActivityExecutionsRequest {
+                        namespace: "default".into(),
+                        query: query.into(),
+                    },
+                ))
+                .await
+                .unwrap_err();
+            for error in [error, activity] {
+                assert_eq!(error.code(), code, "{query}: {error}");
+                if code == Code::Unavailable {
+                    assert_eq!(
+                        error.message(),
+                        format!("CountExecutions operation failed.: {message}")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn visibility_reads_keep_persistence_limits_and_provider_errors() {
+    for (store, query, code, message) in [
+        (
+            FailingStore::AtCapacity,
+            "",
+            Code::ResourceExhausted,
+            "System Persistence Max QPS Reached.",
+        ),
+        (
+            FailingStore::AtCapacity,
+            "Custom = 1",
+            Code::ResourceExhausted,
+            "System Persistence Max QPS Reached.",
+        ),
+        (
+            FailingStore::Deadline,
+            "Custom = 1",
+            Code::DeadlineExceeded,
+            "registry offline",
+        ),
+        (
+            FailingStore::Offline,
+            "Custom = 1",
+            Code::Unavailable,
+            "registry offline",
+        ),
+    ] {
+        let service = store.service();
+        for error in read_errors(&service, query, &[])
+            .await
+            .into_iter()
+            .chain(activity_errors(&service, query).await)
+        {
+            assert_eq!(error.code(), code, "{error}");
+            assert_eq!(error.message(), message);
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_list_preserves_persistence_limits_during_attribute_lookup() {
+    let ctx = crate::BatchDispatchContext {
+        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+        namespace_name: "default".into(),
+        identity: "batch".into(),
+        edge_context: crate::EdgeContext {
+            request_id: crate::RequestId::new("list-batch"),
+            claims: None,
+            auth_principal: None,
+            namespace: Some(crate::ResolvedNamespace::default()),
+            received_at: time::OffsetDateTime::UNIX_EPOCH,
+            is_long_poll: false,
+        },
+    };
+    let error = FailingStore::AtCapacity
+        .service()
+        .inner
+        .list_workflows_batch_internal(&ctx, Some("Custom = 1".into()), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, crate::EdgeError::PersistenceLimitExceeded));
+}
+
+async fn read_errors(service: &WorkflowServiceGrpc, query: &str, token: &[u8]) -> [Status; 4] {
+    let list = service
+        .list_workflow_executions(Request::new(
+            workflowservice::ListWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                page_size: 10,
+                next_page_token: token.into(),
+                query: query.into(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    let scan = service
+        .scan_workflow_executions(Request::new(
+            workflowservice::ScanWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                page_size: 10,
+                next_page_token: token.into(),
+                query: query.into(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    let archived = service
+        .list_archived_workflow_executions(Request::new(
+            workflowservice::ListArchivedWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                page_size: 10,
+                next_page_token: token.into(),
+                query: query.into(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    let count = service
+        .count_workflow_executions(Request::new(
+            workflowservice::CountWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                query: query.into(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    [list, scan, archived, count]
+}
+
+#[tokio::test]
+async fn visibility_reads_report_database_failures_as_unavailable() {
+    let offline = FailingStore::Offline.service();
+    let online = service(Arc::new(VisibilityQueryService::new(
+        InMemoryVisibilityStore::default(),
+    )));
+    for (target, query, message) in [
+        (&offline, "", "database offline"),
+        (
+            &online,
+            r"WorkflowId = 'a\0b'",
+            "PostgreSQL text cannot contain a zero byte",
+        ),
+    ] {
+        for (index, error) in read_errors(target, query, &[]).await.iter().enumerate() {
+            let op = if index == 3 { "Count" } else { "List" };
+            assert_eq!(error.code(), Code::Unavailable, "{error}");
+            assert_eq!(
+                error.message(),
+                format!("{op}WorkflowExecutions operation failed.: {message}")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn visibility_reads_preserve_query_and_cursor_refusals() {
+    let service = service(Arc::new(VisibilityQueryService::new(
+        InMemoryVisibilityStore::default(),
+    )));
+    for error in read_errors(&service, "WorkflowId =", &[]).await {
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert!(error.message().starts_with("invalid query: "));
+    }
+    let [list, scan, archived, count] =
+        read_errors(&service, r"WorkflowId = 'a\0b'", b"garbage").await;
+    for error in [list, scan, archived] {
+        assert_eq!(error.code(), Code::InvalidArgument);
+    }
+    assert_eq!(count.code(), Code::Unavailable);
+}

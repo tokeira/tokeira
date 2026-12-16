@@ -40,11 +40,11 @@ pass (partition):
   loop:
     page := up to 256 images of the partition after `after`, in (run_key, transition_seq) order
     for each run in page, at most one run of a stripe at a time:
-      outcome[run] := apply the run's newest image
+      if the newest image is due, outcome[run] := apply that image
     delete every image in page whose run's outcome is Advanced or Current
     after := the last key in page
     stop when the page is short
-next pass: the head again, 1 s later if this pass applied and deleted nothing, otherwise at once
+next pass: from the head after the pause determined by the pass outcomes
 never:     a position that outlives its pass
 ```
 
@@ -58,12 +58,77 @@ never:     a position that outlives its pass
 - **A failure keeps its run's images.** When the apply of a run's newest image fails, none of the run's images in the
   page are deleted, and the next pass meets them again. A failed read or delete ends the pass early; the next pass
   starts after the backoff.
-- **Pacing.** An idle partition costs one read a second. An image committed during an idle wait is applied within
-  about a second, inside the 4 s that v1.31.0's functional tests allow visibility to settle
-  (`WaitForESToSettle`, `tests/testcore/constants.go:11 @ v1.31.0`). A busy partition runs passes back to back.
+- **Pacing.** A failed read, a failed delete or an apply failure beyond the retry table's capacity
+  delays the next pass by 100 ms, doubling on consecutive such passes up to 1 s. Otherwise a productive
+  pass repeats immediately. A pass that applied and deleted nothing waits 100 ms if an immediate retry
+  is due and 1 s otherwise. The short pause avoids polling a failing sink continuously while keeping
+  a lone retry eligible sooner than the idle poll.
 - **Throughput.** Applying only each run's newest image skips the superseded ones. Runs of different stripes are
   applied concurrently, within the projection class's connections; their rows and counter rows are disjoint, so they
   never conflict. Batched multi-row applies can follow if live measurement asks for them.
+
+### Image retries
+
+A tracked failure delays only the image identified by its run key and transition.
+For example, if transition 8 fails, transition 9 can apply on the next pass.
+The projector chooses the newest image in the page before checking its deadline.
+If transition 9 also fails, its history replaces that of transition 8. When the
+run spans pages, an older image on an earlier page cannot replace the newer
+history. A successful or current result clears the history it covers. Only
+a complete pass can establish that another owner has removed a tracked image.
+
+The next eligible pass plays the role of immediate resubmission. Attempts
+start at one and advance on failure. The first nine ordinary failures can
+retry on the next pass. After failure number `n` from ten onward, the delay
+is `min(1 s × 1.1^n, 180 s)` with jitter from 80% up to the full delay.
+For example, the tenth failure schedules the eleventh attempt after about
+2.08 to 2.59 seconds. There is no expiry. A persistence limit counts as
+expected. Only the first consecutive limit can resubmit immediately. After
+`k` consecutive limits the scheduled delay is the longer of the ordinary
+delay and `min(3 s × 1.5^(k-1), 300 s)`, each jittered independently
+(`service/history/queues/executable.go:94-101,244,479-495,574-581,723-740,795-850 @ v1.32.0`,
+`common/util.go:69-71,84-86,250-255,275-280 @ v1.32.0`,
+`common/backoff/retrypolicy.go:141-184 @ v1.32.0`).
+
+Temporal marks a task for the dead-letter queue by default on its 70th
+unexpected failure (`service/history/queues/executable.go:367-384,613-620 @ v1.32.0`,
+`common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`). Tokeira emits an
+error with the run key, transition and last failure and increments
+`tokeira_projection_image_retry_threshold_total` for the partition once at
+that threshold. It continues retrying because the image is the only durable
+repair source until the sink has an equal or newer row.
+
+A full table keeps every live history. For example, when 257 runs fail in
+key order, the first 256 reach their tenth failure and start waiting on
+individual deadlines. The last failure backs off the partition. Replacing
+the earliest deadline would discard the next run due on each pass and
+could keep every counter at one. Overflow indicates a wider outage, so
+the projector slows the next pass but still scans for runs that can apply.
+
+Temporal checks the queue's total pending count before loading more tasks.
+The visibility queue's default reader pauses at 10,000 by default
+(`history.queuePendingTasksMaxCount`). Other readers use a limit at most
+that large, scaled from the critical count by reader ID
+(`common/dynamicconfig/constants.go:2024-2026,2043-2045 @ v1.32.0`,
+`service/history/visibility_queue_factory.go:140-153 @ v1.32.0`,
+`service/history/queues/queue_base.go:26-32,142-160 @ v1.32.0`,
+`service/history/queues/reader.go:441-446,531-533 @ v1.32.0`).
+
+Tokeira keeps only keys, counters, a deadline and a presence flag.
+Each entry takes at most 48 bytes in a sorted vector. Reserving one
+standard page (`PAGE_SIZE`, 256 entries) on the first failure covers
+an entire failed page for 12 KiB. Tracking 10,000 entries would cost
+about 469 KiB per partition. A node holding all `P` partitions needs
+at most `P × 12 KiB` of entry storage plus one vector header per partition
+and allocator overhead. That is 192 KiB of entries for the default 16
+partitions and 48 KiB for the four partitions selected by the DSQL defaults
+(`crates/tokeira-config/src/lib.rs:1344-1356,1762-1764`,
+`crates/tokeira-engine/src/lib.rs:4724-4729`). The log retains the images.
+
+Automatic and manual passes share the same retry rules. Each acquisition
+starts with all images eligible. A restart or ownership transfer clears
+the counters and deadlines. An isolated pass also starts with empty
+history. The stored version still protects every apply.
 
 ## Deleting and the accumulator
 
@@ -236,8 +301,8 @@ applied value, and in memory from the image the store keeps.
 
 Property 3: Every image is reached
 
-_For any_ partition, an image visible when a pass starts SHALL, absent failures, be applied or deleted by the end of
-that pass.
+_For any_ partition, a pass without failures SHALL apply or delete every image visible at its start
+whose run's newest image in the page is eligible for an attempt.
 
 **Validates: Requirements 2.1, 2.3, 2.7**
 

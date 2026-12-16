@@ -18,7 +18,7 @@ use tokeira_types::{ArchetypeId, NamespaceId};
 use uuid::Uuid;
 
 use crate::{
-    filter::{CompiledQuery, QueryRefusal, QuerySurface, ScalarTuple, compile_query},
+    filter::{CompiledQuery, QueryRefusal, QuerySurface, SqlFailure, compile_query},
     store::VisibilityStore,
     types::{
         CountResult, GroupByField, PageBounds, PageToken, RollupDimension, SortOrder, SystemField,
@@ -69,7 +69,7 @@ pub(crate) async fn prepare_query<S: VisibilityStore + ?Sized>(
     };
     let error = match error.downcast::<QueryRefusal>() {
         Ok(refusal) => return Err(InvalidVisibilityQuery(refusal.0).into()),
-        Err(other) => other.downcast::<ScalarTuple>()?,
+        Err(other) => other.downcast::<SqlFailure>()?,
     };
     // Both list endpoints use listExecutionsInternal. Grouped counts
     // share a third prefix (common/persistence/visibility/store/sql/visibility_store.go:291-299,420-422,644-650,704-707 @ v1.32.0).
@@ -124,17 +124,31 @@ impl<S: VisibilityStore> VisibilityQueryService<S> {
         // A workflow's implicit IS NULL reaches the store intact so the rollup
         // and the divided runs can be read in the same snapshot.
         filter.archetype = Some(archetype);
-        if filter.expr.is_none()
+        let grouped = group_by.is_some();
+        let result = if filter.expr.is_none()
             && group_by == Some(GroupByField::System(SystemField::ExecutionStatus))
         {
-            return self
-                .store
+            self.store
                 .count_from_rollup(namespace_id, archetype, RollupDimension::ExecutionStatus)
-                .await;
-        }
-        self.store
-            .count_executions(namespace_id, &filter, group_by)
-            .await
+                .await
+        } else {
+            self.store
+                .count_executions(namespace_id, &filter, group_by)
+                .await
+        };
+        // Only the compiled query identifies a grouped count. Both surfaces
+        // and the rollup use the same prefix. Context keeps typed causes
+        // such as persistence exhaustion available to the edge
+        // (common/persistence/visibility/store/sql/visibility_store.go:291-299,644-650,704-707 @ v1.32.0).
+        result.map_err(|error| {
+            if grouped && !error.is::<VisibilityQueryFailed>() {
+                let failure =
+                    VisibilityQueryFailed(format!("CountExecutions operation failed.: {error}"));
+                error.context(failure)
+            } else {
+                error
+            }
+        })
     }
 }
 

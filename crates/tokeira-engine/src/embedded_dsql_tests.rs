@@ -137,7 +137,7 @@ async fn maintenance_refusals_reach_the_host_without_database_details() {
         ),
         (
             OutboundPreparationError::LiveLeases,
-            "live writer leases prevent outbound preparation. Stop every engine and wait for lease expiry",
+            "live writer leases prevent outbound preparation and storage maintenance. Stop every engine and wait for lease expiry",
         ),
     ] {
         let error = embedded_stack_error(anyhow::Error::new(reason).context(private));

@@ -11,7 +11,7 @@ use tokeira_edge::grpc::{
     operator_service::OperatorServiceGrpc, workflow_service::WorkflowServiceGrpc,
 };
 use tokeira_projection::{
-    ProjectionSink, Projector, ProjectorHome, ProjectorSupervisor, VisibilityStore,
+    ImageRetries, ProjectionSink, Projector, ProjectorHome, ProjectorSupervisor,
 };
 use tokeira_runtime::{
     RuntimeShutdownHandle,
@@ -258,7 +258,7 @@ impl ManualPasses {
     where
         R: RunRepository + 'static,
         L: ProjectionLog + Clone + 'static,
-        S: ProjectionSink + VisibilityStore + 'static,
+        S: ProjectionSink + 'static,
         F: Fn() -> S + Clone + Send + Sync + 'static,
         H: Fn(u32) -> Option<ProjectorHome> + Send + Sync + 'static,
     {
@@ -350,9 +350,17 @@ impl Driver for PolicyPass {
     }
 }
 
+// The production loop owns both for exactly one home acquisition.
+// Manual passes must preserve the same lifetime across explicit calls.
+struct HeldProjector<L, S> {
+    generation: u64,
+    projector: Projector<L, S>,
+    retries: ImageRetries,
+}
+
 struct ProjectionPass<L, F, H, S> {
     supervisor: ProjectorSupervisor<L, F, H>,
-    running: BTreeMap<u32, (u64, Projector<L, S>)>,
+    running: BTreeMap<u32, HeldProjector<L, S>>,
     cancel: CancellationToken,
 }
 
@@ -360,18 +368,18 @@ struct ProjectionPass<L, F, H, S> {
 impl<L, F, H, S> Driver for ProjectionPass<L, F, H, S>
 where
     L: ProjectionLog + Clone + 'static,
-    S: ProjectionSink + VisibilityStore + 'static,
+    S: ProjectionSink + 'static,
     F: Fn() -> S + Clone + Send + Sync + 'static,
     H: Fn(u32) -> Option<ProjectorHome> + Send + Sync + 'static,
 {
     fn bounds(&self) -> tokeira_runtime::manual::PassBounds {
         tokeira_runtime::manual::PassBounds {
-            fallback: std::time::Duration::from_secs(1),
+            fallback: tokeira_projection::IDLE_PAUSE,
             wakeups: &[
                 "productive pass completes immediately",
                 "ownership cancellation",
             ],
-            failure_backoff: Some(std::time::Duration::from_secs(1)),
+            failure_backoff: Some(tokeira_projection::MAX_BACKOFF),
         }
     }
 
@@ -384,21 +392,25 @@ where
             if self
                 .running
                 .get(&partition)
-                .is_some_and(|(generation, _)| *generation != home.generation)
+                .is_some_and(|held| held.generation != home.generation)
             {
                 self.running.remove(&partition);
             }
-            let (_, projector) = self
+            let held = self
                 .running
                 .entry(partition)
-                .or_insert_with(|| (home.generation, self.supervisor.projector(partition)));
+                .or_insert_with(|| HeldProjector {
+                    generation: home.generation,
+                    projector: self.supervisor.projector(partition),
+                    retries: ImageRetries::default(),
+                });
             // The supervisor gives each projector an acquisition child token.
             // Preserve that fence and its cooperative drain on global shutdown.
             let cancel = home.cancel.child_token();
             if self.cancel.is_cancelled() {
                 cancel.cancel();
             }
-            let pass = projector.pass(&cancel);
+            let pass = held.projector.pass_with_retries(&cancel, &mut held.retries);
             tokio::pin!(pass);
             tokio::select! {
                 _ = &mut pass => {},

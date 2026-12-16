@@ -6674,10 +6674,9 @@ impl WorkflowService {
                     .await?;
 
                 req.namespace = ctx.namespace_id()?.0.to_string();
-                self.visibility
-                    .list_workflows(req)
-                    .await
-                    .map_err(EdgeError::from)
+                self.visibility.list_workflows(req).await.map_err(|error| {
+                    EdgeError::visibility_read(error, "ListWorkflowExecutions operation failed.")
+                })
             },
         )
         .await
@@ -6706,10 +6705,9 @@ impl WorkflowService {
                     .await?;
 
                 req.namespace = ctx.namespace_id()?.0.to_string();
-                self.visibility
-                    .count_workflows(req)
-                    .await
-                    .map_err(EdgeError::from)
+                self.visibility.count_workflows(req).await.map_err(|error| {
+                    EdgeError::visibility_read(error, "CountWorkflowExecutions operation failed.")
+                })
             },
         )
         .await
@@ -6747,7 +6745,12 @@ impl WorkflowService {
                 self.visibility
                     .list_activities(bridge.archetype_id(), req)
                     .await
-                    .map_err(EdgeError::from)
+                    .map_err(|error| {
+                        EdgeError::visibility_read(
+                            error,
+                            "ListWorkflowExecutions operation failed.",
+                        )
+                    })
             },
         )
         .await
@@ -6787,7 +6790,12 @@ impl WorkflowService {
                 self.visibility
                     .count_activities(bridge.archetype_id(), req)
                     .await
-                    .map_err(EdgeError::from)
+                    .map_err(|error| {
+                        EdgeError::visibility_read(
+                            error,
+                            "CountChasmExecutions operation failed. Query failed",
+                        )
+                    })
             },
         )
         .await

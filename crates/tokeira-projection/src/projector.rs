@@ -10,32 +10,31 @@
 //! image committed behind the position is at or after the head of the next pass.
 //! Nothing durable records progress, so there is no checkpoint to conflict on.
 //!
-//! A failure ends neither the pass loop nor the projector (criterion 2.6). A failed
-//! apply keeps that run's images for a later pass and lets the rest of the page go
-//! on; a failed read or delete ends the pass early. The next pass starts after a
-//! backoff that doubles from 100 ms to 1 s. A pass that neither applies nor deletes
-//! anything waits 1 s before the next (criterion 2.7).
+//! A failed apply has its own deadline while there is room to track it.
+//! A full retry table backs off the partition on additional failures,
+//! as does a failed log read or delete. Only log failures end a pass early.
 //!
 //! [`ProjectorSupervisor`] gives each partition one projector in a deployment: the
 //! node that holds the partition's home bundle runs it, while that home's
 //! acquisition lasts (criterion 2.5).
 
-use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
-    task::Poll,
-    time::{Duration, Instant},
-};
+mod retry;
+
+use std::{collections::HashMap, future::Future, pin::Pin, task::Poll, time::Duration};
 
 use anyhow::Result;
+pub use retry::ImageRetries;
+use retry::Retry;
 use time::OffsetDateTime;
 use tokeira_observability::{
     ErrorBiasedSamplingReason, ProjectionFailureKindLabel, ProjectionOutcomeLabel,
     mark_error_biased_sample,
 };
 use tokeira_storage::{ProjectionImageKey, ProjectionLog, ProjectionRecord};
-use tokio::{task::JoinHandle, time::MissedTickBehavior};
+use tokio::{
+    task::JoinHandle,
+    time::{Instant, MissedTickBehavior},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -48,18 +47,14 @@ use crate::{
 /// Images read in one page of a pass.
 pub const PAGE_SIZE: usize = 256;
 
-/// The wait after a pass that applied and deleted nothing. An image committed during
-/// the wait is applied within about a second, inside the 4 s that v1.31.0's
-/// functional tests allow visibility to settle (`WaitForESToSettle`,
-/// `tests/testcore/constants.go:11 @ v1.31.0`), and an idle partition costs one read
-/// a second.
+/// Poll an idle partition once per second unless an image can retry immediately.
 pub const IDLE_PAUSE: Duration = Duration::from_secs(1);
 
-/// The first wait after a pass with a failure. Each further failing pass doubles it,
-/// up to [`MAX_BACKOFF`]; a pass without a failure resets it.
+/// Minimum pause for an otherwise idle pass with an immediate retry.
+/// Log failures and retry overflow double it up to [`MAX_BACKOFF`].
 pub const FIRST_BACKOFF: Duration = Duration::from_millis(100);
 
-/// The longest wait after a failing pass.
+/// Upper bound on partition backoff, independent of individual image deadlines.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// How often the supervisor looks at each partition's home.
@@ -96,6 +91,10 @@ pub struct PassReport {
     pub failed_reads: usize,
     /// Runs whose newest image failed to apply; their images wait for a later pass.
     pub failed_applies: usize,
+    /// Failed applies eligible again on the next pass without a scheduled wait.
+    pub immediate_retries: usize,
+    /// Failed applies beyond the retry table's capacity that pace this partition.
+    pub untracked_failures: usize,
     /// Deletes that failed; each ends its pass.
     pub failed_deletes: usize,
     /// When the oldest image the pass read was written, where the log records it.
@@ -122,8 +121,12 @@ impl PassReport {
 /// The wait before the next pass, given the last pass's report and the current
 /// backoff, and the backoff to use after that.
 pub fn next_pause(report: &PassReport, backoff: Duration) -> (Duration, Duration) {
-    if report.failed() {
+    // A single failing image must not slow productive passes. Overflow
+    // means a wider outage and needs a bound on untracked attempts.
+    if report.failed_reads > 0 || report.failed_deletes > 0 || report.untracked_failures > 0 {
         (backoff, backoff.saturating_mul(2).min(MAX_BACKOFF))
+    } else if report.idle() && report.immediate_retries > 0 {
+        (FIRST_BACKOFF, FIRST_BACKOFF)
     } else if report.idle() {
         (IDLE_PAUSE, FIRST_BACKOFF)
     } else {
@@ -174,9 +177,12 @@ where
 {
     /// Run passes until `cancel` fires. Nothing ends the loop but cancellation.
     pub async fn run(&self, cancel: CancellationToken) {
+        // A new owner, including after a restart, begins with every
+        // image eligible. The stored version still fences duplicate work.
+        let mut retries = ImageRetries::default();
         let mut backoff = FIRST_BACKOFF;
         while !cancel.is_cancelled() {
-            let report = self.pass(&cancel).await;
+            let report = self.pass_with_retries(&cancel, &mut retries).await;
             let (pause, next_backoff) = next_pause(&report, backoff);
             backoff = next_backoff;
             if pause.is_zero() {
@@ -198,8 +204,20 @@ where
         );
     }
 
-    /// Run one pass over the partition, from its head to its end, and report it.
+    /// An isolated pass starts with every image eligible. [`Self::run`]
+    /// carries retry deadlines across passes for the lifetime of the owner.
     pub async fn pass(&self, cancel: &CancellationToken) -> PassReport {
+        self.pass_with_retries(cancel, &mut ImageRetries::default())
+            .await
+    }
+
+    /// Run one explicitly driven pass. Reuse `retries` only while this
+    /// projector holds the same acquisition, just as [`Self::run`] does.
+    pub async fn pass_with_retries(
+        &self,
+        cancel: &CancellationToken,
+        retries: &mut ImageRetries,
+    ) -> PassReport {
         let started = Instant::now();
         let mut report = PassReport::default();
         let mut after = None;
@@ -229,7 +247,9 @@ where
                 break;
             };
             after = Some(last.key());
-            let finished = self.apply_page(&page.images, &mut report, cancel).await;
+            let finished = self
+                .apply_page(&page.images, &mut report, cancel, retries)
+                .await;
             if !finished.is_empty() {
                 match self
                     .log
@@ -252,6 +272,9 @@ where
                 break;
             }
         }
+        retries.finish_pass(
+            report.failed_reads == 0 && report.failed_deletes == 0 && !cancel.is_cancelled(),
+        );
         self.record(&report, started.elapsed());
         report
     }
@@ -276,10 +299,15 @@ where
         images: &[ProjectionRecord],
         report: &mut PassReport,
         cancel: &CancellationToken,
+        retries: &mut ImageRetries,
     ) -> Vec<ProjectionImageKey> {
         // The log returns a run's images together, in key order.
+        let now = Instant::now();
         let runs: Vec<&[ProjectionRecord]> = images
             .chunk_by(|left, right| left.run_key == right.run_key)
+            // Choose the newest first. Filtering individual records
+            // would expose an older transition while its successor waits.
+            .filter(|run| retries.ready(newest_image(run).key(), now))
             .collect();
         // One lane per stripe in the page, in the order of its first run.
         let mut lanes: Vec<Vec<usize>> = Vec::new();
@@ -314,19 +342,22 @@ where
                         ApplyOutcome::Advanced => report.applied += 1,
                         ApplyOutcome::Current => report.current += 1,
                     }
+                    retries.forget(newest_image(run).key());
                     finished.extend(run.iter().map(ProjectionRecord::key));
                 }
                 Err(error) => {
                     report.failed_applies += 1;
                     mark_error_biased_sample(ErrorBiasedSamplingReason::ProjectionSinkFailure);
-                    let newest = newest_image(run);
-                    warn!(
-                        ?error,
-                        partition = self.partition_id,
-                        run_key = %newest.run_key.0,
-                        transition_seq = newest.transition_seq.0,
-                        "projection apply failed"
-                    );
+                    match retries.failed(
+                        newest_image(run).key(),
+                        self.partition_id,
+                        &error,
+                        Instant::now(),
+                    ) {
+                        Retry::Immediate => report.immediate_retries += 1,
+                        Retry::Scheduled => {}
+                        Retry::Partition => report.untracked_failures += 1,
+                    }
                 }
             }
         }
@@ -845,7 +876,7 @@ mod tests {
         }
     }
 
-    fn key(run: u128, transition_seq: u64) -> ProjectionImageKey {
+    pub(super) fn key(run: u128, transition_seq: u64) -> ProjectionImageKey {
         image(run, transition_seq).key()
     }
 
@@ -1069,6 +1100,98 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_outage_backs_off_the_partition_without_losing_tracked_retries() {
+        let (sink, log) = TestSink::with_log();
+        let projector = projector(&log, &sink, PAGE_SIZE);
+        let mut retries = ImageRetries::default();
+        let cancel = CancellationToken::new();
+        for run in 1..=PAGE_SIZE as u128 + 1 {
+            sink.poisoned.lock().unwrap().insert(key(run, 1).run_key);
+            log.commit(image(run, 1));
+        }
+        let mut backoff = FIRST_BACKOFF;
+        for delay in [100, 200, 400, 800, 1000, 1000, 1000, 1000, 1000, 1000] {
+            let report = projector.pass_with_retries(&cancel, &mut retries).await;
+            assert_eq!(report.failed_applies, PAGE_SIZE + 1);
+            assert_eq!(report.untracked_failures, 1);
+            let (pause, next) = next_pause(&report, backoff);
+            assert_eq!(pause, Duration::from_millis(delay));
+            backoff = next;
+        }
+        let report = projector.pass_with_retries(&cancel, &mut retries).await;
+        assert_eq!((report.failed_applies, report.untracked_failures), (1, 1));
+        assert_eq!(next_pause(&report, backoff), (MAX_BACKOFF, MAX_BACKOFF));
+        assert_eq!(log.keys().len(), PAGE_SIZE + 1);
+        assert!(log.deletes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lone_failure_has_a_short_pause_only_for_immediate_retries() {
+        let (sink, log) = TestSink::with_log();
+        let projector = projector(&log, &sink, PAGE_SIZE);
+        let mut retries = ImageRetries::default();
+        let cancel = CancellationToken::new();
+        sink.poisoned.lock().unwrap().insert(key(1, 1).run_key);
+        log.commit(image(1, 1));
+        for failure in 1..=10 {
+            let report = projector.pass_with_retries(&cancel, &mut retries).await;
+            assert_eq!(report.failed_applies, 1);
+            let expected = if failure < 10 {
+                FIRST_BACKOFF
+            } else {
+                IDLE_PAUSE
+            };
+            assert_eq!(next_pause(&report, MAX_BACKOFF), (expected, FIRST_BACKOFF));
+        }
+        let report = projector.pass_with_retries(&cancel, &mut retries).await;
+        assert_eq!(report.failed_applies, 0);
+        assert_eq!(
+            next_pause(&report, MAX_BACKOFF),
+            (IDLE_PAUSE, FIRST_BACKOFF)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_image_delays_neither_its_neighbour_nor_a_correction() {
+        let (sink, log) = TestSink::with_log();
+        let projector = projector(&log, &sink, PAGE_SIZE);
+        let mut retries = ImageRetries::default();
+        let cancel = CancellationToken::new();
+        let run = key(1, 1).run_key;
+        sink.poisoned.lock().unwrap().insert(run);
+        log.commit(image(1, 1));
+        log.commit(image(1, 2));
+        for seq in 1..=10 {
+            log.commit(image(2, seq));
+            let report = projector.pass_with_retries(&cancel, &mut retries).await;
+            assert_eq!(
+                (report.applied, report.failed_applies, report.deleted),
+                (1, 1, 1)
+            );
+            assert_eq!(
+                next_pause(&report, MAX_BACKOFF),
+                (Duration::ZERO, FIRST_BACKOFF)
+            );
+        }
+        log.commit(image(2, 11));
+        let report = projector.pass_with_retries(&cancel, &mut retries).await;
+        assert_eq!(
+            (report.applied, report.failed_applies, report.deleted),
+            (1, 0, 1)
+        );
+        assert_eq!(log.keys(), [key(1, 1), key(1, 2)]);
+        assert!(sink.stored_seq(run).await.is_none());
+
+        sink.poisoned.lock().unwrap().clear();
+        log.commit(image(1, 3));
+        let report = projector.pass_with_retries(&cancel, &mut retries).await;
+        assert_eq!((report.applied, report.deleted), (1, 3));
+        assert_eq!(sink.stored_seq(run).await, Some(TransitionSeq(3)));
+        assert!(log.keys().is_empty());
+        assert!(log.unsafe_deletes.lock().unwrap().is_empty());
+    }
+
     // `projection-passes` criterion 2.1: a pass pages through the whole partition, from
     // the last key each page read.
     #[tokio::test]
@@ -1138,7 +1261,7 @@ mod tests {
         };
         let failed = PassReport {
             applied: 4,
-            failed_applies: 1,
+            failed_deletes: 1,
             ..PassReport::default()
         };
 

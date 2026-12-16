@@ -210,7 +210,7 @@ query builders and saved queries are portable.
    `<form>` as in Criterion 6 (`converter.go:485-492 @ v1.32.0`).
    - Example: `'a' = WorkflowId` → `invalid query: invalid expression: must be a column
      name but was *sqlparser.SQLVal`.
-8. WHEN `IS` is used with anything other than `NULL` or `NOT NULL`, THE converter SHALL
+8. WHEN a resolved column uses `IS TRUE`, `IS FALSE` or their negations, THE converter SHALL
    refuse it with `invalid query: invalid expression: 'IS' operator can only be used as
    'IS NULL' or 'IS NOT NULL'` (`converter.go:467-483 @ v1.32.0`).
    - Example: `CustomBoolField IS TRUE` → that refusal.
@@ -248,7 +248,10 @@ attribute as in Temporal, so that aliases and prefixes behave the same.
 4. THE converter SHALL resolve the predefined attributes users may not set, such as
    `TemporalWorkerDeployment`, as ordinary query fields; a query may read what a
    request may not write.
-5. THE converter SHALL treat field names case-sensitively.
+5. THE converter SHALL resolve field names case-sensitively after the scanner
+   lowercases unquoted keywords and `dual` (sqlparser v0.1.0
+   `token.go:608-624` and `sql.y:2956-2964,3101-3199`).
+   For example, `Share = 'x'` looks up `share` and `` `Share` = 'x' `` looks up `Share`.
 
 ### Requirement 4: Operators by type
 
@@ -713,7 +716,8 @@ in development and in production, including the error that tells me how to fix i
     For example, `WorkflowId = 'a' FOR UPDATE` selects the same executions
     as `WorkflowId = 'a'`. `WorkflowId IN (SELECT 1 LOCK IN SHARE MODE)`
     reports `*sqlparser.Subquery`.
-15. WHEN a sign applies to a string or an expression other than a SQL literal,
+15. WHEN the operand of a sign is a string literal or any node other than
+    `*sqlparser.SQLVal`,
     THE converter SHALL quote the signed expression as `sqlparser.String`
     formats it (`common/persistence/visibility/store/query/converter.go:544-559 @ v1.32.0`
     and sqlparser v0.1.0 `sql.y:143-145,2211-2248`, `ast.go:2593-2600`).
@@ -724,3 +728,65 @@ in development and in production, including the error that tells me how to fix i
     return `INVALID_ARGUMENT` at `UNION`. For example,
     `WorkflowId = 'a' UNION SELECT 1` fails at position 50 near `'union'`.
     The design explains this deliberate difference from v1.32.0.
+17. WHEN a parenthesised expression starts with a subquery, THE parser
+    SHALL require a complete SELECT or UNION as the left arm of a UNION
+    (sqlparser v0.1.0 `sql.y:333-349,364-383`). For example,
+    `WorkflowId IN (((SELECT 1)) UNION (SELECT 2))` fails at position 61
+    near `'union'`. The expression `((SELECT 1) UNION SELECT 2) UNION SELECT 3`
+    is a valid subquery.
+18. WHEN SQL contains any of these forms, THE parser SHALL accept them in
+    the following positions before conversion (sqlparser v0.1.0
+    `sql.y:346-349,1707-1715,1936-1949,2298-2310,2577-2590,2625-2643`
+    and `token.go:478-481,608-624,887-893`).
+    - A table name can take `PARTITION (p,q)` before its alias.
+    - A keyword after a qualifier and dot can name a column or function.
+      For example, `WorkflowId IN (SELECT t.select FROM t PARTITION (p))`
+      reports `unexpected value type *sqlparser.Subquery`.
+    - `DEFAULT` and `DEFAULT(name)` are expressions. A comparison can take
+      `(DEFAULT)` on the right. A bare `DEFAULT` there is a syntax error.
+    - `SELECT NEXT` takes `VALUE` or a number or bind argument followed by
+      `VALUES`, then `FOR` or `FROM` and a table name. `NEXT VALUE` means one.
+    - A system variable starting with `@@` is one identifier, including
+      embedded dots, single quotes, double quotes and backquotes.
+19. WHEN workflow List, Scan, archived List, Count or activity List or Count
+    encounters an unclassified error executing the SQL, THE endpoint SHALL
+    return `UNAVAILABLE` with the operation prefix in 13.7. For example,
+    Scan uses `ListWorkflowExecutions operation failed.` and a grouped
+    count uses `CountExecutions operation failed.` even on the status rollup.
+    Typed errors keep their status. A persistence limit returns
+    `RESOURCE_EXHAUSTED` with cause `PERSISTENCE_LIMIT` and scope `SYSTEM`.
+    Query and cursor refusals keep `INVALID_ARGUMENT`. WHEN a search attribute
+    lookup fails, THE edge SHALL preserve typed errors and return `UNAVAILABLE`
+    for unclassified registry failures without the list or count prefix.
+    For example, a provider failure reading `Custom = 1` returns
+    `UNAVAILABLE` with `registry offline`. The same lookup at capacity returns
+    `RESOURCE_EXHAUSTED`, including on a batch operation's internal list
+    (`common/persistence/sql/cluster_metadata.go:62-70 @ v1.32.0`,
+    `common/persistence/sql/common.go:128-137 @ v1.32.0`,
+    `common/searchattribute/manager.go:123-144 @ v1.32.0`,
+    `common/persistence/visibility/store/sql/visibility_store.go:97-102,259-262,291-299,373-380,395-423,610-613,632-651,704-707 @ v1.32.0`,
+    `common/persistence/visibility/visibility_manager_rate_limited.go:110-147 @ v1.32.0`,
+    `common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0`).
+20. WHEN execution uses a Keyword or KeywordList literal containing a raw
+    NUL or the escape `\0`, THE query service SHALL report a SQL execution
+    failure. For example, `Tags IN ('a','b\0')` returns `UNAVAILABLE` even
+    on an empty namespace with Tags registered. A malformed page token
+    takes precedence. A zero byte takes precedence over an earlier
+    scalar comparison with a tuple. Admission accepts a zero byte in an
+    otherwise valid string. The [design](design.md#sql-store-decisions) explains the store choice.
+21. WHEN a predicate takes one or more `IS` suffixes, THE parser SHALL
+    attach each suffix to the preceding expression before applying `NOT`,
+    `AND` or `OR`. THE converter SHALL check the immediate operand for a
+    column before checking the suffix. For example, `WorkflowId IS NULL IS NULL`
+    reports `must be a column name but was *sqlparser.IsExpr` and
+    `WorkflowId = 'a' IS TRUE` names `*sqlparser.ComparisonExpr`
+    (sqlparser v0.1.0 `sql.y:132-136,1903-1937,1961-2036` and
+    `common/persistence/visibility/store/query/converter.go:467-493 @ v1.32.0`).
+22. WHEN a visibility image fails to apply, THE projector SHALL retain
+    its [retry history](../projection-passes/bugfix.md) while space permits.
+    For example, a newer transition of the same run can apply while the
+    failed image waits. WHEN a new run fails at capacity, THE projector SHALL
+    slow the partition and keep all live histories.
+    At the 70th unexpected failure the projector logs
+    the run, transition and last error and counts the event once per retained
+    retry history. The image stays in the log for recovery.

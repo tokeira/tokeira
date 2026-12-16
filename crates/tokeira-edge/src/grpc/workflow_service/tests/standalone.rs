@@ -44,6 +44,12 @@ impl tokeira_runtime::nexus::NexusNamespaceResolver for InMemoryNamespaceCache {
     }
 }
 
+pub(super) fn visibility_service(
+    visibility: Arc<dyn crate::workflow_service::VisibilityApi>,
+) -> WorkflowServiceGrpc {
+    Harness::with_visibility(ActivityConfig::default(), visibility).grpc
+}
+
 struct Harness {
     grpc: WorkflowServiceGrpc,
     bridge: Arc<ActivityBridge>,

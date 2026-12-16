@@ -89,8 +89,9 @@ outside its transaction, and the counts drift.
 in `(run_key, transition_seq)` order, holding its position in memory for the rest of the pass only. The next pass
 SHALL start at the head again. No cursor or checkpoint SHALL be read or written.
 
-2.2 Within a page, the projector SHALL apply each run's newest image, by `(authority_epoch, transition_seq)`, through
-the strictly-newer guard.
+2.2 Within a page, the projector SHALL choose each run's newest image by `(authority_epoch, transition_seq)`.
+WHEN that image is eligible for an attempt THEN the projector SHALL apply it through the strictly-newer guard.
+WHILE it waits for retry the projector SHALL leave that run's images in the page untouched.
 
 2.3 After a page, the projector SHALL delete each image it read whose run's stored row is then at least as new as the
 image, naming each key, and no other row. WHEN the apply of a run's newest image fails THEN none of that run's images
@@ -113,11 +114,23 @@ deletes it; each deletion transaction SHALL count both images and their parts to
 active, and stop it when the acquisition ends. A node that assigns itself every home SHALL run every partition's
 projector. Two projectors on one partition, as during a move, SHALL stay correct.
 
-2.6 A failed read, apply or delete SHALL end neither the pass loop nor the projector. The projector SHALL count the
-failure by kind, back off from 100 ms to at most 1 s, and continue. An image that failed SHALL wait for a later pass.
+2.6 A failed read, apply or delete SHALL end neither the pass loop nor the projector. THE projector SHALL count
+failures by kind. WHEN a read or delete fails THEN it SHALL end the pass. WHEN an apply fails THEN the
+projector SHALL leave the image in the log and continue the pass. THE projector SHALL retain up to one
+standard page of [retry histories](design.md#image-retries) per partition, one per run. WHEN a newer
+transition fails THEN its history SHALL replace that run's older history. WHEN a different run fails
+at capacity THEN the projector SHALL keep every live history and back off the partition. For example,
+a failure on the 257th run leaves the first 256 counters and deadlines intact. WHEN a tracked image
+reaches 70 unexpected failures THEN the projector SHALL log its run key, transition and last error at
+error level and count the event once per retained history. Both automatic and manual passes SHALL retain
+histories during one acquisition. A restart or change of owner starts with all images eligible.
 
-2.7 WHEN a pass applies nothing and deletes nothing THEN the next pass SHALL start 1 s later; otherwise it SHALL start
-at once.
+2.7 WHEN a pass has a log failure or a failure that cannot be tracked THEN the projector SHALL delay the
+next pass by 100 ms, doubling on consecutive such passes up to 1 s. WHEN neither failure occurs THEN
+the projector SHALL reset the backoff and start the next pass at once if the pass applied or deleted
+anything. IF such a pass changed nothing THEN the projector SHALL wait 100 ms when an immediate retry
+is due and 1 s otherwise. For example, a single failing image
+gets nine ordinary retries 100 ms apart when alone and no extra delay alongside productive work.
 
 2.8 An apply SHALL, in one transaction, read the stored row by its full primary key, upsert the row under the guard,
 replace the run's attribute rows, and upsert its rollup deltas. A write conflict SHALL retry the whole transaction,

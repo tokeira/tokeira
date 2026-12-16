@@ -4851,6 +4851,7 @@ mod tests {
 
     mod schedule_search;
     mod standalone;
+    mod visibility;
     mod worker_inventory;
 
     use tokeira_storage::WriteFence;

@@ -329,3 +329,28 @@ has a required property-based test task. Corpus checkpoints run the named suites
       `type_lengths_and_join_columns_do_not_consume_nesting` and the 1 MiB
       parser and conversion tests cover the nesting boundary.
     - _Requirements: 13.1, 13.4, 13.13–13.16_
+  - [x] 3.9 Recognize subquery and identifier forms and quote rejected operands.
+    - DONE. `subquery_grammar_selects_the_converter_error` covers UNION arms.
+      `only_unquoted_keyword_names_and_dual_fold_case` checks each spelling.
+      `rejected_signs_quote_the_complete_sql_operand` covers character sets,
+      qualified functions, system variables, DEFAULT and SELECT NEXT.
+      The parser shares one expression frame across both Boolean operators.
+    - _Requirements: 3.5, 13.13, 13.15, 13.17–13.18_
+  - [x] 3.10 Preserve SQL error status on workflow and activity visibility reads.
+    - DONE. `keyword_nul_fails_at_execution_even_with_no_matching_rows`
+      checks both attribute types. `lists_convert_before_decoding_then_execute`
+      checks precedence. The `visibility_reads_` tests exercise List, Count,
+      Scan and archived List through gRPC. A failing store covers both
+      activity reads, both grouped count paths, persistence limits and
+      typed and unclassified registry failures. The batch list test checks
+      capacity through the registry wrapper.
+    - _Requirements: 13.7, 13.10, 13.19–13.20_
+  - [x] 3.11 Check each IS operand and the complete signed expression.
+    - DONE. `is_checks_the_immediate_operand_before_the_suffix` covers the
+      node types. The sign tests include a comparison and repeated IS on
+      DEFAULT. The runtime compares Go printability for every scalar.
+    - _Requirements: 2.7–2.8, 13.15, 13.21_
+  - [x] 3.12 Isolate failed applies from the rest of a partition.
+    - DONE. [Projection passes](../projection-passes/tasks.md) covers timing,
+      the failure threshold, a later correction, overflow and manual passes.
+    - _Requirements: 13.22_

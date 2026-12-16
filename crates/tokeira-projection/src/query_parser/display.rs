@@ -4,7 +4,9 @@
 //! Keep the spelling decisions on the tokens where the grammar knows their
 //! role. Formatting is a flat pass even for unbounded CASE or arithmetic.
 
-use super::{Keyword, NON_RESERVED, RESERVED_WORDS, Spanned, Tok, Value, is_letter};
+use super::{
+    Keyword, NON_RESERVED, RESERVED_WORDS, Spanned, Tok, Value, is_letter, system_punctuation,
+};
 
 /// The grammar disambiguates tokens that print differently in different
 /// roles, such as a minus sign, subtraction and an integer's folded sign.
@@ -25,6 +27,9 @@ pub(super) enum Spelling {
     Unary,
     NestedUnary,
     ReverseLimit,
+    Offset,
+    NextOne,
+    From,
 }
 
 /// Text supplied by the SQL node after its last token. This can coincide
@@ -52,7 +57,7 @@ pub(super) fn signed_sql(tokens: &[Spanned]) -> String {
         }
         // LIMIT count OFFSET n prints as LIMIT n, count. Each open
         // LIMIT keeps the start of its count until its own OFFSET.
-        if token.tok == Tok::Keyword(Keyword::Offset) && form == Spelling::Default {
+        if form == Spelling::Offset {
             let (start, count) = limits.last_mut().expect("LIMIT before OFFSET");
             *count = out.split_off(*start);
             continue;
@@ -65,7 +70,9 @@ pub(super) fn signed_sql(tokens: &[Spanned]) -> String {
         }
         space = !matches!(token.tok, Tok::LParen | Tok::Dot) && form != Spelling::Unary;
         match form {
-            Spelling::Skip => unreachable!(),
+            Spelling::Skip | Spelling::Offset => unreachable!(),
+            Spelling::NextOne => out.push_str("1 values"),
+            Spelling::From => out.push_str("from"),
             Spelling::Convert => out.push_str("convert"),
             Spelling::Substr => out.push_str("substr"),
             Spelling::Separator => {
@@ -138,11 +145,15 @@ fn write_token(out: &mut String, token: &Spanned) {
 // which would tokenize differently (sqlparser v0.1.0, ast.go:3444-3472).
 fn identifier(out: &mut String, name: &str) {
     let lower = name.to_ascii_lowercase();
-    if name
-        .bytes()
-        .enumerate()
-        .any(|(i, ch)| !is_letter(&ch) && (i == 0 || !ch.is_ascii_digit()))
-        || Keyword::from_word(name).is_some()
+    // formatID narrows each rune to uint16, including supplementary
+    // characters. Only the ASCII values of those low bits can pass.
+    let system = name.starts_with("@@");
+    if name.chars().enumerate().any(|(i, ch)| {
+        let Ok(byte) = u8::try_from(ch as u16) else {
+            return true;
+        };
+        !(is_letter(&byte) || system && system_punctuation(byte) || i > 0 && byte.is_ascii_digit())
+    }) || Keyword::from_word(name).is_some()
         || RESERVED_WORDS.contains(&lower.as_str())
         || NON_RESERVED.contains(lower.as_str())
     {

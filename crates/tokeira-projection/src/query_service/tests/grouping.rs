@@ -607,6 +607,8 @@ async fn activity_tuple_failure_names_the_underlying_visibility_operation() {
 async fn lists_convert_before_decoding_then_execute() {
     let service = service(&[]).await;
     for (query, invalid) in [
+        (r"WorkflowId = 'a\0b'", false),
+        (r"WorkflowId = 'a\0b' AND Bad = 1", true),
         ("WorkflowId = ('x','y')", false),
         ("WorkflowId = ('x','y') AND Bad = 1", true),
     ] {
@@ -632,4 +634,56 @@ async fn lists_convert_before_decoding_then_execute() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn keyword_nul_fails_at_execution_even_with_no_matching_rows() {
+    let service = service(&[]).await;
+    service
+        .store
+        .register_attr(NS, "Tags".into(), SearchAttrType::KeywordList)
+        .await
+        .unwrap();
+    service
+        .store
+        .register_attr(NS, "Keyword01".into(), SearchAttrType::Keyword)
+        .await
+        .unwrap();
+    for query in [
+        r"Keyword01 = ('x','y') AND Keyword01 = 'a\0'",
+        "WorkflowId = 'a\0b'",
+        r"WorkflowId STARTS_WITH 'a\0b'",
+        r"WorkflowId BETWEEN 'a' AND 'b\0'",
+        r"WorkflowId NOT IN ('x','y\0z')",
+        r"Tags = 'a\0b'",
+        "Tags IN ('a','b\0')",
+        r"Tags IN (('x','y\0')) GROUP BY ExecutionStatus",
+    ] {
+        for (error, operation) in [
+            (
+                service.list_workflows(list(query)).await.unwrap_err(),
+                "ListWorkflowExecutions",
+            ),
+            (
+                service.count_workflows(count(query)).await.unwrap_err(),
+                if query.contains("GROUP BY") {
+                    "CountExecutions"
+                } else {
+                    "CountWorkflowExecutions"
+                },
+            ),
+        ] {
+            assert!(error.is::<VisibilityQueryFailed>(), "{query}: {error}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{operation} operation failed.: PostgreSQL text cannot contain a zero byte"
+                )
+            );
+        }
+    }
+    service
+        .count_workflows(count(r"Tags = 'a\\0b'"))
+        .await
+        .unwrap();
 }

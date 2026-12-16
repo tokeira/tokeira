@@ -24,13 +24,18 @@
 //! - The forced archetype scope is never set here: the caller sets
 //!   `CompiledFilter::archetype` after compilation, so no query text can reach it.
 
+mod printable;
+pub use printable::is_go_printable;
+
 use std::collections::HashMap;
 
 use anyhow::Result;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokeira_types::{ArchetypeId, NamespaceId};
 
-use super::{AttributeLookupError, NO_ARCHETYPE_MATCH, ScalarTuple, archetype_division_to_id};
+use super::{
+    AttributeLookupError, NO_ARCHETYPE_MATCH, SqlFailure, SqlFailureCause, archetype_division_to_id,
+};
 use crate::{
     query_parser::{ComparisonOp, Expr, IsSuffix, ParsedQuery, Value, parse_query},
     store::VisibilityStore,
@@ -74,7 +79,8 @@ pub struct QueryRefusal(pub String);
 ///
 /// An empty workflow query still selects the default division. Errors are
 /// a [`QueryRefusal`] for conversion failures, an `AttributeLookupError` for
-/// registry failures, or a scalar tuple that the SQL store cannot execute.
+/// registry failures, or a deferred SQL failure for a scalar tuple or a
+/// zero byte in a Keyword or KeywordList literal.
 /// The query service supplies the operation name for the last case.
 pub async fn compile_query<S: VisibilityStore + ?Sized>(
     input: Option<&str>,
@@ -94,12 +100,12 @@ pub async fn compile_query<S: VisibilityStore + ?Sized>(
     }
     let mut compiler = Compiler {
         resolved: &resolved,
-        first_tuple: None,
+        sql_failure: None,
     };
     let mut compiled = compiler.compile(&parsed)?;
     // Only a successful conversion may reach SQL. Never let a discarded
     // predicate turn into an unfiltered read (common/persistence/visibility/store/sql/visibility_store.go:395-422,635-650 @ v1.32.0).
-    if let Some(mut failure) = compiler.first_tuple {
+    if let Some(mut failure) = compiler.sql_failure {
         failure.grouped = compiled.group_by.is_some();
         return Err(failure.into());
     }
@@ -154,8 +160,8 @@ fn collect_query_columns<'a>(query: &'a ParsedQuery, out: &mut Vec<&'a str>) {
         collect_expr_columns(expr, out);
     }
     for value in query.group_by.iter().chain(&query.order_by) {
-        if let Value::Column(name) = value {
-            out.push(name);
+        if let Value::Column(column) = value {
+            out.push(&column.name);
         }
     }
 }
@@ -168,8 +174,8 @@ fn collect_expr_columns<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
         }
         Expr::Not(inner) | Expr::Paren(inner) => collect_expr_columns(inner, out),
         Expr::Comparison { left, .. } | Expr::Range { left, .. } | Expr::Is { left, .. } => {
-            if let Value::Column(name) = left.as_ref() {
-                out.push(name);
+            if let Value::Column(column) = left.as_ref() {
+                out.push(&column.name);
             }
         }
         // A bare column is refused as incomplete without being resolved
@@ -448,6 +454,14 @@ enum Read {
 }
 
 impl Read {
+    fn contains_nul(&self) -> bool {
+        match self {
+            Self::Go(GoValue::Str(text)) => text.contains('\0'),
+            Self::Tuple(items) => items.iter().any(Self::contains_nul),
+            _ => false,
+        }
+    }
+
     fn into_filter_value(self, attr_type: SearchAttrType) -> FilterValue {
         match self {
             // Storage keys rollups and rows by Rust's ExecutionStatus spelling.
@@ -520,10 +534,31 @@ fn refuse<T>(message: String) -> Refused<T> {
 
 struct Compiler<'a> {
     resolved: &'a HashMap<String, Option<Resolved>>,
-    first_tuple: Option<ScalarTuple>,
+    sql_failure: Option<SqlFailure>,
 }
 
 impl<'a> Compiler<'a> {
+    // PostgreSQL receives even nested strings inline, including members
+    // that cannot match. A NUL terminates that SQL before execution
+    // (common/persistence/visibility/store/sql/query_converter.go:265-293,
+    // common/persistence/sql/sqlplugin/postgresql/query_converter.go:135-139,187-191,237-246
+    // @ v1.32.0). A Text phrase has its own word separator rules.
+    fn check_keyword(&mut self, column: &Resolved, value: &Read) {
+        if matches!(
+            column.attr_type,
+            SearchAttrType::Keyword | SearchAttrType::KeywordList
+        ) && value.contains_nul()
+        {
+            // A NUL ends the statement before PostgreSQL resolves any
+            // operator, even a scalar/tuple comparison earlier in the SQL.
+            // It must replace a recorded ScalarTuple failure.
+            self.sql_failure = Some(SqlFailure {
+                cause: SqlFailureCause::KeywordNul,
+                grouped: false,
+            });
+        }
+    }
+
     // The SQL adapter emits the column and the row verbatim. Report the
     // first failing operator only after all converter checks have passed.
     // The status alias for an activity is a varchar, unlike workflow status
@@ -542,9 +577,11 @@ impl<'a> Compiler<'a> {
                 unreachable!("specialized comparison")
             }
         };
-        self.first_tuple.get_or_insert(ScalarTuple {
-            column_type,
-            operator,
+        self.sql_failure.get_or_insert(SqlFailure {
+            cause: SqlFailureCause::ScalarTuple {
+                column_type,
+                operator,
+            },
             grouped: false,
         });
         None
@@ -619,6 +656,7 @@ impl<'a> Compiler<'a> {
                 value.go_type()
             ));
         };
+        let alias = &alias.name;
         match self.resolved.get(alias.as_str()) {
             Some(Some(column)) => Ok((alias, column)),
             _ => refuse(format!("invalid search attribute: {alias}")),
@@ -713,6 +751,8 @@ impl<'a> Compiler<'a> {
         }
         let low = read_value(alias, column, from)?;
         let high = read_value(alias, column, to)?;
+        self.check_keyword(column, &low);
+        self.check_keyword(column, &high);
         // PostgreSQL expands BETWEEN into inclusive bounds, and NOT
         // BETWEEN into the two strict comparisons outside the range
         // (common/persistence/visibility/store/sql/query_converter.go:228-249 @ v1.32.0).
@@ -744,6 +784,7 @@ impl<'a> Compiler<'a> {
     ) -> Refused<Option<FilterExpr>> {
         let (alias, column) = self.column(left)?;
         let read = read_value(alias, column, right)?;
+        self.check_keyword(column, &read);
         if !operator_allowed(column.attr_type, op) {
             return refuse(format!(
                 "operation is not supported: operator '{}' not supported for {} type search attribute '{alias}'",
@@ -914,9 +955,9 @@ fn read_value(alias: &str, column: &Resolved, value: &Value) -> Refused<Read> {
             }
         }
         Value::Func => refuse("operation is not supported: nested func".to_owned()),
-        Value::Column(name) => refuse(format!(
+        Value::Column(column) => refuse(format!(
             "operation is not supported: column name on the right side of comparison expression (did you forget to quote {}?)",
-            go_quote(name)
+            go_quote(&column.sql)
         )),
         Value::Unsupported("*sqlparser.GroupConcatExpr") => {
             refuse("operation is not supported: 'group_concat'".to_owned())
@@ -1274,7 +1315,9 @@ fn go_quote(text: &str) -> String {
             ch if (ch as u32) < 0x20 || ch == '\u{7f}' => {
                 out.push_str(&format!("\\x{:02x}", ch as u32));
             }
-            ch => out.push(ch),
+            ch if ch.is_ascii() || is_go_printable(ch) => out.push(ch),
+            ch if u32::from(ch) < 0x10000 => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
+            ch => out.push_str(&format!("\\U{:08x}", u32::from(ch))),
         }
     }
     out.push('"');

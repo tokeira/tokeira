@@ -38,7 +38,7 @@ pub enum OutboundPreparationError {
     PlanRequired,
     /// Both automatic preparation and embedded maintenance require stopped writers.
     #[error(
-        "live writer leases prevent outbound preparation. Stop every engine and wait for lease expiry before retrying"
+        "live writer leases prevent outbound preparation and storage maintenance. Stop every engine and wait for lease expiry before retrying"
     )]
     LiveLeases,
 }

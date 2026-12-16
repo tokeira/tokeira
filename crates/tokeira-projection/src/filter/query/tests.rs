@@ -143,6 +143,26 @@ async fn text_treats_raw_and_escaped_nul_as_word_separators() {
 }
 
 #[tokio::test]
+async fn is_checks_the_immediate_operand_before_the_suffix() {
+    for (predicate, node) in [
+        ("WorkflowId IS NULL IS NULL", "IsExpr"),
+        ("WorkflowId = 'a' IS TRUE", "ComparisonExpr"),
+        ("WorkflowId IN ('a') IS FALSE", "ComparisonExpr"),
+        ("WorkflowId LIKE 'x' IS NOT NULL", "ComparisonExpr"),
+        ("WorkflowId BETWEEN 'a' AND 'b' IS NULL", "RangeCond"),
+        ("EXISTS (SELECT 1) IS NULL", "ExistsExpr"),
+        ("DEFAULT IS NULL IS NULL", "IsExpr"),
+        ("NOT WorkflowId IS NULL IS TRUE", "IsExpr"),
+    ] {
+        assert_eq!(
+            refused(predicate).await,
+            format!("invalid expression: must be a column name but was *sqlparser.{node}"),
+            "{predicate}",
+        );
+    }
+}
+
+#[tokio::test]
 async fn refusal_texts_match_the_v1_32_0_examples() {
     for (query, expected) in [
         (
@@ -559,8 +579,11 @@ proptest! {
             compile_query(Some(&query), ns(), &store, QuerySurface::Workflow).await
         });
         if let Err(error) = outcome {
-            if error.is::<crate::filter::ScalarTuple>() {
-                prop_assert!(error.to_string().ends_with(" record (SQLSTATE 42883)"));
+            if let Some(failure) = error.downcast_ref::<SqlFailure>() {
+                match failure.cause {
+                    SqlFailureCause::ScalarTuple { .. } => prop_assert!(error.to_string().ends_with(" record (SQLSTATE 42883)")),
+                    SqlFailureCause::KeywordNul => prop_assert!(error.to_string().ends_with("zero byte")),
+                }
                 return Ok(());
             }
             let QueryRefusal(message) = error.downcast::<QueryRefusal>().expect("in-memory registry");
@@ -1635,8 +1658,35 @@ async fn locks_are_ignored_only_in_the_final_clause() {
 }
 
 #[tokio::test]
+async fn column_diagnostics_preserve_sql_quoting_only_on_the_right() {
+    for (query, expected) in [
+        ("Share = 'x'", "invalid search attribute: share"),
+        ("`Share` = 'x'", "invalid search attribute: Share"),
+        ("t.SELECT = 'x'", "invalid search attribute: t.select"),
+        (
+            "WorkflowId = t.SELECT",
+            r#"operation is not supported: column name on the right side of comparison expression (did you forget to quote "t.`select`"?)"#,
+        ),
+        (
+            "WorkflowId = -(SELECT NEXT foo FROM t)",
+            "malformed SQL query: expecting value after next at position 58 near 'foo'",
+        ),
+        (
+            "WorkflowId = DEFAULT",
+            "malformed SQL query: syntax error at position 48 near 'default'",
+        ),
+    ] {
+        assert_eq!(refused(query).await, expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn subquery_grammar_selects_the_converter_error() {
     for body in [
+        "SELECT 1 FROM t PARTITION (p)",
+        "SELECT NEXT VALUE FOR t",
+        "SELECT NEXT VALUE FROM t UNION SELECT 1",
+        "(SELECT 1) UNION ((SELECT 2) UNION SELECT 3)",
         "SELECT 1 FROM t NATURAL JOIN u",
         "SELECT 1 FROM t NATURAL LEFT OUTER JOIN u",
         "SELECT 1 FROM t NATURAL RIGHT JOIN u",
@@ -1679,6 +1729,14 @@ async fn subquery_grammar_selects_the_converter_error() {
         ),
         ("WorkflowId IN (SELECT 1 FROM t FORCE INDEX ())", "73"),
         ("WorkflowId IN (SELECT 1 FROM (t) d)", "62 near 'd'"),
+        (
+            "WorkflowId IN (((SELECT 1)) UNION (SELECT 2))",
+            "61 near 'union'",
+        ),
+        (
+            "WorkflowId IN (((SELECT 1) + 1) UNION (SELECT 2))",
+            "65 near 'union'",
+        ),
         ("WorkflowId IN ((1) UNION SELECT 2)", "52 near 'union'"),
         (
             "WorkflowId = CAST('x' AS CHAR CHARACTER SET 'utf8')",
@@ -1736,6 +1794,45 @@ async fn rejected_signs_quote_the_complete_sql_operand() {
         ),
         ("f(1)", "f(1)"),
         ("db.f(1)", "db.f(1)"),
+        ("t.Select(1)", "t.select(1)"),
+        ("db.t.SELECT", "db.t.`select`"),
+        (
+            "(SELECT 1 FROM t PARTITION (p,q) d)",
+            "(select 1 from t partition (p, q) as d)",
+        ),
+        (
+            "(SELECT offset LIMIT 1 OFFSET offset)",
+            "(select `offset` from dual limit `offset`, 1)",
+        ),
+        ("(1 = 1 IS NULL)", "(1 = 1 is null)"),
+        ("(DEFAULT IS NULL IS NULL)", "(default is null is null)"),
+        ("(DEFAULT)", "(default)"),
+        ("(DEFAULT(x) IS NOT NULL)", "(default(x) is not null)"),
+        ("(DEFAULT(`a b`))", "(default(a b))"),
+        ("(SELECT NEXT VALUE FOR t)", "(select next 1 values from t)"),
+        (
+            "(SELECT NEXT 5 VALUES FROM t)",
+            "(select next 5 values from t)",
+        ),
+        (
+            "(SELECT NEXT :v VALUES FOR t)",
+            "(select next :v values from t)",
+        ),
+        (
+            "(SELECT 1 FROM t ORDER BY db.rand(), db.RAND() DESC, rand.f())",
+            "(select 1 from t order by db.rand(), db.RAND(), rand.f() asc)",
+        ),
+        ("@@`version`", "@@`version`"),
+        ("`@@a.b`", "@@a.b"),
+        ("`𐁁`", "𐁁"),
+        (
+            "CAST(1 AS CHAR CHARACTER SET `utf-8`)",
+            "convert(1, char character set utf-8)",
+        ),
+        ("CONVERT(1, CHAR `date`)", "convert(1, char date)"),
+        ("'a\u{200b}b'", r"'a\u200bb'"),
+        ("'a\u{10fffd}b'", r"'a\U0010fffdb'"),
+        ("'a\u{301}b'", "'a\u{301}b'"),
         ("f(`key`, `a b`, `a`, date)", "f(`key`, `a b`, a, `date`)"),
         ("f(-1,- -2,+3,-4.5)", "f(-1, 2, 3, -4.5)"),
         ("CAST(1 AS CHAR)", "convert(1, char)"),
@@ -1924,7 +2021,7 @@ async fn postgres_tuple_errors_name_the_physical_column_and_operator() {
         let error = compile_query(Some(query), ns(), &store, QuerySurface::Workflow)
             .await
             .unwrap_err();
-        assert!(error.is::<ScalarTuple>(), "{query}: {error}");
+        assert!(error.is::<SqlFailure>(), "{query}: {error}");
         assert_eq!(
             error.to_string(),
             format!("ERROR: operator does not exist: {comparison} record (SQLSTATE 42883)"),
@@ -2033,7 +2130,7 @@ fn deeply_nested_visibility_queries_convert_on_a_small_stack() {
                 let error = compile_query(Some(&tuple), ns(), &store, QuerySurface::Workflow)
                     .await
                     .unwrap_err();
-                assert!(error.is::<ScalarTuple>());
+                assert!(error.is::<SqlFailure>());
             })
         })
         .unwrap()

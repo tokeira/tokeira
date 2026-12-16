@@ -48,8 +48,11 @@ First show the defects, with tests that fail on the current code. Then:
   - [ ] 5.1 Replace `ProjectionWorker` with `Projector`: passes from the head, each run's newest image, and the deletion
     rule
     - _Requirements: 2.1-2.3_
-  - [ ] 5.2 Back off on a failed read, apply or delete without ending, and pace idle passes at 1 s
-    - _Requirements: 2.6, 2.7_
+  - [x] 5.2 Retain individual retry deadlines and back off the partition on log failures or overflow.
+    - DONE. Projector tests cover 257 failing runs, superseded histories, short pauses, healthy
+      neighbours, jitter, persistence limits and the one-time log and counter at the failure threshold.
+      The manual driver test checks deadlines across passes and a fresh start on reacquisition.
+    - _Requirements: 2.2, 2.6, 2.7, 2.12_
   - [x] 5.3 Apply the runs of different stripes concurrently, at most one run of a stripe at a time
     - _Requirements: 2.10_
     - DONE. A pass gives each stripe in a page a lane and runs the lanes together; each lane applies its runs one at

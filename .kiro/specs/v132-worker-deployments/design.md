@@ -1226,12 +1226,12 @@ For example, a workflow reports v1. After current is unset, an unversioned
 worker starts its next task. Describe still shows v1 as the reported version
 and shows the pending move separately.
 
-An eager task can have an exact start route. When completion establishes
-auto-upgrade behavior, the kernel releases that route so later tasks follow
-the queue. Otherwise unsetting current could leave the run on v1. A pinned
-run keeps its route. A legacy build assignment has no deployment and
-keeps its build ID
-(`service/history/worker_versioning_util.go:200-211` and
+An eager start supplies no deployment route. When a completion establishes
+auto-upgrade behavior, later tasks follow the queue even if the run held an
+exact route. For example, unsetting current lets a task reach unversioned
+workers. A pinned run keeps its route. A legacy assignment keeps its build ID
+(`service/history/api/create_workflow_util.go:105-118`,
+`service/history/worker_versioning_util.go:200-211` and
 `common/worker_versioning/worker_versioning.go:268-296 @ v1.32.0`).
 
 | Target in the kernel and start commands | Effective deployment | Describe `version_transition` |
@@ -1445,11 +1445,12 @@ version recorded in a deployment removes it from that deployment's describe.
 
 ### Property 9: Poll deployment options
 
-*For any* deployment options (mode value, name, build ID), the poll is refused with
-"Deployment name and build id must be set together." iff the mode is `VERSIONED` and
-one of the two is empty.
+*For any* deployment options that reach the options check, workflow,
+activity and Nexus polls and workflow task completion SHALL report the
+same first error in the table below. Only VERSIONED options require a
+complete, valid pair.
 
-**Validates: Requirements 8.1, 8.2**
+**Validates: Requirements 8.1, 8.2, 19.5**
 
 ### Property 10: Current and ramping version across deployments
 
@@ -1511,6 +1512,102 @@ target and release waiting activities exactly once on the matching completion.
 
 **Validates: Requirements 18.4, 18.6, 18.11**
 
+### Property 15: Completion deployment fields
+
+*For any* options mode, name, build and optional complete legacy pair, an
+accepted completion SHALL choose its name independently of its version and
+record UNSPECIFIED for explicit non-versioned options with a legacy pair.
+**Validates: Requirements 19.5, 19.6, 19.7**
+
+## Worker information on start, completion and Describe
+
+Describe reads the run's build assignment and inheritance independently of
+the deployment and the worker stamp. For example, a deployment worker on
+orders.a need not have a legacy build assignment. The engine takes these
+values before filtering legacy-only versioning information
+(`service/history/api/describeworkflow/api.go:136-141` and
+`service/history/workflow/mutable_state_impl.go:3176-3181 @ v1.32.0`).
+
+Pending activities keep the last deployment and the build assignment apart
+from the queue used for delivery. At schedule time a request to use an
+assigned workflow build selects the workflow arm. A legacy versioned poll
+can supply an independent build only for other activities. A deployment
+poll supplies a version and no legacy stamp. A start with neither preserves
+both values. An eager activity gets the workflow assignment and no deployment
+(`service/history/api/recordactivitytaskstarted/api.go:187-193,260-264`,
+`common/worker_versioning/worker_versioning.go:183-217,546-561,1185-1190`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:591-611`
+and `service/history/workflow/mutable_state_impl.go:4262-4272,4379-4382,4455-4472 @ v1.32.0`).
+The activity keeps these observations in the same fenced write as its
+start, including when a retry policy delays the start event. The response
+uses the structured and dotted versions
+and only the selected build arm. The two older message fields stay absent
+(`service/history/workflow/activity.go:100-112 @ v1.32.0`).
+
+The start translator discards eager deployment options. A workflow override
+still controls the workflow's route. The eager first task bypasses Matching
+and has no poller deployment or stamp and a routing revision of -1
+(`service/history/api/startworkflow/api.go:133-159,254-274,814-865` and
+`service/history/api/create_workflow_util.go:90-118 @ v1.32.0`).
+
+Polls and workflow task completions check the same versioning fields.
+The poll keeps the legacy flag and build length even if its route comes
+from deployment options. For example, valid options cannot hide an
+oversized capability build. The inherited workflow build alone does not
+trigger deployment lookup for queries or change sticky eligibility or
+activity backlog attribution.
+
+After authorization and the poll deadline check, workflow polls check
+identity and versioning before the queue. Activity and Nexus polls check
+the queue first. Queue and identity lengths are limited to 1,000 bytes.
+The poll queue cannot start with `/_sys/`. A sticky normal name may name
+a partition. Nexus accepts authorized heartbeats between identity and
+versioning checks. A failed poll cannot claim work. Completions check
+identity and versioning before command processing
+(`service/frontend/workflow_handler.go:1071-1105,1218-1235,1341-1369,6287-6335`,
+`common/tqid/task_queue_validator.go:87-120,136-148` and
+`service/frontend/errors.go:32 @ v1.32.0`).
+
+VERSIONED options share the workflow ID budget equally after reserving
+the version workflow prefix and delimiter. Each identifier can occupy 480
+UTF-8 bytes. The first matching row gives `INVALID_ARGUMENT`
+(`service/frontend/workflow_handler.go:1218-1235,6600-6635`,
+`service/frontend/errors.go:54-57`, `common/dynamicconfig/constants.go:494-506`
+and `common/worker_versioning/worker_versioning.go:52-61,589-639 @ v1.32.0`).
+
+| Condition | Message |
+|---|---|
+| Missing either field | Deployment name and build id must be set together. |
+| Long name | size of WorkerDeploymentName larger than the maximum allowed |
+| Dot in name | worker deployment name cannot contain '.' |
+| Colon in name | worker deployment name cannot contain ':' |
+| Reserved name prefix | `WorkerDeploymentName cannot start with '__'` |
+| Long build | size of BuildID larger than the maximum allowed |
+| Reserved build prefix | `BuildID cannot start with '__'` |
+
+A sticky worker queue without a normal name gives `NormalName must be set on
+sticky queue when UseVersioning is true or DeploymentOptions are set.` if
+the capabilities or stamp enable versioning or options are present.
+An empty build with `use_versioning` gives `WorkerVersionStamp must be present if
+UseVersioning is true.` A capability or stamp build over 255 bytes gives `Build ID
+exceeds configured limit.workerBuildIdSize, use a shorter build ID.` These
+checks run in this order before the table and return `INVALID_ARGUMENT`
+(`service/frontend/workflow_handler.go:6600-6618`,
+`service/frontend/errors.go:54-57` and
+`common/dynamicconfig/constants.go:500-506,1164-1168 @ v1.32.0`).
+
+The completion event takes a nonempty options name in every mode and falls
+back to the legacy series. VERSIONED options supply the version. Otherwise
+only a complete legacy pair supplies it. Explicit non-versioned options
+clear the behavior when a legacy deployment permits the completion, even
+if its series is empty. For example, a legacy pair alone preserves PINNED,
+while adding empty options produces UNSPECIFIED. The run takes the event's
+name even when the behavior clears its deployment version
+(`service/history/api/respondworkflowtaskcompleted/api.go:221-229`,
+`common/worker_versioning/worker_versioning.go:234-259`,
+`service/history/workflow/workflow_task_state_machine.go:812-839,1323-1338,1356-1380` and
+`service/history/historybuilder/event_factory.go:166-180 @ v1.32.0`).
+
 ## Data models
 
 | Stored data | Change | How existing blobs read | How an older release reads new blobs |
@@ -1522,6 +1619,7 @@ target and release waiting activities exactly once on the matching completion.
 | `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
 | `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2 before publication. |
 | Embedded snapshot | Version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch`. |
+| Worker information for Describe | Section 14 holds an optional inherited build and activity observations in activity ID order. Each entry names its schedule event. | Missing observations leave the corresponding response fields empty. | Older readers skip section 14 and drop it on rewrite. This section alone permits snapshot version 8. |
 | Notification revisions | Section 13 holds the last notification, decline and pending start revisions. | A missing section means zero for each revision. Sections 10 and 11 hold update callbacks and Nexus attempts respectively. | Ignores section 13 and drops it on rewrite. |
 | Workflow task start, execution start and continue-as-new close | TKH3 carries the replay revision on a task start and lineage revisions with execution versioning information. | TKHB and TKH2 supply zero. A recorded notification at zero survives replay even after a different decline at zero. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in TKH3 | TKHB and TKH2 supply no override. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
@@ -1552,7 +1650,15 @@ Reactivation adds no stored data (§ Reactivation). The provider check result is
 controller state, not run state or history, so the umbrella's rule for stored history
 does not apply to it.
 
-**Rollback.** A release without TKH3 rejects batches containing worker deployment fields with
+**Rollback.** An older node that rewrites a run without section 14 loses
+`inherited_build_id` permanently. A pending activity loses
+`last_deployment_version` and its dotted string until its next start on
+a deployment. A missing workflow build assignment can appear as an
+independent build on the next legacy versioned start. For example, an
+activity that followed the workflow may then report
+`last_independently_assigned_build_id` instead of `use_workflow_build_id`.
+
+A release without TKH3 rejects batches containing worker deployment fields with
 `BlobFormatError`, including during a rolling upgrade. This includes routine
 inline and synthetic reset starts on a pinned run when zero would notify
 the workflow of an unversioned target. Even a pin to the current build can

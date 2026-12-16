@@ -1,0 +1,5 @@
+kind: fixed
+body: Polls check queue names and identity. Polls and completions reject missing sticky normal names when required, empty builds with use_versioning and legacy builds over 255 bytes.
+time: 2026-12-16T19:30:54+00:00
+custom:
+    Slice: 330be522-a26c-440e-ad1f-19c72d5da9c5

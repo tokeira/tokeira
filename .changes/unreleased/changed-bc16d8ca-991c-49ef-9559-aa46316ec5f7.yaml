@@ -1,5 +1,5 @@
 kind: changed
-body: Workflow options updates reject partial override masks. Worker polls and completions report the v1.32.0 error for incomplete versioned deployment options.
+body: Workflow updates reject partial override masks. Polls and completions reject incomplete VERSIONED pairs, fields over 480 bytes, __ prefixes and names with dots or colons.
 time: 2026-12-14T12:21:32+00:00
 custom:
     Slice: bc16d8ca-991c-49ef-9559-aa46316ec5f7

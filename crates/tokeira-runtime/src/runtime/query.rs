@@ -182,9 +182,8 @@ where
         // Reuse Tokeira's runtime resolver so routing remains a derived effect
         // of authoritative run + deployment state rather than edge state.
         let mut routed_version = state.effective_deployment().cloned();
-        if state.versioning_info.is_some()
-            && let Some(registry) = self.deployment_registry()
-        {
+        let has_versioning = state.has_routing_versioning_info();
+        if has_versioning && let Some(registry) = self.deployment_registry() {
             let routing = registry
                 .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
                 .await?;
@@ -207,8 +206,8 @@ where
         // which the query routes. If AUTO_UPGRADE moved the target, v1.31.0
         // bypasses the old sticky queue and sends the query to the new normal
         // queue (`TestUnpinnedQuery_Sticky`, versioning_3_test.go @ v1.31.0).
-        let sticky_route_eligible = state.versioning_info.is_none()
-            || routed_version.as_ref() == state.effective_deployment();
+        let sticky_route_eligible =
+            !has_versioning || routed_version.as_ref() == state.effective_deployment();
         let sticky_affinity = state
             .sticky
             .as_ref()

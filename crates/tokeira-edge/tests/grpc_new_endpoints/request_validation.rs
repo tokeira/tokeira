@@ -2020,13 +2020,7 @@ const RUNNING: i32 = enums::WorkflowExecutionStatus::Running as i32;
 async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
     type Start = workflowservice::StartWorkflowExecutionRequest;
     type Apply = fn(&mut Start);
-    let fields: [(&str, Apply); 3] = [
-        ("eager_worker_deployment_options", |start| {
-            start.eager_worker_deployment_options = Some(deployment::WorkerDeploymentOptions {
-                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-                ..Default::default()
-            });
-        }),
+    let fields: [(&str, Apply); 2] = [
         ("continued_failure", |start| {
             start.continued_failure = Some(Failure::default());
         }),
@@ -3488,6 +3482,108 @@ async fn child_test_history(grpc: &WorkflowServiceGrpc, id: &str) -> Vec<History
     .events
 }
 
+#[tokio::test]
+#[allow(deprecated)] // The legacy pair remains a wire fallback even when options are present.
+async fn eager_start_and_completion_record_distinct_worker_fields() {
+    let store = Arc::new(InMemoryStore::default());
+    let grpc = build_grpc(store.clone()).await;
+    for (id, legacy) in [("with-legacy", true), ("without-legacy", false)] {
+        let mut start = start_request(id);
+        start.request_eager_execution = true;
+        start.eager_worker_deployment_options = Some(worker_deployment_options(
+            "ignored",
+            if legacy { "build" } else { "" },
+        ));
+        let response = grpc
+            .start_workflow_execution(Request::new(start))
+            .await
+            .unwrap()
+            .into_inner();
+        let task = response.eager_workflow_task.unwrap();
+        let key = store
+            .resolve_execution(&ExecutionRef {
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+                workflow_id: WorkflowId(id.into()),
+                run_id: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let LoadedRun::Existing(state) = store.load_run(key).await.unwrap() else {
+            panic!("missing run")
+        };
+        assert!(state.deployment.is_none() && state.build_id.is_none());
+        assert!(
+            state
+                .pending_workflow_task
+                .unwrap()
+                .target_deployment_version
+                .is_none()
+        );
+        let mut reply = RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: task.task_token,
+            deployment_options: Some(worker_deployment_options("__bad.name", "b")),
+            ..Default::default()
+        };
+        let error = grpc
+            .respond_workflow_task_completed(Request::new(reply.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(error), "worker deployment name cannot contain '.'");
+        reply.deployment_options = Some(deployment::WorkerDeploymentOptions {
+            deployment_name: "blue".into(),
+            worker_versioning_mode: enums::WorkerVersioningMode::Unversioned as i32,
+            build_id: "ignored".into(),
+        });
+        if legacy {
+            reply.deployment = Some(deployment::Deployment {
+                series_name: "red".into(),
+                build_id: "a".into(),
+            });
+            reply.versioning_behavior = enums::VersioningBehavior::Pinned as i32;
+        }
+        grpc.respond_workflow_task_completed(Request::new(reply))
+            .await
+            .unwrap();
+        let history = child_test_history(&grpc, id).await;
+        let completed = history
+            .iter()
+            .find_map(|event| match event.attributes.as_ref()? {
+                Attributes::WorkflowTaskCompletedEventAttributes(attrs) => Some(attrs),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(completed.worker_deployment_name, "blue");
+        assert_eq!(
+            completed.deployment_version,
+            legacy.then(|| deployment_version("red", "a"))
+        );
+        assert_eq!(
+            completed.versioning_behavior,
+            enums::VersioningBehavior::Unspecified as i32
+        );
+        let info = grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    execution: Some(WorkflowExecution {
+                        workflow_id: id.into(),
+                        run_id: response.run_id,
+                    }),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .workflow_execution_info
+            .unwrap();
+        assert_eq!(info.worker_deployment_name, "blue");
+        assert!(info.assigned_build_id.is_empty() && info.inherited_build_id.is_empty());
+        assert!(info.versioning_info.is_none());
+    }
+}
+
 fn child_command(attrs: StartChildWorkflowExecutionCommandAttributes) -> Command {
     Command {
         command_type: enums::CommandType::StartChildWorkflowExecution as i32,
@@ -4223,6 +4319,7 @@ async fn pending_activity_follows_an_options_update() {
     redirect_waiting_activity(false).await;
 }
 
+#[allow(deprecated)] // Describe also exposes the dotted version and two older message fields.
 async fn redirect_waiting_activity(on_completion: bool) {
     let (grpc, store) = deployment_queues().await;
     let initial = if on_completion { "b2" } else { "b1" };
@@ -4279,6 +4376,25 @@ async fn redirect_waiting_activity(on_completion: bool) {
         complete_on(&grpc, current.task_token, "b2", vec![], false).await;
     }
     let task = poll_current_activity(&grpc).await;
+    let described = grpc
+        .describe_workflow_execution(Request::new(
+            workflowservice::DescribeWorkflowExecutionRequest {
+                namespace: "default".into(),
+                execution: task.workflow_execution.clone(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let pending = &described.pending_activities[0];
+    assert_eq!(
+        pending.last_deployment_version,
+        Some(deployment_version("d", "b2"))
+    );
+    assert_eq!(pending.last_worker_deployment_version, "d.b2");
+    assert!(pending.last_deployment.is_none());
+    assert!(pending.last_worker_version_stamp.is_none());
+    assert!(pending.assigned_build_id.is_none());
     assert_eq!(
         task.workflow_execution.unwrap().run_id,
         after.run_id.0.to_string()

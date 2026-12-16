@@ -635,6 +635,7 @@ impl BasicKernel {
             buffered_events: Vec::new(),
             auto_reset_points: Vec::new(),
         };
+        state.record_inherited_build(*continued_execution_run_id);
         // Rebuild the start request id → WorkflowExecutionStarted mapping on cold
         // replay (the hot-state path records it in `apply_start`); kept in sync so
         // a reconstructed run reports the same request_id_infos.
@@ -703,7 +704,7 @@ impl BasicKernel {
             initial_worker_deployment_name_from_info(initial_versioning_info.as_ref());
         let mut completion_callbacks = req.completion_callbacks.clone();
         stamp_callback_registration_times(&mut completion_callbacks, req.now);
-        let initial = WorkflowState {
+        let mut initial = WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
@@ -782,6 +783,7 @@ impl BasicKernel {
             auto_reset_points: Vec::new(),
         };
 
+        initial.record_inherited_build(req.continued_execution_run_id);
         let mut builder = TransitionBuilder::new(initial, req.now, req.request.principal.clone());
         // Transfer confirms Started in the parent before creating the child's
         // first task (processStartChildExecution,
@@ -899,7 +901,7 @@ impl BasicKernel {
         let initial_versioning_info = initial_versioning_info(req.versioning_override.clone());
         let initial_worker_deployment_name =
             initial_worker_deployment_name(req.versioning_override.as_ref());
-        let initial = WorkflowState {
+        let mut initial = WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
@@ -975,6 +977,7 @@ impl BasicKernel {
             auto_reset_points: Vec::new(),
         };
 
+        initial.record_inherited_build(req.continued_execution_run_id);
         let mut builder = TransitionBuilder::new(initial, req.now, req.request.principal.clone());
         builder.request_dedupe_ops.push(RequestDedupeOp {
             request_id: req.request.request_id.clone(),
@@ -2678,6 +2681,8 @@ impl BasicKernel {
                         .worker_identity
                         .unwrap_or_else(|| WorkerIdentity(String::new())),
                     principal: req.request.principal.clone(),
+                    deployment: None,
+                    legacy_build: None,
                     mode: ActivityStartMode::CompletedById,
                     now: req.now,
                 },
@@ -5027,6 +5032,7 @@ impl BasicKernel {
                         activity_reset: false,
                         reset_heartbeats: false,
                         started_identity: None,
+                        worker_versioning: Default::default(),
                         retry_last_worker_identity: None,
                         activity_id: activity_id.clone(),
                         activity_type: activity_type.clone(),
@@ -6151,7 +6157,7 @@ fn apply_workflow_command(
             input,
             header,
             request_eager_execution: _,
-            use_workflow_build_id: _,
+            use_workflow_build_id,
             retry_policy,
             deployment,
             build_id,
@@ -6223,6 +6229,10 @@ fn apply_workflow_command(
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
+                worker_versioning: crate::state::ActivityVersioning::scheduled(
+                    use_workflow_build_id,
+                    &builder.state,
+                ),
                 retry_last_worker_identity: None,
                 activity_id: activity_id.clone(),
                 activity_type,
@@ -9584,6 +9594,9 @@ impl TransitionBuilder {
         // source (workflow/activity.go:159 @ v1.31.0). Stored verbatim, even
         // when empty.
         started.started_identity = Some(req.identity);
+        started
+            .worker_versioning
+            .started(req.deployment, req.legacy_build);
         let snapshot = started.clone();
         self.activity_ops.push(ActivityOp::Upsert(snapshot));
 
@@ -9642,6 +9655,10 @@ impl TransitionBuilder {
             request_id: Some(request_id),
             identity: identity.clone(),
             principal: None,
+            deployment: None,
+            // Eager delivery passes only the workflow build as a stamp, even
+            // on a named deployment (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:591-611 @ v1.32.0).
+            legacy_build: self.state.assigned_build_id().cloned(),
             mode: ActivityStartMode::Poll,
             now: self.now,
         })?;

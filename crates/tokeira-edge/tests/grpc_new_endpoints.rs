@@ -124,9 +124,15 @@ impl StoreExecutionResolver {
     ) -> Result<Option<WorkflowExecutionDescription>> {
         match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => {
+                let assigned_build_id = state.assigned_build_id().cloned();
                 let pending_nexus_operations =
                     tokeira_edge::translate::describe_pending_nexus_operations(&state);
                 Ok(Some(WorkflowExecutionDescription {
+                    assigned_build_id,
+                    inherited_build_id: state
+                        .versioning_info
+                        .as_ref()
+                        .and_then(|info| info.inherited_build_id.clone()),
                     namespace: "default".to_string(),
                     workflow_id: state.workflow_id.0,
                     run_key: state.run_key,
@@ -163,6 +169,7 @@ impl StoreExecutionResolver {
                         .values()
                         .map(
                             |activity| tokeira_edge::translate::PendingActivityDescription {
+                                worker_versioning: activity.worker_versioning.clone(),
                                 current_attempt_scheduled_at: activity.current_attempt_scheduled_at,
                                 last_attempt_complete_time: activity.last_attempt_complete_time,
                                 activity_id: activity.activity_id.clone(),
@@ -249,7 +256,10 @@ impl StoreExecutionResolver {
                         .map(|timeout| state.started_at + timeout),
                     cancel_requested: state.cancel_requested,
                     original_start_time: state.first_run_started_at.unwrap_or(state.started_at),
-                    versioning_info: state.versioning_info.clone(),
+                    versioning_info: state
+                        .versioning_info
+                        .clone()
+                        .filter(|info| info.has_execution_versioning_info()),
                     worker_deployment_name: state.worker_deployment_name.clone(),
                     priority: state.priority.as_ref().map(|priority| {
                         tokeira_edge::translate::Priority {
@@ -1147,11 +1157,6 @@ async fn worker_deployment_routing_cycle_projects_describe_versioning_info() {
                     name: "queue-routing".to_string(),
                     ..Default::default()
                 }),
-                request_eager_execution: true,
-                eager_worker_deployment_options: Some(worker_deployment_options(
-                    "deployment-routing",
-                    "build-a",
-                )),
                 request_id: "start-request".to_string(),
                 ..Default::default()
             },
@@ -1303,7 +1308,7 @@ async fn check_unversioned_transition(eager: bool) {
         name: "queue-routing".into(),
         ..Default::default()
     };
-    let run_id = grpc
+    let start = grpc
         .start_workflow_execution(Request::new(
             workflowservice::StartWorkflowExecutionRequest {
                 namespace: "default".into(),
@@ -1321,8 +1326,8 @@ async fn check_unversioned_transition(eager: bool) {
         ))
         .await
         .unwrap()
-        .into_inner()
-        .run_id;
+        .into_inner();
+    let run_id = start.run_id;
     let poll = async |options: Option<WorkerDeploymentOptions>| {
         let task = grpc
             .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
@@ -1345,7 +1350,14 @@ async fn check_unversioned_transition(eager: bool) {
     };
     let options = worker_deployment_options("deployment-routing", "build-a");
     grpc.respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
-        task_token: poll(Some(options.clone())).await,
+        task_token: if eager {
+            start
+                .eager_workflow_task
+                .expect("first task returned inline")
+                .task_token
+        } else {
+            poll(Some(options.clone())).await
+        },
         identity: "worker-a".into(),
         versioning_behavior: enums::VersioningBehavior::AutoUpgrade as i32,
         deployment_options: Some(options),

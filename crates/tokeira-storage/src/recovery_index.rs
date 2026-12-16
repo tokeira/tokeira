@@ -428,6 +428,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: activity_id.to_owned(),
             activity_type: "activity-type".to_owned(),

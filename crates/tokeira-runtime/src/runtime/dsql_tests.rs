@@ -753,6 +753,7 @@ fn acquisition_activity(
         started_event_id: None,
         last_failure: None,
         started_identity: None,
+        worker_versioning: Default::default(),
         retry_last_worker_identity: None,
         heartbeat_details: None,
         cancel_requested: false,

@@ -1982,6 +1982,11 @@ pub struct ActivityStartRequest {
     pub identity: WorkerIdentity,
     /// Authenticated caller an appended event is attributed to.
     pub principal: Option<EventPrincipal>,
+    /// Worker that actually took the offer. A deployment supplies no legacy
+    /// build assignment (common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
+    pub deployment: Option<WorkerDeploymentVersionRef>,
+    /// A versioned legacy worker's build, absent on synthetic by-ID starts.
+    pub legacy_build: Option<BuildId>,
     /// Which path recorded the start.
     pub mode: ActivityStartMode,
     /// Wall-clock time the start was recorded.

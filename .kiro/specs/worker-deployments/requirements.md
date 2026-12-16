@@ -28,8 +28,8 @@ This spec is also the **owner of worker deployment/versioning routing applicatio
 Three sibling specs persist and thread versioning fields but explicitly defer the
 *application* of those fields to dispatch routing to this spec:
 
-- `api-conformance-start-fields` defers `versioning_override` and
-  `eager_worker_deployment_options` routing application.
+- `api-conformance-start-fields` defers `versioning_override` routing.
+  The start ignores `eager_worker_deployment_options`.
 - `api-conformance-wft-completion` defers `deployment_options` / `versioning_behavior`
   dispatch routing application (it only persists/threads them onto history).
 - `api-conformance-workflow-describe` defers populating the
@@ -199,9 +199,8 @@ vendored API `v1.62.11`.
   The runtime owns one shared `DeploymentRegistry` instance used by adapters, caches,
   poll admission, and dispatch publication.
 - **Sibling specs that defer to this one:**
-  - `api-conformance-start-fields/requirements.md` — `versioning_override` "persist
-    routing override and apply to WFT dispatch" and `eager_worker_deployment_options`
-    "Owned by `worker-deployments`".
+  - `api-conformance-start-fields/requirements.md` delegates workflow task
+    routing by `versioning_override` to this spec.
   - `api-conformance-wft-completion/requirements.md` — `deployment_options` /
     `versioning_behavior` "routing application owned by `worker-deployments`".
   - `api-conformance-workflow-describe/requirements.md` — `versioning_info`,
@@ -432,10 +431,10 @@ registry. The request fields are therefore not translated.
 |---|---|---|
 | `RespondWorkflowTaskCompleted.deployment_options` / `versioning_behavior` (persisted by `api-conformance-wft-completion`) | Apply persisted behavior + worker deployment to subsequent workflow-task routing; update the run's effective `deployment_version` and `behavior` after the task completes on the transition target | Workflow-task dispatch routing; `WorkflowExecutionVersioningInfo` |
 | `StartWorkflowExecution.versioning_override` (persisted by `api-conformance-start-fields`) | Apply the execution-scoped override (PINNED pins to a Version; AUTO_UPGRADE follows Current) to first-WFT and subsequent routing; precedence over SDK-sent behavior | Dispatch routing; `versioning_info.versioning_override` |
-| `StartWorkflowExecution.eager_worker_deployment_options` (owned here) | When `request_eager_execution=true`, route the eager task per deployment options; otherwise no-op | Eager dispatch routing |
+| `StartWorkflowExecution.eager_worker_deployment_options` (owned here) | Ignore on ordinary and eager starts | No validation, persistence or routing effect |
 | `WorkflowExecutionInfo.versioning_info` (deferred by `api-conformance-workflow-describe`) | Populate from this spec's durable per-run versioning state (behavior, effective `deployment_version`, override, `version_transition`, `revision_number`) | Describe projection |
-| `WorkflowExecutionInfo.worker_deployment_name` | Populate from the deployment that completed the most recent workflow task | Describe projection |
-| `WorkflowExecutionInfo.assigned_build_id` / `inherited_build_id` / `most_recent_worker_version_stamp` (deprecated) | Leave default; superseded by v2 deployment-based fields per v1.31.0 | Describe projection (left default) |
+| `WorkflowExecutionInfo.worker_deployment_name` | Use the last completion’s options name or its legacy series name | Describe projection |
+| `WorkflowExecutionInfo.assigned_build_id` / `inherited_build_id` / `most_recent_worker_version_stamp` (deprecated) | Report the run’s assignment, inherited build and most recent stamp independently | Describe projection |
 
 ### Continue-as-New and target-notification history fields
 
@@ -832,9 +831,11 @@ their version and AutoUpgrade workflows follow the Current Version.
    v1.31.0`) does not touch it.) This is distinct from the registry-level
    `RoutingConfig.revision_number`, which is incremented on every set-current /
    set-ramping mutation (Requirements 3.1, 4.1).
-7. WHERE `StartWorkflowExecution.eager_worker_deployment_options` is present AND
-   `request_eager_execution` is true, THE runtime SHALL route the eager workflow task per
-   those deployment options; otherwise THE field SHALL have no routing effect.
+7. WHEN a start includes `eager_worker_deployment_options`, THE service SHALL
+   ignore them even if the first task runs eagerly. For example, a missing
+   build neither prevents the start nor changes the workflow override
+   (`service/history/api/startworkflow/api.go:133-159` and
+   `service/history/api/create_workflow_util.go:90-118 @ v1.32.0`).
 8. WHERE a deployment has no Current Version, THE runtime SHALL route AUTO_UPGRADE and
    unversioned traffic (after any ramp) to unversioned workers.
 9. WHEN a workflow starts with a concrete PINNED override, THE kernel SHALL author the
@@ -867,15 +868,16 @@ fields populated from durable state, so that I can see how a workflow is version
    `WorkflowExecutionInfo.versioning_info` (`behavior`, `deployment_version`,
    `versioning_override`, `version_transition`, `revision_number`,
    `continue_as_new_initial_versioning_behavior`) from that state.
-2. WHEN the most recent workflow task was completed by a versioned worker, THE Edge SHALL
-   populate `WorkflowExecutionInfo.worker_deployment_name` from the completing
-   deployment.
-3. THE Edge SHALL leave the deprecated `assigned_build_id`, `inherited_build_id`, and
-   `most_recent_worker_version_stamp` fields default, as they are superseded by the v2
-   deployment-based fields in Temporal v1.31.0.
-4. WHERE a workflow execution has no versioning state, THE Edge SHALL leave
-   `versioning_info` and `worker_deployment_name` default and SHALL NOT fabricate
-   placeholder values.
+2. WHEN the last workflow task completion names a deployment in its options,
+   THE Edge SHALL report that name in `worker_deployment_name` in any mode.
+   Otherwise THE Edge SHALL report the legacy series name, if present
+   (`service/history/workflow/workflow_task_state_machine.go:812-839 @ v1.32.0`).
+3. WHEN a run has an assigned build, inherited build or recent worker stamp,
+   THE Edge SHALL report each independently. A deployment by itself supplies
+   none of these fields
+   (`service/history/api/describeworkflow/api.go:136-141 @ v1.32.0`).
+4. WHERE a run has no execution versioning information, THE Edge SHALL
+   leave `versioning_info` absent. A deployment name alone does not set it.
 5. THE versioning-field projection SHALL be derived from the same run snapshot used by
    the rest of the `DescribeWorkflowExecution` response, consistent with the
    `api-conformance-workflow-describe` single-snapshot contract.

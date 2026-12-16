@@ -753,6 +753,7 @@ fn make_paused_state_with_activity(id: &str) -> WorkflowState {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: id.into(),
             activity_type: "activity-type".into(),
@@ -794,6 +795,7 @@ fn make_open_state_with_activity(id: &str) -> WorkflowState {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: id.into(),
             activity_type: "activity-type".into(),
@@ -1131,6 +1133,27 @@ fn start_from_absent() {
     assert_eq!(transition.request_dedupe_ops.len(), 1);
     assert_eq!(transition.dispatch_ops.len(), 1);
     assert!(transition.next_state.pending_workflow_task.is_some());
+}
+
+#[test]
+fn a_successor_preserves_its_inherited_legacy_build_on_start_and_replay() {
+    let mut req = make_start_request();
+    req.continued_execution_run_id = Some(RunId::new());
+    req.deployment = None;
+    req.build_id = Some(tokeira_types::BuildId("inherited".into()));
+    let context = replay_context_from_start(&req);
+    let transition = kernel()
+        .apply(LoadedRun::Absent, Command::Start(req))
+        .unwrap();
+    let replayed = kernel()
+        .replay_history_prefix(context, &transition.history_events)
+        .unwrap();
+    for state in [&transition.next_state, &replayed] {
+        let info = state.versioning_info.as_ref().unwrap();
+        assert!(!info.has_execution_versioning_info());
+        assert_eq!(info.inherited_build_id.as_ref(), state.assigned_build_id());
+        assert_eq!(info.inherited_build_id.as_ref().unwrap().0, "inherited");
+    }
 }
 
 #[test]
@@ -1905,6 +1928,7 @@ fn terminate_with_activities_and_timers() {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -2235,6 +2259,7 @@ fn reset_deletes_timers_and_keeps_activities() {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -2407,6 +2432,7 @@ fn pause_workflow_happy_path() {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -2535,6 +2561,7 @@ fn unpause_workflow_happy_path() {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -4199,6 +4226,7 @@ fn workflow_execution_timed_out_with_entities() {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -5263,6 +5291,7 @@ fn reject_duplicate_activity_id() {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "dup".into(),
             activity_type: "activity-type".into(),
@@ -6794,6 +6823,7 @@ fn with_pending_activity_started_wft() -> WorkflowState {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".into(),
             activity_type: "activity-type".into(),

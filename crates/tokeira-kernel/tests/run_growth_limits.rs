@@ -257,6 +257,8 @@ fn start_activity(state: WorkflowState, index: usize) -> Transition {
                 activity_id: format!("activity-{index}"),
                 identity: WorkerIdentity("worker".into()),
                 principal: None,
+                deployment: None,
+                legacy_build: None,
                 mode: ActivityStartMode::Poll,
                 now: now(),
             },

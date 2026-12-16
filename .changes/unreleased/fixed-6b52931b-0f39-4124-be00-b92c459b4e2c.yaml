@@ -1,0 +1,5 @@
+kind: fixed
+body: StartWorkflowExecution ignores eager worker deployment options for validation and routing, including when the first task starts inline.
+time: 2026-12-16T18:34:00+00:00
+custom:
+    Slice: 6b52931b-0f39-4124-be00-b92c459b4e2c

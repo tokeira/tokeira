@@ -521,7 +521,7 @@ proptest! {
                 deployment: None, build_id: None, retired_input: Default::default(), retired_header: Default::default(),
                 attempt: 1, retry_policy: None, schedule_to_close_timeout: None, schedule_to_start_timeout: None,
                 start_to_close_timeout: None, heartbeat_timeout: None, scheduled_at: clock.now(), current_attempt_scheduled_at: Some(clock.now()),
-                started_at: None, started_event_id: None, last_failure: None, started_identity: None, retry_last_worker_identity: None,
+                started_at: None, started_event_id: None, last_failure: None, started_identity: None, retry_last_worker_identity: None, worker_versioning: Default::default(),
                 heartbeat_details: None, cancel_requested: false, pause_info: None, stamp: 0, pause_request_id: String::new(), activity_reset: false,
                 reset_heartbeats: false, priority: None, last_attempt_complete_time: None, last_heartbeat_at: None,
             });

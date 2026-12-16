@@ -48,8 +48,8 @@ pub struct PollNexusTaskQueueRequest {
     pub worker_instance_key: String,
     /// True only for explicit `WorkerDeploymentOptions` in VERSIONED mode.
     pub scoped_versioned: bool,
-    /// Whether modern or enabled deprecated versioning metadata was present.
-    pub versioning_metadata_present: bool,
+    /// Retained until the poll target has been authorized.
+    pub versioning: super::WorkerVersioningMetadata,
     /// Exact Worker Deployment Version selected by a VERSIONED poll.
     pub deployment: Option<WorkerDeploymentVersionRef>,
     /// Worker observations piggybacked by the SDK on this long poll.
@@ -128,11 +128,10 @@ pub fn poll_request_to_edge(
     });
     let scoped_versioned = versioned_options.is_some();
     #[allow(deprecated)]
-    let versioning_metadata_present = req.deployment_options.is_some()
-        || req
-            .worker_version_capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.use_versioning);
+    let versioning = crate::grpc::translate::poll_versioning_metadata(
+        req.deployment_options.is_some(),
+        req.worker_version_capabilities.as_ref(),
+    );
     #[allow(deprecated)]
     let deployment = versioned_options
         .map(|options| WorkerDeploymentVersionRef {
@@ -161,7 +160,7 @@ pub fn poll_request_to_edge(
         is_sticky,
         worker_instance_key: req.worker_instance_key,
         scoped_versioned,
-        versioning_metadata_present,
+        versioning,
         deployment,
         worker_heartbeats: req.worker_heartbeat,
         caller_deadline: None,

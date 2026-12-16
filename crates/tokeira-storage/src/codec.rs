@@ -71,6 +71,9 @@
 //! Section 13 ([`TARGET_REVISIONS_SECTION`]) keeps a notification and a decline
 //! ordered across restarts, along with the operand needed if a pending
 //! start materializes later. A missing section means three zeros.
+//! Section 14 ([`WORKER_OBSERVATIONS_SECTION`]) holds the inherited build
+//! and a sorted list of pending activity workers. Missing observations leave
+//! Describe fields empty. They never feed a routing decision.
 //! Section [`ACTIVITY_HEARTBEAT_SECTION`] holds each activity's last heartbeat time, and
 //! section [`SIGNAL_COUNT_SECTION`] the run's signal count (signal-update-limits,
 //! criterion 2.8). A reader without the count treats the run as having recorded no
@@ -207,6 +210,10 @@ pub const UNVERSIONED_TRANSITION_SECTION: u32 = 12;
 /// pending start, in that order. Older writers may discard all three on
 /// rewrite. The dispatch revision is stored independently.
 pub const TARGET_REVISIONS_SECTION: u32 = 13;
+
+/// Optional inherited build and pending activity observations for Describe.
+/// A reader unaware of the section can drop it without changing delivery.
+pub const WORKER_OBSERVATIONS_SECTION: u32 = 14;
 
 pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
     state
@@ -722,6 +729,24 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&revisions)?,
         });
     }
+    let inherited = state
+        .versioning_info
+        .as_ref()
+        .and_then(|info| info.inherited_build_id.as_ref());
+    // An activity ID can be reused. Tie each observation to its schedule so
+    // restoration cannot attach a former worker to the new activity.
+    let workers: Vec<_> = state
+        .activities
+        .iter()
+        .filter(|(_, activity)| activity.worker_versioning != Default::default())
+        .map(|(id, activity)| (id, activity.schedule_event_id, &activity.worker_versioning))
+        .collect();
+    if inherited.is_some() || !workers.is_empty() {
+        sections.push(ExtensionSection {
+            tag: WORKER_OBSERVATIONS_SECTION,
+            payload: postcard::to_allocvec(&(inherited, workers))?,
+        });
+    }
     encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
 }
 
@@ -892,6 +917,32 @@ pub(crate) fn apply_state_extension(
                         .filter(|task| task.started_event_id.is_some())
                         .ok_or("target revision without a started task")?;
                     task.target_revision_number = pending;
+                }
+            }
+            WORKER_OBSERVATIONS_SECTION => {
+                let (inherited, workers) = decode_exact::<(
+                    Option<tokeira_types::BuildId>,
+                    Vec<(String, i64, tokeira_kernel::state::ActivityVersioning)>,
+                )>(&section.payload)
+                .ok_or("undecodable worker observations")?;
+                if let Some(build) = inherited {
+                    let info = state
+                        .versioning_info
+                        .as_mut()
+                        .filter(|_| !build.0.is_empty())
+                        .ok_or("invalid inherited build")?;
+                    info.inherited_build_id = Some(build);
+                }
+                if !workers.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    return Err("activity workers out of order or listed twice");
+                }
+                for (id, schedule, versioning) in workers {
+                    state
+                        .activities
+                        .get_mut(&id)
+                        .filter(|activity| activity.schedule_event_id == schedule)
+                        .ok_or("activity worker without its pending schedule")?
+                        .worker_versioning = versioning;
                 }
             }
             // A later release's section: its data is safe to drop by rule.
@@ -1957,6 +2008,64 @@ mod tests {
     }
 
     #[test]
+    fn worker_observations_have_stable_bytes_for_both_build_assignments() {
+        let mut state = layout_state();
+        state.versioning_info = Some(WorkflowVersioningInfo::default());
+        let mut independent = activity("a");
+        independent.schedule_event_id = 5;
+        let mut linked = activity("b");
+        linked.schedule_event_id = 6;
+        state.activities.insert("b".into(), linked);
+        state.activities.insert("a".into(), independent);
+        let mut restored = state.clone();
+        state.versioning_info.as_mut().unwrap().inherited_build_id = Some(BuildId("parent".into()));
+        let worker = &mut state.activities.get_mut("a").unwrap().worker_versioning;
+        worker.last_deployment = Some(version("v1"));
+        worker.assignment = Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
+            BuildId("other".into()),
+        ));
+        state
+            .activities
+            .get_mut("b")
+            .unwrap()
+            .worker_versioning
+            .assignment = Some(tokeira_kernel::state::ActivityBuildAssignment::Workflow);
+
+        // Freeze both enum discriminants as well as the order of the fields
+        // and the schedule IDs. A round trip alone permits a coordinated reorder.
+        let frozen = unhex(concat!(
+            "d8aeada205010e200106706172656e7402",
+            "01610a0101640276310101056f74686572",
+            "01620c000100",
+        ));
+        assert_eq!(encode_state_extension(&state).unwrap(), frozen);
+        apply_state_extension(&mut restored, &frozen).unwrap();
+        assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn worker_observations_round_trip_without_changing_positional_state() {
+        let mut state = layout_state();
+        state.activities.insert("a".into(), activity("a"));
+        state.versioning_info = Some(WorkflowVersioningInfo::default());
+        let old = state.clone();
+        state.versioning_info.as_mut().unwrap().inherited_build_id = Some(BuildId("parent".into()));
+        let worker = &mut state.activities.get_mut("a").unwrap().worker_versioning;
+        worker.last_deployment = Some(version("v1"));
+        worker.assignment = Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
+            BuildId("other".into()),
+        ));
+        assert_eq!(encode(&state).unwrap(), encode(&old).unwrap());
+        let bytes = encode_workflow_state(&state).unwrap();
+        assert_eq!(decode_workflow_state(state.run_key, &bytes).unwrap(), state);
+        let mut reused = old;
+        reused.activities.get_mut("a").unwrap().schedule_event_id += 1;
+        assert!(
+            apply_state_extension(&mut reused, &encode_state_extension(&state).unwrap()).is_err()
+        );
+    }
+
+    #[test]
     fn target_revisions_preserve_the_positional_state() {
         let mut state = layout_state();
         state.versioning_info = Some(tokeira_kernel::WorkflowVersioningInfo {
@@ -2427,6 +2536,7 @@ mod tests {
             started_event_id: Some(7),
             last_failure: Some(payload("failure")),
             started_identity: Some(WorkerIdentity("worker-a".to_owned())),
+            worker_versioning: Default::default(),
             retry_last_worker_identity: Some(WorkerIdentity("worker-b".to_owned())),
             heartbeat_details: Some(Payloads(vec![payload("progress")])),
             cancel_requested: true,
@@ -3670,7 +3780,7 @@ mod tests {
             state in arb_state(),
             // Zero is also unknown. Only the contiguous assigned tags have payload rules.
             unknown in proptest::collection::btree_map(
-                prop_oneof![Just(0u32), (TARGET_REVISIONS_SECTION + 1)..64],
+                prop_oneof![Just(0u32), (WORKER_OBSERVATIONS_SECTION + 1)..64],
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

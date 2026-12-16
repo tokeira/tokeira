@@ -1653,6 +1653,8 @@ where
                         activity_id: activity_id.to_string(),
                         identity: identity.clone(),
                         principal: request.principal.clone(),
+                        deployment: None,
+                        legacy_build: None,
                         mode: ActivityStartMode::CompletedById,
                         now: self.clock.now(),
                     },
@@ -2251,6 +2253,16 @@ where
                         activity_id: task.activity_id.clone(),
                         identity: worker_identity.clone(),
                         principal: None,
+                        // The offer identifies the poller that took this attempt.
+                        // A fresh registry lookup can already point elsewhere
+                        // (service/history/api/recordactivitytaskstarted/api.go:187-193,260-264
+                        // and common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
+                        deployment: poller_deployment_version(&task.queue),
+                        legacy_build: task
+                            .queue
+                            .build_id
+                            .clone()
+                            .filter(|_| task.queue.deployment.is_none()),
                         mode: ActivityStartMode::Poll,
                         now,
                     },
@@ -3533,6 +3545,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".to_string(),
             activity_type: "activity-type".to_string(),
@@ -3654,6 +3667,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".to_string(),
             activity_type: "activity-type".to_string(),
@@ -3743,6 +3757,35 @@ mod tests {
             .await
             .expect("publish scheduled activity");
         (state, queue, task)
+    }
+
+    #[tokio::test]
+    async fn a_legacy_activity_poll_records_an_independent_build() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (_, _, mut task) = seed_scheduled_activity(&runtime, &repo).await;
+        task.queue.build_id = Some(RuntimeBuildId("independent".into()));
+        runtime
+            .start_activity_task(
+                &task,
+                Uuid::new_v4(),
+                tokio::time::Instant::now(),
+                &WorkerIdentity("worker".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let LoadedRun::Existing(run) = repo.load_run(task.run_key).await.unwrap() else {
+            panic!("missing run");
+        };
+        let worker = &run.activities[&task.activity_id].worker_versioning;
+        assert_eq!(
+            worker.assignment,
+            Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
+                RuntimeBuildId("independent".into())
+            ))
+        );
+        assert!(worker.last_deployment.is_none());
     }
 
     #[tokio::test]
@@ -3998,6 +4041,12 @@ mod tests {
                 .as_ref()
         );
         assert_eq!(after.pending_workflow_task.is_some(), serves_workflow_queue);
+        let worker = &after.activities[&task.activity_id].worker_versioning;
+        assert_eq!(
+            worker.last_deployment,
+            (!serves_workflow_queue).then(|| version_ref("deployment", "current"))
+        );
+        assert!(worker.assignment.is_none());
         assert_eq!(
             after.activities[&task.activity_id]
                 .started_event_id
@@ -5482,6 +5531,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".into(),
             activity_type: "activity-type".into(),

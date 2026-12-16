@@ -808,7 +808,6 @@ fn start_dto() -> tokeira_edge::translate::StartWorkflowExecutionRequest {
         completion_callback_limit: usize::MAX,
         user_metadata: None,
         links: Vec::new(),
-        eager_worker_deployment_options: None,
         workflow_execution_timeout: None,
         workflow_run_timeout: None,
         workflow_task_timeout: None,

@@ -59,23 +59,6 @@ pub(crate) fn start_request_with_identities(
     let workflow_id = WorkflowId(req.workflow_id);
     let task_queue = TaskQueueName(req.task_queue);
     let (deployment, build_id) = start_versioning(req.versioning_override.as_ref());
-    // `eager_worker_deployment_options` is an eager-delivery hint, not a
-    // general start-routing override. Temporal only applies it when the client
-    // actually asks for eager execution (`StartWorkflowExecutionRequest` field
-    // 28 @ Temporal API v1.62.11).
-    let (deployment, build_id) = if req.request_eager_execution {
-        req.eager_worker_deployment_options
-            .as_ref()
-            .map(|version| {
-                (
-                    Some(DeploymentId(version.deployment_name.clone())),
-                    Some(BuildId(version.build_id.clone())),
-                )
-            })
-            .unwrap_or((deployment, build_id))
-    } else {
-        (deployment, build_id)
-    };
     let run_key = req
         .run_key
         .unwrap_or_else(|| RunKey::derive(namespace_id, &workflow_id, run_id));
@@ -773,7 +756,6 @@ mod tests {
             completion_callback_limit: usize::MAX,
             user_metadata: None,
             links: Vec::new(),
-            eager_worker_deployment_options: None,
             workflow_execution_timeout: None,
             workflow_run_timeout: None,
             workflow_task_timeout: None,
@@ -1181,31 +1163,17 @@ mod tests {
     }
 
     #[test]
-    fn start_request_applies_eager_deployment_options_only_for_eager_execution() {
+    fn eager_start_uses_only_the_workflow_override_for_routing() {
         let mut dto = start_dto();
-        dto.eager_worker_deployment_options = Some(WorkerDeploymentVersionRef {
-            deployment_name: "eager-deployment".to_string(),
-            build_id: "eager-build".to_string(),
-        });
-
-        let non_eager = start_request(
-            dto.clone(),
-            &edge_context("req"),
-            time::OffsetDateTime::now_utc(),
-        )
-        .unwrap();
-        assert_eq!(non_eager.deployment, None);
-        assert_eq!(non_eager.build_id, None);
-        assert!(!non_eager.eager_execution_accepted);
-
         dto.request_eager_execution = true;
+        dto.versioning_override = Some(VersioningOverride::Pinned {
+            deployment_series: "orders".into(),
+            build_id: "pinned".into(),
+        });
         let eager =
-            start_request(dto, &edge_context("req"), time::OffsetDateTime::now_utc()).unwrap();
-        assert_eq!(
-            eager.deployment,
-            Some(DeploymentId("eager-deployment".to_string()))
-        );
-        assert_eq!(eager.build_id, Some(BuildId("eager-build".to_string())));
+            start_request(dto, &edge_context("req"), time::OffsetDateTime::UNIX_EPOCH).unwrap();
+        assert_eq!(eager.deployment, Some(DeploymentId("orders".into())));
+        assert_eq!(eager.build_id, Some(BuildId("pinned".into())));
         assert!(eager.eager_execution_accepted);
     }
 

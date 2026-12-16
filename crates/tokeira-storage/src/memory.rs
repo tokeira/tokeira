@@ -5588,6 +5588,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: activity_id.into(),
             activity_type: "activity-type".into(),
@@ -7926,6 +7927,7 @@ mod tests {
                         activity_reset: false,
                         reset_heartbeats: false,
                         started_identity: None,
+                        worker_versioning: Default::default(),
                         retry_last_worker_identity: None,
                         activity_id: act_id.clone(),
                         activity_type: "activity-type".into(),
@@ -9567,6 +9569,26 @@ mod tests {
                 assert_eq!(rewritten, bytes);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn worker_observations_round_trip_in_snapshot_8() {
+        let store = InMemoryStore::default();
+        let key = RunKey(uuid::Uuid::nil());
+        let mut run = sample_state(key);
+        run.versioning_info
+            .get_or_insert_default()
+            .inherited_build_id = Some(tokeira_types::BuildId("parent".into()));
+        let mut activity = activity_state("worker");
+        activity.worker_versioning.assignment =
+            Some(tokeira_kernel::state::ActivityBuildAssignment::Workflow);
+        run.activities
+            .insert(activity.activity_id.clone(), activity);
+        store.inner.lock().await.runs.insert(key, run.clone());
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(u32::from(bytes[0]), SNAPSHOT_V8);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(restored.inner.lock().await.runs[&key], run);
     }
 
     #[tokio::test]

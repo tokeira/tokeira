@@ -49,7 +49,7 @@ proptest! {
         let mut started = BasicKernel.apply_activity_started(LoadedRun::Existing(state), ActivityStartRequest {
             request_id: (!by_id).then_some(request_id), activity_id: "activity".into(),
             identity: WorkerIdentity(identity.clone()), principal: None,
-            mode: if by_id { ActivityStartMode::CompletedById } else { ActivityStartMode::Poll }, now,
+            deployment: None, legacy_build: None, mode: if by_id { ActivityStartMode::CompletedById } else { ActivityStartMode::Poll }, now,
         }).unwrap();
         if !by_id { attach_receipt(&mut started.next_state, request_id, stamp); }
         let mut events = started.history_events;
@@ -86,7 +86,7 @@ proptest! {
         let request_id = Uuid::from_u128(u128::from(seed) + 1);
         let mut state = BasicKernel.apply_activity_started(LoadedRun::Existing(state), ActivityStartRequest {
             request_id: Some(request_id), activity_id: "activity".into(), identity: WorkerIdentity("worker".into()),
-            principal: None, mode: ActivityStartMode::Poll, now,
+            principal: None, deployment: None, legacy_build: None, mode: ActivityStartMode::Poll, now,
         }).unwrap().next_state;
         attach_receipt(&mut state, request_id, 0);
         let mut expected_live = true;

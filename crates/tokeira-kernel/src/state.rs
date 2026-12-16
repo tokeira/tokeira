@@ -57,7 +57,7 @@ pub struct WorkflowState {
     /// Worker Deployment v2 versioning state for this execution.
     #[serde(default)]
     pub versioning_info: Option<WorkflowVersioningInfo>,
-    /// Deployment name that completed the most recent versioned workflow task.
+    /// Most recent worker deployment name, including unversioned completions.
     #[serde(default)]
     pub worker_deployment_name: Option<String>,
 
@@ -669,18 +669,13 @@ impl WorkflowState {
         } else {
             info.deployment_version = deployment_version;
         }
-        // WorkerDeploymentName tracks the most recent completion's deployment
-        // name regardless of behavior: v1.31.0 sets
-        // `executionInfo.WorkerDeploymentName = attrs.GetWorkerDeploymentName()`
-        // unconditionally, before the behavior branch
-        // (`afterAddWorkflowTaskCompletedEvent`,
-        // `service/history/workflow/workflow_task_state_machine.go @ v1.31.0`).
-        // An unversioned worker that reports a deployment name still records it.
+        // The name survives even when UNSPECIFIED clears the deployment version
+        // (service/history/workflow/workflow_task_state_machine.go:1323-1338,1356-1368 @ v1.32.0).
         self.worker_deployment_name = worker_deployment_name;
         self.compact_versioning_info();
         let effective_behavior = self.effective_behavior();
-        // An eager first task can have an exact start route even without a
-        // pin. Retaining it bypasses matching when current is later unset.
+        // Retaining a pin's exact start route after auto-upgrade bypasses
+        // matching when current is later unset.
         // service/history/worker_versioning_util.go:200-211 and
         // common/worker_versioning/worker_versioning.go:268-285 @ v1.32.0
         if effective_behavior == VersioningBehavior::AutoUpgrade {
@@ -737,6 +732,20 @@ impl WorkflowState {
         self.build_id
             .as_ref()
             .filter(|id| self.deployment.is_none() && !id.0.is_empty())
+    }
+
+    // Only a bare build passed into a child or successor start is inherited.
+    // Capture it before any later assignment, independently of deployment
+    // builds and completed-task stamps (service/history/transfer_queue_active_task_executor.go:965-971
+    // and service/history/workflow/mutable_state_impl.go:2764-2769,3176-3181 @ v1.32.0).
+    pub(crate) fn record_inherited_build(&mut self, continued: Option<RunId>) {
+        if (self.parent_run_key.is_some() || continued.is_some())
+            && let Some(build) = self.assigned_build_id().cloned()
+        {
+            self.versioning_info
+                .get_or_insert_default()
+                .inherited_build_id = Some(build);
+        }
     }
 
     /// Record the legacy worker stamp and its visibility-index values from a
@@ -838,6 +847,15 @@ impl WorkflowState {
         }
     }
 
+    /// Whether the run would retain versioning state without its inherited
+    /// build. Losing that Describe observation on an older writer must not
+    /// change query routing, sticky eligibility or backlog attribution.
+    pub fn has_routing_versioning_info(&self) -> bool {
+        self.versioning_info
+            .as_ref()
+            .is_some_and(|info| !info.is_unversioned_default())
+    }
+
     fn compact_versioning_info(&mut self) {
         // Collapse an all-default versioning_info to None so unversioned runs
         // carry no versioning state. worker_deployment_name is a standalone
@@ -847,7 +865,7 @@ impl WorkflowState {
         if self
             .versioning_info
             .as_ref()
-            .is_some_and(WorkflowVersioningInfo::is_unversioned_default)
+            .is_some_and(|info| info.inherited_build_id.is_none() && info.is_unversioned_default())
         {
             self.versioning_info = None;
         }
@@ -1036,6 +1054,58 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for RetiredField<T> {
     }
 }
 
+/// Legacy assignment is independent of the deployment that last started the
+/// activity. The workflow arm remains attached across redirects
+/// (service/history/workflow/mutable_state_impl.go:4455-4472 @ v1.32.0).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityBuildAssignment {
+    /// The activity follows the workflow's assigned build.
+    Workflow,
+    /// Last versioned legacy worker to start this independent activity.
+    Independent(BuildId),
+}
+
+/// Observations for Describe. Routing can change before a retry starts, so
+/// the queue's prospective version cannot stand in for these values.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityVersioning {
+    /// A start without a deployment retains the last named version.
+    pub last_deployment: Option<WorkerDeploymentVersionRef>,
+    /// Absent for deployment-only workers without a prior legacy assignment.
+    pub assignment: Option<ActivityBuildAssignment>,
+}
+
+impl ActivityVersioning {
+    pub(crate) fn scheduled(use_workflow_build_id: bool, state: &WorkflowState) -> Self {
+        // Without an assignment the flag requests old compatible-version
+        // routing, which exposes no workflow arm in Describe
+        // (service/history/workflow/mutable_state_impl.go:4262-4272 @ v1.32.0).
+        Self {
+            assignment: (use_workflow_build_id && state.assigned_build_id().is_some())
+                .then_some(ActivityBuildAssignment::Workflow),
+            last_deployment: None,
+        }
+    }
+
+    pub(crate) fn started(
+        &mut self,
+        deployment: Option<WorkerDeploymentVersionRef>,
+        build: Option<BuildId>,
+    ) {
+        // A versioned deployment supplies no legacy stamp. Missing values
+        // leave earlier attempts' observations intact, even on transient starts
+        // (common/worker_versioning/worker_versioning.go:546-561 and
+        // service/history/workflow/mutable_state_impl.go:4379-4382,4403-4406,4455-4472 @ v1.32.0).
+        if let Some(version) = deployment {
+            self.last_deployment = Some(version);
+        } else if self.assignment != Some(ActivityBuildAssignment::Workflow)
+            && let Some(build) = build.filter(|id| !id.0.is_empty())
+        {
+            self.assignment = Some(ActivityBuildAssignment::Independent(build));
+        }
+    }
+}
+
 /// Durable state for a single open activity.
 ///
 /// Carries what a re-dispatch after a pause, an unpause or a retry needs, except
@@ -1111,6 +1181,9 @@ pub struct ActivityState {
     /// failing attempt's `started_identity`.
     #[serde(default)]
     pub retry_last_worker_identity: Option<WorkerIdentity>,
+    /// Kept in the run extension to preserve the positional activity layout.
+    #[serde(skip)]
+    pub worker_versioning: ActivityVersioning,
     /// Latest worker heartbeat progress for this activity.
     ///
     /// Temporal stores this on mutable activity info and returns it on the next
@@ -1574,6 +1647,10 @@ pub struct WorkflowVersioningInfo {
     /// Most recent structured worker-version stamp from a completed WFT.
     #[serde(default)]
     pub most_recent_worker_version_stamp: Option<WorkerVersionStamp>,
+    /// A legacy build supplied by the parent or predecessor at start. The run
+    /// extension preserves it independently of subsequent build assignments.
+    #[serde(skip)]
+    pub inherited_build_id: Option<BuildId>,
     /// Target most recently offered to a pinned execution through a WFT-start
     /// notification. Outer absence, unversioned, and concrete targets remain
     /// distinct because Continue-as-New observes all three states.
@@ -2087,6 +2164,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn inherited_build_survives_compaction_without_affecting_routing() {
+        let mut state = open_state();
+        state.build_id = Some(BuildId("parent".into()));
+        state.record_inherited_build(Some(state.run_id));
+        state.compact_versioning_info();
+        assert!(!state.has_routing_versioning_info());
+        let info = state.versioning_info.as_mut().unwrap();
+        assert_eq!(info.inherited_build_id, state.build_id);
+        info.behavior = VersioningBehavior::AutoUpgrade;
+        assert!(state.has_routing_versioning_info());
+        state.versioning_info.as_mut().unwrap().inherited_build_id = None;
+        assert!(state.has_routing_versioning_info());
+    }
+
+    #[test]
+    fn inherited_and_activity_build_assignments_are_independent_of_deployment_routing() {
+        let mut state = open_state();
+        state.build_id = Some(BuildId("parent".into()));
+        state.record_inherited_build(None);
+        assert!(state.versioning_info.is_none());
+        state.record_inherited_build(Some(state.run_id));
+        state.build_id = Some(BuildId("redirect".into()));
+        assert_eq!(
+            state.versioning_info.as_ref().unwrap().inherited_build_id,
+            Some(BuildId("parent".into()))
+        );
+        let mut linked = ActivityVersioning::scheduled(true, &state);
+        linked.started(None, state.build_id.clone());
+        assert_eq!(linked.assignment, Some(ActivityBuildAssignment::Workflow));
+        state.deployment = Some(DeploymentId("orders".into()));
+        let mut separate = ActivityVersioning::scheduled(true, &state);
+        assert_eq!(separate.assignment, None);
+        separate.started(None, Some(BuildId("independent".into())));
+        separate.started(Some(version("orders", "v2")), None);
+        separate.started(None, None);
+        assert_eq!(
+            separate.assignment,
+            Some(ActivityBuildAssignment::Independent(BuildId(
+                "independent".into()
+            )))
+        );
+        assert_eq!(separate.last_deployment, Some(version("orders", "v2")));
+    }
+
+    #[test]
     fn effective_versioning_precedence_prefers_transition_then_override_then_behavior() {
         let behavior_version = version("deployment", "behavior");
         let override_version = version("deployment", "override");
@@ -2420,6 +2542,7 @@ pub(crate) mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".into(),
             activity_type: "activity-type".into(),

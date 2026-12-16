@@ -137,6 +137,8 @@ async fn by_id_completion_preserves_events_in_one_commit_and_deduplicates() {
                     activity_id: "by-id".into(),
                     identity: WorkerIdentity("completer".into()),
                     principal: None,
+                    deployment: None,
+                    legacy_build: None,
                     mode: ActivityStartMode::CompletedById,
                     now: f.runtime.clock.now(),
                 },

@@ -449,6 +449,32 @@ built with `--features conformance`.
       writes, pagination and deployment counts in the deployment repository.
     - _Requirements: 11.10, 13.4_
 
+- [x] 6. Worker information on start, completion and Describe
+  - [x] 6.1 Keep workflow build inheritance and pending activity worker information across reloads.
+    - DONE. The run extension and snapshot tests cover worker observations and reject a mismatched schedule.
+    - _Requirements: 19.1, 19.2, 19.3_
+  - [x] 6.2 Test both build fields and the pending activity fields in Describe responses.
+    - DONE. The response translator test checks distinct workflow builds and both assignment arms. The gRPC tests check empty build IDs and the pending activity deployment.
+    - _Requirements: 19.1, 19.2, 19.3_
+  - [x] 6.3 Ignore eager deployment options on both start paths and test routing.
+    - DONE. Ordinary and inline requests accept incomplete options and preserve the workflow override.
+    - _Requirements: 19.4_
+  - [x] 6.4 Validate completion options and test name, version and behavior selection including Property 15.
+    - DONE. Boundary and generated tests cover error order, fallback and the recorded completion fields.
+    - _Requirements: 19.5, 19.6, 19.7_
+  - [x] 6.5 Check the field inventory, rollback rules and comments for obsolete deferrals.
+    - DONE. The start and deployment specs agree on ignoring eager options. The inventory covers poll and completion errors and the design lists the fields an older writer loses.
+    - _Requirements: 19.1–19.8_
+  - [x] 6.6 Share ordered versioning validation across polls and completions.
+    - DONE. Polls retain capability build lengths and flags through authorization. Each handler checks identity, queue and versioning in frontend order.
+    - _Requirements: 19.5, 19.8_
+  - [x] 6.7 Test the poll checks and extend Property 9 to invalid pairs.
+    - DONE. Generated options exercise all four calls. Handler tests pin error precedence, byte boundaries and Nexus heartbeat admission.
+    - _Requirements: 8.1, 8.2, 19.5, 19.8_
+  - [x] 6.8 Pin worker observation bytes and isolate them from routing.
+    - DONE. A hex fixture covers both assignments. Snapshot version 8 retains the observations. A kernel test excludes inheritance alone from routing.
+    - _Requirements: 19.1, 19.2, 19.3_
+
 ## Task Dependency Graph
 
 ```json
@@ -469,7 +495,10 @@ built with `--features conformance`.
   "4.7": ["1.11", "2.7", "3.5", "3.8", "4.1", "4.2", "4.5", "4.6", "4.6c", "4.6d", "4.6i"],
   "5.1": [], "5.2": ["5.1"], "5.3": [], "5.4": ["5.2", "5.3"], "5.5": ["5.4"],
   "5.6": ["5.2"], "5.7": ["5.4", "5.5", "5.6"], "5.8": ["5.4"],
-  "5.9": ["4.7", "5.7", "5.8"]
+  "5.9": ["4.7", "5.7", "5.8"],
+  "6.1": [], "6.2": ["6.1"], "6.3": [], "6.4": ["1.1"],
+  "6.5": ["6.2", "6.3", "6.4", "6.7", "6.8"],
+  "6.6": ["6.4"], "6.7": ["6.6"], "6.8": ["6.1"]
 }
 ```
 
@@ -479,7 +508,7 @@ built with `--features conformance`.
   completion transitions. It uses the existing activity stamp. The two override
   forms, the optional child override, the two lineage revisions and the start
   request field follow the design. No transition kind is added.
-- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
+- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. Section 14 keeps the inherited build and activity worker information for Describe. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
 - The release note states the runs a rollback can no longer read (design § Data models).
 - Group 5 touches no kernel code and no history: the provider check result is advisory
   controller state (design § Compute status).

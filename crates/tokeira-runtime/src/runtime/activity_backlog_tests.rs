@@ -52,6 +52,7 @@ pub(super) fn fixture(queue: &QueueKey, priorities: &[i32], future: bool) -> Tra
             started_event_id: None,
             last_failure: None,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             heartbeat_details: None,
             cancel_requested: false,

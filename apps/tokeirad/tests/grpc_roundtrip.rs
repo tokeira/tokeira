@@ -1112,9 +1112,15 @@ where
             tokeira_edge::translate::history_serializer::serialized_history_size_bytes(&history);
         match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => {
+                let assigned_build_id = state.assigned_build_id().cloned();
                 let pending_nexus_operations =
                     tokeira_edge::translate::describe_pending_nexus_operations(&state);
                 Ok(Some(WorkflowExecutionDescription {
+                    assigned_build_id,
+                    inherited_build_id: state
+                        .versioning_info
+                        .as_ref()
+                        .and_then(|info| info.inherited_build_id.clone()),
                     namespace: namespace.to_string(),
                     workflow_id: state.workflow_id.0.clone(),
                     run_key: state.run_key,
@@ -1150,6 +1156,7 @@ where
                         .values()
                         .map(
                             |activity| tokeira_edge::translate::PendingActivityDescription {
+                                worker_versioning: activity.worker_versioning.clone(),
                                 current_attempt_scheduled_at: activity.current_attempt_scheduled_at,
                                 last_attempt_complete_time: activity.last_attempt_complete_time,
                                 activity_id: activity.activity_id.clone(),

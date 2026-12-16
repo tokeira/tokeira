@@ -168,7 +168,8 @@ under its name (§ "Request-check differences for the delta specs").
 |-------|-------------|
 | `VersioningOverride.one_time` on every override-bearing request and response | 1, 2 |
 | `VersioningOverride.pinned.behavior` and `version` | 3, 4 |
-| Completion behavior, deployment, deployment options and worker stamp | 8, 15 |
+| Completion behavior, deployment, deployment options and worker stamp | 8, 15, 19 |
+| Start `eager_worker_deployment_options` and Describe workflow and pending activity build and deployment fields | 19 |
 | `StartChildWorkflowExecutionCommandAttributes.versioning_override` (19) | 5 |
 | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | 5 |
 | `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE` (3) | 5 |
@@ -504,13 +505,13 @@ options, so that tooling matching on it works.
 #### Acceptance Criteria
 
 1. WHEN `PollWorkflowTaskQueue`, `PollActivityTaskQueue`, `PollNexusTaskQueue` or
-   `RespondWorkflowTaskCompleted` carries deployment options with mode `VERSIONED` and
+   `RespondWorkflowTaskCompleted` reaches the options check with mode `VERSIONED` and
    an empty deployment name or build ID, THE edge SHALL refuse it with
    `INVALID_ARGUMENT` "Deployment name and build id must be set together."
    (`service/frontend/errors.go:57`; `workflow_handler.go:1084, 1223, 1358, 6329,
    6621-6635 @ v1.32.0`).
 2. WHEN the mode is anything but `VERSIONED`, including a value unknown to `v1.63.5`,
-   THE edge SHALL accept the options without reading the name or build ID
+   THE edge SHALL accept the options without validating the name or build ID
    (`workflow_handler.go:6625-6627 @ v1.32.0`).
 
 ### Requirement 9: Demotion signal stock posture
@@ -1035,8 +1036,9 @@ unpinned workflows can continue on unversioned workers.
    in live execution and replay
    (`service/history/workflow/workflow_task_state_machine.go:1337-1405 @ v1.32.0`).
 7. WHEN a workflow task completes with effective auto-upgrade behavior,
-   THE kernel SHALL release any exact eager start route so the next task
-   can reach unversioned workers
+   THE kernel SHALL let the next task follow the queue's current routing.
+   For example, removing the current version lets the task reach unversioned
+   workers even if the first task ran eagerly
    (`service/history/worker_versioning_util.go:200-211` and
    `common/worker_versioning/worker_versioning.go:268-285 @ v1.32.0`).
 8. WHEN a worker supplies a sticky queue on completion, THE kernel SHALL
@@ -1074,3 +1076,68 @@ unpinned workflows can continue on unversioned workers.
     For example, asking an unversioned run to move to unversioned workers
     leaves its sticky queue and revision intact
     (`service/history/workflow/mutable_state_impl.go:9741-9759 @ v1.32.0`).
+
+### Requirement 19: Worker information on start, completion and Describe
+
+**User Story:** As an operator, I want to see which build or deployment a
+workflow and its pending activities used so I can identify the workers involved.
+
+#### Acceptance Criteria
+
+1. WHEN a client describes a run, THE service SHALL return its assigned and
+   inherited build IDs independently. For example, a deployment build alone
+   leaves both strings empty
+   (`service/history/api/describeworkflow/api.go:136-141 @ v1.32.0`).
+2. WHEN an activity starts on a deployment, THE service SHALL retain the
+   last such version across retries and report it in `last_deployment_version`
+   and `last_worker_deployment_version`. For example, deployment orders and
+   build a.1 give the string orders.a.1. THE service SHALL leave
+   `last_deployment` and `last_worker_version_stamp` absent
+   (`service/history/workflow/mutable_state_impl.go:4379-4382` and
+   `service/history/workflow/activity.go:100-112 @ v1.32.0`).
+3. WHEN an activity requests the workflow build and its workflow has an
+   assignment at schedule time, THE service SHALL report `use_workflow_build_id`.
+   WHEN the activity has no workflow assignment, THE service SHALL return
+   its last nonempty independent assignment or omit the oneof if absent
+   (`service/history/workflow/mutable_state_impl.go:4262-4272,4455-4472` and
+   `service/history/workflow/activity.go:106-112 @ v1.32.0`).
+4. WHEN a start includes `eager_worker_deployment_options`, THE service SHALL
+   ignore them for both admission and routing. For example, a missing build
+   permits both ordinary and eager starts. An eager task starts without a
+   worker deployment or stamp, even with a workflow override
+   (`service/history/api/startworkflow/api.go:133-159,254-274` and
+   `service/history/api/create_workflow_util.go:90-118 @ v1.32.0`).
+5. WHEN a worker polls for a workflow, activity or Nexus task or completes
+   a workflow task, THE frontend SHALL return the first `INVALID_ARGUMENT`
+   in the design's order. A sticky queue needs a normal name if
+   `use_versioning` is true or deployment options are present. The legacy
+   capabilities or stamp need a build if `use_versioning` is true and
+   may never exceed 255 build bytes. VERSIONED options need both fields,
+   each at most 480 bytes and neither starting with `__`. The name may
+   contain neither `.` nor `:`. Other modes skip only the options checks.
+   For example, an unversioned worker with a 256-byte capability build
+   cannot poll, even with valid deployment options
+   (`service/frontend/workflow_handler.go:1084,1223-1230,1358,6329,6600-6635`,
+   `common/dynamicconfig/constants.go:494-506` and
+   `common/worker_versioning/worker_versioning.go:589-639 @ v1.32.0`).
+6. WHEN a workflow task completes, THE service SHALL record the nonempty
+   options name in any mode, falling back to the legacy series name. THE
+   service SHALL select the version from VERSIONED options or a complete
+   legacy pair. For example, unversioned options naming blue and a legacy
+   red.a record the name blue and the version red.a
+   (`service/history/workflow/workflow_task_state_machine.go:812-839` and
+   `common/worker_versioning/worker_versioning.go:234-259 @ v1.32.0`).
+7. WHEN a completion with a legacy deployment supplies options in any mode
+   other than VERSIONED, THE service SHALL record UNSPECIFIED behavior.
+   WHERE options are absent, THE service SHALL preserve the reported behavior
+   on accepted completions. The missing-deployment check in Requirement 15 applies
+   (`service/history/api/respondworkflowtaskcompleted/api.go:221-229` and
+   `service/history/workflow/workflow_task_state_machine.go:818-839 @ v1.32.0`).
+8. WHEN an authorized worker polls, THE frontend SHALL check the deadline
+   first and the identity before versioning. THE frontend SHALL check the
+   queue after versioning for workflow polls and before identity for activity
+   and Nexus polls. THE Nexus handler SHALL accept authorized heartbeats
+   after the identity check and before versioning. For example, a missing
+   queue and a missing versioned build give the build error on a workflow
+   poll and the queue error on the other two polls
+   (`service/frontend/workflow_handler.go:1071-1105,1341-1369,6287-6335 @ v1.32.0`).

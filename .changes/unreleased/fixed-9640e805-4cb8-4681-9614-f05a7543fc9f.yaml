@@ -1,0 +1,5 @@
+kind: fixed
+body: Visibility queries report SQL syntax and expression errors as Temporal does and ignore a valid trailing HAVING clause.
+time: 2026-12-16T12:44:03+00:00
+custom:
+    Slice: 9640e805-4cb8-4681-9614-f05a7543fc9f

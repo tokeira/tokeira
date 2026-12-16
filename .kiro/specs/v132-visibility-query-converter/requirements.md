@@ -56,9 +56,8 @@ to `v132-lifecycle-fidelity`.
 ### Sibling work this spec depends on or defers to
 
 - `.kiro/specs/projection-visibility/` builds the visibility index, its attribute
-  registry and the stored match semantics of each value type (Keyword equality,
-  KeywordList membership, Text token match, null handling). This spec changes how a
-  query is read, not how a stored value matches.
+  registry and the normalized tokens stored for each Text value. Requirement 13
+  defines public Text comparisons and KeywordList membership over that index.
 - `.kiro/specs/chasm-extension-visibility/` and
   `.kiro/specs/chasm-foundation/reference/DECISION-temporal-namespace-division.md`
   define the archetype scope each endpoint forces and the embedder component query.
@@ -142,9 +141,9 @@ works against Tokeira, and one that fails fails the same way.
 
 1. THE Workflow_Endpoints and Activity_Endpoints SHALL parse every Public_Query with one
    converter that follows the Unified_Converter.
-2. WHEN a Public_Query is refused, THE endpoint SHALL return a Query_Refusal whose text
+2. WHEN the Unified_Converter refuses a Public_Query, THE endpoint SHALL return a Query_Refusal whose text
    after `invalid query: ` is the Unified_Converter's text for that query, as given in
-   Requirements 2–8.
+   Requirements 2–8 and 13.
    - Example: `CountWorkflowExecutions(query = "GROUP BY WorkflowType")` →
      `INVALID_ARGUMENT`, `invalid query: operation is not supported: 'GROUP BY' clause
      is not supported for search attribute WorkflowType`.
@@ -292,8 +291,7 @@ that a filter that is refused in Temporal is refused here too.
    THE converter SHALL refuse the query with `invalid query: invalid expression:
    unexpected value type (expected tuple of strings, got <value>)`
    (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:66-74 @ v1.32.0`).
-6. THE converter SHALL keep each operator's stored match meaning as
-   `projection-visibility` defines it, and SHALL evaluate every expression with SQL's
+6. THE converter SHALL evaluate every expression with SQL's
    three-valued logic, as `1.32.0`'s SQL store does: a comparison on a field the run
    has no value for is unknown, `NOT` of unknown is unknown, `AND` and `OR` combine
    unknown as SQL does, and a run is returned only when the whole expression is true.
@@ -573,3 +571,108 @@ done.
    re-run once after this spec lands and their outcomes reported to their owning specs.
 3. WHEN this spec lands, `docs/conformance/v1.32.0/tokeira-configuration.md` SHALL record the
    switch's flip to `true` with its `1.32.0` citation (umbrella Requirement 12.6).
+
+### Requirement 13: SQL expressions, scalar comparisons and indexed terms
+
+**User Story:** As a visibility client, I want the same answer for a saved query
+in development and in production, including the error that tells me how to fix it.
+
+#### Acceptance Criteria
+
+1. WHEN a query is syntactically incomplete, THE parser SHALL report the position
+   in the prefixed statement and include the token only when the scanner supplies
+   one (`common/persistence/visibility/store/query/converter.go:238-254 @ v1.32.0`,
+   `github.com/temporalio/sqlparser` v0.1.0 `token.go:434-441`).
+   - `WorkflowId = 'a' HAVING` returns `INVALID_ARGUMENT` with
+     `invalid query: malformed SQL query: syntax error at position 51`.
+   - `WorkflowId IN (SELECT FROM runs)` reports `syntax error at position 54 near 'from'`.
+2. WHEN a trailing `HAVING` parses, THE converter SHALL ignore it, including all
+   fields it mentions (`converter.go:257-324 @ v1.32.0`).
+   - `GROUP BY ExecutionStatus HAVING count(*) > 1` counts every status, including
+     a status with only one run.
+3. WHEN `LIKE` or `NOT LIKE` has a valid `ESCAPE` expression, THE converter SHALL
+   check the comparison as it checks one without `ESCAPE` (`sql.y:1975-1983,2067-2074`
+   in sqlparser v0.1.0 and `converter.go:401-435 @ v1.32.0`).
+   - `WorkflowId LIKE 'a%' ESCAPE '!'` returns the unsupported Keyword operator
+     message for `LIKE`.
+4. WHEN arithmetic, a subquery, a unary operator, a function, `CASE`,
+   `COLLATE` or `INTERVAL` parses,
+   THE converter SHALL use the SQL node and its position to select the refusal
+   (`sql.y:1961-2009,2076-2094,2106-2448` in sqlparser v0.1.0 and
+   `converter.go:326-354,485-493,518-598 @ v1.32.0`).
+   - `HistoryLength + 1 = 3` reports `must be a column name but was *sqlparser.BinaryExpr`.
+     `HistoryLength = 1 + 2` reports `unexpected value type *sqlparser.BinaryExpr`.
+   - `WorkflowId IN (SELECT 'x')` reports `unexpected value type *sqlparser.Subquery`.
+     `WorkflowId = !true` reports `unary operator "!"` and
+     `WorkflowId = CURRENT_TIMESTAMP` reports `nested func`.
+   - `WorkflowId = CASE WHEN 1 THEN 2 END` reports `unexpected value type *sqlparser.CaseExpr`.
+     `'a' COLLATE utf8mb4_bin` and `INTERVAL 1 DAY` in the same position
+     identify `*sqlparser.CollateExpr` and `*sqlparser.IntervalExpr`.
+   - `COUNT(t.*)` as a value reports `nested func`. A subquery containing
+     `UNION`, a join, a derived table or `FOR UPDATE` reports `*sqlparser.Subquery`.
+     `WorkflowId = CAST('x' AS VARCHAR)` fails parsing at position 60 near `'varchar'`
+     (sqlparser v0.1.0 `sql.y:342-380,1632-1648,1693-1705,1744-1772,2478-2532,2717-2724`
+     and `token.go:375`).
+5. WHEN a value is a bind variable, a hex or bit literal or a number with an
+   incomplete exponent, THE converter SHALL read the scanner's value with
+   `ParseValue` and print the SQL spelling on failure
+   (`token.go:463-485,507-511,627-650,681-749` and `ast.go:2349-2362` in
+   sqlparser v0.1.0, `converter.go:606-638` and `common/sqlquery/query.go:51-71 @ v1.32.0`).
+   - `WorkflowId = ?` reports `unable to parse value ":v1"`. A named bind
+     keeps its colon. `WorkflowId IN ::ids` reports `unexpected value type sqlparser.ListArg`.
+   - `HistoryLength = x'10'` compares with ten and `HistoryLength = b'11'` with
+     eleven. `HistoryLength = 1E+` reports `unable to parse value "1E+"`.
+6. WHEN a tuple occupies a scalar position, THE converter SHALL validate its
+   members and the remaining clauses in conversion order before reporting a SQL
+   execution failure (`converter.go:401-465,533-543` and
+   `common/persistence/visibility/store/sql/query_converter.go:143-200,228-249,284-293 @ v1.32.0`).
+   - `HistoryLength = (1,2) AND Bad = 1` reports `invalid search attribute: Bad`.
+     `CustomTextField = ('x','y')` reports
+     `unexpected value type (expected string, got ('x', 'y'))`
+     (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:92-104 @ v1.32.0`).
+7. WHEN a scalar comparison reaches execution with a record operand, THE public
+   endpoint SHALL return `UNAVAILABLE` with the operation prefix below followed by
+   `: ERROR: operator does not exist: <column type> <operator> record (SQLSTATE 42883)`
+   (`common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,420-422,644-650,704-707 @ v1.32.0`,
+   `pgconn/errors.go:53-55` in pgx v5.10.0).
+   - Counting `WorkflowId = ('x','y')` returns
+     `CountWorkflowExecutions operation failed.: ERROR: operator does not exist: character varying = record (SQLSTATE 42883)`.
+   - `HistoryLength BETWEEN (1,2) AND 3` names `bigint >= record`.
+     `ExecutionStatus != ('Running','Completed')` on workflows names `integer <> record`.
+
+   | Request | Operation prefix |
+   |---|---|
+   | Workflow or activity list | `ListWorkflowExecutions operation failed.` |
+   | Workflow count | `CountWorkflowExecutions operation failed.` |
+   | Activity count | `CountChasmExecutions operation failed. Query failed` |
+   | Count with grouping | `CountExecutions operation failed.` |
+
+8. WHEN a run has a Text value, THE stores SHALL match `=` if any normalized
+   query term occurs in the value and `!=` if none occurs
+   (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0`).
+   - A run with `hello` matches `Notes = 'hello world'` and fails
+     `Notes != 'hello world'`. A run without Notes matches neither.
+9. WHEN a run has a KeywordList value, THE stores SHALL test whole element
+   membership for `=`, any overlap for `IN` and their complements for `!=` and
+   `NOT IN` (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).
+   - A list containing only `red fox` matches `Tags IN ('red fox','blue')`.
+     `Tags = 'fox'` does not match it. Missing values follow Requirement 4.6.
+   - A tuple is a JSON object inside the array tested for containment.
+     `Tags = ('x','y')` selects nothing. `Tags != ('x','y')` selects every
+     run with Tags. `Tags IN ('red',('x','y'))` matches only lists containing `red`.
+10. WHEN listing executions, THE query service SHALL convert the query, check
+    the page token and then execute the query, in that order
+    (`common/persistence/visibility/store/sql/visibility_store.go:383-423 @ v1.32.0`).
+    - With token `garbage`, `WorkflowId = ('x','y')` reports the page token error.
+      Adding `AND Bad = 1` reports `invalid search attribute: Bad`.
+11. WHEN a component query reaches a SQL execution failure, THE component
+    handle SHALL return `ComponentQueryError::Store` with a `VisibilityQueryFailed`
+    source. For example, counting `WorkflowId = ('x','y')` reports SQLSTATE 42883.
+12. WHEN a Text comparison or an `IN` predicate has many terms, THE DSQL
+    compiler SHALL bind candidates by type so the number of parameters is
+    independent of the number of terms. For example, a literal with 70,000
+    distinct words uses one text array and matches any shared term.
+13. WHEN a query stays within the parser's nesting bound, THE visibility
+    and batch parsers SHALL handle it on a 1 MiB debug thread stack.
+    For example, 199 nested `(SELECT 1 FROM t WHERE …)` expressions parse,
+    and a 200th opening parenthesis gives the nesting error.

@@ -22,6 +22,17 @@ mod query;
 
 pub use query::{CompiledQuery, QueryRefusal, QuerySurface, compile_query};
 
+/// PostgreSQL resolves the operator against the actual column type and a
+/// record. Use pgx's message (pgconn/errors.go:53-55 in pgx v5.10.0) because
+/// lib/pq's character offset refers to SQL generated only by Temporal.
+#[derive(Debug, thiserror::Error)]
+#[error("ERROR: operator does not exist: {column_type} {operator} record (SQLSTATE 42883)")]
+pub(crate) struct ScalarTuple {
+    pub(crate) column_type: &'static str,
+    pub(crate) operator: &'static str,
+    pub(crate) grouped: bool,
+}
+
 /// Preserves registry availability failures separately from invalid predicates.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]

@@ -17,8 +17,9 @@ code, no history event and no storage migration.
 
 ### Owning relationships
 
-- `projection-visibility` owns the index, the attribute registry, and how a stored value
-  matches a typed comparison. This design feeds it the same `FilterExpr` nodes.
+- `projection-visibility` owns the index and the attribute registry. This design
+  defines how Text comparisons combine normalized terms and how KeywordList
+  predicates test membership.
 - `chasm-extension-visibility` owns the embedder `ComponentQuery`; it keeps its
   `archetype` and division reading (requirements, Requirement 9).
 - `api-conformance-visibility-legacy` owns the legacy open/closed/scan translations in
@@ -33,12 +34,72 @@ code, no history event and no storage migration.
   = false`. The switch is a pinned constant (requirements, Requirement 10).
 - Elasticsearch-only behaviour, chiefly `ORDER BY` support. Tokeira answers as the SQL
   store, which the conformance harness runs.
-- Stored match semantics of `Text` (token matching) and `KeywordList` (membership).
 - Divisions written by Temporal's own system workflows (scheduler, worker-deployment
   workflows). Tokeira does not run those as workflows, so nothing of Tokeira's writes a
   division; only a caller's start request can.
 
 ## Architecture
+
+### SQL store decisions
+
+**SQL execution errors follow PostgreSQL with pgx.** DSQL speaks the
+PostgreSQL dialect. Both Tokeira stores therefore report the error from
+Temporal's `postgres12_pgx` plugin for a record in a scalar comparison.
+For example, `WorkflowId = ('a','b')` fails with
+`ERROR: operator does not exist: character varying = record (SQLSTATE 42883)`.
+The pgx message includes the severity, error and SQLSTATE. The lib/pq
+message includes a character offset into Temporal's generated SQL. Tokeira
+queries a different schema and has no such offset to report
+(`common/persistence/sql/sqlplugin/postgresql/plugin.go:23` and `go.mod:35 @ v1.32.0`,
+pgx v5.10.0 `pgconn/errors.go:53-55`, lib/pq v1.12.3 `error.go:177-196`).
+
+The type is the PostgreSQL column's SQL name. The workflow status reader
+selects `integer`. Activity status is a keyword. The system field mapping
+and the generated columns determine the other names
+(`common/searchattribute/sadefs/constants.go:231-251,343-350` and
+`schema/postgresql/v12/visibility/schema.sql:16-37,44-107 @ v1.32.0`).
+
+| Field | Type in the error |
+|---|---|
+| Workflow ExecutionStatus | `integer` |
+| RunId | `character` |
+| Other Keyword fields, including workflow ID and activity status | `character varying` |
+| Int, including history length and execution duration | `bigint` |
+| Double | `numeric` |
+| Bool | `boolean` |
+| Datetime | `timestamp without time zone` |
+
+The SQL adapter builds row operands for comparisons and both bounds of a
+range (`common/persistence/visibility/store/sql/query_converter.go:143-200,228-249,265-293 @ v1.32.0`).
+PostgreSQL spells inequality `<>`. A record in `IN` invokes `=`, and one
+in `NOT IN` invokes `<>`. The lower and upper bounds of `BETWEEN` invoke
+`>=` and `<=` respectively. For `NOT BETWEEN` they invoke `<` and `>`.
+
+**Text and KeywordList predicates follow PostgreSQL.** A search for
+`Notes = 'hello world'` finds a run containing just `hello`. Negating the
+search selects only present values containing neither word. PostgreSQL joins
+terms with `|` and applies `NOT` to the match. It tests KeywordList elements
+with JSON containment and combines alternatives with `OR`
+(`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124,212-246 @ v1.32.0`).
+
+SQLite joins Text terms with `OR` and searches list elements through a separate
+full-text index. Its `rowid NOT IN` includes a run missing the attribute, and
+its list tokenizer folds case (`common/persistence/sql/sqlplugin/sqlite/query_converter.go:37-148,267-271`
+and `schema/sqlite/v3/visibility/schema.sql:157-184 @ v1.32.0`). MySQL uses
+natural-language full-text relevance for Text and JSON membership or overlap
+for KeywordList (`common/persistence/sql/sqlplugin/mysql/query_converter.go:77-129 @ v1.32.0`).
+The PostgreSQL rules fit DSQL's dialect, preserve SQL unknown for absent
+attributes under negation and keep whole list elements distinct.
+
+**The stored index determines which words match.** Temporal's PostgreSQL
+column uses a bare `::tsvector` cast. It is case-sensitive and splits on
+whitespace only. Its converter splits the query string on spaces
+(`schema/postgresql/v12/visibility/schema.sql:85` and
+`common/persistence/visibility/store/query/util.go:109-118 @ v1.32.0`).
+Tokeira uses the lowercase ASCII alphanumeric tokens in its own stored index
+for both reads and writes. This keeps existing runs searchable without
+rebuilding the index. For example, `Hello` matches `hello` in Tokeira.
+Tokeira rejects a Text literal that yields no indexed words.
 
 ### Departures from Temporal's mechanism
 
@@ -92,6 +153,17 @@ only: no registry, no types.
   parenthesised expression or `operand op value` with the forms of requirements
   Requirement 2.3. A function call (`name(`) parses as a function expression so the
   converter can refuse it with its own text.
+- Arithmetic operands are consumed iteratively. A binary expression has the
+  same SQL node type at every arithmetic precedence. Parentheses, calls,
+  subqueries and unary operators share the nesting counter. A parsed
+  `HAVING` or `LIKE ... ESCAPE` expression contributes no fields to resolution
+  (`common/persistence/visibility/store/query/converter.go:257-324,401-435 @ v1.32.0`).
+  A malformed clause still fails during parsing.
+- Bind variables and hex and bit literals keep the scanner value separately
+  from the SQL spelling. For example, `x'AB'` supplies `AB` to the numeric
+  reader and prints `X'AB'` when it fails. An incomplete exponent belongs
+  to the number (`github.com/temporalio/sqlparser` v0.1.0
+  `token.go:463-485,507-511,627-650,681-749`, `ast.go:2349-2362`).
 - Output: a private syntax tree with field names as written, literals tagged
   string/int/float/bool, signed literals kept as a sign over a literal, and the
   `GROUP BY`, `ORDER BY` and `LIMIT` clauses.
@@ -101,11 +173,23 @@ only: no registry, no types.
   `token.go:434-441`). `<n>` counts from the start of the statement `1.32.0` actually
   parses, `select * from table1 where ` followed by the query (`converter.go:245-249 @
   v1.32.0`), so it is the query offset plus that prefix's length.
-- Nesting: parentheses nest at most 199 deep. The 200th level is refused with
-  `malformed SQL query: max nesting level reached at position <n> near '('`, the bound
-  `sqlparser` itself applies (`incNesting`, `sql.go:22-28`, same module). That bound is
-  also what keeps the recursive descent from exhausting the stack on hostile input, so
-  no new limit is introduced.
+- Parentheses, unary operators, `NOT` and `INTERVAL` share the nesting
+  counter. The 200th level gives `max nesting level reached` (sqlparser
+  v0.1.0 `sql.y:32-42,1918-1926,2187-2288,3204-3213`). A `CASE` expression
+  does not increase that counter (`sql.y:2369-2372,2552-2575`). The parser
+  pairs each `CASE` with its `END` and checks the bodies iteratively with
+  the enclosing depth. It keeps the earliest syntax error.
+- Recursive frames carry pointers to values and a small error code. The
+  parser formats the diagnostic at the outer boundary. It balances flat
+  `AND` and `OR` chains while retaining left-to-right operand order so that
+  conversion and disposal also fit on a worker stack.
+- The measured debug peak is **705 KiB** across the depth probes. This is
+  the largest minimum thread stack that completed a probe, measured in
+  1 KiB steps with 199 nested expressions. A nested `SELECT` with a
+  `GROUP BY` containing `BETWEEN` and a nested tuple containing `BETWEEN`
+  both reach that peak. The nested `SELECT 1 FROM t WHERE …` probe takes
+  593 KiB. The regression tests run both parsers and visibility conversion
+  on 1 MiB threads, half of a default Rust worker stack.
 
 The parser's private types (`Token`, the syntax-tree enum) are local to the module and
 are not part of any interface.
@@ -128,7 +212,27 @@ pub struct CompiledQuery { pub filter: CompiledFilter, pub group_by: Option<Grou
 ```
 
 The public query service maps `QueryRefusal` to `InvalidVisibilityQuery` and
-passes registry errors through unchanged (`query_service.rs:41-52`).
+passes registry errors through unchanged. A scalar tuple has a separate
+execution error. For example, `HistoryLength BETWEEN (1,2) AND 3` fails at
+execution, while a bad upper bound still fails conversion. A tuple member
+is checked recursively before the operator is checked
+(`common/persistence/visibility/store/query/converter.go:401-465,533-543 @ v1.32.0`).
+PostgreSQL requires a string for Text. For KeywordList, it tests JSON
+containment. A tuple inside `jsonb_build_array(('x','y'))` becomes an object
+and cannot match a string. The compiler therefore drops record candidates
+from KeywordList membership after validation. Equality against a record
+becomes membership in an empty set. Its negation requires a present value
+(`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-104,212-246 @ v1.32.0`).
+
+The compiler saves the first `ScalarTuple` and validates the remaining
+expressions and clauses. A conversion refusal takes precedence. If conversion
+succeeds, the query service keeps a possible `VisibilityQueryFailed` in
+`PreparedQuery` while it decodes the list cursor. A malformed cursor takes
+precedence over that failure. The service then reports the operation name
+and SQL message without running invalid SQL or passing an empty filter to
+a store. The edge returns `UNAVAILABLE`. The embedder receives the same
+typed failure through `ComponentQueryError::Store`
+(`common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,383-423,644-650,704-707 @ v1.32.0`).
 
 Steps, in the order requirements Requirement 1.5 fixes:
 
@@ -215,6 +319,17 @@ Steps, in the order requirements Requirement 1.5 fixes:
 - `TemporalLowCardinalityKeyword*` fields are custom `Keyword` attributes and group like
   any other `Keyword`.
 
+For Text, the memory store tests whether the stored and query token sets
+intersect. DSQL binds all distinct terms as one text array and uses
+`= ANY($n)` on the same versioned cells as `IN`. PostgreSQL limits a
+Bind message to 65,535 parameters. One array per candidate type lets a
+query use 70,000 terms without exceeding that limit. Separate integer and
+floating-point arrays preserve exact integers. A scalar `NOT IN` requires
+`<> ALL` for each array. Multi-valued negation counts matching
+cells for the current version. Zero means a present value with no matches,
+whereas an absent value yields SQL `NULL`. KeywordList uses whole elements
+with the same presence rule.
+
 ### 5. Edge — `crates/tokeira-edge/src/grpc/translate.rs`
 
 - `count_request_to_edge` and `count_activity_request_to_edge` pass the query string
@@ -278,7 +393,7 @@ panicking, and every refusal's message starts with `invalid query: ` followed by
 `malformed SQL query`, `operation is not supported`, `invalid expression`,
 `invalid search attribute`.
 
-**Validates: Requirements 1.2, 1.4, 2.4**
+**Validates: Requirements 1.2, 1.4, 2.4, 13.1–13.5, 13.13**
 
 ### Property 2: Operator acceptance matches the type table
 
@@ -345,7 +460,7 @@ returns an empty page and no token.
 one of the earliest stage in requirements Requirement 1.5's order, and within `WHERE`
 the leftmost failing comparison's.
 
-**Validates: Requirements 1.5, 7.1–7.3**
+**Validates: Requirements 1.5, 7.1–7.3, 13.6–13.7**
 
 ### Property 8: Three-valued negation
 
@@ -356,4 +471,13 @@ comparison on an absent field unknown, yields true. In particular `NOT p` return
 rows where `p` is false, never those where it is unknown, and `!=`, `NOT IN`,
 `NOT BETWEEN` and `NOT STARTS_WITH` never return a row with no value for the field.
 
-**Validates: Requirement 4.6**
+**Validates: Requirements 4.6, 13.9**
+
+### Property 10: Text matches any query term
+
+*For any* stored sequence of normalized terms and any nonempty sequence of
+query terms, equality selects exactly those present values with a term in
+common. Inequality selects exactly those present values without a common term.
+Neither selects a run missing the attribute.
+
+**Validates: Requirements 4.6, 13.8**

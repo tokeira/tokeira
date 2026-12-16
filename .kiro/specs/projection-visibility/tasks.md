@@ -119,13 +119,10 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
 
   - [x] 4.5.2 Fix `eval_expr` in `memory.rs` for Text token-matching
     - Replace the `search_attr_to_filter` path for Text with token-based evaluation in `eval_expr`
-    - Extract tokens using the existing `InMemoryVisibilityStore::index_text` function
-    - For `Compare(Eq, "word")`: match if any token equals `"word"`
-    - For `Compare(Ne, "word")`: match only if no token equals `"word"`
-    - For `Compare(Eq, literal)` where `literal` normalizes to zero or multiple tokens: return no match
-    - For `Compare(Ne, literal)` where `literal` normalizes to zero or multiple tokens: return match
-    - For `In(["word1", "word2"])`: match if any token is in the set
-    - For `In([...])`: normalize each candidate independently and ignore candidates that normalize to zero or multiple tokens
+    - Use the same lowercase ASCII alphanumeric tokens for the stored value and the literal.
+    - DONE. For a present value, `Eq` matches when the sets share a token and `Ne` when they share none. Neither selects a run without the attribute.
+    - If the literal yields no tokens, match only `Ne` on a present value.
+    - For internal `In`, keep each string candidate that yields exactly one distinct token. Match if any retained token occurs in the stored value.
     - For `StartsWith("pre")`: match if any token starts with the prefix
     - _Requirements: 19.4, 19.5, 19.6_
 
@@ -139,14 +136,13 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
     - Test KeywordList range rejection: `["a", "b"]` with filter `> "a"` → returns unsupported-operator error
     - Test KeywordList Between rejection: `["a", "b"]` with filter `BETWEEN "a" AND "c"` → returns unsupported-operator error
     - Test Text token-matching: `"hello world"` with filter `= "hello"` → matches
-    - Test Text token-matching: `"hello world"` with filter `= "hello world"` → does not match (not a single token)
+    - Test Text `Eq` with a shared term. A run with `"hello"` matches `= "hello world"`.
     - Test Text Ne: `"hello world"` with filter `!= "hello"` → does not match
     - Test Text Ne: `"hello world"` with filter `!= "missing"` → matches
-    - Test Text Ne with multi-token literal: `"hello world"` with filter `!= "hello world"` → matches (invalid equality candidate)
+    - Test Text `Ne` with a shared term. A run with `"hello"` fails `!= "hello world"`. Neither comparison selects a run missing the attribute.
     - Test Text StartsWith: `"hello world"` with filter `STARTS_WITH "hel"` → matches
     - Test Text token-matching: `"Hello World"` with filter `= "hello"` → matches (tokens are lowercased)
-    - Test Text In with mixed case: `"Hello World"` with filter `IN ["hello"]` → matches (normalized)
-    - Test Text In with mixed case: `"Hello World"` with filter `IN ["HEL"]` → does not match (`"HEL"` normalizes to `"hel"`, no token equals `"hel"`)
+    - Test internal Text `In` with `"Hello World"`. The candidate `"hello"` matches and `"HEL"` does not.
     - Test Text range rejection: `"hello"` with filter `> "abc"` → returns unsupported-operator error
     - _Requirements: 19.1, 19.4, 19.5, 19.6, 19.8_
 
@@ -244,8 +240,8 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
     - System field predicates compile to direct column comparisons on `vis_execution` using the column mapping from the design
     - Scalar custom attribute predicates (Keyword, Int, Bool, Datetime, Double) compile to `run_key IN (SELECT run_key FROM sa_{type}_idx WHERE ...)` subqueries
     - KeywordList custom attribute positive-membership predicates (`Eq`, `In`, `StartsWith`) compile to `run_key IN (SELECT run_key FROM sa_keyword_list_idx WHERE ...)`; `Ne` compiles to a correlated `NOT EXISTS` anti-semijoin so rows with mixed matching/non-matching elements are not false positives
-    - Text custom attribute positive-membership predicates (`Eq`, `In`, `StartsWith`) compile to `run_key IN (SELECT run_key FROM sa_text_token_idx WHERE ...)`; `Ne` compiles to a correlated `NOT EXISTS` anti-semijoin so rows with mixed matching/non-matching tokens are not false positives
-    - Text `Eq`/`Ne` literals that normalize to zero or multiple tokens compile to constant `FALSE`/`TRUE` respectively; Text `In` ignores candidates that normalize to zero or multiple tokens and compiles to `FALSE` if no candidates remain
+    - DONE. Text `Eq` tests the current version's `text_token` cells with one array of distinct query tokens. For `Ne`, the sum of matching cells must be zero. A missing attribute yields `NULL`.
+    - With no query tokens, compile `Eq` to `FALSE` and `Ne` to a presence check. For internal Text `In`, keep only string candidates that yield one distinct token each and emit `FALSE` if none remain.
     - Handle all `FilterExpr` variants: `And`, `Or`, `Compare`, `In`, `Between`, `StartsWith`
     - `ExecutionStatus` values encoded via `to_db_smallint()`
     - `RunId` cast to `TEXT` for string comparison: `run_id::TEXT`
@@ -262,20 +258,17 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
     - Test scalar custom attribute Compare: Keyword equality → SQL contains `run_key IN (SELECT run_key FROM sa_keyword_idx ...)`
     - Test KeywordList custom attribute Eq: → SQL contains `run_key IN (SELECT run_key FROM sa_keyword_list_idx ...)`
     - Test KeywordList custom attribute Ne: → SQL contains `NOT EXISTS` against `sa_keyword_list_idx`, not `value <>`
-    - Test KeywordList custom attribute In: → SQL contains `sa_keyword_list_idx` with `value IN (...)`
+    - Test KeywordList membership with `keyword_value = ANY($N)` on the current cells.
     - Test KeywordList custom attribute StartsWith: → SQL contains `sa_keyword_list_idx` with `LIKE`
     - Test KeywordList custom attribute range (Lt): → returns descriptive error
     - Test KeywordList custom attribute Between: → returns descriptive error
-    - Test Text custom attribute Eq: → SQL contains `run_key IN (SELECT run_key FROM sa_text_token_idx ...)` with normalized (lowercased) literal
-    - Test Text custom attribute Eq with multi-token literal: → compiles to constant `FALSE`
-    - Test Text custom attribute Ne: → SQL contains `NOT EXISTS` against `sa_text_token_idx`, not `value <>`
-    - Test Text custom attribute Ne with multi-token literal: → compiles to constant `TRUE`
-    - Test Text custom attribute In: → SQL contains `sa_text_token_idx` with normalized literals; `"Hello"` normalizes to `"hello"`
-    - Test Text custom attribute In with multi-token candidates: → invalid candidates are ignored; all-invalid candidate set compiles to constant `FALSE`
-    - Test Text custom attribute StartsWith: → SQL contains `sa_text_token_idx` with lowercased and LIKE-escaped prefix
+    - Test Text `Eq` with `"Hello"` and `"hello world"`. Check that `text_token = ANY($N)` binds the distinct lowercase tokens as one array.
+    - Test Text `Ne` and negated `Eq`. Check that the SQL sums matches across all terms and compares the sum with zero.
+    - Test internal Text `In` with `"Hello"` and `"two words"`. Only `"hello"` contributes a token to the array.
+    - Test internal Text `StartsWith` against `text_token` with a lowercased, escaped prefix.
     - Test Text custom attribute range (Gt): → returns descriptive error
     - Test And/Or composition: `A AND B` → SQL contains `AND`; `A OR B` → SQL contains `OR`
-    - Test In clause: `WorkflowType IN ("A", "B")` → SQL contains `IN ($N, $M)`
+    - DONE. `large_memberships_bind_the_candidates_that_match_in_memory` checks that Text and `IN` bind 70,000 strings in one array. `mixed_numeric_membership_preserves_exact_integers` checks separate numeric arrays.
     - Test Between clause: `StartTime BETWEEN t1 AND t2` → SQL contains `BETWEEN $N AND $M`
     - Test StartsWith: `WorkflowId STARTS_WITH "prefix"` → SQL contains `LIKE $N`
     - Test StartsWith with special chars: `"a%b_c"` → LIKE pattern is `a\%b\_c%`

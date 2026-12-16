@@ -30,7 +30,7 @@ use anyhow::Result;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokeira_types::{ArchetypeId, NamespaceId};
 
-use super::{AttributeLookupError, NO_ARCHETYPE_MATCH, archetype_division_to_id};
+use super::{AttributeLookupError, NO_ARCHETYPE_MATCH, ScalarTuple, archetype_division_to_id};
 use crate::{
     query_parser::{ComparisonOp, Expr, IsSuffix, ParsedQuery, Value, parse_query},
     store::VisibilityStore,
@@ -73,9 +73,9 @@ pub struct QueryRefusal(pub String);
 /// Compile a visibility query for `surface`.
 ///
 /// An empty workflow query still selects the default division. Errors are
-/// either a [`QueryRefusal`] (the caller's query is wrong) or an
-/// `AttributeLookupError` (the registry could not be
-/// read); callers tell them apart with `anyhow::Error::is`.
+/// a [`QueryRefusal`] for conversion failures, an `AttributeLookupError` for
+/// registry failures, or a scalar tuple that the SQL store cannot execute.
+/// The query service supplies the operation name for the last case.
 pub async fn compile_query<S: VisibilityStore + ?Sized>(
     input: Option<&str>,
     namespace_id: NamespaceId,
@@ -92,10 +92,17 @@ pub async fn compile_query<S: VisibilityStore + ?Sized>(
             resolved.insert(name.to_owned(), field);
         }
     }
-    let mut compiled = Compiler {
+    let mut compiler = Compiler {
         resolved: &resolved,
+        first_tuple: None,
+    };
+    let mut compiled = compiler.compile(&parsed)?;
+    // Only a successful conversion may reach SQL. Never let a discarded
+    // predicate turn into an unfiltered read (common/persistence/visibility/store/sql/visibility_store.go:395-422,635-650 @ v1.32.0).
+    if let Some(mut failure) = compiler.first_tuple {
+        failure.grouped = compiled.group_by.is_some();
+        return Err(failure.into());
     }
-    .compile(&parsed)?;
     // Even a grouping alias suppresses the default, but a custom field shadowing
     // that alias does not (common/persistence/visibility/store/query/converter.go:196-232,507-509 @ v1.32.0).
     // Only explicit names need resolution. The predefined keyword's ID is
@@ -159,9 +166,9 @@ fn collect_expr_columns<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
             collect_expr_columns(left, out);
             collect_expr_columns(right, out);
         }
-        Expr::Not(inner) => collect_expr_columns(inner, out),
+        Expr::Not(inner) | Expr::Paren(inner) => collect_expr_columns(inner, out),
         Expr::Comparison { left, .. } | Expr::Range { left, .. } | Expr::Is { left, .. } => {
-            if let Value::Column(name) = left {
+            if let Value::Column(name) = left.as_ref() {
                 out.push(name);
             }
         }
@@ -463,6 +470,33 @@ impl Read {
         }
     }
 
+    // FTS errors render the typed SQL tuple with SQL quoting, after
+    // ParseValue has stripped boundary quotes (store/sql/query_converter.go:24-35,275-277 @ v1.32.0).
+    fn sql_strings(&self) -> String {
+        match self {
+            Self::Tuple(items) => format!(
+                "({})",
+                items
+                    .iter()
+                    .map(Self::sql_strings)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Go(GoValue::Str(text)) => {
+                let escaped = text
+                    .replace('\\', "\\\\")
+                    .replace('\'', "''")
+                    .replace('"', "\\\"")
+                    .replace('\u{8}', "\\b")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t");
+                format!("'{escaped}'")
+            }
+            _ => unreachable!("Text and KeywordList values have already been checked as strings"),
+        }
+    }
+
     /// `%v` of the value `1.32.0` holds.
     fn go_v(&self) -> String {
         match self {
@@ -486,10 +520,37 @@ fn refuse<T>(message: String) -> Refused<T> {
 
 struct Compiler<'a> {
     resolved: &'a HashMap<String, Option<Resolved>>,
+    first_tuple: Option<ScalarTuple>,
 }
 
-impl Compiler<'_> {
-    fn compile(&self, query: &ParsedQuery) -> Refused<CompiledQuery> {
+impl<'a> Compiler<'a> {
+    // The SQL adapter emits the column and the row verbatim. Report the
+    // first failing operator only after all converter checks have passed.
+    // The status alias for an activity is a varchar, unlike workflow status
+    // (common/searchattribute/sadefs/constants.go:231-251, schema/postgresql/v12/visibility/schema.sql:16-37,44-107
+    // and common/persistence/visibility/store/sql/query_converter.go:143-159,265-293 @ v1.32.0).
+    fn scalar_tuple(&mut self, column: &Resolved, operator: &'static str) -> Option<FilterExpr> {
+        let column_type = match column.attr_type {
+            SearchAttrType::Keyword if column.reader == Reader::ExecutionStatus => "integer",
+            SearchAttrType::Keyword if column.name == "RunId" => "character",
+            SearchAttrType::Keyword => "character varying",
+            SearchAttrType::Int => "bigint",
+            SearchAttrType::Double => "numeric",
+            SearchAttrType::Datetime => "timestamp without time zone",
+            SearchAttrType::Bool => "boolean",
+            SearchAttrType::KeywordList | SearchAttrType::Text => {
+                unreachable!("specialized comparison")
+            }
+        };
+        self.first_tuple.get_or_insert(ScalarTuple {
+            column_type,
+            operator,
+            grouped: false,
+        });
+        None
+    }
+
+    fn compile(&mut self, query: &ParsedQuery) -> Refused<CompiledQuery> {
         if query.has_limit {
             return refuse("operation is not supported: 'LIMIT' clause".to_owned());
         }
@@ -497,7 +558,9 @@ impl Compiler<'_> {
             .filter
             .as_ref()
             .map(|expr| self.expr(expr))
-            .transpose()?;
+            .transpose()?
+            .flatten()
+            .map(|expr| *expr);
         if query.group_by.len() > 1 {
             return refuse(
                 "operation is not supported: 'GROUP BY' clause supports only a single field"
@@ -549,7 +612,7 @@ impl Compiler<'_> {
     }
 
     /// `convertColName` (`converter.go:485-516 @ v1.32.0`).
-    fn column<'v>(&self, value: &'v Value) -> Refused<(&'v str, &Resolved)> {
+    fn column<'v>(&self, value: &'v Value) -> Refused<(&'v str, &'a Resolved)> {
         let Value::Column(alias) = value else {
             return refuse(format!(
                 "invalid expression: must be a column name but was {}",
@@ -563,21 +626,39 @@ impl Compiler<'_> {
     }
 
     /// `convertWhereExpr` (`converter.go:326-354 @ v1.32.0`).
-    fn expr(&self, expr: &Expr) -> Refused<FilterExpr> {
+    fn expr(&mut self, expr: &Expr) -> Refused<Option<Box<FilterExpr>>> {
         match expr {
-            Expr::And(left, right) => Ok(FilterExpr::And(
-                Box::new(self.expr(left)?),
-                Box::new(self.expr(right)?),
-            )),
-            Expr::Or(left, right) => Ok(FilterExpr::Or(
-                Box::new(self.expr(left)?),
-                Box::new(self.expr(right)?),
-            )),
-            Expr::Not(inner) => Ok(FilterExpr::Not(Box::new(self.expr(inner)?))),
-            Expr::Value(Value::Func) => {
+            // None records a SQL execution error. Convert both branches so
+            // a later converter refusal still wins (query/converter.go:374-398 @ v1.32.0).
+            Expr::And(left, right) | Expr::Or(left, right) => {
+                let pair = self.expr(left)?.zip(self.expr(right)?);
+                Ok(pair.map(|(left, right)| {
+                    let combine = if matches!(expr, Expr::And(..)) {
+                        FilterExpr::And
+                    } else {
+                        FilterExpr::Or
+                    };
+                    Box::new(combine(left, right))
+                }))
+            }
+            Expr::Paren(inner) => self.expr(inner),
+            Expr::Not(inner) => Ok(self.expr(inner)?.map(|e| Box::new(FilterExpr::Not(e)))),
+            _ => Ok(self.leaf(expr)?.map(Box::new)),
+        }
+    }
+
+    // Keep the much larger unboxed predicates and diagnostics out of the
+    // recursive walk. Parentheses and Boolean operators can alternate down
+    // the whole nesting budget in a single accepted query.
+    fn leaf(&mut self, expr: &Expr) -> Refused<Option<FilterExpr>> {
+        match expr {
+            Expr::And(..) | Expr::Or(..) | Expr::Paren(_) | Expr::Not(_) => {
+                unreachable!("handled by the Boolean walk")
+            }
+            Expr::Value(value) if matches!(**value, Value::Func) => {
                 refuse("operation is not supported: function expression".to_owned())
             }
-            Expr::Value(Value::Column(_)) => {
+            Expr::Value(value) if matches!(**value, Value::Column(_)) => {
                 refuse("invalid expression: incomplete expression".to_owned())
             }
             Expr::Value(value) => refuse(format!(
@@ -590,8 +671,8 @@ impl Compiler<'_> {
                     field: column.field.clone(),
                 };
                 match suffix {
-                    IsSuffix::Null => Ok(is_null),
-                    IsSuffix::NotNull => Ok(FilterExpr::Not(Box::new(is_null))),
+                    IsSuffix::Null => Ok(Some(is_null)),
+                    IsSuffix::NotNull => Ok(Some(FilterExpr::Not(Box::new(is_null)))),
                     _ => refuse(
                         "invalid expression: 'IS' operator can only be used as 'IS NULL' or 'IS NOT NULL'"
                             .to_owned(),
@@ -610,7 +691,13 @@ impl Compiler<'_> {
 
     /// `convertRangeCond` (`converter.go:438-465 @ v1.32.0`): the type is checked
     /// before either end is read.
-    fn range(&self, left: &Value, negated: bool, from: &Value, to: &Value) -> Refused<FilterExpr> {
+    fn range(
+        &mut self,
+        left: &Value,
+        negated: bool,
+        from: &Value,
+        to: &Value,
+    ) -> Refused<Option<FilterExpr>> {
         let (alias, column) = self.column(left)?;
         if !matches!(
             column.attr_type,
@@ -626,21 +713,35 @@ impl Compiler<'_> {
         }
         let low = read_value(alias, column, from)?;
         let high = read_value(alias, column, to)?;
+        // PostgreSQL expands BETWEEN into inclusive bounds, and NOT
+        // BETWEEN into the two strict comparisons outside the range
+        // (common/persistence/visibility/store/sql/query_converter.go:228-249 @ v1.32.0).
+        if matches!(low, Read::Tuple(_)) {
+            return Ok(self.scalar_tuple(column, if negated { "<" } else { ">=" }));
+        }
+        if matches!(high, Read::Tuple(_)) {
+            return Ok(self.scalar_tuple(column, if negated { ">" } else { "<=" }));
+        }
         let between = FilterExpr::Between {
             field: column.field.clone(),
-            low: scalar(column, low, from)?,
-            high: scalar(column, high, to)?,
+            low: low.into_filter_value(column.attr_type),
+            high: high.into_filter_value(column.attr_type),
         };
-        Ok(if negated {
+        Ok(Some(if negated {
             FilterExpr::Not(Box::new(between))
         } else {
             between
-        })
+        }))
     }
 
     /// `convertComparisonExpr` (`converter.go:401-436 @ v1.32.0`): field, then value,
     /// then operator.
-    fn comparison(&self, left: &Value, op: ComparisonOp, right: &Value) -> Refused<FilterExpr> {
+    fn comparison(
+        &mut self,
+        left: &Value,
+        op: ComparisonOp,
+        right: &Value,
+    ) -> Refused<Option<FilterExpr>> {
         let (alias, column) = self.column(left)?;
         let read = read_value(alias, column, right)?;
         if !operator_allowed(column.attr_type, op) {
@@ -660,16 +761,30 @@ impl Compiler<'_> {
                         right.to_sql()
                     ));
                 };
-                let values = items
-                    .into_iter()
-                    .map(|item| scalar(column, item, right))
-                    .collect::<Refused<Vec<_>>>()?;
+                // IN compares each candidate with = (NOT IN uses <>).
+                // A KeywordList tests JSON containment instead. A record
+                // becomes an object which cannot match a stored string, so
+                // only the other candidates contribute to the disjunction
+                // (common/persistence/sql/sqlplugin/postgresql/query_converter.go:66-81,212-246 @ v1.32.0).
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    if matches!(item, Read::Tuple(_)) {
+                        if column.attr_type == SearchAttrType::KeywordList {
+                            continue;
+                        }
+                        return Ok(self.scalar_tuple(
+                            column,
+                            if op == ComparisonOp::In { "=" } else { "<>" },
+                        ));
+                    }
+                    values.push(item.into_filter_value(column.attr_type));
+                }
                 let in_list = FilterExpr::In { field, values };
-                Ok(if op == ComparisonOp::NotIn {
+                Ok(Some(if op == ComparisonOp::NotIn {
                     FilterExpr::Not(Box::new(in_list))
                 } else {
                     in_list
-                })
+                }))
             }
             ComparisonOp::StartsWith | ComparisonOp::NotStartsWith => {
                 let (Read::Go(GoValue::Str(prefix)) | Read::Status(prefix)) = read else {
@@ -681,14 +796,49 @@ impl Compiler<'_> {
                     ));
                 };
                 let starts_with = FilterExpr::StartsWith { field, prefix };
-                Ok(if op == ComparisonOp::NotStartsWith {
+                Ok(Some(if op == ComparisonOp::NotStartsWith {
                     FilterExpr::Not(Box::new(starts_with))
                 } else {
                     starts_with
-                })
+                }))
             }
             _ => {
-                let value = scalar(column, read, right)?;
+                if matches!(read, Read::Tuple(_)) {
+                    // PostgreSQL requires a Text string but accepts
+                    // jsonb_build_array(('x','y')) for KeywordList. An empty
+                    // membership test preserves UNKNOWN on absent attributes
+                    // even under NOT (common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-65,92-104,237-246 @ v1.32.0).
+                    match column.attr_type {
+                        SearchAttrType::Text => {
+                            return refuse(format!(
+                                "invalid expression: unexpected value type (expected string, got {})",
+                                read.sql_strings()
+                            ));
+                        }
+                        SearchAttrType::KeywordList => {
+                            let empty = FilterExpr::In {
+                                field,
+                                values: Vec::new(),
+                            };
+                            return Ok(Some(if op == ComparisonOp::Ne {
+                                FilterExpr::Not(Box::new(empty))
+                            } else {
+                                empty
+                            }));
+                        }
+                        _ => {
+                            return Ok(self.scalar_tuple(
+                                column,
+                                if op == ComparisonOp::Ne {
+                                    "<>"
+                                } else {
+                                    op.as_sql()
+                                },
+                            ));
+                        }
+                    }
+                }
+                let value = read.into_filter_value(column.attr_type);
                 if column.attr_type == SearchAttrType::Text
                     && let FilterValue::String(text) = &value
                     && text_search_tokens(text).is_empty()
@@ -708,7 +858,7 @@ impl Compiler<'_> {
                     ComparisonOp::Ge => CompareOp::Ge,
                     other => unreachable!("operator {other:?} is refused for every type"),
                 };
-                Ok(FilterExpr::Compare { field, op, value })
+                Ok(Some(FilterExpr::Compare { field, op, value }))
             }
         }
     }
@@ -720,24 +870,10 @@ fn int_as_double(value: i64) -> f64 {
     value as f64
 }
 
-/// A single value where the operator needs one. `1.32.0` hands a value list to the
-/// database there, which cannot compare a column with it; Tokeira refuses it with
-/// the text the `Text` comparison gives (`postgresql/query_converter.go:97-104 @
-/// v1.32.0`).
-fn scalar(column: &Resolved, read: Read, written: &Value) -> Refused<FilterValue> {
-    if let Read::Tuple(_) = read {
-        return refuse(format!(
-            "invalid expression: unexpected value type (expected string, got {})",
-            written.to_sql()
-        ));
-    }
-    Ok(read.into_filter_value(column.attr_type))
-}
-
 /// `parseValueExpr` (`converter.go:518-601 @ v1.32.0`).
 fn read_value(alias: &str, column: &Resolved, value: &Value) -> Refused<Read> {
     match value {
-        Value::Str(_) | Value::Int(_) | Value::Float(_) => {
+        Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Literal { .. } => {
             let parsed = parse_literal(value)?;
             match column.reader {
                 Reader::ExecutionStatus => read_status(parsed),
@@ -756,15 +892,29 @@ fn read_value(alias: &str, column: &Resolved, value: &Value) -> Refused<Read> {
             .map(|item| read_value(alias, column, item))
             .collect::<Refused<Vec<_>>>()
             .map(Read::Tuple),
-        Value::Unary { minus, operand } => {
-            if !matches!(**operand, Value::Int(_) | Value::Float(_)) {
+        Value::Unary { op, operand } => {
+            if !matches!(*op, "+" | "-") {
+                return refuse(format!(
+                    "operation is not supported: unary operator {}",
+                    go_quote(op)
+                ));
+            }
+            if !matches!(
+                **operand,
+                Value::Int(_) | Value::Float(_) | Value::Literal { .. }
+            ) {
                 return refuse(format!(
                     "invalid expression: unary operator not supported in {}",
                     go_quote(&value.to_sql())
                 ));
             }
             let read = read_value(alias, column, operand)?;
-            if !minus {
+            if *op == "+"
+                && matches!(
+                    read,
+                    Read::Go(GoValue::Int(_) | GoValue::Float(_)) | Read::Duration(_)
+                )
+            {
                 return Ok(read);
             }
             // Go negates int64 with wraparound.
@@ -783,7 +933,10 @@ fn read_value(alias: &str, column: &Resolved, value: &Value) -> Refused<Read> {
             "operation is not supported: column name on the right side of comparison expression (did you forget to quote {}?)",
             go_quote(name)
         )),
-        Value::Null | Value::Paren(_) => refuse(format!(
+        Value::Unsupported("*sqlparser.GroupConcatExpr") => {
+            refuse("operation is not supported: 'group_concat'".to_owned())
+        }
+        Value::Null | Value::Paren(_) | Value::Unsupported(_) => refuse(format!(
             "invalid expression: unexpected value type {}",
             value.go_type()
         )),
@@ -797,7 +950,13 @@ fn read_value(alias: &str, column: &Resolved, value: &Value) -> Refused<Read> {
 fn parse_literal(value: &Value) -> Refused<GoValue> {
     match value {
         Value::Str(text) => Ok(GoValue::Str(text.trim_matches('\'').to_owned())),
-        Value::Int(text) | Value::Float(text) => {
+        Value::Int(text) | Value::Float(text) | Value::Literal { raw: text, .. } => {
+            // Hex and bit literals supply their digits to the decimal reader,
+            // but errors print the SQL spelling (query/converter.go:612-627
+            // and common/sqlquery/query.go:51-71 @ v1.32.0).
+            if text.is_empty() {
+                return Ok(GoValue::Str(String::new()));
+            }
             if let Ok(number) = text.parse::<i64>() {
                 return Ok(GoValue::Int(number));
             }
@@ -806,7 +965,7 @@ fn parse_literal(value: &Value) -> Refused<GoValue> {
                 Ok(number) if number.is_finite() => Ok(GoValue::Float(number)),
                 _ => refuse(format!(
                     "invalid expression: unable to parse value {}",
-                    go_quote(text)
+                    go_quote(&value.to_sql())
                 )),
             }
         }

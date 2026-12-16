@@ -16,8 +16,9 @@ use tokeira_types::{
 };
 
 use crate::{
-    CompiledFilter, ExecutionRow, MAX_PAGE_SIZE, PageBounds, PageToken, QuerySurface, SortOrder,
-    VisibilityStore, compile_query,
+    CompiledFilter, ExecutionRow, InvalidVisibilityQuery, MAX_PAGE_SIZE, PageBounds, PageToken,
+    QuerySurface, SortOrder, VisibilityStore,
+    query_service::{Operation, PreparedQuery, prepare_query},
 };
 
 /// Read-only discovery for one namespace and archetype.
@@ -166,23 +167,29 @@ impl ComponentVisibility {
         }
     }
 
-    async fn filter(&self, query: Option<&str>) -> Result<CompiledFilter, ComponentQueryError> {
-        let mut filter = compile_query(
+    async fn prepare(
+        &self,
+        query: Option<&str>,
+        operation: Operation,
+    ) -> Result<PreparedQuery, ComponentQueryError> {
+        prepare_query(
+            self.store.as_ref(),
             query,
             self.namespace_id,
-            self.store.as_ref(),
             QuerySurface::Component,
+            operation,
         )
         .await
-        .map(|compiled| compiled.filter)
-        .map_err(|error| {
-            if error.is::<crate::filter::AttributeLookupError>() {
-                ComponentQueryError::Store(error)
-            } else {
-                // Same wire shape as the public endpoints' refusal.
-                ComponentQueryError::InvalidQuery(format!("invalid query: {error}"))
-            }
-        })?;
+        .map_err(|error| match error.downcast::<InvalidVisibilityQuery>() {
+            Ok(refusal) => ComponentQueryError::InvalidQuery(refusal.to_string()),
+            Err(other) => ComponentQueryError::Store(other),
+        })
+    }
+
+    fn filter(&self, prepared: PreparedQuery) -> Result<CompiledFilter, ComponentQueryError> {
+        let mut filter = prepared
+            .map_err(|error| ComponentQueryError::Store(error.into()))?
+            .filter;
         // Scope is never accepted from a predicate or cursor. Even a forged
         // continuation only changes position within this handle's fixed scope.
         filter.archetype = Some(self.archetype_id);
@@ -199,12 +206,13 @@ impl ComponentVisibility {
             return Err(ComponentQueryError::InvalidPageSize(request.page_size));
         }
         let query = request.query.as_deref().unwrap_or_default().trim();
+        let prepared = self.prepare(Some(query), Operation::List).await?;
         let after = request
             .next_page_token
             .as_deref()
             .map(|token| self.decode_cursor(token, query))
             .transpose()?;
-        let filter = self.filter(Some(query)).await?;
+        let filter = self.filter(prepared)?;
         let result = self
             .store
             .list_component_executions(
@@ -241,7 +249,7 @@ impl ComponentVisibility {
     /// Count matching projected executions in this handle's scope. This is a
     /// separate read from any list call, so concurrent transitions may change it.
     pub async fn count(&self, query: Option<&str>) -> Result<i64, ComponentQueryError> {
-        let filter = self.filter(query).await?;
+        let filter = self.filter(self.prepare(query, Operation::Count).await?)?;
         self.store
             .count_executions(self.namespace_id, &filter, None)
             .await

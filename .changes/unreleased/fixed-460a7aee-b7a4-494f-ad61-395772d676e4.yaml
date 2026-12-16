@@ -1,0 +1,5 @@
+kind: fixed
+body: Deeply nested visibility queries and batch selectors return a result or an error without exhausting the worker stack.
+time: 2026-12-16T13:33:59+00:00
+custom:
+    Slice: 460a7aee-b7a4-494f-ad61-395772d676e4

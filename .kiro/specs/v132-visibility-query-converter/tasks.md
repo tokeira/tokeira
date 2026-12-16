@@ -272,3 +272,48 @@ has a required property-based test task. Corpus checkpoints run the named suites
       record the registry exclusions. [Schedules](../v132-lifecycle-fidelity/tasks.md)
       record one pass each for the counts and next-action filters.
     - _Requirements: 11.1–11.3, 12.1, 12.2_
+
+- [x] 3. Match SQL parsing, execution errors and indexed comparisons
+  - [x] 3.1 Distinguish syntax failures from conversion failures.
+    - DONE. `unsupported_sql_preserves_the_node_and_its_position` checks the
+      SQL node, clause handling and error position. `sql_literals_keep_the_parser_value_and_error_spelling`
+      checks bind variables, numeric literals and malformed input.
+      `unsupported_expressions_share_the_nesting_limit` checks both sides of the bound.
+    - _Requirements: 13.1–13.5_
+  - [x] 3.2 Report scalar tuple errors after conversion.
+    - DONE. `scalar_tuple_does_not_mask_conversion_failures` checks precedence.
+      Workflow and activity tests check operation names. The edge test
+      `visibility_sql_execution_failure_reaches_the_wire_unchanged` checks the
+      status and message.
+    - _Requirements: 13.6–13.7_
+  - [x] 3.3 Check Text and KeywordList matching in both stores.
+    - DONE. `text_comparison_matches_any_token_and_negates_the_entire_match`
+      checks the SQL and its parameters. `a_workflows_tokenless_text_is_a_value_negation_returns`
+      compares the same queries on both stores. `prop_three_valued_negation_in_memory`
+      covers whole KeywordList elements and absent values.
+    - _Requirements: 4.6, 13.8–13.9_
+  - [x] 3.4 Property test for Text comparisons.
+    - DONE. `prop_text_matches_any_query_term` checks Property 10 using generated
+      stored and requested terms, including duplicates and missing attributes.
+    - _Requirements: 4.6, 13.8_
+
+  - [x] 3.5 Keep SQL parsing and conversion within the worker stack.
+    - DONE. `deepest_expressions_fit_a_small_debug_stack` and
+      `deeply_nested_visibility_queries_convert_on_a_small_stack` exercise
+      the nesting bound. `case_bodies_preserve_syntax_and_enclosing_nesting`
+      checks nested CASE syntax. The converter tests cover qualified stars,
+      COLLATE, INTERVAL, CAST and subqueries with joins, derived tables,
+      UNION and FOR UPDATE.
+    - _Requirements: 13.1, 13.4, 13.13_
+  - [x] 3.6 Match PostgreSQL record comparisons and error ordering.
+    - DONE. `postgres_tuple_errors_name_the_physical_column_and_operator`
+      checks pgx messages. `keyword_list_records_cannot_match_strings_and_preserve_unknown`
+      checks containment. `lists_convert_before_decoding_then_execute` and
+      `component_queries_separate_conversion_cursor_and_sql_failures`
+      cover token precedence and the embedder's store error.
+    - _Requirements: 13.6–13.7, 13.9–13.11_
+  - [x] 3.7 Keep membership parameter counts independent of list length.
+    - DONE. `large_memberships_bind_the_candidates_that_match_in_memory`
+      checks 70,000 terms against memory and SQLx encoding.
+      `mixed_numeric_membership_preserves_exact_integers` checks mixed types.
+    - _Requirements: 13.8–13.9, 13.12_

@@ -234,6 +234,10 @@ async fn negated_comparisons_answer_as_the_in_memory_store_does() -> Result<()> 
         ("Tags != 'a'", 1),
         ("NOT Tags = 'a'", 1),
         ("Tags NOT IN ('a')", 1),
+        ("Tags = ('a','b')", 0),
+        ("Tags != ('a','b')", 2),
+        ("Tags IN ('a',('a','b'))", 1),
+        ("Tags NOT IN (('a','b'))", 2),
         ("Num != 2", 1),
         ("NOT (Num = 1 AND Kw = 'x')", 2),
         ("NOT Kw IS NULL", 2),
@@ -295,10 +299,22 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
             .map(|row| row.run_id.0)
             .collect::<std::collections::BTreeSet<_>>()
     };
+    let words = (0..70_000).map(|i| format!("word{i}")).collect::<Vec<_>>();
+    let large_text = format!("Notes = '{} hello'", words.join(" "));
+    let large_in = format!("WorkflowId IN ('{}')", words.join("','"));
     for (query, expected) in [
+        (large_text.as_str(), 1),
+        (large_in.as_str(), 0),
         ("Notes != 'a'", 2),
         ("NOT Notes = 'hello'", 1),
         ("Notes = 'hello'", 1),
+        ("Notes = 'hello goodbye'", 1),
+        ("Notes = 'hello hello'", 1),
+        ("Notes = 'goodbye world'", 0),
+        ("Notes != 'hello goodbye'", 1),
+        ("Notes != 'goodbye world'", 2),
+        ("NOT Notes = 'hello goodbye'", 1),
+        ("NOT Notes != 'hello goodbye'", 1),
         ("Notes IS NULL", 1),
         ("Notes IS NOT NULL", 2),
     ] {

@@ -778,12 +778,14 @@ fn eval_text_compare(text: &str, op: CompareOp, value: &FilterValue) -> Result<b
     let FilterValue::String(candidate) = value else {
         return Ok(false);
     };
-    let candidates = text_search_tokens(candidate);
-    let indexed = InMemoryVisibilityStore::index_text(text);
-    let contains = !candidates.is_empty()
-        && candidates
-            .iter()
-            .all(|candidate| indexed.iter().any(|token| token == candidate));
+    // PostgreSQL joins the query terms with OR, then negates the
+    // whole match for != (sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0).
+    let candidates = text_search_tokens(candidate)
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let contains = InMemoryVisibilityStore::index_text(text)
+        .iter()
+        .any(|token| candidates.contains(token));
     match op {
         CompareOp::Eq => Ok(contains),
         CompareOp::Ne => Ok(!contains),

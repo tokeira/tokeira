@@ -1377,6 +1377,11 @@ enum SqlValue {
     Text(String),
     Timestamp(time::OffsetDateTime),
     Uuid(Uuid),
+    Bools(Vec<bool>),
+    Floats(Vec<f64>),
+    Ints(Vec<i64>),
+    Strings(Vec<String>),
+    Timestamps(Vec<time::OffsetDateTime>),
 }
 
 struct SqlCompiler {
@@ -1600,25 +1605,20 @@ fn compile_custom_compare(
         bail!("{attr_type:?} does not support ordered comparison operators");
     }
     if attr_type == SearchAttrType::Text {
-        // A literal that is not one token matches no cell: `=` is false, and `!=` is
-        // true exactly when the run has a value.
-        let Some(value) = (match value {
-            FilterValue::String(value) => normalize_text_literal(value),
-            _ => None,
-        }) else {
-            return match op {
-                CompareOp::Ne => compile_presence(
-                    &FieldRef::Custom {
-                        name: String::new(),
-                        attr_id,
-                        attr_type,
-                    },
-                    compiler,
-                ),
-                _ => Ok("FALSE".to_owned()),
-            };
+        // Each distinct term can match a different cell. Use the same
+        // versioned membership and NULL-aware negation as IN
+        // (common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0).
+        let tokens = match value {
+            FilterValue::String(value) => text_search_tokens(value),
+            _ => Vec::new(),
         };
-        return compile_text_token_compare(attr_id, op, value, compiler);
+        return compile_cell_in(
+            attr_id,
+            attr_type,
+            tokens.into_iter().map(SqlValue::Text).collect(),
+            op == CompareOp::Ne,
+            compiler,
+        );
     }
     if attr_type == SearchAttrType::KeywordList {
         let value = expect_string_filter(value, attr_type)?;
@@ -1631,21 +1631,6 @@ fn compile_custom_compare(
         );
     }
     compile_scalar_custom_compare(attr_id, attr_type, op, value, compiler)
-}
-
-fn compile_text_token_compare(
-    attr_id: AttrId,
-    op: CompareOp,
-    value: String,
-    compiler: &mut SqlCompiler,
-) -> Result<String> {
-    compile_multi_value_compare(
-        SearchAttrType::Text,
-        attr_id,
-        op,
-        SqlValue::Text(value),
-        compiler,
-    )
 }
 
 fn compile_multi_value_compare(
@@ -1704,6 +1689,57 @@ fn compile_scalar_custom_compare(
     ))
 }
 
+// The PostgreSQL Bind message has a 16-bit parameter count. Use the same
+// array parameters as the run-key reads in this store, so list length never
+// determines the number of parameters. An Int field also accepts fractions.
+// Separate the two numeric types to avoid rounding large i64 candidates
+// through f64. Negating a union of matches requires every set to miss.
+fn compile_membership(
+    column: &str,
+    values: Vec<SqlValue>,
+    negated: bool,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    let mut strings = Vec::new();
+    let mut ints = Vec::new();
+    let mut floats = Vec::new();
+    let mut bools = Vec::new();
+    let mut times = Vec::new();
+    for value in values {
+        match value {
+            SqlValue::Text(s) => strings.push(s),
+            SqlValue::Int(i) => ints.push(i),
+            SqlValue::Float(f) => floats.push(f),
+            SqlValue::Bool(b) => bools.push(b),
+            SqlValue::Timestamp(t) => times.push(t),
+            _ => bail!("expected scalar search attribute candidates"),
+        }
+    }
+    let mut tests = Vec::new();
+    let operator = if negated { "<> ALL" } else { "= ANY" };
+    for array in [
+        (!strings.is_empty()).then_some(SqlValue::Strings(strings)),
+        (!ints.is_empty()).then_some(SqlValue::Ints(ints)),
+        (!floats.is_empty()).then_some(SqlValue::Floats(floats)),
+        (!bools.is_empty()).then_some(SqlValue::Bools(bools)),
+        (!times.is_empty()).then_some(SqlValue::Timestamps(times)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let bind = compiler.push(array);
+        tests.push(format!("{column} {operator}({bind})"));
+    }
+    match tests.len() {
+        0 => bail!("empty membership must be handled as a presence test"),
+        1 => Ok(tests.remove(0)),
+        _ => Ok(format!(
+            "({})",
+            tests.join(if negated { " AND " } else { " OR " })
+        )),
+    }
+}
+
 fn compile_in(
     field: &FieldRef,
     values: &[FilterValue],
@@ -1719,16 +1755,11 @@ fn compile_in(
     }
     match field {
         FieldRef::System(field) => {
-            let placeholders = values
+            let values = values
                 .iter()
-                .map(|value| Ok(compiler.push(sql_value_from_filter(value)?)))
+                .map(sql_value_from_filter)
                 .collect::<Result<Vec<_>>>()?;
-            Ok(format!(
-                "{} {} ({})",
-                system_column(*field),
-                if negated { "NOT IN" } else { "IN" },
-                placeholders.join(", ")
-            ))
+            compile_membership(system_column(*field), values, negated, compiler)
         }
         FieldRef::Custom {
             attr_id, attr_type, ..
@@ -1743,9 +1774,6 @@ fn compile_custom_in(
     negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
-    let table = index_table(attr_type)?;
-    let column = attr_value_column(attr_type);
-    let type_id = attr_type.to_db_smallint();
     let sql_values = if attr_type == SearchAttrType::Text {
         values
             .iter()
@@ -1762,6 +1790,19 @@ fn compile_custom_in(
             .map(|value| sql_value_for_attr(attr_type, value))
             .collect::<Result<Vec<_>>>()?
     };
+    compile_cell_in(attr_id, attr_type, sql_values, negated, compiler)
+}
+
+fn compile_cell_in(
+    attr_id: AttrId,
+    attr_type: SearchAttrType,
+    sql_values: Vec<SqlValue>,
+    negated: bool,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    let table = index_table(attr_type)?;
+    let column = attr_value_column(attr_type);
+    let type_id = attr_type.to_db_smallint();
     if sql_values.is_empty() {
         return if negated {
             compile_presence(
@@ -1782,25 +1823,16 @@ fn compile_custom_in(
             SearchAttrType::KeywordList | SearchAttrType::Text
         )
     {
-        let placeholders = sql_values
-            .into_iter()
-            .map(|value| compiler.push(value))
-            .collect::<Vec<_>>();
-        let matching = format!("idx.{column} IN ({})", placeholders.join(", "));
+        let matching = compile_membership(&format!("idx.{column}"), sql_values, false, compiler)?;
         return compile_multi_value_none(attr_type, attr_id, &matching, compiler);
     }
     let attr = compiler.push(SqlValue::Int(i64_from_u64(
         attr_id.0,
         "search attribute id",
     )?));
-    let placeholders = sql_values
-        .into_iter()
-        .map(|value| compiler.push(value))
-        .collect::<Vec<_>>();
+    let matching = compile_membership(column, sql_values, negated, compiler)?;
     Ok(format!(
-        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {} ({}))",
-        if negated { "NOT IN" } else { "IN" },
-        placeholders.join(", ")
+        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {matching})"
     ))
 }
 
@@ -2118,6 +2150,11 @@ fn bind_sql_values<'q>(
             SqlValue::Text(value) => query.bind(value.clone()),
             SqlValue::Timestamp(value) => query.bind(*value),
             SqlValue::Uuid(value) => query.bind(*value),
+            SqlValue::Bools(values) => query.bind(values),
+            SqlValue::Floats(values) => query.bind(values),
+            SqlValue::Ints(values) => query.bind(values),
+            SqlValue::Strings(values) => query.bind(values),
+            SqlValue::Timestamps(values) => query.bind(values),
         };
     }
     query
@@ -2642,6 +2679,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use proptest::prelude::*;
+    use sqlx::{Arguments, Execute};
     use time::OffsetDateTime;
     use tokeira_storage::ProjectionContext;
     #[cfg(feature = "dsql-integration")]
@@ -3009,7 +3047,7 @@ mod tests {
                     field: close_time.clone(),
                     values: vec![at.clone()],
                 }),
-                "AND close_time NOT IN ($2)",
+                "AND close_time <> ALL($2)",
             ),
             (
                 not(FilterExpr::Between {
@@ -3107,7 +3145,7 @@ mod tests {
     }
 
     #[test]
-    fn text_eq_normalizes_single_token_and_rejects_multi_token() {
+    fn text_comparison_matches_any_token_and_negates_the_entire_match() {
         let field = FieldRef::Custom {
             name: "text".to_owned(),
             attr_id: AttrId(9),
@@ -3135,11 +3173,124 @@ mod tests {
         assert!(sql.contains("text_token"));
         assert_eq!(
             values,
-            vec![SqlValue::Int(9), SqlValue::Text("hello".to_owned())]
+            vec![
+                SqlValue::Int(9),
+                SqlValue::Strings(vec!["hello".to_owned()])
+            ]
         );
         let (sql, values, _) = compile_filter(&multi, 2).unwrap();
-        assert_eq!(sql, "AND FALSE");
-        assert!(values.is_empty());
+        assert!(sql.contains("text_token = ANY($3)"));
+        assert_eq!(values[0], SqlValue::Int(9));
+        let SqlValue::Strings(tokens) = &values[1] else {
+            panic!("expected text array")
+        };
+        assert_eq!(tokens.len(), 2);
+        assert!(tokens.contains(&"hello".into()));
+        assert!(tokens.contains(&"world".into()));
+        for expr in [
+            not(multi.expr.unwrap()),
+            FilterExpr::Compare {
+                field: custom(SearchAttrType::Text),
+                op: CompareOp::Ne,
+                value: FilterValue::String("Hello world hello".into()),
+            },
+        ] {
+            let (sql, values, _) = compile_filter(
+                &CompiledFilter {
+                    expr: Some(expr),
+                    archetype: None,
+                },
+                2,
+            )
+            .unwrap();
+            assert!(sql.contains("SUM(CASE WHEN idx.text_token = ANY($2)"));
+            assert!(sql.ends_with(") = 0"));
+            assert_eq!(values.len(), 2);
+            assert_eq!(values[1], SqlValue::Int(9));
+        }
+    }
+
+    #[test]
+    fn mixed_numeric_membership_preserves_exact_integers() {
+        let exact = 9_007_199_254_740_993;
+        for (negated, expected) in [
+            (false, "(value = ANY($2) OR value = ANY($3))"),
+            (true, "(value <> ALL($2) AND value <> ALL($3))"),
+        ] {
+            let mut compiler = SqlCompiler::new(2);
+            let sql = compile_membership(
+                "value",
+                vec![SqlValue::Int(exact), SqlValue::Float(0.5)],
+                negated,
+                &mut compiler,
+            )
+            .unwrap();
+            assert_eq!(sql, expected);
+            assert_eq!(
+                compiler.values,
+                [SqlValue::Ints(vec![exact]), SqlValue::Floats(vec![0.5])]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn large_memberships_bind_the_candidates_that_match_in_memory() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let mut context = test_projection_context(ExecutionStatus::Running);
+        let ns = context.namespace_id;
+        let words = (0..70_000).map(|n| format!("word{n}")).collect::<Vec<_>>();
+        let last = words.last().unwrap().clone();
+        for (name, ty) in [
+            ("Notes", SearchAttrType::Text),
+            ("Kw", SearchAttrType::Keyword),
+        ] {
+            store.register_attr(ns, name.into(), ty).await.unwrap();
+        }
+        context.search_attributes = SearchAttributes(
+            [
+                ("Notes".into(), SearchAttrValue::Text(last.clone())),
+                ("Kw".into(), SearchAttrValue::Keyword(last.clone())),
+            ]
+            .into(),
+        );
+        context.workflow_id = WorkflowId(last.clone());
+        context.business_id = last.clone();
+        let record = ProjectionRecord {
+            partition_id: 0,
+            fanout: 1,
+            run_key: RunKey(Uuid::new_v4()),
+            transition_seq: TransitionSeq(1),
+            context,
+        };
+        crate::VisibilitySink::new(store.clone())
+            .apply(&record, 0)
+            .await
+            .unwrap();
+        for query in [
+            format!("Notes = '{}'", words.join(" ")),
+            format!("Kw IN ('{}')", words.join("','")),
+            format!("WorkflowId IN ('{}')", words.join("','")),
+        ] {
+            let filter =
+                crate::compile_query(Some(&query), ns, &store, crate::QuerySurface::Component)
+                    .await
+                    .unwrap()
+                    .filter;
+            let count = store.count_executions(ns, &filter, None).await.unwrap();
+            assert_eq!(count.total_count, 1);
+            let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+            assert!(sql.contains("= ANY("));
+            assert!(values.len() <= 2);
+            let query = sqlx::query(AssertSqlSafe(sql)).bind(ns.0);
+            let mut query = bind_sql_values(query, &values);
+            let arguments = query.take_arguments().unwrap().unwrap();
+            assert_eq!(arguments.len(), values.len() + 1);
+            let Some(SqlValue::Strings(array)) = values.last() else {
+                panic!("expected a single text array")
+            };
+            assert_eq!(array.len(), words.len());
+            assert!(array.contains(&last));
+        }
     }
 
     #[test]
@@ -3165,7 +3316,10 @@ mod tests {
         assert!(sql.contains("text_token"));
         assert_eq!(
             values,
-            vec![SqlValue::Int(9), SqlValue::Text("hello".to_owned())]
+            vec![
+                SqlValue::Int(9),
+                SqlValue::Strings(vec!["hello".to_owned()])
+            ]
         );
     }
 

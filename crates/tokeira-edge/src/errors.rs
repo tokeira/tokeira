@@ -631,6 +631,11 @@ impl From<anyhow::Error> for EdgeError {
         if let Some(blackholed) = value.downcast_ref::<tokeira_runtime::BlackholedQuery>() {
             return Self::FailedPrecondition(blackholed.to_string());
         }
+        // The converter can succeed before SQL rejects a scalar tuple
+        // (common/persistence/visibility/store/sql/visibility_store.go:97-102,420-422 @ v1.32.0).
+        if let Some(failed) = value.downcast_ref::<tokeira_projection::VisibilityQueryFailed>() {
+            return Self::ServiceUnavailable(failed.to_string());
+        }
         // Visibility syntax/type/unknown-attribute failures are client query
         // errors, not projection failures (`List/CountActivityExecutions @ v1.31.0`).
         if let Some(invalid) = value.downcast_ref::<tokeira_projection::InvalidVisibilityQuery>() {
@@ -795,6 +800,15 @@ mod tests {
             status.message(),
             "invalid query: invalid search attribute: Bogus"
         );
+    }
+
+    #[test]
+    fn visibility_sql_execution_failure_reaches_the_wire_unchanged() {
+        let message = "ListWorkflowExecutions operation failed.: ERROR: operator does not exist: character varying = record (SQLSTATE 42883)";
+        let error = anyhow::Error::new(tokeira_projection::VisibilityQueryFailed(message.into()));
+        let status = tonic::Status::from(EdgeError::from(error));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), message);
     }
 
     #[test]

@@ -514,10 +514,21 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(200))]
     #[test]
     fn prop_converter_is_total_and_refusals_have_one_shape(
-        query in prop_oneof![any::<String>(), arb_token_soup(), arb_nested()],
+        query in prop_oneof![
+            any::<String>(), arb_token_soup(), arb_nested(),
+            (any::<u16>(), any::<u16>()).prop_map(|(a,b)| format!("HistoryLength = ({a},{b})")),
+        ],
     ) {
-        let outcome = block_on(workflow(&query));
-        if let Err(message) = outcome {
+        let outcome = block_on(async {
+            let store = seeded_store(&[]).await;
+            compile_query(Some(&query), ns(), &store, QuerySurface::Workflow).await
+        });
+        if let Err(error) = outcome {
+            if error.is::<crate::filter::ScalarTuple>() {
+                prop_assert!(error.to_string().ends_with(" record (SQLSTATE 42883)"));
+                return Ok(());
+            }
+            let QueryRefusal(message) = error.downcast::<QueryRefusal>().expect("in-memory registry");
             prop_assert!(
                 [
                     "malformed SQL query",
@@ -1366,4 +1377,429 @@ async fn a_start_requests_division_is_stored_and_queryable() {
         listed(&store, "TemporalNamespaceDivision IS NULL").await,
         BTreeSet::from([RunKey(Uuid::from_u128(2))])
     );
+}
+
+#[tokio::test]
+async fn unsupported_sql_preserves_the_node_and_its_position() {
+    for (query, expected) in [
+        (
+            "1 + 2",
+            "operation is not supported: expression of type *sqlparser.BinaryExpr",
+        ),
+        (
+            "HistoryLength + 1 = 3",
+            "invalid expression: must be a column name but was *sqlparser.BinaryExpr",
+        ),
+        (
+            "HistoryLength = 1 + 2 * 3",
+            "invalid expression: unexpected value type *sqlparser.BinaryExpr",
+        ),
+        (
+            "HistoryLength > (1 + 2)",
+            "invalid expression: unexpected value type *sqlparser.ParenExpr",
+        ),
+        (
+            "HistoryLength = 1 DIV 2",
+            "invalid expression: unexpected value type *sqlparser.BinaryExpr",
+        ),
+        (
+            "HistoryLength = 2 << 3",
+            "invalid expression: unexpected value type *sqlparser.BinaryExpr",
+        ),
+        (
+            "HistoryLength = 1 +",
+            "malformed SQL query: syntax error at position 47",
+        ),
+        (
+            "WorkflowId = 'a' HAVING",
+            "malformed SQL query: syntax error at position 51",
+        ),
+        (
+            "WorkflowId LIKE 'a%' ESCAPE '!'",
+            "operation is not supported: operator 'LIKE' not supported for Keyword type search attribute 'WorkflowId'",
+        ),
+        (
+            "WorkflowId NOT LIKE 'a%' ESCAPE '!'",
+            "operation is not supported: operator 'NOT LIKE' not supported for Keyword type search attribute 'WorkflowId'",
+        ),
+        (
+            "WorkflowId LIKE 'a%' ESCAPE",
+            "malformed SQL query: syntax error at position 55",
+        ),
+        (
+            "WorkflowId = COUNT(t.*)",
+            "operation is not supported: nested func",
+        ),
+        (
+            "WorkflowId = CAST('x' AS VARCHAR)",
+            "malformed SQL query: syntax error at position 60 near 'varchar'",
+        ),
+        (
+            "WorkflowId = CASE WHEN 1 THEN 2 END",
+            "invalid expression: unexpected value type *sqlparser.CaseExpr",
+        ),
+        (
+            "WorkflowId = 'a' COLLATE utf8mb4_bin",
+            "invalid expression: unexpected value type *sqlparser.CollateExpr",
+        ),
+        (
+            "WorkflowId = INTERVAL 1 DAY",
+            "invalid expression: unexpected value type *sqlparser.IntervalExpr",
+        ),
+        (
+            "WorkflowId IN (SELECT 1 UNION SELECT 2)",
+            "invalid expression: unexpected value type *sqlparser.Subquery",
+        ),
+        (
+            "WorkflowId = (SELECT 1 FROM (SELECT 1) AS d)",
+            "invalid expression: unexpected value type *sqlparser.Subquery",
+        ),
+        (
+            "WorkflowId = (SELECT 1 FROM t JOIN u)",
+            "invalid expression: unexpected value type *sqlparser.Subquery",
+        ),
+        (
+            "WorkflowId = (SELECT 1 FOR UPDATE)",
+            "invalid expression: unexpected value type *sqlparser.Subquery",
+        ),
+        (
+            "WorkflowId = (SELECT WorkflowId FROM runs)",
+            "invalid expression: unexpected value type *sqlparser.Subquery",
+        ),
+        (
+            "WorkflowId IN (SELECT 'x')",
+            "invalid expression: unexpected value type *sqlparser.Subquery",
+        ),
+        (
+            "WorkflowId IN (SELECT FROM runs)",
+            "malformed SQL query: syntax error at position 54 near 'from'",
+        ),
+        (
+            "EXISTS (SELECT 1)",
+            "operation is not supported: expression of type *sqlparser.ExistsExpr",
+        ),
+        (
+            "(SELECT 'a') = 'a'",
+            "invalid expression: must be a column name but was *sqlparser.Subquery",
+        ),
+        (
+            "!WorkflowId = 'a'",
+            "invalid expression: must be a column name but was *sqlparser.UnaryExpr",
+        ),
+        (
+            "!(WorkflowId = 'a')",
+            "operation is not supported: expression of type *sqlparser.UnaryExpr",
+        ),
+        (
+            "WorkflowId = !true",
+            r#"operation is not supported: unary operator "!""#,
+        ),
+        (
+            "WorkflowId = ~1",
+            r#"operation is not supported: unary operator "~""#,
+        ),
+        (
+            "WorkflowId = CURRENT_TIMESTAMP",
+            "operation is not supported: nested func",
+        ),
+        (
+            "WorkflowId = CURRENT_TIMESTAMP(3)",
+            "malformed SQL query: syntax error at position 60 near '3'",
+        ),
+        (
+            "WorkflowId = LEFT()",
+            "malformed SQL query: syntax error at position 47",
+        ),
+        (
+            "LEFT(WorkflowId, 2) = 'ab'",
+            "invalid expression: must be a column name but was *sqlparser.FuncExpr",
+        ),
+        (
+            "WorkflowId = SUBSTR(WorkflowId, 1)",
+            "invalid expression: unexpected value type *sqlparser.SubstrExpr",
+        ),
+        (
+            "WorkflowId = SUBSTR('foo', 1)",
+            "malformed SQL query: syntax error at position 53 near 'foo'",
+        ),
+        (
+            "WorkflowId = CAST('x' AS CHAR)",
+            "invalid expression: unexpected value type *sqlparser.ConvertExpr",
+        ),
+        (
+            "WorkflowId = GROUP_CONCAT(WorkflowType)",
+            "operation is not supported: 'group_concat'",
+        ),
+        (
+            "WorkflowId = IF(1=1, 'x', 'y')",
+            "operation is not supported: nested func",
+        ),
+        (
+            "WorkflowId = DATABASE()",
+            "operation is not supported: nested func",
+        ),
+        (
+            "WorkflowId = VALUES(WorkflowId)",
+            "invalid expression: unexpected value type *sqlparser.ValuesFuncExpr",
+        ),
+        (
+            "WorkflowId = COUNT(*)",
+            "operation is not supported: nested func",
+        ),
+    ] {
+        assert_eq!(refused(query).await, expected, "{query}");
+    }
+    for (query, base) in [
+        ("WorkflowId = 'a' HAVING Bogus = 'b'", "WorkflowId = 'a'"),
+        (
+            "GROUP BY ExecutionStatus HAVING count(*) > 1",
+            "GROUP BY ExecutionStatus",
+        ),
+        (
+            "WorkflowId = 'a' HAVING TemporalNamespaceDivision = 'z'",
+            "WorkflowId = 'a'",
+        ),
+    ] {
+        assert_eq!(
+            workflow(query).await.unwrap(),
+            workflow(base).await.unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn sql_literals_keep_the_parser_value_and_error_spelling() {
+    for (query, expected) in [
+        (
+            "WorkflowId = ?",
+            r#"invalid expression: unable to parse value ":v1""#,
+        ),
+        (
+            "WorkflowId = :name",
+            r#"invalid expression: unable to parse value ":name""#,
+        ),
+        (
+            "WorkflowId IN ::ids",
+            "invalid expression: unexpected value type sqlparser.ListArg",
+        ),
+        (
+            "WorkflowId = ::ids",
+            "malformed SQL query: syntax error at position 46 near '::ids'",
+        ),
+        (
+            "WorkflowId = 0xAB",
+            r#"invalid expression: unable to parse value "0xAB""#,
+        ),
+        (
+            "WorkflowId = x'AB'",
+            r#"invalid expression: unable to parse value "X'AB'""#,
+        ),
+        (
+            "WorkflowId = x'F'",
+            "malformed SQL query: syntax error at position 45 near 'F'",
+        ),
+        (
+            "WorkflowId = x'0g'",
+            "malformed SQL query: syntax error at position 44 near '0'",
+        ),
+        (
+            "WorkflowId = b'12'",
+            "malformed SQL query: syntax error at position 44 near '1'",
+        ),
+        (
+            "WorkflowId = B'101'",
+            "invalid expression: invalid value type for search attribute WorkflowId of type Keyword: 101 (type: int64)",
+        ),
+        (
+            "HistoryLength = 1e",
+            r#"invalid expression: unable to parse value "1e""#,
+        ),
+        (
+            "HistoryLength = 1E+",
+            r#"invalid expression: unable to parse value "1E+""#,
+        ),
+        (
+            "HistoryLength = .1e-",
+            r#"invalid expression: unable to parse value ".1e-""#,
+        ),
+        (
+            "HistoryLength = 1ex",
+            "malformed SQL query: syntax error at position 46 near '1e'",
+        ),
+    ] {
+        assert_eq!(refused(query).await, expected, "{query}");
+    }
+    for (literal, decimal) in [("x'10'", "10"), ("b'11'", "11")] {
+        assert_eq!(
+            compiled_expr(&format!("HistoryLength = {literal}")).await,
+            compiled_expr(&format!("HistoryLength = {decimal}")).await
+        );
+    }
+}
+
+#[tokio::test]
+async fn scalar_tuple_does_not_mask_conversion_failures() {
+    for (query, expected) in [
+        (
+            "WorkflowId IN (('x'))",
+            "invalid expression: unexpected value type *sqlparser.ParenExpr",
+        ),
+        (
+            "HistoryLength = (1,2) AND Bad = 1",
+            "invalid search attribute: Bad",
+        ),
+        (
+            "HistoryLength = (1,2) ORDER BY WorkflowId",
+            "operation is not supported: 'ORDER BY' clause",
+        ),
+        (
+            "HistoryLength BETWEEN (1,2) AND 'x'",
+            r#"invalid expression: invalid value type for search attribute HistoryLength of type Int: "x" (type: string)"#,
+        ),
+        (
+            "WorkflowId STARTS_WITH ('x','y')",
+            r#"invalid expression: right-hand side of "starts_with" operator must be a literal string (got: [x y])"#,
+        ),
+        (
+            "CustomTextField = ('x','y')",
+            "invalid expression: unexpected value type (expected string, got ('x', 'y'))",
+        ),
+    ] {
+        assert_eq!(refused(query).await, expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn postgres_tuple_errors_name_the_physical_column_and_operator() {
+    let store = seeded_store(&[]).await;
+    for (query, comparison) in [
+        ("RunId = ('x','y')", "character ="),
+        ("ParentRunId != ('x','y')", "character varying <>"),
+        (
+            "CustomKeywordField IN ('a',('b','c'))",
+            "character varying =",
+        ),
+        ("CustomBoolField = (true,false)", "boolean ="),
+        ("CustomDoubleField >= (1.5,2)", "numeric >="),
+        ("CustomIntField NOT IN ((1,2),3)", "bigint <>"),
+        (
+            "CustomDatetimeField < (1,2)",
+            "timestamp without time zone <",
+        ),
+        (
+            "StartTime BETWEEN 1 AND (2,3)",
+            "timestamp without time zone <=",
+        ),
+        (
+            "ExecutionDuration NOT BETWEEN ('1s','2s') AND '3s'",
+            "bigint <",
+        ),
+        (
+            "ExecutionStatus = ('Running','Completed') OR HistoryLength > (1,2)",
+            "integer =",
+        ),
+    ] {
+        let error = compile_query(Some(query), ns(), &store, QuerySurface::Workflow)
+            .await
+            .unwrap_err();
+        assert!(error.is::<ScalarTuple>(), "{query}: {error}");
+        assert_eq!(
+            error.to_string(),
+            format!("ERROR: operator does not exist: {comparison} record (SQLSTATE 42883)"),
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn keyword_list_records_cannot_match_strings_and_preserve_unknown() {
+    let store = seeded_store(&[]).await;
+    let sink = VisibilitySink::new(store.clone());
+    for (id, value) in [(1, Some("x")), (2, Some("y")), (3, None)] {
+        let mut attrs = SearchAttributes::default();
+        if let Some(value) = value {
+            attrs.0.insert(
+                "CustomKeywordListField".into(),
+                SearchAttrValue::KeywordList(vec![value.into()]),
+            );
+        }
+        sink.apply(&record(id, attrs, None), 0).await.unwrap();
+    }
+    for (query, ids) in [
+        ("CustomKeywordListField = ('x','y')", vec![]),
+        ("CustomKeywordListField != ('x','y')", vec![1, 2]),
+        ("NOT CustomKeywordListField = ('x','y')", vec![1, 2]),
+        ("CustomKeywordListField IN ('x',('x','y'))", vec![1]),
+        ("CustomKeywordListField NOT IN ('x',('x','y'))", vec![2]),
+        ("CustomKeywordListField NOT IN (('x','y'))", vec![1, 2]),
+    ] {
+        let expected = ids
+            .into_iter()
+            .map(|id| RunKey(Uuid::from_u128(id)))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(listed(&store, query).await, expected, "{query}");
+    }
+}
+
+// Feature: v132-visibility-query-converter, Property 10
+// Equality selects a present text with any shared token, inequality its present complement.
+proptest! {
+    #[test]
+    fn prop_text_matches_any_query_term(
+        stored in prop::collection::vec(0u8..6, 0..8),
+        sought in prop::collection::vec(0u8..6, 1..8),
+    ) {
+        let words = |tokens: &[u8]| tokens.iter().map(|n| format!("word{n}")).collect::<Vec<_>>().join(" ");
+        let intersects = sought.iter().any(|term| stored.contains(term));
+        block_on(async {
+            let store = seeded_store(&[]).await;
+            let sink = VisibilitySink::new(store.clone());
+            let attributes = SearchAttributes([("CustomTextField".into(), SearchAttrValue::Text(words(&stored)))].into());
+            sink.apply(&record(1, attributes, None), 0).await.unwrap();
+            sink.apply(&record(2, SearchAttributes::default(), None), 0).await.unwrap();
+            for (op, matches) in [("=", intersects), ("!=", !intersects)] {
+                let q = format!("CustomTextField {op} '{}'", words(&sought));
+                let expected = if matches { BTreeSet::from([RunKey(Uuid::from_u128(1))]) } else { BTreeSet::new() };
+                assert_eq!(listed(&store,&q).await, expected, "{q}");
+            }
+        });
+    }
+}
+
+#[test]
+fn deeply_nested_visibility_queries_convert_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            block_on(async {
+                let store = seeded_store(&[]).await;
+                let n = 199;
+                let query = format!(
+                    "WorkflowId = {}1{}",
+                    "(SELECT 1 FROM t WHERE ".repeat(n),
+                    ")".repeat(n)
+                );
+                let error = compile_on(&store, QuerySurface::Workflow, &query)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error,
+                    "invalid expression: unexpected value type *sqlparser.Subquery"
+                );
+                let query = format!(
+                    "{}WorkflowId = 'x'{}",
+                    "(WorkflowId = 'y' OR ".repeat(n),
+                    ")".repeat(n)
+                );
+                assert!(listed(&store, &query).await.is_empty());
+                let tuple = format!("HistoryLength = {}1{}", "(1,".repeat(n), ")".repeat(n));
+                let error = compile_query(Some(&tuple), ns(), &store, QuerySurface::Workflow)
+                    .await
+                    .unwrap_err();
+                assert!(error.is::<ScalarTuple>());
+            })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

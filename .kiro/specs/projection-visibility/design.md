@@ -145,8 +145,13 @@ enum SqlValue {
     Float(f64),
     Bool(bool),
     Timestamp(OffsetDateTime),
-    Smallint(i16),
+    OptionalTimestamp(Option<OffsetDateTime>),
     Uuid(Uuid),
+    Bools(Vec<bool>),
+    Floats(Vec<f64>),
+    Ints(Vec<i64>),
+    Strings(Vec<String>),
+    Timestamps(Vec<OffsetDateTime>),
 }
 
 /// Compile a FilterExpr tree into a SQL WHERE clause fragment.
@@ -176,7 +181,7 @@ fn compile_filter_sql(
 
 **Custom attribute predicate patterns:**
 
-Filter predicates on custom search attributes use the typed index tables directly. For scalar types (Keyword, Int, Bool, Datetime, Double), the index contains one row per value. For KeywordList and Text, the index tables contain one row per element/token, which naturally provides the correct Temporal semantics: element-membership for KeywordList and token-matching for Text.
+Scalar predicates test one value per attribute. KeywordList predicates test individual elements. Text predicates test the tokens indexed for the run's current version. The [visibility query converter design](../v132-visibility-query-converter/design.md#sql-store-decisions) explains how the stores combine those tokens and handle missing attributes.
 
 ```sql
 -- Keyword equality (one value per row)
@@ -194,18 +199,22 @@ NOT EXISTS (
     AND idx.value = $3
 )
 
--- Text token-matching: query literal is normalized (lowercased) before comparison
--- matches if any token equals the normalized filter value
-run_key IN (SELECT run_key FROM sa_text_token_idx WHERE namespace_id = $1 AND attr_id = $2 AND value = $3)
-
--- Text inequality: matches only if no token equals the normalized filter value
-NOT EXISTS (
-  SELECT 1 FROM sa_text_token_idx idx
-  WHERE idx.namespace_id = vis_execution.namespace_id
-    AND idx.run_key = vis_execution.run_key
-    AND idx.attr_id = $2
-    AND idx.value = $3
+-- Text Eq for Notes = 'hello world'. Either term can match.
+(run_key, authority_epoch, source_transition_seq) IN (
+  SELECT run_key, authority_epoch, source_transition_seq
+  FROM execution_visibility_attr_cell
+  WHERE namespace_id = $1 AND attr_id = $2 AND attr_type = 6
+    AND text_token = ANY($3)
 )
+
+-- Text Ne for Notes != 'hello world'. A missing attribute makes SUM return NULL.
+(SELECT SUM(CASE WHEN idx.text_token = ANY($2) THEN 1 ELSE 0 END)
+ FROM execution_visibility_attr_cell idx
+ WHERE idx.namespace_id = execution_visibility_current.namespace_id
+   AND idx.run_key = execution_visibility_current.run_key
+   AND idx.authority_epoch = execution_visibility_current.authority_epoch
+   AND idx.source_transition_seq = execution_visibility_current.source_transition_seq
+   AND idx.attr_id = $3 AND idx.attr_type = 6) = 0
 
 -- Int range
 run_key IN (SELECT run_key FROM sa_int_idx WHERE namespace_id = $1 AND attr_id = $2 AND value >= $3 AND value <= $4)
@@ -216,13 +225,30 @@ run_key IN (SELECT run_key FROM sa_keyword_idx WHERE namespace_id = $1 AND attr_
 -- KeywordList STARTS_WITH: matches if any element starts with the prefix
 run_key IN (SELECT run_key FROM sa_keyword_list_idx WHERE namespace_id = $1 AND attr_id = $2 AND value LIKE $3)
 
--- Text STARTS_WITH: prefix is lowercased and LIKE-escaped before matching against tokens
-run_key IN (SELECT run_key FROM sa_text_token_idx WHERE namespace_id = $1 AND attr_id = $2 AND value LIKE $3)
+-- An internal Text StartsWith uses the same version check as Eq.
+(run_key, authority_epoch, source_transition_seq) IN (
+  SELECT run_key, authority_epoch, source_transition_seq
+  FROM execution_visibility_attr_cell
+  WHERE namespace_id = $1 AND attr_id = $2 AND attr_type = 6
+    AND text_token LIKE $3 ESCAPE '\'
+)
 ```
 
-The per-element/per-token index structure means positive membership operators (`Eq`, `In`, `StartsWith`) naturally return the correct run_keys — a row exists in the index if and only if the attribute contains that element/token. Negative membership (`Ne`) must use `NOT EXISTS` anti-semijoin semantics; `value <> $N` is incorrect because a multi-value attribute containing both the rejected value and another value would still have a row satisfying the inequality.
+**Text comparisons.** `Eq` matches when the stored value and the literal share any token. `Ne` matches when the attribute is present and they share none. For example, `hello there` matches `Notes = 'hello world'`. Testing each token for inequality would also accept `there` and incorrectly select the same run for `!=`.
 
-**Text literal normalization:** Text stored values and Text query literals both use the same tokenizer: lowercase alphanumeric token extraction. `Eq` and `Ne` accept a query literal only when it normalizes to exactly one token. A zero-token or multi-token literal compiles/evaluates as `FALSE` for `Eq` and `TRUE` for `Ne`. `In` normalizes each candidate independently, discards candidates that do not normalize to exactly one token, and compiles/evaluates as `FALSE` if no normalized candidates remain. `StartsWith` lowercases the prefix and applies LIKE escaping; it does not require full-token extraction because it is a prefix predicate.
+DSQL binds the distinct query tokens as one text array. The same rule applies to each type of `IN` candidate. For example, 70,000 strings take one parameter. A mixed integer and floating-point list takes two so that the integers keep their precision. Positive membership combines the `= ANY` tests with `OR`. A scalar negative test combines `<> ALL` with `AND`.
+
+Both Text predicates use the run's current version so a token from an earlier value cannot match. For `Ne`, the sum counts matching cells. A stored value such as `''` has a cell with a null token, so the sum is zero. A missing attribute has no cells, so the sum is `NULL` and neither comparison selects the run.
+
+**Text literal normalization.** Both stores split stored values and query strings into runs of ASCII letters and digits, lowercase them and discard duplicates. Using the same tokenizer keeps existing runs searchable without rebuilding the index.
+
+The [public query converter](../v132-visibility-query-converter/requirements.md) rejects Text `IN` and `NOT IN`. It rejects empty or whitespace-only strings during value validation. For `=` and `!=`, it also rejects a nonblank string such as `'...'` if the index tokenizer finds no tokens.
+
+Filters supplied directly to the stores can express additional cases.
+
+- With no query tokens, `Eq` selects no runs and `Ne` selects exactly the runs with the attribute. DSQL emits `FALSE` and a presence check respectively.
+- `FilterExpr::In` keeps only string candidates that each yield one distinct token. For example, `In(["red fox", "BLUE blue", "..."])` tests only `blue`. DSQL uses the same membership query as `Eq` for the retained tokens and emits `FALSE` if none remain.
+- `StartsWith` uses a lowercase prefix. DSQL escapes it for `LIKE`.
 
 **`FilterExpr::StartsWith` LIKE escaping:** The prefix is escaped by replacing `\` with `\\`, `%` with `\%`, and `_` with `\_` (in that order — backslash first to avoid double-escaping), then appending `%`. The query uses `LIKE $N ESCAPE '\'`. The backslash escape is required because `ESCAPE '\'` makes backslash a semantic character in the LIKE pattern.
 
@@ -673,14 +699,9 @@ Note: V017 (`idx_vis_execution_ns_close`) is updated in-place from `NULLS FIRST`
 
 
 
-### InMemoryVisibilityStore Filter Semantics Fix
+### InMemoryVisibilityStore filter semantics
 
-The current `InMemoryVisibilityStore` has incorrect filter evaluation for KeywordList and Text attributes. The `search_attr_to_filter` function collapses multi-value attributes into a single `FilterValue::String`:
-
-- **KeywordList**: `v.join(",")` — so `CustomKeywordList = "a"` compares against `"a,b"`, which never matches. Should use element-membership.
-- **Text**: returns the full string — so `CustomText = "hello world"` does exact string equality. Should use token-matching.
-
-The fix replaces the single-dispatch `field_value` → `search_attr_to_filter` → `compare` path with type-aware evaluation in `eval_expr` that handles multi-value attributes directly:
+`eval_expr` evaluates KeywordList predicates against individual elements and Text predicates against tokens. For a missing Text attribute it returns unknown, which remains unknown under `NOT`. Neither `Notes = 'hello world'` nor `Notes != 'hello world'` selects a run without `Notes`.
 
 ```rust
 // For KeywordList: element-membership
@@ -693,20 +714,18 @@ FieldRef::Custom { attr_type: SearchAttrType::KeywordList, attr_id, .. } => {
     // For StartsWith("pre"): any element starts with "pre"
     elements.iter().any(|e| /* match against filter value */)
 }
-
-// For Text: token-matching
-FieldRef::Custom { attr_type: SearchAttrType::Text, attr_id, .. } => {
-    let Some(SearchAttrValue::Text(text)) = inner.sa_current.get(&(row.run_key, *attr_id)) else {
-        return false;
-    };
-    let tokens = InMemoryVisibilityStore::index_text(text);
-    // For Compare(Eq, "word"): any token == "word"
-    // For StartsWith("pre"): any token starts with "pre"
-    tokens.iter().any(|t| /* match against filter value */)
-}
 ```
 
-This aligns the in-memory reference with Temporal's documented semantics and with the DSQL index table structure, making behavioral equivalence tests meaningful.
+For a present Text value, `eval_text_compare` tests whether the two sets share a token. Only `Ne` negates this result. A stored empty string shares no token with any literal, so it matches `Ne`.
+
+```rust
+let matches = stored_tokens.iter().any(|token| query_tokens.contains(token));
+match op {
+    CompareOp::Eq => Ok(matches),
+    CompareOp::Ne => Ok(!matches),
+    _ => bail!("Text does not support ordered comparison operators"),
+}
+```
 
 
 ## Correctness Properties
@@ -834,7 +853,7 @@ Unit tests cover specific examples and edge cases:
 - **Filter SQL: system field Compare**: Compile `WorkflowType = "Foo"`, verify SQL contains `workflow_type = $N`.
 - **Filter SQL: system field status Compare**: Compile `ExecutionStatus = Running`, verify SQL uses `execution_status = $N` with `to_db_smallint()` value.
 - **Filter SQL: custom attribute Compare**: Compile a custom Keyword equality, verify SQL contains `run_key IN (SELECT run_key FROM sa_keyword_idx ...)`.
-- **Filter SQL: multi-value Ne**: Compile KeywordList/Text inequality, verify SQL uses `NOT EXISTS` rather than `value <>`.
+- **Filter SQL for multi-value `Ne`**. Verify that the sum counts matching cells for the current version. For Text, `'hello world hello'` binds two terms and the sum must equal zero.
 - **Filter SQL: And/Or composition**: Compile `A AND B`, verify SQL contains `AND`. Compile `A OR B`, verify SQL contains `OR`.
 - **Filter SQL: In clause**: Compile `WorkflowType IN ("A", "B")`, verify SQL contains `IN ($N, $M)`.
 - **Filter SQL: Between clause**: Compile `StartTime BETWEEN t1 AND t2`, verify SQL contains `BETWEEN $N AND $M`.

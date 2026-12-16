@@ -3,23 +3,18 @@
 //! Temporal `1.32.0` reads a visibility query by wrapping it as
 //! `select * from table1 where <query>` and handing it to `sqlparser`
 //! (`common/persistence/visibility/store/query/converter.go:238-256 @ v1.32.0`), then
-//! refusing every SQL form outside a small subset. This module parses exactly that
-//! subset — boolean connectives, the comparison/range/`IS` predicates, and the
-//! `GROUP BY`, `ORDER BY` and `LIMIT` clauses — into a private syntax tree. It owns
-//! syntax only: no registry, no types, no store. `filter.rs` resolves fields, types
-//! values and decides refusals over this tree.
-//!
-//! Some forms are kept in the tree only so the compiler can refuse them with the
-//! converter's own text rather than as a syntax error: function calls, bare values
-//! used as conditions, the `LIKE`/`REGEXP`/`<=>` operators, and `IS TRUE`/`IS FALSE`.
+//! converting only the expressions it uses. We retain the kind of unsupported
+//! SQL expressions because their position in the statement determines the
+//! converter's diagnostic. Parsed HAVING and ESCAPE expressions never enter
+//! field resolution (common/persistence/visibility/store/query/converter.go:257-324,401-435 @ v1.32.0).
 //!
 //! Invariants:
 //! - Parsing never panics and never recurses without bound: every construct that
-//!   `sqlparser` counts toward its nesting limit (`(`, prefix `NOT`, unary `+`/`-`)
+//!   `sqlparser` counts toward its nesting limit (parentheses, NOT, unary operators and INTERVAL)
 //!   counts here too, and the 200th level is refused before descending, the bound
 //!   `sqlparser` itself applies (`incNesting`, `sql.go:22-28`,
-//!   `github.com/temporalio/sqlparser@v0.1.0`). That bound is what keeps hostile input
-//!   from exhausting the stack, so no new limit is introduced.
+//!   `github.com/temporalio/sqlparser@v0.1.0`). CASE bodies use an explicit work list
+//!   because sqlparser accepts them without incrementing that counter.
 //! - A refusal is the text after `invalid query: `, starting `malformed SQL query: `,
 //!   in the `syntax error at position <n> near '<token>'` shape `sqlparser` prints
 //!   (`Tokenizer.Error`, `token.go:434-441`, same module), `<n>` counted over the
@@ -146,9 +141,9 @@ impl fmt::Display for ParseError {
 }
 
 /// A parsed query: the optional `WHERE` expression and the trailing clauses.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ParsedQuery {
-    pub(crate) filter: Option<Expr>,
+    pub(crate) filter: Option<Box<Expr>>,
     pub(crate) group_by: Vec<Value>,
     pub(crate) order_by: Vec<Value>,
     pub(crate) has_limit: bool,
@@ -157,26 +152,29 @@ pub(crate) struct ParsedQuery {
 /// A boolean expression of the `WHERE` clause.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Expr {
+    // Grouping is transparent to WHERE, but a parenthesised scalar in
+    // an IN list is a ParenExpr (sqlparser v0.1.0, sql.y:2818-2826).
+    Paren(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
     Comparison {
-        left: Value,
+        left: Box<Value>,
         op: ComparisonOp,
-        right: Value,
+        right: Box<Value>,
     },
     Range {
-        left: Value,
+        left: Box<Value>,
         negated: bool,
-        from: Value,
-        to: Value,
+        from: Box<Value>,
+        to: Box<Value>,
     },
     Is {
-        left: Value,
+        left: Box<Value>,
         suffix: IsSuffix,
     },
     /// A value standing where a condition belongs (`WorkflowId`, `'a'`, `f()`).
-    Value(Value),
+    Value(Box<Value>),
 }
 
 /// The comparison operators `sqlparser` builds a `ComparisonExpr` for
@@ -252,10 +250,18 @@ pub(crate) enum Value {
     Tuple(Vec<Value>),
     /// A parenthesised single value outside an `IN` list.
     Paren(Box<Value>),
+    /// Bind variables and hex/bit literals have distinct parser and display
+    /// forms (sqlparser v0.1.0, ast.go:2349-2362).
+    Literal {
+        raw: String,
+        sql: String,
+    },
+    /// Only the SQL node type survives for forms conversion never evaluates.
+    Unsupported(&'static str),
     /// A sign over anything but an integer literal; `sqlparser` folds a sign over
     /// an integer literal into the literal itself (`sql.y` unary `-`).
     Unary {
-        minus: bool,
+        op: &'static str,
         operand: Box<Value>,
     },
     Func,
@@ -266,7 +272,10 @@ impl Value {
     pub(crate) fn go_type(&self) -> &'static str {
         match self {
             Self::Column(_) => "*sqlparser.ColName",
-            Self::Str(_) | Self::Int(_) | Self::Float(_) => "*sqlparser.SQLVal",
+            Self::Unsupported(kind) => kind,
+            Self::Str(_) | Self::Int(_) | Self::Float(_) | Self::Literal { .. } => {
+                "*sqlparser.SQLVal"
+            }
             Self::Bool(_) => "sqlparser.BoolVal",
             Self::Null => "*sqlparser.NullVal",
             Self::Tuple(_) => "sqlparser.ValTuple",
@@ -312,8 +321,9 @@ impl Value {
                     .join(", ")
             ),
             Self::Paren(value) => format!("({})", value.to_sql()),
-            Self::Unary { minus, operand } => {
-                let sign = if *minus { '-' } else { '+' };
+            Self::Literal { sql, .. } => sql.clone(),
+            Self::Unsupported(kind) => (*kind).to_owned(),
+            Self::Unary { op: sign, operand } => {
                 // `UnaryExpr.Format` separates a nested unary with a space.
                 if matches!(**operand, Self::Unary { .. }) {
                     format!("{sign} {}", operand.to_sql())
@@ -358,51 +368,78 @@ fn parse_statement(query: &str, offset: usize, has_where: bool) -> Result<Parsed
         tokens,
         pos: 0,
         nesting: 0,
+        cases: Vec::new(),
         offset,
         len: query.len(),
     };
-    let filter = if has_where {
-        Some(parser.parse_expr()?)
-    } else {
-        None
-    };
-    let mut group_by = Vec::new();
-    if parser.eat_keyword(Keyword::Group) {
-        parser.expect_keyword(Keyword::By)?;
-        group_by = parser.parse_value_list()?;
-    }
-    let mut order_by = Vec::new();
-    if parser.eat_keyword(Keyword::Order) {
-        parser.expect_keyword(Keyword::By)?;
-        loop {
-            order_by.push(parser.parse_value()?);
-            if !parser.eat_keyword(Keyword::Asc) {
-                parser.eat_keyword(Keyword::Desc);
-            }
-            if !parser.eat(&Tok::Comma) {
-                break;
-            }
+    let mut query = ParsedQuery::default();
+    let mut parsed = parser.parse_clauses(has_where, &mut query);
+    if parsed.is_ok() {
+        parser.eat(&Tok::Semicolon);
+        if parser.peek() != &Tok::Eof {
+            parsed = Err(Failure::Syntax);
         }
     }
-    let mut has_limit = false;
-    if parser.eat_keyword(Keyword::Limit) {
-        has_limit = true;
-        parser.parse_value()?;
-        if parser.eat(&Tok::Comma) || parser.eat_keyword(Keyword::Offset) {
-            parser.parse_value()?;
+    // CASE does not increase nesting in sqlparser (sql.y:2369-2372). Check the
+    // bodies on a work list, with the enclosing nesting count, so even a
+    // long chain of CASEs cannot consume the thread stack. Retain the first
+    // syntax error in input order, including errors inside a skipped body.
+    let mut first_error = parser.pos;
+    while let Some((start, nesting)) = parser.cases.pop() {
+        parser.pos = start;
+        parser.nesting = nesting;
+        if let Err(error) = parser.case_body()
+            && parser.pos <= first_error
+        {
+            first_error = parser.pos;
+            parsed = Err(error);
         }
     }
-    // `sqlparser` accepts one trailing semicolon after a statement.
-    parser.eat(&Tok::Semicolon);
-    if parser.peek() != &Tok::Eof {
-        return Err(parser.syntax_error());
+    parser.pos = first_error;
+    parsed.map_err(|failure| match failure {
+        Failure::Syntax => parser.syntax_error(),
+        Failure::Nesting => parser.nesting_error(),
+    })?;
+    Ok(query)
+}
+
+// No recovery occurs after a parse error, so the cursor still identifies
+// the offending token on return. Format the diagnostic once at the boundary
+// to keep owned strings out of every recursive Result in a debug build.
+enum Failure {
+    Syntax,
+    Nesting,
+}
+
+type Parsed<T> = Result<T, Failure>;
+
+impl Parser {
+    fn parse_clauses(&mut self, has_where: bool, query: &mut ParsedQuery) -> Parsed<()> {
+        if has_where {
+            query.filter = Some(self.parse_expr()?);
+        }
+        if self.eat_keyword(Keyword::Group) {
+            self.expect_keyword(Keyword::By)?;
+            query.group_by = self.parse_value_list()?;
+        }
+        // HAVING must be grammatical, but the converter only visits WHERE,
+        // GROUP BY and ORDER BY (query/converter.go:257-324 @ v1.32.0).
+        if self.eat_word("having") {
+            self.parse_expr()?;
+        }
+        if self.eat_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            query.order_by = self.parse_order()?;
+        }
+        if self.eat_keyword(Keyword::Limit) {
+            query.has_limit = true;
+            self.parse_value()?;
+            if self.eat(&Tok::Comma) || self.eat_keyword(Keyword::Offset) {
+                self.parse_value()?;
+            }
+        }
+        Ok(())
     }
-    Ok(ParsedQuery {
-        filter,
-        group_by,
-        order_by,
-        has_limit,
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,14 +504,21 @@ enum Tok {
     Str(String),
     Int(String),
     Float(String),
+    Literal {
+        raw: String,
+        sql: String,
+    },
+    ListArg,
     Op(&'static str),
     LParen,
     RParen,
     Comma,
     Dot,
     Semicolon,
-    /// A word `sqlparser` reserves ([`RESERVED_WORDS`]); never valid here.
+    /// Reserved words can introduce special syntax but cannot name fields.
     Reserved,
+    /// Index following the matching END, or EOF if END is missing.
+    Case(usize),
     Other(char),
     Eof,
 }
@@ -484,6 +528,7 @@ struct Spanned {
     tok: Tok,
     /// The token's text as `sqlparser` reports it in `near '<token>'`.
     text: String,
+    quoted: bool,
     end: usize,
 }
 
@@ -505,6 +550,7 @@ fn tokenize(input: &str, offset: usize) -> Result<Vec<Spanned>, ParseError> {
     let bytes = input.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
+    let mut positional = 0;
     while i < bytes.len() {
         let ch = input[i..]
             .chars()
@@ -543,11 +589,69 @@ fn tokenize(input: &str, offset: usize) -> Result<Vec<Spanned>, ParseError> {
             tokens.push(Spanned {
                 tok,
                 text: String::new(),
+                quoted: false,
                 end: i,
             });
             continue;
         }
         let tok = match ch {
+            // sqlparser v0.1.0, token.go:463-475,507-511,627-650,681-698.
+            // A malformed quoted number reports just the valid digits scanned.
+            'x' | 'X' | 'b' | 'B' if bytes.get(i + 1) == Some(&b'\'') => {
+                let hex = ch.eq_ignore_ascii_case(&'x');
+                i += 2;
+                let digits = i;
+                while bytes.get(i).is_some_and(|b| {
+                    if hex {
+                        b.is_ascii_hexdigit()
+                    } else {
+                        matches!(b, b'0' | b'1')
+                    }
+                }) {
+                    i += 1;
+                }
+                let raw = &input[digits..i];
+                let closed = bytes.get(i) == Some(&b'\'');
+                i += usize::from(closed);
+                if !closed || hex && !raw.len().is_multiple_of(2) {
+                    return Err(syntax_error_at(offset, i, (!raw.is_empty()).then_some(raw)));
+                }
+                Tok::Literal {
+                    raw: raw.to_owned(),
+                    sql: format!("{}'{raw}'", ch.to_ascii_uppercase()),
+                }
+            }
+            '?' => {
+                i += 1;
+                positional += 1;
+                let raw = format!(":v{positional}");
+                Tok::Literal {
+                    sql: raw.clone(),
+                    raw,
+                }
+            }
+            ':' => {
+                let list = rest.starts_with("::");
+                i += 1 + usize::from(list);
+                if !bytes.get(i).is_some_and(is_letter) {
+                    return Err(syntax_error_at(offset, i, Some(&input[start..i])));
+                }
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| is_letter(b) || b.is_ascii_digit() || *b == b'.')
+                {
+                    i += 1;
+                }
+                let raw = input[start..i].to_owned();
+                if list {
+                    Tok::ListArg
+                } else {
+                    Tok::Literal {
+                        sql: raw.clone(),
+                        raw,
+                    }
+                }
+            }
             'a'..='z' | 'A'..='Z' | '_' | '@' => {
                 while i < bytes.len()
                     && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'@'))
@@ -582,19 +686,15 @@ fn tokenize(input: &str, offset: usize) -> Result<Vec<Spanned>, ParseError> {
                 i = next;
                 Tok::Str(text)
             }
-            '0'..='9' => {
+            '0'..='9' | '.' if ch != '.' || bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
                 let number = scan_number(input, &mut i);
                 // "A letter cannot immediately follow a number" (`scanNumber`,
                 // `token.go:744-747`): `1a` is refused near `'1'`.
-                if bytes
-                    .get(i)
-                    .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, b'_' | b'@'))
-                {
+                if bytes.get(i).is_some_and(is_letter) {
                     return Err(syntax_error_at(offset, i, Some(&input[start..i])));
                 }
                 number
             }
-            '.' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => scan_number(input, &mut i),
             _ => {
                 i += ch.len_utf8();
                 match ch {
@@ -609,6 +709,18 @@ fn tokenize(input: &str, offset: usize) -> Result<Vec<Spanned>, ParseError> {
                     '!' if bytes.get(i) == Some(&b'=') => {
                         i += 1;
                         Tok::Op("!=")
+                    }
+                    '!' => Tok::Op("!"),
+                    '~' => Tok::Op("~"),
+                    '*' => Tok::Op("*"),
+                    '/' => Tok::Op("/"),
+                    '%' => Tok::Op("%"),
+                    '&' => Tok::Op("&"),
+                    '|' => Tok::Op("|"),
+                    '^' => Tok::Op("^"),
+                    '<' | '>' if bytes.get(i) == bytes.get(start) => {
+                        i += 1;
+                        Tok::Op(if ch == '<' { "<<" } else { ">>" })
                     }
                     '<' => {
                         if input[i..].starts_with("=>") {
@@ -640,20 +752,43 @@ fn tokenize(input: &str, offset: usize) -> Result<Vec<Spanned>, ParseError> {
         // lowered, a string or name unquoted, and nothing for an operator or
         // punctuation (`Tokenizer.Scan`, `token.go:450-600`).
         let text = match &tok {
-            Tok::Str(text) | Tok::Ident(text) => text.clone(),
+            // VARCHAR is a non-reserved keyword, so it can be an identifier
+            // but a bad CAST names the lowered token (sql.y:3187, token.go:375).
+            Tok::Ident(name) if ch != '`' && name.eq_ignore_ascii_case("varchar") => {
+                "varchar".into()
+            }
+            Tok::Str(text) | Tok::Ident(text) | Tok::Literal { raw: text, .. } => text.clone(),
             Tok::Keyword(_) | Tok::Reserved => input[start..i].to_ascii_lowercase(),
             Tok::Op(_) | Tok::LParen | Tok::RParen | Tok::Comma | Tok::Dot | Tok::Semicolon => {
                 String::new()
             }
             _ => input[start..i].to_owned(),
         };
-        tokens.push(Spanned { tok, text, end: i });
+        tokens.push(Spanned {
+            tok,
+            text,
+            quoted: ch == '`',
+            end: i,
+        });
     }
     tokens.push(Spanned {
         tok: Tok::Eof,
         text: String::new(),
+        quoted: false,
         end: input.len(),
     });
+    // Pair only reserved words. A quoted name or a string can spell END.
+    let mut ends = Vec::new();
+    let eof = tokens.len() - 1;
+    for (index, token) in tokens.iter_mut().enumerate().rev() {
+        if token.tok == Tok::Reserved {
+            match token.text.as_str() {
+                "end" => ends.push(index + 1),
+                "case" => token.tok = Tok::Case(ends.pop().unwrap_or(eof)),
+                _ => {}
+            }
+        }
+    }
     Ok(tokens)
 }
 
@@ -690,9 +825,24 @@ fn scan_quoted(input: &str, start: usize, quote: char, escapes: bool) -> Option<
     None
 }
 
+fn is_letter(b: &u8) -> bool {
+    b.is_ascii_alphabetic() || matches!(b, b'_' | b'@')
+}
+
 fn scan_number(input: &str, i: &mut usize) -> Tok {
     let bytes = input.as_bytes();
     let start = *i;
+    if bytes.get(start) == Some(&b'0') && matches!(bytes.get(start + 1), Some(b'x' | b'X')) {
+        *i += 2;
+        while bytes.get(*i).is_some_and(u8::is_ascii_hexdigit) {
+            *i += 1;
+        }
+        let raw = input[start..*i].to_owned();
+        return Tok::Literal {
+            sql: raw.clone(),
+            raw,
+        };
+    }
     let mut float = false;
     while *i < bytes.len() && bytes[*i].is_ascii_digit() {
         *i += 1;
@@ -709,13 +859,13 @@ fn scan_number(input: &str, i: &mut usize) -> Tok {
         if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
             j += 1;
         }
-        if j < bytes.len() && bytes[j].is_ascii_digit() {
-            float = true;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            *i = j;
+        // Even an incomplete exponent belongs to the number. ParseValue
+        // rejects it later (sqlparser v0.1.0, token.go:733-748).
+        float = true;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
         }
+        *i = j;
     }
     let text = input[start..*i].to_owned();
     if float {
@@ -729,6 +879,7 @@ struct Parser {
     tokens: Vec<Spanned>,
     pos: usize,
     nesting: usize,
+    cases: Vec<(usize, usize)>,
     offset: usize,
     len: usize,
 }
@@ -743,12 +894,10 @@ impl Parser {
         &self.tokens[index].tok
     }
 
-    fn advance(&mut self) -> Spanned {
-        let token = self.tokens[self.pos].clone();
+    fn advance(&mut self) {
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
-        token
     }
 
     fn eat(&mut self, tok: &Tok) -> bool {
@@ -764,16 +913,38 @@ impl Parser {
         self.eat(&Tok::Keyword(keyword))
     }
 
-    fn expect(&mut self, tok: &Tok) -> Result<(), ParseError> {
+    fn at_word(&self, word: &str) -> bool {
+        !self.tokens[self.pos].quoted
+            && matches!(self.peek(), Tok::Reserved | Tok::Ident(_))
+            && self.tokens[self.pos].text.eq_ignore_ascii_case(word)
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        if !self.at_word(word) {
+            return false;
+        }
+        self.advance();
+        true
+    }
+
+    fn expect(&mut self, tok: &Tok) -> Parsed<()> {
         if self.eat(tok) {
             Ok(())
         } else {
-            Err(self.syntax_error())
+            Err(Failure::Syntax)
         }
     }
 
-    fn expect_keyword(&mut self, keyword: Keyword) -> Result<(), ParseError> {
+    fn expect_keyword(&mut self, keyword: Keyword) -> Parsed<()> {
         self.expect(&Tok::Keyword(keyword))
+    }
+
+    fn expect_word(&mut self, word: &str) -> Parsed<()> {
+        if self.eat_word(word) {
+            Ok(())
+        } else {
+            Err(Failure::Syntax)
+        }
     }
 
     /// The refusal for the current (unexpected) token.
@@ -789,21 +960,25 @@ impl Parser {
     }
 
     /// Enter one nesting level for the token about to be consumed.
-    fn enter(&mut self) -> Result<(), ParseError> {
+    fn enter(&mut self) -> Parsed<()> {
         self.nesting += 1;
         if self.nesting >= MAX_NESTING {
-            let token = &self.tokens[self.pos];
-            let position = self.offset + token.end + 1;
-            return Err(ParseError(if token.text.is_empty() {
-                format!("malformed SQL query: max nesting level reached at position {position}")
-            } else {
-                format!(
-                    "malformed SQL query: max nesting level reached at position {position} near '{}'",
-                    token.text
-                )
-            }));
+            return Err(Failure::Nesting);
         }
         Ok(())
+    }
+
+    fn nesting_error(&self) -> ParseError {
+        let token = &self.tokens[self.pos];
+        let position = self.offset + token.end + 1;
+        ParseError(if token.text.is_empty() {
+            format!("malformed SQL query: max nesting level reached at position {position}")
+        } else {
+            format!(
+                "malformed SQL query: max nesting level reached at position {position} near '{}'",
+                token.text
+            )
+        })
     }
 
     fn leave(&mut self) {
@@ -812,49 +987,71 @@ impl Parser {
 
     // Precedence, lowest first, as `sql.y` declares it: OR, AND, prefix NOT, then
     // the predicates.
-    fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.parse_and()?;
-        while self.eat_keyword(Keyword::Or) {
-            let right = self.parse_and()?;
-            left = Expr::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+    // Keep just the pointer in each recursive frame. A nested SELECT or
+    // function can re-enter the entire expression grammar up to 199 times.
+    fn parse_expr(&mut self) -> Parsed<Box<Expr>> {
+        self.parse_chain(Keyword::Or, Self::parse_and, Expr::Or)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.parse_not()?;
-        while self.eat_keyword(Keyword::And) {
-            let right = self.parse_not()?;
-            left = Expr::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+    fn parse_and(&mut self) -> Parsed<Box<Expr>> {
+        self.parse_chain(Keyword::And, Self::parse_not, Expr::And)
     }
 
-    fn parse_not(&mut self) -> Result<Expr, ParseError> {
+    // AND and OR are associative even with SQL NULL. Pair adjacent
+    // equal-sized runs as they arrive, preserving the left-to-right order
+    // of conversion errors. A flat chain has no nesting charge, so a
+    // left-deep tree could overflow on conversion or even on drop.
+    fn parse_chain(
+        &mut self,
+        keyword: Keyword,
+        operand: fn(&mut Self) -> Parsed<Box<Expr>>,
+        join: fn(Box<Expr>, Box<Expr>) -> Expr,
+    ) -> Parsed<Box<Expr>> {
+        let mut pending = Vec::new();
+        let mut count = 0usize;
+        loop {
+            let mut right = operand(self)?;
+            count += 1;
+            // Each set bit holds one complete run of that power of two.
+            for _ in 0..count.trailing_zeros() {
+                let left = pending.pop().expect("one run per carry");
+                right = Box::new(join(left, right));
+            }
+            if !self.eat_keyword(keyword) {
+                while let Some(left) = pending.pop() {
+                    right = Box::new(join(left, right));
+                }
+                return Ok(right);
+            }
+            pending.push(right);
+        }
+    }
+
+    fn parse_not(&mut self) -> Parsed<Box<Expr>> {
         if self.peek() == &Tok::Keyword(Keyword::Not) {
             self.enter()?;
             self.advance();
             let inner = self.parse_not()?;
             self.leave();
-            return Ok(Expr::Not(Box::new(inner)));
+            return Ok(Box::new(Expr::Not(inner)));
         }
         self.parse_predicate()
     }
 
-    fn parse_predicate(&mut self) -> Result<Expr, ParseError> {
-        // A parenthesis opening a condition groups an expression; a parenthesis
-        // opening a value list (`(1, 2) = …`) is not a supported left side and is
-        // left to the value parser.
+    fn parse_predicate(&mut self) -> Parsed<Box<Expr>> {
+        if self.eat_word("exists") {
+            return self.parse_exists();
+        }
         if self.peek() == &Tok::LParen && !self.paren_opens_value() {
             self.enter()?;
             self.advance();
             let inner = self.parse_expr()?;
             self.expect(&Tok::RParen)?;
             self.leave();
-            return Ok(inner);
+            return Ok(Box::new(Expr::Paren(inner)));
         }
         let left = self.parse_value()?;
-        let op = match self.peek().clone() {
+        let op = match self.peek() {
             Tok::Op("=") => ComparisonOp::Eq,
             Tok::Op("!=") => ComparisonOp::Ne,
             Tok::Op("<") => ComparisonOp::Lt,
@@ -880,10 +1077,10 @@ impl Parser {
                     (Tok::Keyword(Keyword::True), true) => IsSuffix::NotTrue,
                     (Tok::Keyword(Keyword::False), false) => IsSuffix::False,
                     (Tok::Keyword(Keyword::False), true) => IsSuffix::NotFalse,
-                    _ => return Err(self.syntax_error()),
+                    _ => return Err(Failure::Syntax),
                 };
                 self.advance();
-                return Ok(Expr::Is { left, suffix });
+                return Ok(Box::new(Expr::Is { left, suffix }));
             }
             Tok::Keyword(Keyword::Not) => {
                 let op = match self.peek_at(1) {
@@ -898,50 +1095,76 @@ impl Parser {
                     }
                     _ => {
                         self.advance();
-                        return Err(self.syntax_error());
+                        return Err(Failure::Syntax);
                     }
                 };
                 self.advance();
                 op
             }
-            _ => return Ok(Expr::Value(left)),
+            _ => return Ok(Box::new(Expr::Value(left))),
         };
         self.advance();
         let right = if matches!(op, ComparisonOp::In | ComparisonOp::NotIn) {
-            // `IN` takes a value list (`sql.y` `col_tuple`), never a bare value.
-            if self.peek() != &Tok::LParen {
-                return Err(self.syntax_error());
+            if self.eat(&Tok::ListArg) {
+                Box::new(Value::Unsupported("sqlparser.ListArg"))
+            } else {
+                self.parse_parenthesised(true)?
             }
-            self.parse_parenthesised(true)?
         } else {
             self.parse_value()?
         };
-        Ok(Expr::Comparison { left, op, right })
+        if matches!(op, ComparisonOp::Like | ComparisonOp::NotLike) && self.eat_word("escape") {
+            self.parse_value()?;
+        }
+        Ok(Box::new(Expr::Comparison { left, op, right }))
     }
 
-    fn parse_range(&mut self, left: Value, negated: bool) -> Result<Expr, ParseError> {
+    fn parse_exists(&mut self) -> Parsed<Box<Expr>> {
+        self.open()?;
+        self.parse_select()?;
+        self.close()?;
+        let value = Value::Unsupported("*sqlparser.ExistsExpr");
+        Ok(Box::new(Expr::Value(Box::new(value))))
+    }
+
+    fn parse_range(&mut self, left: Box<Value>, negated: bool) -> Parsed<Box<Expr>> {
         let from = self.parse_value()?;
         self.expect_keyword(Keyword::And)?;
         let to = self.parse_value()?;
-        Ok(Expr::Range {
+        Ok(Box::new(Expr::Range {
             left,
             negated,
             from,
             to,
-        })
+        }))
     }
 
-    /// Whether the `(` at the cursor opens a value list rather than a grouped
-    /// condition: it does when a top-level comma follows before its `)`.
+    /// A subquery, a tuple or a parenthesis followed by a predicate
+    /// operator can stand on the left. Other parentheses group conditions.
     fn paren_opens_value(&self) -> bool {
         let mut depth = 0usize;
-        for token in &self.tokens[self.pos..] {
+        if self.peek_at(1) == &Tok::Reserved && self.tokens[self.pos + 1].text == "select" {
+            return true;
+        }
+        for (index, token) in self.tokens[self.pos..].iter().enumerate() {
             match token.tok {
                 Tok::LParen => depth += 1,
                 Tok::RParen => {
                     depth -= 1;
                     if depth == 0 {
-                        return false;
+                        return matches!(
+                            self.peek_at(index + 1),
+                            Tok::Op(_)
+                                | Tok::Keyword(
+                                    Keyword::In
+                                        | Keyword::Like
+                                        | Keyword::Regexp
+                                        | Keyword::StartsWith
+                                        | Keyword::Not
+                                        | Keyword::Between
+                                        | Keyword::Is
+                                )
+                        );
                     }
                 }
                 Tok::Comma if depth == 1 => return true,
@@ -952,101 +1175,499 @@ impl Parser {
         false
     }
 
-    fn parse_value_list(&mut self) -> Result<Vec<Value>, ParseError> {
-        let mut values = vec![self.parse_value()?];
-        while self.eat(&Tok::Comma) {
-            values.push(self.parse_value()?);
+    fn parse_value_list(&mut self) -> Parsed<Vec<Value>> {
+        let mut values = Vec::new();
+        loop {
+            // A tuple contains expressions, including comparisons. The converter
+            // needs only the node type for a non-value (sql.y:2812-2826).
+            values.push(match *self.parse_expr()? {
+                Expr::Value(value) => *value,
+                Expr::Paren(_) => Value::Unsupported("*sqlparser.ParenExpr"),
+                Expr::Comparison { .. } => Value::Unsupported("*sqlparser.ComparisonExpr"),
+                Expr::Range { .. } => Value::Unsupported("*sqlparser.RangeCond"),
+                Expr::Is { .. } => Value::Unsupported("*sqlparser.IsExpr"),
+                Expr::And(..) => Value::Unsupported("*sqlparser.AndExpr"),
+                Expr::Or(..) => Value::Unsupported("*sqlparser.OrExpr"),
+                Expr::Not(..) => Value::Unsupported("*sqlparser.NotExpr"),
+            });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
         }
         Ok(values)
     }
 
     /// `( value, … )`; a single value outside an `IN` list is a parenthesised value.
-    fn parse_parenthesised(&mut self, list: bool) -> Result<Value, ParseError> {
-        self.enter()?;
-        self.advance();
-        let values = self.parse_value_list()?;
-        self.expect(&Tok::RParen)?;
-        self.leave();
-        if !list && values.len() == 1 {
-            let value = values.into_iter().next().expect("one value");
-            return Ok(Value::Paren(Box::new(value)));
+    fn parse_parenthesised(&mut self, list: bool) -> Parsed<Box<Value>> {
+        self.open()?;
+        if self.at_word("select") {
+            self.parse_select()?;
+            self.close()?;
+            return Ok(Box::new(Value::Unsupported("*sqlparser.Subquery")));
         }
-        Ok(Value::Tuple(values))
+        self.parse_tuple(list)
     }
 
-    fn parse_value(&mut self) -> Result<Value, ParseError> {
-        match self.peek().clone() {
-            Tok::Str(text) => {
-                self.advance();
-                Ok(Value::Str(text))
+    fn parse_tuple(&mut self, list: bool) -> Parsed<Box<Value>> {
+        let values = self.parse_value_list()?;
+        self.close()?;
+        if !list && values.len() == 1 {
+            let value = values.into_iter().next().expect("one value");
+            return Ok(Box::new(Value::Paren(Box::new(value))));
+        }
+        Ok(Box::new(Value::Tuple(values)))
+    }
+
+    fn parse_value(&mut self) -> Parsed<Box<Value>> {
+        let mut value = self.parse_atom()?;
+        if self.collation()? {
+            *value = Value::Unsupported("*sqlparser.CollateExpr");
+        }
+        // Every arithmetic precedence reduces to BinaryExpr. Consume the
+        // operands iteratively so a long sum never grows the stack or the tree
+        // (sqlparser v0.1.0, sql.y:2127-2179).
+        while matches!(
+            self.peek(),
+            Tok::Op("+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>")
+        ) || self.at_word("div")
+            || self.at_word("mod")
+        {
+            self.advance();
+            self.parse_atom()?;
+            self.collation()?;
+            *value = Value::Unsupported("*sqlparser.BinaryExpr");
+        }
+        Ok(value)
+    }
+
+    fn collation(&mut self) -> Parsed<bool> {
+        let mut collated = false;
+        // COLLATE binds to a single operand (sql.y:2183-2186,2468-2476).
+        while self.eat_word("collate") {
+            if !matches!(self.peek(), Tok::Ident(_) | Tok::Str(_)) {
+                return Err(Failure::Syntax);
             }
-            Tok::Int(text) => {
+            self.advance();
+            collated = true;
+        }
+        Ok(collated)
+    }
+
+    fn parse_atom(&mut self) -> Parsed<Box<Value>> {
+        match self.peek() {
+            Tok::LParen => self.parse_parenthesised(false),
+            Tok::Ident(_) if self.peek_at(1) == &Tok::LParen => {
                 self.advance();
-                Ok(Value::Int(text))
+                self.parse_call("")
             }
-            Tok::Float(text) => {
-                self.advance();
-                Ok(Value::Float(text))
+            Tok::Case(end) => {
+                let end = *end;
+                self.cases.push((self.pos + 1, self.nesting));
+                self.pos = end;
+                Ok(Box::new(Value::Unsupported("*sqlparser.CaseExpr")))
             }
-            Tok::Keyword(Keyword::True) => {
-                self.advance();
-                Ok(Value::Bool(true))
+            Tok::Reserved if self.at_word("interval") => self.parse_interval(),
+            Tok::Reserved if self.at_word("binary") => self.parse_unary("binary "),
+            Tok::Reserved if self.at_word("_binary") => self.parse_unary("_binary "),
+            Tok::Reserved => self.parse_reserved(),
+            Tok::Op(op @ ("-" | "+" | "!" | "~")) => self.parse_unary(op),
+            _ => self.parse_leaf(),
+        }
+    }
+
+    fn case_body(&mut self) -> Parsed<()> {
+        if !self.at_word("when") {
+            self.parse_expr()?;
+        }
+        self.expect_word("when")?;
+        loop {
+            self.parse_expr()?;
+            self.expect_word("then")?;
+            self.parse_expr()?;
+            if !self.eat_word("when") {
+                break;
             }
-            Tok::Keyword(Keyword::False) => {
-                self.advance();
-                Ok(Value::Bool(false))
+        }
+        if self.eat_word("else") {
+            self.parse_expr()?;
+        }
+        self.expect_word("end")
+    }
+
+    fn parse_interval(&mut self) -> Parsed<Box<Value>> {
+        // The unit is an identifier outside the value (sql.y:2273-2288).
+        self.enter()?;
+        self.advance();
+        self.parse_value()?;
+        self.identifier()?;
+        self.leave();
+        Ok(Box::new(Value::Unsupported("*sqlparser.IntervalExpr")))
+    }
+
+    fn parse_leaf(&mut self) -> Parsed<Box<Value>> {
+        let value = match self.peek().clone() {
+            Tok::Literal { raw, sql } => Value::Literal { raw, sql },
+            Tok::Str(text) => Value::Str(text),
+            Tok::Int(text) => Value::Int(text),
+            Tok::Float(text) => Value::Float(text),
+            Tok::Keyword(Keyword::True) => Value::Bool(true),
+            Tok::Keyword(Keyword::False) => Value::Bool(false),
+            Tok::Keyword(Keyword::Null) => Value::Null,
+            Tok::Ident(mut name) => {
+                while self.peek_at(1) == &Tok::Dot {
+                    self.advance();
+                    self.advance();
+                    let Tok::Ident(part) = self.peek() else {
+                        return Err(Failure::Syntax);
+                    };
+                    name.push('.');
+                    name.push_str(part);
+                }
+                Value::Column(name)
             }
-            Tok::Keyword(Keyword::Null) => {
-                self.advance();
-                Ok(Value::Null)
+            _ => return Err(Failure::Syntax),
+        };
+        self.advance();
+        Ok(Box::new(value))
+    }
+
+    fn parse_unary(&mut self, op: &'static str) -> Parsed<Box<Value>> {
+        self.enter()?;
+        self.advance();
+        let operand = self.parse_atom()?;
+        self.leave();
+        // `sqlparser` folds a sign over an integer literal into the literal,
+        // and a second minus cancels the first (`sql.y` unary `-`).
+        Ok(Box::new(match *operand {
+            Value::Int(digits) if op == "-" => match digits.strip_prefix('-') {
+                Some(positive) => Value::Int(positive.to_owned()),
+                None => Value::Int(format!("-{digits}")),
+            },
+            Value::Int(digits) if op == "+" => Value::Int(digits),
+            operand => Value::Unary {
+                op,
+                operand: Box::new(operand),
+            },
+        }))
+    }
+}
+
+// SQL syntax parsed only to determine the converter's refusal. Each nested
+// SELECT or call consumes a parenthesis under the same nesting budget as an
+// ordinary value. None of its fields can affect resolution or division scope.
+impl Parser {
+    fn open(&mut self) -> Parsed<()> {
+        if self.peek() != &Tok::LParen {
+            return Err(Failure::Syntax);
+        }
+        self.enter()?;
+        self.advance();
+        Ok(())
+    }
+
+    fn close(&mut self) -> Parsed<()> {
+        self.expect(&Tok::RParen)?;
+        self.leave();
+        Ok(())
+    }
+
+    fn identifier(&mut self) -> Parsed<()> {
+        if !matches!(self.peek(), Tok::Ident(_)) {
+            return Err(Failure::Syntax);
+        }
+        self.advance();
+        Ok(())
+    }
+
+    fn column_name(&mut self) -> Parsed<()> {
+        self.identifier()?;
+        while self.eat(&Tok::Dot) {
+            self.identifier()?;
+        }
+        Ok(())
+    }
+
+    fn parse_order(&mut self) -> Parsed<Vec<Value>> {
+        let mut order_by = Vec::new();
+        loop {
+            order_by.push(*self.parse_value()?);
+            if !self.eat_keyword(Keyword::Asc) {
+                self.eat_keyword(Keyword::Desc);
             }
-            Tok::Ident(name) => {
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        Ok(order_by)
+    }
+
+    // SELECT and function arguments accept table.* and schema.table.*
+    // (sql.y:1632-1648). A qualified star elsewhere is still a syntax error.
+    fn eat_star(&mut self) -> bool {
+        if self.eat(&Tok::Op("*")) {
+            return true;
+        }
+        if matches!(self.peek(), Tok::Ident(_)) && self.peek_at(1) == &Tok::Dot {
+            if self.peek_at(2) == &Tok::Op("*") {
+                self.pos += 3;
+                return true;
+            }
+            if matches!(self.peek_at(2), Tok::Ident(_) | Tok::Reserved)
+                && self.peek_at(3) == &Tok::Dot
+                && self.peek_at(4) == &Tok::Op("*")
+            {
+                self.pos += 5;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn select_items(&mut self) -> Parsed<()> {
+        loop {
+            if !self.eat_star() {
+                self.parse_expr()?;
+                if self.eat_word("as") || matches!(self.peek(), Tok::Ident(_)) {
+                    self.identifier()?;
+                }
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_select(&mut self) -> Parsed<()> {
+        // UNION arms and joins share a SELECT's nesting level. Only a
+        // parenthesised SELECT descends (sql.y:342-380,1568-1580,1693-1705,
+        // 1744-1772,2717-2728). None of these columns reach field resolution
+        // (common/persistence/visibility/store/query/converter.go:518-598 @ v1.32.0).
+        loop {
+            self.expect_word("select")?;
+            if !self.eat_word("distinct") {
+                self.eat_word("all");
+            }
+            self.select_items()?;
+            if self.eat_word("from") {
+                self.parse_tables()?;
+            }
+            let has_where = self.eat_word("where");
+            self.parse_clauses(has_where, &mut ParsedQuery::default())?;
+            if self.eat_word("for") {
+                self.expect_word("update")?;
+            }
+            if !self.eat_word("union") {
+                return Ok(());
+            }
+            if !self.eat_word("all") {
+                self.eat_word("distinct");
+            }
+        }
+    }
+
+    fn parse_tables(&mut self) -> Parsed<()> {
+        self.table_factor()?;
+        loop {
+            if self.eat(&Tok::Comma) {
+                self.table_factor()?;
+                continue;
+            }
+            let outer = self.eat_word("left") || self.eat_word("right");
+            if outer {
+                self.eat_word("outer");
+            } else if !self.eat_word("inner") && !self.eat_word("cross") && !self.at_word("join") {
+                return Ok(());
+            }
+            self.expect_word("join")?;
+            self.table_factor()?;
+            if self.eat_word("on") {
+                self.parse_expr()?;
+            } else if self.eat_word("using") {
+                self.open()?;
+                self.identifier()?;
+                while self.eat(&Tok::Comma) {
+                    self.identifier()?;
+                }
+                self.close()?;
+            } else if outer {
+                return Err(Failure::Syntax);
+            }
+        }
+    }
+
+    fn table_factor(&mut self) -> Parsed<()> {
+        if self.peek() == &Tok::LParen {
+            self.open()?;
+            self.parse_select()?;
+            self.close()?;
+            self.eat_word("as");
+            return self.identifier();
+        }
+        self.column_name()?;
+        if self.eat_word("as") || matches!(self.peek(), Tok::Ident(_)) {
+            self.identifier()?;
+        }
+        Ok(())
+    }
+
+    // Reserved calls have individual grammars and node types. Treating all
+    // of them as identifiers would also accept invalid arities or arguments
+    // (github.com/temporalio/sqlparser v0.1.0, sql.y:2298-2448).
+    fn parse_reserved(&mut self) -> Parsed<Box<Value>> {
+        let name = self.tokens[self.pos].text.clone();
+        match name.as_str() {
+            "current_timestamp" | "current_date" | "current_time" | "localtime"
+            | "localtimestamp" | "utc_time" | "utc_date" | "utc_timestamp" => {
                 self.advance();
                 if self.peek() == &Tok::LParen {
-                    self.enter()?;
-                    self.advance();
-                    if !self.eat(&Tok::RParen) {
-                        self.parse_value_list()?;
-                        self.expect(&Tok::RParen)?;
-                    }
-                    self.leave();
-                    return Ok(Value::Func);
+                    self.open()?;
+                    self.close()?;
                 }
-                let mut name = name;
-                while self.peek() == &Tok::Dot {
-                    self.advance();
-                    let Tok::Ident(part) = self.peek().clone() else {
-                        return Err(self.syntax_error());
-                    };
-                    self.advance();
-                    name.push('.');
-                    name.push_str(&part);
-                }
-                Ok(Value::Column(name))
+                Ok(Box::new(Value::Func))
             }
-            Tok::LParen => self.parse_parenthesised(false),
-            Tok::Op(sign @ ("-" | "+")) => {
-                self.enter()?;
+            "database" | "if" | "left" | "right" | "mod" | "replace" | "group_concat"
+            | "values" | "substr" | "substring" | "convert" | "cast" | "match" => {
                 self.advance();
-                let operand = self.parse_value()?;
-                self.leave();
-                let minus = sign == "-";
-                // `sqlparser` folds a sign over an integer literal into the literal,
-                // and a second minus cancels the first (`sql.y` unary `-`).
-                Ok(match operand {
-                    Value::Int(digits) if minus => match digits.strip_prefix('-') {
-                        Some(positive) => Value::Int(positive.to_owned()),
-                        None => Value::Int(format!("-{digits}")),
-                    },
-                    Value::Int(digits) => Value::Int(digits),
-                    operand => Value::Unary {
-                        minus,
-                        operand: Box::new(operand),
-                    },
-                })
+                self.parse_call(&name)
             }
-            _ => Err(self.syntax_error()),
+            _ => Err(Failure::Syntax),
         }
+    }
+
+    fn parse_call(&mut self, name: &str) -> Parsed<Box<Value>> {
+        self.open()?;
+        let node = match name {
+            "values" => {
+                self.column_name()?;
+                Value::Unsupported("*sqlparser.ValuesFuncExpr")
+            }
+            "substr" | "substring" => {
+                self.parse_substr()?;
+                Value::Unsupported("*sqlparser.SubstrExpr")
+            }
+            "convert" | "cast" => self.parse_conversion(name)?,
+            "group_concat" => {
+                self.parse_concat()?;
+                Value::Unsupported("*sqlparser.GroupConcatExpr")
+            }
+            "match" => {
+                self.parse_match()?;
+                Value::Unsupported("*sqlparser.MatchExpr")
+            }
+            _ => {
+                if !matches!(name, "" | "database") || self.peek() != &Tok::RParen {
+                    if name.is_empty() {
+                        self.eat_word("distinct");
+                    }
+                    self.select_items()?;
+                }
+                Value::Func
+            }
+        };
+        self.close()?;
+        Ok(Box::new(node))
+    }
+
+    fn parse_substr(&mut self) -> Parsed<()> {
+        self.column_name()?;
+        if self.eat_word("from") {
+            self.parse_value()?;
+            self.expect_word("for")?;
+            self.parse_value()?;
+        } else {
+            self.expect(&Tok::Comma)?;
+            self.parse_value()?;
+            if self.eat(&Tok::Comma) {
+                self.parse_value()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_conversion(&mut self, name: &str) -> Parsed<Value> {
+        self.parse_expr()?;
+        if name == "convert" && self.eat_word("using") {
+            self.identifier()?;
+            Ok(Value::Unsupported("*sqlparser.ConvertUsingExpr"))
+        } else {
+            if name == "convert" {
+                self.expect(&Tok::Comma)?;
+            } else {
+                self.expect_word("as")?;
+            }
+            self.convert_type()?;
+            Ok(Value::Unsupported("*sqlparser.ConvertExpr"))
+        }
+    }
+
+    fn parse_concat(&mut self) -> Parsed<()> {
+        self.eat_word("distinct");
+        self.select_items()?;
+        if self.eat_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            self.parse_order()?;
+        }
+        if self.eat_word("separator") {
+            if !matches!(self.peek(), Tok::Str(_)) {
+                return Err(Failure::Syntax);
+            }
+            self.advance();
+        }
+        Ok(())
+    }
+
+    fn parse_match(&mut self) -> Parsed<()> {
+        self.select_items()?;
+        self.close()?;
+        self.expect_word("against")?;
+        self.open()?;
+        self.parse_value()?;
+        if self.eat_keyword(Keyword::In) {
+            if self.eat_word("natural") {
+                if !self.eat_word("language") {
+                    return Err(Failure::Syntax);
+                }
+            } else if !self.eat_word("boolean") {
+                return Err(Failure::Syntax);
+            }
+            self.expect_word("mode")?;
+        }
+        Ok(())
+    }
+
+    fn convert_type(&mut self) -> Parsed<()> {
+        // Only the conversion types in sqlparser v0.1.0, sql.y:2477-2532
+        // allow a CAST to reach the converter.
+        let kind = self.tokens[self.pos].text.to_ascii_lowercase();
+        match kind.as_str() {
+            "signed" | "unsigned" => {
+                self.advance();
+                self.eat_word("integer");
+            }
+            "date" | "json" => {
+                self.advance();
+            }
+            "binary" | "char" | "datetime" | "decimal" | "nchar" | "time" => {
+                self.advance();
+                if self.peek() == &Tok::LParen {
+                    self.open()?;
+                    if !matches!(self.peek(), Tok::Int(_)) {
+                        return Err(Failure::Syntax);
+                    }
+                    self.advance();
+                    if kind == "decimal" && self.eat(&Tok::Comma) {
+                        if !matches!(self.peek(), Tok::Int(_)) {
+                            return Err(Failure::Syntax);
+                        }
+                        self.advance();
+                    }
+                    self.close()?;
+                }
+            }
+            _ => return Err(Failure::Syntax),
+        }
+        Ok(())
     }
 }
 
@@ -1059,7 +1680,7 @@ mod tests {
     }
 
     fn filter(input: &str) -> Expr {
-        parse(input).expect("query parses").filter.expect("filter")
+        *parse(input).expect("query parses").filter.expect("filter")
     }
 
     #[test]
@@ -1097,17 +1718,17 @@ mod tests {
         assert_eq!(
             filter("`WorkflowType` = \"a\\\"b\""),
             Expr::Comparison {
-                left: Value::Column("WorkflowType".into()),
+                left: Box::new(Value::Column("WorkflowType".into())),
                 op: ComparisonOp::Eq,
-                right: Value::Str("a\"b".into()),
+                right: Box::new(Value::Str("a\"b".into())),
             }
         );
         assert_eq!(
             filter("A = 'it''s'"),
             Expr::Comparison {
-                left: Value::Column("A".into()),
+                left: Box::new(Value::Column("A".into())),
                 op: ComparisonOp::Eq,
-                right: Value::Str("it's".into()),
+                right: Box::new(Value::Str("it's".into())),
             }
         );
     }
@@ -1117,11 +1738,11 @@ mod tests {
         let Expr::Comparison { right, .. } = filter("A > -5") else {
             panic!()
         };
-        assert_eq!(right, Value::Int("-5".into()));
+        assert_eq!(*right, Value::Int("-5".into()));
         let Expr::Comparison { right, .. } = filter("A > - -5") else {
             panic!()
         };
-        assert_eq!(right, Value::Int("5".into()));
+        assert_eq!(*right, Value::Int("5".into()));
         let Expr::Comparison { right, .. } = filter("A > -'5'") else {
             panic!()
         };
@@ -1177,6 +1798,124 @@ mod tests {
         assert_eq!(
             parse(&nots).unwrap_err(),
             "malformed SQL query: max nesting level reached at position 827 near 'not'"
+        );
+    }
+
+    #[test]
+    fn unsupported_expressions_share_the_nesting_limit() {
+        for (open, close) in [
+            ("!", ""),
+            ("f(", ")"),
+            ("CAST(", " AS CHAR)"),
+            ("(SELECT ", ")"),
+            ("(", ")"),
+        ] {
+            let nested = |n| format!("WorkflowId = {}1{}", open.repeat(n), close.repeat(n));
+            assert!(parse(&nested(199)).is_ok(), "{open}");
+            assert!(
+                parse(&nested(200))
+                    .unwrap_err()
+                    .starts_with("malformed SQL query: max nesting level reached at position "),
+                "{open}"
+            );
+        }
+    }
+
+    #[test]
+    fn deepest_expressions_fit_a_small_debug_stack() {
+        // Half the default Rust worker stack leaves the other half for the
+        // caller. Run both entry points, including the batch syntax check.
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                for (open, close) in [
+                    ("(", ")"),
+                    ("f(", ")"),
+                    ("CAST(", " AS CHAR)"),
+                    ("CONVERT(", ", CHAR)"),
+                    ("GROUP_CONCAT(", ")"),
+                    ("SUBSTR(a FROM ", " FOR 1)"),
+                    ("(SELECT ", ")"),
+                    ("(SELECT 1 FROM t WHERE ", ")"),
+                    ("(SELECT 1 FROM t HAVING ", ")"),
+                    ("(SELECT 1 WHERE 1 BETWEEN 0 AND ", ")"),
+                    ("(SELECT 1 FROM t JOIN u ON ", ")"),
+                    ("(SELECT 1 FROM ", " AS d)"),
+                    ("!", ""),
+                    ("- ", ""),
+                    ("INTERVAL ", " DAY"),
+                    ("1 + (", ")"),
+                    ("(SELECT 1 FROM t GROUP BY 1 BETWEEN 0 AND ", ")"),
+                    ("(SELECT 1 WHERE 0 OR 1 AND 1 BETWEEN 0 AND ", ")"),
+                    ("(1, 1 BETWEEN 0 AND ", ")"),
+                    ("(SELECT 1 ORDER BY ", ")"),
+                    ("(SELECT 1 LIMIT ", ")"),
+                    ("(SELECT 1 UNION SELECT ", ")"),
+                    ("MATCH(", ") AGAINST ('x')"),
+                    ("MATCH(a) AGAINST (", ")"),
+                    ("BINARY ", ""),
+                    ("~", ""),
+                    ("(SELECT 1 WHERE 1 LIKE 1 ESCAPE ", ")"),
+                    ("NOT ", ""),
+                    ("1 IN (", ")"),
+                    ("EXISTS (SELECT ", ")"),
+                    ("CASE WHEN 1 THEN ", " END"),
+                ] {
+                    let inner = if open == "(SELECT 1 FROM " { "t" } else { "1" };
+                    let n = MAX_NESTING - 1;
+                    let query = format!("{}{inner}{}", open.repeat(n), close.repeat(n));
+                    parse_query(&query).unwrap_or_else(|e| panic!("{open}: {e}"));
+                    validate_batch_query_syntax(&query).unwrap_or_else(|e| panic!("{open}: {e}"));
+                }
+                let n = MAX_NESTING - 1;
+                let selector = format!(
+                    "WorkflowId = {}1{}",
+                    "(SELECT 1 FROM t WHERE ".repeat(n),
+                    ")".repeat(n)
+                );
+                validate_batch_query_syntax(&selector).unwrap();
+                for op in [" AND ", " OR ", " + "] {
+                    let chain = format!("{}1", format!("1{op}").repeat(20_000));
+                    validate_batch_query_syntax(&chain).unwrap();
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn case_bodies_preserve_syntax_and_enclosing_nesting() {
+        for input in [
+            "CASE WHEN 1 THEN END",
+            "CASE 1 ELSE 2 END",
+            "CASE WHEN 1 THEN 2",
+            "CASE WHEN 1 THEN CASE WHEN THEN 1 END ELSE 3 END",
+            "x COLLATE",
+            "INTERVAL 1",
+            "COUNT(t.)",
+            "(SELECT 1 UNION)",
+            "(SELECT 1 FOR)",
+            "(SELECT 1 FROM t JOIN)",
+            "(SELECT 1 FROM (SELECT 1))",
+        ] {
+            assert!(validate_batch_query_syntax(input).is_err(), "{input}");
+        }
+        let cases = format!(
+            "{}1{}",
+            "CASE WHEN 1 THEN ".repeat(2048),
+            " END".repeat(2048)
+        );
+        assert!(parse(&cases).is_ok());
+        let nested = format!(
+            "{}CASE WHEN 1 THEN (1) END{}",
+            "(".repeat(199),
+            ")".repeat(199)
+        );
+        assert!(
+            parse(&nested)
+                .unwrap_err()
+                .contains("max nesting level reached")
         );
     }
 

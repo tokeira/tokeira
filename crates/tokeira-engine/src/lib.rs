@@ -116,9 +116,10 @@ pub use tokeira_config::{
     StartAdmission, TokeiraConfig,
 };
 // A host can inspect the refusal and prepare either a stopped DSQL store
-// or a snapshot without taking a separate storage dependency.
+// or a snapshot without taking a separate storage dependency. InMemoryStore's
+// public test hooks affect only the host's private copy of the snapshot.
 pub use tokeira_storage::{
-    InMemoryStore,
+    InMemoryStore, SnapshotError,
     dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory},
     outbound_upgrade::{
         OutboundPreparationError, OutboundRepair, apply_outbound_recovery, plan_outbound_recovery,
@@ -615,7 +616,8 @@ pub enum EmbeddedStartupPhase {
     ConnectionWarmup,
     /// Assess and apply the release-pinned schema policy.
     Schema,
-    /// Acquire the exclusive embedded owner claim.
+    /// Acquire the exclusive embedded owner claim or check for live writers
+    /// during maintenance without taking a claim.
     Ownership,
     /// Reconstruct runtime state and acquire self-assigned shard leases.
     RuntimeRestore,
@@ -634,7 +636,7 @@ impl std::fmt::Display for EmbeddedStartupPhase {
     }
 }
 
-/// Redacted failure from explicit embedded startup.
+/// Redacted failure from explicit embedded startup or DSQL maintenance admission.
 ///
 /// Lease contention, schema policy, maintenance and quiescence failures carry actionable
 /// diagnostics without a source chain. Other phase failures log their outermost
@@ -696,7 +698,8 @@ pub enum EmbeddedEngineStartError {
     },
     /// The stored schema is unsafe for this release; inspect the compatibility evidence.
     SchemaIncompatible(SchemaIncompatibility),
-    /// Stop all writers and complete [`visibility_maintenance`] before retrying.
+    /// Stop all writers and finish any required outbound recovery before
+    /// reviewing and applying [`visibility_maintenance`].
     VisibilityUpgradeRequired,
     /// Outbound delivery cannot resume until the store is prepared with all writers stopped.
     OutboundRecoveryRequired(OutboundPreparationError),
@@ -808,7 +811,9 @@ impl std::fmt::Display for EmbeddedEngineStartError {
                 )
             }
             Self::VisibilityUpgradeRequired => formatter.write_str(
-                "Visibility upgrade required. Stop all writers. In tokeira_engine, open \
+                "Visibility upgrade required. Stop all writers. \
+                 Complete any required outbound recovery before reviewing the visibility upgrade. \
+                 In tokeira_engine, open \
                  embedded_maintenance_store(&config), review visibility_maintenance(&store, None) \
                  and call visibility_maintenance(&store, Some((&plan.digest, true))). \
                  For a fleet use tokeirad storage visibility-upgrade plan and apply. \
@@ -2222,13 +2227,21 @@ async fn restore_snapshot_store(config: &TokeiraConfig) -> Result<(InMemoryStore
     }
 }
 
-/// Restore a private copy for outbound recovery with the same lease checks as startup.
+/// Restore a private copy of a snapshot and retire the previous engine's leases.
+///
 /// Stop every process that writes the snapshot first. This takes no file lock and
 /// leaves the original bytes untouched. Replace the file only after apply completes.
 ///
 /// Snapshots preserve owners but omit expiry times, so an owned lease would
 /// block recovery forever. Only this fresh copy can safely retire those leases.
 /// DSQL maintenance must refuse live leases because another engine may own them.
+///
+/// # Errors
+///
+/// Corrupt input, unsupported versions and unexpected trailing bytes return
+/// an error that downcasts to [`SnapshotError`]. Restore never migrates,
+/// repairs or guesses at snapshot contents. If lease retirement is fenced,
+/// it returns a plain [`anyhow::Error`] naming the current owner and epoch.
 pub async fn restore_maintenance_snapshot(bytes: &[u8]) -> Result<InMemoryStore> {
     let store = InMemoryStore::from_snapshot(bytes)?;
     retire_snapshot_leases(&store).await?;

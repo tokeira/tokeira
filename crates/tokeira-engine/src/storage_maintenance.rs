@@ -1,6 +1,8 @@
-//! Offline storage review/apply entry point. It never constructs a runtime,
-//! takes a node claim, or opens a listener. Even a refused plan closes the normal
-//! DSQL director so its connection-slot allocation is released.
+//! Offline storage review and apply without a runtime, node claim or listener.
+//! Fleet commands close their DSQL connections even on refusal. The embedded
+//! opener refuses to open the store while a writer lease is live. On success
+//! the host receives an open store and must shut it down. The lease check is
+//! a read, never a lock, so writers must stay stopped throughout maintenance.
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -35,8 +37,12 @@ use tokeira_storage::{
 };
 use tokeira_types::{NamespaceId, RunKey};
 
+use super::{EmbeddedStartupPhase, startup_phase_failure};
+
 // Compile the actual operator examples so a host can follow them using only
 // engine exports. The database calls are never run by the documentation tests.
+// The runbooks live outside the published crate, so these doctests build
+// only from the workspace.
 #[cfg(doctest)]
 #[doc = include_str!("../../../docs/operations/visibility-upgrade.md")]
 #[doc = include_str!("../../../docs/operations/outbound-recovery-cutover.md")]
@@ -50,6 +56,8 @@ struct MaintenanceExamples;
 /// config as startup, including the ready descriptor for a managed cluster.
 ///
 /// Schema refusals downcast to [`crate::EmbeddedEngineStartError`] as at startup.
+/// Connection, schema read and lease read failures downcast to
+/// [`crate::EmbeddedEngineStartError::Phase`] without a database error chain.
 /// A live writer lease refuses even a plan with [`OutboundPreparationError::LiveLeases`].
 /// Wait for leases to expire before retrying. The check takes no lock, so keep
 /// writers stopped until maintenance finishes.
@@ -99,12 +107,20 @@ pub async fn embedded_maintenance_store(config: &EmbeddedEngineConfig) -> Result
     // The embedded startup budget already bounds connection warmup, including
     // waking an idle cluster. A reviewed copy can run longer than that budget.
     let deadline = Instant::now() + Duration::from_millis(config.startup_timeout_ms);
-    let store = DsqlStore::connect_embedded(
+    checked_maintenance_store(DsqlStore::connect_embedded(
         super::dsql_auth_config(&server)?,
         pool,
         WarmupDeadline::new(deadline),
-    )
-    .await?;
+    ))
+    .await
+}
+
+async fn checked_maintenance_store(
+    connection: impl Future<Output = Result<DsqlStore>>,
+) -> Result<DsqlStore> {
+    let store = connection
+        .await
+        .map_err(|error| startup_phase_failure(EmbeddedStartupPhase::ConnectionWarmup, error))?;
     let contract = MigrationRunner::compatibility_contract();
     if let Err(refusal) = admit_embedded_maintenance(
         super::assess_read_only_schema(&store, &contract),
@@ -128,11 +144,16 @@ async fn admit_embedded_maintenance(
 ) -> Result<()> {
     // Older schemas can lack the lease tables. Reading them before admission
     // would hide the actionable migration refusal behind a database error.
-    super::embedded_schema_outcome(&schema.await?)?;
-    ensure!(
-        live_leases.await? == 0,
-        OutboundPreparationError::LiveLeases
-    );
+    // Redact only the database reads. The decisions below must remain
+    // downcastable, including LiveLeases as a standalone preparation error.
+    let decision = schema
+        .await
+        .map_err(|error| startup_phase_failure(EmbeddedStartupPhase::Schema, error))?;
+    super::embedded_schema_outcome(&decision)?;
+    let count = live_leases
+        .await
+        .map_err(|error| startup_phase_failure(EmbeddedStartupPhase::Ownership, error))?;
+    ensure!(count == 0, OutboundPreparationError::LiveLeases);
     Ok(())
 }
 
@@ -379,10 +400,47 @@ fn varint(bytes: &mut &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EmbeddedEngineStartError;
     use prost::Message;
     use tokeira_chasm_activity::ActivityState;
     use tokeira_proto::conversions::common::search_attributes_from_domain;
     use tokeira_types::{SearchAttrValue, SearchAttributes};
+
+    async fn compatible_schema() -> Result<SchemaDecision> {
+        Ok(SchemaDecision::Compatible {
+            current: 9,
+            legacy_backfill: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn maintenance_redacts_connection_and_probe_failures() {
+        let failure = || anyhow::anyhow!("private.dsql.example").context("database call failed");
+        let check = |error: anyhow::Error, expected| {
+            assert!(matches!(
+                error.downcast_ref::<EmbeddedEngineStartError>(),
+                Some(EmbeddedEngineStartError::Phase { phase }) if *phase == expected
+            ));
+            assert_eq!(error.chain().count(), 1);
+            for detail in ["database call failed", "private.dsql.example"] {
+                assert!(!format!("{error:#}").contains(detail));
+                assert!(!format!("{error:?}").contains(detail));
+            }
+        };
+        let connection = checked_maintenance_store(async { Err(failure()) }).await;
+        check(
+            connection.unwrap_err(),
+            EmbeddedStartupPhase::ConnectionWarmup,
+        );
+        let schema = admit_embedded_maintenance(async { Err(failure()) }, async {
+            panic!("queried leases after the schema read failed")
+        })
+        .await;
+        check(schema.unwrap_err(), EmbeddedStartupPhase::Schema);
+        let leases =
+            admit_embedded_maintenance(compatible_schema(), async { Err(failure()) }).await;
+        check(leases.unwrap_err(), EmbeddedStartupPhase::Ownership);
+    }
 
     #[tokio::test]
     async fn maintenance_checks_schema_before_leases_and_refuses_live_writers() {
@@ -396,20 +454,14 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(
-            refusal.downcast_ref::<crate::EmbeddedEngineStartError>(),
-            Some(crate::EmbeddedEngineStartError::SchemaMigrationRequired {
+            refusal.downcast_ref::<EmbeddedEngineStartError>(),
+            Some(EmbeddedEngineStartError::SchemaMigrationRequired {
                 current_version: 3,
                 target_version: 9
             })
         ));
 
-        let compatible = || async {
-            Ok(SchemaDecision::Compatible {
-                current: 9,
-                legacy_backfill: false,
-            })
-        };
-        let refusal = admit_embedded_maintenance(compatible(), async { Ok(1) })
+        let refusal = admit_embedded_maintenance(compatible_schema(), async { Ok(1) })
             .await
             .unwrap_err();
         assert!(matches!(
@@ -417,7 +469,7 @@ mod tests {
             Some(OutboundPreparationError::LiveLeases)
         ));
         assert!(refusal.to_string().contains("Stop every engine"));
-        admit_embedded_maintenance(compatible(), async { Ok(0) })
+        admit_embedded_maintenance(compatible_schema(), async { Ok(0) })
             .await
             .unwrap();
     }

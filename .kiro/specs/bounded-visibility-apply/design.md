@@ -387,13 +387,15 @@ independent of the number of executions. Memory needs no migration.
 An embedded host receives a specific refusal when maintenance is required.
 For example, a publication without the final marker gives
 `EmbeddedEngineStartError::VisibilityUpgradeRequired` with instructions to
-review and apply the plan through `tokeira_engine::visibility_maintenance`.
+complete any required outbound recovery before reviewing and applying the plan
+through `tokeira_engine::visibility_maintenance`. Startup checks visibility first,
+but outbound recovery can advance workflow state beyond the published version.
 An outbound preparation refusal gives `EmbeddedEngineStartError::OutboundRecoveryRequired`
 with the action for the observed state. Both messages use fixed text so a host
 can display them safely. A failed database probe still gives a redacted phase error.
 
 An embedded host can prepare a stopped DSQL store without DynamoDB. Stop every
-engine before planning and run only one maintenance process. For example,
+engine before planning and run only one maintenance process.
 `tokeira_engine::embedded_maintenance_store(&config)` opens the configured
 cluster with a process-local connection ledger. A managed cluster requires
 its ready descriptor so an inspection cannot create a cluster. The opener
@@ -401,6 +403,8 @@ checks the schema without migrating it and returns the same typed schema
 refusals as embedded startup. It never retires DSQL leases. A live owner
 claim or shard lease gives `OutboundPreparationError::LiveLeases` because
 another engine may still be writing. The opener takes no ownership claim.
+Connection, schema read and lease read failures give the host a phase error
+without a database error chain. The engine logs the redacted outer cause once.
 It shuts down on refusal and preserves the refusal if shutdown also fails.
 
 The host calls `plan_outbound_recovery` and `apply_outbound_recovery` on the
@@ -410,9 +414,10 @@ the store down before restart.
 
 An in-memory snapshot records lease owners without expiry times. An owned
 lease therefore never expires in a restored copy and blocks outbound apply.
-For example, `restore_maintenance_snapshot(&bytes)` retires the previous
-engine's leases in a private copy using the same checks as startup. The host
-uses the same outbound calls on that copy. There is no file lock. Every
+Both startup and maintenance use `restore_maintenance_snapshot(&bytes)` to
+retire the previous engine's leases in a private copy. Invalid snapshots
+give the host a `tokeira_engine::SnapshotError`. The host uses the same
+outbound calls on the copy. There is no file lock. Every
 process that writes the snapshot must stay stopped until the host replaces
 the file with the completed snapshot.
 

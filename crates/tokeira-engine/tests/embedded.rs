@@ -13,7 +13,7 @@ use prost::Message as _;
 use temporalio_client::{Connection, ConnectionOptions};
 use tokeira_engine::{
     EmbeddedEngineConfig, EmbeddedEngineStartError, Engine, InMemoryStore, InProcessGrpcRequest,
-    OutboundPreparationError, SnapshotPolicyConfig, TemporalEndpoint, TokeiraConfig,
+    OutboundPreparationError, SnapshotError, SnapshotPolicyConfig, TemporalEndpoint, TokeiraConfig,
     apply_outbound_recovery, plan_outbound_recovery, restore_maintenance_snapshot,
 };
 use tokeira_proto::{
@@ -330,6 +330,28 @@ async fn interval_snapshot_is_written_before_shutdown_and_restores() -> Result<(
     assert_workflow_exists(&after_drop, "interval-workflow").await?;
     after_drop.shutdown().await?;
     tokio::time::resume();
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_snapshot_errors_downcast_through_the_engine_api() -> Result<()> {
+    let error = restore_maintenance_snapshot(&[]).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SnapshotError>(),
+        Some(SnapshotError::Decode(_))
+    ));
+    let error = restore_maintenance_snapshot(&[0]).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SnapshotError>(),
+        Some(SnapshotError::VersionMismatch { .. })
+    ));
+    let mut bytes = InMemoryStore::default().snapshot().await?;
+    bytes.push(0);
+    let error = restore_maintenance_snapshot(&bytes).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SnapshotError>(),
+        Some(SnapshotError::TrailingBytes(1))
+    ));
     Ok(())
 }
 

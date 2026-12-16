@@ -117,8 +117,8 @@ pub struct VisibilityUpgradePlan {
 }
 
 impl VisibilityUpgradePlan {
-    /// Writers may restart only once the final index marker is durable.
-    /// A successful plan alone does not imply completion.
+    /// Returns `true` once the final index marker is durable. Only then may
+    /// writers restart. A successful plan alone does not imply completion.
     pub fn completed(&self) -> bool {
         self.completed
     }

@@ -115,6 +115,9 @@ async fn maintenance_refusals_reach_the_host_without_database_details() {
         EmbeddedEngineStartError::VisibilityUpgradeRequired
     ));
     let message = visibility.to_string();
+    assert!(message.contains(
+        "Complete any required outbound recovery before reviewing the visibility upgrade."
+    ));
     assert!(message.contains("tokeirad storage visibility-upgrade plan"));
     assert!(message.contains("embedded_maintenance_store(&config)"));
     assert!(message.contains("visibility_maintenance(&store, None)"));
@@ -126,7 +129,7 @@ async fn maintenance_refusals_reach_the_host_without_database_details() {
     for (reason, advice) in [
         (
             OutboundPreparationError::PlanRequired,
-            "outbound-recovery plan",
+            "For a fleet, review tokeirad storage outbound-recovery plan",
         ),
         (
             OutboundPreparationError::Incomplete,
@@ -134,7 +137,7 @@ async fn maintenance_refusals_reach_the_host_without_database_details() {
         ),
         (
             OutboundPreparationError::LiveLeases,
-            "wait for lease expiry",
+            "live writer leases prevent outbound preparation. Stop every engine and wait for lease expiry",
         ),
     ] {
         let error = embedded_stack_error(anyhow::Error::new(reason).context(private));

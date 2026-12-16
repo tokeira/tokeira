@@ -33,12 +33,12 @@ pub enum OutboundPreparationError {
     Incomplete,
     /// A nonempty database needs a reviewed plan before any writer can start.
     #[error(
-        "outbound recovery preparation required. Stop all writers. For a fleet review tokeirad storage outbound-recovery plan and run apply before startup"
+        "outbound recovery preparation required. Stop all writers. For a fleet, review tokeirad storage outbound-recovery plan and run apply before startup"
     )]
     PlanRequired,
     /// Both automatic preparation and embedded maintenance require stopped writers.
     #[error(
-        "live writer leases prevent maintenance. Stop every engine and wait for lease expiry before retrying"
+        "live writer leases prevent outbound preparation. Stop every engine and wait for lease expiry before retrying"
     )]
     LiveLeases,
 }

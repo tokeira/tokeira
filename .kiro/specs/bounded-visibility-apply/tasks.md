@@ -63,7 +63,11 @@ First, show the defect with live tests that fail on the current code. Then:
       guards batches against publication changes. Extension components use stored
       originals. Tests cover bounded samples, digest coverage and retries after restart.
     - DONE. `maintenance_refusals_reach_the_host_without_database_details` checks
-      the embedded visibility and outbound recovery instructions and redaction.
+      the redacted instructions, including outbound recovery before visibility review.
+      `maintenance_redacts_connection_and_probe_failures` checks that the host
+      sees only the failed phase for connection, schema and lease read errors.
+      `maintenance_snapshot_errors_downcast_through_the_engine_api` checks
+      typed refusals for corrupt, unsupported and padded snapshots.
     - DONE. The operations examples compile against the public engine API.
       `interrupted_snapshot_reports_outbound_recovery_before_runtime_start`
       checks the startup refusal, blocked apply with an owned lease, recovery

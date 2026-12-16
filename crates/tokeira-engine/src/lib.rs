@@ -5966,14 +5966,11 @@ where
                         tokeira_types::SearchAttrValue::KeywordList(build_ids.clone()),
                     );
                 }
-                // Take both legacy IDs before filtering out stamp-only state
+                // The legacy IDs are independent of execution versioning info
                 // (service/history/api/describeworkflow/api.go:136-141 @ v1.32.0).
                 Ok(Some(WorkflowExecutionDescription {
                     assigned_build_id,
-                    inherited_build_id: state
-                        .versioning_info
-                        .as_ref()
-                        .and_then(|info| info.inherited_build_id.clone()),
+                    inherited_build_id: state.inherited_build_id,
                     namespace: namespace.name.clone(),
                     workflow_id: state.workflow_id.0,
                     run_key: state.run_key,

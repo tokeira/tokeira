@@ -469,11 +469,14 @@ built with `--features conformance`.
     - DONE. Polls retain capability build lengths and flags through authorization. Each handler checks identity, queue and versioning in frontend order.
     - _Requirements: 19.5, 19.8_
   - [x] 6.7 Test the poll checks and extend Property 9 to invalid pairs.
-    - DONE. Generated options exercise all four calls. Handler tests pin error precedence, byte boundaries and Nexus heartbeat admission.
+    - DONE. Generated options exercise all four calls. Handler tests pin error precedence, the sticky normal name byte limit on all three polls and Nexus heartbeat admission.
     - _Requirements: 8.1, 8.2, 19.5, 19.8_
   - [x] 6.8 Pin worker observation bytes and isolate them from routing.
-    - DONE. A hex fixture covers both assignments. Snapshot version 8 retains the observations. A kernel test excludes inheritance alone from routing.
+    - DONE. A hex fixture covers both assignments. Snapshot version 8 retains the observations. Inheritance alone leaves the versioning record absent.
     - _Requirements: 19.1, 19.2, 19.3_
+  - [x] 6.9 Project the worker deployment name independently of inheritance and tolerate mismatched worker observations.
+    - DONE. Visibility tests compare unversioned runs with and without inheritance. A reused activity ID discards the entire observation section and increments the counter once.
+    - _Requirements: 19.6, 19.9, 19.10_
 
 ## Task Dependency Graph
 
@@ -497,8 +500,8 @@ built with `--features conformance`.
   "5.6": ["5.2"], "5.7": ["5.4", "5.5", "5.6"], "5.8": ["5.4"],
   "5.9": ["4.7", "5.7", "5.8"],
   "6.1": [], "6.2": ["6.1"], "6.3": [], "6.4": ["1.1"],
-  "6.5": ["6.2", "6.3", "6.4", "6.7", "6.8"],
-  "6.6": ["6.4"], "6.7": ["6.6"], "6.8": ["6.1"]
+  "6.5": ["6.2", "6.3", "6.4", "6.7", "6.8", "6.9"],
+  "6.6": ["6.4"], "6.7": ["6.6"], "6.8": ["6.1"], "6.9": ["6.4", "6.8"]
 }
 ```
 

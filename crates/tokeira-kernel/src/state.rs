@@ -54,6 +54,11 @@ pub struct WorkflowState {
     pub deployment: Option<DeploymentId>,
     /// Optional build identifier for versioned task routing.
     pub build_id: Option<BuildId>,
+    /// Build supplied by a parent or predecessor at start. Keep this Describe
+    /// observation in section 14 alone so readers that skip it see no extra
+    /// routing state, even after the run changes its assigned build.
+    #[serde(skip)]
+    pub inherited_build_id: Option<BuildId>,
     /// Worker Deployment v2 versioning state for this execution.
     #[serde(default)]
     pub versioning_info: Option<WorkflowVersioningInfo>,
@@ -742,9 +747,7 @@ impl WorkflowState {
         if (self.parent_run_key.is_some() || continued.is_some())
             && let Some(build) = self.assigned_build_id().cloned()
         {
-            self.versioning_info
-                .get_or_insert_default()
-                .inherited_build_id = Some(build);
+            self.inherited_build_id = Some(build);
         }
     }
 
@@ -847,9 +850,8 @@ impl WorkflowState {
         }
     }
 
-    /// Whether the run would retain versioning state without its inherited
-    /// build. Losing that Describe observation on an older writer must not
-    /// change query routing, sticky eligibility or backlog attribution.
+    /// Empty versioning records can survive in stored runs. Treat them like
+    /// compacted records for queries, sticky queues and backlog attribution.
     pub fn has_routing_versioning_info(&self) -> bool {
         self.versioning_info
             .as_ref()
@@ -865,7 +867,7 @@ impl WorkflowState {
         if self
             .versioning_info
             .as_ref()
-            .is_some_and(|info| info.inherited_build_id.is_none() && info.is_unversioned_default())
+            .is_some_and(WorkflowVersioningInfo::is_unversioned_default)
         {
             self.versioning_info = None;
         }
@@ -1647,10 +1649,6 @@ pub struct WorkflowVersioningInfo {
     /// Most recent structured worker-version stamp from a completed WFT.
     #[serde(default)]
     pub most_recent_worker_version_stamp: Option<WorkerVersionStamp>,
-    /// A legacy build supplied by the parent or predecessor at start. The run
-    /// extension preserves it independently of subsequent build assignments.
-    #[serde(skip)]
-    pub inherited_build_id: Option<BuildId>,
     /// Target most recently offered to a pinned execution through a WFT-start
     /// notification. Outer absence, unversioned, and concrete targets remain
     /// distinct because Continue-as-New observes all three states.
@@ -2057,6 +2055,7 @@ pub(crate) mod tests {
     pub(crate) fn open_state() -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -2168,13 +2167,15 @@ pub(crate) mod tests {
         let mut state = open_state();
         state.build_id = Some(BuildId("parent".into()));
         state.record_inherited_build(Some(state.run_id));
-        state.compact_versioning_info();
+        assert!(state.versioning_info.is_none());
+        state.versioning_info = Some(WorkflowVersioningInfo::default());
         assert!(!state.has_routing_versioning_info());
-        let info = state.versioning_info.as_mut().unwrap();
-        assert_eq!(info.inherited_build_id, state.build_id);
-        info.behavior = VersioningBehavior::AutoUpgrade;
+        state.compact_versioning_info();
+        assert!(state.versioning_info.is_none());
+        assert_eq!(state.inherited_build_id, state.build_id);
+        state.versioning_info.get_or_insert_default().behavior = VersioningBehavior::AutoUpgrade;
         assert!(state.has_routing_versioning_info());
-        state.versioning_info.as_mut().unwrap().inherited_build_id = None;
+        state.inherited_build_id = None;
         assert!(state.has_routing_versioning_info());
     }
 
@@ -2183,13 +2184,10 @@ pub(crate) mod tests {
         let mut state = open_state();
         state.build_id = Some(BuildId("parent".into()));
         state.record_inherited_build(None);
-        assert!(state.versioning_info.is_none());
+        assert!(state.inherited_build_id.is_none());
         state.record_inherited_build(Some(state.run_id));
         state.build_id = Some(BuildId("redirect".into()));
-        assert_eq!(
-            state.versioning_info.as_ref().unwrap().inherited_build_id,
-            Some(BuildId("parent".into()))
-        );
+        assert_eq!(state.inherited_build_id, Some(BuildId("parent".into())));
         let mut linked = ActivityVersioning::scheduled(true, &state);
         linked.started(None, state.build_id.clone());
         assert_eq!(linked.assignment, Some(ActivityBuildAssignment::Workflow));

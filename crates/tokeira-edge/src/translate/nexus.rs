@@ -119,9 +119,9 @@ pub fn poll_request_to_edge(
         false,
     )
     .map_err(NexusTranslateError::Partition)?;
-    // Retain partial modern options until after authentication. Ordinary
-    // callers still receive v1.31.0's InvalidArgument, while a scoped caller
-    // must receive the generic authorization denial before any poll effect.
+    // Keep the raw capabilities and VERSIONED pair for the sticky queue,
+    // legacy build and deployment checks (service/frontend/workflow_handler.go:6329,6600-6635
+    // @ v1.32.0). Authorization must precede any InvalidArgument from those checks.
     let versioned_options = req.deployment_options.as_ref().filter(|options| {
         enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()
             == Some(enums::WorkerVersioningMode::Versioned)

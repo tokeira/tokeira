@@ -1528,6 +1528,19 @@ values before filtering legacy-only versioning information
 (`service/history/api/describeworkflow/api.go:136-141` and
 `service/history/workflow/mutable_state_impl.go:3176-3181 @ v1.32.0`).
 
+The run stores the inherited build separately from versioning information.
+The observation alone cannot change query routing, sticky eligibility,
+activity backlog attribution or visibility. For example, a successor with
+only an inherited build has no versioning record, even for a reader that
+skips the observations.
+
+Visibility uses the deployment name from the override target, then the
+reported deployment version, then the run's worker deployment name.
+For example, an unversioned completion naming orders sets
+`TemporalWorkerDeployment` to orders without adding a version or behavior
+(`service/history/workflow/mutable_state_impl.go:4061-4066,9665-9702` and
+`service/history/workflow/workflow_task_state_machine.go:1323-1326,1358-1368 @ v1.32.0`).
+
 Pending activities keep the last deployment and the build assignment apart
 from the queue used for delivery. At schedule time a request to use an
 assigned workflow build selects the workflow arm. A legacy versioned poll
@@ -1553,17 +1566,18 @@ and has no poller deployment or stamp and a routing revision of -1
 Polls and workflow task completions check the same versioning fields.
 The poll keeps the legacy flag and build length even if its route comes
 from deployment options. For example, valid options cannot hide an
-oversized capability build. The inherited workflow build alone does not
-trigger deployment lookup for queries or change sticky eligibility or
-activity backlog attribution.
+oversized capability build. Tokeira keeps the default of allowing worker
+versioning on workflow APIs. It has no switch to disable it
+(`service/frontend/workflow_handler.go:6600-6604` and
+`common/dynamicconfig/constants.go:1164-1168 @ v1.32.0`).
 
 After authorization and the poll deadline check, workflow polls check
 identity and versioning before the queue. Activity and Nexus polls check
 the queue first. Queue and identity lengths are limited to 1,000 bytes.
 The poll queue cannot start with `/_sys/`. A sticky normal name may name
-a partition. Nexus accepts authorized heartbeats between identity and
-versioning checks. A failed poll cannot claim work. Completions check
-identity and versioning before command processing
+a partition and has the same 1,000-byte limit. Nexus accepts authorized
+heartbeats between identity and versioning checks. A failed poll cannot
+claim work. Completions check identity and versioning before command processing
 (`service/frontend/workflow_handler.go:1071-1105,1218-1235,1341-1369,6287-6335`,
 `common/tqid/task_queue_validator.go:87-120,136-148` and
 `service/frontend/errors.go:32 @ v1.32.0`).
@@ -1649,6 +1663,16 @@ snapshot cannot silently lose a Nexus delivery stop.
 Reactivation adds no stored data (§ Reactivation). The provider check result is
 controller state, not run state or history, so the umbrella's rule for stored history
 does not apply to it.
+
+Storage checks all of section 14 before applying any observation. Only
+Describe uses these fields, so losing them cannot change routing or fencing.
+A defect confined to this section leaves the run available. For example, if
+one activity ID refers to a different schedule, storage discards the entire
+section, including the inherited build. It logs the run key, run ID and
+reason and increments `tokeira_storage_worker_observations_dropped_total`
+once per affected load. Run identifiers stay in the warning to keep metric
+cardinality bounded. Invalid extension framing still fails the load because
+the reader cannot safely isolate the other sections.
 
 **Rollback.** An older node that rewrites a run without section 14 loses
 `inherited_build_id` permanently. A pending activity loses

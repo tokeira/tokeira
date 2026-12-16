@@ -4642,6 +4642,7 @@ mod tests {
     pub(super) fn sample_state(run_key: RunKey) -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -5328,6 +5329,38 @@ mod tests {
             Some(&SearchAttrValue::Keyword("AutoUpgrade".into()))
         );
         assert!(!consumed.search_attributes.0.contains_key("BuildIds"));
+    }
+
+    #[test]
+    fn unversioned_options_name_is_visible_with_or_without_an_inherited_build() {
+        let mut state = sample_state(RunKey::new());
+        state.apply_wft_versioning(
+            tokeira_kernel::VersioningBehavior::Unspecified,
+            None,
+            Some("orders".into()),
+        );
+        assert!(state.versioning_info.is_none());
+        let attributes = prepare_workflow_projection(&state, 0)
+            .unwrap()
+            .search_attributes;
+        assert_eq!(
+            attributes.0.get("TemporalWorkerDeployment"),
+            Some(&SearchAttrValue::Keyword("orders".into()))
+        );
+        assert!(!attributes.0.contains_key("TemporalWorkerDeploymentVersion"));
+        assert!(
+            !attributes
+                .0
+                .contains_key("TemporalWorkflowVersioningBehavior")
+        );
+
+        state.inherited_build_id = Some(tokeira_types::BuildId("parent".into()));
+        assert_eq!(
+            prepare_workflow_projection(&state, 0)
+                .unwrap()
+                .search_attributes,
+            attributes
+        );
     }
 
     #[test]
@@ -9576,9 +9609,7 @@ mod tests {
         let store = InMemoryStore::default();
         let key = RunKey(uuid::Uuid::nil());
         let mut run = sample_state(key);
-        run.versioning_info
-            .get_or_insert_default()
-            .inherited_build_id = Some(tokeira_types::BuildId("parent".into()));
+        run.inherited_build_id = Some(tokeira_types::BuildId("parent".into()));
         let mut activity = activity_state("worker");
         activity.worker_versioning.assignment =
             Some(tokeira_kernel::state::ActivityBuildAssignment::Workflow);

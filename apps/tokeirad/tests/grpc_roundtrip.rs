@@ -1117,10 +1117,7 @@ where
                     tokeira_edge::translate::describe_pending_nexus_operations(&state);
                 Ok(Some(WorkflowExecutionDescription {
                     assigned_build_id,
-                    inherited_build_id: state
-                        .versioning_info
-                        .as_ref()
-                        .and_then(|info| info.inherited_build_id.clone()),
+                    inherited_build_id: state.inherited_build_id,
                     namespace: namespace.to_string(),
                     workflow_id: state.workflow_id.0.clone(),
                     run_key: state.run_key,

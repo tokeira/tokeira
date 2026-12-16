@@ -261,6 +261,7 @@ fn history_event(
 fn make_open_state() -> WorkflowState {
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -1149,10 +1150,9 @@ fn a_successor_preserves_its_inherited_legacy_build_on_start_and_replay() {
         .replay_history_prefix(context, &transition.history_events)
         .unwrap();
     for state in [&transition.next_state, &replayed] {
-        let info = state.versioning_info.as_ref().unwrap();
-        assert!(!info.has_execution_versioning_info());
-        assert_eq!(info.inherited_build_id.as_ref(), state.assigned_build_id());
-        assert_eq!(info.inherited_build_id.as_ref().unwrap().0, "inherited");
+        assert!(state.versioning_info.is_none());
+        assert_eq!(state.inherited_build_id.as_ref(), state.assigned_build_id());
+        assert_eq!(state.inherited_build_id.as_ref().unwrap().0, "inherited");
     }
 }
 

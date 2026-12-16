@@ -260,8 +260,8 @@ fn activity_control_target(target: ActivityTarget) -> tokeira_kernel::ActivityCo
     }
 }
 
-/// A worker's identity on a task response, checked where v1.31.0 checks it:
-/// once the task token is admitted (errors.go:40 @ v1.31.0).
+// Keep the check at each call site because the order relative to queue
+// validation differs by poll (service/frontend/workflow_handler.go:1079-1096,1350-1355,6293-6304 @ v1.32.0).
 fn check_worker_identity(identity: &str) -> EdgeResult<()> {
     crate::grpc::translate::validate_identity_length(identity)
         .map_err(|error| EdgeError::BadRequest(error.to_string()))
@@ -3049,7 +3049,7 @@ impl WorkflowService {
                     &req.task_queue,
                     req.normal_task_queue.as_deref(),
                 )?;
-                validate_poll_identity(&req.worker_identity)?;
+                check_worker_identity(&req.worker_identity)?;
                 let heartbeat_count = req.worker_heartbeats.len();
                 let heartbeats = req
                     .worker_heartbeats
@@ -5771,7 +5771,7 @@ impl WorkflowService {
                 )?;
                 // Workflow polls check the worker before the queue
                 // (service/frontend/workflow_handler.go:1071-1097 @ v1.32.0).
-                validate_poll_identity(&req.worker_identity)?;
+                check_worker_identity(&req.worker_identity)?;
                 validate_poll_versioning(
                     req.versioning,
                     req.is_sticky,
@@ -8299,7 +8299,7 @@ impl WorkflowService {
             &req.task_queue,
             req.normal_task_queue.as_deref(),
         )?;
-        validate_poll_identity(&req.worker_identity)?;
+        check_worker_identity(&req.worker_identity)?;
         validate_poll_versioning(
             req.versioning,
             req.is_sticky,
@@ -10896,11 +10896,6 @@ fn validate_poll_task_queue(
         ));
     }
     Ok(())
-}
-
-fn validate_poll_identity(identity: &str) -> EdgeResult<()> {
-    crate::grpc::translate::validate_identity_length(identity)
-        .map_err(|error| EdgeError::BadRequest(error.to_string()))
 }
 
 /// Validate only after authorizing the target. A scoped caller must not

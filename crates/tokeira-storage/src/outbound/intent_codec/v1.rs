@@ -216,7 +216,6 @@ impl From<VersioningV1> for WorkflowVersioningInfo {
             continue_as_new_initial_versioning_behavior: old
                 .continue_as_new_initial_versioning_behavior,
             build_id_search_attributes: old.build_id_search_attributes,
-            inherited_build_id: None,
             most_recent_worker_version_stamp: old.most_recent_worker_version_stamp,
             last_notified_target_version: old.last_notified_target_version,
             declined_target_version_upgrade: old.declined_target_version_upgrade,

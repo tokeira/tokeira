@@ -8236,13 +8236,18 @@ mod tests {
         task_queue: Option<&str>,
         timeout: Option<&str>,
     ) -> Vec<(&'static str, tonic::Status)> {
-        task_poll_errors_under(LongPollGate::new(None), task_queue, timeout).await
+        task_poll_errors_under(
+            LongPollGate::new(None),
+            named_task_queue(task_queue),
+            timeout,
+        )
+        .await
     }
 
     /// [`task_poll_errors`], with every poll counted against `long_polls`.
     async fn task_poll_errors_under(
         long_polls: LongPollGate,
-        task_queue: Option<&str>,
+        task_queue: Option<tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue>,
         timeout: Option<&str>,
     ) -> Vec<(&'static str, tonic::Status)> {
         let cache = Arc::new(InMemoryNamespaceCache::new());
@@ -8261,7 +8266,7 @@ mod tests {
                 grpc.poll_workflow_task_queue(with_optional_grpc_timeout(
                     workflowservice::PollWorkflowTaskQueueRequest {
                         namespace: "default".to_owned(),
-                        task_queue: named_task_queue(task_queue),
+                        task_queue: task_queue.clone(),
                         identity: "worker-1".to_owned(),
                         ..Default::default()
                     },
@@ -8275,7 +8280,7 @@ mod tests {
                 grpc.poll_activity_task_queue(with_optional_grpc_timeout(
                     workflowservice::PollActivityTaskQueueRequest {
                         namespace: "default".to_owned(),
-                        task_queue: named_task_queue(task_queue),
+                        task_queue: task_queue.clone(),
                         identity: "worker-1".to_owned(),
                         ..Default::default()
                     },
@@ -8290,7 +8295,7 @@ mod tests {
                     .poll_nexus_task_queue(with_optional_grpc_timeout(
                         workflowservice::PollNexusTaskQueueRequest {
                             namespace: "default".to_owned(),
-                            task_queue: named_task_queue(task_queue),
+                            task_queue,
                             identity: "worker-1".to_owned(),
                             ..Default::default()
                         },
@@ -8510,6 +8515,16 @@ mod tests {
                 assert_eq!(error.message(), message, "{poll}");
             }
         }
+
+        let mut sticky = named_task_queue(Some("sticky")).unwrap();
+        sticky.kind = tokeira_proto::enums::TaskQueueKind::Sticky as i32;
+        sticky.normal_name = oversized;
+        for (poll, error) in
+            task_poll_errors_under(LongPollGate::new(None), Some(sticky), Some("5S")).await
+        {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{poll}");
+            assert_eq!(error.message(), "taskQueue length exceeds limit", "{poll}");
+        }
     }
 
     // With the emergency poll cap full, each task poll is refused with the concurrent-limit
@@ -8527,7 +8542,9 @@ mod tests {
             (None, Some("5S")),
             (Some(""), Some("5S")),
         ] {
-            for (poll, error) in task_poll_errors_under(gate.clone(), task_queue, timeout).await {
+            for (poll, error) in
+                task_poll_errors_under(gate.clone(), named_task_queue(task_queue), timeout).await
+            {
                 assert_eq!(
                     error.code(),
                     tonic::Code::ResourceExhausted,

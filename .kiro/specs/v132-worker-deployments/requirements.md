@@ -1141,3 +1141,14 @@ workflow and its pending activities used so I can identify the workers involved.
    queue and a missing versioned build give the build error on a workflow
    poll and the queue error on the other two polls
    (`service/frontend/workflow_handler.go:1071-1105,1341-1369,6287-6335 @ v1.32.0`).
+9. WHEN visibility records a run, THE service SHALL take
+   `TemporalWorkerDeployment` from the override target, then the stored
+   deployment version, then the worker deployment name. For example, an
+   unversioned worker that reports the name orders makes the run searchable
+   by orders with or without an inherited build
+   (`service/history/workflow/mutable_state_impl.go:4061-4066,9665-9676 @ v1.32.0`).
+10. IF the worker observations in a run's state extension are invalid, THEN
+    storage SHALL discard those observations together, warn with the run ID,
+    count the discard and continue loading the run. For example, an activity
+    ID that refers to a different schedule leaves both the inherited build
+    and the pending activities' worker fields empty in Describe.

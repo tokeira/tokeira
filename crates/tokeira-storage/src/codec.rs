@@ -39,9 +39,8 @@
 //! `postcard::from_bytes` or `take_from_bytes`, which leave the bytes after it, so a
 //! release still reads a blob whose extension carries sections it doesn't know; it
 //! drops their data when it rewrites the run. Tokeira 0.2.0 to 0.5.1 read the
-//! extension that way. This module's reader is strict about the extension's framing
-//! and fails with [`StateExtensionError`] on any defect, but it ignores sections whose
-//! tag it does not know. The rules that keep both directions safe:
+//! extension that way. Invalid framing fails with [`StateExtensionError`]. The reader
+//! skips unknown sections and discards unusable worker observations for Describe.
 //!
 //! - A section carries only data whose absence leaves a reader's behaviour as it was
 //!   before that data existed. Anything else needs a new envelope version.
@@ -487,8 +486,8 @@ const RETIRED_ACTIVITY_FIELDS_LEN: usize = 2;
 /// Deserialize the authoritative hot-state snapshot for one run.
 ///
 /// Returns [`BlobFormatError`] for a blob without the envelope and
-/// [`StateExtensionError`] for a malformed extension; it never returns a value
-/// decoded from such bytes.
+/// [`StateExtensionError`] for invalid framing or authoritative state.
+/// An invalid worker observation section leaves its Describe fields empty.
 pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowState> {
     // All supported versions share the positional layout.
     let payload = envelope_payload(
@@ -729,10 +728,7 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&revisions)?,
         });
     }
-    let inherited = state
-        .versioning_info
-        .as_ref()
-        .and_then(|info| info.inherited_build_id.as_ref());
+    let inherited = state.inherited_build_id.as_ref();
     // An activity ID can be reused. Tie each observation to its schedule so
     // restoration cannot attach a former worker to the new activity.
     let workers: Vec<_> = state
@@ -752,8 +748,8 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
 
 /// Apply a state extension to the state decoded from the same blob or run.
 ///
-/// Returns the defect when the extension is malformed; the caller must then
-/// discard `state`.
+/// On error the caller must discard `state`. A defect confined to the
+/// worker observations is recoverable because only Describe uses them.
 pub(crate) fn apply_state_extension(
     state: &mut WorkflowState,
     bytes: &[u8],
@@ -920,34 +916,59 @@ pub(crate) fn apply_state_extension(
                 }
             }
             WORKER_OBSERVATIONS_SECTION => {
-                let (inherited, workers) = decode_exact::<(
-                    Option<tokeira_types::BuildId>,
-                    Vec<(String, i64, tokeira_kernel::state::ActivityVersioning)>,
-                )>(&section.payload)
-                .ok_or("undecodable worker observations")?;
-                if let Some(build) = inherited {
-                    let info = state
-                        .versioning_info
-                        .as_mut()
-                        .filter(|_| !build.0.is_empty())
-                        .ok_or("invalid inherited build")?;
-                    info.inherited_build_id = Some(build);
-                }
-                if !workers.windows(2).all(|pair| pair[0].0 < pair[1].0) {
-                    return Err("activity workers out of order or listed twice");
-                }
-                for (id, schedule, versioning) in workers {
-                    state
-                        .activities
-                        .get_mut(&id)
-                        .filter(|activity| activity.schedule_event_id == schedule)
-                        .ok_or("activity worker without its pending schedule")?
-                        .worker_versioning = versioning;
+                // Only Describe consumes these observations. A bad schedule
+                // must neither misidentify a worker nor block the run. The
+                // enclosing frame has already isolated this section's bytes.
+                if let Err(defect) = apply_worker_observations(state, &section.payload) {
+                    crate::metrics::record_worker_observations_dropped();
+                    tracing::warn!(
+                        run_key = %state.run_key.0,
+                        run_id = %state.run_id.0,
+                        defect,
+                        "discarded worker observations for Describe"
+                    );
                 }
             }
             // A later release's section: its data is safe to drop by rule.
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn apply_worker_observations(
+    state: &mut WorkflowState,
+    payload: &[u8],
+) -> std::result::Result<(), &'static str> {
+    let (inherited, workers) = decode_exact::<(
+        Option<tokeira_types::BuildId>,
+        Vec<(String, i64, tokeira_kernel::state::ActivityVersioning)>,
+    )>(payload)
+    .ok_or("undecodable worker observations")?;
+    if inherited.as_ref().is_some_and(|build| build.0.is_empty()) {
+        return Err("invalid inherited build");
+    }
+    if !workers.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        return Err("activity workers out of order or listed twice");
+    }
+    // Validate the whole section before attaching even the inherited build.
+    // A reused activity ID can match by name while referring to a later schedule.
+    for (id, schedule, _) in &workers {
+        if state
+            .activities
+            .get(id)
+            .is_none_or(|activity| activity.schedule_event_id != *schedule)
+        {
+            return Err("activity worker without its pending schedule");
+        }
+    }
+    state.inherited_build_id = inherited;
+    for (id, _, versioning) in workers {
+        state
+            .activities
+            .get_mut(&id)
+            .expect("validated pending schedule")
+            .worker_versioning = versioning;
     }
     Ok(())
 }
@@ -1255,6 +1276,8 @@ fn envelope_payload<'a>(
 mod tests {
     use std::collections::BTreeMap;
 
+    use metrics::with_local_recorder;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use proptest::prelude::*;
     use time::{Duration, OffsetDateTime};
     use tokeira_kernel::{
@@ -2018,7 +2041,7 @@ mod tests {
         state.activities.insert("b".into(), linked);
         state.activities.insert("a".into(), independent);
         let mut restored = state.clone();
-        state.versioning_info.as_mut().unwrap().inherited_build_id = Some(BuildId("parent".into()));
+        state.inherited_build_id = Some(BuildId("parent".into()));
         let worker = &mut state.activities.get_mut("a").unwrap().worker_versioning;
         worker.last_deployment = Some(version("v1"));
         worker.assignment = Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
@@ -2047,9 +2070,9 @@ mod tests {
     fn worker_observations_round_trip_without_changing_positional_state() {
         let mut state = layout_state();
         state.activities.insert("a".into(), activity("a"));
-        state.versioning_info = Some(WorkflowVersioningInfo::default());
+        assert!(state.versioning_info.is_none());
         let old = state.clone();
-        state.versioning_info.as_mut().unwrap().inherited_build_id = Some(BuildId("parent".into()));
+        state.inherited_build_id = Some(BuildId("parent".into()));
         let worker = &mut state.activities.get_mut("a").unwrap().worker_versioning;
         worker.last_deployment = Some(version("v1"));
         worker.assignment = Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
@@ -2058,11 +2081,52 @@ mod tests {
         assert_eq!(encode(&state).unwrap(), encode(&old).unwrap());
         let bytes = encode_workflow_state(&state).unwrap();
         assert_eq!(decode_workflow_state(state.run_key, &bytes).unwrap(), state);
-        let mut reused = old;
-        reused.activities.get_mut("a").unwrap().schedule_event_id += 1;
-        assert!(
-            apply_state_extension(&mut reused, &encode_state_extension(&state).unwrap()).is_err()
-        );
+    }
+
+    #[test]
+    fn mismatched_worker_observations_are_discarded_together_and_counted() {
+        let mut run = layout_state();
+        run.activities.insert("a".into(), activity("a"));
+        run.activities.insert("b".into(), activity("b"));
+        let mut observed = run.clone();
+        observed.inherited_build_id = Some(BuildId("parent".into()));
+        for activity in observed.activities.values_mut() {
+            activity.worker_versioning.last_deployment = Some(version("v1"));
+        }
+        run.activities.get_mut("b").unwrap().schedule_event_id += 1;
+        let bytes = with_extension(&run, &encode_state_extension(&observed).unwrap());
+        let recorder = DebuggingRecorder::new();
+        let restored = with_local_recorder(&recorder, || {
+            decode_workflow_state(run.run_key, &bytes).unwrap()
+        });
+        assert_eq!(restored, run);
+        let snapshot = recorder.snapshotter().snapshot().into_vec();
+        let (key, _, _, value) = snapshot
+            .iter()
+            .find(|(key, ..)| key.key().name() == crate::metrics::WORKER_OBSERVATIONS_DROPPED_TOTAL)
+            .unwrap();
+        assert_eq!(key.key().labels().count(), 0);
+        assert_eq!(*value, DebugValue::Counter(1));
+    }
+
+    #[test]
+    fn unreadable_worker_observations_require_an_intact_frame_to_skip() {
+        let mut run = layout_state();
+        run.signal_count = 7;
+        let mut sections = decode_extension(
+            WORKFLOW_STATE_EXTENSION_MAGIC,
+            &encode_state_extension(&run).unwrap(),
+        )
+        .unwrap();
+        sections.push(ExtensionSection {
+            tag: WORKER_OBSERVATIONS_SECTION,
+            payload: vec![0xff],
+        });
+        let extension = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections).unwrap();
+        let mut bytes = with_extension(&run, &extension);
+        assert_eq!(decode_workflow_state(run.run_key, &bytes).unwrap(), run);
+        bytes.pop();
+        assert!(decode_workflow_state(run.run_key, &bytes).is_err());
     }
 
     #[test]
@@ -2565,6 +2629,7 @@ mod tests {
     pub(super) fn layout_state() -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: None,
             completed_update_count: 1,
             signal_count: 0,

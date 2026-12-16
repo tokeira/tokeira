@@ -2403,6 +2403,8 @@ pub(crate) fn validate_versioning_info(
     sticky_without_normal_name: bool,
     versioned_pair: Option<(&str, &str)>,
 ) -> Result<(), ProtoConversionError> {
+    // Tokeira has no switch to disable frontend.workerVersioningWorkflowAPIs,
+    // which defaults to true (common/dynamicconfig/constants.go:1164-1168 @ v1.32.0).
     if sticky_without_normal_name && (metadata.use_versioning || metadata.options_present) {
         return Err(invalid_argument(
             "NormalName must be set on sticky queue when UseVersioning is true or DeploymentOptions are set.",

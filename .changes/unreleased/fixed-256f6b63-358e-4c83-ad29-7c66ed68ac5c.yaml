@@ -1,5 +1,5 @@
 kind: fixed
-body: Activity, Nexus and non-root workflow queues keep dispatching during slow routing reads. The Nexus watcher joins a pending read after a promotion without an extra retry delay.
+body: Activity, Nexus and non-root workflow queues keep dispatching during slow routing reads, even after a promotion. Nexus picks up the new route without an extra retry delay.
 time: 2026-12-15T16:05:08+00:00
 custom:
     Slice: 256f6b63-358e-4c83-ad29-7c66ed68ac5c

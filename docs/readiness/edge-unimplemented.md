@@ -57,8 +57,11 @@ reason for each in-surface `UNIMPLEMENTED` response omitted from this list.
   include the default refusals for optional operations.
 - This is the **whole-RPC** view. Field-level gaps (RPCs that respond but drop fields) are in
   `crates/tokeira-edge/UNSUPPORTED_FIELDS.md`.
-- Worker Deployment RPCs are **not** here: they no longer answer `UNIMPLEMENTED` (the registry gates them
-  with `FailedPrecondition` when unconfigured); they are tracked under `worker-deployments`.
+- Worker Deployment RPCs require a configured deployment registry and return
+  `FAILED_PRECONDITION` without one. With worker compute enabled,
+  `DescribeWorkerDeployment` and `ListWorkerDeployments` include the last
+  provider check in each checked version's summary. See the
+  [worker deployment results](./conformance.md#worker-deployments-checkpoint).
 - `DescribeWorker` and `ListWorkers` are **not** here: Tier 8.42 implements them over the live,
   process-local heartbeat registry; `worker-heartbeat-observability` owns that inventory surface.
 - The activity by-ID RPCs (`RecordActivityTaskHeartbeatById`, etc.) are **not** here — they were

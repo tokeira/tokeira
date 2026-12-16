@@ -1,5 +1,5 @@
 kind: fixed
-body: Queues keep routing. Nexus follows the endpoint queue even for pinned callers. Upgrade can block writes near 1 MiB. Finish rollout before routing changes. Rollback can lose ramps.
+body: Queues retain their ramps. Nexus follows the endpoint queue even for pinned callers. Writes near 1 MiB can fail. Finish rollout before routing changes. Rollback can lose ramps.
 time: 2026-12-15T12:02:08+00:00
 custom:
     Slice: 82fa5017-20e6-48db-8b15-2fd5a52d56c8

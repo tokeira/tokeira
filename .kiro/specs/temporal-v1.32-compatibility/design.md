@@ -284,6 +284,11 @@ Every proto-level delta between the vendored `v1.62.11` tree and the `v1.63.5` e
 Classification meanings follow `temporal-api-v1.62-sync`. Target Spec names the delta
 spec that owns the behaviour; a `—` means no follow-up is needed.
 
+`Deferred` assigns the implementation to the named spec. For example,
+`v132-worker-deployments` supplies `compute_status` on version summaries.
+The [conformance ledger](../../../docs/readiness/conformance.md#worker-deployments-checkpoint)
+records the served field and the validation policy.
+
 ### New RPCs on `WorkflowService`
 
 | Kind | Qualified Name | Added In | Classification | Disposition | Target Spec |
@@ -352,7 +357,7 @@ Target_Release and by Tokeira.
 | Message | `PauseActivityExecutionRequest`, `UnpauseActivityExecutionRequest`, `ResetActivityExecutionRequest`, `UpdateActivityExecutionOptionsRequest` and responses (full wire definitions in `workflowservice/v1/request_response.proto`) | v1.62.12–v1.63.5 | Deferred | Behind the D1 stubs | `v132-standalone-activities` |
 | Message | `PollWorkflowExecutionTimeSkippingRequest` / `Response` | v1.63.5 | Deferred | Behind the D7 stub | `v132-gated-surfaces` |
 | Field | `temporal.api.update.v1.Request.request_id` (3), `.completion_callbacks` (4), `.links` (5) | v1.62.13 | Deferred | D6 carries all three as sent on the worker's update request and in the update's accepted and admitted events, and owns the validation shape; callbacks are not registered, since update callbacks are off in stock `1.32.0` | `v132-lifecycle-fidelity` |
-| Field | `StartChildWorkflowExecutionCommandAttributes.versioning_override` (19) | v1.63.4 | Deferred | Child versioning override; `INVALID_VERSIONING_OVERRIDE` cause | `v132-worker-deployments` |
+| Field | `StartChildWorkflowExecutionCommandAttributes.versioning_override` (19) | v1.63.4 | Deferred | An explicit override takes precedence over inheritance. A malformed override fails the workflow task (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1203-1206 @ v1.32.0`). | `v132-worker-deployments` |
 | Field | `Command.event_group_markers` (302) | v1.62.14 | Deferred | Stored and served once `v132-gated-surfaces` lands: v1.32.0 copies a command's markers onto its event with no gate (`workflow_task_completed_handler.go:385-387 @ v1.32.0`); dropped until then | `v132-gated-surfaces` |
 | Field | `temporal.api.activity.v1.ActivityOptions.start_delay` (8) | v1.63.2 | Deferred | Standalone start delay | `v132-standalone-activities` |
 
@@ -365,13 +370,13 @@ Target_Release and by Tokeira.
 | Field | `UpdateWorkflowExecutionOptionsResponse.update_time` (2) | v1.63.x | Deferred | Emit default | `v132-lifecycle-fidelity` |
 | Field | `WorkflowExecutionStartedEventAttributes.time_skipping_state_propagation` (43), `StartChildWorkflowExecutionInitiatedEventAttributes.time_skipping_config` (21, re-typed), `.time_skipping_state_propagation` (23), `WorkflowExecutionOptionsUpdatedEventAttributes.time_skipping_config_updated` (9) | v1.63.0 | Deferred | History serializer never emits them | `v132-gated-surfaces` |
 | Field | `WorkflowExecutionStartedEventAttributes.initial_skipped_duration` (42), `StartChildWorkflowExecutionInitiatedEventAttributes.initial_skipped_duration` (22) removed and reserved | v1.63.0 | No-op | The history serializer never populated either field; propagation now has the separate fields in the preceding row | `v132-gated-surfaces` |
-| Field | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | v1.63.4 | Deferred | History serializer emits default until `v132-worker-deployments` lands | `v132-worker-deployments` |
+| Field | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | v1.63.4 | Deferred | History records the explicit child override (`service/history/historybuilder/event_factory.go:876 @ v1.32.0`). | `v132-worker-deployments` |
 | Field | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) + nested `WorkflowUpdateOptionsUpdate` (`update_id`, `attached_request_id`, `attached_completion_callbacks`) | v1.62.13 | Deferred | Update callbacks | `v132-lifecycle-fidelity` |
 | Field | `HistoryEvent.event_group_markers` (304) | v1.62.14 | Deferred | History serializer emits default | `v132-gated-surfaces` |
 | Field | `CallbackInfo.Trigger.update_workflow_execution_completed` (2) + nested `UpdateWorkflowExecutionCompleted` (`update_id`) | v1.62.13 | Deferred | Update callbacks | `v132-lifecycle-fidelity` |
 | Field | `temporal.api.common.v1.Link.workflow` (5) + nested `Link.Workflow` (`namespace`, `workflow_id`, `run_id`, `reason`) | v1.62.13 | Deferred | Existing link variants remain supported. Reject this new variant with the pre-resync missing-variant error, except on an update's request, whose links D6 carries as sent; D6 owns its translation | `v132-lifecycle-fidelity` |
-| Field | `VersioningOverride.one_time` (5) + nested `OneTimeOverride` (`target_deployment_version`) | v1.63.0 | Deferred | Ignore the new oneof tag and retain the legacy-field fallback; D4 owns one-time override semantics | `v132-worker-deployments` |
-| Field | `WorkerDeploymentVersionSummary.compute_status` (14) + `ComputeStatus` (`provider_validation`) + `ProviderValidationStatus` (`error_message`, `last_check_time`) | v1.63.0 | Deferred | Compute-provider validation | `v132-worker-deployments` |
+| Field | `VersioningOverride.one_time` (5) + nested `OneTimeOverride` (`target_deployment_version`) | v1.63.0 | Deferred | A one-time override routes the workflow to the named version until a workflow task completes there (`service/history/workflow/workflow_task_state_machine.go:1382-1386 @ v1.32.0`). | `v132-worker-deployments` |
+| Field | `WorkerDeploymentVersionSummary.compute_status` (14) + `ComputeStatus` (`provider_validation`) + `ProviderValidationStatus` (`error_message`, `last_check_time`) | v1.63.0 | Deferred | Served by Describe and List. The last provider check supplies the time and any error. An unchecked version omits the field (`service/worker/workerdeployment/compute_util.go:112-122 @ v1.32.0`). See [compute status](../v132-worker-deployments/design.md#compute-status) for validation on store. | `v132-worker-deployments` |
 | Field | `ActivityExecutionInfo.sdk_name` (35), `.sdk_version` (36), `.start_delay` (37), `.execution_time` (38); `ActivityExecutionListInfo.execution_time` (12); `ActivityExecutionOutcome.retry_state` (3) | v1.62.13–v1.63.5 | Deferred | Standalone describe/list fidelity | `v132-standalone-activities` |
 | Field | `ScheduleInfo.state_size_bytes` (12), `ScheduleListInfo.state_size_bytes` (7) | v1.62.13 | Deferred | Scheduler-v2 field | `v132-lifecycle-fidelity` |
 | Field | `NexusOperationExecutionInfo.state_size_bytes` (29), `NexusOperationExecutionListInfo.state_size_bytes` (12) | v1.62.13 | Deferred | Standalone Nexus operations | `v132-nexus` |
@@ -390,7 +395,7 @@ Target_Release and by Tokeira.
 | Enum | `WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE` (38) | v1.63.2 | Deferred | Never emitted | `v132-gated-surfaces` |
 | Enum | `WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_PAUSE_REQUESTED_BEFORE_TASK_STARTED` (39) | v1.63.3 | No-op | Never emitted while pause is off. Target_Release emits it only when a pause lands on a workflow task that is scheduled and not started (`mutable_state_impl.go:3272-3289`), and only the pause API writes that event (`pauseworkflow/api.go:73`), behind `frontend.WorkflowPauseEnabled`, off by default (`workflow_handler.go:7554-7556`, `constants.go:3634-3638 @ v1.32.0`). Tokeira's production gate is always off (`v132-lifecycle-fidelity` Requirement 11), and the paused path is fixed outside this campaign | — |
 | Enum | `WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_REQUEST_TOO_LARGE` (40) | v1.63.5 | Deferred | Completion pagination | `v132-gated-surfaces` |
-| Enum | `StartChildWorkflowExecutionFailedCause.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE` (3) | v1.63.4 | Deferred | Child versioning override | `v132-worker-deployments` |
+| Enum | `StartChildWorkflowExecutionFailedCause.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE` (3) | v1.63.4 | Deferred | A pin to a version that does not serve the child's queue fails the child start with this cause (`service/history/transfer_queue_active_task_executor.go:1116-1118 @ v1.32.0`). | `v132-worker-deployments` |
 | Enum | `ExecutionType` (`enums/v1/common.proto`) | v1.63.4 | Deferred | Batch target addressing | `v132-batch-operations-and-workers` |
 
 ### Invariants on the table
@@ -413,7 +418,7 @@ Target_Release and by Tokeira.
 | `common.v1.TimeSkippingConfig` path move | none | none | none | none | In scope; compile fix only |
 | `BatchOperationType` new values | none | none | none | none | **Classified Deferred**. Migration semantics need `1.32.0` batch-handler ground truth; D2 |
 | `StartBatchOperationRequest.target_executions` | none | none | none | none | **Classified Deferred**. Cross-execution-type addressing; D2 |
-| `StartChildWorkflowExecutionCommandAttributes.versioning_override` | none | existing transition field would need a new attribute | none | none | **Classified Deferred**. Kernel command attribute; D4 |
+| `StartChildWorkflowExecutionCommandAttributes.versioning_override` | translate the override or validation error | child command and initiated event carry the override | check the child's queue membership | none | **Classified Deferred**. `v132-worker-deployments` serves explicit overrides and records them in TKH3. |
 | `Command.event_group_markers` / `HistoryEvent.event_group_markers` | none | history event shape | none | none | **Classified Deferred**. Stored and served, as v1.32.0 stores them with no gate: a kernel event field under § Stored history across the delta specs; owned by `v132-gated-surfaces` |
 | `update.v1.Request.{request_id,completion_callbacks,links}` | update request gains callbacks and links | update events carry the admitted request | update registry holds the admitted request | none | **Classified Deferred**. Kernel history events; D6 carries the three fields as sent and leaves callback registration to D5 |
 | `StartWorkflowExecutionResponse.first_execution_run_id` | none | none | chain first-run lookup | none | **Classified Deferred**. Runtime lineage read; D6 |

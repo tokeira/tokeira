@@ -18,8 +18,15 @@ does not support or cannot yet populate, along with rationale.
 | `versioning_override` | Supported | Translated into kernel versioning override and routed through WFT dispatch |
 | `on_conflict_options` | Supported | Applies request id, callbacks, and links to the running workflow under `USE_EXISTING` |
 | `priority` | Supported | Persisted and rendered through describe/history |
-| `eager_worker_deployment_options` | Supported | Worker-deployment routing option used only when eager execution is requested |
+| `eager_worker_deployment_options` | Supported | Only eager requests use the deployment and build for routing. For a new run, `VERSIONED` options require both fields even when `request_eager_execution` is false. Temporal does not check these options (`service/history/api/startworkflow/api.go:133-159 @ v1.32.0`). |
 | `time_skipping_config` | Disabled | Any present configuration, including `{}`, returns `UNIMPLEMENTED` with `The Time-Skipping feature is not enabled for namespace.` (`service/frontend/workflow_handler.go:699-715` and `service/frontend/errors.go:118 @ v1.32.0`). |
+
+## Worker deployment overrides
+
+| Field | Status | Rationale |
+|---|---|---|
+| `StartChildWorkflowExecutionCommandAttributes.versioning_override` | Supported | An explicit override takes precedence over parent versioning. History records it on the parent's `StartChildWorkflowExecutionInitiated` and the child's `WorkflowExecutionStarted`. If the version does not serve the child's task queue, the start fails with `INVALID_VERSIONING_OVERRIDE`. |
+| `VersioningOverride.one_time` | Supported | Routes workflow tasks to `target_deployment_version` until a workflow task completes on that deployment and build. Completion elsewhere leaves the override in place. |
 
 ## Schedule Transport
 
@@ -37,28 +44,30 @@ does not support or cannot yet populate, along with rationale.
 |---|---|---|
 | `sticky_attributes` | Supported | Validated and translated into sticky affinity TTL on WFT completion |
 | `return_new_workflow_task` | Supported | Returns only a real durably scheduled and started WFT, or query-only WFT when the run is quiescent |
-| `binary_checksum` | Deprecated | Accepted for back-compat only; superseded by worker versioning |
-| `worker_version_stamp` | Deprecated | Accepted for back-compat and preserved as worker version metadata |
+| `binary_checksum` | Deprecated | Recorded in workflow task completion history and paired with the build ID for automatic reset points |
+| `worker_version_stamp` | Deprecated | Used for legacy build and versioning checks and recorded in completion history. The deployment build ID takes precedence over the stamp for automatic reset points. |
 | `sdk_metadata` | Supported | Preserved on `WorkflowTaskCompleted` history |
 | `metering_metadata` | Supported | Preserved on `WorkflowTaskCompleted` history |
-| `deployment` | Deprecated | Accepted as fallback deployment metadata when current `deployment_options` is absent |
-| `deployment_options` | Supported | Current worker deployment/versioning metadata |
+| `deployment` | Deprecated | Supplies the fallback deployment when `deployment_options` is absent or its mode is not `VERSIONED`. A series name alone supplies the worker deployment name. A version requires both the series name and build ID. |
+| `deployment_options` | Partially supported | `VERSIONED` takes precedence over `deployment`. Tokeira checks for a nonempty deployment name and build ID in this mode and ignores both in other modes. Temporal also checks the identifier format and retains a supplied name in other modes (`service/frontend/workflow_handler.go:6621-6635` and `service/history/workflow/workflow_task_state_machine.go:812-826 @ v1.32.0`). |
 | `resource_id` | Supported | Preserved as routing envelope metadata |
 | `worker_instance_key` | Supported | Preserved as worker lifecycle envelope metadata |
 | `worker_control_task_queue` | Supported | Preserved as worker lifecycle envelope metadata |
 | `capabilities` | Supported | `discard_speculative_workflow_task_with_events` is preserved for speculative-WFT handling |
-| `versioning_behavior` | Supported | Validated and preserved on WFT completion |
+| `versioning_behavior` | Partially supported | A specified behavior requires `VERSIONED` options or a legacy `deployment`. With a legacy deployment and explicit non-versioned options, Tokeira records the supplied behavior. Temporal records `UNSPECIFIED` (`service/history/workflow/workflow_task_state_machine.go:818-839 @ v1.32.0`). |
 
 ## DescribeWorkflowExecutionResponse
 
 | Field | Status | Rationale |
 |---|---|---|
 | `execution_config.user_metadata` | Not populated | Start user metadata is not retained yet |
-| `workflow_execution_info.versioning_info`, worker deployment/build-id fields | Not populated | Worker deployment/versioning state is not retained yet |
+| `workflow_execution_info.versioning_info` | Supported | Reports behavior, deployment version, override, version transition, revision number and initial continue-as-new behavior when present. Describe also fills legacy version strings, override `behavior` for pins and auto-upgrade, and `pinned_version` for pins. The deprecated `deployment` and `deployment_transition` messages stay unset. |
+| `workflow_execution_info.worker_deployment_name`, `most_recent_worker_version_stamp` | Supported | Reports the stored deployment name and the last completed workflow task's stamp when available. A stamp alone does not populate `versioning_info`. |
+| `workflow_execution_info.assigned_build_id`, `inherited_build_id` | Not populated | Both stay empty even when Describe reports build IDs in the `BuildIds` search attribute or automatic reset points. Temporal copies both from execution state (`service/history/api/describeworkflow/api.go:136-141 @ v1.32.0`). |
 | `workflow_execution_info.priority` | Not populated | Workflow priority state is not modeled yet |
 | `workflow_execution_info.external_payload_size_bytes`, `external_payload_count` | Not populated | External payload accounting is not modeled yet |
 | `pending_activities.heartbeat_details`, heartbeat/retry timing fields | Not populated | Activity heartbeat and attempt timing state is not retained yet |
-| `pending_activities` worker deployment/build-id fields | Not populated | Deprecated worker versioning fields remain default until worker deployment state exists |
+| `pending_activities` worker deployment/build-id fields | Not populated | [`PendingActivityInfo`](../../proto/upstream/temporal/api/workflow/v1/message.proto) reports `last_worker_identity` when known. Describe leaves `last_deployment_version`, `last_worker_deployment_version`, `last_deployment`, `last_worker_version_stamp` and both alternatives of `assigned_build_id` unset. Temporal copies the stored deployment versions and build assignment (`service/history/workflow/activity.go:100-112 @ v1.32.0`). |
 | `callbacks` | Empty | Kernel callbacks are placeholders without representable callback URL, trigger, state, or timing data |
 | `pending_nexus_operations` attempt/cancellation/block-reason fields | Not populated | Nexus delivery attempt and cancellation tracking is not retained yet |
 | `workflow_extended_info.last_reset_time`, `reset_run_id`, `request_id_infos` | Not populated | Reset and request-id linkage state is not retained yet |
@@ -84,7 +93,7 @@ does not support or cannot yet populate, along with rationale.
 
 | Field | Status | Rationale |
 |---|---|---|
-| `versioning_override` | Supported | Serialized from the kernel `VersioningOverride` (Set → value, Clear → `unset_versioning_override`) by `api-conformance-workflow-options`. |
+| `versioning_override` | Supported | Setting an override records its value, including a one-time target. Clearing it sets `unset_versioning_override`. An unrelated change leaves both fields unset. |
 | `attached_completion_callbacks`, `attached_request_id` | Supported | Projected into the event attributes (empty string when the update attached no request id), mirroring `CreateWorkflowExecutionOptionsUpdatedEvent` (`event_factory.go:413-414 @ v1.31.0`); attached links land on event-level `HistoryEvent.links` (`event_factory.go:419`). |
 | `priority` | Supported | A mask can replace the whole priority or select individual fields (`service/history/api/updateworkflowoptions/api.go:239-262 @ v1.32.0`). |
 | `time_skipping_config` | Disabled | A present configuration returns `UNIMPLEMENTED` regardless of the mask. With no configuration, masking the whole field changes nothing and a partial mask returns `INVALID_ARGUMENT` on a running workflow (`service/frontend/workflow_handler.go:709-715,7093-7098` and `service/history/api/updateworkflowoptions/api.go:148-160,274-290 @ v1.32.0`). |
@@ -113,9 +122,7 @@ pre-resync treatment.
 | `update.v1.Request.request_id` | Dropped; no attached request-id tracking | `v132-lifecycle-fidelity` |
 | `update.v1.Request.completion_callbacks` | Dropped; no update callback attachment | `v132-lifecycle-fidelity` |
 | `update.v1.Request.links` | Dropped; no update backlink attachment | `v132-lifecycle-fidelity` |
-| `StartChildWorkflowExecutionCommandAttributes.versioning_override` | Dropped; child-start translation unchanged | `v132-worker-deployments` |
 | `activity.v1.ActivityOptions.start_delay` | Dropped; no standalone delayed start | `v132-standalone-activities` |
-| `VersioningOverride.one_time` | New oneof tag ignored; deprecated-field fallback retained | `v132-worker-deployments` |
 | `common.v1.Link.workflow` | Rejected with the existing missing-variant error; older link variants retain their translation | `v132-lifecycle-fidelity` |
 | `PauseActivityExecutionRequest`, `UnpauseActivityExecutionRequest`, `ResetActivityExecutionRequest`, `UpdateActivityExecutionOptionsRequest` with empty `workflow_id` | Standalone operator commands return the stock `UNIMPLEMENTED` before validation (`chasm/lib/activity/frontend.go:454-554 @ v1.32.0`) | `v132-standalone-activities` |
 | `PollWorkflowExecutionTimeSkippingRequest` | Polling is deferred. The edge validates the execution and resolves the namespace before returning `UNIMPLEMENTED` for disabled time skipping (`service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`). | `v132-gated-surfaces` |

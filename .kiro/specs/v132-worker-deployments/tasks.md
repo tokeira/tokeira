@@ -231,7 +231,9 @@ built with `--features conformance`.
       override for the number of versions in a task queue.
     - _Requirements: 10.9–10.10_
 
-- [ ] 4. Kept answers, cross-deployment routing, conformance skips and evidence
+- [x] 4. Kept answers, cross-deployment routing, conformance skips and evidence
+  - DONE. Shared queues select current and ramping versions independently.
+    All four deployment and versioning suites are clean across three runs.
   - [x] 4.1 Property test: Property 8 — registry answers without per-version processes
     - DONE. Generated create, delete and recreate sequences check each list page
       and the surviving builds in Describe.
@@ -326,13 +328,23 @@ built with `--features conformance`.
       checks both statuses. `a_start_command_cannot_serialize_an_inherited_move_to_unversioned`
       covers the serialization error.
     - _Requirements: 18.8–18.11_
-  - [ ] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
+  - [x] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
     and `TestWorkerDeploymentSuite` clean or classified three times; Ledger rows
     updated with pass, fail and classified-skip counts.
+    - DONE. Formatting, Clippy with warnings denied, `cargo check`, doctests
+      and rustdoc with warnings denied pass. Nextest reports 6,381 passes
+      and 11 tests skipped by their own markers. In each of three runs
+      `TestDeploymentVersionSuite` passes 65 leaves, `TestVersioning3FunctionalSuite`
+      passes 287 and skips four, `TestVersioning3OneTimeOverrideFunctionalSuite`
+      passes 12 and `TestWorkerDeploymentSuite` passes 56 and skips three.
+      No leaf fails or remains unfinished. The [Ledger](../../../docs/readiness/conformance.md#worker-deployments-checkpoint)
+      separates the seven corpus skips from tests excluded before startup.
     - _Requirements: 13.4_
 
-- [ ] 5. Compute status from the provider check
+- [x] 5. Compute status from the provider check
+  - DONE. Describe and list report the last recorded provider check for each
+    version and leave `compute_status` unset until it has a result.
   - [x] 5.1 Stored result on the controller record
     - Add `WorkerComputeProviderCheck` and `provider_check` (`#[serde(skip)]`) to
       `WorkerComputeControllerRecord`; raise `WORKER_COMPUTE_RECORD_FORMAT_VERSION` to
@@ -422,10 +434,19 @@ built with `--features conformance`.
       rollback, exercised by `controller_v2_survives_older_reader_and_rewrite`
       and `provider_check_on_hint_or_sweep_tracks_replacement_removal_and_six_hours`.
     - _Requirements: 11.1, 11.4_
-  - [ ] 5.9 Checkpoint: bar green; `TestWorkerDeploymentSuite` and
+  - [x] 5.9 Checkpoint: bar green; `TestWorkerDeploymentSuite` and
     `TestDeploymentVersionSuite` still clean three times; the Ledger row for
     `compute_status` records the field as served, with the store-time difference of
     Requirement 11.10 in its notes.
+    - DONE. The full build and test checks pass with provider checks included.
+      Each of three runs has 56 passes and three corpus skips in
+      `TestWorkerDeploymentSuite`, and 65 passes in `TestDeploymentVersionSuite`,
+      with no failures or unfinished tests. The Ledger marks `compute_status`
+      as served and explains why a provider failure does not block a store.
+      All nine live DSQL tests pass. Seven check which writes take effect
+      on conflict, including a provider check with a stale controller revision.
+      The others read back requests larger than one part and check conditional
+      writes, pagination and deployment counts in the deployment repository.
     - _Requirements: 11.10, 13.4_
 
 ## Task Dependency Graph

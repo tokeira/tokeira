@@ -1,3 +1,3 @@
 kind: changed
-body: A one-time override routes a workflow to a deployment version until a task completes there. Older nodes cannot read state or history containing this override or an unknown pin.
+body: A one-time override routes to its target until a task completes there and releases even a same-build pin. Older nodes cannot read it or unknown pins in state or history.
 time: 2026-12-14T12:21:32+00:00

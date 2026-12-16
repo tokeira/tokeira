@@ -98,12 +98,11 @@ where
                     }
                 }
             }
-            // A value is kept when it is UTF-8, so a `Content-*` value with
-            // non-ASCII text reaches the payload metadata it becomes
-            // (`to_str` takes visible ASCII only). v1.32.0 keeps any value's
-            // bytes there (`setUnknownNexusContent`,
-            // `common/nexus/payload_serializer.go:92-97 @ v1.32.0`); headers
-            // are text here, so a value that isn't UTF-8 is still dropped.
+            // Capture first values before the text-only view for routing
+            // and authorization. Otherwise a second value can displace a
+            // non-UTF-8 first one (common/nexus/nexusrpc/api.go:53-62 and
+            // common/nexus/payload_serializer.go:92-97 @ v1.32.0).
+            let content_headers = tokeira_runtime::nexus_content_headers(&parts.headers);
             let headers = parts
                 .headers
                 .iter()
@@ -119,6 +118,7 @@ where
                     path: parts.uri.path().to_owned(),
                     query: parts.uri.query().map(str::to_owned),
                     headers,
+                    content_headers,
                     body: collected,
                     body_too_large,
                     body_read_failed,
@@ -159,7 +159,11 @@ mod tests {
         namespace_cache::{InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace},
         nexus_http::{NexusHttpHandler, NexusHttpWaiterRegistry, PermissiveNexusHttpAuthorizer},
     };
-    use tokeira_runtime::{NexusTaskBroker, nexus::InMemoryNexusEndpointStore};
+    use tokeira_runtime::{
+        NexusHttpTaskRequestVariant, NexusTaskBroker, NexusTaskRequest,
+        nexus::InMemoryNexusEndpointStore,
+    };
+    use tokeira_types::{DEFAULT_NAMESPACE_ID, TaskQueueName};
 
     use super::*;
 
@@ -186,7 +190,7 @@ mod tests {
         }
     }
 
-    async fn test_handler() -> Arc<NexusHttpHandler> {
+    async fn test_handler(broker: NexusTaskBroker) -> Arc<NexusHttpHandler> {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace::default())
@@ -195,18 +199,105 @@ mod tests {
         Arc::new(NexusHttpHandler::new(
             namespaces,
             Arc::new(InMemoryNexusEndpointStore::new()),
-            NexusTaskBroker::default(),
+            broker,
             NexusHttpWaiterRegistry::default(),
             Arc::new(PermissiveNexusHttpAuthorizer),
         ))
     }
 
+    const START: &str = "/namespaces/default/task-queues/queue/nexus-services/service/operation";
+
+    #[tokio::test]
+    async fn listener_preserves_the_first_raw_content_header_and_message_type_bytes() {
+        for (field, value, key, expected) in [
+            (
+                "content-language",
+                &b"fr\xff"[..],
+                "language",
+                &b"fr\xff"[..],
+            ),
+            (
+                "content-type",
+                b"application/x-protobuf; message-type=\"a\xff\"",
+                "messageType",
+                b"a\xff",
+            ),
+            (
+                "content-type",
+                b"application/x-protobuf; message-type*0*=utf-8'en'a; message-type*1*=%FF",
+                "messageType",
+                b"a\xff",
+            ),
+        ] {
+            let broker = NexusTaskBroker::default();
+            let mut service =
+                NexusHttpLayer::new(test_handler(broker.clone()).await).layer(CountingService {
+                    calls: Arc::default(),
+                });
+            let request = Request::builder()
+                .method("POST")
+                .uri(START)
+                .header(field, value)
+                .header(field, "ignored")
+                .body(Body::new(Full::new(Bytes::from_static(b"data"))))
+                .unwrap();
+            let task = tokio::select! {
+                response = service.call(request) => panic!("unexpected response {response:?}"),
+                task = broker.poll(DEFAULT_NAMESPACE_ID, TaskQueueName("queue".into()), std::time::Duration::from_secs(5)) => task.unwrap(),
+            };
+            let NexusTaskRequest::Http(request) = task.request else {
+                panic!("expected HTTP task")
+            };
+            let NexusHttpTaskRequestVariant::StartOperation {
+                payload: Some(payload),
+                ..
+            } = request.variant
+            else {
+                panic!("expected start payload")
+            };
+            assert_eq!(payload.metadata[key], expected);
+            assert_eq!(payload.data, b"data");
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_rejects_malformed_temporal_input_before_dispatch() {
+        let broker = NexusTaskBroker::default();
+        let mut service =
+            NexusHttpLayer::new(test_handler(broker.clone()).await).layer(CountingService {
+                calls: Arc::default(),
+            });
+        let request = Request::builder()
+            .method("POST")
+            .uri(START)
+            .header("content-type", "application/x-temporal-payload")
+            .body(Body::new(Full::new(Bytes::from_static(&[0xff]))))
+            .unwrap();
+        let response = service.call(request).await.unwrap();
+        assert_eq!(response.status(), 400);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let failure: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(failure["message"], "invalid input");
+        assert_eq!(failure["details"]["type"], "BAD_REQUEST");
+        assert!(
+            broker
+                .poll(
+                    DEFAULT_NAMESPACE_ID,
+                    TaskQueueName("queue".into()),
+                    std::time::Duration::ZERO
+                )
+                .await
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn unrelated_requests_are_delegated_to_the_inner_service() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut service = NexusHttpLayer::new(test_handler().await).layer(CountingService {
-            calls: calls.clone(),
-        });
+        let mut service = NexusHttpLayer::new(test_handler(NexusTaskBroker::default()).await)
+            .layer(CountingService {
+                calls: calls.clone(),
+            });
         let request = Request::builder()
             .method("POST")
             .uri("/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo")
@@ -221,9 +312,10 @@ mod tests {
     #[tokio::test]
     async fn nexus_requests_are_intercepted_and_bounded_on_the_shared_listener() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut service = NexusHttpLayer::new(test_handler().await).layer(CountingService {
-            calls: calls.clone(),
-        });
+        let mut service = NexusHttpLayer::new(test_handler(NexusTaskBroker::default()).await)
+            .layer(CountingService {
+                calls: calls.clone(),
+            });
         let request = Request::builder()
             .method("POST")
             .uri("/namespaces/default/task-queues/queue/nexus-services/service/operation")

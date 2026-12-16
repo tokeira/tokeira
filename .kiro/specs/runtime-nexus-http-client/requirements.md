@@ -2,14 +2,10 @@
 
 ## Introduction
 
-tokeirad wires `NoopNexusHttpClient`, whose `start_operation` always errors, so every
-External-target Nexus operation fails immediately in the live server — no operation ever starts or
-completes over HTTP. This feature provides a real outbound Nexus HTTP client (the `NexusHttpClient`
-trait has only a `Noop` and a test `Mock` implementation today) so External Nexus operations dispatch
-to their endpoint URL and their sync/async/failure outcomes flow back through the existing
-`NexusResolution` path. Ground-truthed to the Nexus HTTP wire format used by Temporal v1.31.0
-(`common/nexus/nexusrpc/client.go` and `handle.go` @ v1.31.0). No Rust Nexus-protocol crate exists;
-the workspace already depends on `reqwest`.
+The runtime sends external Nexus operations to their HTTP endpoints. The client makes one
+attempt and passes the result to the publisher. For example, an HTTP 200 with a valid payload
+completes the operation. A response that cannot be decoded can leave it pending for retry
+(`components/nexusoperations/executors.go:529-576,1220-1245 @ v1.32.0`).
 
 ## Glossary
 
@@ -32,7 +28,7 @@ actually call the handler so the operation can start or complete.
 
 1. WHEN an External Nexus operation is dispatched THEN the client SHALL `POST` to
    `{endpoint_url}/{service}/{operation}` with the input payload as the body.
-2. WHEN the handler responds 200 THEN the client SHALL return a sync-completed result carrying the
+2. WHEN the handler responds 200 with a valid result and links THEN the client SHALL return a sync-completed result carrying the
    response body and any response links.
 3. WHEN the handler responds 201 with `OperationStateRunning` and an operation token THEN the client
    SHALL return async-accepted carrying the operation token and any response links.
@@ -62,8 +58,9 @@ kernel records the right events.
 #### Acceptance Criteria
 
 1. THE SYSTEM SHALL map sync-completed → `NexusResolution::Completed`, async-accepted →
-   `NexusResolution::Started`, sync-failure and transport/parse error → `NexusResolution::Failed`,
-   preserving the current mapping.
+   `NexusResolution::Started` and a terminal operation failure → `NexusResolution::Failed`.
+   A retryable transport or deserialization error SHALL record `NexusResolution::AttemptFailed`
+   (`components/nexusoperations/executors.go:529-576 @ v1.32.0`).
 2. THE SYSTEM SHALL carry handler-returned links onto the `NexusOperationStarted` and
    `NexusOperationCompleted` history events.
 
@@ -105,14 +102,20 @@ server reads the same payload.
    by its key (`:125-130`; `addContentHeaderToHTTPHeader`, `common/nexus/nexusrpc/api.go:65-70
    @ v1.32.0`). For example, the metadata `type` = `text/plain; charset=utf-8` and `language` =
    `fr` is sent as `Content-Type: text/plain; charset=utf-8` and `Content-Language: fr`.
-   - A `length` key SHALL be left out, as Go's request writer leaves a caller's `Content-Length`
-     header out of the request (`reqWriteExcludeHeader`, `src/net/http/request.go:99-105` in Go 1.26.8,
-     the toolchain v1.32.0 builds with).
-   - A key or value a header can't hold, such as a value with a line feed, SHALL send the payload as
-     `application/x-temporal-payload`, which keeps it whole. This is a deliberate difference:
-     v1.32.0's transport refuses such a header and the request fails (`roundTrip`,
-     `src/net/http/transport.go:579` in Go 1.26.8). Go and Tokeira's HTTP library refuse the same bytes in
-     a header value: delete, and every control byte but tab.
+   - IF a header name or value is invalid, THEN the transport SHALL fail the attempt before
+     sending the request. It SHALL validate `Content-Length` too, then omit the supplied length
+     (`src/net/http/transport.go:573-585,607-610` and `src/net/http/request.go:99-105` in Go 1.26.8).
+     For example, a line feed in `language` gives
+     `Post "https://example.org/svc/op": net/http: invalid header field value for "Content-Language"`.
+     An invalid name such as `bad name` gives `net/http: invalid header field name "Content-bad name"`
+     after the same POST prefix. The value stays private.
+   - WHEN validation fails, THE SYSTEM SHALL back off without a terminal history event.
+     Describe SHALL show a retryable application failure named `CallError` on the pending start
+     or cancellation. Cancel carries headers and no input payload. A completion delivery failure
+     SHALL appear on the sending workflow's callback with an empty application type. The caller's
+     pending operation receives no completion (`components/nexusoperations/executors.go:561-576,773,861-895,1081-1089`,
+     `components/callbacks/statemachine.go:216-234` and
+     `service/history/api/describeworkflow/api.go:648,763,803 @ v1.32.0`).
 2. WHEN the client reads a synchronous result or a succeeded completion's result, THE SYSTEM SHALL
    read the payload from the body and every `Content-*` header as v1.32.0's
    `payloadSerializer.Deserialize` does (`common/nexus/payload_serializer.go:19-97 @ v1.32.0`;
@@ -134,14 +137,19 @@ server reads the same payload.
      (`src/net/http/header.go:207` and `src/net/textproto/reader.go:162, 574` in Go 1.26.8). For
      example, the metadata `Topic` = ` news ` of an `unknown/nexus-content` result is read back
      as `topic` = `news`.
-   - `application/x-temporal-payload` SHALL be decoded as the payload it marshals. A body that
-     doesn't decode is held as `unknown/nexus-content`, where v1.32.0 fails the call with a
-     deserialization error (`:59-62`).
-3. THE SYSTEM SHALL read a content type as Go's `mime.ParseMediaType` reads it (`src/mime/mediatype.go:98-343`
-   in Go 1.26.8): a quoted value whole, `;` inside it included, so `message-type="a;b"` is `a;b`;
-   and an unclosed quote, a missing value, text after the media type or the same parameter twice
-   with different values as unreadable. The edge's reader for the requests it receives SHALL use
-   the same reader. Two inputs read differently, as recorded differences: a parameter in RFC 2231's
-   extended form, whose name holds `*`, is left out where Go decodes it, though the same such name
-   twice with different values is unreadable, as in Go; and a content type that
-   isn't UTF-8 is unreadable where Go reads bytes inside a quoted value as they are.
+   - WHEN the media type is `application/x-temporal-payload`, THE SYSTEM SHALL decode the
+     whole protobuf payload. IF decoding fails, THEN a synchronous start SHALL back off with a
+     retryable `CallError`. For example, a single byte `ff` gives
+     `error deserializing using Proto3 encoding: proto: cannot parse invalid wire-format data`.
+     A succeeded callback with the same body SHALL return HTTP `400`, `BAD_REQUEST`,
+     `invalid result content` without resolving the operation
+     (`common/nexus/payload_serializer.go:59-62`, `common/persistence/serialization/serializer.go:362-364`,
+     `components/nexusoperations/executors.go:561-576,1233-1237` and
+     `service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0`).
+3. WHEN reading a content type, THE SYSTEM SHALL use the same MIME rules for incoming requests,
+   synchronous results and completions (`src/mime/mediatype.go:98-378` in Go 1.26.8).
+   A quoted value SHALL keep all its bytes, including semicolons and bytes outside UTF-8.
+   An unclosed quote, missing value, extra text or conflicting duplicate SHALL make the field
+   unreadable. THE SYSTEM SHALL decode RFC 2231 parameters and join consecutive parts starting
+   at zero. For example, `application/x-protobuf; message-type*0*=utf-8'en'pkg%2E; message-type*1=Msg`
+   and `application/x-protobuf; message-type*=us-ascii''pkg.Msg` both identify `pkg.Msg`.

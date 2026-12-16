@@ -25,8 +25,8 @@ storage, history, or projections.
 - Serve every annotated unary WorkflowService and OperatorService binding, including direct
   additional bindings, from the current public listener.
 - Preserve v1.31.0 path, query, header, host-policy and OpenAPI behavior.
-- Write v1.32.0's protobuf JSON for responses up to 64 MiB, including eligible payload shorthand
-  and typed error details. Section 6 specifies eligibility and the response size decision.
+- Match v1.32.0's bytes for each complete success body of at most 64 MiB, including eligible
+  payload shorthand. Apply the selected representation to typed status details. Section 6 specifies eligibility and the response size decision.
 - Reuse the full existing Tonic service path so HTTP cannot bypass authentication, authorization,
   validation, compatibility handling, metrics, or workflow behavior.
 - Derive routes and dynamic message types from one descriptor pool rather than hand-writing one
@@ -349,6 +349,9 @@ delimiters and indentation. An exact fit succeeds. The first write that would ex
 stops rendering and discards the partial body. A successful RPC then gives HTTP `500` in the
 selected representation. In compact mode the body is
 `{"code":2,"message":"HTTP JSON response exceeds the limit of 67108864 bytes"}`.
+The writer stops before examining later values. If a later payload is malformed, v1.32.0
+reports its marshal error and Tokeira reports the limit. Both give the same HTTP status,
+gRPC code and JSON shape.
 This follows the plain marshal error path through gRPC-Gateway v2.29.0
 (`runtime/handler.go:187-196`, `runtime/errors.go:36-43,79-82`), Temporal's handler
 (`service/frontend/http_api_server.go:126-127,303-317 @ v1.32.0`), API v1.63.5
@@ -362,7 +365,13 @@ zero messages on success, multiple messages, malformed lengths, or a non-OK stat
 message are typed transport failures rather than partial successes.
 
 On success, the gateway decodes the frame with the binding's output descriptor and renders the
-selected JSON mode. On failure, it obtains code and percent-decoded message from the gRPC headers or
+selected JSON mode. Once decoded, every marshal error goes through the selected error
+renderer with code `2`. This covers unknown and undecodable `Any` values, the nesting bound
+and out-of-range timestamps and durations (grpc-gateway v2.29.0 `runtime/handler.go:187-196`
+and `runtime/errors.go:80-82`, `service/frontend/http_api_server.go:303-317 @ v1.32.0`,
+API v1.63.5 `serviceerror/convert.go:45`).
+
+On RPC failure, the gateway obtains code and percent-decoded message from the gRPC headers or
 trailers. If `grpc-status-details-bin` contains a serialized `google.rpc.Status`, the gateway
 reads it by the same padding rule as a `-bin` header, since Tonic writes it unpadded and grpc-go
 reads it that way (`internal/transport/http_util.go` @ grpc-go v1.79.3), and decodes that dynamic
@@ -374,7 +383,11 @@ shorthand as in a successful response (`service/frontend/protojson_marshaler.go:
 API v1.63.5 `internal/protojson/json_marshal.go:196-225` and
 `internal/protojson/well_known_types.go:106-162`).
 
-Any failure to write the status gives HTTP `500` with content type `application/json` and
+A malformed protobuf envelope in `grpc-status-details-bin` fails before status rendering.
+The gateway reports code `13` and the decoder's diagnostic. Temporal passes a constructed
+status directly to its marshaler (`service/frontend/http_api_server.go:303-307 @ v1.32.0`).
+
+Any failure to write the decoded or constructed status gives HTTP `500` with content type `application/json` and
 `{"code": 13, "message": "failed to marshal error message"}`. This includes an unknown detail
 type, an undecodable embedded message, invalid shorthand data or a status exceeding the body
 limit. The fixed response avoids invoking the failing marshaler again
@@ -397,10 +410,9 @@ The HTTP mapping follows gRPC-Gateway v2.29.0 (`runtime/errors.go:36-77`, `go.mo
 | DEADLINE_EXCEEDED | 504 |
 | UNKNOWN, INTERNAL, DATA_LOSS, unrecognized | 500 |
 
-An unauthenticated response also sets `WWW-Authenticate` to the status message, matching the
-gateway default. Existing gRPC response metadata remains available for the normal
-`Grpc-Metadata-*` / trailer forwarding policy; Tier 9.43 does not invent service-specific response
-headers.
+HTTP `401` carries the status message in JSON and omits `WWW-Authenticate`. Temporal installs
+its own handler (`service/frontend/http_api_server.go:127,303-317 @ v1.32.0`). Only the
+grpc-gateway default adds the header (`runtime/errors.go:136-138` in v2.29.0).
 
 ### 8. OpenAPI artifact ownership
 

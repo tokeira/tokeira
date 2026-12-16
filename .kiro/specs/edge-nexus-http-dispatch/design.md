@@ -111,8 +111,18 @@ that cluster's namespace mappings.
 
 ### HTTP request translation
 
-The handler converts the request body and `Content-*` headers into one Temporal
-Payload. General headers are lower-cased and preserve their first value while
+The listener captures the first value of each `Content-*` field before converting
+routing headers to text. The runtime reader uses these bytes for both starts and
+succeeded completions. For example, a quoted message type containing `ff` keeps
+that byte, and `message-type*0=a; message-type*1*=%FF` gives `61 ff`
+(`common/nexus/nexusrpc/api.go:53-63` and `common/nexus/payload_serializer.go:31-97 @ v1.32.0`,
+Go 1.26.8 `src/mime/mediatype.go:175-234,279-316`). Authorization precedes payload
+decoding. A decoding error produces a Nexus `BAD_REQUEST` with `invalid input`
+on start or `invalid result content` on completion. No worker task or workflow
+transition follows (`service/frontend/nexus_handler.go:438-450` and
+`service/frontend/nexus_completion_http_handler.go:219-236 @ v1.32.0`).
+
+General headers are lower-cased and preserve their first value while
 excluding content and callback headers. Callback URL/headers, links,
 `Nexus-Request-Id`, timeout, failure-support capability, arrival time, and
 endpoint name are preserved per the requirements policy tables.

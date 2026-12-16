@@ -1,0 +1,5 @@
+kind: fixed
+body: The HTTP API returns code 2 in the selected JSON format when encoding a successful RPC response fails.
+time: 2026-12-16T11:18:58+00:00
+custom:
+    Slice: c2c34919-1494-4896-b968-d9c04ea360bf

@@ -15,23 +15,37 @@ pub struct HttpApiRenderedResponse {
     pub content_type: &'static str,
     /// JSON response bytes.
     pub body: Vec<u8>,
-    /// `WWW-Authenticate` value for unauthenticated statuses.
-    pub www_authenticate: Option<String>,
 }
 
-/// Decode and render one successful unary protobuf message.
+/// Decode one unary response. A broken envelope returns a transport error.
+/// A JSON encoding failure returns the same HTTP status body as a failed RPC.
 pub fn render_success(
     dispatch: &HttpApiDispatch,
     protobuf: &[u8],
 ) -> Result<HttpApiRenderedResponse, HttpApiError> {
     let message = DynamicMessage::decode(dispatch.output.clone(), protobuf)
         .map_err(|error| HttpApiError::InvalidGrpcResponse(error.to_string()))?;
-    Ok(HttpApiRenderedResponse {
-        status: 200,
-        content_type: dispatch.representation.content_type(),
-        body: encode_json_message(&message, dispatch.representation)?,
-        www_authenticate: None,
-    })
+    match encode_json_message(&message, dispatch.representation) {
+        Ok(body) => Ok(HttpApiRenderedResponse {
+            status: 200,
+            content_type: dispatch.representation.content_type(),
+            body,
+        }),
+        Err(error) => render_marshal_error(&dispatch.output, dispatch.representation, &error),
+    }
+}
+
+// The stage determines the code. Even descriptor and nested Any decode
+// errors are plain errors once the unary message has been decoded
+// (grpc-gateway v2.29.0 runtime/handler.go:187-196, runtime/errors.go:80-82,
+// service/frontend/http_api_server.go:126-127,303-317 @ v1.32.0,
+// API v1.63.5 serviceerror/convert.go:45).
+pub(super) fn render_marshal_error(
+    source: &MessageDescriptor,
+    representation: JsonRepresentation,
+    error: &HttpApiError,
+) -> Result<HttpApiRenderedResponse, HttpApiError> {
+    render_error(source, representation, 2, &error.to_string(), None)
 }
 
 /// Render one gRPC status, preferring its serialized `google.rpc.Status` envelope.
@@ -67,14 +81,12 @@ pub fn render_error(
             status: 500,
             content_type: "application/json",
             body: br#"{"code": 13, "message": "failed to marshal error message"}"#.to_vec(),
-            www_authenticate: None,
         });
     };
     Ok(HttpApiRenderedResponse {
         status: grpc_code_to_http(code),
         content_type: representation.content_type(),
         body,
-        www_authenticate: (code == 16).then(|| message.to_owned()),
     })
 }
 
@@ -112,6 +124,66 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn success_marshal_errors_use_unknown_in_the_selected_representation() {
+        let pool = DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).unwrap();
+        let any = |name: &str, value| {
+            prost_types::Any {
+                type_url: format!("type.googleapis.com/{name}"),
+                value,
+            }
+            .encode_to_vec()
+        };
+        let nested = (0..101).fold(Vec::new(), |inner, _| any("google.protobuf.Any", inner));
+        for (name, wire) in [
+            ("Any", any("no.such.Type", vec![])),
+            ("Any", any("temporal.api.common.v1.RetryPolicy", vec![0xff])),
+            ("Any", nested),
+            (
+                "Timestamp",
+                prost_types::Timestamp {
+                    seconds: 253_402_300_800,
+                    nanos: 0,
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "Duration",
+                prost_types::Duration {
+                    seconds: 315_576_000_001,
+                    nanos: 0,
+                }
+                .encode_to_vec(),
+            ),
+        ] {
+            for pretty in [true, false] {
+                let dispatch = HttpApiDispatch {
+                    grpc_path: String::new(),
+                    protobuf: Vec::new(),
+                    output: pool
+                        .get_message_by_name(&format!("google.protobuf.{name}"))
+                        .unwrap(),
+                    representation: JsonRepresentation {
+                        pretty,
+                        payload_shorthand: true,
+                    },
+                    namespace: None,
+                };
+                let answer = render_success(&dispatch, &wire).unwrap();
+                assert_eq!(answer.status, 500, "{name}");
+                assert_eq!(answer.content_type, dispatch.representation.content_type());
+                let body: Value = serde_json::from_slice(&answer.body).unwrap();
+                assert_eq!(body["code"], 2);
+                assert!(!body["message"].as_str().unwrap().is_empty());
+                assert_eq!(answer.body.starts_with(b"{\n  \"code\":"), pretty);
+                assert!(matches!(
+                    render_success(&dispatch, &[0xff]),
+                    Err(HttpApiError::InvalidGrpcResponse(_))
+                ));
+            }
+        }
+    }
 
     #[test]
     fn routing_unimplemented_maps_to_temporal_501_shape() {
@@ -272,7 +344,6 @@ mod tests {
             .unwrap();
             assert_eq!(rendered.status, 500);
             assert_eq!(rendered.content_type, "application/json");
-            assert_eq!(rendered.www_authenticate, None);
             assert_eq!(
                 rendered.body,
                 br#"{"code": 13, "message": "failed to marshal error message"}"#
@@ -328,7 +399,6 @@ mod tests {
             prop_assert_eq!(body.get("code").cloned(), (code != 0).then(|| Value::from(code)));
             prop_assert_eq!(body.get("message").cloned(), (!message.is_empty()).then(|| Value::from(message.as_str())));
             prop_assert_eq!(rendered.status, grpc_code_to_http(code));
-            prop_assert_eq!(rendered.www_authenticate.is_some(), code == 16);
         }
     }
 }

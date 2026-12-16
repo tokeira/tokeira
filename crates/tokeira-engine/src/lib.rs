@@ -297,8 +297,9 @@ use tokeira_runtime::{
     RuntimeConfig, RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SweepResult,
     TEMPORAL_CALLBACK_TOKEN_HEADER, TokeiraRuntime, WorkerComputeControllerService,
     WorkerComputeOutbox, WorkerComputeReconciler, WorkflowTaskReportedProblem,
-    nexus_content_headers, nexus_content_type_header, nexus_payload_to_body,
-    reported_problem_from_state, run_schedule_engine, system_callback_post_url,
+    nexus_completion_headers, nexus_content_headers, nexus_content_type_header,
+    nexus_payload_to_body, reported_problem_from_state, run_schedule_engine,
+    system_callback_post_url,
 };
 use tokeira_storage::{
     ConnectionDirector, DbClass, InMemoryStore, InMemoryWorkerComputeRepository, LeaseOutcome,
@@ -2424,6 +2425,17 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
                 .await;
         }
 
+        let state = completion.operation_state();
+        let (body, content) = match completion {
+            NexusCompletion::Succeeded(payloads) => nexus_payload_to_body(&payloads),
+            NexusCompletion::Failed(body) | NexusCompletion::Canceled(body) => {
+                (body, nexus_content_type_header(Some("application/json")))
+            }
+        };
+        let content = match nexus_completion_headers(url, token, operation_token, &content) {
+            Ok(headers) => content_headers_after_http(nexus_content_headers(&headers)),
+            Err(outcome) => return Ok(outcome),
+        };
         let runtime = self
             .runtime
             .read()
@@ -2435,16 +2447,6 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
             });
         };
 
-        let state = completion.operation_state();
-        let (body, content) = match completion {
-            NexusCompletion::Succeeded(payloads) => {
-                let (body, content) = nexus_payload_to_body(&payloads);
-                (body, content_headers_after_http(content))
-            }
-            NexusCompletion::Failed(body) | NexusCompletion::Canceled(body) => {
-                (body, nexus_content_type_header(Some("application/json")))
-            }
-        };
         let response = handle_nexus_callback_with_start(
             runtime.as_ref(),
             Some(token),
@@ -2464,9 +2466,10 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
             .unwrap_or_else(|| format!("Nexus callback returned status {}", response.status));
         Ok(match response.status {
             200..=299 => CompletionDeliveryOutcome::Delivered,
-            400 | 401 | 403 | 404 | 409 | 501 => {
-                CompletionDeliveryOutcome::NonRetryableError { detail }
-            }
+            400 => CompletionDeliveryOutcome::NonRetryableError {
+                detail: format!("handler error (BAD_REQUEST): {detail}"),
+            },
+            401 | 403 | 404 | 409 | 501 => CompletionDeliveryOutcome::NonRetryableError { detail },
             _ => CompletionDeliveryOutcome::RetryableError { detail },
         })
     }
@@ -5367,7 +5370,7 @@ async fn nexus_callback_response(
         Ok(time) => time,
         Err((status, message)) => return nexus_response(status, Some(message.as_bytes().to_vec())),
     };
-    let CallbackResponse { status, body } = handle_nexus_callback_with_start(
+    let callback: CallbackResponse = handle_nexus_callback_with_start(
         runtime,
         token.as_deref(),
         operation_token.as_deref(),
@@ -5378,8 +5381,16 @@ async fn nexus_callback_response(
     )
     .await;
 
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    nexus_response(status, body)
+    let result = tokeira_edge::nexus_http::NexusHttpResponse::from(callback);
+    let status = StatusCode::from_u16(result.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = nexus_response(status, Some(result.body));
+    if status == StatusCode::BAD_REQUEST {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+    }
+    response
 }
 
 // Reject a malformed date on the listener just as on the namespaced route
@@ -6168,8 +6179,6 @@ fn content_headers_after_http(content: NexusContentHeaders) -> NexusContentHeade
     content
         .into_iter()
         .map(|(name, value)| {
-            // Other whitespace bytes are control bytes, which no header holds;
-            // `nexus_payload_to_body` sends such a payload in another form.
             let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
             let start = value
                 .iter()
@@ -6245,7 +6254,8 @@ mod tests {
             external_payloads: Vec::new(),
         };
         let (body, content) = nexus_payload_to_body(&tokeira_types::Payloads(vec![payload]));
-        let read = tokeira_runtime::body_to_payloads(&body, &content_headers_after_http(content));
+        let read =
+            tokeira_runtime::body_to_payloads(&body, &content_headers_after_http(content)).unwrap();
         assert_eq!(
             read.0[0].metadata,
             std::collections::BTreeMap::from([
@@ -7413,6 +7423,34 @@ mod tests {
                 .placement
                 .controller_endpoint
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_callback_rejects_invalid_metadata_before_local_delivery() {
+        let target = system_callback_post_url(EMBEDDED_NEXUS_CALLBACK_BASE);
+        let payload = tokeira_types::Payload {
+            metadata: [
+                ("encoding".into(), b"unknown/nexus-content".to_vec()),
+                ("bad name".into(), b"value".to_vec()),
+            ]
+            .into(),
+            data: vec![],
+            external_payloads: vec![],
+        };
+        let outcome = InProcessNexusCompletionClient::new()
+            .complete_operation(
+                &target,
+                "token",
+                "operation",
+                NexusCompletion::Succeeded(tokeira_types::Payloads(vec![payload])),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, CompletionDeliveryOutcome::RetryableError { detail }
+            if detail == format!(r#"Post "{target}": net/http: invalid header field name "Content-bad name""#))
         );
     }
 

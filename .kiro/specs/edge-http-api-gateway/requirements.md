@@ -50,8 +50,8 @@ owns transport translation only.
   OperatorService descriptors is discovered rather than hand-maintained.
 - HTTP path variables, query parameters, JSON bodies, and eligible headers are translated into the
   corresponding protobuf request; the existing Tonic service remains the only RPC implementation.
-- The gateway writes compact and pretty protobuf JSON as v1.32.0 does for responses up to
-  64 MiB. Typed status details use the same representation. Payload shorthand is on by default
+- The compact or pretty JSON bytes match v1.32.0 for any success body that, written in full,
+  stays within 64 MiB. Typed status details use the same representation. Payload shorthand is on by default
   for eligible data, subject to the message type eligibility rule in 6.7.
 - Host admission, forwarded-header policy, request body limits, OpenAPI documents, and HTTP service metrics
   match the observable v1.31.0 contract.
@@ -247,6 +247,9 @@ existing HTTP integrations can choose fidelity or convenience without changing A
     code `2` and message `HTTP JSON response exceeds the limit of 67108864 bytes` in the selected
     representation. An error body that exceeds the limit follows 9.10. This bound keeps deeply
     nested payloads on one history page from consuming unbounded memory for indentation.
+    For example, if a later malformed payload would cause a marshal error after the first
+    64 MiB, Tokeira gives the limit message and v1.32.0 gives the marshal message. Both
+    responses have the same status, code and JSON shape.
 
 ### Requirement 6: Payload shorthand fidelity
 
@@ -458,12 +461,24 @@ the gateway cannot diverge from Tokeira's authoritative API behavior.
    HTTP_API_Gateway SHALL return an internal error and SHALL NOT fabricate a partial success.
 9. Canceling the inbound HTTP future SHALL cancel/drop the in-process inner-service future; the
    gateway SHALL NOT spawn detached RPC work.
-10. IF rendering the status fails for any reason, THEN THE HTTP_API_Gateway SHALL answer HTTP
+10. IF JSON encoding a decoded or constructed status fails, THEN THE HTTP_API_Gateway SHALL answer HTTP
     `500` with content type `application/json` and exactly
     `{"code": 13, "message": "failed to marshal error message"}`. For example, a detail with
     an unknown type URL or invalid protobuf bytes gives this response even in pretty mode
     (`service/frontend/http_api_server.go:303-313 @ v1.32.0` and
     `internal/protojson/well_known_types.go:106-140` in API v1.63.5).
+    IF the protobuf bytes in `grpc-status-details-bin` cannot be decoded as a status,
+    THEN THE HTTP_API_Gateway SHALL return HTTP `500` with code `13` and the decoder's
+    diagnostic in the selected representation. This local transport error precedes JSON encoding.
+11. IF JSON encoding fails after the successful unary response has been decoded, THEN THE
+    HTTP_API_Gateway SHALL return HTTP `500` with code `2` and the marshal message using
+    the selected content type and indentation. For example, an unknown `Any` type in a
+    success message gives code `2` (grpc-gateway v2.29.0 `runtime/handler.go:187-196`,
+    `runtime/errors.go:80-82`, `service/frontend/http_api_server.go:303-317 @ v1.32.0` and
+    API v1.63.5 `serviceerror/convert.go:45`).
+12. WHEN the status is `UNAUTHENTICATED`, THE HTTP_API_Gateway SHALL return HTTP `401`
+    without `WWW-Authenticate`. For example, `sign in` appears in the status message only
+    (`service/frontend/http_api_server.go:127,303-317 @ v1.32.0`).
 
 ### Requirement 10: OpenAPI documents
 

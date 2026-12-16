@@ -30,11 +30,11 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    NexusHttpTaskRequest, NexusHttpTaskRequestVariant, NexusTaskBroker, NexusTaskLink,
-    NexusTaskRequest,
+    NexusContentHeaders, NexusHttpTaskRequest, NexusHttpTaskRequestVariant, NexusTaskBroker,
+    NexusTaskLink, NexusTaskRequest,
     go_quote::{go_quote, go_quote_bytes},
     nexus::{NexusEndpointSpecTarget, NexusEndpointStore, NexusEndpointStoreError},
-    parse_media_type,
+    nexus_body_to_payload,
 };
 use tokeira_types::{NamespaceId, TaskQueueName};
 use tokio::sync::oneshot;
@@ -81,7 +81,9 @@ pub struct NexusHttpRequest {
     pub path: String,
     /// Raw URI query without the leading `?`.
     pub query: Option<String>,
-    /// Header pairs as received. When a field repeats, the first value wins.
+    /// First values of Content-* fields, as bytes even for non-UTF-8 input.
+    pub content_headers: NexusContentHeaders,
+    /// Text headers used for authorization and routing. When a field repeats, the first value wins.
     pub headers: Vec<(String, String)>,
     /// Raw body bytes collected up to the transport cap.
     pub body: Vec<u8>,
@@ -100,6 +102,25 @@ pub struct NexusHttpResponse {
     pub headers: Vec<(String, String)>,
     /// Response body.
     pub body: Vec<u8>,
+}
+
+impl From<crate::CallbackResponse> for NexusHttpResponse {
+    fn from(response: crate::CallbackResponse) -> Self {
+        // Both listeners must send a typed failure so the callback sender
+        // can record the handler's message and retry classification
+        // (common/nexus/nexusrpc/server.go:125-139,172-178 @ v1.32.0).
+        if response.status == 400 {
+            return HandlerError::bad_request(String::from_utf8_lossy(
+                response.body.as_deref().unwrap_or_default(),
+            ))
+            .into_response(false);
+        }
+        Self {
+            status: response.status,
+            headers: vec![],
+            body: response.body.unwrap_or_default(),
+        }
+    }
 }
 
 /// Edge-owned worker outcome retained only for the lifetime of one caller-facing
@@ -555,10 +576,6 @@ impl NexusHttpHandler {
         if request.body_read_failed || request.body_too_large {
             return Err(HandlerError::bad_request("invalid completion body"));
         }
-        let content = prefixed_headers(&request.headers, "content-")
-            .into_iter()
-            .map(|(k, v)| (k, v.into_bytes()))
-            .collect();
         let links = parse_links(&request.headers)?
             .iter()
             .filter_map(|link| tokeira_runtime::nexus_handler_link(&link.url, &link.link_type))
@@ -568,7 +585,7 @@ impl NexusHttpHandler {
             token,
             operation_token,
             header(tokeira_runtime::NEXUS_OPERATION_STATE_HEADER),
-            &content,
+            &request.content_headers,
             &request.body,
             crate::CallbackStart { links, time },
         )
@@ -581,19 +598,7 @@ impl NexusHttpHandler {
         };
         crate::metrics::record_nexus_completion_request(&name, outcome);
         crate::metrics::record_nexus_completion_latency(&name, start.elapsed());
-        // The shared callback adapter returns a diagnostic. On the public
-        // route it travels as a Nexus BAD_REQUEST failure
-        // (common/nexus/nexusrpc/server.go:125-139,172-178 @ v1.32.0).
-        if response.status == 400 {
-            return Err(HandlerError::bad_request(String::from_utf8_lossy(
-                response.body.as_deref().unwrap_or_default(),
-            )));
-        }
-        Ok(NexusHttpResponse {
-            status: response.status,
-            headers: vec![],
-            body: response.body.unwrap_or_default(),
-        })
+        Ok(response.into())
     }
 
     /// Process one caller-facing Nexus HTTP request through the complete
@@ -1291,102 +1296,15 @@ fn encode_links(links: &[nexus_v1::Link]) -> Result<Vec<(String, String)>, ()> {
         .collect()
 }
 
-fn http_body_to_payload(request: &NexusHttpRequest) -> Result<common_proto::Payload, ()> {
-    let mut content = prefixed_headers(&request.headers, "content-");
-    content.remove("encoding");
-    content.remove("length");
-    let content_type = content.get("type").cloned().unwrap_or_default();
-    if content.len() > 1 {
-        return Ok(unknown_content_payload(content, &request.body));
-    }
-    if content_type.is_empty() {
-        if content.is_empty() && request.body.is_empty() {
-            return Ok(payload_with_encoding("binary/null", Vec::new()));
-        }
-        return Ok(unknown_content_payload(content, &request.body));
-    }
-    // Read as `mime.ParseMediaType` reads it, so a quoted value is whole and an
-    // unreadable content type holds the body as `unknown/nexus-content`
-    // (`common/nexus/payload_serializer.go:52-55 @ v1.32.0`).
-    let Some((media_type, parameters)) = parse_media_type(&content_type) else {
-        return Ok(unknown_content_payload(content, &request.body));
-    };
-    match media_type.as_str() {
-        "application/x-temporal-payload" => {
-            common_proto::Payload::decode(request.body.as_slice()).map_err(|_| ())
-        }
-        "application/json" if parameters.is_empty() => {
-            Ok(payload_with_encoding("json/plain", request.body.clone()))
-        }
-        "application/json"
-            if parameters.len() == 2
-                && parameters
-                    .get("format")
-                    .is_some_and(|value| value == "protobuf")
-                && parameters
-                    .get("message-type")
-                    .is_some_and(|value| !value.is_empty()) =>
-        {
-            Ok(payload_with_message_type(
-                "json/protobuf",
-                parameters["message-type"].clone(),
-                request.body.clone(),
-            ))
-        }
-        "application/x-protobuf"
-            if parameters.len() == 1
-                && parameters
-                    .get("message-type")
-                    .is_some_and(|value| !value.is_empty()) =>
-        {
-            Ok(payload_with_message_type(
-                "binary/protobuf",
-                parameters["message-type"].clone(),
-                request.body.clone(),
-            ))
-        }
-        "application/octet-stream" if parameters.is_empty() => {
-            Ok(payload_with_encoding("binary/plain", request.body.clone()))
-        }
-        _ => Ok(unknown_content_payload(content, &request.body)),
-    }
+fn http_body_to_payload(request: &NexusHttpRequest) -> anyhow::Result<common_proto::Payload> {
+    nexus_body_to_payload(&request.body, &request.content_headers)
 }
 
+#[cfg(test)]
 fn payload_with_encoding(encoding: &str, data: Vec<u8>) -> common_proto::Payload {
     common_proto::Payload {
         metadata: BTreeMap::from([("encoding".to_owned(), encoding.as_bytes().to_vec())]),
         data,
-        external_payloads: Vec::new(),
-    }
-}
-
-fn payload_with_message_type(
-    encoding: &str,
-    message_type: String,
-    data: Vec<u8>,
-) -> common_proto::Payload {
-    common_proto::Payload {
-        metadata: BTreeMap::from([
-            ("encoding".to_owned(), encoding.as_bytes().to_vec()),
-            ("messageType".to_owned(), message_type.into_bytes()),
-        ]),
-        data,
-        external_payloads: Vec::new(),
-    }
-}
-
-fn unknown_content_payload(
-    headers: BTreeMap<String, String>,
-    data: &[u8],
-) -> common_proto::Payload {
-    let mut metadata = headers
-        .into_iter()
-        .map(|(key, value)| (key, value.into_bytes()))
-        .collect::<BTreeMap<_, _>>();
-    metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
-    common_proto::Payload {
-        metadata,
-        data: data.to_vec(),
         external_payloads: Vec::new(),
     }
 }
@@ -2251,6 +2169,7 @@ mod tests {
     use crate::namespace_cache::{InMemoryNamespaceCache, ResolvedNamespace};
 
     use super::*;
+    use tokeira_runtime::{nexus_content_type_header, parse_media_type};
 
     #[derive(Debug)]
     struct RecordingAuthorizer {
@@ -2278,7 +2197,8 @@ mod tests {
             method: "POST".to_owned(),
             path,
             query: None,
-            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            content_headers: nexus_content_type_header(Some("application/json")),
+            headers: vec![],
             body,
             body_too_large: false,
             body_read_failed: false,
@@ -2567,7 +2487,7 @@ mod tests {
         let (media_type, parameters) =
             parse_media_type("text/plain; charset=\"utf-8\"").expect("valid media type");
         assert_eq!(media_type, "text/plain");
-        assert_eq!(parameters.get("charset").map(String::as_str), Some("utf-8"));
+        assert_eq!(parameters["charset"], b"utf-8");
     }
 
     #[test]
@@ -2576,6 +2496,7 @@ mod tests {
             method: "POST".to_owned(),
             path: String::new(),
             query: Some("token=query".to_owned()),
+            content_headers: NexusContentHeaders::new(),
             headers: vec![(OPERATION_TOKEN_HEADER.to_owned(), "header".to_owned())],
             body: Vec::new(),
             body_too_large: false,
@@ -2652,8 +2573,8 @@ mod tests {
                 method: "POST".to_owned(),
                 path: String::new(),
                 query: Some("callback=https%3A%2F%2Fcallback.example%2Fcomplete".to_owned()),
+                content_headers: nexus_content_type_header(Some("application/json")),
                 headers: vec![
-                    ("Content-Type".to_owned(), "application/json".to_owned()),
                     ("Nexus-Request-Id".to_owned(), request_id.clone()),
                     ("Nexus-Callback-Token".to_owned(), "callback-secret".to_owned()),
                     (
@@ -2981,7 +2902,7 @@ mod tests {
             );
             assert_eq!(response.body, sent.data);
             let mut request = start_request(String::new(), response.body.clone());
-            request.headers = vec![("Content-Type".to_owned(), content_type.to_owned())];
+            request.content_headers = nexus_content_type_header(Some(content_type));
             let read = http_body_to_payload(&request).expect("payload");
             assert_eq!(read.metadata["encoding"], sent.metadata["encoding"]);
             assert_eq!(read.metadata["messageType"], received);
@@ -2995,7 +2916,7 @@ mod tests {
     fn a_quoted_parameter_is_read_whole() {
         let read = |content_type: &str| {
             let mut request = start_request(String::new(), b"{}".to_vec());
-            request.headers = vec![("Content-Type".to_owned(), content_type.to_owned())];
+            request.content_headers = nexus_content_type_header(Some(content_type));
             http_body_to_payload(&request).expect("payload").metadata
         };
         let metadata = read(r#"application/json; format=protobuf; message-type="a;b""#);
@@ -3035,7 +2956,8 @@ mod tests {
                 method: "POST".to_owned(),
                 path: String::new(),
                 query: Some(format!("token={query_token}")),
-                headers: vec![(OPERATION_TOKEN_HEADER.to_owned(), header_token.clone())],
+                content_headers: NexusContentHeaders::new(),
+            headers: vec![(OPERATION_TOKEN_HEADER.to_owned(), header_token.clone())],
                 body: Vec::new(),
                 body_too_large: false,
                 body_read_failed: false,

@@ -77,22 +77,6 @@ pub enum HttpApiError {
     ResponseTooLarge(usize),
 }
 
-impl HttpApiError {
-    /// A plain marshal error reaches Temporal's handler unchanged and becomes
-    /// Unknown (grpc-gateway v2.29.0 runtime/handler.go:187-196, runtime/errors.go:80-82,
-    /// service/frontend/http_api_server.go:126-127,303-317 @ v1.32.0, API v1.63.5
-    /// serviceerror/convert.go:17-45 and grpc-go v1.83.2 status/status.go:96-133).
-    /// Apply that mapping to our output limit too. Internal transport failures
-    /// still report Internal.
-    #[must_use]
-    pub fn render_code(&self) -> i32 {
-        match self {
-            Self::PayloadShorthand(_) | Self::ResponseTooLarge(_) => 2,
-            _ => 13,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

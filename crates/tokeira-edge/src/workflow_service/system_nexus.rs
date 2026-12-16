@@ -1343,9 +1343,9 @@ mod tests {
             method: "POST".into(),
             path: "/namespaces/default/nexus/callback".into(),
             query: None,
+            content_headers: tokeira_runtime::nexus_content_type_header(Some("application/json")),
             headers: vec![
                 ("Temporal-Callback-Token".into(), encoded),
-                ("Content-Type".into(), "application/json".into()),
                 ("Nexus-Operation-State".into(), "canceled".into()),
                 ("Nexus-Operation-Token".into(), "different".into()),
             ],
@@ -1466,10 +1466,10 @@ mod tests {
                 method: "POST".into(),
                 path: "/namespaces/default/nexus/callback".into(),
                 query: None,
-                headers: vec![
-                    ("Temporal-Callback-Token".into(), encoded),
-                    ("Content-Type".into(), "application/json".into()),
-                ],
+                content_headers: tokeira_runtime::nexus_content_type_header(Some(
+                    "application/json",
+                )),
+                headers: vec![("Temporal-Callback-Token".into(), encoded)],
                 body: vec![],
                 body_too_large: false,
                 body_read_failed: false,
@@ -1489,6 +1489,16 @@ mod tests {
                     ("Nexus-Operation-Start-Time".into(), "Thu, 01 Jan 1970 00:00:01 GMT".into()),
                     ("Nexus-Link".into(), r#"<temporal:///namespaces/default/activities/activity/run/details>; type="temporal.api.common.v1.Link.Activity""#.into()),
                 ]);
+                let mut malformed = post.clone();
+                malformed.content_headers = tokeira_runtime::nexus_content_type_header(Some(
+                    "application/x-temporal-payload",
+                ));
+                malformed.body = vec![0xff];
+                let rejected = handler.handle(malformed).await;
+                assert_eq!(rejected.status, 400);
+                let failure: serde_json::Value = serde_json::from_slice(&rejected.body).unwrap();
+                assert_eq!(failure["message"], "invalid result content");
+                assert_eq!(failure["details"]["type"], "BAD_REQUEST");
                 post.body = br#""ok""#.to_vec();
             } else if operation == "cancel" {
                 post.headers
@@ -1668,6 +1678,7 @@ mod tests {
             method: "POST".into(),
             path: format!("/namespaces/{namespace}/nexus/callback"),
             query: None,
+            content_headers: Default::default(),
             headers: vec![
                 ("temporal-callback-token".into(), token.clone()),
                 ("nexus-operation-state".into(), "succeeded".into()),

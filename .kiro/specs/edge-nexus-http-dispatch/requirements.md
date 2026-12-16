@@ -200,15 +200,20 @@ that operation handlers receive the same inputs they would under Temporal v1.31.
    `400` with `invalid input`.
 8. IF the converted payload exceeds 2 MiB, THEN THE Nexus_HTTP_Handler SHALL return `400` with
    `input exceeds size limit`.
-9. THE Nexus_HTTP_Handler SHALL read the input's content type as Go's `mime.ParseMediaType` reads
-   it, using the runtime's reader (`.kiro/specs/runtime-nexus-http-client/requirements.md`,
-   Requirement 6.3): a quoted parameter is read whole, so
-   `application/json; format=protobuf; message-type="a;b"` is a `json/protobuf` payload of message
-   type `a;b`, and a content type it can't read, such as one with an unclosed quote, holds the body
-   as `unknown/nexus-content` with the content type in its `type` metadata, as v1.32.0 does
-   (`common/nexus/payload_serializer.go:52-55 @ v1.32.0`). A request header value that isn't UTF-8
-   is dropped before the payload is built, where v1.32.0 keeps its bytes as metadata
-   (`:31-40, 92-97`).
+9. WHEN building the input payload, THE Nexus_HTTP_Handler SHALL keep the first value of each
+   `Content-*` header as bytes, ignoring length and encoding. For example, `Content-Language`
+   with bytes `66 72 ff` gives `unknown/nexus-content` with those bytes in `language`
+   (`common/nexus/nexusrpc/api.go:53-63` and `common/nexus/payload_serializer.go:31-47,92-97 @ v1.32.0`).
+   - THE Nexus_HTTP_Handler SHALL use the runtime MIME reader for quoted and RFC 2231 parameters.
+     For example, `application/x-protobuf; message-type*=utf-8''a%3Bb` gives the same message
+     type `a;b` as `message-type="a;b"`. An unclosed quote keeps the unreadable content type
+     in `type` metadata (`src/mime/mediatype.go:142-343` in Go 1.26.8 and
+     `common/nexus/payload_serializer.go:52-79 @ v1.32.0`).
+   - IF an `application/x-temporal-payload` body cannot be decoded, THEN THE Nexus_HTTP_Handler
+     SHALL return HTTP `400` with `BAD_REQUEST` and `invalid input` before dispatch. For a
+     succeeded completion it SHALL return `invalid result content` with the same status and leave
+     the operation unresolved (`service/frontend/nexus_handler.go:438-441` and
+     `service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0`).
 9. IF a `Nexus-Link` value is invalid, THEN THE Nexus_HTTP_Handler SHALL return `400` with
    `invalid "nexus-link" header`.
 10. IF `Request-Timeout` is invalid, THEN THE Nexus_HTTP_Handler SHALL return `400` with

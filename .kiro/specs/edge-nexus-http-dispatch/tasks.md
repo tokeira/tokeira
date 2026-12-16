@@ -58,6 +58,11 @@
   - [x] 6.2 Run `TestNexusAPIValidationTestSuite` twice clean in fresh processes.
     - _Requirements: 1.1-8.9_
 
+- [x] 7. Preserve raw content values and reject undecodable Temporal payloads
+  - DONE. Listener and callback tests cover first values, quoted bytes, RFC 2231 parameters
+    and both bad request messages before dispatch or resolution.
+  - _Requirements: 3.7-3.9_
+
 ## Task Dependency Graph
 
 ```json
@@ -68,7 +73,8 @@
     { "id": 2, "tasks": ["2.2", "2.3", "3.1", "3.2", "3.3"] },
     { "id": 3, "tasks": ["4.1", "4.2"] },
     { "id": 4, "tasks": ["5.1", "5.2"] },
-    { "id": 5, "tasks": ["6.1", "6.2"] }
+    { "id": 5, "tasks": ["6.1", "6.2"] },
+    { "id": 6, "tasks": ["7"] }
   ]
 }
 ```

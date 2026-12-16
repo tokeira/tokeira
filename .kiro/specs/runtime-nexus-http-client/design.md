@@ -2,16 +2,9 @@
 
 ## Overview
 
-Implement the outbound `NexusHttpClient` that tokeirad currently stubs with `NoopNexusHttpClient`. The
-trait, its `NexusStartResult` vocabulary, the endpoint registry, the dispatch wiring
-(`RuntimeDispatchPublisher::handle_schedule_nexus_operation` / `handle_cancel_nexus_operation`), and the
-resolution path (`NexusResolution` → kernel events) already exist and are correct — they just never run
-because the outbound call errors. This adds a real HTTP implementation and threads handler-returned
-links onto the operation's history events.
-
-Wire format is ground-truthed to Temporal v1.31.0's own client wrapper
-(`common/nexus/nexusrpc/client.go`, `handle.go` @ v1.31.0); the underlying protocol is the nexus-rpc
-HTTP spec. No Rust Nexus crate exists; transport is `reqwest` (already a workspace dependency).
+The Nexus HTTP client sends one request per dispatch. The publisher records its outcome
+through the existing fenced transition. A retryable call failure leaves the operation pending
+(`components/nexusoperations/executors.go:529-576 @ v1.32.0`).
 
 ## Architecture
 
@@ -19,10 +12,10 @@ HTTP spec. No Rust Nexus crate exists; transport is `reqwest` (already a workspa
 RuntimeDispatchPublisher::handle_schedule_nexus_operation
   └─ NexusHttpClient::start_operation(url, service, operation, input, timeout, callback, links, headers)
         └─ reqwest POST {url}/{service}/{operation}?callback=...   body = input payload
-             ├─ 200 OK                     -> SyncCompleted { result, links }
+             ├─ 200 with valid result      -> SyncCompleted { result, links }
              ├─ 201 Created (Running,token)-> AsyncAccepted { operation_token, links }
              └─ operation-unsuccessful     -> SyncFailed { failure }
-        (transport / parse error)          -> Err  (publisher maps to NexusResolution::Failed)
+        (retryable call error)             -> Err  (publisher records AttemptFailed)
 
 RuntimeDispatchPublisher::handle_cancel_nexus_operation
   └─ NexusHttpClient::cancel_operation(url, service, operation, token)
@@ -44,15 +37,41 @@ The new type is `HttpNexusClient` (reqwest-backed) in `tokeira-runtime`, impleme
     (caller links), and the request/operation timeout header. Exact header constants and the
     operation-unsuccessful status code are pinned from `common/nexus/nexusrpc/client.go @ v1.31.0`
     during implementation.
-  - Response parsing per v1.31.0: read response `Nexus-Link` headers (handler links); 200 → success
-    (body = result); 201 → require `OperationStateRunning` + non-empty token; unsuccessful status →
-    failure body → `SyncFailed`; anything else → `Err`.
+  - A synchronous result requires valid links and a decodable payload. A running response
+    requires a nonempty token (`common/nexus/nexusrpc/client.go:323-369` and
+    `components/nexusoperations/executors.go:1220-1245 @ v1.32.0`).
 - **`tokeira-runtime` dispatch** — `handle_schedule_nexus_operation` already maps the three outcomes to
   `NexusResolution`; extend `NexusResolution::{Started,Completed}` (and the kernel events) to carry
   `links` so they reach history.
 - **`tokeira-kernel`** — `HistoryEventKind::NexusOperationStarted` / `NexusOperationCompleted` gain a
   `links` field (fold into the existing base events; build-phase migration rule — no ALTER).
 - **`apps/tokeirad`** — construct `HttpNexusClient` and pass it where `NoopNexusHttpClient` is wired.
+
+### Payloads and HTTP headers
+
+The edge and the client read one bounded body and the first value of each `Content-*` field
+as bytes. Only a lone content type after ignoring length and encoding can select a typed
+decoder. For example, an extra `Content-Language` keeps even a malformed Temporal body as
+`unknown/nexus-content` (`common/nexus/nexusrpc/api.go:53-70` and
+`common/nexus/payload_serializer.go:31-97 @ v1.32.0`).
+
+The MIME reader checks duplicate names before assembling RFC 2231 parameters. A single
+extended value takes precedence over numbered parts. The first encoded part at index zero
+or a single value needs a UTF-8 or US-ASCII label and a language field, which may be empty.
+An invalid single value leaves the ordinary parameter intact. Consecutive parts prefer a
+plain piece over an encoded one at the same index. A bad escape discards only that encoded
+piece. The first missing index ends the value, so the work is bounded by the header itself.
+Quoted and percent-decoded values remain bytes (`src/mime/mediatype.go:175-259,279-378`
+in Go 1.26.8). For example, `message-type*=utf-8''a%FF` gives the two bytes `61 ff`.
+
+A sender validates the HTTP fields before dispatch, including a local worker start and an
+in-process completion. A rejected field names the POST URL with the password masked and
+the field name. For example, `type` with a control byte gives
+`net/http: invalid header field value for "Content-Type"` after the URL
+(`common/nexus/payload_serializer.go:125-130`, `common/nexus/nexusrpc/api.go:65-70` and
+`chasm/lib/nexusoperation/fx.go:155-173 @ v1.32.0`, Go 1.26.8 `src/net/http/transport.go:573-585,607-610`,
+`src/net/http/client.go:622-638,730-739` and `src/net/url/url.go:40`).
+Cancel has no payload (`common/nexus/nexusrpc/handle.go:26-36 @ v1.32.0`).
 
 ## Data Models
 
@@ -68,7 +87,7 @@ The new type is `HttpNexusClient` (reqwest-backed) in `tokeira-runtime`, impleme
 
 ### Property 1: Sync completion produces a completed event
 
-A 200 response yields `NexusResolution::Completed` and a `NexusOperationCompleted` history event
+A 200 response with a valid result and links yields `NexusResolution::Completed` and a `NexusOperationCompleted` history event
 carrying the handler's response links.
 
 **Validates: Requirements 1.2, 3.1, 3.2**
@@ -80,12 +99,12 @@ event (with links), and the operation remains pending under its token.
 
 **Validates: Requirements 1.3, 3.1, 3.2**
 
-### Property 3: Failure resolves, does not strand
+### Property 3: Terminal failure and retryable attempts
 
-An operation-unsuccessful status or a transport error yields `NexusResolution::Failed`; the operation
-leaves the pending set.
+A terminal operation failure leaves the pending set. A rejected HTTP field or a malformed
+synchronous payload leaves the operation pending and records a retryable attempt.
 
-**Validates: Requirements 1.4, 3.1**
+**Validates: Requirements 1.4, 3.1, 6.1, 6.2**
 
 ### Property 4: Request shape matches v1.31.0
 
@@ -96,9 +115,33 @@ operation-token header.
 
 ## Error Handling
 
-- Transport errors, non-2xx/non-recognized statuses, and body/link parse failures map to
-  `NexusResolution::Failed` with the cause in the failure payload — never a panic, never a stranded
-  pending operation.
+- Start and cancel record retryable transport failures directly as `CallError`, without a
+  terminal history event. The operation or cancellation in Describe carries the last failure
+  and next attempt time (`components/nexusoperations/executors.go:561-576,861-895,1081-1089` and
+  `service/history/api/describeworkflow/api.go:763,803 @ v1.32.0`).
+- A malformed synchronous Temporal payload follows the same retry path. Its message starts with
+  `error deserializing using Proto3 encoding: ` and carries the protobuf error. A bad metadata key
+  gives `string field contains invalid UTF-8`. Broken wire data gives
+  `proto: cannot parse invalid wire-format data` using the ordinary space accepted by the Go
+  implementation, which selects an ordinary or non-breaking space per binary
+  (`common/persistence/serialization/serializer.go:362-364` and
+  `components/nexusoperations/executors.go:1233-1237 @ v1.32.0`, protobuf-go v1.36.11
+  `internal/impl/codec_field.go:19`, `internal/impl/decode.go:19`, `internal/errors/errors.go:26-38`).
+- A callback rejected before sending backs off with an untyped retryable application failure
+  on the sender. A receiver unable to decode a succeeded result returns HTTP 400 with
+  `invalid result content`. That bad request is terminal for delivery. Neither failure
+  resolves the caller's operation (`components/callbacks/nexus_invocation.go:71-86,105-111`,
+  `components/callbacks/statemachine.go:216-234` and
+  `service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0`).
+- **Decision on callback error bodies.** Tokeira bounds a peer's callback diagnostic by the
+  same 2 MiB as a Nexus response. A failed delivery can supply arbitrary bytes that must be
+  buffered to decode a Nexus failure. An unbounded read would let one peer exhaust memory.
+  For example, the first chunk exceeding that budget stops the read and gives a retryable
+  `http: response body too large`. The external callback path in v1.32.0 reads the full
+  error body (`components/callbacks/request.go:100-106`, `common/nexus/nexusrpc/completion.go:81-86`
+  and `common/nexus/nexusrpc/client.go:404-411 @ v1.32.0`). The bound comes from the operation
+  client (`components/nexusoperations/response_size_limiter.go:44-53` and
+  `common/rpc/grpc.go:37 @ v1.32.0`).
 - The HTTP request honours the dispatch timeout (operation/schedule timeout) so a hung handler does not
   hold the dispatch task.
 - A single start attempt per dispatch; retry/backoff is out of scope (Req 5.3).

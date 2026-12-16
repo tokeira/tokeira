@@ -292,14 +292,19 @@ fn pretty_response_stops_at_the_limit_before_decoding_the_next_payload() {
         writer::encode_with_limit(&message, COMPACT, 128),
         Err(HttpApiError::PayloadShorthand(_))
     ));
-    let rendered = crate::http_api::render_error(
-        &descriptor,
-        pretty,
-        error.render_code(),
-        &error.to_string(),
-        None,
-    )
-    .unwrap();
+    let render = |error| {
+        crate::http_api::response::render_marshal_error(&descriptor, pretty, error).unwrap()
+    };
+    let late_error = writer::encode_with_limit(&message, pretty, 1024).unwrap_err();
+    assert!(matches!(late_error, HttpApiError::PayloadShorthand(_)));
+    let late = render(&late_error);
+    let rendered = render(&error);
+    assert_eq!(late.status, rendered.status);
+    assert_eq!(late.content_type, rendered.content_type);
+    assert!(
+        late.body
+            .starts_with(b"{\n  \"code\": 2,\n  \"message\": \"MaybeMarshalProtoJSON")
+    );
     assert_eq!(rendered.status, 500);
     assert_eq!(rendered.content_type, "application/json+pretty");
     assert_eq!(rendered.body, b"{\n  \"code\": 2,\n  \"message\": \"HTTP JSON response exceeds the limit of 128 bytes\"\n}");

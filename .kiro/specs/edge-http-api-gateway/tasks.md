@@ -212,7 +212,7 @@ dispatch, with no copied Temporal service architecture.
     - DONE. Go byte fixtures cover both widths, decimal ties, adjacent values at both
       notation boundaries, signed zero, non-finite values and a wrapped status detail.
     - _Requirements: 5.8, 5.10_
-  - [x] 14.5 Preserve populated status fields and apply the fixed error body on any marshal failure
+  - [x] 14.5 Preserve populated status fields and apply the fixed error body on status marshal failure
     - DONE. Tests cover omitted defaults, empty details, unknown types, undecodable bytes and
       invalid shorthand. The generated status test checks default omission (Property 9).
     - _Requirements: 9.4, 9.6, 9.10_
@@ -220,6 +220,11 @@ dispatch, with no copied Temporal service architecture.
     - DONE. Small limits exercise exact fits, every shorter length, formatting across payloads
       and HTTP 500 with code 2 before a later malformed payload is decoded.
     - _Requirements: 5.11, 9.3, 9.10_
+
+- [x] 15. Distinguish response encoding failures from transport errors
+  - DONE. Tests cover success marshal errors in both formats, a limit before a later invalid
+    payload, an undecodable status envelope and HTTP 401 without a challenge.
+  - _Requirements: 5.11, 9.3, 9.8, 9.10-9.12_
 
 ## Task Dependency Graph
 
@@ -236,7 +241,8 @@ dispatch, with no copied Temporal service architecture.
     { "id": 7, "tasks": ["11.1", "12.1", "13.1"] },
     { "id": 8, "tasks": ["14.1", "14.2"] },
     { "id": 9, "tasks": ["14.3", "14.4", "14.5"] },
-    { "id": 10, "tasks": ["14.6"] }
+    { "id": 10, "tasks": ["14.6"] },
+    { "id": 11, "tasks": ["15"] }
   ]
 }
 ```

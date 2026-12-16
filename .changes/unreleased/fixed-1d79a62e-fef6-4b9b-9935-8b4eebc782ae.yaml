@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus reads RFC 2231 content type parameters and preserves raw bytes in quoted message types.
+time: 2026-12-16T11:18:58+00:00
+custom:
+    Slice: 1d79a62e-fef6-4b9b-9935-8b4eebc782ae

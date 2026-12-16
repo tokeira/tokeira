@@ -1070,7 +1070,6 @@ mod tests {
                     "MaybeMarshalProtoJSON impl for *common.Payload failed: {error}"
                 ))
             );
-            assert_eq!(failure.render_code(), 2);
 
             let list = tokeira_proto::common::Payloads {
                 payloads: vec![plain(b"1"), wire],

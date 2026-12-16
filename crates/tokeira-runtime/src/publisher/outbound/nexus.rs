@@ -32,7 +32,7 @@ use crate::{
     },
     nexus_http::{
         HEADER_OPERATION_TIMEOUT, NexusResponseError, cancel_headers, http_headers, post_error,
-        start_headers,
+        start_headers, validate_worker_content,
     },
     outbound::driver::Attempt,
     shard::ShardOwner,
@@ -725,7 +725,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 &operation_id,
                                 worker_link.as_ref(),
                             );
-                            if let Err(error) = http_headers(&timeouts.headers) {
+                            if let Err(error) = http_headers(&timeouts.headers)
+                                .and_then(|_| validate_worker_content(&input))
+                            {
                                 let error = self.worker_request_error(&pending, false, error);
                                 self.record_nexus_outbound_metric(
                                     originator_run_key,
@@ -1133,8 +1135,13 @@ fn render_callback(mut template: &str, name: &str, id: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::{
-        nexus_http::{handler_response, start_response},
-        publisher::{MAX_NEXUS_FAILURE_DEPTH, nexus_failure_to_temporal},
+        nexus::{
+            CompletionDeliveryOutcome, NexusCompletion, NexusCompletionClient, NexusHttpClient,
+        },
+        nexus_http::{
+            HttpNexusClient, HttpNexusCompletionClient, handler_response, start_response,
+        },
+        publisher::{MAX_NEXUS_FAILURE_DEPTH, attempt_failure_payload, nexus_failure_to_temporal},
     };
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use proptest::prelude::*;
@@ -1923,6 +1930,121 @@ mod tests {
                 matches!(payload_to_failure(&failure).failure_info, Some(FailureInfo::NexusHandlerFailureInfo(info)) if info.r#type == kind)
             );
         }
+    }
+
+    fn assert_start_backoff(result: Result<NexusStartResult>, expected: &str) {
+        let op = pending();
+        let NexusResolution::AttemptFailed {
+            failure,
+            next_attempt_at,
+            ..
+        } = start_resolution(
+            &tokeira_types::RandomIdentities,
+            &op,
+            result,
+            op.scheduled_at,
+        )
+        .unwrap()
+        else {
+            panic!("expected a retryable start attempt")
+        };
+        assert!(next_attempt_at > op.scheduled_at);
+        assert_eq!(
+            payload_to_failure(&failure),
+            call_error_failure(expected.into(), false)
+        );
+    }
+
+    #[test]
+    fn malformed_temporal_result_is_a_retryable_deserialization_error() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/x-temporal-payload".parse().unwrap(),
+        );
+        headers.insert("nexus-request-retryable", "false".parse().unwrap());
+        for (body, reason) in [
+            (&[0xff][..], "proto: cannot parse invalid wire-format data"),
+            (&[10, 3, 10, 1, 0xff], "string field contains invalid UTF-8"),
+        ] {
+            assert_start_backoff(
+                start_response(StatusCode::OK, &headers, body),
+                &format!("error deserializing using Proto3 encoding: {reason}"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_headers_back_off_start_cancel_and_callback_without_sending() {
+        let input = tokeira_types::Payloads(vec![tokeira_types::Payload {
+            metadata: [
+                ("encoding".into(), b"unknown/nexus-content".to_vec()),
+                ("language".into(), b"secret\nvalue".to_vec()),
+            ]
+            .into(),
+            data: vec![],
+            external_payloads: vec![],
+        }]);
+        let client = HttpNexusClient::new();
+        let base = "https://user:secret@example.test";
+        assert_start_backoff(
+            client
+                .start_operation(base, "id", "svc", "op", &input, None, &[])
+                .await,
+            r#"Post "https://user:***@example.test/svc/op": net/http: invalid header field value for "Content-Language""#,
+        );
+
+        let options = NexusRequestOptions {
+            request: NEXUS_REQUEST_TIMEOUT.unsigned_abs(),
+            headers: [("x-invalid".into(), "secret\r".into())].into(),
+        };
+        let error = client
+            .cancel_operation(base, "svc", "op", "token", options, &[])
+            .await
+            .unwrap_err();
+        let op = pending();
+        let NexusCancellationAttemptOutcome::RetryableFailure { failure, .. } =
+            cancel_transport_failure(&tokeira_types::RandomIdentities, 0, &error, op.scheduled_at)
+        else {
+            panic!("expected a retryable cancel attempt")
+        };
+        assert_eq!(payload_to_failure(&failure), call_error_failure(
+            r#"Post "https://user:***@example.test/svc/op/cancel": net/http: invalid header field value for "X-Invalid""#.into(), false));
+
+        let result = HttpNexusCompletionClient::new()
+            .complete_operation(
+                "https://user:secret@example.test/callback",
+                "token",
+                "operation",
+                NexusCompletion::Succeeded(input),
+                &[],
+            )
+            .await
+            .unwrap();
+        let CompletionDeliveryOutcome::RetryableError { detail } = result else {
+            panic!("expected callback backoff")
+        };
+        let failure = payload_to_failure(&attempt_failure_payload(&detail, false));
+        assert_eq!(
+            failure.message,
+            r#"Post "https://user:***@example.test/callback": net/http: invalid header field value for "Content-Language""#
+        );
+        assert_eq!(
+            failure.failure_info,
+            Some(FailureInfo::ApplicationFailureInfo(Default::default()))
+        );
+        assert!(failure.cause.is_none());
+    }
+
+    #[test]
+    fn bad_result_content_is_terminal_for_the_callback_sender() {
+        let detail = "handler error (BAD_REQUEST): invalid result content";
+        let failure = payload_to_failure(&attempt_failure_payload(detail, true));
+        assert_eq!(failure.message, detail);
+        assert!(
+            matches!(failure.failure_info, Some(FailureInfo::ApplicationFailureInfo(info))
+            if info.non_retryable && info.r#type.is_empty())
+        );
     }
 
     #[test]

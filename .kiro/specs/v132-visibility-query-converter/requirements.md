@@ -665,11 +665,15 @@ in development and in production, including the error that tells me how to fix i
    | Activity count | `CountChasmExecutions operation failed. Query failed` |
    | Count with grouping | `CountExecutions operation failed.` |
 
-8. WHEN a run has a Text value, THE stores SHALL match `=` if any normalized
-   query term occurs in the value and `!=` if none occurs
-   (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0`).
-   - A run with `hello` matches `Notes = 'hello world'` and fails
-     `Notes != 'hello world'`. A run without Notes matches neither.
+8. WHEN a run has a Text value, THE stores SHALL match `=` if any phrase occurs as
+   consecutive folded words and `!=` if none occurs. Neither selects a missing value.
+   - A run with `hello` matches `Notes = 'hello world'`. Only consecutive `hello` and
+     `world` in that order match `Notes = 'hello-world'`. A space separates alternatives.
+   - A nonblank literal with no words matches no value. For example, `Notes != '!!!'`
+     selects every run with Notes, including an empty string. A double quote separates
+     words, so `Notes = 'hello"world'` also searches for a phrase.
+   - THE converter SHALL answer nonblank Text literals without interpreting full-text
+     operators. The [design](design.md#sql-store-decisions) explains the SQL store choices.
 9. WHEN a run has a KeywordList value, THE stores SHALL test whole element
    membership for `=`, any overlap for `IN` and their complements for `!=` and
    `NOT IN` (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).
@@ -689,7 +693,7 @@ in development and in production, including the error that tells me how to fix i
 12. WHEN a Text comparison or an `IN` predicate has many terms, THE DSQL
     compiler SHALL bind candidates by type so the number of parameters is
     independent of the number of terms. For example, a literal with 70,000
-    distinct words uses one text array and matches any shared term.
+    distinct words uses one text array and matches any of those words.
 13. WHEN a query stays within the parser's nesting bound, THE visibility
     and batch parsers SHALL handle it on a 1 MiB debug thread stack.
     For example, 199 nested `(SELECT 1 FROM t WHERE …)` expressions parse,

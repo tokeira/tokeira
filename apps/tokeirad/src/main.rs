@@ -8,9 +8,14 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Result;
 
+mod visibility_upgrade;
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = tokeirad::__cli_parse();
+    let cli = match visibility_upgrade::parse() {
+        Ok(cli) => cli,
+        Err(upgrade) => return upgrade.run().await,
+    };
     #[cfg(feature = "conformance")]
     {
         tokeirad::conformance::run(cli).await

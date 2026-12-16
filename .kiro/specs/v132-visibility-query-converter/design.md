@@ -75,31 +75,44 @@ PostgreSQL spells inequality `<>`. A record in `IN` invokes `=`, and one
 in `NOT IN` invokes `<>`. The lower and upper bounds of `BETWEEN` invoke
 `>=` and `<=` respectively. For `NOT BETWEEN` they invoke `<` and `>`.
 
-**Text and KeywordList predicates follow PostgreSQL.** A search for
-`Notes = 'hello world'` finds a run containing just `hello`. Negating the
-search selects only present values containing neither word. PostgreSQL joins
-terms with `|` and applies `NOT` to the match. It tests KeywordList elements
-with JSON containment and combines alternatives with `OR`
-(`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124,212-246 @ v1.32.0`).
+**Text searches use ordered words.** A run with `café crème` matches
+`Notes = 'cafe-creme'`. A run with `café au lait crème` matches only when
+the query uses a space between `cafe` and `creme`. SQLite quotes each
+alternative and joins them with OR
+(`common/persistence/sql/sqlplugin/sqlite/query_converter.go:117-148,267-271 @ v1.32.0`).
+Its visibility index uses unicode61 with diacritic removal option 2
+(`schema/sqlite/v3/visibility/schema.sql:157-163 @ v1.32.0`). Tokeira uses
+that rule so non-ASCII words, accents, order and repeated words have the
+same meaning in both stores. PostgreSQL uses a `::tsvector` column and
+a `::tsquery` expression joined with `|`
+(`schema/postgresql/v12/visibility/schema.sql:85 @ v1.32.0`,
+`common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0`).
 
-SQLite joins Text terms with `OR` and searches list elements through a separate
-full-text index. Its `rowid NOT IN` includes a run missing the attribute, and
-its list tokenizer folds case (`common/persistence/sql/sqlplugin/sqlite/query_converter.go:37-148,267-271`
-and `schema/sqlite/v3/visibility/schema.sql:157-184 @ v1.32.0`). MySQL uses
-natural-language full-text relevance for Text and JSON membership or overlap
-for KeywordList (`common/persistence/sql/sqlplugin/mysql/query_converter.go:77-129 @ v1.32.0`).
-The PostgreSQL rules fit DSQL's dialect, preserve SQL unknown for absent
-attributes under negation and keep whole list elements distinct.
-
-**The stored index determines which words match.** Temporal's PostgreSQL
-column uses a bare `::tsvector` cast. It is case-sensitive and splits on
-whitespace only. Its converter splits the query string on spaces
-(`schema/postgresql/v12/visibility/schema.sql:85` and
+Only U+0020 separates alternatives. The SQL converter escapes backspace,
+tab, line feed and carriage return as `\b`, `\t`, `\n` and `\r` first.
+For example a tab between `hello` and `world` gives the phrase `hello tworld`.
+Other escapes introduce only word separators
+(`common/persistence/visibility/store/sql/query_converter.go:25-34,216-225,265-277 @ v1.32.0`,
 `common/persistence/visibility/store/query/util.go:109-118 @ v1.32.0`).
-Tokeira uses the lowercase ASCII alphanumeric tokens in its own stored index
-for both reads and writes. This keeps existing runs searchable without
-rebuilding the index. For example, `Hello` matches `hello` in Tokeira.
-Tokeira rejects a Text literal that yields no indexed words.
+Drop alternatives with no words. The converter refuses a blank literal
+(`common/persistence/visibility/store/query/converter.go:702-712 @ v1.32.0`).
+
+**Full-text syntax belongs to the SQL store.** Tokeira answers a Text
+comparison that either SQL store accepts. This avoids requiring callers
+to know a backend's expression grammar. For example, SQLite's quoted FTS5
+expression can fail on an embedded double quote, while PostgreSQL accepts
+it. PostgreSQL's `::tsquery` can fail on `!!!`, while SQLite accepts it
+(`common/persistence/sql/sqlplugin/sqlite/query_converter.go:117-148,267-271 @ v1.32.0`,
+`common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0`).
+A quote separates words. A wordless nonblank query has no matching phrase.
+
+**Absence and KeywordList follow PostgreSQL.** Both Text comparisons leave
+a missing attribute unknown, including under negation. This preserves the
+same missing-field rule across types. SQLite's `rowid NOT IN` includes
+absence. PostgreSQL negates the match on the column and tests whole list
+elements using JSON containment, preserving case and spaces
+(`common/persistence/sql/sqlplugin/sqlite/query_converter.go:37-148 @ v1.32.0`,
+`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124,212-246 @ v1.32.0`).
 
 ### Departures from Temporal's mechanism
 
@@ -362,16 +375,14 @@ Steps, in the order requirements Requirement 1.5 fixes:
 - `TemporalLowCardinalityKeyword*` fields are custom `Keyword` attributes and group like
   any other `Keyword`.
 
-For Text, the memory store tests whether the stored and query token sets
-intersect. DSQL binds all distinct terms as one text array and uses
-`= ANY($n)` on the same versioned cells as `IN`. PostgreSQL limits a
-Bind message to 65,535 parameters. One array per candidate type lets a
-query use 70,000 terms without exceeding that limit. Separate integer and
-floating-point arrays preserve exact integers. A scalar `NOT IN` requires
-`<> ALL` for each array. Multi-valued negation counts matching
-cells for the current version. Zero means a present value with no matches,
-whereas an absent value yields SQL `NULL`. KeywordList uses whole elements
-with the same presence rule.
+The memory store tests consecutive windows, sharing the compiled alternatives
+by literal. DSQL tests the [ordered cell](../projection-visibility/design.md)
+at the published version. The keyed `EXISTS` binds the attribute ID and one
+array of framed patterns for `LIKE ANY`. Testing the result inside the subquery
+keeps absence out of both polarities. Even 70,000 alternatives use two binds.
+For `IN`, separate integer and floating-point arrays preserve exact integers.
+Scalar `NOT IN` requires `<> ALL` for each array. KeywordList tests whole
+elements and counts hits on the current cells for negation.
 
 ### 5. Edge — `crates/tokeira-edge/src/grpc/translate.rs`
 
@@ -516,11 +527,11 @@ rows where `p` is false, never those where it is unknown, and `!=`, `NOT IN`,
 
 **Validates: Requirements 4.6, 13.9**
 
-### Property 10: Text matches any query term
+### Property 10: Text matches any consecutive phrase
 
-*For any* stored sequence of normalized terms and any nonempty sequence of
-query terms, equality selects exactly those present values with a term in
-common. Inequality selects exactly those present values without a common term.
-Neither selects a run missing the attribute.
+*For any* stored sequence and query alternatives, equality selects a present value
+exactly when at least one nonempty alternative occurs in order with no intervening
+words. Repeated words require repeated positions. Inequality negates the entire
+match for present values. Neither selects an absent field.
 
 **Validates: Requirements 4.6, 13.8**

@@ -274,7 +274,13 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
     for attributes in [
         SearchAttributes::default(),
         SearchAttributes([("Notes".into(), SearchAttrValue::Text(String::new()))].into()),
-        SearchAttributes([("Notes".into(), SearchAttrValue::Text("hello".into()))].into()),
+        SearchAttributes(
+            [(
+                "Notes".into(),
+                SearchAttrValue::Text("hello café crème 東京".into()),
+            )]
+            .into(),
+        ),
     ] {
         let run_key = RunKey(Uuid::new_v4());
         let mut image = sample_context(run_key);
@@ -301,9 +307,21 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
     };
     let words = (0..70_000).map(|i| format!("word{i}")).collect::<Vec<_>>();
     let large_text = format!("Notes = '{} hello'", words.join(" "));
+    let late_miss = format!("Notes != '{} hello'", words.join(" "));
+    let all_miss = format!("Notes = '{}'", words.join(" "));
+    let no_hit = format!("Notes != '{}'", words.join(" "));
     let large_in = format!("WorkflowId IN ('{}')", words.join("','"));
     for (query, expected) in [
         (large_text.as_str(), 1),
+        (late_miss.as_str(), 1),
+        (all_miss.as_str(), 0),
+        (no_hit.as_str(), 2),
+        ("Notes = '東京'", 1),
+        ("Notes = 'cafe-creme'", 1),
+        ("Notes = 'hello-creme'", 0),
+        ("Notes = 'cafe\"creme'", 1),
+        ("Notes = '!!!'", 0),
+        ("Notes != '!!!'", 2),
         (large_in.as_str(), 0),
         ("Notes != 'a'", 2),
         ("NOT Notes = 'hello'", 1),
@@ -322,6 +340,8 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
             query: Some(query.into()),
             ..Default::default()
         };
+        assert_eq!(dsql.count(Some(query)).await?, expected as i64);
+        assert_eq!(memory.count(Some(query)).await?, expected as i64);
         let from_dsql = run_ids(dsql.list(request()).await?);
         assert_eq!(from_dsql, run_ids(memory.list(request()).await?), "{query}");
         assert_eq!(from_dsql.len(), expected, "{query}");

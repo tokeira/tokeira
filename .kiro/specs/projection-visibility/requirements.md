@@ -119,7 +119,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
    - `sa_bool_idx` with `value` column of type BOOLEAN
    - `sa_datetime_idx` with `value` column of type TIMESTAMPTZ
    - `sa_double_idx` with `value` column of type DOUBLE PRECISION
-   - `sa_text_token_idx` with `value` column of type TEXT (stores individual lowercase tokens)
+   - `sa_text_token_idx` with `value` column of type TEXT in the migration sequence. Active Text indexing uses the versioned cells described below.
 2. ALL tables SHALL include `namespace_id` (UUID, NOT NULL), `attr_id` (BIGINT, NOT NULL), and `run_key` (UUID, NOT NULL) columns.
 3. EACH table creation SHALL be in its own migration file.
 
@@ -175,9 +175,10 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 
 1. WHEN `upsert_search_attr_index` is called, THE DsqlVisibilityStore SHALL upsert the current value into `sa_current` for the `(run_key, attr_id)` pair, storing the postcard-serialized `SearchAttrValue`.
 2. WHEN `upsert_search_attr_index` is called, THE DsqlVisibilityStore SHALL insert a row into the appropriate typed index table based on the `attr_type` parameter.
-3. THE DsqlVisibilityStore SHALL support the following type-to-table mappings: Keyword → `sa_keyword_idx`, KeywordList → `sa_keyword_list_idx`, Int → `sa_int_idx`, Bool → `sa_bool_idx`, Datetime → `sa_datetime_idx`, Double → `sa_double_idx`, Text → `sa_text_token_idx`.
+3. THE DsqlVisibilityStore SHALL index Text as type 6 in `execution_visibility_attr_cell` and keep the encoded original in `execution_visibility_attr_value` at the same run version.
 4. WHEN a KeywordList value is indexed, THE DsqlVisibilityStore SHALL insert one row per element into `sa_keyword_list_idx`.
-5. WHEN a Text value is indexed, THE DsqlVisibilityStore SHALL tokenize the value into lowercase alphanumeric tokens and insert one row per token into `sa_text_token_idx`.
+5. WHEN a Text value is indexed, THE DsqlVisibilityStore SHALL preserve each distinct internal token or the tokenless sentinel and add one `~u1` cell containing all folded words in order.
+   - For example, `a a b` has internal tokens `a` and `b` and the sequence `/61/61/62/`. Empty Text has a sentinel and the sequence `/`.
 6. THE typed index table inserts SHALL use `INSERT ... ON CONFLICT DO NOTHING` to handle idempotent re-application.
 7. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
 8. THE DsqlVisibilityStore SHALL be instrumented with `tracing::instrument`.
@@ -191,7 +192,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 1. WHEN `remove_search_attr_index` is called, THE DsqlVisibilityStore SHALL read the current value from `sa_current` for the `(run_key, attr_id)` pair.
 2. WHEN a current value exists, THE DsqlVisibilityStore SHALL delete the corresponding entries from the appropriate typed index table based on the `attr_type` parameter.
 3. WHEN a KeywordList value is being removed, THE DsqlVisibilityStore SHALL delete all per-element rows from `sa_keyword_list_idx`.
-4. WHEN a Text value is being removed, THE DsqlVisibilityStore SHALL tokenize the stored value and delete all corresponding token rows from `sa_text_token_idx`.
+4. WHEN removing Text, THE DsqlVisibilityStore SHALL clear its original and all cells for the affected version, including `~u1`.
 5. THE DsqlVisibilityStore SHALL delete the `sa_current` row for the `(run_key, attr_id)` pair.
 6. WHEN no current value exists in `sa_current` for the `(run_key, attr_id)` pair, THE DsqlVisibilityStore SHALL return `Ok(())` without error.
 7. THE DsqlVisibilityStore SHALL use `DbClass::Projection` when acquiring connections.
@@ -217,13 +218,11 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 1. THE Filter_SQL_Compiler SHALL translate `FilterExpr::Compare` nodes on system fields into SQL comparisons against `vis_execution` columns, using parameterized bind values.
 2. THE Filter_SQL_Compiler SHALL translate `FilterExpr::Compare` nodes on custom search attributes of scalar types (Keyword, Int, Bool, Datetime, Double) into subqueries against the appropriate typed index table, selecting `run_key` values that match the predicate. All operators (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`) are supported for scalar types.
 3. THE Filter_SQL_Compiler SHALL translate predicates on KeywordList attributes using element-membership semantics against `sa_keyword_list_idx`. Supported operators: `Eq` (any element equals the value), `Ne` (no element equals the value, implemented with `NOT EXISTS` rather than `value <> ...`), `In` (any element is in the set), `StartsWith` (any element starts with the prefix). Range operators (`Lt`, `Le`, `Gt`, `Ge`, `Between`) on KeywordList SHALL be rejected with a descriptive error because ordering over a multi-value set is undefined.
-4. WHEN compiling a Text predicate, THE Filter_SQL_Compiler SHALL test the attribute cells for the run's current version using the same lowercase ASCII alphanumeric tokens as the index.
-   - `Eq` selects a run if the stored value and the literal share at least one token. `Ne` selects it if the attribute is present and they share none. Neither selects a run missing the attribute.
-   - For example, a run with `Notes` set to `hello` matches `Notes = 'hello world'` and fails `Notes != 'hello world'`.
-   - If a filter supplied directly to the store has a literal with no tokens, `Eq` compiles to `FALSE` and `Ne` tests for the attribute's presence.
-   - For `FilterExpr::In`, each string candidate contributes a token only if it yields exactly one distinct token. A run matches if any retained token occurs in the stored value. If none remain, the predicate compiles to `FALSE`.
-   - `StartsWith` tests each token against the lowercased, escaped prefix. Ordered comparisons (`Lt`, `Le`, `Gt`, `Ge`, `Between`) return a descriptive error.
-   - The [visibility query converter](../v132-visibility-query-converter/requirements.md) accepts only equality and inequality comparisons on Text. It rejects `IN`, `NOT IN` and comparison literals that yield no tokens before the stores evaluate the filter.
+4. WHEN compiling Text equality, THE Filter_SQL_Compiler SHALL require a matching phrase in the published version's ordered cell. Inequality SHALL require that cell and negate the whole match.
+   - For example, `hello` matches `Notes = 'hello world'` and fails `Notes = 'hello-world'`. An absent field matches neither polarity.
+   - THE compiler SHALL bind one attribute ID and one pattern array per comparison. An empty array matches no phrase.
+   - For internal `In`, each string with exactly one distinct ASCII token contributes that token. `StartsWith` tests each token against the lowercased, escaped prefix. Neither operator in either polarity SHALL include `~u1`, even for an empty prefix. Presence SHALL include it.
+   - THE stores SHALL reject ordered comparisons. The [public converter](../v132-visibility-query-converter/requirements.md) accepts only equality and inequality on Text with nonblank literals.
 5. THE Filter_SQL_Compiler SHALL translate `FilterExpr::And` into SQL `AND`, `FilterExpr::Or` into SQL `OR`.
 6. WHEN compiling `FilterExpr::In`, THE Filter_SQL_Compiler SHALL use one array parameter per candidate type on the system column or in the custom attribute's cell subquery. For example, `WorkflowType IN ('A','B')` tests `workflow_type = ANY($2)` with a single text array. A mixed numeric list uses separate arrays to keep large integers exact.
 7. THE Filter_SQL_Compiler SHALL translate `FilterExpr::Between` into SQL `BETWEEN ... AND ...` for system fields and scalar custom attributes. `Between` on KeywordList or Text SHALL be rejected with a descriptive error.
@@ -329,11 +328,11 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
 2. WHEN evaluating a filter predicate on a KeywordList attribute with `IN`, THE InMemoryVisibilityStore SHALL match if any element in the stored list equals any value in the `IN` set.
 3. WHEN evaluating a `StartsWith` predicate on a KeywordList attribute, THE InMemoryVisibilityStore SHALL match if any element in the stored list starts with the prefix.
 4. WHEN evaluating a range operator (`Lt`, `Le`, `Gt`, `Ge`) or `Between` predicate on a KeywordList attribute, THE InMemoryVisibilityStore SHALL return an unsupported-operator error, matching the DSQL compiler's rejection.
-5. WHEN evaluating `Eq` or `Ne` on Text, THE InMemoryVisibilityStore SHALL compare the stored value and the literal as sets of lowercase ASCII alphanumeric tokens.
-   - For a present value, `Eq` matches if the sets share a token and `Ne` matches if they share none. If the literal has no tokens, only `Ne` matches a present value. A missing attribute makes both comparisons unknown, so neither selects the run.
+5. WHEN evaluating Text `Eq` or `Ne`, THE InMemoryVisibilityStore SHALL test the same ordered words as DSQL.
+   - For example, `hello other world` fails `Notes = 'hello-world'`. A present value with no words matches only inequality. A missing value makes both comparisons unknown.
 6. WHEN evaluating an internal `FilterExpr::In` on Text, THE InMemoryVisibilityStore SHALL match a run if any string candidate yields exactly one distinct token and that token occurs in the stored value.
    - For example, `In(["hello world", "HELLO", "!!!"])` retains only `hello`. A run containing only `world` does not match. If no candidates qualify, no run matches.
 7. WHEN evaluating a `StartsWith` predicate on a Text attribute, THE InMemoryVisibilityStore SHALL lowercase the prefix and match if any token extracted from the stored text starts with the lowercased prefix.
 8. WHEN evaluating a range operator (`Lt`, `Le`, `Gt`, `Ge`) or `Between` predicate on a Text attribute, THE InMemoryVisibilityStore SHALL return an unsupported-operator error, matching the DSQL compiler's rejection.
-9. WHEN evaluating `Eq`, `Ne`, `In` or `StartsWith` on KeywordList or Text, THE InMemoryVisibilityStore SHALL test individual elements or tokens in `eval_expr`. Comparing the full string from `search_attr_to_filter` would miss partial matches.
+9. THE InMemoryVisibilityStore SHALL evaluate KeywordList on individual elements and Text on consecutive words for public comparisons or individual tokens for internal membership and prefix tests.
 10. THE `group_value` function in `memory.rs` SHALL use element-membership semantics for KeywordList (joining with `","` is acceptable for group labels since group-by on KeywordList is rejected by Requirement 13.4) and full-string semantics for Text group labels.

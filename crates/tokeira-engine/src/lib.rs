@@ -93,6 +93,7 @@ mod single_node_claim_live_tests;
 #[cfg(test)]
 mod start_admission_tests;
 mod storage_maintenance;
+pub use storage_maintenance::{run_visibility_upgrade, visibility_maintenance};
 
 pub use listener::{EngineListenError, EngineListener, EngineListenerShutdownError};
 pub use node_transport::NodeTransport;
@@ -1377,6 +1378,17 @@ async fn start_embedded_dsql(
             return Err(error);
         }
     };
+
+    if let Err(error) = startup_phase(
+        deadline,
+        EmbeddedStartupPhase::Schema,
+        DsqlVisibilityStore::new(director.clone()).ensure_visibility_upgraded(),
+    )
+    .await
+    {
+        let _ = director.shutdown_with_deadline(deadline).await;
+        return Err(error);
+    }
 
     let (mut ownership, ownership_report) = match startup_phase(
         deadline,
@@ -3406,6 +3418,13 @@ async fn build_and_serve(
                 }
                 return Err(refusal);
             }
+            if let Err(refusal) = DsqlVisibilityStore::new(dsql_store.connection_director_arc())
+                .ensure_visibility_upgraded()
+                .await
+            {
+                let _ = dsql_store.shutdown().await;
+                return Err(refusal);
+            }
             // A node without a controller assigns itself every home and writes
             // unfenced, so it serves only while it holds the cluster's
             // single-node claim. Refusing the claim leaves nothing started, as
@@ -3533,15 +3552,6 @@ async fn build_dsql_stack(
     // surface records through this director (`load-driven-admission`).
     let storage_signals = Some(director.signals());
     let visibility_store = DsqlVisibilityStore::new(director);
-    // Before anything here can apply an image (the projectors, the CHASM visibility
-    // adapter, the visibility repair scanner), copy an earlier release's attribute
-    // index into its versioned layout. The listener-backed and embedded engines both
-    // build their stack here; a finished copy returns at once, and an interrupted one
-    // resumes from its stored position (`bounded-visibility-apply`).
-    visibility_store
-        .copy_legacy_attributes()
-        .await
-        .context("failed to copy the visibility attribute index")?;
     let worker_deployment_repository: Arc<dyn WorkerDeploymentRepository> =
         Arc::new(worker_deployment_repository);
     build_service_stack_with_storage(
@@ -6263,37 +6273,25 @@ mod tests {
         );
     }
 
-    // `bounded-visibility-apply`: the listener-backed and embedded engines both build
-    // their DSQL stack in `build_dsql_stack`, which copies the attribute index before it
-    // builds anything that can apply an image (the projectors, the CHASM visibility
-    // adapter and the visibility repair scanner all come from
-    // `build_service_stack_with_storage`).
     #[test]
-    fn the_dsql_stack_copies_the_attribute_index_before_anything_applies_an_image() {
+    fn both_engines_check_visibility_before_claiming_ownership() {
         let source = include_str!("lib.rs");
-        assert_eq!(
-            source.matches("build_dsql_stack(\n").count(),
-            3,
-            "the definition, build_and_serve's DSQL branch and the embedded engine"
-        );
-        let start = source
-            .find("async fn build_dsql_stack(")
-            .expect("build_dsql_stack is defined");
-        let body = &source[start..];
-        let end = body[1..]
-            .find("\nasync fn ")
-            .map_or(body.len(), |end| end + 1);
-        let body = &body[..end];
-        let copy = body
-            .find(".copy_legacy_attributes()")
-            .expect("build_dsql_stack copies the attribute index");
-        let services = body
-            .find("build_service_stack_with_storage(")
-            .expect("build_dsql_stack builds the services");
-        assert!(
-            copy < services,
-            "the copy runs before the services are built"
-        );
+        for (start, claim) in [
+            (
+                "let schema = match startup_phase(",
+                "acquire_embedded_ownership(",
+            ),
+            (
+                "if let Err(refusal) = check_distributed_schema(",
+                "take_node_claim(&dsql_store)",
+            ),
+        ] {
+            let body = &source[source.find(start).unwrap()..];
+            assert!(
+                body.find(".ensure_visibility_upgraded()").unwrap() < body.find(claim).unwrap()
+            );
+        }
+        assert!(!source.contains(concat!(".copy_legacy_", "attributes()")));
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

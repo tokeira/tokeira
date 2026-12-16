@@ -173,7 +173,69 @@ impl BatchRead {
     }
 }
 
+// Look across historical partition counts. Both seeding and offline
+// publication need the newest whole image, including any continuation parts.
+async fn pending_image(
+    connection: &mut PgConnection,
+    run_key: RunKey,
+) -> Result<Option<ProjectionRecord>> {
+    let row =
+        sqlx::query_as::<_, (i32, i16, Uuid, i64, Vec<u8>, Option<i32>)>(READ_LEGACY_PROJECTION)
+            .bind(run_key.0)
+            .fetch_optional(&mut *connection)
+            .await
+            .with_context(|| format!("read projection accumulator seed for run {}", run_key.0))?;
+    let previous = if let Some((partition, fanout, key, seq, data, count)) = row {
+        let image_key = ProjectionImageKey {
+            run_key: RunKey(key),
+            transition_seq: TransitionSeq(convert::u64_from_i64(seq, "projection transition_seq")?),
+        };
+        let data =
+            projection_image_parts::join(connection, partition, fanout, image_key, data, count)
+                .await?;
+        Some(ProjectionRecord {
+            partition_id: convert::u32_from_i32(partition, "projection partition_id")?,
+            fanout: u16::try_from(fanout)?,
+            run_key: image_key.run_key,
+            transition_seq: image_key.transition_seq,
+            context: codec::decode_projection_context(&data).with_context(|| {
+                format!("decode projection accumulator seed for run {}", run_key.0)
+            })?,
+        })
+    } else {
+        None
+    };
+    Ok(previous)
+}
+
 impl DsqlRunRepository {
+    /// Build a full visibility image without committing a transition. Only a
+    /// stopped writer cutover may publish it. The ordinary load joins split
+    /// state and seeds the deployment accumulator in its read snapshot.
+    pub async fn workflow_visibility_image(&self, key: RunKey) -> Result<Option<ProjectionRecord>> {
+        let (loaded, stats) = self.do_load_run_with_stats(key).await?;
+        let LoadedRun::Existing(state) = loaded else {
+            return Ok(None);
+        };
+        Ok(Some(ProjectionRecord {
+            partition_id: partition_for(key, self.projection_partition_count),
+            fanout: PROJECTION_FANOUT as u16,
+            run_key: state.run_key,
+            transition_seq: state.transition_seq,
+            context: prepare_workflow_projection(&state, stats.history_size_bytes)?,
+        }))
+    }
+
+    /// Read the latest retained image, including a deletion whose hot row
+    /// is gone. The caller must validate identity and version before applying.
+    pub async fn pending_visibility_image(&self, key: RunKey) -> Result<Option<ProjectionRecord>> {
+        let mut permit = self.director.acquire(DbClass::Read).await?;
+        let mut tx = permit.begin_read_only().await?;
+        let pending = pending_image(&mut tx, key).await?;
+        tx.commit().await?;
+        Ok(pending)
+    }
+
     #[instrument(name = "dsql.resolve_execution", skip(self), fields(namespace_id = %execution.namespace_id.0, workflow_id = %execution.workflow_id.0))]
     pub(super) async fn do_resolve_execution(
         &self,
@@ -336,39 +398,7 @@ impl DsqlRunRepository {
                 // Historical rows can belong to a different partition count. Do
                 // not hide newer-than-state rows: the seed validator must see them.
                 crate::read_probe::sql(run_key, "sql/projection-seed");
-                let row = sqlx::query_as::<_, (i32, i16, Uuid, i64, Vec<u8>, Option<i32>)>(
-                    READ_LEGACY_PROJECTION,
-                )
-                .bind(run_key.0)
-                .fetch_optional(&mut *tx)
-                .await
-                .with_context(|| {
-                    format!("read projection accumulator seed for run {}", run_key.0)
-                })?;
-                let previous = if let Some((partition, fanout, key, seq, data, count)) = row {
-                    let image_key = ProjectionImageKey {
-                        run_key: RunKey(key),
-                        transition_seq: TransitionSeq(convert::u64_from_i64(
-                            seq,
-                            "projection transition_seq",
-                        )?),
-                    };
-                    let data = projection_image_parts::join(
-                        &mut tx, partition, fanout, image_key, data, count,
-                    )
-                    .await?;
-                    Some(ProjectionRecord {
-                        partition_id: convert::u32_from_i32(partition, "projection partition_id")?,
-                        fanout: u16::try_from(fanout)?,
-                        run_key: image_key.run_key,
-                        transition_seq: image_key.transition_seq,
-                        context: codec::decode_projection_context(&data).with_context(|| {
-                            format!("decode projection accumulator seed for run {}", run_key.0)
-                        })?,
-                    })
-                } else {
-                    None
-                };
+                let previous = pending_image(&mut tx, run_key).await?;
                 // Once the projector deletes a run's applied images, its visibility row,
                 // read in this snapshot, holds the newest one's list.
                 crate::read_probe::sql(run_key, "sql/applied-projection-seed");

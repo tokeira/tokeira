@@ -287,8 +287,11 @@ impl VisibilityStore for InMemoryVisibilityStore {
     ) -> Result<ListResult> {
         let inner = self.inner.lock().await;
         let mut rows = Vec::new();
+        let mut phrases = HashMap::new();
         for row in inner.rows.values() {
-            if row.namespace_id == namespace_id && matches_filter(&inner, row, filter)? {
+            if row.namespace_id == namespace_id
+                && matches_filter(&inner, row, filter, &mut phrases)?
+            {
                 rows.push(row.clone());
             }
         }
@@ -325,8 +328,11 @@ impl VisibilityStore for InMemoryVisibilityStore {
         }
         let mut counts = BTreeMap::<Option<String>, i64>::new();
         let mut total_count = 0;
+        let mut phrases = HashMap::new();
         for row in inner.rows.values() {
-            if row.namespace_id == namespace_id && matches_filter(&inner, row, filter)? {
+            if row.namespace_id == namespace_id
+                && matches_filter(&inner, row, filter, &mut phrases)?
+            {
                 total_count += 1;
                 if let Some(field) = &group_by {
                     let value = group_value(&inner, row, field);
@@ -605,10 +611,11 @@ fn row_after(row: &ExecutionRow, token: &PageToken) -> bool {
         < (token.close_time, token.start_time, token.run_key.0)
 }
 
-fn matches_filter(
+fn matches_filter<'a>(
     inner: &VisibilityState,
     row: &ExecutionRow,
-    filter: &CompiledFilter,
+    filter: &'a CompiledFilter,
+    phrases: &mut HashMap<&'a str, crate::text::Alternatives>,
 ) -> Result<bool> {
     // Deletion tombstones remain stored as version high-water marks but must
     // never reappear through any list/count filter, including an empty filter.
@@ -624,7 +631,7 @@ fn matches_filter(
     }
     // A row is returned only when the whole expression is true; unknown is not.
     match &filter.expr {
-        Some(expr) => Ok(eval_expr(inner, row, expr)? == Some(true)),
+        Some(expr) => Ok(eval_expr(inner, row, expr, phrases)? == Some(true)),
         None => Ok(true),
     }
 }
@@ -635,14 +642,18 @@ fn matches_filter(
 /// (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124 @
 /// v1.32.0` builds `!=` on `KeywordList` and `Text` as SQL `NOT` over the column).
 /// Only `IS NULL` is never unknown.
-fn eval_expr(
+fn eval_expr<'a>(
     inner: &VisibilityState,
     row: &ExecutionRow,
-    expr: &FilterExpr,
+    expr: &'a FilterExpr,
+    phrases: &mut HashMap<&'a str, crate::text::Alternatives>,
 ) -> Result<Option<bool>> {
     match expr {
         FilterExpr::And(lhs, rhs) => {
-            let (lhs, rhs) = (eval_expr(inner, row, lhs)?, eval_expr(inner, row, rhs)?);
+            let (lhs, rhs) = (
+                eval_expr(inner, row, lhs, phrases)?,
+                eval_expr(inner, row, rhs, phrases)?,
+            );
             Ok(match (lhs, rhs) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
@@ -650,16 +661,21 @@ fn eval_expr(
             })
         }
         FilterExpr::Or(lhs, rhs) => {
-            let (lhs, rhs) = (eval_expr(inner, row, lhs)?, eval_expr(inner, row, rhs)?);
+            let (lhs, rhs) = (
+                eval_expr(inner, row, lhs, phrases)?,
+                eval_expr(inner, row, rhs, phrases)?,
+            );
             Ok(match (lhs, rhs) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
                 _ => None,
             })
         }
-        FilterExpr::Not(expr) => Ok(eval_expr(inner, row, expr)?.map(|value| !value)),
+        FilterExpr::Not(expr) => Ok(eval_expr(inner, row, expr, phrases)?.map(|value| !value)),
         FilterExpr::IsNull { field } => Ok(Some(field_value(inner, row, field).is_none())),
-        FilterExpr::Compare { field, op, value } => eval_compare(inner, row, field, *op, value),
+        FilterExpr::Compare { field, op, value } => {
+            eval_compare(inner, row, field, *op, value, phrases)
+        }
         FilterExpr::In { field, values } => eval_in(inner, row, field, values),
         FilterExpr::Between { field, low, high } => {
             reject_multi_value_range(field, "BETWEEN")?;
@@ -672,12 +688,13 @@ fn eval_expr(
     }
 }
 
-fn eval_compare(
+fn eval_compare<'a>(
     inner: &VisibilityState,
     row: &ExecutionRow,
     field: &FieldRef,
     op: CompareOp,
-    value: &FilterValue,
+    value: &'a FilterValue,
+    phrases: &mut HashMap<&'a str, crate::text::Alternatives>,
 ) -> Result<Option<bool>> {
     if matches!(
         op,
@@ -689,7 +706,15 @@ fn eval_compare(
         Some(SearchAttrValue::KeywordList(values)) => {
             eval_keyword_list_compare(&values, op, value).map(Some)
         }
-        Some(SearchAttrValue::Text(text)) => eval_text_compare(&text, op, value).map(Some),
+        Some(SearchAttrValue::Text(text)) => {
+            let FilterValue::String(literal) = value else {
+                return Ok(Some(false));
+            };
+            let alternatives = phrases
+                .entry(literal)
+                .or_insert_with(|| crate::text::Alternatives::new(literal));
+            Ok(Some(alternatives.matches(&text) != (op == CompareOp::Ne)))
+        }
         _ => Ok(field_value(inner, row, field).map(|left| compare(Some(left), op, value))),
     }
 }
@@ -770,27 +795,6 @@ fn eval_keyword_list_compare(
         CompareOp::Ne => Ok(values.iter().all(|value| value != candidate)),
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
             bail!("KeywordList does not support ordered comparison operators")
-        }
-    }
-}
-
-fn eval_text_compare(text: &str, op: CompareOp, value: &FilterValue) -> Result<bool> {
-    let FilterValue::String(candidate) = value else {
-        return Ok(false);
-    };
-    // PostgreSQL joins the query terms with OR, then negates the
-    // whole match for != (sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0).
-    let candidates = text_search_tokens(candidate)
-        .into_iter()
-        .collect::<HashSet<_>>();
-    let contains = InMemoryVisibilityStore::index_text(text)
-        .iter()
-        .any(|token| candidates.contains(token));
-    match op {
-        CompareOp::Eq => Ok(contains),
-        CompareOp::Ne => Ok(!contains),
-        CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
-            bail!("Text does not support ordered comparison operators")
         }
     }
 }

@@ -18,7 +18,7 @@ This design completes the DSQL visibility store by replacing the `bail!("project
 
 3. **Application-generated `attr_id` via deterministic namespace/name hash.** Since DSQL doesn't support BIGSERIAL, `register_attr` generates `attr_id` by hashing `(namespace_id, attr_name)` to a positive i64 using BLAKE3 (via `dsql_spread_uuid` lower 63 bits). This is deterministic — the same `(namespace_id, attr_name)` always produces the same `attr_id`, making primary-key collisions cryptographically unlikely (~2^63 space). If a primary-key conflict occurs where the existing row has a different `(namespace_id, attr_name)`, the implementation returns a clear collision error. The `INSERT ... ON CONFLICT (namespace_id, attr_name) DO NOTHING` pattern handles concurrent registrations — a follow-up SELECT retrieves the winning row's `attr_id`.
 
-4. **Text tokenization matches `InMemoryVisibilityStore::index_text`.** Lowercase alphanumeric token extraction: split on non-alphanumeric characters, lowercase each token, deduplicate. One row per token in `sa_text_token_idx`. KeywordList indexing inserts one row per list element into `sa_keyword_list_idx`, matching the in-memory store's per-element indexing.
+4. **Text comparisons preserve word order.** The shared tokenizer in `text.rs` supplies folded words for memory and DSQL. Internal membership and prefix tests retain distinct ASCII tokens.
 
 5. **Rollup upsert via `INSERT ... ON CONFLICT DO UPDATE SET counter = vis_rollup.counter + EXCLUDED.counter`.** Atomic delta application. The `dimension` column uses a stable SMALLINT encoding: `ExecutionStatus = 0`, `WorkflowType = 1`, `TaskQueue = 2`.
 
@@ -181,7 +181,7 @@ fn compile_filter_sql(
 
 **Custom attribute predicate patterns:**
 
-Scalar predicates test one value per attribute. KeywordList predicates test individual elements. Text predicates test the tokens indexed for the run's current version. The [visibility query converter design](../v132-visibility-query-converter/design.md#sql-store-decisions) explains how the stores combine those tokens and handle missing attributes.
+Scalar predicates test a single value. KeywordList tests elements. Public Text comparisons test the ordered cell of the published version. The [query converter](../v132-visibility-query-converter/design.md#sql-store-decisions) defines the SQL store choices.
 
 ```sql
 -- Keyword equality (one value per row)
@@ -199,22 +199,17 @@ NOT EXISTS (
     AND idx.value = $3
 )
 
--- Text Eq for Notes = 'hello world'. Either term can match.
-(run_key, authority_epoch, source_transition_seq) IN (
-  SELECT run_key, authority_epoch, source_transition_seq
-  FROM execution_visibility_attr_cell
-  WHERE namespace_id = $1 AND attr_id = $2 AND attr_type = 6
-    AND text_token = ANY($3)
+-- Equality requires the ordered cell. Inequality uses the same test with FALSE.
+EXISTS (
+  SELECT 1 FROM execution_visibility_attr_cell idx
+  WHERE idx.namespace_id = execution_visibility_current.namespace_id
+    AND idx.run_key = execution_visibility_current.run_key
+    AND idx.authority_epoch = execution_visibility_current.authority_epoch
+    AND idx.source_transition_seq = execution_visibility_current.source_transition_seq
+    AND idx.attr_id = $2 AND idx.attr_type = 6
+    AND idx.value_discriminator = '~u1'
+    AND (idx.text_token LIKE ANY($3::text[])) = TRUE
 )
-
--- Text Ne for Notes != 'hello world'. A missing attribute makes SUM return NULL.
-(SELECT SUM(CASE WHEN idx.text_token = ANY($2) THEN 1 ELSE 0 END)
- FROM execution_visibility_attr_cell idx
- WHERE idx.namespace_id = execution_visibility_current.namespace_id
-   AND idx.run_key = execution_visibility_current.run_key
-   AND idx.authority_epoch = execution_visibility_current.authority_epoch
-   AND idx.source_transition_seq = execution_visibility_current.source_transition_seq
-   AND idx.attr_id = $3 AND idx.attr_type = 6) = 0
 
 -- Int range
 run_key IN (SELECT run_key FROM sa_int_idx WHERE namespace_id = $1 AND attr_id = $2 AND value >= $3 AND value <= $4)
@@ -230,25 +225,35 @@ run_key IN (SELECT run_key FROM sa_keyword_list_idx WHERE namespace_id = $1 AND 
   SELECT run_key, authority_epoch, source_transition_seq
   FROM execution_visibility_attr_cell
   WHERE namespace_id = $1 AND attr_id = $2 AND attr_type = 6
-    AND text_token LIKE $3 ESCAPE '\'
+    AND value_discriminator <> '~u1' AND text_token LIKE $3 ESCAPE '\'
 )
 ```
 
-**Text comparisons.** `Eq` matches when the stored value and the literal share any token. `Ne` matches when the attribute is present and they share none. For example, `hello there` matches `Notes = 'hello world'`. Testing each token for inequality would also accept `there` and incorrectly select the same run for `!=`.
+**Ordered words.** A value of `A a b` produces `/61/61/62/`. The pattern
+`%/61/61/%` matches the repeated word. Hex encodes folded UTF-8 bytes, so
+wildcards cannot occur in a word. A slash on each side prevents partial
+matches. The value `!!!` produces `/`. An empty pattern array is false,
+so inequality selects any present value for that query. Testing polarity
+inside the keyed subquery excludes absent attributes from both answers.
 
-DSQL binds the distinct query tokens as one text array. The same rule applies to each type of `IN` candidate. For example, 70,000 strings take one parameter. A mixed integer and floating-point list takes two so that the integers keep their precision. Positive membership combines the `= ANY` tests with `OR`. A scalar negative test combines `<> ALL` with `AND`.
+The visibility schema selects unicode61 with diacritic removal option 2
+(`schema/sqlite/v3/visibility/schema.sql:157-163 @ v1.32.0`). Use SQLite
+3.53.1's frozen letter, number, private-use and fallback categories. U+FFFE
+and U+FFFF separate words. Only the 25 designated combining marks can
+continue a word without adding bytes. Fold one scalar at a time and remove
+diacritics, including those on multiply accented letters. Keep the first
+32,768 bytes of each folded word, even when that cuts a UTF-8 sequence.
+Consume the remaining bytes at the same position. The source digest in
+`text/tables.rs` pins the public-domain tables regenerated by
+`tools/generate_text_tables.py`. Independent SQLite vocabulary fixtures
+cover each scalar alone and between letters, plus mixed strings.
 
-Both Text predicates use the run's current version so a token from an earlier value cannot match. For `Ne`, the sum counts matching cells. A stored value such as `''` has a cell with a null token, so the sum is zero. A missing attribute has no cells, so the sum is `NULL` and neither comparison selects the run.
-
-**Text literal normalization.** Both stores split stored values and query strings into runs of ASCII letters and digits, lowercase them and discard duplicates. Using the same tokenizer keeps existing runs searchable without rebuilding the index.
-
-The [public query converter](../v132-visibility-query-converter/requirements.md) rejects Text `IN` and `NOT IN`. It rejects empty or whitespace-only strings during value validation. For `=` and `!=`, it also rejects a nonblank string such as `'...'` if the index tokenizer finds no tokens.
-
-Filters supplied directly to the stores can express additional cases.
-
-- With no query tokens, `Eq` selects no runs and `Ne` selects exactly the runs with the attribute. DSQL emits `FALSE` and a presence check respectively.
-- `FilterExpr::In` keeps only string candidates that each yield one distinct token. For example, `In(["red fox", "BLUE blue", "..."])` tests only `blue`. DSQL uses the same membership query as `Eq` for the retained tokens and emits `FALSE` if none remain.
-- `StartsWith` uses a lowercase prefix. DSQL escapes it for `LIKE`.
+The [public converter](../v132-visibility-query-converter/design.md#sql-store-decisions)
+defines spaces, escapes, blank literals and full-text syntax. One array of
+framed alternatives keeps the parameter count fixed even for 70,000 phrases.
+Internal `In` accepts only candidates with one distinct ASCII token, and
+`StartsWith` uses a lowercase escaped prefix. Both polarities exclude `~u1`
+so even an empty prefix cannot match a sequence. Presence includes all cells.
 
 **`FilterExpr::StartsWith` LIKE escaping:** The prefix is escaped by replacing `\` with `\\`, `%` with `\%`, and `_` with `\_` (in that order — backslash first to avoid double-escaping), then appending `%`. The query uses `LIKE $N ESCAPE '\'`. The backslash escape is required because `ESCAPE '\'` makes backslash a semantic character in the LIKE pattern.
 
@@ -402,14 +407,11 @@ VALUES ($1, $2, $3, $4)
 ON CONFLICT DO NOTHING
 ```
 
-**Text type — tokenize and insert one row per token:**
-
-```sql
--- For each token extracted from the text value:
-INSERT INTO sa_text_token_idx (namespace_id, attr_id, value, run_key)
-VALUES ($1, $2, $3, $4)
-ON CONFLICT DO NOTHING
-```
+**Text.** The writer stores one encoded original, one cell per distinct
+ASCII token or one sentinel, and one ordered cell. The discriminator
+`~u1` cannot collide with an ASCII alphanumeric token. The
+[visibility upgrade](../bounded-visibility-apply/design.md#upgrade)
+uses the same builder to restore missing values before rebuilding ordered cells.
 
 ### `remove_search_attr_index` SQL
 
@@ -436,12 +438,7 @@ DELETE FROM sa_keyword_list_idx
 WHERE namespace_id = $1 AND attr_id = $2 AND value = $3 AND run_key = $4
 ```
 
-**Text type — tokenize stored value and delete each token:**
-
-```sql
-DELETE FROM sa_text_token_idx
-WHERE namespace_id = $1 AND attr_id = $2 AND value = $3 AND run_key = $4
-```
+**Text.** Remove the original and all internal and ordered cells for the affected version. The publication fence keeps superseded cells out of queries.
 
 **Step 3 — Delete from `sa_current`:**
 
@@ -640,6 +637,11 @@ CREATE TABLE IF NOT EXISTS sa_double_idx (
 
 #### `sa_text_token_idx` (V038)
 
+This table belongs to the migration sequence. Public comparisons use
+`execution_visibility_attr_cell.text_token` at the published epoch and
+sequence with discriminator `~u1`. Internal tokens use separate cells at
+that same version. The ordered sequence requires no DDL.
+
 ```sql
 CREATE TABLE IF NOT EXISTS sa_text_token_idx (
     namespace_id UUID    NOT NULL,
@@ -701,7 +703,7 @@ Note: V017 (`idx_vis_execution_ns_close`) is updated in-place from `NULLS FIRST`
 
 ### InMemoryVisibilityStore filter semantics
 
-`eval_expr` evaluates KeywordList predicates against individual elements and Text predicates against tokens. For a missing Text attribute it returns unknown, which remains unknown under `NOT`. Neither `Notes = 'hello world'` nor `Notes != 'hello world'` selects a run without `Notes`.
+`eval_expr` tests KeywordList elements and Text phrases. A missing Text field is unknown even under `NOT`.
 
 ```rust
 // For KeywordList: element-membership
@@ -716,16 +718,9 @@ FieldRef::Custom { attr_type: SearchAttrType::KeywordList, attr_id, .. } => {
 }
 ```
 
-For a present Text value, `eval_text_compare` tests whether the two sets share a token. Only `Ne` negates this result. A stored empty string shares no token with any literal, so it matches `Ne`.
-
-```rust
-let matches = stored_tokens.iter().any(|token| query_tokens.contains(token));
-match op {
-    CompareOp::Eq => Ok(matches),
-    CompareOp::Ne => Ok(!matches),
-    _ => bail!("Text does not support ordered comparison operators"),
-}
-```
+The memory store compiles each literal once per query. It indexes phrases
+by first word and tests consecutive windows from each matching position.
+Only `Ne` negates the entire result. An empty stored string matches `Ne`.
 
 
 ## Correctness Properties
@@ -853,7 +848,7 @@ Unit tests cover specific examples and edge cases:
 - **Filter SQL: system field Compare**: Compile `WorkflowType = "Foo"`, verify SQL contains `workflow_type = $N`.
 - **Filter SQL: system field status Compare**: Compile `ExecutionStatus = Running`, verify SQL uses `execution_status = $N` with `to_db_smallint()` value.
 - **Filter SQL: custom attribute Compare**: Compile a custom Keyword equality, verify SQL contains `run_key IN (SELECT run_key FROM sa_keyword_idx ...)`.
-- **Filter SQL for multi-value `Ne`**. Verify that the sum counts matching cells for the current version. For Text, `'hello world hello'` binds two terms and the sum must equal zero.
+- **Text inequality.** Verify the current-version check, ordered discriminator, single array and `= FALSE` inside `EXISTS`.
 - **Filter SQL: And/Or composition**: Compile `A AND B`, verify SQL contains `AND`. Compile `A OR B`, verify SQL contains `OR`.
 - **Filter SQL: In clause**: Compile `WorkflowType IN ("A", "B")`, verify SQL contains `IN ($N, $M)`.
 - **Filter SQL: Between clause**: Compile `StartTime BETWEEN t1 AND t2`, verify SQL contains `BETWEEN $N AND $M`.
@@ -864,7 +859,7 @@ Unit tests cover specific examples and edge cases:
 - **LIKE escape: no special chars**: Verify `abc` produces `abc%`.
 - **LIKE escape: all special chars**: Verify `%_\` produces `\%\_\\%`.
 - **remove_search_attr_index with no current value**: Verify returns `Ok(())`.
-- **Text tokenization edge cases**: Empty string produces no tokens. All-whitespace produces no tokens. Single word produces one lowercase token.
+- **Text edge cases.** Compare empty, repeated, accented and non-Latin words with SQLite fixtures, including truncated words.
 - **Attr ID generation**: Verify generated IDs are positive i64 values.
 
 ### Existing Property Tests (Already Implemented)
@@ -877,7 +872,7 @@ The following property tests already exist in the codebase and validate the `Vis
 | P2: Idempotent Apply | `visibility_sink.rs` | Applying same record twice produces identical rows |
 | P3: Search Attribute Indexing | `memory.rs` | Upserted attributes appear in indexes |
 | P4: Index Update Cleanup | `memory.rs` | Old index entries removed on attribute update |
-| P5: Text Tokenization | `memory.rs` | Tokenization matches reference implementation |
+| P5: Text Tokenization | `text.rs` | Scalar and mixed fixtures agree with SQLite |
 | P6: Filter Expression Round-Trip | `filter.rs` | Compiled filter preserves field, op, value |
 | P7: Pagination Completeness | `memory.rs` | Paginated results equal unpaginated results |
 | P8: Sort Order Correctness | `memory.rs` | Results respect requested sort order |

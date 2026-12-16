@@ -287,14 +287,14 @@ has a required property-based test task. Corpus checkpoints run the named suites
       status and message.
     - _Requirements: 13.6–13.7_
   - [x] 3.3 Check Text and KeywordList matching in both stores.
-    - DONE. `text_comparison_matches_any_token_and_negates_the_entire_match`
-      checks the SQL and its parameters. `a_workflows_tokenless_text_is_a_value_negation_returns`
-      compares the same queries on both stores. `prop_three_valued_negation_in_memory`
-      covers whole KeywordList elements and absent values.
+    - DONE. `text_comparison_matches_any_phrase_and_negates_the_entire_match`
+      checks both SQL polarities. `text_literal_probes_match_in_memory_and_in_framed_patterns`
+      covers control characters, quotes and wordless literals. The live List and
+      Count cases include a late match in 70,000 alternatives.
     - _Requirements: 4.6, 13.8–13.9_
   - [x] 3.4 Property test for Text comparisons.
-    - DONE. `prop_text_matches_any_query_term` checks Property 10 using generated
-      stored and requested terms, including duplicates and missing attributes.
+    - DONE. `prop_text_matches_any_query_term` checks consecutive phrases,
+      duplicate words, whole-match negation and absence.
     - _Requirements: 4.6, 13.8_
 
   - [x] 3.5 Keep SQL parsing and conversion within the worker stack.

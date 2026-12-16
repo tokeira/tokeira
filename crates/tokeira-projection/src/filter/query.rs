@@ -37,7 +37,7 @@ use crate::{
     system_attrs::{STANDARD_SEARCH_ATTRIBUTES, StandardSearchAttrCategory},
     types::{
         CompareOp, CompiledFilter, FieldRef, FilterExpr, FilterValue, GroupByField,
-        NAMESPACE_DIVISION, STATUS_NAMES, SearchAttrType, SystemField, text_search_tokens,
+        NAMESPACE_DIVISION, STATUS_NAMES, SearchAttrType, SystemField,
     },
 };
 
@@ -839,16 +839,6 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 let value = read.into_filter_value(column.attr_type);
-                if column.attr_type == SearchAttrType::Text
-                    && let FilterValue::String(text) = &value
-                    && text_search_tokens(text).is_empty()
-                {
-                    // `postgresql/query_converter.go:105-111 @ v1.32.0`.
-                    return refuse(
-                        "invalid expression: unexpected value for Text type search attribute (no tokens found)"
-                            .to_owned(),
-                    );
-                }
                 let op = match op {
                     ComparisonOp::Eq => CompareOp::Eq,
                     ComparisonOp::Ne => CompareOp::Ne,

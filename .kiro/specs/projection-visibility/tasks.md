@@ -117,13 +117,10 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
     - For range operators (`Lt`, `Le`, `Gt`, `Ge`) and `Between`: return an unsupported-operator error, matching the DSQL compiler's rejection
     - _Requirements: 19.1, 19.2, 19.3_
 
-  - [x] 4.5.2 Fix `eval_expr` in `memory.rs` for Text token-matching
-    - Replace the `search_attr_to_filter` path for Text with token-based evaluation in `eval_expr`
-    - Use the same lowercase ASCII alphanumeric tokens for the stored value and the literal.
-    - DONE. For a present value, `Eq` matches when the sets share a token and `Ne` when they share none. Neither selects a run without the attribute.
-    - If the literal yields no tokens, match only `Ne` on a present value.
-    - For internal `In`, keep each string candidate that yields exactly one distinct token. Match if any retained token occurs in the stored value.
-    - For `StartsWith("pre")`: match if any token starts with the prefix
+  - [x] 4.5.2 Evaluate Text phrases in memory.
+    - DONE. `text.rs` shares the unicode61 tables across both stores. Exhaustive
+      scalar and mixed-string fixtures check folding, separators and truncation.
+      Internal membership and prefix tests use distinct ASCII tokens.
     - _Requirements: 19.4, 19.5, 19.6_
 
   - [x] 4.5.3 Write unit tests for corrected KeywordList and Text filter semantics
@@ -188,7 +185,7 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
       - `Bool` → single row in `sa_bool_idx`
       - `Datetime` → single row in `sa_datetime_idx`
       - `Double` → single row in `sa_double_idx`
-      - `Text` → tokenize (lowercase alphanumeric, deduplicate), one row per token in `sa_text_token_idx`
+      - DONE. Text keeps the original, distinct internal tokens or sentinel and the `~u1` sequence.
     - All typed index inserts use `INSERT ... ON CONFLICT DO NOTHING`
     - Use `DbClass::Projection` for connection acquisition
     - Add `#[instrument]` with `run_key`, `namespace_id`, `attr_id` as span fields
@@ -240,8 +237,7 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
     - System field predicates compile to direct column comparisons on `vis_execution` using the column mapping from the design
     - Scalar custom attribute predicates (Keyword, Int, Bool, Datetime, Double) compile to `run_key IN (SELECT run_key FROM sa_{type}_idx WHERE ...)` subqueries
     - KeywordList custom attribute positive-membership predicates (`Eq`, `In`, `StartsWith`) compile to `run_key IN (SELECT run_key FROM sa_keyword_list_idx WHERE ...)`; `Ne` compiles to a correlated `NOT EXISTS` anti-semijoin so rows with mixed matching/non-matching elements are not false positives
-    - DONE. Text `Eq` tests the current version's `text_token` cells with one array of distinct query tokens. For `Ne`, the sum of matching cells must be zero. A missing attribute yields `NULL`.
-    - With no query tokens, compile `Eq` to `FALSE` and `Ne` to a presence check. For internal Text `In`, keep only string candidates that yield one distinct token each and emit `FALSE` if none remain.
+    - DONE. Text comparisons bind one ID and one pattern array inside a current-version `EXISTS`. Inequality negates the entire phrase match on a present value.
     - Handle all `FilterExpr` variants: `And`, `Or`, `Compare`, `In`, `Between`, `StartsWith`
     - `ExecutionStatus` values encoded via `to_db_smallint()`
     - `RunId` cast to `TEXT` for string comparison: `run_id::TEXT`
@@ -262,10 +258,7 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
     - Test KeywordList custom attribute StartsWith: → SQL contains `sa_keyword_list_idx` with `LIKE`
     - Test KeywordList custom attribute range (Lt): → returns descriptive error
     - Test KeywordList custom attribute Between: → returns descriptive error
-    - Test Text `Eq` with `"Hello"` and `"hello world"`. Check that `text_token = ANY($N)` binds the distinct lowercase tokens as one array.
-    - Test Text `Ne` and negated `Eq`. Check that the SQL sums matches across all terms and compares the sum with zero.
-    - Test internal Text `In` with `"Hello"` and `"two words"`. Only `"hello"` contributes a token to the array.
-    - Test internal Text `StartsWith` against `text_token` with a lowercased, escaped prefix.
+    - DONE. Check both Text polarities, an empty array and overlapping phrases. Internal membership and prefix tests exclude `~u1` in both polarities, including an empty prefix.
     - Test Text custom attribute range (Gt): → returns descriptive error
     - Test And/Or composition: `A AND B` → SQL contains `AND`; `A OR B` → SQL contains `OR`
     - DONE. `large_memberships_bind_the_candidates_that_match_in_memory` checks that Text and `IN` bind 70,000 strings in one array. `mixed_numeric_membership_preserves_exact_integers` checks separate numeric arrays.
@@ -428,7 +421,7 @@ Replace the `bail!("projection-visibility spec")` stubs in `DsqlVisibilityStore`
 - Integration tests are gated behind the `dsql-integration` feature flag (defined as `dsql-integration = ["dsql"]`).
 - All DSQL operations use `DbClass::Projection` connections.
 - 14 migration files (V029–V042) follow the one-DDL-per-transaction DSQL constraint.
-- Text tokenization in `upsert_search_attr_index` and `remove_search_attr_index` must match the `InMemoryVisibilityStore::index_text` reference implementation.
+- Public Text comparisons share `text.rs` across both stores. Preserve the separate internal token predicates.
 - Default sort order uses `close_time DESC NULLS LAST` to match Rust's `Option::cmp` where `None < Some` — closed executions sort before open ones in descending order.
 - Pagination uses `LIMIT limit + 1` to detect whether more results exist, returning only the first `limit` rows.
 

@@ -126,6 +126,17 @@ async fn validate_stage(
 }
 
 impl DsqlRunRepository {
+    /// Count both shard writers and single-node claims without scanning the
+    /// outbound inventory. A zero count still requires operator confirmation
+    /// because earlier writers could run without a claim.
+    pub async fn live_writer_leases(&self) -> Result<u64> {
+        let mut permit = self.director.acquire(DbClass::Read).await?;
+        let mut tx = permit.begin_read_only().await?;
+        let count = leases(&mut tx).await? + writer_claims(&mut tx).await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
     /// Source data and operation fanout are staged under the same maintenance
     /// revision. Only final publication advances the cursor. A cancelled page
     /// may leave immutable parts or provisional indexes, which a resume verifies

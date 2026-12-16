@@ -559,7 +559,7 @@ impl Live {
         for ((_, attr), value) in attributes {
             let attr_id = i64::try_from(attr.attr_id.0)?;
             let value_data = tokeira_storage::dsql::codec::encode(value)?;
-            let cells = super::stored_attr_cells(attr.attr_type, value, false)?;
+            let cells = super::attr_cells(attr.attr_type, value)?;
             for chunk in cells.chunks(100) {
                 let mut insert = sqlx::QueryBuilder::<sqlx::Postgres>::new(
                     "INSERT INTO execution_visibility_attr_index (namespace_id, run_key, attr_id, \
@@ -883,7 +883,35 @@ async fn check_copied(live: &Live, runs: &[(RunKey, Attributes)]) -> Result<Vec<
                 unreachable!("the corpus holds Text values")
             };
             for token in crate::types::text_search_tokens(text) {
-                if !live.matching(attr, &token).await?.contains(run_key) {
+                // The copy preserves the legacy tokens. Public equality uses
+                // the separate ordered-word rebuild.
+                let filter = CompiledFilter {
+                    archetype: None,
+                    expr: Some(FilterExpr::In {
+                        field: FieldRef::Custom {
+                            name: attr.0.clone(),
+                            attr_id: attr.1.attr_id,
+                            attr_type: attr.1.attr_type,
+                        },
+                        values: vec![FilterValue::String(token.clone())],
+                    }),
+                };
+                if !live
+                    .visibility
+                    .list_executions(
+                        live.namespace_id,
+                        &filter,
+                        SortOrder::Default,
+                        &PageBounds {
+                            limit: 100,
+                            after: None,
+                        },
+                    )
+                    .await?
+                    .rows
+                    .iter()
+                    .any(|r| r.run_key == *run_key)
+                {
                     problems.push(format!("{} {token} doesn't match {}", attr.0, run_key.0));
                 }
             }

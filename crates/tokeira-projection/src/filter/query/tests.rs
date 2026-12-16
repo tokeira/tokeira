@@ -1929,15 +1929,16 @@ async fn keyword_list_records_cannot_match_strings_and_preserve_unknown() {
 }
 
 // Feature: v132-visibility-query-converter, Property 10
-// Equality selects a present text with any shared token, inequality its present complement.
+// Equality selects a present text containing any consecutive phrase, inequality its present complement.
 proptest! {
     #[test]
     fn prop_text_matches_any_query_term(
         stored in prop::collection::vec(0u8..6, 0..8),
-        sought in prop::collection::vec(0u8..6, 1..8),
+        sought in prop::collection::vec(prop::collection::vec(0u8..6,1..4), 1..8),
     ) {
         let words = |tokens: &[u8]| tokens.iter().map(|n| format!("word{n}")).collect::<Vec<_>>().join(" ");
-        let intersects = sought.iter().any(|term| stored.contains(term));
+        let intersects = sought.iter().any(|term| stored.windows(term.len()).any(|w| w==term));
+        let literal = sought.iter().map(|term| words(term).replace(' ', "-")).collect::<Vec<_>>().join(" ");
         block_on(async {
             let store = seeded_store(&[]).await;
             let sink = VisibilitySink::new(store.clone());
@@ -1945,7 +1946,7 @@ proptest! {
             sink.apply(&record(1, attributes, None), 0).await.unwrap();
             sink.apply(&record(2, SearchAttributes::default(), None), 0).await.unwrap();
             for (op, matches) in [("=", intersects), ("!=", !intersects)] {
-                let q = format!("CustomTextField {op} '{}'", words(&sought));
+                let q = format!("CustomTextField {op} '{}'", literal);
                 let expected = if matches { BTreeSet::from([RunKey(Uuid::from_u128(1))]) } else { BTreeSet::new() };
                 assert_eq!(listed(&store,&q).await, expected, "{q}");
             }
@@ -2003,4 +2004,78 @@ fn deeply_nested_visibility_queries_convert_on_a_small_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+// The SQLite fixture omits absent values from negative results and treats
+// quotes as separators even when FTS5 would parse them as syntax.
+#[tokio::test]
+async fn text_literal_probes_match_in_memory_and_in_framed_patterns() {
+    type Probes = (BTreeMap<String, Option<String>>, Vec<[String; 3]>);
+    let (mut values, queries): Probes =
+        serde_json::from_str(include_str!("../../text/probes.json")).unwrap();
+    let expand = |s: &str| match s {
+        "qqqqq...a" | "qqqqq...b" => format!("{}{}", "q".repeat(32768), &s[8..]),
+        "aaaaa...界" | "aaaaa...男" => format!("{}{}", "a".repeat(32767), &s[8..]),
+        _ => s.to_owned(),
+    };
+    let store = seeded_store(&[]).await;
+    let sink = VisibilitySink::new(store.clone());
+    let mut frames = BTreeMap::new();
+    for (i, (name, value)) in values.iter_mut().enumerate() {
+        let attrs = if let Some(value) = value {
+            *value = expand(value);
+            frames.insert(name.clone(), crate::text::sequence(value));
+            SearchAttributes(
+                [(
+                    "CustomTextField".into(),
+                    SearchAttrValue::Text(value.clone()),
+                )]
+                .into(),
+            )
+        } else {
+            SearchAttributes::default()
+        };
+        sink.apply(&record(i as u128, attrs, None), 0)
+            .await
+            .unwrap();
+    }
+    let names = values.keys().collect::<Vec<_>>();
+    for [literal, positive, negative] in queries {
+        let literal = expand(&literal);
+        let quoted = literal.replace('\\', "\\\\").replace('\'', "''");
+        let patterns = crate::text::patterns(&literal);
+        for (op, expected) in [("=", positive), ("!=", negative)] {
+            let query = format!("CustomTextField {op} '{quoted}'");
+            if expected == "I" {
+                assert!(
+                    compile_on(&store, QuerySurface::Workflow, &query)
+                        .await
+                        .unwrap_err()
+                        .contains("no tokens found")
+                );
+                continue;
+            }
+            let expected = if expected == "∅" {
+                String::new()
+            } else {
+                expected
+            };
+            let actual = listed(&store, &query)
+                .await
+                .into_iter()
+                .map(|id| names[id.0.as_u128() as usize].as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(actual, expected, "{query}");
+            let framed = frames
+                .iter()
+                .filter(|(_, f)| {
+                    patterns.iter().any(|p| f.contains(&p[1..p.len() - 1])) == (op == "=")
+                })
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(framed, expected, "{query}");
+        }
+    }
 }

@@ -1,0 +1,5 @@
+kind: changed
+body: Before starting on an earlier release's database, stop all writers and run tokeirad storage visibility-upgrade plan and apply to restore Text values earlier releases omitted.
+time: 2026-12-16T15:57:38+00:00
+custom:
+    Slice: c8fd96cb-ad4f-47ff-8137-18d434357dd7

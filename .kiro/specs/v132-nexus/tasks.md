@@ -4,7 +4,8 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
 `AGENTS.md` §10.4 bar. Property tests carry
 `// Feature: v132-nexus, Property N: <title>`.
 
-- [ ] 1. Callback admission and routing by URL
+- [x] 1. Callback admission and routing by URL
+  - DONE. Both callback modes and migration pass the delivery checks.
   - [x] 1.1 Read the address policy under `callback.allowedAddresses`
     - Rename the key in `crates/tokeira-edge/src/grpc/translate.rs` and
       `crates/tokeira-conformance/src/lib.rs`; return the stock empty list in a
@@ -52,12 +53,16 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - DONE. The async completion design and worker dispatch record specify the
       system URL and resolution at delivery time.
     - _Requirements: 3.1_
-  - [ ] 1.6 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`,
-    `TestCallbacksSuiteCHASM` (minus the token-migration leaf) and
-    `TestCallbacksMigrationSuite` clean three times; Ledger rows updated.
+  - [x] 1.6 Checkpoint — full bar and corpus `TestCallbacksSuiteHSM`,
+    `TestCallbacksSuiteCHASM` (each minus the token-migration leaf) and
+    `TestCallbacksMigrationSuite` clean three times with ledger entries.
     - _Requirements: 10.4_
+    - DONE. The full bar passed. In each of three runs, 11 leaves passed in
+      HSM, 11 in CHASM and three in migration. The fork's registry excludes
+      one token-migration leaf in each mode and none in migration.
 
-- [ ] 2. The reserved endpoint and endpoint-not-found answers
+- [x] 2. The reserved endpoint and endpoint-not-found answers
+  - DONE. The system endpoint passes signal-with-start and link checks.
   - [x] 2.1 Replay the `v132-nexus` leaves whose cause is not yet known
     - `TestNexusAsyncOperationWithMultipleCallers`, `…AsyncCompletionBeforeStart`,
       `…AsyncFailure`, `…AsyncCompletionAfterReset`, `…ScheduleToCloseTimeout`,
@@ -147,13 +152,20 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - DONE. Tests cover tokens with and without identity, deleted
       originals, denied reads, operation-token limits, concurrent starts, HTTP
       dates, JSON field presence and retry reads for buffered attachments.
-  - [ ] 2.14 Checkpoint: bar green; corpus `TestSignalWithStartFromWorkflowTestSuite`,
+  - [x] 2.14 Checkpoint — full bar and corpus `TestSignalWithStartFromWorkflowTestSuite`,
     the signal-with-start leaves of `TestLinksTestSuite`, and
     `TestNexusWorkflowTestSuiteHSM` and `TestNexusWorkflowTestSuiteCHASM` (minus their
-    Registry_Skips) clean three times; Ledger rows updated.
+    Registry_Skips) clean three times with ledger entries.
     - _Requirements: 10.1, 10.4_
+    - DONE. The full bar passed. Each of three runs passed 12 signal-with-start
+      leaves and all 12 link leaves, including seven for signal-with-start.
+      The corpus skips one SDK case. The workflow suites passed 24 leaves
+      in HSM and 25 in CHASM, with two and four corpus skips respectively.
+      The registry excludes 16 baseline leaves under 11 HSM names and
+      eight leaves under eight CHASM names before they start.
 
-- [ ] 3. Standalone refusals, metrics and update-callback attachment
+- [x] 3. Standalone refusals, metrics and update-callback attachment
+  - DONE. Both API error modes, validation and endpoint administration pass.
   - [x] 3.1 Refuse the eight standalone RPCs with the Stock_Rejection
     - Authorize each method before namespace lookup, validate the namespace,
       then return the disabled refusal (`service/frontend/fx.go:294-305`,
@@ -205,12 +217,16 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
     - _Requirements: 7.1, 7.3, 8.1, 8.2, 8.4–8.7, 9.1–9.8_
     - DONE. Generated requests check each RPC, request and caller metrics,
       real task starts, retries, rejection, close, buffering and replay.
-  - [ ] 3.7 Checkpoint: bar green; corpus `TestNexusApiTestSuiteWithLegacyErrorPaths`,
+  - [x] 3.7 Checkpoint — full bar and corpus `TestNexusApiTestSuiteWithLegacyErrorPaths`,
     `TestNexusApiTestSuiteWithTemporalFailures`, `TestNexusAPIValidationTestSuite` and
-    `TestNexusEndpointsOperatorSuite` clean three times; Ledger rows updated.
+    `TestNexusEndpointsOperatorSuite` clean three times with ledger entries.
     - _Requirements: 10.4_
+    - DONE. The full bar passed. Each of three runs passed 23 leaves in each
+      API error mode, all 16 validation leaves and all 28 operator leaves.
+      The registry excludes one deprecated versioning case per API mode.
 
-- [ ] 4. Registry and Ledger
+- [x] 4. Registry and Ledger
+  - DONE. The ledger accounts for every leaf in the three runs.
   - [x] 4.1 Classify the HSM `CrossTree` and `AfterFrameworkFlip` methods and,
     in both modes, `TestNexusOperationSystemEndpoint` and the token migration
     case. In `TestNexusStandaloneTestSuite` and `TestNexusWorkflowUpdateTestSuite`
@@ -223,13 +239,22 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       match its audit for these cases. The checkpoint corpus runs confirm
       the [eight expected passes with the gates off](requirements.md#cases-that-run-with-the-gates-off).
       The replay signatures give the cause of each baseline failure.
-  - [ ] 4.2 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM`,
+  - [x] 4.2 Checkpoint — full bar and corpus `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM`,
     `TestNexusWorkflowTestSuiteHSM`, `TestNexusWorkflowTestSuiteCHASM`,
     `TestNexusEndpointsCommonSuite`, `TestNexusEndpointsMatchingSuite`,
     `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite` and
-    `TestUpdateWorkflowSdkSuite` clean or classified three times; every `v132-nexus`
-    Ledger row updated.
+    `TestUpdateWorkflowSdkSuite` clean or classified three times with every `v132-nexus`
+    ledger row updated.
     - _Requirements: 10.4_
+    - DONE. The full bar passed. The [ledger](../../../docs/readiness/conformance.md#nexus-checkpoint)
+      records all 19 suites. Each of three runs had 237 passes, 48 skips,
+      no failures and no unfinished leaves. The common and matching endpoint
+      suites passed one and 13 leaves respectively. Standalone list and
+      count passed their unknown-namespace checks. The registry covers 56
+      other standalone leaves, with 41 reported skips and 15 excluded before
+      they start. Nexus updates passed six and the update SDK passed five.
+      The registry excludes nine and one respectively for callback registration.
+      Each signal variant passed 11 leaves. The unsuffixed name ran no tests.
 
 - [x] 5. Deliver system operations to the target owner
   - DONE. The target and caller commit independently under their respective fences.

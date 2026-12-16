@@ -110,6 +110,20 @@ Tokeira rejects a Text literal that yields no indexed words.
 | Temporal supplies a default division only when the query omits it (`common/persistence/visibility/store/query/converter.go:201-232,507-509 @ v1.32.0`). | Tokeira applies the endpoint's archetype after conversion in `query_service.rs`. | A division predicate can narrow the result. It cannot make an activity appear in a workflow response or a workflow in an activity response. |
 | `GROUP BY` is part of the converted query; the SQL list statement ignores it (`postgresql/query_converter.go:127-181`). | Same: the parser returns the group field; list ignores it, count uses it. | Direct match. |
 
+**Top-level UNION.** Tokeira returns `INVALID_ARGUMENT` for a `UNION`
+that extends the outer statement. For example, `WorkflowId = 'a' UNION SELECT 1`
+reports a syntax error at position 50 near `'union'`. Temporal asserts the
+parsed statement to `*sqlparser.Select` and reads `Limit` through the nil
+pointer that a `*sqlparser.Union` yields
+(`common/persistence/visibility/store/query/converter.go:247-266 @ v1.32.0`).
+The frontend recovers the panic as `INTERNAL` with
+`runtime error: invalid memory address or nil pointer dereference`
+(`service/frontend/workflow_handler.go:2866-2867 @ v1.32.0` and
+`common/log/panic.go:15-27 @ v1.32.0`). Tokeira deliberately reports the
+offending input because a recovered server panic is an implementation
+failure and gives the caller no useful location. A `UNION` inside a
+subquery follows the SQL grammar.
+
 **Endpoint scope.** Naming a division in Temporal suppresses the default
 archetype predicate. Tokeira always restricts the query to the endpoint's
 archetype because the response and field aliases are specific to that kind
@@ -159,6 +173,29 @@ only: no registry, no types.
   `HAVING` or `LIKE ... ESCAPE` expression contributes no fields to resolution
   (`common/persistence/visibility/store/query/converter.go:257-324,401-435 @ v1.32.0`).
   A malformed clause still fails during parsing.
+- The outer statement and subqueries share the final `ORDER BY`, `LIMIT`
+  and lock syntax. `FOR UPDATE` and `LOCK IN SHARE MODE` never reach the
+  store. For example, `WorkflowId = 'a' LOCK IN SHARE MODE` reads the same
+  rows as `WorkflowId = 'a'` (sqlparser v0.1.0 `sql.y:333-345,2717-2728`,
+  `common/persistence/visibility/store/query/converter.go:257-324 @ v1.32.0`).
+- A parenthesised SELECT followed by `UNION` starts a union arm. Looking
+  ahead to the matching close distinguishes it from a tuple element or
+  a derived table. The parser reads flat unions and joins iteratively.
+  It counts pending outer join conditions because the right side can
+  itself contain joins without adding a nesting level. For example,
+  `t LEFT JOIN u JOIN v ON a ON b` gives the first condition to the inner
+  join and the second to the outer join (sqlparser v0.1.0
+  `sql.y:364-382,1693-1705,1744-1778,1805-1855`).
+- A rejected sign retains the SQL spelling of the entire operand, including
+  calls, subqueries and `CASE` bodies. For example, `- CAST(1 AS CHAR)`
+  prints as `-convert(1, char)` and `-(SELECT 1)` as `-(select 1 from dual)`.
+  The parser marks tokens with the formatting decisions that depend on
+  their role, checks pending `CASE` bodies inside the sign, and formats the
+  outer sign in one pass over those tokens. This avoids building another
+  recursive tree or formatting each nested sign separately
+  (`common/persistence/visibility/store/query/converter.go:544-559 @ v1.32.0`,
+  sqlparser v0.1.0 `sql.y:143-145,1670-1677,2175-2186,2211-2248,2325-2332`
+  and `ast.go:325-331,2557-2559,2593-2600,2674-2686,2813-2820,2846-2848,2975-2987`).
 - Bind variables and hex and bit literals keep the scanner value separately
   from the SQL spelling. For example, `x'AB'` supplies `AB` to the numeric
   reader and prints `X'AB'` when it fails. An incomplete exponent belongs
@@ -173,8 +210,12 @@ only: no registry, no types.
   `token.go:434-441`). `<n>` counts from the start of the statement `1.32.0` actually
   parses, `select * from table1 where ` followed by the query (`converter.go:245-249 @
   v1.32.0`), so it is the query offset plus that prefix's length.
-- Parentheses, unary operators, `NOT` and `INTERVAL` share the nesting
-  counter. The 200th level gives `max nesting level reached` (sqlparser
+- Parentheses parsed as `openb`, unary operators, `NOT` and `INTERVAL`
+  share the nesting counter. This includes index hints and table lists.
+  Type lengths, decimal precision and scale, and `USING` column lists use
+  literal parentheses, which cost no level (sqlparser v0.1.0
+  `sql.y:864-903,1693-1705,1762-1766,1877-1892`). The 200th level gives
+  `max nesting level reached` (sqlparser
   v0.1.0 `sql.y:32-42,1918-1926,2187-2288,3204-3213`). A `CASE` expression
   does not increase that counter (`sql.y:2369-2372,2552-2575`). The parser
   pairs each `CASE` with its `END` and checks the bodies iteratively with
@@ -183,13 +224,15 @@ only: no registry, no types.
   parser formats the diagnostic at the outer boundary. It balances flat
   `AND` and `OR` chains while retaining left-to-right operand order so that
   conversion and disposal also fit on a worker stack.
-- The measured debug peak is **705 KiB** across the depth probes. This is
-  the largest minimum thread stack that completed a probe, measured in
-  1 KiB steps with 199 nested expressions. A nested `SELECT` with a
-  `GROUP BY` containing `BETWEEN` and a nested tuple containing `BETWEEN`
-  both reach that peak. The nested `SELECT 1 FROM t WHERE …` probe takes
-  593 KiB. The regression tests run both parsers and visibility conversion
-  on 1 MiB threads, half of a default Rust worker stack.
+- The measured debug peak is **785 KiB** for the visibility service and
+  **769 KiB** for the batch syntax check. These are the largest minimum
+  requested thread stacks that complete the probes, measured in 1 KiB
+  steps. They leave at least 239 KiB on the 1 MiB stacks in the regression
+  tests. Both peaks occur with 199 nested `GROUP_CONCAT` calls or subqueries
+  whose `ORDER BY` contains `1 BETWEEN 0 AND …`. For comparison, nesting
+  `GROUP_CONCAT(DISTINCT 1 BETWEEN 0 AND …)` takes 753 KiB through the
+  service and 737 KiB for the syntax check. The nested
+  `SELECT 1 FROM t WHERE …` probe takes 625 KiB and 609 KiB respectively.
 
 The parser's private types (`Token`, the syntax-tree enum) are local to the module and
 are not part of any interface.
@@ -393,7 +436,7 @@ panicking, and every refusal's message starts with `invalid query: ` followed by
 `malformed SQL query`, `operation is not supported`, `invalid expression`,
 `invalid search attribute`.
 
-**Validates: Requirements 1.2, 1.4, 2.4, 13.1–13.5, 13.13**
+**Validates: Requirements 1.2, 1.4, 2.4, 13.1–13.5, 13.13–13.16**
 
 ### Property 2: Operator acceptance matches the type table
 

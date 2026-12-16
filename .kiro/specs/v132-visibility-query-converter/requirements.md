@@ -608,11 +608,29 @@ in development and in production, including the error that tells me how to fix i
    - `WorkflowId = CASE WHEN 1 THEN 2 END` reports `unexpected value type *sqlparser.CaseExpr`.
      `'a' COLLATE utf8mb4_bin` and `INTERVAL 1 DAY` in the same position
      identify `*sqlparser.CollateExpr` and `*sqlparser.IntervalExpr`.
-   - `COUNT(t.*)` as a value reports `nested func`. A subquery containing
-     `UNION`, a join, a derived table or `FOR UPDATE` reports `*sqlparser.Subquery`.
+   - `COUNT(t.*)` as a value reports `nested func`. The value `x->'$.a'`
+     or `x->>'$.a'` reports `*sqlparser.BinaryExpr`. Extraction takes a column
+     on the left and a literal on the right. `WorkflowId = x->y` fails near
+     `'y'` (sqlparser v0.1.0 `sql.y:2175-2182,2591-2623`).
+   - `WorkflowId = CAST('x' AS CHAR CHARACTER SET utf8)` reports
+     `*sqlparser.ConvertExpr`. A `CHAR` length can precede the character set.
      `WorkflowId = CAST('x' AS VARCHAR)` fails parsing at position 60 near `'varchar'`
-     (sqlparser v0.1.0 `sql.y:342-380,1632-1648,1693-1705,1744-1772,2478-2532,2717-2724`
-     and `token.go:375`).
+     (sqlparser v0.1.0 `sql.y:982-993,2478-2532` and `token.go:375`).
+   - A subquery in a value position reports `*sqlparser.Subquery`. It can
+     contain a derived table with an alias, parenthesised table references,
+     `USE INDEX`, `IGNORE INDEX` or `FORCE INDEX` with a nonempty column list,
+     or `UNION` with either arm in parentheses. For example,
+     `WorkflowId IN ((SELECT 1) UNION (SELECT 2))` reports that type.
+     `SELECT` accepts `SQL_CACHE` or `SQL_NO_CACHE`, then optional `DISTINCT`
+     and `STRAIGHT_JOIN`. `WorkflowId IN (SELECT ALL 1)` fails near `'all'`
+     (sqlparser v0.1.0 `sql.y:333-382,1568-1611,1693-1715,1877-1892,2076-2094`).
+   - `JOIN`, `INNER JOIN` and `CROSS JOIN` allow an optional `ON` or `USING`.
+     `LEFT JOIN` and `RIGHT JOIN` require one of the two. `STRAIGHT_JOIN`
+     allows an optional `ON`. `NATURAL JOIN`, `NATURAL LEFT JOIN` and
+     `NATURAL RIGHT JOIN` take no condition. `OUTER` is optional after
+     `LEFT` or `RIGHT`. For example, `WorkflowId IN (SELECT 1 FROM t NATURAL JOIN u)`
+     reports `*sqlparser.Subquery` and adding `ON 1` fails near `'on'`
+     (sqlparser v0.1.0 `sql.y:1744-1778,1805-1855`).
 5. WHEN a value is a bind variable, a hex or bit literal or a number with an
    incomplete exponent, THE converter SHALL read the scanner's value with
    `ParseValue` and print the SQL spelling on failure
@@ -676,3 +694,26 @@ in development and in production, including the error that tells me how to fix i
     and batch parsers SHALL handle it on a 1 MiB debug thread stack.
     For example, 199 nested `(SELECT 1 FROM t WHERE …)` expressions parse,
     and a 200th opening parenthesis gives the nesting error.
+    Type lengths, decimal precision and scale, and `USING` column lists
+    consume no levels. Index hints and parenthesised table references each
+    consume one (sqlparser v0.1.0 `sql.y:864-903,1693-1705,1762-1766,1877-1892,3201-3214`).
+    With 198 pairs of parentheses around `CAST(1 AS CHAR(10))`, a comparison
+    to `WorkflowId` reports `*sqlparser.ParenExpr`.
+14. WHEN a query or subquery ends with `FOR UPDATE` or `LOCK IN SHARE MODE`,
+    THE converter SHALL ignore the lock clause after checking its syntax
+    (sqlparser v0.1.0 `sql.y:333-345,2717-2728` and
+    `common/persistence/visibility/store/query/converter.go:257-324 @ v1.32.0`).
+    For example, `WorkflowId = 'a' FOR UPDATE` selects the same executions
+    as `WorkflowId = 'a'`. `WorkflowId IN (SELECT 1 LOCK IN SHARE MODE)`
+    reports `*sqlparser.Subquery`.
+15. WHEN a sign applies to a string or an expression other than a SQL literal,
+    THE converter SHALL quote the signed expression as `sqlparser.String`
+    formats it (`common/persistence/visibility/store/query/converter.go:544-559 @ v1.32.0`
+    and sqlparser v0.1.0 `sql.y:143-145,2211-2248`, `ast.go:2593-2600`).
+    For example, `WorkflowId = - f(1)` reports `unary operator not supported in "-f(1)"`.
+    `COLLATE` binds before a sign, so `WorkflowId = - 'a' COLLATE x`
+    reports `unary operator not supported in "-'a' collate x"`.
+16. WHEN `UNION` extends the outer visibility statement, THE parser SHALL
+    return `INVALID_ARGUMENT` at `UNION`. For example,
+    `WorkflowId = 'a' UNION SELECT 1` fails at position 50 near `'union'`.
+    The design explains this deliberate difference from v1.32.0.

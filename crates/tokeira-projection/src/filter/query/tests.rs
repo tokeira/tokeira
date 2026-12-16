@@ -1568,6 +1568,193 @@ async fn unsupported_sql_preserves_the_node_and_its_position() {
 }
 
 #[tokio::test]
+async fn locks_are_ignored_only_in_the_final_clause() {
+    for condition in ["WorkflowId = 'a'", "GROUP BY ExecutionStatus"] {
+        let base = workflow(condition).await.unwrap();
+        for lock in ["FOR UPDATE", "lock IN Share Mode"] {
+            assert_eq!(
+                workflow(&format!("{condition} {lock}")).await.unwrap(),
+                base
+            );
+        }
+    }
+    for (query, error) in [
+        ("WorkflowId = 'a' LOCK IN SHARE", "58"),
+        ("WorkflowId = 'a' FOR UPDATE LIMIT 1", "61 near 'limit'"),
+        (
+            "WorkflowId = 'a' LOCK IN SHARE MODE FOR UPDATE",
+            "67 near 'for'",
+        ),
+        ("WorkflowId = 'a' UNION SELECT 1", "50 near 'union'"),
+    ] {
+        assert_eq!(
+            refused(query).await,
+            format!("malformed SQL query: syntax error at position {error}"),
+            "{query}"
+        );
+    }
+    assert_eq!(
+        refused("WorkflowId = 'a' LIMIT 1 FOR UPDATE").await,
+        "operation is not supported: 'LIMIT' clause"
+    );
+}
+
+#[tokio::test]
+async fn subquery_grammar_selects_the_converter_error() {
+    for body in [
+        "SELECT 1 FROM t NATURAL JOIN u",
+        "SELECT 1 FROM t NATURAL LEFT OUTER JOIN u",
+        "SELECT 1 FROM t NATURAL RIGHT JOIN u",
+        "SELECT 1 FROM t STRAIGHT_JOIN u",
+        "SELECT 1 FROM t STRAIGHT_JOIN u ON a",
+        "SELECT 1 FROM t LEFT JOIN u JOIN v ON a ON b",
+        "SELECT 1 FROM t JOIN u USING (a, b)",
+        "SELECT 1 FROM t USE INDEX (i)",
+        "SELECT 1 FROM t FORCE INDEX (i,j) JOIN u IGNORE INDEX (k)",
+        "SELECT 1 FROM (t, u)",
+        "SELECT 1 FROM (t JOIN u)",
+        "SELECT 1 FROM ((SELECT 1) d JOIN u)",
+        "SELECT 1 LOCK IN SHARE MODE",
+        "SELECT SQL_CACHE DISTINCT STRAIGHT_JOIN t.* FROM t a IGNORE INDEX (i,j)",
+        "SELECT SQL_NO_CACHE 1",
+        "(SELECT 1) UNION (SELECT 2)",
+        "((SELECT 1) UNION SELECT 2) UNION ALL SELECT 3",
+        "SELECT 1 UNION ALL (SELECT 2 FOR UPDATE) LIMIT 1 LOCK IN SHARE MODE",
+    ] {
+        let query = format!("WorkflowId IN ({body})");
+        assert_eq!(
+            refused(&query).await,
+            "invalid expression: unexpected value type *sqlparser.Subquery",
+            "{query}"
+        );
+    }
+    for (query, error) in [
+        ("WorkflowId IN (SELECT ALL 1)", "53 near 'all'"),
+        (
+            "WorkflowId IN (SELECT 1 FROM t NATURAL INNER JOIN u)",
+            "72 near 'inner'",
+        ),
+        (
+            "WorkflowId IN (SELECT 1 FROM t NATURAL JOIN u ON 1)",
+            "76 near 'on'",
+        ),
+        (
+            "WorkflowId IN (SELECT 1 FROM t STRAIGHT_JOIN u USING (a))",
+            "80 near 'using'",
+        ),
+        ("WorkflowId IN (SELECT 1 FROM t FORCE INDEX ())", "73"),
+        ("WorkflowId IN (SELECT 1 FROM (t) d)", "62 near 'd'"),
+        ("WorkflowId IN ((1) UNION SELECT 2)", "52 near 'union'"),
+        (
+            "WorkflowId = CAST('x' AS CHAR CHARACTER SET 'utf8')",
+            "78 near 'utf8'",
+        ),
+        ("WorkflowId = x->y", "45 near 'y'"),
+        ("WorkflowId = 1->'$.a'", "44"),
+        ("WorkflowId = x->'a'->'b'", "49"),
+    ] {
+        assert_eq!(
+            refused(query).await,
+            format!("malformed SQL query: syntax error at position {error}"),
+            "{query}"
+        );
+    }
+    for (value, node) in [
+        ("x->'$.a'", "BinaryExpr"),
+        ("x->>'$.a'", "BinaryExpr"),
+        ("CAST('x' AS CHAR CHARACTER SET utf8)", "ConvertExpr"),
+        ("CAST(1 AS CHAR(10) latin1)", "ConvertExpr"),
+    ] {
+        assert_eq!(
+            refused(&format!("WorkflowId = {value}")).await,
+            format!("invalid expression: unexpected value type *sqlparser.{node}"),
+            "{value}"
+        );
+    }
+    let query = format!(
+        "WorkflowId = {}CAST(1 AS CHAR(10)){}",
+        "(".repeat(198),
+        ")".repeat(198)
+    );
+    assert_eq!(
+        refused(&query).await,
+        "invalid expression: unexpected value type *sqlparser.ParenExpr"
+    );
+}
+
+#[tokio::test]
+async fn rejected_signs_quote_the_complete_sql_operand() {
+    for (operand, sql) in [
+        ("(SELECT 1)", "(select 1 from dual)"),
+        ("(SELECT /* hi */ 1)", "(select /* hi */ 1 from dual)"),
+        (
+            "((SELECT 1) UNION (SELECT 2))",
+            "((select 1 from dual) union (select 2 from dual))",
+        ),
+        (
+            "(SELECT DISTINCT f(1) foo FROM t AS s INNER JOIN u USING (a,b) ORDER BY col LIMIT 5 OFFSET 1 FOR UPDATE)",
+            "(select distinct f(1) as foo from t as s join u using (a, b) order by col asc limit 1, 5 for update)",
+        ),
+        (
+            "(SELECT SQL_NO_CACHE 1 LOCK IN SHARE MODE)",
+            "(select sql_no_cache 1 from dual lock in share mode)",
+        ),
+        ("f(1)", "f(1)"),
+        ("db.f(1)", "db.f(1)"),
+        ("f(`key`, `a b`, `a`, date)", "f(`key`, `a b`, a, `date`)"),
+        ("f(-1,- -2,+3,-4.5)", "f(-1, 2, 3, -4.5)"),
+        ("CAST(1 AS CHAR)", "convert(1, char)"),
+        ("CAST(1 AS SIGNED INTEGER)", "convert(1, signed)"),
+        (
+            "CAST('x' AS CHAR(10) CHARACTER SET BINARY)",
+            "convert('x', char(10) character set binary)",
+        ),
+        ("CONVERT(1 USING utf8)", "convert(1 using utf8)"),
+        ("INTERVAL 1 DAY", "interval 1 DAY"),
+        ("(1+2)", "(1 + 2)"),
+        ("(1 = 2 AND 3 <> 4)", "(1 = 2 and 3 != 4)"),
+        ("'a' COLLATE x", "'a' collate x"),
+        ("1 COLLATE 'x'", "1 collate x"),
+        ("CURRENT_TIMESTAMP", "current_timestamp()"),
+        ("GROUP_CONCAT(a)", "group_concat(a)"),
+        (
+            "GROUP_CONCAT(DISTINCT a ORDER BY b SEPARATOR ',')",
+            "group_concat(distinct a order by b asc separator ',')",
+        ),
+        (
+            "GROUP_CONCAT(1 ORDER BY 1 BETWEEN 0 AND 1)",
+            "group_concat(1 order by 1 between 0 and 1 asc)",
+        ),
+        ("MATCH(a) AGAINST ('x')", "match(a) against ('x')"),
+        (
+            "MATCH(a) AGAINST ('x' IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION)",
+            "match(a) against ('x' in natural language mode with query expansion)",
+        ),
+        (
+            "CASE WorkflowId WHEN 'a' THEN 'b' ELSE 'c' END",
+            "case WorkflowId when 'a' then 'b' else 'c' end",
+        ),
+        (
+            "CASE WHEN a=1 THEN SUBSTRING(b FROM 1 FOR 2) ELSE CAST(c AS DECIMAL(3,2)) END",
+            "case when a = 1 then substr(b, 1, 2) else convert(c, decimal(3, 2)) end",
+        ),
+        ("VALUES(a)", "values(a)"),
+        ("SUBSTR(a, 1)", "substr(a, 1)"),
+        ("x->'$.a'", "x -> '$.a'"),
+        ("- f(2)", " -f(2)"),
+    ] {
+        for sign in ["-", "+"] {
+            let query = format!("WorkflowId = {sign} {operand}");
+            assert_eq!(
+                refused(&query).await,
+                format!(r#"invalid expression: unary operator not supported in "{sign}{sql}""#),
+                "{query}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn sql_literals_keep_the_parser_value_and_error_spelling() {
     for (query, expected) in [
         (
@@ -1792,6 +1979,20 @@ fn deeply_nested_visibility_queries_convert_on_a_small_stack() {
                     ")".repeat(n)
                 );
                 assert!(listed(&store, &query).await.is_empty());
+                for open in [
+                    "GROUP_CONCAT(DISTINCT 1 BETWEEN 0 AND ",
+                    "GROUP_CONCAT(1 ORDER BY 1 BETWEEN 0 AND ",
+                    "(SELECT 1 ORDER BY 1 BETWEEN 0 AND ",
+                ] {
+                    let query = format!("WorkflowId = {}1{}", open.repeat(n), ")".repeat(n));
+                    let error = compile_on(&store, QuerySurface::Workflow, &query)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        error.ends_with("'group_concat'") || error.ends_with("*sqlparser.Subquery"),
+                        "{error}"
+                    );
+                }
                 let tuple = format!("HistoryLength = {}1{}", "(1,".repeat(n), ")".repeat(n));
                 let error = compile_query(Some(&tuple), ns(), &store, QuerySurface::Workflow)
                     .await

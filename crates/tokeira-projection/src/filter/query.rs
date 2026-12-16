@@ -892,20 +892,15 @@ fn read_value(alias: &str, column: &Resolved, value: &Value) -> Refused<Read> {
             .map(|item| read_value(alias, column, item))
             .collect::<Refused<Vec<_>>>()
             .map(Read::Tuple),
+        Value::InvalidSign(sql) => refuse(format!(
+            "invalid expression: unary operator not supported in {}",
+            go_quote(sql)
+        )),
         Value::Unary { op, operand } => {
             if !matches!(*op, "+" | "-") {
                 return refuse(format!(
                     "operation is not supported: unary operator {}",
                     go_quote(op)
-                ));
-            }
-            if !matches!(
-                **operand,
-                Value::Int(_) | Value::Float(_) | Value::Literal { .. }
-            ) {
-                return refuse(format!(
-                    "invalid expression: unary operator not supported in {}",
-                    go_quote(&value.to_sql())
                 ));
             }
             let read = read_value(alias, column, operand)?;

@@ -317,3 +317,11 @@ has a required property-based test task. Corpus checkpoints run the named suites
       checks 70,000 terms against memory and SQLx encoding.
       `mixed_numeric_membership_preserves_exact_integers` checks mixed types.
     - _Requirements: 13.8–13.9, 13.12_
+  - [x] 3.8 Match lock clauses, subquery forms, nesting and signed SQL diagnostics.
+    - DONE. `locks_are_ignored_only_in_the_final_clause` covers both lock forms
+      and the top-level UNION decision. `subquery_grammar_selects_the_converter_error`
+      checks joins, hints, union arms, casts and extraction.
+      `rejected_signs_quote_the_complete_sql_operand` checks both signs.
+      `type_lengths_and_join_columns_do_not_consume_nesting` and the 1 MiB
+      parser and conversion tests cover the nesting boundary.
+    - _Requirements: 13.1, 13.4, 13.13–13.16_

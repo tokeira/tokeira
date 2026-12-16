@@ -285,6 +285,7 @@ use tokeira_observability::{
 use tokeira_projection::{
     DsqlVisibilityStore, InMemoryVisibilityStore, ProjectionSink, ProjectorHome,
     ProjectorSupervisor, SearchAttrType, VisibilityQueryService, VisibilitySink, VisibilityStore,
+    VisibilityUpgradeRequired,
 };
 use tokeira_runtime::{
     ChannelDemandObservationSink, ChannelWorkerComputeReconcileSink,
@@ -314,6 +315,7 @@ use tokeira_storage::{
         OwnershipAdmissionGate, SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
         SchemaCompatibilityError, SchemaDecision, SchemaMigrationPolicy, WarmupDeadline,
     },
+    outbound_upgrade::OutboundPreparationError,
 };
 use tokeira_types::{
     ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, SearchAttrValue,
@@ -624,7 +626,7 @@ impl std::fmt::Display for EmbeddedStartupPhase {
 
 /// Redacted failure from explicit embedded startup.
 ///
-/// Lease contention, schema policy, and quiescence failures carry actionable
+/// Lease contention, schema policy, maintenance and quiescence failures carry actionable
 /// diagnostics without a source chain. Other phase failures log their outermost
 /// cause once at error level after redaction. Hosts must allow for future variants.
 #[derive(Debug)]
@@ -684,6 +686,10 @@ pub enum EmbeddedEngineStartError {
     },
     /// The stored schema is unsafe for this release; inspect the compatibility evidence.
     SchemaIncompatible(SchemaIncompatibility),
+    /// Stop all writers and complete [`visibility_maintenance`] before retrying.
+    VisibilityUpgradeRequired,
+    /// Outbound delivery cannot resume until the store is prepared with all writers stopped.
+    OutboundRecoveryRequired(OutboundPreparationError),
     /// An expired owner was taken over, but the quiescence that follows would
     /// end after the startup deadline. The claim is left to expire rather than
     /// released, so a retry takes it over again and waits a full quiescence.
@@ -791,6 +797,16 @@ impl std::fmt::Display for EmbeddedEngineStartError {
                     incompatibility.target_version,
                 )
             }
+            Self::VisibilityUpgradeRequired => formatter.write_str(
+                "visibility-upgrade required. Stop all writers, review the plan from \
+                 tokeira_engine::visibility_maintenance(&store, None) and call \
+                 visibility_maintenance(&store, Some((&plan.digest, true))) before startup. \
+                 See docs/operations/visibility-upgrade.md",
+            ),
+            Self::OutboundRecoveryRequired(reason) => write!(
+                formatter,
+                "{reason}. See docs/operations/outbound-recovery-cutover.md"
+            ),
             Self::OwnerQuiescenceExceedsDeadline { remaining } => write!(
                 formatter,
                 "expired owner quiescence exceeds the startup deadline with {:.3} seconds remaining; the claim is left to expire and a retry waits the full {}-second quiescence again, so retry with a startup budget that covers it after the earlier phases",
@@ -1121,7 +1137,7 @@ impl Engine {
     /// recover managed Aurora DSQL infrastructure.
     ///
     /// Failures distinguish held owner/migration leases, required migrations,
-    /// incompatible schemas, quiescence beyond the budget, and exhausted startup
+    /// incompatible schemas, required maintenance, quiescence beyond the budget, and exhausted startup
     /// deadlines. Other failures return [`EmbeddedEngineStartError::Phase`] and
     /// log the outermost cause once at error level after redaction. No failed
     /// start returns a service handle; hosts must handle future error variants.
@@ -2079,6 +2095,14 @@ fn embedded_startup_error(
         Ok(error) => return error,
         Err(error) => error,
     };
+    // Only the gate's typed refusal proves maintenance is needed. A failed
+    // probe still takes the redacted path, even if its message looks similar.
+    if error.is::<VisibilityUpgradeRequired>() {
+        return EmbeddedEngineStartError::VisibilityUpgradeRequired;
+    }
+    if let Some(reason) = error.downcast_ref::<OutboundPreparationError>() {
+        return EmbeddedEngineStartError::OutboundRecoveryRequired(*reason);
+    }
     if matches!(
         error.downcast_ref::<ControlLeaseError>(),
         Some(ControlLeaseError::DeadlineElapsed)

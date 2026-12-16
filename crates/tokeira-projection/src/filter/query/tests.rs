@@ -108,17 +108,37 @@ fn user_predicate(expr: FilterExpr) -> FilterExpr {
 }
 
 #[tokio::test]
-async fn text_refuses_raw_and_escaped_nul_after_unquoting() {
-    for op in ["=", "!="] {
-        for literal in ["'a\0b'", r"'a\0b'", r#""\0""#, "'\0'"] {
-            assert_eq!(
-                refused(&format!("CustomTextField {op} {literal}")).await,
-                "invalid expression: a Text search cannot contain NUL"
-            );
+async fn text_treats_raw_and_escaped_nul_as_word_separators() {
+    let store = seeded_store(&[]).await;
+    let sink = VisibilitySink::new(store.clone());
+    let mut all = BTreeSet::new();
+    for (id, value) in [(1, "a b"), (2, "a x b"), (3, "a 0b"), (4, "a\0b")] {
+        let attrs = SearchAttributes(
+            [(
+                "CustomTextField".into(),
+                SearchAttrValue::Text(value.into()),
+            )]
+            .into(),
+        );
+        let image = record(id, attrs, None);
+        sink.apply(&image, 0).await.unwrap();
+        all.insert(image.run_key);
+    }
+    for (literal, ids) in [
+        ("'a\0b'", vec![1, 4]),
+        (r"'a\0b'", vec![1, 4]),
+        (r#""\0""#, vec![]),
+        ("'\0'", vec![]),
+        (r"'a\\0b'", vec![3]),
+    ] {
+        let matches = ids
+            .into_iter()
+            .map(|id| RunKey(Uuid::from_u128(id)))
+            .collect();
+        for (op, expected) in [("!=", &all - &matches), ("=", matches)] {
+            let query = format!("CustomTextField {op} {literal}");
+            assert_eq!(listed(&store, &query).await, expected, "{query:?}");
         }
-        workflow(&format!(r"CustomTextField {op} 'a\\0b'"))
-            .await
-            .unwrap();
     }
 }
 

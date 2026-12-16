@@ -62,6 +62,8 @@ First, show the defect with live tests that fail on the current code. Then:
     - DONE. Recovery republishes newer activity roots, checks internal tokens and
       guards batches against publication changes. Extension components use stored
       originals. Tests cover bounded samples, digest coverage and retries after restart.
+    - DONE. `maintenance_refusals_reach_the_host_without_database_details` checks
+      the embedded visibility and outbound recovery instructions and redaction.
     - _Requirements: 2.6, 2.7_
 
 - [x] 7. Write property tests for Properties 1 to 5
@@ -84,6 +86,8 @@ First, show the defect with live tests that fail on the current code. Then:
 - [x] 11. Document the visibility upgrade.
   - DONE. The operations page and release notes describe stopped writers, the review
     digest, restoration of Text values and startup admission.
+  - DONE. The operations page explains the two key samples and how embedded hosts
+    review and apply a plan.
   - _Requirements: 2.1, 2.6_
 
 - [x] 12. Checkpoint:

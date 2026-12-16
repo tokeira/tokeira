@@ -50,7 +50,14 @@ impl DsqlVisibilityStore {
 
 const REPAIR: &str = "visibility_text_original_repair_v1";
 const WORDS: &str = "visibility_text_unicode61_d2_v1";
-const INSTRUCTION: &str = "visibility upgrade incomplete. Stop all writers and run tokeirad storage visibility-upgrade plan and apply before startup. See docs/operations/visibility-upgrade.md";
+
+/// A stopped-store upgrade is required before ownership can be claimed.
+/// Hosts can distinguish this refusal from a failed probe without exposing its cause.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "visibility upgrade incomplete. Stop all writers and run tokeirad storage visibility-upgrade plan and apply before startup. See docs/operations/visibility-upgrade.md"
+)]
+pub struct VisibilityUpgradeRequired;
 
 /// The engine owns the activity codec and archetype registry. A missing root,
 /// wrong identity or malformed payload must never decode as an empty map.
@@ -516,7 +523,7 @@ impl DsqlVisibilityStore {
             if words.complete {
                 return Ok(());
             }
-            ensure!(!words.exists, "{INSTRUCTION}");
+            ensure!(!words.exists, VisibilityUpgradeRequired);
             let mut tx = permit.begin().await?;
             // An empty publication table alone can mean a lagging projector.
             // Look for the first key only, including unprojected executions.
@@ -531,7 +538,7 @@ impl DsqlVisibilityStore {
             ] {
                 ensure!(
                     sqlx::query(sql).fetch_optional(&mut *tx).await?.is_none(),
-                    "{INSTRUCTION}"
+                    VisibilityUpgradeRequired
                 );
             }
             for name in [ATTR_COPY_NAME, REPAIR, WORDS] {
@@ -545,7 +552,7 @@ impl DsqlVisibilityStore {
                     .execute(&mut *tx)
                     .await?;
                 } else {
-                    ensure!(current.complete, "{INSTRUCTION}");
+                    ensure!(current.complete, VisibilityUpgradeRequired);
                 }
             }
             tx.commit().await?;

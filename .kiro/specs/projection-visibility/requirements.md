@@ -222,7 +222,7 @@ The authoritative architecture documents are [070-projection-plane](../../../doc
    - For example, `hello` matches `Notes = 'hello world'` and fails `Notes = 'hello-world'`. An absent field matches neither polarity.
    - THE compiler SHALL bind one attribute ID and one pattern array per comparison. An empty array matches no phrase.
    - For internal `In`, each string with exactly one distinct ASCII token contributes that token. `StartsWith` tests each token against the lowercased, escaped prefix. Neither operator in either polarity SHALL include `~u1`, even for an empty prefix. Presence SHALL include it.
-   - THE stores SHALL reject ordered comparisons. The [public converter](../v132-visibility-query-converter/requirements.md) accepts only equality and inequality on Text with nonblank literals free of NUL.
+   - THE stores SHALL reject ordered comparisons. The [public converter](../v132-visibility-query-converter/requirements.md) accepts only equality and inequality on Text with nonblank literals. A raw or escaped NUL separates consecutive words.
 5. THE Filter_SQL_Compiler SHALL translate `FilterExpr::And` into SQL `AND`, `FilterExpr::Or` into SQL `OR`.
 6. WHEN compiling `FilterExpr::In`, THE Filter_SQL_Compiler SHALL use one array parameter per candidate type on the system column or in the custom attribute's cell subquery. For example, `WorkflowType IN ('A','B')` tests `workflow_type = ANY($2)` with a single text array. A mixed numeric list uses separate arrays to keep large integers exact.
 7. THE Filter_SQL_Compiler SHALL translate `FilterExpr::Between` into SQL `BETWEEN ... AND ...` for system fields and scalar custom attributes. `Between` on KeywordList or Text SHALL be rejected with a descriptive error.

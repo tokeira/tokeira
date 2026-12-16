@@ -11,6 +11,11 @@ Both embedded and listener-backed engines check completion before taking
 ownership. An empty database establishes completion with fixed first-key
 probes. Memory storage needs no command.
 
+An embedded host gets `EmbeddedEngineStartError::VisibilityUpgradeRequired`
+when the visibility upgrade is incomplete. If startup reports
+`EmbeddedEngineStartError::OutboundRecoveryRequired`, follow the
+[outbound recovery instructions](outbound-recovery-cutover.md) before retrying.
+
 ## Prepare the database
 
 1. Take a compatible backup. Stop **every writer**, including embedded
@@ -38,10 +43,13 @@ tokeirad storage visibility-upgrade --config file:maintenance.toml plan > visibi
 ```
 
 Read the JSON before applying. `examined` counts publication keys.
-`case_counts` gives each action's full count. `cases` shows up to 100 keys
-per action with published, source and pending versions. The digest covers
-every key, including those outside the sample. Versions are pairs of authority epoch and
-transition sequence. The report contains no attribute values or workflow
+`case_counts` gives the full count for each case. `cases` shows the first
+100 keys per case with published, source and pending versions. This includes
+`deleted`, `no_registered_text` and each reason a key is unresolved. The
+separate `unresolved` list shows the first 100 unresolved keys across all
+reasons, so a key can appear in both lists. The digest covers every key,
+including those outside the samples. Versions are pairs of authority epoch
+and transition sequence. The report contains no attribute values or workflow
 payloads. Keep the report private because it identifies executions.
 
 | Step | Counts to review | Durable progress name |
@@ -107,3 +115,18 @@ Check that apply reports `completed` as `true`. A subsequent plan also
 reports completion. Start the new servers only then. Keep earlier writers
 off the upgraded database. For rollback, stop all writers and restore the
 compatible pre-upgrade backup with the corresponding release.
+
+## Run the upgrade from an embedded host
+
+The same preparation, review and restart rules apply to the Rust API.
+With a schema-checked `DsqlStore` and all writers stopped, call
+`tokeira_engine::visibility_maintenance(&store, None).await?` and review
+the returned plan as JSON. Keep the reviewed `plan.digest` for retries.
+Only after confirming every writer is stopped, call
+`tokeira_engine::visibility_maintenance(&store, Some((&plan.digest, true))).await?`.
+Verify completion in the returned report before starting the engine.
+
+With a configuration locator, `tokeira_engine::run_visibility_upgrade(locator, None)`
+opens and checks the store and prints the plan as JSON. Await the call and
+review the output before awaiting
+`tokeira_engine::run_visibility_upgrade(locator, Some((reviewed_digest, true)))`.

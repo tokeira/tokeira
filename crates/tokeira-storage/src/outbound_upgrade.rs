@@ -21,6 +21,28 @@ pub const OUTBOUND_UPGRADE: &str = "outbound-recovery-v1";
 /// Bounded diagnostic output; counters still include omitted records.
 pub const INSPECTION_LIMIT: usize = 100;
 
+/// Startup refusals that an embedding host can act on without seeing database
+/// errors. Keep these free of stored values and connection details.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum OutboundPreparationError {
+    /// A reviewed apply has a durable continuation but has not finished.
+    #[error(
+        "outbound recovery preparation is incomplete. Keep writers stopped and resume tokeirad storage outbound-recovery apply with the reviewed digest before startup"
+    )]
+    Incomplete,
+    /// A nonempty database needs a reviewed plan before any writer can start.
+    #[error(
+        "outbound recovery preparation required. Stop all writers, review tokeirad storage outbound-recovery plan and run apply before startup"
+    )]
+    PlanRequired,
+    /// Automatic preparation of an empty database requires exclusive access.
+    #[error(
+        "live leases prevent outbound recovery preparation on an empty database. Stop all writers and wait for lease expiry before retrying startup"
+    )]
+    LiveLeases,
+}
+
 /// Durable continuation, committed atomically with each prepared source.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundUpgradeProgress {

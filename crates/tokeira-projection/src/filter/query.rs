@@ -990,14 +990,6 @@ fn validate_value_type(alias: &str, attr_type: SearchAttrType, value: GoValue) -
                 ))
             }),
         (SearchAttrType::Text, GoValue::Str(text)) => {
-            // Both SQL plugins inline the literal. NUL ends the SQL string
-            // before the closing quote, so neither store can run this query
-            // (common/persistence/sql/sqlplugin/sqlite/query_converter.go:140-148,267-271
-            // and common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124,135-139
-            // @ v1.32.0). Refuse it before tokenization can hide the byte.
-            if text.contains('\0') {
-                return refuse("invalid expression: a Text search cannot contain NUL".into());
-            }
             if text.trim().is_empty() {
                 return refuse(format!(
                     "invalid expression: no tokens found filtering on Text type search attribute {alias}"

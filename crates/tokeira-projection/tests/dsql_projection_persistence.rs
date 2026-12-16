@@ -299,24 +299,6 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
     }
     let dsql = ComponentVisibility::new(dsql, namespace, ArchetypeId::WORKFLOW);
     let memory = ComponentVisibility::new(Arc::new(memory), namespace, ArchetypeId::WORKFLOW);
-    for store in [&dsql, &memory] {
-        for query in ["Notes = 'a\0b'", r"Notes != 'a\0b'"] {
-            let request = ComponentQuery {
-                query: Some(query.into()),
-                ..Default::default()
-            };
-            for error in [
-                store.list(request).await.unwrap_err(),
-                store.count(Some(query)).await.unwrap_err(),
-            ] {
-                assert!(matches!(error, ComponentQueryError::InvalidQuery(_)));
-                assert_eq!(
-                    error.to_string(),
-                    "invalid query: invalid expression: a Text search cannot contain NUL"
-                );
-            }
-        }
-    }
     let run_ids = |page: tokeira_projection::ComponentPage| {
         page.executions
             .into_iter()
@@ -336,6 +318,12 @@ async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> 
         (no_hit.as_str(), 2),
         ("Notes = '東京'", 1),
         ("Notes = 'cafe-creme'", 1),
+        ("Notes = 'cafe\0creme'", 1),
+        (r"Notes = 'cafe\0creme'", 1),
+        ("Notes != 'hello\0creme'", 2),
+        (r"Notes != 'hello\0creme'", 2),
+        (r"Notes = '\0'", 0),
+        ("Notes != '\0'", 2),
         ("Notes = 'hello-creme'", 0),
         ("Notes = 'cafe\"creme'", 1),
         ("Notes = '!!!'", 0),

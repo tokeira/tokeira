@@ -384,6 +384,14 @@ first-key probes distinguish an empty store from published, pending or unproject
 work. Only an empty store may establish completion at startup. This keeps startup
 independent of the number of executions. Memory needs no migration.
 
+An embedded host receives a specific refusal when maintenance is required.
+For example, a publication without the final marker gives
+`EmbeddedEngineStartError::VisibilityUpgradeRequired` with instructions to
+review and apply the plan through `tokeira_engine::visibility_maintenance`.
+An outbound preparation refusal gives `EmbeddedEngineStartError::OutboundRecoveryRequired`
+with the action for the observed state. Both messages use fixed text so a host
+can display them safely. A failed database probe still gives a redacted phase error.
+
 ### Specs this changes
 
 The code PR aligns these:

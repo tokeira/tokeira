@@ -103,6 +103,60 @@ async fn schema_decisions_preserve_versions_and_incompatibility_through_phase() 
 }
 
 #[tokio::test]
+async fn maintenance_refusals_reach_the_host_without_database_details() {
+    let private = "connection details from the probe";
+    let visibility = phase_error(
+        EmbeddedStartupPhase::Schema,
+        anyhow::Error::new(VisibilityUpgradeRequired).context(private),
+    )
+    .await;
+    assert!(matches!(
+        visibility,
+        EmbeddedEngineStartError::VisibilityUpgradeRequired
+    ));
+    let message = visibility.to_string();
+    assert!(message.contains("visibility-upgrade"));
+    assert!(message.contains("visibility_maintenance(&store, None)"));
+    assert!(message.contains("Some((&plan.digest, true))"));
+    assert!(!message.contains(private));
+    assert!(!format!("{visibility:?}").contains(private));
+    assert!(std::error::Error::source(&visibility).is_none());
+
+    for (reason, advice) in [
+        (
+            OutboundPreparationError::PlanRequired,
+            "outbound-recovery plan",
+        ),
+        (
+            OutboundPreparationError::Incomplete,
+            "outbound-recovery apply",
+        ),
+        (
+            OutboundPreparationError::LiveLeases,
+            "wait for lease expiry",
+        ),
+    ] {
+        let error = embedded_stack_error(anyhow::Error::new(reason).context(private));
+        assert!(matches!(
+            error,
+            EmbeddedEngineStartError::OutboundRecoveryRequired(_)
+        ));
+        assert!(error.to_string().contains(advice));
+        assert!(!error.to_string().contains(private));
+        assert!(!format!("{error:?}").contains(private));
+        assert!(std::error::Error::source(&error).is_none());
+    }
+
+    let probe = phase_error(EmbeddedStartupPhase::Schema, anyhow!(message)).await;
+    assert!(matches!(
+        probe,
+        EmbeddedEngineStartError::Phase {
+            phase: EmbeddedStartupPhase::Schema
+        }
+    ));
+}
+
+#[tokio::test]
 async fn owner_quiescence_distinguishes_remaining_wait_from_elapsed_deadline() {
     let now = Instant::now();
     let wait = StdDuration::from_secs(60);

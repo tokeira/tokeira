@@ -350,8 +350,8 @@ async fn dsql_a_visibility_memo_over_one_mib_applies_and_reads_back() -> Result<
 }
 
 // Feature: bounded-visibility-apply, exploration 1: a first apply past 3,000 rows.
-// Five `Text` attributes, each a 2 KiB value of 694 distinct tokens, within the
-// search-attribute limits: 3,470 index rows. The run appears in List.
+// Five legal 2 KiB values with 694 distinct tokens each cross the row limit
+// even before counting the ordered words.
 #[tokio::test]
 async fn dsql_an_image_past_3000_index_rows_applies() -> Result<()> {
     let Some(live) = Live::connect().await? else {
@@ -395,8 +395,8 @@ async fn dsql_an_image_past_3000_index_rows_applies() -> Result<()> {
 }
 
 // Feature: bounded-visibility-apply, exploration 2: an update past 3,000 rows.
-// Three attributes of 694 two-character tokens apply. The next image replaces them
-// with 511 three-letter tokens each: today, 2,082 deletes and 1,533 inserts.
+// Both images fit separately. Replacing all their token cells in one
+// transaction would exceed the row limit even without the ordered words.
 #[tokio::test]
 async fn dsql_an_update_past_3000_rows_applies() -> Result<()> {
     let Some(live) = Live::connect().await? else {
@@ -801,7 +801,8 @@ async fn dsql_cleanup_leaves_nothing_below_and_orphans_match_nothing() -> Result
         "the third image's apply left nothing below it"
     );
     assert_eq!(
-        orphan_left, 1,
+        orphan_left,
+        i64::try_from(orphan_above.image.cells.len())?,
         "an orphan above the version waits for a newer image"
     );
     assert_eq!(below_last, (0, 0), "the newer image's cleanup removed it");

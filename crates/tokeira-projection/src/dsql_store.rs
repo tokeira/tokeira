@@ -105,7 +105,7 @@ mod memo_parts;
 mod attributes;
 #[path = "dsql_upgrade.rs"]
 mod upgrade;
-pub use upgrade::{ActivityTextSource, VisibilityUpgradePlan};
+pub use upgrade::{ActivityTextSource, VisibilityUpgradePlan, VisibilityUpgradeRequired};
 
 use attributes::{
     ATTR_CELL_TABLE, ApplyPlan, ApplyRows, ImageAttributes, ImageCell, TRANSACTION_ROW_BUDGET,

@@ -98,7 +98,7 @@ Drop alternatives with no words. The converter refuses a blank literal
 (`common/persistence/visibility/store/query/converter.go:702-712 @ v1.32.0`).
 
 **Full-text syntax belongs to the SQL store.** Tokeira answers a Text
-comparison that either SQL store accepts. This avoids requiring callers
+comparison that any of Temporal's SQL stores accepts. This avoids requiring callers
 to know a backend's expression grammar. For example, SQLite's quoted FTS5
 expression can fail on an embedded double quote, while PostgreSQL accepts
 it. PostgreSQL's `::tsquery` can fail on `!!!`, while SQLite accepts it
@@ -106,11 +106,13 @@ it. PostgreSQL's `::tsquery` can fail on `!!!`, while SQLite accepts it
 `common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0`).
 A quote separates words. A wordless nonblank query has no matching phrase.
 
-**A Text literal cannot contain NUL.** Tokeira returns `InvalidArgument` at
-conversion so callers get the same explanation on either store. For example,
-`Notes = 'a\0b'` and the same request with a raw zero byte both return
-`invalid query: invalid expression: a Text search cannot contain NUL`.
-Two backslashes followed by a zero represent a literal backslash and digit.
+**NUL separates words in a Text phrase.** For example, `Notes = 'a\0b'`
+and the same request with a raw zero byte both match `a b` and exclude
+`a x b`. Two backslashes followed by a zero represent a literal backslash
+and digit. Tokeira uses the same word rule for queries and stored values.
+SQLite's unicode61 tokenizer scans a stored value by length and marks
+byte zero as a separator (`lib/sqlite_darwin_arm64.go:224076-224085,224125-224130,224233-224237,230441-230462`
+in `modernc.org/sqlite` v1.51.0).
 
 The parser decodes `\0` to the same byte as a raw NUL
 (`token.go:764-807` and `dependency/sqltypes/value.go:353-374` in
@@ -119,8 +121,20 @@ string and embeds that byte in quoted SQL
 (`common/persistence/visibility/store/query/converter.go:702-712 @ v1.32.0`,
 `common/persistence/visibility/store/sql/query_converter.go:25-34,216-225,265-277 @ v1.32.0`,
 `common/persistence/visibility/store/query/util.go:60-62,109-118 @ v1.32.0`).
-Neither SQL store can execute the complete expression.
 
+- MySQL can execute this query. Its converter puts the literal inside
+  `MATCH ... AGAINST`. Count has no arguments and uses `COM_QUERY`. List
+  binds the page size and uses `COM_STMT_PREPARE` because the visibility
+  store disables parameter interpolation
+  (`common/persistence/sql/sqlplugin/mysql/query_converter.go:113-142,179-234 @ v1.32.0`,
+  `common/persistence/sql/sqlplugin/mysql/visibility.go:232-234,267-276 @ v1.32.0`,
+  `common/persistence/sql/sqlplugin/mysql/session/session.go:152-161,176-180 @ v1.32.0`,
+  `src/database/sql/sql.go:1786-1809` in Go 1.26.8). For both commands the
+  driver copies the entire SQL string after the command byte and writes the
+  payload length in the packet header. The closing quote reaches MySQL
+  even with a zero byte in the literal (`connection.go:206-212,397-416`
+  and `packets.go:126-147,448-466` in `github.com/go-sql-driver/mysql` v1.9.3,
+  pinned in `go.mod:27 @ v1.32.0`).
 - SQLite places the literal inside the FTS expression
   (`common/persistence/sql/sqlplugin/sqlite/query_converter.go:117-148,267-271 @ v1.32.0`).
   The driver prepares a zero-terminated SQL string (`conn.go:627-628` in

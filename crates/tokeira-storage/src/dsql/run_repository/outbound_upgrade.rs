@@ -8,8 +8,8 @@ use super::*;
 use crate::{
     dsql::value_parts,
     outbound_upgrade::{
-        OUTBOUND_UPGRADE, OutboundUpgradeProgress, OutboundUpgradeStatus, OutboundUpgradeWrite,
-        validate_page, validate_write,
+        OUTBOUND_UPGRADE, OutboundPreparationError, OutboundUpgradeProgress, OutboundUpgradeStatus,
+        OutboundUpgradeWrite, validate_page, validate_write,
     },
 };
 use anyhow::ensure;
@@ -268,18 +268,15 @@ impl DsqlRunRepository {
         let mut tx = permit.begin().await?;
         let existing = marker(&mut tx, true).await?;
         if let Some(progress) = existing {
-            ensure!(
-                progress.complete,
-                "outbound recovery preparation is incomplete; resume tokeirad storage outbound-recovery apply before startup"
-            );
+            ensure!(progress.complete, OutboundPreparationError::Incomplete);
         } else {
             ensure!(
                 next_key(&mut tx, None).await?.is_none(),
-                "legacy database requires tokeirad storage outbound-recovery plan/apply with every writer stopped"
+                OutboundPreparationError::PlanRequired
             );
             ensure!(
                 leases(&mut tx).await? == 0,
-                "empty database still has live leases; stop writers before preparation"
+                OutboundPreparationError::LiveLeases
             );
             let progress = OutboundUpgradeProgress {
                 revision: 1,

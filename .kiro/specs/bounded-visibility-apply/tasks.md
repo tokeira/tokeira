@@ -59,6 +59,9 @@ First, show the defect with live tests that fail on the current code. Then:
     - DONE. The daemon plans and applies the copy, Text recovery and ordered-word rebuild
       with independent progress. Embedded and listener-backed startup check completion
       before ownership. Fixtures cover released layouts, interruptions and refusals.
+    - DONE. Recovery republishes newer activity roots, checks internal tokens and
+      guards batches against publication changes. Extension components use stored
+      originals. Tests cover bounded samples, digest coverage and retries after restart.
     - _Requirements: 2.6, 2.7_
 
 - [x] 7. Write property tests for Properties 1 to 5

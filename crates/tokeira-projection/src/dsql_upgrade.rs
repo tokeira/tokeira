@@ -3,7 +3,7 @@
 //! completed runs. A crash before checkpointing can replay insert-only work
 //! and a guarded publication without applying a second rollup delta.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -56,15 +56,17 @@ const INSTRUCTION: &str = "visibility upgrade incomplete. Stop all writers and r
 /// wrong identity or malformed payload must never decode as an empty map.
 #[async_trait]
 pub trait ActivityTextSource: Sync {
-    /// Return the root's epoch, transition count and strictly decoded attributes.
+    /// Only this built-in archetype predates preservation of tokenless values.
+    fn activity_archetype(&self) -> u32;
+
+    /// Preview the repair scanner's full image after strict attribute decoding.
     /// The supplied run is the component UUID, never a workflow lookup key.
     async fn read_activity(
         &self,
         namespace: NamespaceId,
-        archetype: u32,
         business: &str,
         run: RunKey,
-    ) -> Result<Option<(i64, i64, SearchAttributes)>>;
+    ) -> Result<Option<ProjectionRecord>>;
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,18 +111,28 @@ pub struct VisibilityUpgradePlan {
 
 impl VisibilityUpgradePlan {
     fn record(&mut self, entry: Entry, unresolved: bool) {
-        *self.case_counts.entry(entry.case).or_default() += 1;
+        // Use the unresolved report's review limit for each case. Every key
+        // has already contributed to the digest, including unsampled keys.
+        const SAMPLE_LIMIT: usize = 100;
+        let count = self.case_counts.entry(entry.case).or_default();
+        *count += 1;
+        if *count <= SAMPLE_LIMIT as u64 {
+            self.cases.push(entry.clone());
+        }
         if unresolved {
             self.unresolved_count += 1;
-            if self.unresolved.len() < 100 {
+            if self.unresolved.len() < SAMPLE_LIMIT {
                 self.unresolved.push(entry);
             }
-        } else if !matches!(entry.case, "deleted" | "no_registered_text") {
-            self.cases.push(entry);
         }
     }
 
-    fn approve(&self, digest: &str, confirmed: bool) -> Result<()> {
+    fn approve(&self, digest: &str, confirmed: bool) -> Result<Option<Progress>> {
+        // A successful apply can lose its reply and be retried after the
+        // servers restart. Only an unfinished command needs permission to write.
+        if self.completed {
+            return Ok(None);
+        }
         ensure!(
             confirmed,
             "confirm every writer is stopped with --confirm-stopped-writers"
@@ -140,7 +152,11 @@ impl VisibilityUpgradePlan {
             self.unresolved_count,
             serde_json::to_string(&self.unresolved)?
         );
-        Ok(())
+        Ok(Some(Progress {
+            digest: digest.to_owned(),
+            inventory: self.inventory.clone(),
+            after: None,
+        }))
     }
 }
 
@@ -188,12 +204,39 @@ async fn marker(conn: &mut PgConnection, name: &str, lock: bool) -> Result<Marke
 
 type Registry = BTreeMap<String, AttrDescriptor>;
 
+#[derive(Default)]
+struct NamespaceRegistry {
+    has_text: bool,
+    cached: Option<Registry>,
+}
+
 #[derive(Debug)]
 struct Published {
     id: String,
     run_id: Uuid,
     deleted: bool,
     version: Version,
+}
+
+async fn guard_publication(conn: &mut PgConnection, run: &CurrentRun) -> Result<()> {
+    // The batch writes only derived rows. Include the publication
+    // in DSQL's OCC check so a concurrent advance invalidates it.
+    let (epoch, seq, lifecycle): (i64, i64, i16) = sqlx::query_as(
+        "SELECT authority_epoch, source_transition_seq, lifecycle_state
+         FROM execution_visibility_current
+         WHERE namespace_id=$1 AND archetype_id=$2 AND run_key=$3 FOR UPDATE",
+    )
+    .bind(run.namespace_id)
+    .bind(run.archetype_id)
+    .bind(run.run_key)
+    .fetch_one(conn)
+    .await?;
+    ensure!(
+        VisibilityLifecycleState::try_from(lifecycle)? != VisibilityLifecycleState::Deleted
+            && (Version { epoch, seq }) == run.version,
+        "published version changed"
+    );
+    Ok(())
 }
 
 async fn published(conn: &mut PgConnection, run: &CurrentRun) -> Result<Published> {
@@ -222,7 +265,7 @@ fn check_image(run: &CurrentRun, row: &Published, image: &ProjectionRecord) -> R
         image.run_key.0 == run.run_key
             && ctx.namespace_id.0 == run.namespace_id
             && i64::from(ctx.archetype_id.0) == run.archetype_id
-            && ctx.authority_epoch == run.version.epoch
+            && (run.archetype_id != 0 || ctx.authority_epoch == run.version.epoch)
             && ctx.business_id == row.id
             && ctx.workflow_id.0 == row.id
             && ctx.run_id.0 == row.run_id,
@@ -242,12 +285,42 @@ struct Work {
 
 #[derive(Default, Serialize)]
 struct Stored {
-    internal: BTreeSet<i64>,
+    internal: BTreeMap<(i64, String), Option<String>>,
     originals: BTreeMap<i64, Vec<u8>>,
     ordered: BTreeMap<i64, Option<String>>,
 }
 
 impl Stored {
+    fn include_cells(&mut self, cells: Vec<(i64, String, Option<String>)>) {
+        for (id, discriminator, token) in cells {
+            // Model the copy's ON CONFLICT DO NOTHING on partially copied runs.
+            if discriminator == text::ORDERED {
+                self.ordered.entry(id).or_insert(token);
+            } else {
+                self.internal.entry((id, discriminator)).or_insert(token);
+            }
+        }
+    }
+
+    fn verify_internal(&self, image: &ImageAttributes, staging: bool) -> Result<()> {
+        let mut remaining = self.internal.len();
+        for cell in &image.cells {
+            if cell.attr_type != 6 || cell.cell.discriminator == text::ORDERED {
+                continue;
+            }
+            let key = (cell.attr_id, cell.cell.discriminator.clone());
+            match self.internal.get(&key) {
+                Some(token) if *token == cell.cell.text_token => remaining -= 1,
+                // An interrupted restoration stages tokens before the original.
+                // A newer publication can also have a partially staged image.
+                None if staging || !self.originals.contains_key(&cell.attr_id) => {}
+                _ => anyhow::bail!("internal_text_mismatch"),
+            }
+        }
+        ensure!(remaining == 0, "unexpected_text_token");
+        Ok(())
+    }
+
     fn decoded(&self) -> Result<BTreeMap<i64, SearchAttrValue>> {
         self.originals
             .iter()
@@ -314,24 +387,24 @@ fn resolve(
 
 fn exact(registry: &Registry, attrs: &SearchAttributes, stored: &Stored) -> Result<Work> {
     let mut present = stored.decoded()?;
-    let mut missing = Vec::new();
-    let mut internal = stored.internal.clone();
-    for (attr, value) in resolve(registry, attrs, false)? {
+    let values = resolve(registry, attrs, false)?;
+    let mut repair = ImageAttributes::build(&values, false)?;
+    stored.verify_internal(&repair, false)?;
+    for (attr, value) in values {
         let id = i64::try_from(attr.attr_id.0)?;
-        internal.remove(&id);
-        match present.remove(&id) {
-            Some(old) => ensure!(old == value, "original_mismatch"),
-            None => missing.push((attr, value)),
+        if let Some(old) = present.remove(&id) {
+            ensure!(old == value, "original_mismatch");
         }
     }
-    // A token without a corresponding source would make a cleared field
-    // look present. Never erase or endorse an unexplained published cell.
-    ensure!(
-        present.is_empty() && internal.is_empty(),
-        "unexpected_text_attribute"
-    );
+    ensure!(present.is_empty(), "unexpected_text_attribute");
+    repair
+        .values
+        .retain(|v| !stored.originals.contains_key(&v.attr_id));
+    repair
+        .cells
+        .retain(|c| !stored.originals.contains_key(&c.attr_id));
     let mut work = Work {
-        repair: ImageAttributes::build(&missing, false)?,
+        repair,
         ..Default::default()
     };
     stored.rebuild(&mut work)?;
@@ -397,6 +470,33 @@ fn choose_workflow(
     );
     entry.case = "publish_deletion";
     Ok(deletion)
+}
+
+fn choose_activity(
+    run: &CurrentRun,
+    row: &Published,
+    image: Option<ProjectionRecord>,
+    entry: &mut Entry,
+) -> Result<ProjectionRecord> {
+    entry.case = "missing_activity";
+    let image = image.context("missing activity root")?;
+    let version = image_version(&image)?;
+    entry.source = Some(version);
+    entry.case = "identity_mismatch";
+    check_image(run, row, &image)?;
+    entry.case = "activity_version_mismatch";
+    // The sink orders the epoch first. A new authority can start at a
+    // lower transition count without being behind the published image.
+    ensure!(
+        version >= entry.published,
+        "activity root behind visibility"
+    );
+    entry.case = if version == entry.published {
+        "exact_activity"
+    } else {
+        "publish_activity"
+    };
+    Ok(image)
 }
 
 fn image_version(record: &ProjectionRecord) -> Result<(i64, i64)> {
@@ -470,13 +570,73 @@ impl DsqlVisibilityStore {
         .await
     }
 
-    async fn registry(&self, ns: Uuid) -> Result<Registry> {
+    async fn registry(
+        &self,
+        ns: Uuid,
+        mut inventory: Option<&mut String>,
+    ) -> Result<NamespaceRegistry> {
+        // Registrations can outnumber the attributes allowed on one run.
+        // Cache at most one copy page of names. Hash every page in index order
+        // and resolve only the image's own names for larger namespaces.
+        let mut registry = NamespaceRegistry::default();
+        let mut after: Option<String> = None;
+        loop {
+            let mut permit = self.director.acquire(DbClass::Projection).await?;
+            let page = sqlx::query(
+                "SELECT attr_name, attr_id, attr_type FROM sa_registry
+                 WHERE namespace_id=$1 AND ($2::text IS NULL OR attr_name > $2)
+                 ORDER BY attr_name LIMIT $3",
+            )
+            .bind(ns)
+            .bind(after.as_deref())
+            .bind(i64::try_from(COPY_RUN_PAGE)?)
+            .fetch_all(permit.connection()?)
+            .await?;
+            let done = page.len() < COPY_RUN_PAGE;
+            let mut cache = (after.is_none() && done).then(Registry::new);
+            for row in page {
+                let name: String = row.try_get("attr_name")?;
+                let attr = row_to_attr_descriptor(row)?;
+                registry.has_text |= attr.attr_type == SearchAttrType::Text;
+                if let Some(hash) = inventory.as_deref_mut() {
+                    *hash = sha256_hex(&codec::encode(&(
+                        &*hash,
+                        &name,
+                        attr.attr_id.0,
+                        attr.attr_type.to_db_smallint(),
+                    ))?);
+                }
+                if let Some(cache) = &mut cache {
+                    cache.insert(name, attr);
+                } else {
+                    after = Some(name);
+                }
+            }
+            if done {
+                registry.cached = cache;
+                return Ok(registry);
+            }
+        }
+    }
+
+    async fn image_registry(&self, image: &ProjectionRecord) -> Result<Registry> {
+        let names: Vec<_> = image
+            .context
+            .search_attributes
+            .0
+            .keys()
+            .map(String::as_str)
+            .collect();
+        if names.is_empty() {
+            return Ok(Registry::new());
+        }
         let mut permit = self.director.acquire(DbClass::Projection).await?;
         sqlx::query(
             "SELECT attr_name, attr_id, attr_type FROM sa_registry
-             WHERE namespace_id=$1 ORDER BY attr_name",
+             WHERE namespace_id=$1 AND attr_name = ANY($2::text[])",
         )
-        .bind(ns)
+        .bind(image.context.namespace_id.0)
+        .bind(names)
         .fetch_all(permit.connection()?)
         .await?
         .into_iter()
@@ -511,6 +671,46 @@ impl DsqlVisibilityStore {
         choose_workflow(run, row, state, pending, entry)
     }
 
+    async fn publication_work(
+        &self,
+        registry: &Registry,
+        run: &CurrentRun,
+        image: ProjectionRecord,
+        stored: &mut Stored,
+    ) -> Result<Work> {
+        let values = resolve(registry, &image.context.search_attributes, true)?;
+        let built = ImageAttributes::build(&values, run.archetype_id != 0)?;
+        let mut target = run.clone();
+        let (epoch, seq) = image_version(&image)?;
+        target.version = Version { epoch, seq };
+        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let mut staged = read_text(permit.connection()?, &target).await?;
+        // A guarded publication can resume a partial image. Every staged
+        // cell must belong to the target because inserts ignore conflicts.
+        staged.verify_internal(&built, true)?;
+        stored.originals.clear();
+        for value in built.values.iter().filter(|v| v.attr_type == 6) {
+            stored
+                .originals
+                .insert(value.attr_id, value.value_data.clone());
+        }
+        ensure!(
+            staged
+                .originals
+                .iter()
+                .all(|(id, bytes)| stored.originals.get(id) == Some(bytes)),
+            "incompatible staged original"
+        );
+        staged.originals.clone_from(&stored.originals);
+        staged.rebuild(&mut Work::default())?;
+        Ok(Work {
+            reused: stored.originals.len() as u64,
+            publication_rows: 1 + (built.cells.len() + built.values.len()) as u64,
+            publish: Some(image),
+            ..Default::default()
+        })
+    }
+
     async fn inspect(
         &self,
         review: &Review<'_>,
@@ -541,6 +741,19 @@ impl DsqlVisibilityStore {
                 .fetch_all(&mut *conn)
                 .await?;
                 plan.copy.reads += 1;
+                if !row.deleted && counts.iter().any(|(_, kind, _)| *kind == 6) {
+                    stored.include_cells(
+                        sqlx::query_as(
+                            "SELECT attr_id, value_discriminator, text_token
+                         FROM execution_visibility_attr_index
+                         WHERE namespace_id=$1 AND run_key=$2 AND attr_type=6",
+                        )
+                        .bind(run.namespace_id)
+                        .bind(run.run_key)
+                        .fetch_all(&mut *conn)
+                        .await?,
+                    );
+                }
                 for (id, kind, n) in counts {
                     plan.legacy_cells += u64::try_from(n)?;
                     plan.legacy_values += 1;
@@ -572,79 +785,51 @@ impl DsqlVisibilityStore {
             plan.digest = sha256_hex(&codec::encode(&(&plan.digest, &stored))?);
             plan.repair.reads +=
                 (stored.originals.len() + stored.internal.len() + stored.ordered.len()) as u64;
-            if !review
-                .registry
-                .values()
-                .any(|attr| attr.attr_type == SearchAttrType::Text)
-            {
+            if !review.registry.has_text {
                 stored.rebuild(&mut work)?;
                 entry.case = "no_registered_text";
+            } else if run.archetype_id != 0
+                && run.archetype_id != i64::from(review.activities.activity_archetype())
+            {
+                // Extension registration and the component sentinel both
+                // start at v0.4.0. The stored originals cover every such
+                // archetype, even if its library is absent during maintenance.
+                stored.rebuild(&mut work)?;
+                entry.case = "rebuild_component";
             } else {
                 plan.repair.reads += 1;
-                if run.archetype_id == 0 {
+                let image = if run.archetype_id == 0 {
                     let image = self.inspect_workflow(review.repo, run, &row, entry).await?;
                     if entry.source.is_none_or(|(_, seq)| seq > run.version.seq) {
                         plan.repair.reads += 1;
                     }
-                    let case = entry.case;
-                    entry.case = "invalid_text_data";
-                    if i64::try_from(image.transition_seq.0)? == run.version.seq {
-                        work = exact(review.registry, &image.context.search_attributes, &stored)?;
-                    } else {
-                        // Validate every attribute the sink will resolve. A staged
-                        // cell at the target version may predate this upgrade.
-                        let values =
-                            resolve(review.registry, &image.context.search_attributes, true)?;
-                        let built = ImageAttributes::build(&values, false)?;
-                        let mut target = run.clone();
-                        target.version.seq = i64::try_from(image.transition_seq.0)?;
-                        let mut permit = self.director.acquire(DbClass::Projection).await?;
-                        let mut staged = read_text(permit.connection()?, &target).await?;
-                        // The normal sink can stage cells before originals. On
-                        // replay, validate that prefix against the complete
-                        // reviewed image, even if the original is still absent.
-                        for v in built.values.iter().filter(|v| v.attr_type == 6) {
-                            staged
-                                .originals
-                                .entry(v.attr_id)
-                                .or_insert_with(|| v.value_data.clone());
-                        }
-                        let text =
-                            exact(review.registry, &image.context.search_attributes, &staged)?;
-                        work.reused = text.reused + text.rebuild.cells.len() as u64;
-                        work.publication_rows = 1 + (built.cells.len() + built.values.len()) as u64;
-                        stored.originals.clear();
-                        for v in built.values.into_iter().filter(|v| v.attr_type == 6) {
-                            stored.originals.insert(v.attr_id, v.value_data);
-                        }
-                        work.publish = Some(image);
-                    }
-                    entry.case = case;
+                    image
                 } else {
                     entry.case = "identity_mismatch";
                     ensure!(run.run_key == row.run_id, "component UUID mismatch");
                     entry.case = "undecodable_activity";
                     let root = review
                         .activities
-                        .read_activity(
-                            NamespaceId(run.namespace_id),
-                            u32::try_from(run.archetype_id)?,
-                            &row.id,
-                            RunKey(run.run_key),
-                        )
+                        .read_activity(NamespaceId(run.namespace_id), &row.id, RunKey(run.run_key))
                         .await?;
-                    entry.case = "missing_activity";
-                    let (epoch, seq, attrs) = root.context("missing activity root")?;
-                    entry.source = Some((epoch, seq));
-                    entry.case = "activity_version_mismatch";
-                    ensure!(
-                        entry.source == Some(entry.published),
-                        "activity version differs"
-                    );
-                    entry.case = "invalid_text_data";
-                    work = exact(review.registry, &attrs, &stored)?;
-                    entry.case = "exact_activity";
-                }
+                    choose_activity(run, &row, root, entry)?
+                };
+                let case = entry.case;
+                entry.case = "invalid_text_data";
+                let selected;
+                let registry = if let Some(cached) = &review.registry.cached {
+                    cached
+                } else {
+                    selected = self.image_registry(&image).await?;
+                    &selected
+                };
+                work = if image_version(&image)? == entry.published {
+                    exact(registry, &image.context.search_attributes, &stored)?
+                } else {
+                    self.publication_work(registry, run, image, &mut stored)
+                        .await?
+                };
+                entry.case = case;
                 if !work.repair.values.is_empty() {
                     entry.case = if run.archetype_id == 0 {
                         "restore_workflow"
@@ -722,7 +907,7 @@ impl DsqlVisibilityStore {
         }
         let mut after = None;
         let mut namespace = None;
-        let mut registry = Registry::new();
+        let mut registry = NamespaceRegistry::default();
         loop {
             let page = self.page(after.as_ref()).await?;
             if page.is_empty() {
@@ -731,15 +916,9 @@ impl DsqlVisibilityStore {
             for run in page {
                 if namespace != Some(run.namespace_id) {
                     namespace = Some(run.namespace_id);
-                    registry = self.registry(run.namespace_id).await?;
-                    for (name, attr) in &registry {
-                        plan.inventory = sha256_hex(&codec::encode(&(
-                            &plan.inventory,
-                            name,
-                            attr.attr_id.0,
-                            attr.attr_type.to_db_smallint(),
-                        ))?);
-                    }
+                    registry = self
+                        .registry(run.namespace_id, Some(&mut plan.inventory))
+                        .await?;
                 }
                 plan.examined += 1;
                 let mut entry = Entry::new(&run);
@@ -804,7 +983,7 @@ impl Entry {
 struct Review<'a> {
     repo: &'a DsqlRunRepository,
     activities: &'a dyn ActivityTextSource,
-    registry: &'a Registry,
+    registry: &'a NamespaceRegistry,
     legacy: bool,
 }
 
@@ -820,12 +999,10 @@ async fn read_text(conn: &mut PgConnection, run: &CurrentRun) -> Result<Stored> 
     .bind(run.version.seq)
     .fetch_all(&mut *conn)
     .await?;
-    // DISTINCT keeps the transfer bounded by attribute count even for
-    // values with thousands of distinct internal tokens. Keep the flag so
-    // a NULL ordered cell cannot masquerade as a tokenless sentinel.
-    let cells = sqlx::query_as::<_, (i64, bool, Option<String>)>(
-        "SELECT DISTINCT attr_id, value_discriminator='~u1',
-                CASE WHEN value_discriminator='~u1' THEN text_token END
+    // Compare both the primary-key discriminator and the predicate's
+    // token, including the empty discriminator with a NULL token.
+    let cells = sqlx::query_as(
+        "SELECT attr_id, value_discriminator, text_token
          FROM execution_visibility_attr_cell
          WHERE namespace_id=$1 AND run_key=$2 AND authority_epoch=$3
            AND source_transition_seq=$4 AND attr_type=6",
@@ -840,13 +1017,7 @@ async fn read_text(conn: &mut PgConnection, run: &CurrentRun) -> Result<Stored> 
         originals: originals.into_iter().collect(),
         ..Default::default()
     };
-    for (id, ordered, token) in cells {
-        if ordered {
-            stored.ordered.insert(id, token);
-        } else {
-            stored.internal.insert(id);
-        }
-    }
+    stored.include_cells(cells);
     Ok(stored)
 }
 
@@ -866,14 +1037,8 @@ impl DsqlVisibilityStore {
             "confirm every writer is stopped with --confirm-stopped-writers"
         );
         let mut plan = self.plan_visibility_upgrade(repo, activities).await?;
-        plan.approve(digest, confirmed)?;
-        if plan.completed {
+        let Some(initial) = plan.approve(digest, confirmed)? else {
             return Ok(plan);
-        }
-        let initial = Progress {
-            digest: digest.to_owned(),
-            inventory: plan.inventory.clone(),
-            after: None,
         };
         // Retain approval before the legacy copy moves its independent cursor.
         // Its marker and byte layout belong exclusively to that copy.
@@ -939,7 +1104,7 @@ impl DsqlVisibilityStore {
         initial: &Progress,
     ) -> Result<()> {
         let mut namespace = None;
-        let mut registry = Registry::new();
+        let mut registry = NamespaceRegistry::default();
         loop {
             let current = self.read_marker(name).await?;
             if current.complete {
@@ -960,7 +1125,7 @@ impl DsqlVisibilityStore {
                 let mut entry = Entry::new(&run);
                 if name == REPAIR && namespace != Some(run.namespace_id) {
                     namespace = Some(run.namespace_id);
-                    registry = self.registry(run.namespace_id).await?;
+                    registry = self.registry(run.namespace_id, None).await?;
                 }
                 let review = Review {
                     repo,
@@ -1116,11 +1281,7 @@ impl DsqlVisibilityStore {
         retry_conflicts(None, || async {
             let mut permit = self.director.acquire(DbClass::Projection).await?;
             let mut tx = permit.begin().await?;
-            let row = published(&mut tx, run).await?;
-            ensure!(
-                !row.deleted && row.version == run.version,
-                "published version changed"
-            );
+            guard_publication(&mut tx, run).await?;
             insert_cells(
                 &mut tx,
                 NamespaceId(run.namespace_id),

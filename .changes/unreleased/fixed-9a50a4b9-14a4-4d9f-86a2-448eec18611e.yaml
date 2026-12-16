@@ -1,0 +1,5 @@
+kind: fixed
+body: List and Count return InvalidArgument for a raw or escaped NUL in a Text search instead of treating it as a word separator.
+time: 2026-12-16T16:53:15+00:00
+custom:
+    Slice: 9a50a4b9-14a4-4d9f-86a2-448eec18611e

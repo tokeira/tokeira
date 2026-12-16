@@ -4,17 +4,23 @@
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use std::path::Path;
-use tokeira_chasm::{Component, ExecutionKey, archetype_id_for_fqn};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+use tokeira_chasm::{Component, ExecutionKey, VisibilitySnapshot, archetype_id_for_fqn};
 use tokeira_chasm_activity::{ActivityExecution, rebuild_visibility_snapshot};
 use tokeira_config::{ConfigStorageKind, OutboundRecoveryCommand, StorageCommand, TokeiraConfig};
-use tokeira_projection::{ActivityTextSource, DsqlVisibilityStore, VisibilityUpgradePlan};
+use tokeira_projection::{
+    ActivityTextSource, ApplyOutcome, DsqlVisibilityStore, ProjectionSink, VisibilityUpgradePlan,
+};
+use tokeira_runtime::chasm::{ProjectionVisibilitySink, VisibilitySink};
 use tokeira_storage::{
-    ChasmNodeRepository,
+    ChasmNodeRepository, ProjectionRecord,
     dsql::{DsqlChasmNodeRepository, DsqlStore},
     outbound_upgrade::{OutboundRepair, apply_outbound_recovery, plan_outbound_recovery},
 };
-use tokeira_types::{NamespaceId, RunKey, SearchAttributes};
+use tokeira_types::{NamespaceId, RunKey};
 
 async fn read_repairs(path: Option<&Path>) -> Result<Vec<OutboundRepair>> {
     let Some(path) = path else {
@@ -133,19 +139,36 @@ pub async fn visibility_maintenance(
 
 struct Activities(DsqlChasmNodeRepository);
 
+// The repair scanner's record builder is private to the runtime. Ask its
+// public adapter to project into a single read-only preview so plan and apply
+// review the very same image, without publishing anything during plan.
+#[derive(Default)]
+struct Preview(OnceLock<ProjectionRecord>);
+
+#[async_trait]
+impl ProjectionSink for Preview {
+    async fn apply(&self, record: &ProjectionRecord, _: u32) -> Result<ApplyOutcome> {
+        ensure!(
+            self.0.set(record.clone()).is_ok(),
+            "multiple activity images"
+        );
+        Ok(ApplyOutcome::Advanced)
+    }
+}
+
 #[async_trait]
 impl ActivityTextSource for Activities {
+    fn activity_archetype(&self) -> u32 {
+        archetype_id_for_fqn(ActivityExecution::FQN)
+    }
+
     async fn read_activity(
         &self,
         namespace: NamespaceId,
-        archetype: u32,
         business: &str,
         run: RunKey,
-    ) -> Result<Option<(i64, i64, SearchAttributes)>> {
-        ensure!(
-            archetype == archetype_id_for_fqn(ActivityExecution::FQN),
-            "unknown component archetype"
-        );
+    ) -> Result<Option<ProjectionRecord>> {
+        let archetype = self.activity_archetype();
         let key = ExecutionKey::new(namespace.0.to_string(), business, run.0.to_string());
         let Some((_, root)) = self
             .0
@@ -161,13 +184,22 @@ impl ActivityTextSource for Activities {
             "activity root identity mismatch"
         );
         let data = root.data.context("activity root has no data")?;
-        let attrs = activity_attributes(&data, business)?;
+        let snapshot = activity_snapshot(&data, business)?;
         let version = root.metadata.versioned_transition;
-        Ok(Some((
-            version.namespace_failover_version,
-            version.transition_count,
-            attrs,
-        )))
+        ensure!(
+            version.transition_count >= 0,
+            "negative activity transition count"
+        );
+        let preview = Arc::new(Preview::default());
+        // Direct publications have no worker. One partition keeps the metric
+        // label deterministic without depending on a running deployment.
+        ProjectionVisibilitySink::new(preview.clone(), 1)
+            .record(&key, archetype, version, snapshot)
+            .await?;
+        let record = Arc::into_inner(preview)
+            .and_then(|p| p.0.into_inner())
+            .context("activity adapter produced no image")?;
+        Ok(Some(record))
     }
 }
 
@@ -175,7 +207,7 @@ impl ActivityTextSource for Activities {
 // envelope into an empty map. A cutover cannot use that as evidence of
 // absence. Inspect the two length-delimited fields of the already validated
 // ActivityState (tokeira-chasm-activity/src/state.rs, tags 5 and 22).
-fn activity_attributes(data: &[u8], business: &str) -> Result<SearchAttributes> {
+fn activity_snapshot(data: &[u8], business: &str) -> Result<VisibilitySnapshot> {
     let snapshot = rebuild_visibility_snapshot(data).context("undecodable activity root")?;
     let mut bytes = data;
     let mut id = None;
@@ -213,7 +245,7 @@ fn activity_attributes(data: &[u8], business: &str) -> Result<SearchAttributes> 
         attributes.is_none_or(<[u8]>::is_empty) || !snapshot.search_attributes.0.is_empty(),
         "nonempty activity attributes decoded as empty"
     );
-    Ok(snapshot.search_attributes)
+    Ok(snapshot)
 }
 
 fn varint(bytes: &mut &[u8]) -> Result<u64> {
@@ -236,7 +268,7 @@ mod tests {
     use prost::Message;
     use tokeira_chasm_activity::ActivityState;
     use tokeira_proto::conversions::common::search_attributes_from_domain;
-    use tokeira_types::SearchAttrValue;
+    use tokeira_types::{SearchAttrValue, SearchAttributes};
 
     #[test]
     fn activity_recovery_checks_identity_and_never_defaults_corruption_to_absence() {
@@ -249,17 +281,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            activity_attributes(&state.encode_to_vec(), "a").unwrap(),
+            activity_snapshot(&state.encode_to_vec(), "a")
+                .unwrap()
+                .search_attributes,
             attrs
         );
-        assert!(activity_attributes(&state.encode_to_vec(), "other").is_err());
+        assert!(activity_snapshot(&state.encode_to_vec(), "other").is_err());
         state.search_attributes = vec![255];
-        assert!(activity_attributes(&state.encode_to_vec(), "a").is_err());
-        assert!(activity_attributes(&[255], "a").is_err());
+        assert!(activity_snapshot(&state.encode_to_vec(), "a").is_err());
+        assert!(activity_snapshot(&[255], "a").is_err());
         state.search_attributes.clear();
         assert!(
-            activity_attributes(&state.encode_to_vec(), "a")
+            activity_snapshot(&state.encode_to_vec(), "a")
                 .unwrap()
+                .search_attributes
                 .0
                 .is_empty()
         );

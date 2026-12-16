@@ -106,6 +106,34 @@ it. PostgreSQL's `::tsquery` can fail on `!!!`, while SQLite accepts it
 `common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0`).
 A quote separates words. A wordless nonblank query has no matching phrase.
 
+**A Text literal cannot contain NUL.** Tokeira returns `InvalidArgument` at
+conversion so callers get the same explanation on either store. For example,
+`Notes = 'a\0b'` and the same request with a raw zero byte both return
+`invalid query: invalid expression: a Text search cannot contain NUL`.
+Two backslashes followed by a zero represent a literal backslash and digit.
+
+The parser decodes `\0` to the same byte as a raw NUL
+(`token.go:764-807` and `dependency/sqltypes/value.go:353-374` in
+`github.com/temporalio/sqlparser` v0.1.0). Temporal accepts the nonblank
+string and embeds that byte in quoted SQL
+(`common/persistence/visibility/store/query/converter.go:702-712 @ v1.32.0`,
+`common/persistence/visibility/store/sql/query_converter.go:25-34,216-225,265-277 @ v1.32.0`,
+`common/persistence/visibility/store/query/util.go:60-62,109-118 @ v1.32.0`).
+Neither SQL store can execute the complete expression.
+
+- SQLite places the literal inside the FTS expression
+  (`common/persistence/sql/sqlplugin/sqlite/query_converter.go:117-148,267-271 @ v1.32.0`).
+  The driver prepares a zero-terminated SQL string (`conn.go:627-628` in
+  `modernc.org/sqlite` v1.51.0). The string ends before the closing quote.
+- PostgreSQL receives the literal inline in the cast to `tsquery`
+  (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:105-124,135-139,183-209 @ v1.32.0`).
+  The pgx driver (`common/persistence/sql/sqlplugin/postgresql/driver/pgx.go:20-27 @ v1.32.0`)
+  appends a zero terminator to the SQL in Parse and Query messages
+  (`pgproto3/parse.go:57-73` and `pgproto3/query.go:33-37` in pgx v5.10.0).
+  PostgreSQL reads only through the first zero and checks the remaining
+  message layout (`PostgresMain`, `pq_getmsgstring` and `pq_getmsgend` in
+  PostgreSQL 14.20). The suffix cannot reach the parser as part of the literal.
+
 **Absence and KeywordList follow PostgreSQL.** Both Text comparisons leave
 a missing attribute unknown, including under negation. This preserves the
 same missing-field rule across types. SQLite's `rowid NOT IN` includes
@@ -529,7 +557,7 @@ rows where `p` is false, never those where it is unknown, and `!=`, `NOT IN`,
 
 ### Property 10: Text matches any consecutive phrase
 
-*For any* stored sequence and query alternatives, equality selects a present value
+*For any* stored sequence and accepted query alternatives, equality selects a present value
 exactly when at least one nonempty alternative occurs in order with no intervening
 words. Repeated words require repeated positions. Inequality negates the entire
 match for present values. Neither selects an absent field.

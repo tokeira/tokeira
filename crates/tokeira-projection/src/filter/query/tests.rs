@@ -108,6 +108,21 @@ fn user_predicate(expr: FilterExpr) -> FilterExpr {
 }
 
 #[tokio::test]
+async fn text_refuses_raw_and_escaped_nul_after_unquoting() {
+    for op in ["=", "!="] {
+        for literal in ["'a\0b'", r"'a\0b'", r#""\0""#, "'\0'"] {
+            assert_eq!(
+                refused(&format!("CustomTextField {op} {literal}")).await,
+                "invalid expression: a Text search cannot contain NUL"
+            );
+        }
+        workflow(&format!(r"CustomTextField {op} 'a\\0b'"))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn refusal_texts_match_the_v1_32_0_examples() {
     for (query, expected) in [
         (

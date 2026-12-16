@@ -358,15 +358,15 @@ impl<'a> Fixtures<'a> {
         Ok(s)
     }
 
-    async fn activity(&self) -> Result<u32> {
+    async fn activity(&self, business: &str, seq: i64) -> Result<RunKey> {
         let archetype = archetype_id_for_fqn(ActivityExecution::FQN);
         let run = RunKey(Uuid::new_v4());
-        let key = ExecutionKey::new(self.namespace.0.to_string(), "activity", run.0.to_string());
-        self.publish(run, "activity", run.0, archetype).await?;
+        let key = ExecutionKey::new(self.namespace.0.to_string(), business, run.0.to_string());
+        self.publish(run, business, run.0, archetype).await?;
         let attributes =
             SearchAttributes([("Notes".into(), SearchAttrValue::Text("東京".into()))].into());
         let data = ActivityState {
-            activity_id: "activity".into(),
+            activity_id: business.into(),
             search_attributes: search_attributes_from_domain(&attributes).encode_to_vec(),
             ..Default::default()
         }
@@ -376,7 +376,7 @@ impl<'a> Fixtures<'a> {
             metadata: NodeMetadata::new(
                 archetype,
                 Some(LifecycleState::Running),
-                VersionedTransition::new(0, 1),
+                VersionedTransition::new(0, seq),
             ),
         };
         self.store
@@ -390,6 +390,52 @@ impl<'a> Fixtures<'a> {
                 }],
             )
             .await?;
+        Ok(run)
+    }
+
+    async fn extension(&self) -> Result<u32> {
+        let archetype = archetype_id_for_fqn("example.Extension");
+        let mut insert = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO execution_visibility_current(namespace_id,archetype_id,run_key,business_id,run_id,authority_epoch,source_transition_seq,status_keyword,lifecycle_state,start_time,update_time) ",
+        );
+        insert.push_values(1..=101u128, |mut row, i| {
+            let id = Uuid::from_u128(i);
+            row.push_bind(self.namespace.0)
+                .push_bind(i64::from(archetype))
+                .push_bind(id)
+                .push_bind(id.to_string())
+                .push_bind(id)
+                .push("0")
+                .push("1")
+                .push("'Running'")
+                .push("0")
+                .push("now()")
+                .push("now()");
+        });
+        insert.build().execute(self.pool).await?;
+        let first = tokeira_engine::visibility_maintenance(self.store, None).await?;
+        let json = serde_json::to_value(&first)?;
+        assert_eq!(json["case_counts"]["rebuild_component"], 101);
+        let samples = json["cases"].as_array().context("missing plan samples")?;
+        assert_eq!(
+            samples
+                .iter()
+                .filter(|e| e["case"] == "rebuild_component")
+                .count(),
+            100
+        );
+        let last = Uuid::from_u128(101);
+        assert!(samples.iter().all(|e| e["run_key"] != last.to_string()));
+        sqlx::query("UPDATE execution_visibility_current SET source_transition_seq=2 WHERE namespace_id=$1 AND run_key=$2")
+            .bind(self.namespace.0).bind(last).execute(self.pool).await?;
+        let second = tokeira_engine::visibility_maintenance(self.store, None).await?;
+        assert_ne!(first.digest, second.digest);
+        assert_eq!(json["cases"], serde_json::to_value(&second)?["cases"]);
+        sqlx::query("DELETE FROM execution_visibility_current WHERE namespace_id=$1 AND archetype_id=$2 AND run_key<>$3")
+            .bind(self.namespace.0).bind(i64::from(archetype)).bind(last).execute(self.pool).await?;
+        sqlx::query("INSERT INTO execution_visibility_attr_index(namespace_id,run_key,attr_id,attr_type,value_discriminator,text_token,value_data) VALUES($1,$2,$3,6,'',NULL,$4)")
+            .bind(self.namespace.0).bind(last).bind(self.attr)
+            .bind(codec::encode(&SearchAttrValue::Text("東京".into()))?).execute(self.pool).await?;
         Ok(archetype)
     }
 
@@ -435,6 +481,33 @@ impl<'a> Fixtures<'a> {
             .seed(WORKFLOW_STATE_ENVELOPE_VERSION, 0, Some("東京"))
             .await?
             .run_key;
+        let old_root = self.activity("older", 1).await?;
+        sqlx::query(
+            "UPDATE execution_visibility_current SET source_transition_seq=2 WHERE run_key=$1",
+        )
+        .bind(old_root.0)
+        .execute(self.pool)
+        .await?;
+        let wrong_token = self
+            .seed(WORKFLOW_STATE_ENVELOPE_VERSION, 3, Some("hello"))
+            .await?
+            .run_key;
+        sqlx::query(
+            "UPDATE execution_visibility_attr_cell SET text_token='other' WHERE run_key=$1",
+        )
+        .bind(wrong_token.0)
+        .execute(self.pool)
+        .await?;
+        let wrong_legacy = self
+            .seed(PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION, 3, Some("hello"))
+            .await?
+            .run_key;
+        sqlx::query(
+            "UPDATE execution_visibility_attr_index SET text_token='other' WHERE run_key=$1",
+        )
+        .bind(wrong_legacy.0)
+        .execute(self.pool)
+        .await?;
         let missing = RunKey(Uuid::new_v4());
         self.publish(missing, "missing-root", missing.0, activity)
             .await?;
@@ -456,7 +529,29 @@ impl<'a> Fixtures<'a> {
             .bind(self.namespace.0).bind(broken.0).bind(self.attr).bind(vec![255u8]).execute(self.pool).await?;
         let review = tokeira_engine::visibility_maintenance(self.store, None).await?;
         let json = serde_json::to_value(&review)?;
-        let keys = [raw, older, wrong, broken, missing];
+        let keys = [
+            raw,
+            older,
+            wrong,
+            broken,
+            missing,
+            old_root,
+            wrong_token,
+            wrong_legacy,
+        ];
+        assert_eq!(json["case_counts"]["activity_version_mismatch"], 1);
+        for key in [wrong_token, wrong_legacy] {
+            assert!(
+                json["unresolved"]
+                    .as_array()
+                    .context("missing unresolved")?
+                    .iter()
+                    .any(|entry| entry["run_key"] == key.0.to_string()
+                        && entry["published"] == serde_json::json!([0, 1])
+                        && entry["source"] == entry["published"]
+                        && entry["case"] == "invalid_text_data")
+            );
+        }
         assert_eq!(json["unresolved_count"], keys.len(), "{json}");
         let refusal =
             tokeira_engine::visibility_maintenance(self.store, Some((&review.digest, true)))
@@ -470,6 +565,8 @@ impl<'a> Fixtures<'a> {
                 key.0
             );
             for sql in [
+                "DELETE FROM execution_visibility_attr_cell WHERE run_key=$1",
+                "DELETE FROM execution_visibility_attr_index WHERE run_key=$1",
                 "DELETE FROM execution_visibility_attr_value WHERE run_key=$1",
                 "DELETE FROM workflow_hot WHERE run_key=$1",
                 "DELETE FROM execution_visibility_current WHERE run_key=$1",
@@ -504,7 +601,9 @@ impl<'a> Fixtures<'a> {
         let ahead = self
             .seed(WORKFLOW_STATE_ENVELOPE_VERSION, 6, Some("東京"))
             .await?;
-        let activity = self.activity().await?;
+        let activity = archetype_id_for_fqn(ActivityExecution::FQN);
+        self.activity("activity", 1).await?;
+        let ahead_root = self.activity("ahead", 2).await?;
         let before_pending = tokeira_engine::visibility_maintenance(self.store, None).await?;
         self.verify_unresolved(activity).await?;
         for deleted in [true, false] {
@@ -531,17 +630,20 @@ impl<'a> Fixtures<'a> {
                 .bind(s.run_key.0).bind(codec::encode_projection_context(&image.context)?).bind(vec![0u8]).execute(self.pool).await?;
             self.pending.push(s.run_key.0);
         }
+        let extension = self.extension().await?;
         let review = tokeira_engine::visibility_maintenance(self.store, None).await?;
         let json = serde_json::to_value(&review)?;
         assert_eq!(json["unresolved_count"], 0, "{json}");
         assert_eq!(json["originals_missing"], 10);
-        assert_eq!(json["ordered_missing"], 3);
+        assert_eq!(json["ordered_missing"], 4);
         assert!(!json.to_string().contains("東京"));
         for case in [
             "publish_pending",
             "publish_state",
             "publish_deletion",
             "restore_activity",
+            "publish_activity",
+            "rebuild_component",
         ] {
             assert_eq!(json["case_counts"][case], 1);
         }
@@ -612,7 +714,36 @@ impl<'a> Fixtures<'a> {
             self.namespace,
             ArchetypeId(activity),
         );
-        assert_eq!(activities.count(Some("Notes = '東京'")).await?, 1);
+        assert_eq!(activities.count(Some("Notes = '東京'")).await?, 2);
+        let published: (i64, i64) = sqlx::query_as(
+            "SELECT authority_epoch,source_transition_seq FROM execution_visibility_current WHERE run_key=$1",
+        ).bind(ahead_root.0).fetch_one(self.pool).await?;
+        assert_eq!(published, (0, 2));
+        let components = ComponentVisibility::new(
+            self.visibility.clone(),
+            self.namespace,
+            ArchetypeId(extension),
+        );
+        assert_eq!(components.count(Some("Notes = '東京'")).await?, 1);
+
+        let shard = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO shard_lease(shard_id,owner,epoch,lease_expiry) VALUES($1,'test',1,$2)",
+        )
+        .bind(shard)
+        .bind(OffsetDateTime::now_utc() + Duration::hours(1))
+        .execute(self.pool)
+        .await?;
+        let completed =
+            tokeira_engine::visibility_maintenance(self.store, Some((&review.digest, true))).await;
+        sqlx::query("DELETE FROM shard_lease WHERE shard_id=$1")
+            .bind(shard)
+            .execute(self.pool)
+            .await?;
+        let json = serde_json::to_value(completed?)?;
+        assert_eq!(json["completed"], true);
+        assert_eq!(json["live_leases"], 1);
+        assert_eq!(json["examined"], 0);
         Ok(())
     }
 

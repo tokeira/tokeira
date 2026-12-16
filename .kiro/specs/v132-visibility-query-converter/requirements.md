@@ -672,8 +672,11 @@ in development and in production, including the error that tells me how to fix i
    - A nonblank literal with no words matches no value. For example, `Notes != '!!!'`
      selects every run with Notes, including an empty string. A double quote separates
      words, so `Notes = 'hello"world'` also searches for a phrase.
-   - THE converter SHALL answer nonblank Text literals without interpreting full-text
-     operators. The [design](design.md#sql-store-decisions) explains the SQL store choices.
+   - WHEN a Text literal contains NUL, THE converter SHALL return `InvalidArgument`
+     with `invalid query: invalid expression: a Text search cannot contain NUL`.
+     For example, `Notes != 'a\0b'` has the same result as a raw NUL between the letters.
+   - THE converter SHALL answer other nonblank Text literals without interpreting
+     full-text operators. The [design](design.md#sql-store-decisions) explains the SQL store choices.
 9. WHEN a run has a KeywordList value, THE stores SHALL test whole element
    membership for `=`, any overlap for `IN` and their complements for `!=` and
    `NOT IN` (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-81,212-246 @ v1.32.0`).

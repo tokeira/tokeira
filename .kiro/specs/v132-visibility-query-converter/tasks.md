@@ -291,6 +291,8 @@ has a required property-based test task. Corpus checkpoints run the named suites
       checks both SQL polarities. `text_literal_probes_match_in_memory_and_in_framed_patterns`
       covers control characters, quotes and wordless literals. The live List and
       Count cases include a late match in 70,000 alternatives.
+    - DONE. `text_refuses_raw_and_escaped_nul_after_unquoting` checks both
+      operators and a literal backslash. List and Count check both stores.
     - _Requirements: 4.6, 13.8–13.9_
   - [x] 3.4 Property test for Text comparisons.
     - DONE. `prop_text_matches_any_query_term` checks consecutive phrases,

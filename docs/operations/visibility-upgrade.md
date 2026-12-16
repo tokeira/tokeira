@@ -38,8 +38,9 @@ tokeirad storage visibility-upgrade --config file:maintenance.toml plan > visibi
 ```
 
 Read the JSON before applying. `examined` counts publication keys.
-`case_counts` and `cases` identify the action, run key and published,
-source and pending versions. Versions are pairs of authority epoch and
+`case_counts` gives each action's full count. `cases` shows up to 100 keys
+per action with published, source and pending versions. The digest covers
+every key, including those outside the sample. Versions are pairs of authority epoch and
 transition sequence. The report contains no attribute values or workflow
 payloads. Keep the report private because it identifies executions.
 
@@ -65,7 +66,8 @@ backup from the same database.
 | --- | --- |
 | A writer lease remains live | Stop the writer, wait for lease expiry and regenerate the plan. |
 | State is older than visibility, a source is missing, or identities differ | Restore consistent state and publication data. A live workflow without state needs a newer matching pending deletion to establish removal. |
-| A component has no root or its version differs | Verify the standalone activity root, execution identity, epoch and transition count at the published version. |
+| An activity root is missing or older than visibility | Verify the root, execution identity, authority epoch and transition count against the backup. |
+| Internal Text cells disagree with state | Check the original, distinct tokens and tokenless sentinel at the reported version. Restore consistent data from the backup. |
 | An envelope, attribute or pending image cannot be decoded or disagrees with stored data | Check the source release and restore verified records. A blank or missing value cannot substitute for corrupt data. |
 | The digest changed before apply | Check for active writers or other maintenance, then regenerate and review the plan. |
 | An interrupted upgrade reports a different target inventory | Keep writers stopped. Restore the reviewed database from the compatible backup and repeat preparation and review. |
@@ -87,11 +89,19 @@ compares registered Text with state. It restores missing values at the
 published version. For newer workflow state it publishes a matching pending
 image or builds a complete current image. A verified pending deletion can
 retire a row whose state is gone. A published deletion stays deleted.
+
+For a standalone activity, `restore_activity` restores missing values at
+the same version. `publish_activity` publishes the complete newer root and
+checks the result. For example, if visibility stops at (0, 7) but the root
+reaches (0, 8), apply publishes (0, 8) before advancing progress. For other
+components, `rebuild_component` uses the stored originals. The command
+does not need the extension library.
 The final step verifies or inserts one ordered cell per current Text value.
 
 After an interruption, keep writers stopped and repeat the **same apply
 command**. Completed work is durable. A repeated page reuses committed
-values and guarded publications. A completed apply is a no-op on repetition.
+values and guarded publications. If the upgrade already completed, repeating
+apply reports completion without writing, even after servers take leases.
 
 Check that apply reports `completed` as `true`. A subsequent plan also
 reports completion. Start the new servers only then. Keep earlier writers

@@ -81,13 +81,18 @@ load's used-versions seed (projection-passes criterion 2.4) SHALL read the value
 version.
 
 2.6 WHEN an operator runs `tokeirad storage visibility-upgrade plan`, THE command SHALL
-read the published versions, report counts, estimated reads and writes, run keys and versions,
-and a digest without writing data or exposing payloads. It SHALL count all unresolved runs
-and list up to 100. For example, a publication ahead of state blocks apply.
+read the published versions and report counts, estimated reads and writes and a digest
+without writing data or exposing payloads. It SHALL list up to 100 keys with versions
+per case and up to 100 unresolved keys overall, with full counts. Every key SHALL
+contribute to the digest. For example, a change to the 101st key changes the digest.
 
-WHEN the operator supplies the reviewed digest and confirms all writers are stopped, THE
+WHEN the upgrade is complete, THE command SHALL report completion without writing,
+even with live leases. WHEN work remains and the operator supplies the reviewed
+digest and confirms all writers are stopped, THE
 command SHALL refuse live leases, a changed digest or unresolved runs. Otherwise it SHALL
 copy the legacy index, recover missing Text values then build ordered words, in that order.
+For example, a newer activity root supplies a full publication. A root older than
+visibility or a stored token that disagrees with state blocks apply.
 Each step SHALL record its own durable cursor and completion, retry conflicts and resume
 on the same command. Transactions SHALL write at most 2,500 rows and batches of bound
 rows SHALL contain at most 128 rows per statement.

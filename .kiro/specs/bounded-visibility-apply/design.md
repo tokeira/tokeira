@@ -324,12 +324,18 @@ The [operations page](../../../docs/operations/visibility-upgrade.md) gives the 
 The normal DSQL connection director serves maintenance without starting a runtime,
 claiming a node or opening a listener.
 
-The read-only plan models the copy's first discriminator per attribute and includes
-published keys, versions, case counts, row estimates and up to 100 unresolved entries
-with the full count. Apply checks the digest, confirmation, writer leases and unresolved
-count before reserving progress. It saves the approval in the repair marker before
-the copy moves. The target inventory hashes the schema, registry, identities,
-target versions, deletion status and encoded Text values in key order. This stays
+The read-only plan counts every case and shows the first 100 keys and versions
+per case, plus the first 100 unresolved keys overall and the full unresolved
+count. It reports row estimates and hashes every key in order, including keys
+outside the samples. For example, changing the version of the 101st activity
+changes the digest without changing the sample. The plan reads publications and
+registry names in pages of 256. For a registry that fills a page, each image
+looks up only its own names.
+
+Apply checks the digest, confirmation, writer leases and unresolved count before
+reserving progress. It saves the approval in the repair marker before the copy
+moves. The target inventory hashes the schema, registry, identities, target
+versions, deletion status and encoded Text values incrementally. This stays
 stable as the command completes its own writes. A changed target blocks resumption.
 
 1. Copy the index as above.
@@ -337,8 +343,21 @@ stable as the command completes its own writes. A changed target blocks resumpti
    with registered Text against authoritative state. For example, if state and publication
    both have sequence seven and state contains `東京`, restore a missing original at
    seven with the writer's builder, including its sentinel and ordered cell.
-   For standalone activities require the root's identity, exact version and decodable
-   attributes. A component UUID never identifies a workflow for this purpose.
+   Compare the discriminator and token of every internal cell with the writer's
+   distinct words or tokenless sentinel. Model the copy by keeping versioned cells
+   on conflict and the first legacy discriminator's original when absent. A stored
+   original requires all its internal cells. A missing original or a publication
+   in progress can have a partial set. Every existing cell must agree.
+
+   For standalone activities verify identity and decode the root's attributes
+   strictly. At equal versions use the same comparison and restoration as for a
+   workflow. If the root is newer, publish its complete image through the repair
+   scanner's adapter. For example, a root at (0, 8) advances visibility at (0, 7).
+   Compare epoch first, then transition count. An older root blocks apply.
+   A component UUID never identifies a workflow for this purpose. Other registered
+   components preserve tokenless values with a sentinel in every supported layout.
+   Rebuild their ordered words from stored originals without loading the library.
+
    For newer workflow state prefer a matching pending image. Otherwise build the full
    projection at the state's sequence with its history statistics and seeded deployment
    accumulator. If the state is absent, only a newer matching pending deletion can
@@ -354,8 +373,11 @@ stable as the command completes its own writes. A changed target blocks resumpti
 Each of the last two steps records its own last complete key after a page of at most
 256 publications. Internal tokens precede the atomic original and ordered-cell pair.
 A crash before the checkpoint replays the page with insert-only writes and guarded
-publication, so no rollup repeats. The cursor update checks the prior progress row
-under `FOR UPDATE` and retries conflicts. A completed command has no writes.
+publication, so no rollup repeats. Each batch reads the publication under
+`FOR UPDATE` so a concurrent advance conflicts even when the batch writes only
+attribute rows. The cursor update checks the prior progress row under
+`FOR UPDATE` and retries conflicts. A repeated apply checks completion before
+writer leases can block it. It reports completion without writes even after restart.
 
 A normal engine start reads the final marker before ownership. Without it, fixed
 first-key probes distinguish an empty store from published, pending or unprojected

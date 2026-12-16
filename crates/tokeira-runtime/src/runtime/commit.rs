@@ -346,10 +346,12 @@ where
                         new_state.task_queue.clone(),
                         tokeira_types::WorkerTaskClass::Query,
                     );
+                    let priority_key = new_state.priority.as_ref().map_or(0, |p| p.priority_key);
                     let _query = self.runtime_shutdown.spawn_request(async move {
                         for query in unblocked {
                             broker
                                 .publish_query_task(crate::query::QueryTask {
+                                    priority_key,
                                     run_key,
                                     query_type: query.query_type,
                                     query_args: query.query_args,

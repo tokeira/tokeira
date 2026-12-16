@@ -741,11 +741,20 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         .await
     }
 
-    /// Return a poller-count delta after a successful workflow poll, if the
-    /// matching plane currently observes pressure on that physical queue.
+    /// The poller-scaling decision for a workflow poll on `queue` that
+    /// returned a task, or `None` for no decision.
+    ///
+    /// The first wait starts on entry to matching. Each retry gets its own
+    /// start time. Only recent identities on this physical queue affect the
+    /// decision budget (service/matching/matching_engine.go:3014-3019 and
+    /// service/matching/physical_task_queue_manager.go:892-910 @ v1.32.0).
     async fn workflow_poller_scaling_decision(
         &self,
         _queue: &tokeira_types::QueueKey,
+        _matched: &tokeira_runtime::PollMatch,
+        _poll_started: tokio::time::Instant,
+        _recent_pollers: usize,
+        _sticky: bool,
     ) -> Option<i32> {
         None
     }
@@ -872,11 +881,15 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// no-op for runtimes that do not support offer polling.
     async fn republish_activity_offer(&self, _offer: tokeira_runtime::ActivityTaskOffer) {}
 
-    /// Return a poller-count delta after a successful activity poll, if the
-    /// matching plane currently observes pressure on that physical queue.
+    /// The poller-scaling decision for an activity poll on `queue` that
+    /// returned a task, or `None` for no decision; the arguments are as for
+    /// [`Self::workflow_poller_scaling_decision`].
     async fn activity_poller_scaling_decision(
         &self,
         _queue: &tokeira_types::QueueKey,
+        _matched: &tokeira_runtime::PollMatch,
+        _poll_started: tokio::time::Instant,
+        _recent_pollers: usize,
     ) -> Option<i32> {
         None
     }
@@ -3143,14 +3156,29 @@ impl WorkflowService {
                     crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
                 let queue_key =
                     NexusQueueKey::from_version(namespace_id, task_queue, req.deployment.as_ref());
-                let task = self
-                    .nexus_broker
-                    .poll_versioned_for_worker(
+                let identity = WorkerIdentity(req.worker_identity.clone());
+                let poller = self.poller_registry.register_nexus(
+                    queue_key.clone(),
+                    identity.clone(),
+                    self.clock().now(),
+                );
+                let poll_started = tokio::time::Instant::now();
+                let (task, matched) = tokeira_runtime::scope_poll_match(
+                    None,
+                    self.nexus_broker.poll_versioned_for_worker(
                         queue_key.clone(),
-                        &WorkerIdentity(req.worker_identity.clone()),
+                        &identity,
                         poll_deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
+
+                let recent_pollers = poller.recent_count(self.clock().now());
+                if task.is_none() && self.nexus_broker.is_denied(&queue_key, &identity).await {
+                    poller.cancelled();
+                } else {
+                    poller.completed(self.clock().now());
+                }
 
                 match task {
                     Some(task) => {
@@ -3166,14 +3194,23 @@ impl WorkflowService {
                             )
                             .await?;
                         }
+                        let poller_scaling_decision = match matched {
+                            Some(matched) => {
+                                self.nexus_broker
+                                    .poller_scaling_decision(
+                                        &queue_key,
+                                        &matched,
+                                        poll_started,
+                                        recent_pollers,
+                                    )
+                                    .await
+                            }
+                            None => None,
+                        };
                         Ok(Some(crate::translate::nexus::PollNexusTaskQueueResponse {
                             task_token,
                             request: task.request,
-                            poller_scaling_decision: self
-                                .nexus_broker
-                                .has_runnable_backlog_versioned(&queue_key)
-                                .await
-                                .then_some(1),
+                            poller_scaling_decision,
                         }))
                     }
                     None => Ok(None),
@@ -5064,6 +5101,7 @@ impl WorkflowService {
         for query in self.buffered_queries.drain_satisfied(run_key, barrier) {
             self.broker
                 .publish_query_task(tokeira_runtime::QueryTask {
+                    priority_key: state.priority.as_ref().map_or(0, |p| p.priority_key),
                     run_key,
                     query_type: query.query_type,
                     query_args: query.query_args,
@@ -5641,16 +5679,18 @@ impl WorkflowService {
                 ) else {
                     return Ok(None);
                 };
-                let poller = self.poller_registry.register(
-                    queue_key_for_poll(
-                        namespace_id,
-                        &req.task_queue,
-                        TaskKind::Workflow,
-                        req.deployment.clone(),
-                        req.build_id.clone(),
-                    ),
+                let poller_queue = queue_key_for_poll(
+                    namespace_id,
+                    &req.task_queue,
+                    TaskKind::Workflow,
+                    req.deployment.clone(),
+                    req.build_id.clone(),
+                );
+                let poller = self.poller_registry.register_task(
+                    poller_queue,
                     WorkerIdentity(req.worker_identity.clone()),
                     self.clock().now(),
+                    req.is_sticky,
                 );
                 self.record_worker_poll(
                     namespace_id,
@@ -5695,6 +5735,9 @@ impl WorkflowService {
                 let rewait = || self.long_polls.task_poll_wait(caller_deadline, poll_cap());
                 let internal = to_internal::poll_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
+                // Include time spent waiting for matching, excluding the later
+                // start commit (service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0).
+                let poll_started = tokio::time::Instant::now();
                 if internal.queue.deployment.is_some() {
                     // A start can publish before this version's first poll has
                     // registered task-queue membership. Re-key that disposable
@@ -5706,8 +5749,9 @@ impl WorkflowService {
                         .absorb_unversioned_backlog(&internal.queue)
                         .await;
                 }
-                let activation = crate::grpc::workflow_dispatch::FORWARDED_POLL
-                    .scope(
+                let (activation, matched) = tokeira_runtime::scope_poll_match(
+                    None,
+                    crate::grpc::workflow_dispatch::FORWARDED_POLL.scope(
                         forwarding,
                         self.runtime.poll_workflow_activation_within(
                             internal.queue,
@@ -5718,13 +5762,31 @@ impl WorkflowService {
                             caller_deadline,
                             &rewait,
                         ),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 // Reaching this point distinguishes a matched task, long-poll
                 // timeout, or runtime error from tonic cancellation, which
                 // drops the handler future before this finalizer can run
-                // (`task_queue_partition_manager.go:617-621 @ v1.31.0`).
+                // (`service/matching/task_queue_partition_manager.go:853-857 @ v1.32.0`).
                 let activation = activation.map_err(EdgeError::from)?;
+                let scaling_decision = if activation.is_some()
+                    && let Some(matched) = matched
+                {
+                    let recent_pollers = poller.recent_count(self.clock().now());
+                    self.runtime
+                        .workflow_poller_scaling_decision(
+                            &scaling_queue,
+                            &matched,
+                            poll_started,
+                            recent_pollers,
+                            is_sticky,
+                        )
+                        .await
+                } else {
+                    None
+                };
+
                 if activation.is_none()
                     && self
                         .runtime
@@ -5735,14 +5797,6 @@ impl WorkflowService {
                 } else {
                     poller.completed(self.clock().now());
                 }
-                let scaling_decision = if activation.is_some() {
-                    self.runtime
-                        .workflow_poller_scaling_decision(&scaling_queue)
-                        .await
-                } else {
-                    None
-                };
-
                 match activation {
                     Some(WorkflowActivation::WorkflowTask(started)) => {
                         let mut response = from_internal::poll_response(
@@ -6966,11 +7020,10 @@ impl WorkflowService {
                 .await?;
             let mut pollers = BTreeMap::<String, Vec<_>>::new();
             if selection.report_pollers {
-                for poller in self.poller_registry.pollers(&physical, self.clock().now()) {
-                    let id = match (&poller.deployment, &poller.build_id) {
-                        (Some(deployment), Some(build)) => format!("{}:{}", deployment.0, build.0),
-                        _ => String::new(),
-                    };
+                for (id, poller) in self
+                    .poller_registry
+                    .pollers_by_version(&physical, self.clock().now())
+                {
                     pollers
                         .entry(id)
                         .or_default()
@@ -8184,14 +8237,15 @@ impl WorkflowService {
                 }) else {
                     return Ok(ActivityPollResult::Workflow(None));
                 };
+                let poller_queue = queue_key_for_poll(
+                    namespace_id,
+                    &req.task_queue,
+                    TaskKind::Activity,
+                    req.deployment.clone(),
+                    req.build_id.clone(),
+                );
                 let poller = self.poller_registry.register(
-                    queue_key_for_poll(
-                        namespace_id,
-                        &req.task_queue,
-                        TaskKind::Activity,
-                        req.deployment.clone(),
-                        req.build_id.clone(),
-                    ),
+                    poller_queue,
                     WorkerIdentity(req.worker_identity.clone()),
                     self.clock().now(),
                 );
@@ -8247,6 +8301,9 @@ impl WorkflowService {
                 };
                 let internal = to_internal::poll_activity_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
+                // A worker rate limit delays the match and counts toward the
+                // poll wait (service/matching/task_queue_partition_manager.go:846-851 @ v1.32.0).
+                let poll_started = tokio::time::Instant::now();
                 if internal.queue.deployment.is_some() {
                     self.runtime
                         .absorb_unversioned_backlog(&internal.queue)
@@ -8295,6 +8352,9 @@ impl WorkflowService {
                 }
                 // The runtime evaluates durable rules when the broker offer is about to become a
                 // Started transition. Poll admission deliberately carries no CRUD-gate decision.
+                // The poll runs in parts when standalone work wakes it; each
+                // part carries the last part's match on (`scope_poll_match`).
+                let mut matched = None;
                 let started = loop {
                     let mut wake_result = None;
                     let poll = async {
@@ -8332,12 +8392,15 @@ impl WorkflowService {
                                 .await
                         }
                     };
-                    let started = crate::grpc::activity_dispatch::FORWARDED_ACTIVITY_POLL
-                        .scope(
+                    let (started, part_matched) = tokeira_runtime::scope_poll_match(
+                        matched,
+                        crate::grpc::activity_dispatch::FORWARDED_ACTIVITY_POLL.scope(
                             forwarding.clone(),
                             tokeira_runtime::scope_activity_start_response(preflight.clone(), poll),
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
+                    matched = part_matched;
                     // The runtime observes the wake only with no offer held. A start
                     // that wins must be served even if standalone work arrived meanwhile.
                     if !matches!(started, Ok(None)) {
@@ -8366,19 +8429,26 @@ impl WorkflowService {
                     // Another poller or a stale dispatch can consume the wake. Keep
                     // this poll's current wait, admission, rate slot and permit.
                 };
-                // A normal empty result is the long-poll timeout path and must
-                // refresh, while client cancellation drops the future before
-                // this explicit completion (`task_queue_partition_manager.go:
-                // 617-621 @ v1.31.0`).
-                poller.completed(self.clock().now());
                 let started = started.map_err(EdgeError::from)?;
-                let scaling_decision = if started.is_some() {
+                let scaling_decision = if started.is_some()
+                    && let Some(matched) = matched
+                {
+                    let recent_pollers = poller.recent_count(self.clock().now());
                     self.runtime
-                        .activity_poller_scaling_decision(&scaling_queue)
+                        .activity_poller_scaling_decision(
+                            &scaling_queue,
+                            &matched,
+                            poll_started,
+                            recent_pollers,
+                        )
                         .await
                 } else {
                     None
                 };
+
+                // An ordinary timeout also refreshes history. Dropping the
+                // handler on cancellation skips it (service/matching/task_queue_partition_manager.go:853-857 @ v1.32.0).
+                poller.completed(self.clock().now());
 
                 match started {
                     Some(started) => {
@@ -11531,6 +11601,63 @@ pub(crate) use tests::{started_heartbeat_activity, started_workflow_activities};
 
 #[cfg(test)]
 mod tests {
+    // Rates join the backlog bands key by key; a key with rates and no backlog
+    // is still a band, and the task queue's stats sum both across bands.
+    #[test]
+    fn describe_stats_carry_rates_by_priority() {
+        let mut backlog = tokeira_runtime::PriorityBacklogStats::from([(
+            3,
+            tokeira_runtime::BrokerBacklogStats {
+                count: 4,
+                oldest_age: std::time::Duration::from_secs(2),
+                add_rate: 1.0,
+                dispatch_rate: 0.25,
+                ..Default::default()
+            },
+        )]);
+        tokeira_runtime::merge_priority_stats(
+            &mut backlog,
+            tokeira_runtime::PriorityBacklogStats::from([
+                (
+                    3,
+                    tokeira_runtime::BrokerBacklogStats {
+                        add_rate: 0.5,
+                        dispatch_rate: 0.25,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    1,
+                    tokeira_runtime::BrokerBacklogStats {
+                        add_rate: 2.0,
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        );
+        let total = crate::translate::TaskQueueStatsDto::from(
+            tokeira_runtime::aggregate_priority_stats(&backlog),
+        );
+        let bands = backlog
+            .into_iter()
+            .map(|(key, stats)| (key, crate::translate::TaskQueueStatsDto::from(stats)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(bands.keys().copied().collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(bands[&1].approximate_backlog_count, 0);
+        assert_eq!(bands[&1].tasks_add_rate, 2.0);
+        assert_eq!(bands[&3].approximate_backlog_count, 4);
+        assert_eq!(bands[&3].tasks_add_rate, 1.5);
+        assert_eq!(bands[&3].tasks_dispatch_rate, 0.5);
+
+        assert_eq!(total.approximate_backlog_count, 4);
+        assert_eq!(
+            total.approximate_backlog_age,
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(total.tasks_add_rate, 3.5);
+        assert_eq!(total.tasks_dispatch_rate, 0.5);
+    }
+
     #[test]
     fn describe_drops_a_scheduled_run_once_its_chain_has_closed() {
         use super::{ExecutionStatus, RunId, schedule_run_still_running};

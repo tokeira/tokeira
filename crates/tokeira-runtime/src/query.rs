@@ -21,6 +21,9 @@ use tokio::sync::oneshot;
 /// A transient read-only query task delivered to a worker.
 #[derive(Debug)]
 pub struct QueryTask {
+    /// Workflow priority at dispatch. Sticky retries retain this key for
+    /// matching statistics (service/history/api/queryworkflow/api.go:145,354-360,401-407 @ v1.32.0).
+    pub priority_key: i32,
     /// Durable storage key for the target run.
     pub run_key: RunKey,
     /// Query handler name.
@@ -53,6 +56,15 @@ pub struct QueryTask {
     /// Exact final server-authored delivery origin.
     pub origin: WorkerTaskOrigin,
 }
+
+/// The one-shot channel a query's result travels back to its caller on.
+///
+/// The runtime creates it, so the type names the runtime's tokio. A crate that
+/// stores or forwards it (the edge's pending-query store) spells it through this
+/// alias rather than through its own tokio, which may be a different crate: the
+/// edge's `shuttle` feature resolves its `tokio` to `shuttle-tokio`'s
+/// Shuttle-backed primitives while this channel stays real tokio.
+pub type QueryResponseSender = oneshot::Sender<QueryResult>;
 
 /// Result returned by a worker query handler.
 #[derive(Clone, Debug, PartialEq)]
@@ -551,6 +563,7 @@ mod tests {
                     let (tx, _rx) = oneshot::channel();
                     broker
                         .publish_query_task(QueryTask {
+                            priority_key: 0,
                             run_key,
                             query_type: format!("q{i}"),
                             query_args: Payloads::default(),

@@ -315,7 +315,7 @@ proptest! {
             let operation = async {
                 match boundary {
                     0 => broker.admit_activity_offer(crate::ActivityQueueOffer { task: admission.clone(), execution_home: ShardId(0), dispatch_at: OffsetDateTime::UNIX_EPOCH, expires_at: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5) }, Some(&old), OfferSource::Pushed, OffsetDateTime::UNIX_EPOCH, None).await == crate::ActivityOfferOutcome::Admitted,
-                    1 => matches!(broker.try_take(&selected).await.unwrap(), ActivityTakeOutcome::Ready(_)),
+                    1 => matches!(broker.try_take(&selected, Instant::now()).await.unwrap(), ActivityTakeOutcome::Ready(_)),
                     2 => broker.try_claim_activity_offer(&selected, ready.run_key, "activity").await.is_some(),
                     _ => broker.reserve_offers(&old, &selected, 1).await.remaining() == 1,
                 }

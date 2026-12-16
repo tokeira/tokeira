@@ -11,7 +11,7 @@ const WINDOW_SECONDS: u64 = 30;
 const BUCKETS: usize = (WINDOW_SECONDS / BUCKET_SECONDS) as usize + 1;
 
 /// A fixed-size counter for one event stream. All observations must use
-/// the same monotonic origin and arrive in time order.
+/// the same monotonic origin. A late observation cannot rewind the ring.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TaskEventWindow {
     start: Duration,
@@ -21,6 +21,9 @@ pub(crate) struct TaskEventWindow {
 }
 
 impl TaskEventWindow {
+    /// Smallest interval over which a full bucket can expire.
+    pub(crate) const BUCKET: Duration = Duration::from_secs(BUCKET_SECONDS);
+
     /// The first partial window measures only time since this instant.
     pub(crate) fn new(start: Duration) -> Self {
         Self {
@@ -32,7 +35,7 @@ impl TaskEventWindow {
     }
 
     fn advance(&mut self, now: Duration) {
-        let elapsed = (now - self.bucket_start).as_secs() / BUCKET_SECONDS;
+        let elapsed = now.saturating_sub(self.bucket_start).as_secs() / BUCKET_SECONDS;
         // After a long idle period every slot is stale. Preserve the bucket
         // boundary even when we skip whole revolutions of the ring.
         for _ in 0..elapsed.min(BUCKETS as u64) {
@@ -42,14 +45,15 @@ impl TaskEventWindow {
         self.bucket_start += Duration::from_secs(elapsed * BUCKET_SECONDS);
     }
 
-    /// Attribute all events to the bucket containing the supplied instant.
+    /// Late events stay in the current bucket so a sample taken before the
+    /// caller acquired the lock cannot expire newer events.
     pub(crate) fn inc(&mut self, now: Duration, n: u64) {
         self.advance(now);
         self.counts[self.current] += n;
     }
 
-    /// Cleanup must preserve fresh counts even before any time has elapsed.
-    pub(crate) fn has_events(mut self, now: Duration) -> bool {
+    #[cfg(test)]
+    fn has_events(mut self, now: Duration) -> bool {
         self.advance(now);
         self.counts.iter().any(|count| *count > 0)
     }
@@ -58,8 +62,9 @@ impl TaskEventWindow {
     /// sample all priority bands without mutating the ready queue.
     pub(crate) fn rate(mut self, now: Duration) -> f32 {
         self.advance(now);
-        let span =
-            (now - self.start).min(Duration::from_secs(WINDOW_SECONDS) + (now - self.bucket_start));
+        let span = now
+            .saturating_sub(self.start)
+            .min(Duration::from_secs(WINDOW_SECONDS) + now.saturating_sub(self.bucket_start));
         if span.is_zero() {
             return 0.0;
         }
@@ -72,6 +77,17 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn an_out_of_order_sample_does_not_rewind_the_window() {
+        let start = Duration::from_secs(10);
+        let mut window = TaskEventWindow::new(start);
+        window.inc(start + TaskEventWindow::BUCKET, 1);
+        window.inc(start, 1);
+        assert_eq!(window.rate(Duration::ZERO), 0.0);
+        assert_eq!(window.rate(start + Duration::from_secs(1)), 2.0);
+        assert_eq!(window.rate(start + TaskEventWindow::BUCKET), 0.4);
+    }
 
     // Feature: v132-batch-operations-and-workers, Property 9: window arithmetic
     // Each rate counts precisely the events in the current and six preceding buckets.

@@ -1,0 +1,5 @@
+kind: fixed
+body: A busy client no longer loses its connection to ENHANCE_YOUR_CALM after a few hundred unread small requests, because h2 0.4.21 sizes that budget by the connection window.
+time: 2026-12-14T16:55:15Z
+custom:
+    Slice: 909559bf-e313-45f5-9e16-3db596f49f01

@@ -168,6 +168,35 @@ where
 
 Returns `SweepResult` with counts of reconstructed items for observability.
 
+The sweep repairs and tracks the runs of one page of recovery candidates at
+once, and repairs the runs of one page of each home walk at once (Requirement
+11.7). The page is already read and held, so this holds nothing more. The
+repairs are polled inside the sweep's own task, not spawned: they borrow the
+sweep's state, and a sweep dropped on shutdown or on a lost acquisition drops
+them with it. Once one fails, no further run starts and the rest finish, so
+none is dropped part way through its transaction. Each repair is a one-run
+transaction whose fence read takes the lease row `FOR KEY SHARE`, so the
+repairs of one shard never conflict with one another. Their connections come
+through the `maintenance` class, which waits behind commits when the node's
+connections run short.
+
+A node without a placement controller recovers up to ten shards at once at
+boot (Requirement 11.8). Each shard's lease, writer barrier and sweep are its
+own. The bound keeps what a boot holds to ten pages of decoded runs and the
+repairs they start. When the node requires every shard and one fails, no
+further shard starts, the others finish, and every shard taken is released
+(Requirement 11.9).
+
+A node a placement controller directs to acquire several shards acquires and
+recovers up to ten of them at once too, through the same bound (Requirement
+11.10). It acquires a shard the directive names twice only once: a second
+acquisition of a shard still recovering would supersede the first and cancel
+it. When one acquisition fails, no further one starts, those going finish and
+keep the shards they recover, and the directive fails before relinquishing
+anything; the membership stream reconnects and the controller, whose
+placement is level-triggered, directs the shards still unowned again
+(Requirement 11.11).
+
 ### RunRepository Extensions
 
 New shard-filtered query methods added to the `RunRepository` trait (six methods total — see api.rs for the full set):

@@ -156,6 +156,7 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
                 suggest_continue_as_new_reasons: Vec::new(),
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
             HistoryEventKind::WorkflowTaskCompleted {
@@ -633,7 +634,7 @@ proptest! {
         old_on_even in any::<bool>(),
         boundary in 0u8..3,
     ) {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::runtime::Runtime::new().unwrap().block_on(crate::pin_case(|| async {
             for bundle in [false, true] {
                 let mut store = InMemoryStore::default();
                 let mut key = RunKey::new();
@@ -722,7 +723,7 @@ proptest! {
                 assert_eq!(lost.used_worker_deployment_versions, Some(Vec::new()));
                 assert_ne!(lost.used_worker_deployment_versions, ready.used_worker_deployment_versions);
             }
-        });
+        }));
     }
 }
 

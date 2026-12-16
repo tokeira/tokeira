@@ -530,10 +530,20 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::BadRequest(reason.clone());
         }
-        // Implied pinned overrides are structurally valid; availability is a
-        // state-dependent precondition resolved inside the serialized kernel
-        // transition (`updateworkflowoptions/api.go @ v1.31.0`). Preserve that
-        // distinction instead of collapsing the typed reject into INTERNAL.
+        // Membership and merge errors can arise on any lane attempt
+        // (service/history/api/updateworkflowoptions/api.go:55-91 @ v1.32.0).
+        if let Some(error) = value.downcast_ref::<tokeira_runtime::InvalidWorkflowOptions>() {
+            return Self::BadRequest(error.to_string());
+        }
+        if let Some(tokeira_runtime::KernelRejected(
+            reason @ tokeira_kernel::Reject::MissingPinnedVersion,
+        )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::BadRequest(reason.to_string());
+        }
+        if let Some(error) = value.downcast_ref::<tokeira_runtime::RegistryError>() {
+            return crate::grpc::runtime_adapter::registry_error_to_edge(error.clone());
+        }
         if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::InvalidVersioningOverride(reason),
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()

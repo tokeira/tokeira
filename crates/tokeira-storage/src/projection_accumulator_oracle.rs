@@ -170,10 +170,24 @@ fn projection_context(
             // without leaking server-managed values into history
             // (`service/history/workflow/mutable_state_impl.go:2870-2990,3767-3835 @ v1.31.0`).
             let (deployment, version, behavior) = match info.versioning_override.as_ref() {
-                Some(VersioningOverride::Pinned { version }) => (
+                Some(
+                    VersioningOverride::Pinned { version }
+                    | VersioningOverride::OneTime { target: version },
+                ) => (
                     Some(version.deployment_name.as_str()),
                     Some(version),
                     Some("Pinned"),
+                ),
+                // The behavior attribute uses the target or the deprecated behavior
+                // (unset for an unknown pin), independent of effective routing
+                // (service/history/workflow/mutable_state_impl.go:9665-9702 @ v1.32.0).
+                Some(VersioningOverride::PinnedUnrecognised { .. }) => (
+                    info.deployment_version
+                        .as_ref()
+                        .map(|version| version.deployment_name.as_str())
+                        .or(state.worker_deployment_name.as_deref()),
+                    info.deployment_version.as_ref(),
+                    None,
                 ),
                 Some(VersioningOverride::AutoUpgrade) => (
                     info.deployment_version

@@ -7,7 +7,10 @@
 //! used here because these blobs are internal to Tokeira storage, not part of
 //! the public Temporal wire contract.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{LazyLock, Mutex},
+};
 
 use anyhow::{Result, bail, ensure};
 use serde::{Serialize, de::DeserializeOwned};
@@ -72,14 +75,38 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     postcard::from_bytes(bytes).map_err(Into::into)
 }
 
-/// Serialize one versioned Worker Compute Controller record.
+/// Keep the original positional prefix intact for readers that ignore trailing bytes.
 pub fn encode_worker_compute_controller(record: &WorkerComputeControllerRecord) -> Result<Vec<u8>> {
-    encode(record)
+    let mut bytes = encode(record)?;
+    match record.format_version {
+        1 => ensure!(
+            record.provider_check.is_none(),
+            "controller format version 1 cannot store a provider check"
+        ),
+        2 => bytes.extend(encode(&record.provider_check)?),
+        version => bail!("unsupported worker compute controller format version {version}"),
+    }
+    Ok(bytes)
 }
 
-/// Deserialize one versioned Worker Compute Controller record.
+/// A missing suffix is valid after an older binary rewrites a version 2 record.
+/// A partial or extended suffix cannot safely be interpreted as an absent check.
 pub fn decode_worker_compute_controller(bytes: &[u8]) -> Result<WorkerComputeControllerRecord> {
-    decode(bytes)
+    let (version, _) = postcard::take_from_bytes::<u16>(bytes)?;
+    ensure!(
+        matches!(version, 1 | 2),
+        "unsupported worker compute controller format version {version}"
+    );
+    let (mut record, suffix) = postcard::take_from_bytes::<WorkerComputeControllerRecord>(bytes)?;
+    if version == 2 && !suffix.is_empty() {
+        let (check, rest) = postcard::take_from_bytes(suffix)?;
+        ensure!(
+            rest.is_empty(),
+            "trailing data after worker compute provider check"
+        );
+        record.provider_check = check;
+    }
+    Ok(record)
 }
 
 /// The `activity_dispatch.input_data` every row is written with: an empty payload
@@ -103,14 +130,87 @@ pub fn decode_priority(bytes: &[u8]) -> Result<Priority> {
     decode(bytes)
 }
 
-/// Serialize one Worker Deployment registry document.
+// Only an unreleased intermediate build requires an exact version 1
+// payload. A separate version lets it skip the suffix and keep listing
+// the namespace when a public token is present.
+const DEPLOYMENT_TOKEN_VERSION: u8 = 2;
+
+/// A separate public token always selects version 2. Without one, routes
+/// use version 1 and a record without routes keeps just the frozen prefix.
+/// Earlier readers reconstruct routing from the prefix for unknown versions.
 pub fn encode_worker_deployment(record: &StoredWorkerDeployment) -> Result<Vec<u8>> {
-    encode(record)
+    let routes = (!record.queue_routing.is_empty())
+        .then(|| crate::api::QueueRoutingTable::pack(record))
+        .transpose()?;
+    let bytes = match (record.public_conflict_token, routes) {
+        (Some(token), routes) => encode(&(record, DEPLOYMENT_TOKEN_VERSION, token, routes))?,
+        (None, Some(routes)) => encode(&(record, crate::api::QUEUE_ROUTING_VERSION, routes))?,
+        (None, None) => encode(record)?,
+    };
+    // Count the whole value, including the frozen prefix. Membership limits
+    // bound counts, but names and user metadata also consume this column.
+    ensure!(
+        bytes.len() <= crate::write_budget::DSQL_MAX_VALUE_BYTES,
+        "worker deployment {} needs {} bytes, exceeding the DSQL value limit of {} bytes. Reduce version metadata or split task queues across deployments.",
+        record.name.0,
+        bytes.len(),
+        crate::write_budget::DSQL_MAX_VALUE_BYTES
+    );
+    Ok(bytes)
 }
 
-/// Deserialize one Worker Deployment registry document.
+fn first_unknown_routing_version(record: &StoredWorkerDeployment) -> bool {
+    // A rollback can read this deployment on every namespace refresh.
+    // Keep one warning per deployment across all repository instances.
+    static WARNED: LazyLock<Mutex<BTreeSet<crate::DeploymentKey>>> = LazyLock::new(Mutex::default);
+    WARNED
+        .lock()
+        .expect("queue routing warning lock poisoned")
+        .insert(crate::DeploymentKey {
+            namespace_id: record.namespace_id,
+            deployment_name: record.name.clone(),
+        })
+}
+
+/// An unknown suffix has the same fallback as a missing one so a rollback
+/// can still list the namespace. Corruption in a known layout is an error.
 pub fn decode_worker_deployment(bytes: &[u8]) -> Result<StoredWorkerDeployment> {
-    decode(bytes)
+    let (mut record, tail) = postcard::take_from_bytes::<StoredWorkerDeployment>(bytes)?;
+    if let Some((&version, payload)) = tail.split_first() {
+        let invalid = || {
+            anyhow::anyhow!(
+                "invalid queue routing or conflict token for deployment {} in namespace {:?}",
+                record.name.0,
+                record.namespace_id
+            )
+        };
+        let routes = match version {
+            crate::api::QUEUE_ROUTING_VERSION => Some(
+                crate::codec::decode_exact::<crate::api::QueueRoutingTable>(payload)
+                    .ok_or_else(invalid)?,
+            ),
+            DEPLOYMENT_TOKEN_VERSION => {
+                let (token, routes) = crate::codec::decode_exact::<(
+                    crate::ConflictToken,
+                    Option<crate::api::QueueRoutingTable>,
+                )>(payload)
+                .ok_or_else(invalid)?;
+                record.public_conflict_token = Some(token);
+                routes
+            }
+            _ => {
+                if first_unknown_routing_version(&record) {
+                    tracing::warn!(?version, namespace = ?record.namespace_id, deployment = %record.name.0,
+                        "Ignoring unknown deployment suffix. Upgrade before writing this deployment to avoid replacing its routing data and conflict token.");
+                }
+                None
+            }
+        };
+        if let Some(table) = routes {
+            record.queue_routing = table.unpack(&record).ok_or_else(invalid)?;
+        }
+    }
+    Ok(record)
 }
 
 /// Serialize one complete task-queue policy record.
@@ -230,6 +330,30 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn unknown_routing_warning_is_once_per_deployment_in_each_namespace() {
+        let mut record = StoredWorkerDeployment {
+            namespace_id: NamespaceId::new(),
+            name: crate::DeploymentName("orders".into()),
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            routing_config: Default::default(),
+            queue_routing: Default::default(),
+            last_modifier_identity: String::new(),
+            manager_identity: None,
+            routing_config_update_state: Default::default(),
+            versions: Default::default(),
+            conflict_token: Default::default(),
+            public_conflict_token: None,
+            create_request_ids: Default::default(),
+        };
+        assert!(first_unknown_routing_version(&record));
+        assert!(!first_unknown_routing_version(&record));
+        record.name.0 = "shipping".into();
+        assert!(first_unknown_routing_version(&record));
+        record.namespace_id = NamespaceId::new();
+        assert!(first_unknown_routing_version(&record));
+    }
 
     #[test]
     fn dispatch_rows_write_an_empty_input_of_one_byte() {

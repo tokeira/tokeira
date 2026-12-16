@@ -5,7 +5,12 @@
 //! `common/searchattribute/validator.go @ v1.31.0`).
 
 use super::{namespace_call_authorization::AdmissionProbe, *};
+use bytes::Bytes;
+use http_body_util::Full;
 use proptest::prelude::*;
+use prost::Message as _;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokeira_edge::grpc::deadline::CallDeadlineLayer;
 use tokeira_proto::{
     common::{
         ActivityType, Payload, Payloads, ResetOptions, RetryPolicy, SearchAttributes,
@@ -15,12 +20,25 @@ use tokeira_proto::{
     history::{HistoryEvent, history_event::Attributes},
     public::temporal::api::{
         batch::v1 as proto_batch,
-        command::v1::{Command, ScheduleActivityTaskCommandAttributes, command},
+        command::v1::{
+            Command, ScheduleActivityTaskCommandAttributes,
+            StartChildWorkflowExecutionCommandAttributes, command,
+        },
         deployment::v1 as deployment,
-        workflow::v1::{PostResetOperation, WorkflowExecutionOptions, post_reset_operation},
+        errordetails::v1::ResourceExhaustedFailure,
+        workflow::v1::{
+            PostResetOperation, VersioningOverride as RouteOverride, WorkflowExecutionOptions,
+            post_reset_operation, versioning_override::Override as Route,
+        },
     },
     taskqueue::TaskQueue,
 };
+use tokeira_storage::{
+    BuildId, ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DrainageInfo,
+    StoredWorkerDeployment, VersionDrainageStatus, VersionTaskQueue, WorkerDeploymentVersionStatus,
+};
+use tokio::sync::Notify;
+use tower::{Layer, ServiceExt};
 use workflowservice::{
     execute_multi_operation_request::{
         Operation as MultiOperationItem, operation::Operation as MultiOperationLeg,
@@ -1301,7 +1319,7 @@ async fn a_multi_operation_makes_tokeiras_own_start_refusals_only_where_a_run_st
 /// service/history/api/updateworkflowoptions/api.go:35-90, 179-203
 /// @ v1.31.0).
 #[tokio::test]
-async fn update_workflow_execution_options_checks_in_v1_31_0_order() {
+async fn update_workflow_execution_options_checks_in_v1_32_0_order() {
     use tokeira_proto::public::temporal::api::workflow::v1 as workflow;
 
     const COMPLETED: &str = "workflow execution already completed";
@@ -1404,7 +1422,6 @@ async fn update_workflow_execution_options_checks_in_v1_31_0_order() {
         )
     );
 
-    // A path the merge does not use is accepted and changes nothing.
     let auto_upgrade = || workflow::WorkflowExecutionOptions {
         versioning_override: Some(workflow::VersioningOverride {
             r#override: Some(workflow::versioning_override::Override::AutoUpgrade(true)),
@@ -1416,13 +1433,49 @@ async fn update_workflow_execution_options_checks_in_v1_31_0_order() {
         "versioning_override.auto_upgrade",
         "versioning_override.pinned",
         "versioning_override.pinned_version",
-        "time_skipping_config",
     ] {
         assert_eq!(
             call("options", auto_upgrade(), &[path]).await,
-            Ok(Some(workflow::WorkflowExecutionOptions::default())),
+            invalid(
+                "error applying update_options: versioning_override doesn't support partial updates"
+            ),
             "{path}"
         );
+    }
+    for form in ["pinned", "one_time", "unknown_pin"] {
+        let options = workflow::WorkflowExecutionOptions {
+            versioning_override: Some(override_of(form)),
+            ..Default::default()
+        };
+        for paths in [half, &["versioning_override.pinned"], &["priority"]] {
+            assert_eq!(
+                call("options", options.clone(), paths).await,
+                Err((Code::FailedPrecondition, VERSION_NOT_IN_QUEUE.into()))
+            );
+        }
+    }
+    let implied = |behavior| workflow::WorkflowExecutionOptions {
+        versioning_override: Some(workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::Pinned(
+                workflow::versioning_override::PinnedOverride {
+                    behavior,
+                    version: None,
+                },
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for paths in [
+        &["priority"][..],
+        &["versioning_override.pinned"],
+        half,
+        &["versioning_override"],
+    ] {
+        for behavior in [1, 42] {
+            assert_eq!(call("options", implied(behavior), paths).await, Err((Code::FailedPrecondition,
+                "must specify a specific pinned override version because workflow with id options has behavior Unspecified and is not yet pinned to any version".into())));
+        }
     }
     // The path the merge uses changes the override.
     let changed = call("options", auto_upgrade(), &["versioning_override"])
@@ -1430,6 +1483,8 @@ async fn update_workflow_execution_options_checks_in_v1_31_0_order() {
         .unwrap()
         .unwrap();
     assert!(changed.versioning_override.is_some());
+    assert_eq!(call("options", implied(42), &["priority"]).await, Err((Code::FailedPrecondition,
+        "must specify a specific pinned override version because workflow with id options has behavior AutoUpgrade and is not yet pinned to any version".into())));
 
     // A closed workflow, ahead of the override and the merge, and for a mask
     // that names nothing.
@@ -2837,10 +2892,25 @@ fn override_of(
         workflow::v1::{VersioningOverride, versioning_override},
     };
     match form {
-        "pinned" => VersioningOverride {
+        "one_time" => VersioningOverride {
+            r#override: Some(versioning_override::Override::OneTime(
+                versioning_override::OneTimeOverride {
+                    target_deployment_version: Some(deployment::WorkerDeploymentVersion {
+                        deployment_name: "absent-deployment".into(),
+                        build_id: "build".into(),
+                    }),
+                },
+            )),
+            ..Default::default()
+        },
+        "pinned" | "unknown_pin" => VersioningOverride {
             r#override: Some(versioning_override::Override::Pinned(
                 versioning_override::PinnedOverride {
-                    behavior: versioning_override::PinnedOverrideBehavior::Pinned as i32,
+                    behavior: if form == "unknown_pin" {
+                        42
+                    } else {
+                        versioning_override::PinnedOverrideBehavior::Pinned as i32
+                    },
                     version: Some(deployment::WorkerDeploymentVersion {
                         deployment_name: "absent-deployment".into(),
                         build_id: "build".into(),
@@ -2867,6 +2937,1353 @@ fn override_of(
 }
 
 const VERSION_NOT_IN_QUEUE: &str = "Pinned version 'absent-deployment:build' is not present in task queue 'validation' of type 'Workflow'";
+
+struct DeploymentWrites {
+    store: Arc<InMemoryStore>,
+    fail_listing: AtomicBool,
+    fail_registration: AtomicBool,
+    writes: AtomicUsize,
+    draining: Notify,
+    stall: bool,
+}
+
+#[async_trait]
+impl WorkerDeploymentRepository for DeploymentWrites {
+    async fn load_deployment(&self, key: &DeploymentKey) -> Result<Option<StoredWorkerDeployment>> {
+        if self.fail_registration.load(Ordering::Relaxed) {
+            anyhow::bail!("deployment storage failed");
+        }
+        self.store.load_deployment(key).await
+    }
+
+    async fn put_deployment(
+        &self,
+        record: StoredWorkerDeployment,
+        expected: Option<ConflictToken>,
+    ) -> Result<DeploymentCasResult> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        let draining = record
+            .versions
+            .values()
+            .any(|v| v.status == WorkerDeploymentVersionStatus::Draining);
+        if draining && self.stall {
+            self.draining.notify_one();
+            return std::future::pending().await;
+        }
+        let result = self.store.put_deployment(record, expected).await?;
+        if draining && matches!(result, DeploymentCasResult::Applied { .. }) {
+            self.draining.notify_one();
+        }
+        Ok(result)
+    }
+
+    async fn delete_deployment(
+        &self,
+        key: &DeploymentKey,
+        expected: ConflictToken,
+    ) -> Result<DeploymentCasResult> {
+        self.store.delete_deployment(key, expected).await
+    }
+
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        self.store.count_deployments(namespace_id, limit).await
+    }
+
+    async fn list_deployments(
+        &self,
+        namespace_id: NamespaceId,
+        after: Option<&DeploymentName>,
+        limit: usize,
+    ) -> Result<Vec<StoredWorkerDeployment>> {
+        self.store
+            .list_deployments(namespace_id, after, limit)
+            .await
+    }
+
+    async fn list_all_for_namespace(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<StoredWorkerDeployment>> {
+        if self.fail_listing.load(Ordering::Relaxed) {
+            anyhow::bail!("routing listing failed");
+        }
+        self.store.list_all_for_namespace(namespace_id).await
+    }
+}
+
+async fn observe_deployment_writes(
+    store: Arc<InMemoryStore>,
+    stall: bool,
+) -> (WorkflowServiceGrpc, Arc<DeploymentWrites>) {
+    let writes = Arc::new(DeploymentWrites {
+        store: store.clone(),
+        fail_listing: AtomicBool::new(false),
+        fail_registration: AtomicBool::new(false),
+        writes: AtomicUsize::new(0),
+        draining: Notify::new(),
+        stall,
+    });
+    let service = build_service_with_repository(
+        store,
+        writes.clone(),
+        vec![ResolvedNamespace::default()],
+        Arc::new(EmptyVisibilityApi),
+        |runtime| runtime,
+    )
+    .await;
+    (WorkflowServiceGrpc::new(service), writes)
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_first_load_error_reaches_the_workflow_root_but_other_types_wait() {
+    let (grpc, writes) = observe_deployment_writes(Arc::new(InMemoryStore::default()), false).await;
+    writes.fail_listing.store(true, Ordering::Relaxed);
+    let service = CallDeadlineLayer.layer(grpc.into_service());
+    for (kind, name, enhanced, timeout, code, millis) in [
+        (
+            enums::TaskQueueType::Workflow,
+            QUEUE,
+            false,
+            Some("1500m"),
+            Code::Unavailable,
+            0,
+        ),
+        (
+            enums::TaskQueueType::Activity,
+            QUEUE,
+            true,
+            Some("1500m"),
+            Code::Unavailable,
+            0,
+        ),
+        (
+            enums::TaskQueueType::Workflow,
+            "/_sys/validation/1",
+            false,
+            Some("1500m"),
+            Code::DeadlineExceeded,
+            1500,
+        ),
+        (
+            enums::TaskQueueType::Activity,
+            QUEUE,
+            false,
+            Some("1500m"),
+            Code::DeadlineExceeded,
+            1500,
+        ),
+        (
+            enums::TaskQueueType::Nexus,
+            QUEUE,
+            false,
+            Some("1500m"),
+            Code::DeadlineExceeded,
+            1500,
+        ),
+        (
+            enums::TaskQueueType::Activity,
+            QUEUE,
+            false,
+            None,
+            Code::DeadlineExceeded,
+            60_000,
+        ),
+        (
+            enums::TaskQueueType::Nexus,
+            QUEUE,
+            false,
+            Some("120S"),
+            Code::DeadlineExceeded,
+            60_000,
+        ),
+    ] {
+        let describe = workflowservice::DescribeTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(TaskQueue {
+                name: name.into(),
+                ..Default::default()
+            }),
+            task_queue_type: kind as i32,
+            api_mode: if enhanced {
+                enums::DescribeTaskQueueMode::Enhanced as i32
+            } else {
+                0
+            },
+            versions: enhanced.then(Default::default),
+            ..Default::default()
+        };
+        let body = prost::Message::encode_to_vec(&describe);
+        let mut frame = vec![0];
+        frame.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&body);
+        let mut request = http::Request::post(
+            "/temporal.api.workflowservice.v1.WorkflowService/DescribeTaskQueue",
+        )
+        .header("content-type", "application/grpc");
+        if let Some(timeout) = timeout {
+            request = request.header("grpc-timeout", timeout);
+        }
+        let request = request
+            .body(tonic::body::Body::new(Full::new(Bytes::from(frame))))
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let response = service.clone().oneshot(request).await.unwrap();
+        let status = tonic::Status::from_header_map(response.headers()).unwrap();
+        assert_eq!(status.code(), code, "{kind:?}");
+        if code == Code::DeadlineExceeded {
+            assert_eq!(status.message(), "context deadline exceeded");
+        }
+        assert_eq!(start.elapsed(), std::time::Duration::from_millis(millis));
+    }
+}
+
+async fn deployment_queues() -> (WorkflowServiceGrpc, Arc<InMemoryStore>) {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    (grpc, writes.store.clone())
+}
+
+async fn full_deployment() -> (WorkflowServiceGrpc, Arc<InMemoryStore>, DeploymentKey) {
+    let (grpc, store) = deployment_queues().await;
+    let key = DeploymentKey {
+        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+        deployment_name: DeploymentName("d".into()),
+    };
+    let mut record = store.load_deployment(&key).await.unwrap().unwrap();
+    let expected = record.conflict_token;
+    let mut draining = record.versions.remove(&BuildId("b1".into())).unwrap();
+    draining.status = WorkerDeploymentVersionStatus::Draining;
+    draining.drainage_info = Some(DrainageInfo {
+        status: VersionDrainageStatus::Draining,
+        last_changed_time: record.create_time,
+        last_checked_time: record.create_time,
+    });
+    for i in 1..100 {
+        draining.build_id = BuildId(format!("draining-{i}"));
+        record
+            .versions
+            .insert(draining.build_id.clone(), draining.clone());
+    }
+    let current = record.versions.get_mut(&BuildId("b2".into())).unwrap();
+    current
+        .polled_task_queues
+        .extend((1..100).map(|i| VersionTaskQueue {
+            name: format!("queue-{i}"),
+            task_queue_type: DeploymentTaskQueueType::Workflow,
+        }));
+    assert!(matches!(
+        store.put_deployment(record, Some(expected)).await.unwrap(),
+        DeploymentCasResult::Applied { .. }
+    ));
+
+    (grpc, store, key)
+}
+
+fn deployment_poll(build: &str, queue: &str) -> Request<PollWorkflowTaskQueueRequest> {
+    worker_poll(PollWorkflowTaskQueueRequest {
+        namespace: "default".into(),
+        task_queue: Some(TaskQueue {
+            name: queue.into(),
+            ..Default::default()
+        }),
+        identity: build.into(),
+        deployment_options: Some(worker_deployment_options("d", build)),
+        ..Default::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_poll_reports_version_and_task_queue_limits() {
+    let (grpc, store, key) = full_deployment().await;
+    let mut record = store.load_deployment(&key).await.unwrap().unwrap();
+    for name in ["one", "two"] {
+        record.name = DeploymentName(name.into());
+        assert!(matches!(
+            store.put_deployment(record.clone(), None).await.unwrap(),
+            DeploymentCasResult::Applied { .. }
+        ));
+    }
+    for (build, queue, message) in [
+        (
+            "extra",
+            "extra",
+            "cannot add version d.extra since maximum number of versions (100) have been registered in the deployment",
+        ),
+        (
+            "b2",
+            "extra",
+            "cannot add task queue extra since maximum number of task queues (100) have been registered in deployment",
+        ),
+        (
+            "extra",
+            QUEUE,
+            "exceeding maximum number of Deployment Versions in this task queue (limit = 200)",
+        ),
+    ] {
+        let start = tokio::time::Instant::now();
+        let status = grpc
+            .poll_workflow_task_queue(deployment_poll(build, queue))
+            .await
+            .unwrap_err();
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), message);
+        assert_eq!(
+            status
+                .metadata()
+                .get("x-resource-exhausted-cause")
+                .expect("deployment limit cause"),
+            "WorkerDeploymentLimits"
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get("x-resource-exhausted-scope")
+                .expect("deployment limit scope"),
+            "Namespace"
+        );
+        let rpc = RpcStatus::decode(status.details()).unwrap();
+        assert_eq!(rpc.code, Code::ResourceExhausted as i32);
+        assert_eq!(rpc.message, message);
+        assert_eq!(rpc.details.len(), 1);
+        let detail = &rpc.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
+        );
+        let failure = ResourceExhaustedFailure::decode(detail.value.as_slice()).unwrap();
+        assert_eq!(
+            failure.cause(),
+            enums::ResourceExhaustedCause::WorkerDeploymentLimits
+        );
+        assert_eq!(failure.scope(), enums::ResourceExhaustedScope::Namespace);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_without_pollers_masks_version_capacity_as_internal() {
+    let (grpc, store, key) = full_deployment().await;
+    let before = store.load_deployment(&key).await.unwrap().unwrap();
+    let start = tokio::time::Instant::now();
+    let current = grpc
+        .set_worker_deployment_current_version(Request::new(
+            workflowservice::SetWorkerDeploymentCurrentVersionRequest {
+                namespace: "default".into(),
+                deployment_name: "d".into(),
+                build_id: "extra".into(),
+                allow_no_pollers: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    let ramping = grpc
+        .set_worker_deployment_ramping_version(Request::new(
+            workflowservice::SetWorkerDeploymentRampingVersionRequest {
+                namespace: "default".into(),
+                deployment_name: "d".into(),
+                build_id: "extra".into(),
+                percentage: 25.0,
+                allow_no_pollers: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    let message = b"cannot add version d.extra since maximum number of versions (100) have been registered in the deployment";
+    let expected = format!(
+        "something went wrong, please retry ({:08x})",
+        tokeira_runtime::fingerprint32(message)
+    );
+    for status in [current, ramping] {
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), expected);
+        assert!(status.details().is_empty());
+        assert!(!status.metadata().contains_key("x-resource-exhausted-cause"));
+    }
+    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(store.load_deployment(&key).await.unwrap().unwrap(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn eight_refused_root_polls_finish_four_at_a_time_and_a_waiter_can_time_out() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    writes.fail_registration.store(true, Ordering::Relaxed);
+    let mut short = deployment_poll("new", QUEUE);
+    short.set_timeout(std::time::Duration::from_secs(3));
+    let start = tokio::time::Instant::now();
+    let refused = |worker: &str, seconds| {
+        let mut request = deployment_poll("new", QUEUE);
+        request.get_mut().identity = worker.into();
+        let poll = grpc.poll_workflow_task_queue(request);
+        async move {
+            assert_eq!(poll.await.unwrap_err().code(), Code::Unavailable);
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(seconds));
+        }
+    };
+    tokio::join!(
+        biased;
+        refused("first", 5),
+        refused("second", 5),
+        refused("third", 5),
+        refused("fourth", 5),
+        async {
+            let error = grpc.poll_workflow_task_queue(short).await.unwrap_err();
+            assert_eq!(error.code(), Code::DeadlineExceeded);
+            assert_eq!(error.message(), "context deadline exceeded");
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
+        },
+        refused("fifth", 10),
+        refused("sixth", 10),
+        refused("seventh", 10),
+        refused("eighth", 10),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_poll_without_an_rpc_deadline_is_rejected_before_registration() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    let mut request = deployment_poll("new", QUEUE);
+    request.metadata_mut().remove("grpc-timeout");
+    let start = tokio::time::Instant::now();
+    let error = grpc.poll_workflow_task_queue(request).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "Context timeout is not set.");
+    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(writes.writes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_deadline_releases_the_queue_and_other_failures_are_unavailable() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    writes.fail_registration.store(true, Ordering::Relaxed);
+    let mut short = deployment_poll("new", QUEUE);
+    short.set_timeout(std::time::Duration::from_secs(3));
+    let start = tokio::time::Instant::now();
+    let (first, _, _, _, next) = tokio::join!(
+        biased;
+        async {
+            let error = grpc.poll_workflow_task_queue(short).await.unwrap_err();
+            assert_eq!(start.elapsed(), std::time::Duration::from_secs(3));
+            error
+        },
+        grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
+        grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
+        grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
+        grpc.poll_workflow_task_queue(deployment_poll("new", QUEUE)),
+    );
+    assert_eq!(first.code(), Code::DeadlineExceeded);
+    assert_eq!(first.message(), "context deadline exceeded");
+    let error = next.unwrap_err();
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(8));
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(
+        error.message(),
+        "task queue is not ready to process polls from this deployment version, try again shortly"
+    );
+    assert!(error.details().is_empty());
+}
+
+async fn deployment_queues_observed(stall: bool) -> (WorkflowServiceGrpc, Arc<DeploymentWrites>) {
+    let store = Arc::new(InMemoryStore::default());
+    let registry = tokeira_runtime::DeploymentRegistry::new(store.clone(), Default::default());
+    for build in ["b1", "b2"] {
+        for task_queue_type in [
+            tokeira_storage::DeploymentTaskQueueType::Workflow,
+            tokeira_storage::DeploymentTaskQueueType::Activity,
+        ] {
+            registry
+                .register_polled_deployment(tokeira_runtime::RegisterPolledDeployment {
+                    namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+                    deployment_name: tokeira_storage::DeploymentName("d".into()),
+                    build_id: tokeira_storage::BuildId(build.into()),
+                    task_queue: QUEUE.into(),
+                    task_queue_type,
+                    identity: build.into(),
+                })
+                .await
+                .unwrap();
+        }
+    }
+    registry
+        .set_current_version(tokeira_runtime::SetCurrent {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+            deployment_name: tokeira_storage::DeploymentName("d".into()),
+            build_id: Some(tokeira_storage::BuildId("b2".into())),
+            conflict_token: None,
+            identity: "operator".into(),
+            allow_no_pollers: true,
+            ignore_missing_task_queues: true,
+        })
+        .await
+        .unwrap();
+    observe_deployment_writes(store, stall).await
+}
+
+fn route_to(form: &str, build: &str) -> RouteOverride {
+    let mut route = override_of(form);
+    let version = Some(deployment_version("d", build));
+    match route.r#override.as_mut().unwrap() {
+        Route::Pinned(pin) => pin.version = version,
+        Route::OneTime(movement) => movement.target_deployment_version = version,
+        _ => panic!("expected a routing target"),
+    }
+    route
+}
+
+async fn update_route(grpc: &WorkflowServiceGrpc, route: RouteOverride) {
+    grpc.update_workflow_execution_options(Request::new(
+        workflowservice::UpdateWorkflowExecutionOptionsRequest {
+            namespace: "default".into(),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: "move".into(),
+                run_id: String::new(),
+            }),
+            workflow_execution_options: Some(WorkflowExecutionOptions {
+                versioning_override: Some(route),
+                ..Default::default()
+            }),
+            update_mask: Some(prost_types::FieldMask {
+                paths: vec!["versioning_override".into()],
+            }),
+            identity: "operator".into(),
+        },
+    ))
+    .await
+    .unwrap();
+}
+
+async fn deployment_status(
+    store: &InMemoryStore,
+    name: &str,
+    build: &str,
+) -> WorkerDeploymentVersionStatus {
+    store
+        .load_deployment(&DeploymentKey {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+            deployment_name: DeploymentName(name.into()),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .versions[&BuildId(build.into())]
+        .status
+}
+
+async fn child_test_history(grpc: &WorkflowServiceGrpc, id: &str) -> Vec<HistoryEvent> {
+    grpc.get_workflow_execution_history(Request::new(
+        workflowservice::GetWorkflowExecutionHistoryRequest {
+            namespace: "default".into(),
+            execution: Some(WorkflowExecution {
+                workflow_id: id.into(),
+                run_id: String::new(),
+            }),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap()
+    .into_inner()
+    .history
+    .unwrap()
+    .events
+}
+
+fn child_command(attrs: StartChildWorkflowExecutionCommandAttributes) -> Command {
+    Command {
+        command_type: enums::CommandType::StartChildWorkflowExecution as i32,
+        attributes: Some(command::Attributes::StartChildWorkflowExecutionCommandAttributes(attrs)),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn child_override_validation_follows_namespace_search_and_queue_checks() {
+    for fault in [
+        "namespace",
+        "search",
+        "nil-search",
+        "predefined",
+        "queue",
+        "override",
+    ] {
+        let grpc = grpc_with_registered_attributes().await;
+        grpc.start_workflow_execution(Request::new(start_request(fault)))
+            .await
+            .unwrap();
+        let task = grpc
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: queue(),
+                identity: "worker".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let before = child_test_history(&grpc, fault).await;
+        let mut attrs = StartChildWorkflowExecutionCommandAttributes {
+            workflow_id: "child".into(),
+            workflow_type: start_request("child").workflow_type,
+            versioning_override: Some(RouteOverride {
+                r#override: Some(Route::OneTime(Default::default())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match fault {
+            "namespace" => attrs.namespace = "missing".into(),
+            "search" => {
+                attrs.search_attributes =
+                    attributes(&[("Unregistered", typed(r#""a""#, "Keyword"))])
+            }
+            "nil-search" => attrs.search_attributes = attributes(&[("Unregistered", nil())]),
+            "predefined" => {
+                attrs.search_attributes = attributes(&[("BatcherUser", typed(r#""a""#, "Keyword"))])
+            }
+            "queue" => {
+                attrs.task_queue = Some(TaskQueue {
+                    name: "temporal-sys-per-ns-child".into(),
+                    ..Default::default()
+                })
+            }
+            _ => {}
+        }
+        let mut completion = RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: task.task_token,
+            identity: "worker".into(),
+            commands: vec![child_command(attrs)],
+            ..Default::default()
+        };
+        let status = grpc
+            .respond_workflow_task_completed(Request::new(completion.clone()))
+            .await
+            .unwrap_err();
+        let events = child_test_history(&grpc, fault).await;
+        if fault == "namespace" {
+            assert_eq!(status.code(), Code::NotFound);
+            assert_eq!(status.message(), "Namespace missing is not found.");
+            assert_eq!(events, before);
+            completion.commands.clear();
+            grpc.respond_workflow_task_completed(Request::new(completion))
+                .await
+                .unwrap();
+            continue;
+        }
+        let message = refused(status);
+        let failed = events
+            .iter()
+            .find_map(|event| match &event.attributes {
+                Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
+                _ => None,
+            })
+            .unwrap();
+        let cause = if matches!(fault, "search" | "nil-search") {
+            assert!(message.contains("Unregistered"), "{message}");
+            enums::WorkflowTaskFailedCause::BadSearchAttributes
+        } else {
+            if fault == "queue" {
+                assert!(
+                    message.contains("invalid TaskQueue on StartChildWorkflowExecutionCommand"),
+                    "{message}"
+                );
+            } else {
+                assert_eq!(
+                    message,
+                    "BadStartChildExecutionAttributes: must provide target deployment version if override is one-time."
+                );
+            }
+            enums::WorkflowTaskFailedCause::BadStartChildExecutionAttributes
+        };
+        assert_eq!(failed.cause, cause as i32);
+        assert_eq!(failed.failure.as_ref().unwrap().message, message);
+    }
+}
+
+// With a non-stalling in-memory store the single executor can park only
+// after runnable reactivations finish, including checks that write nothing.
+// notify_waiters leaves no permit from a park before the observed outcome.
+fn deployment_test_runtime() -> (tokio::runtime::Runtime, Arc<Notify>) {
+    let idle = Arc::new(Notify::new());
+    let on_park = idle.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_park(move || on_park.notify_waiters())
+        .build()
+        .unwrap();
+    (runtime, idle)
+}
+
+#[test]
+fn concurrent_pinned_starts_reactivate_a_drained_version_once() {
+    let (runtime, idle) = deployment_test_runtime();
+    runtime.block_on(async {
+        let (grpc, writes) = deployment_queues_observed(false).await;
+        let grpc = Arc::new(grpc);
+        tokeira_runtime::DeploymentRegistry::new(writes.store.clone(), Default::default())
+            .apply_version_drainage(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                DeploymentName("d".into()),
+                BuildId("b1".into()),
+                VersionDrainageStatus::Drained,
+            )
+            .await
+            .unwrap();
+        let mut starts = tokio::task::JoinSet::new();
+        for n in 0..32 {
+            let grpc = grpc.clone();
+            starts.spawn(async move {
+                let mut start = start_request(&format!("pin-{n}"));
+                start.versioning_override = Some(route_to("pinned", "b1"));
+                grpc.start_workflow_execution(Request::new(start))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .started
+            });
+        }
+        while let Some(started) = starts.join_next().await {
+            assert!(started.unwrap());
+        }
+        idle.notified().await;
+        // The service clock can cross a membership expiry during these starts.
+        // The registry burst test counts reads with a fixed clock. Only the
+        // single transition to draining is independent of admission timing.
+        assert_eq!(writes.writes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            deployment_status(&writes.store, "d", "b1").await,
+            WorkerDeploymentVersionStatus::Draining
+        );
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn child_started_record_does_not_wait_for_reactivation() {
+    let (grpc, writes) = deployment_queues_observed(true).await;
+    grpc.start_workflow_execution(Request::new(start_request("parent")))
+        .await
+        .unwrap();
+    let task = poll_workflow_on(&grpc, "b2", "parent").await;
+    let command = child_command(StartChildWorkflowExecutionCommandAttributes {
+        workflow_id: "child".into(),
+        workflow_type: start_request("child").workflow_type,
+        versioning_override: Some(route_to("one_time", "b1")),
+        ..Default::default()
+    });
+    let child_task = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        complete_on(&grpc, task.task_token, "b2", vec![command], false).await;
+        writes.draining.notified().await;
+        poll_workflow_on(&grpc, "b1", "first child").await
+    })
+    .await
+    .expect("the child's first task must be delivered while reactivation is stalled");
+    assert_eq!(child_task.workflow_execution.unwrap().workflow_id, "child");
+    assert!(
+        child_test_history(&grpc, "parent")
+            .await
+            .iter()
+            .any(|event| matches!(
+                event.attributes,
+                Some(Attributes::ChildWorkflowExecutionStartedEventAttributes(_))
+            ))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_operation_update_wait_is_independent_of_stalled_reactivation() {
+    let (grpc, writes) = deployment_queues_observed(true).await;
+    let mut start = start_request("multi-stalled");
+    start.versioning_override = Some(route_to("pinned", "b1"));
+    let call = multi_operation(
+        &grpc,
+        start,
+        update_request(
+            "multi-stalled",
+            enums::UpdateWorkflowExecutionLifecycleStage::Completed,
+        ),
+    );
+    let close = async {
+        writes.draining.notified().await;
+        terminate(&grpc, "multi-stalled").await;
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(call, close)
+    })
+    .await
+    .expect("the update observes termination while the registry is still blocked");
+    let statuses = multi_operation_statuses(&result.unwrap_err());
+    assert_eq!(statuses[0].0, Code::Ok as i32);
+    assert_ne!(statuses[1].0, Code::Ok as i32);
+}
+
+#[tokio::test(start_paused = true)]
+async fn priority_only_update_reactivates_merged_pin_but_noop_does_not() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    let mut start = start_request("priority-only");
+    start.versioning_override = Some(route_to("pinned", "b1"));
+    grpc.start_workflow_execution(Request::new(start))
+        .await
+        .unwrap();
+    writes.draining.notified().await;
+    let registry =
+        tokeira_runtime::DeploymentRegistry::new(writes.store.clone(), Default::default());
+    let update = workflowservice::UpdateWorkflowExecutionOptionsRequest {
+        namespace: "default".into(),
+        workflow_execution: Some(WorkflowExecution {
+            workflow_id: "priority-only".into(),
+            run_id: String::new(),
+        }),
+        workflow_execution_options: Some(WorkflowExecutionOptions {
+            priority: Some(Priority {
+                priority_key: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        update_mask: Some(prost_types::FieldMask {
+            paths: vec!["priority".into()],
+        }),
+        identity: "client".into(),
+    };
+    for changed in [true, false] {
+        registry
+            .apply_version_drainage(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                DeploymentName("d".into()),
+                BuildId("b1".into()),
+                VersionDrainageStatus::Drained,
+            )
+            .await
+            .unwrap();
+        let before = child_test_history(&grpc, "priority-only").await;
+        let result = grpc
+            .update_workflow_execution_options(Request::new(update.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .workflow_execution_options
+            .unwrap();
+        assert_eq!(result.versioning_override, Some(route_to("pinned", "b1")));
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                writes.draining.notified()
+            )
+            .await
+            .is_ok(),
+            changed
+        );
+        let after = child_test_history(&grpc, "priority-only").await;
+        assert_eq!(after.len(), before.len() + usize::from(changed));
+        assert_eq!(
+            deployment_status(&writes.store, "d", "b1").await,
+            if changed {
+                WorkerDeploymentVersionStatus::Draining
+            } else {
+                WorkerDeploymentVersionStatus::Drained
+            }
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+
+    // Feature: v132-worker-deployments, Property 7: child override outcome
+    // A command either fails the task or initiates exactly one start with the recorded choice.
+    #[test]
+    fn child_override_outcome(
+        form in prop::sample::select(vec!["absent", "pinned", "one_time", "unknown_pin", "auto", "deployment", "pinned_version", "missing_target", "missing_pin", "false_auto"]),
+        member in any::<bool>(),
+        cross_queue in any::<bool>(),
+    ) {
+        let (runtime, idle) = deployment_test_runtime();
+        runtime.block_on(check_child_override(form, member, cross_queue, &idle));
+    }
+}
+
+#[allow(deprecated)] // Check conversion of both deprecated pin representations on the wire.
+async fn check_child_override(form: &str, member: bool, cross_queue: bool, idle: &Notify) {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    let mut start = start_request("parent");
+    let inherited = route_to("pinned", "b2");
+    start.versioning_override = Some(inherited.clone());
+    grpc.start_workflow_execution(Request::new(start))
+        .await
+        .unwrap();
+    let task = poll_workflow_on(&grpc, "b2", "parent").await;
+    let wrong_queue = !member && cross_queue && !matches!(form, "absent" | "auto");
+    let build = if member || wrong_queue {
+        "b1"
+    } else {
+        "not-polled"
+    };
+    let mut expected_error = None;
+    let choice = match form {
+        "absent" => None,
+        "auto" | "false_auto" => {
+            if form == "false_auto" {
+                expected_error = Some("auto-upgrade override must be true");
+            }
+            Some(RouteOverride {
+                r#override: Some(Route::AutoUpgrade(form == "auto")),
+                ..Default::default()
+            })
+        }
+        "deployment" => Some(RouteOverride {
+            behavior: enums::VersioningBehavior::Pinned as i32,
+            deployment: Some(deployment::Deployment {
+                series_name: "d".into(),
+                build_id: build.into(),
+            }),
+            ..Default::default()
+        }),
+        "pinned_version" => Some(RouteOverride {
+            behavior: enums::VersioningBehavior::Pinned as i32,
+            pinned_version: format!("d.{build}"),
+            ..Default::default()
+        }),
+        "missing_target" => {
+            expected_error =
+                Some("must provide target deployment version if override is one-time.");
+            Some(RouteOverride {
+                r#override: Some(Route::OneTime(Default::default())),
+                ..Default::default()
+            })
+        }
+        "missing_pin" => {
+            expected_error = Some("must provide version if override is pinned.");
+            Some(RouteOverride {
+                r#override: Some(Route::Pinned(Default::default())),
+                ..Default::default()
+            })
+        }
+        _ => Some(route_to(form, build)),
+    };
+    let expected = match form {
+        "deployment" | "pinned_version" => Some(route_to("pinned", build)),
+        _ => choice.clone(),
+    };
+    let command = child_command(StartChildWorkflowExecutionCommandAttributes {
+        workflow_id: "child".into(),
+        workflow_type: start_request("child").workflow_type,
+        task_queue: if wrong_queue {
+            Some(TaskQueue {
+                name: "other".into(),
+                ..Default::default()
+            })
+        } else {
+            queue()
+        },
+        versioning_override: choice,
+        ..Default::default()
+    });
+    let response = grpc
+        .respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: task.task_token,
+            identity: "b2".into(),
+            versioning_behavior: enums::VersioningBehavior::Pinned as i32,
+            deployment_options: Some(worker_deployment_options("d", "b2")),
+            commands: vec![command],
+            ..Default::default()
+        }))
+        .await;
+    if let Some(text) = expected_error {
+        let message = format!("BadStartChildExecutionAttributes: {text}");
+        assert_eq!(refused(response.unwrap_err()), message);
+        let events = child_test_history(&grpc, "parent").await;
+        assert!(!events.iter().any(|e| matches!(
+            e.attributes,
+            Some(Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(_))
+        )));
+        let failure = events
+            .iter()
+            .find_map(|event| match &event.attributes {
+                Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            failure.cause,
+            enums::WorkflowTaskFailedCause::BadStartChildExecutionAttributes as i32
+        );
+        assert_eq!(failure.failure.as_ref().unwrap().message, message);
+    } else {
+        response.unwrap();
+        // The parent schedules its next task on either outcome. Even if
+        // the child wins the poll, its first task requires parent confirmation.
+        poll_workflow_on(&grpc, "b2", "child outcome").await;
+        let events = child_test_history(&grpc, "parent").await;
+        let mut initiations = events.iter().filter_map(|event| match &event.attributes {
+            Some(Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(attrs)) => {
+                Some(attrs)
+            }
+            _ => None,
+        });
+        assert_eq!(initiations.next().unwrap().versioning_override, expected);
+        assert!(initiations.next().is_none());
+        let failed = !member && !matches!(form, "absent" | "auto");
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.attributes {
+                Some(Attributes::StartChildWorkflowExecutionFailedEventAttributes(attrs)) => {
+                    Some(Some(attrs.cause))
+                }
+                Some(Attributes::ChildWorkflowExecutionStartedEventAttributes(_)) => Some(None),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [failed.then_some(
+                enums::StartChildWorkflowExecutionFailedCause::InvalidVersioningOverride as i32
+            )]
+        );
+        if !failed {
+            let history = child_test_history(&grpc, "child").await;
+            let Some(Attributes::WorkflowExecutionStartedEventAttributes(started)) =
+                &history[0].attributes
+            else {
+                panic!("missing start")
+            };
+            assert_eq!(started.versioning_override, expected.or(Some(inherited)));
+            assert_eq!(
+                started.inherited_pinned_version,
+                (form == "absent").then(|| deployment_version("d", "b2"))
+            );
+            assert!(started.inherited_auto_upgrade_info.is_none());
+            assert!(started.inherited_build_id.is_empty());
+        }
+    }
+    let moved = member
+        && matches!(
+            form,
+            "pinned" | "one_time" | "deployment" | "pinned_version"
+        );
+    idle.notified().await;
+    assert_eq!(
+        deployment_status(&writes.store, "d", "b1").await,
+        if moved {
+            WorkerDeploymentVersionStatus::Draining
+        } else {
+            WorkerDeploymentVersionStatus::Inactive
+        }
+    );
+}
+
+// An explicit child choice excludes the parent's pin. A one-time target
+// clears on the first completion on that build, so the next task can move.
+// service/history/transfer_queue_active_task_executor.go:949-966 and
+// service/history/workflow/workflow_task_state_machine.go:1382-1390 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn explicit_child_overrides_take_precedence_and_a_one_time_target_clears() {
+    for one_time in [false, true] {
+        let service = build_service_with_deployments(
+            Arc::new(InMemoryStore::default()),
+            vec![ResolvedNamespace::default()],
+            Arc::new(EmptyVisibilityApi),
+            |runtime| runtime,
+        )
+        .await;
+        let grpc = WorkflowServiceGrpc::new(service);
+        for build in ["b1", "b2"] {
+            let mut request = deployment_poll(build, QUEUE);
+            request.set_timeout(std::time::Duration::from_secs(3));
+            let empty = grpc
+                .poll_workflow_task_queue(request)
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(empty.task_token.is_empty());
+        }
+        grpc.set_worker_deployment_current_version(Request::new(
+            workflowservice::SetWorkerDeploymentCurrentVersionRequest {
+                namespace: "default".into(),
+                deployment_name: "d".into(),
+                build_id: "b2".into(),
+                identity: "operator".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let (parent, first, choice) = if one_time {
+            ("b2", "b1", route_to("one_time", "b1"))
+        } else {
+            (
+                "b1",
+                "b2",
+                RouteOverride {
+                    r#override: Some(Route::AutoUpgrade(true)),
+                    ..Default::default()
+                },
+            )
+        };
+        let mut start = start_request("parent");
+        start.versioning_override = Some(route_to("pinned", parent));
+        grpc.start_workflow_execution(Request::new(start))
+            .await
+            .unwrap();
+        let task = poll_workflow_on(&grpc, parent, "parent").await;
+        let command = child_command(StartChildWorkflowExecutionCommandAttributes {
+            workflow_id: "child".into(),
+            workflow_type: start_request("child").workflow_type,
+            task_queue: queue(),
+            versioning_override: Some(choice.clone()),
+            ..Default::default()
+        });
+        grpc.respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: task.task_token,
+            identity: parent.into(),
+            versioning_behavior: enums::VersioningBehavior::Pinned as i32,
+            deployment_options: Some(worker_deployment_options("d", parent)),
+            commands: vec![command],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let confirmation = poll_workflow_on(&grpc, parent, "child started").await;
+        assert_eq!(
+            confirmation.workflow_execution.unwrap().workflow_id,
+            "parent"
+        );
+        let child = poll_workflow_on(&grpc, first, "first child").await;
+        let execution = child.workflow_execution.unwrap();
+        assert_eq!(execution.workflow_id, "child");
+        let history = child_test_history(&grpc, "child").await;
+        let Some(Attributes::WorkflowExecutionStartedEventAttributes(started)) =
+            &history[0].attributes
+        else {
+            panic!("missing child start")
+        };
+        assert_eq!(started.versioning_override.as_ref(), Some(&choice));
+        assert!(started.inherited_pinned_version.is_none());
+        complete_on(&grpc, child.task_token, first, vec![], true).await;
+        let next = poll_workflow_on(&grpc, "b2", "upgraded child").await;
+        assert_eq!(next.workflow_execution.unwrap(), execution);
+    }
+}
+
+#[tokio::test]
+async fn one_time_start_returns_to_current_for_tasks_and_continue_as_new() {
+    move_through_successor("one_time").await;
+}
+
+#[tokio::test]
+async fn same_version_move_releases_start_pin_for_tasks_and_continue_as_new() {
+    move_through_successor("pinned").await;
+}
+
+async fn move_through_successor(form: &str) {
+    let (grpc, _) = deployment_queues().await;
+    let mut start = start_request("move");
+    start.versioning_override = Some(route_to(form, "b1"));
+    let run = grpc
+        .start_workflow_execution(Request::new(start))
+        .await
+        .unwrap()
+        .into_inner();
+    if form == "pinned" {
+        update_route(&grpc, route_to("one_time", "b1")).await;
+    }
+    let first = poll_workflow_on(&grpc, "b1", "first").await;
+    let schedule = schedule_on_deployment_queue();
+    complete_on(&grpc, first.task_token, "b1", vec![schedule], true).await;
+    let second = poll_workflow_on(&grpc, "b2", "second").await;
+    assert_eq!(second.workflow_execution.unwrap().run_id, run.run_id);
+    complete_on(&grpc, second.task_token, "b2", vec![], false).await;
+    let activity = poll_current_activity(&grpc).await;
+    grpc.respond_activity_task_completed(Request::new(
+        workflowservice::RespondActivityTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: activity.task_token,
+            identity: "b2".into(),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let third = poll_workflow_on(&grpc, "b2", "third").await;
+    complete_on(
+        &grpc,
+        third.task_token,
+        "b2",
+        vec![Command {
+            command_type: enums::CommandType::ContinueAsNewWorkflowExecution as i32,
+            attributes: Some(
+                command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                    Default::default(),
+                ),
+            ),
+            ..Default::default()
+        }],
+        false,
+    )
+    .await;
+    let next = poll_workflow_on(&grpc, "b2", "successor")
+        .await
+        .workflow_execution
+        .unwrap();
+    assert_eq!(next.workflow_id, "move");
+    assert_ne!(next.run_id, run.run_id);
+}
+
+async fn poll_workflow_on(
+    grpc: &WorkflowServiceGrpc,
+    build: &str,
+    stage: &str,
+) -> workflowservice::PollWorkflowTaskQueueResponse {
+    let task = grpc
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: queue(),
+            identity: build.into(),
+            deployment_options: Some(worker_deployment_options("d", build)),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        !task.task_token.is_empty(),
+        "{stage} workflow task for {build}"
+    );
+    task
+}
+
+async fn complete_on(
+    grpc: &WorkflowServiceGrpc,
+    task_token: Vec<u8>,
+    build: &str,
+    commands: Vec<Command>,
+    force_create_new_workflow_task: bool,
+) {
+    grpc.respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
+        namespace: "default".into(),
+        task_token,
+        identity: build.into(),
+        versioning_behavior: enums::VersioningBehavior::AutoUpgrade as i32,
+        deployment_options: Some(worker_deployment_options("d", build)),
+        commands,
+        force_create_new_workflow_task,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+}
+
+fn schedule_on_deployment_queue() -> Command {
+    Command {
+        command_type: enums::CommandType::ScheduleActivityTask as i32,
+        attributes: Some(command::Attributes::ScheduleActivityTaskCommandAttributes(
+            ScheduleActivityTaskCommandAttributes {
+                activity_id: ACTIVITY.into(),
+                activity_type: Some(ActivityType {
+                    name: ACTIVITY.into(),
+                }),
+                task_queue: queue(),
+                start_to_close_timeout: Some(prost_types::Duration {
+                    seconds: 60,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+async fn poll_current_activity(
+    grpc: &WorkflowServiceGrpc,
+) -> workflowservice::PollActivityTaskQueueResponse {
+    let activity = grpc
+        .poll_activity_task_queue(worker_poll(workflowservice::PollActivityTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: queue(),
+            identity: "b2".into(),
+            deployment_options: Some(worker_deployment_options("d", "b2")),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(activity.activity_id, ACTIVITY);
+    activity
+}
+
+#[tokio::test]
+async fn pending_activity_follows_current_after_a_one_time_move() {
+    redirect_waiting_activity(true).await;
+}
+
+#[tokio::test]
+async fn pending_activity_follows_an_options_update() {
+    redirect_waiting_activity(false).await;
+}
+
+async fn redirect_waiting_activity(on_completion: bool) {
+    let (grpc, store) = deployment_queues().await;
+    let initial = if on_completion { "b2" } else { "b1" };
+    let mut start = start_request("move");
+    start.versioning_override = Some(route_to("pinned", initial));
+    grpc.start_workflow_execution(Request::new(start))
+        .await
+        .unwrap();
+    let key = store
+        .resolve_execution(&ExecutionRef {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+            workflow_id: WorkflowId("move".into()),
+            run_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let first = poll_workflow_on(&grpc, initial, "initial").await;
+    if on_completion {
+        update_route(&grpc, route_to("one_time", "b1")).await;
+    }
+    complete_on(
+        &grpc,
+        first.task_token,
+        initial,
+        vec![schedule_on_deployment_queue()],
+        false,
+    )
+    .await;
+    let LoadedRun::Existing(before) = store.load_run(key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert_eq!(before.effective_deployment().unwrap().build_id, "b1");
+    let waiting = &before.activities[ACTIVITY];
+    assert!(waiting.started_at.is_none());
+    if on_completion {
+        let moved = poll_workflow_on(&grpc, "b1", "move").await;
+        complete_on(&grpc, moved.task_token, "b1", vec![], true).await;
+    } else {
+        update_route(&grpc, route_to("pinned", "b2")).await;
+    }
+    let LoadedRun::Existing(after) = store.load_run(key).await.unwrap() else {
+        panic!("missing run")
+    };
+    let replacement = &after.activities[ACTIVITY];
+    assert_eq!(replacement.stamp, waiting.stamp + 1);
+    assert_eq!(replacement.schedule_event_id, waiting.schedule_event_id);
+    assert_eq!(replacement.attempt, waiting.attempt);
+    if on_completion {
+        // A poll on b2 before its workflow task completes would initiate
+        // a deployment transition and withhold the activity
+        // (service/history/api/recordactivitytaskstarted/api.go:198-219,232-247 @ v1.32.0).
+        let current = poll_workflow_on(&grpc, "b2", "current").await;
+        complete_on(&grpc, current.task_token, "b2", vec![], false).await;
+    }
+    let task = poll_current_activity(&grpc).await;
+    assert_eq!(
+        task.workflow_execution.unwrap().run_id,
+        after.run_id.0.to_string()
+    );
+}
 
 /// A pinned override's version must be in the start's task queue, on every
 /// path of StartWorkflowExecution and SignalWithStartWorkflowExecution, and
@@ -2917,7 +4334,7 @@ async fn a_pinned_overrides_version_is_looked_for_in_the_task_queue() {
         start_by(&grpc, StartPath::Start, start_request("running")).await,
         Ok(())
     );
-    for form in ["pinned", "pinned_version"] {
+    for form in ["pinned", "pinned_version", "unknown_pin", "one_time"] {
         // Where a run would start, and where the call would use a running
         // workflow.
         for (workflow_id, conflict) in [
@@ -3020,7 +4437,7 @@ async fn a_multi_operation_looks_for_the_pinned_version_where_it_checks_the_star
     );
     let (running_run, _) = describe_run(&grpc, "running").await.unwrap();
 
-    for form in ["pinned", "pinned_version"] {
+    for form in ["pinned", "pinned_version", "unknown_pin", "one_time"] {
         // The paths that check the start: no workflow, and a running one
         // that the conflict policy does not use or would terminate.
         for (workflow_id, conflict) in [
@@ -3245,8 +4662,11 @@ impl tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi for RecordingDep
     async fn register_polled_deployment(
         &self,
         req: tokeira_runtime::RegisterPolledDeployment,
+        poll_deadline: tokio::time::Instant,
     ) -> tokeira_edge::EdgeResult<()> {
-        self.inner.register_polled_deployment(req).await
+        self.inner
+            .register_polled_deployment(req, poll_deadline)
+            .await
     }
 
     async fn apply_version_drainage(
@@ -3265,9 +4685,10 @@ impl tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi for RecordingDep
         &self,
         namespace_id: NamespaceId,
         task_queue: String,
+        queue_type: tokeira_storage::DeploymentTaskQueueType,
     ) -> tokeira_edge::EdgeResult<Option<tokeira_runtime::TaskQueueVersioningView>> {
         self.inner
-            .task_queue_versioning(namespace_id, task_queue)
+            .task_queue_versioning(namespace_id, task_queue, queue_type)
             .await
     }
 
@@ -3277,21 +4698,25 @@ impl tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi for RecordingDep
         _task_queue: String,
         _deployment_name: String,
         _build_id: String,
-    ) -> tokeira_edge::EdgeResult<()> {
-        Ok(())
+    ) -> tokeira_edge::EdgeResult<tokeira_runtime::VersionReactivation> {
+        Ok(tokeira_runtime::VersionReactivation::Observed(37))
     }
 
-    async fn reactivate_pinned_version(
+    fn reactivate_pinned_version(
         &self,
         _namespace_id: NamespaceId,
         deployment_name: String,
         build_id: String,
-    ) -> tokeira_edge::EdgeResult<()> {
+        reactivation: tokeira_runtime::VersionReactivation,
+    ) {
+        assert_eq!(
+            reactivation,
+            tokeira_runtime::VersionReactivation::Observed(37)
+        );
         self.reactivated
             .lock()
             .unwrap()
             .push((deployment_name, build_id));
-        Ok(())
     }
 }
 
@@ -3329,8 +4754,7 @@ fn pinned_start(workflow_id: &str, build: &str) -> workflowservice::StartWorkflo
 }
 
 /// The same pin made with the deprecated `deployment` field, which no task
-/// queue check stands before. The multi-operation start looks for a pinned
-/// version in the runtime's own registry, which holds none here.
+/// queue check stands before (common/worker_versioning/worker_versioning.go:831-836 @ v1.32.0).
 #[allow(deprecated)]
 fn deployment_pinned_start(
     workflow_id: &str,
@@ -3464,8 +4888,22 @@ async fn a_signal_with_start_reactivates_its_pinned_version_only_where_it_starts
 /// the test's clock.
 #[tokio::test(start_paused = true)]
 async fn a_multi_operation_reactivates_its_pinned_version_only_where_it_starts_a_run() {
-    let (grpc, reactivated) = grpc_recording_reactivations().await;
-    let taken = || std::mem::take(&mut *reactivated.lock().unwrap());
+    let store = Arc::new(InMemoryStore::default());
+    let registry = tokeira_runtime::DeploymentRegistry::new(store.clone(), Default::default());
+    for build in ["started", "use-existing", "update-failed"] {
+        registry
+            .register_polled_deployment(tokeira_runtime::RegisterPolledDeployment {
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+                deployment_name: DeploymentName("absent-deployment".into()),
+                build_id: BuildId(build.into()),
+                task_queue: QUEUE.into(),
+                task_queue_type: tokeira_storage::DeploymentTaskQueueType::Workflow,
+                identity: build.into(),
+            })
+            .await
+            .unwrap();
+    }
+    let (grpc, writes) = observe_deployment_writes(store.clone(), false).await;
     let accepted = enums::UpdateWorkflowExecutionLifecycleStage::Accepted;
     let completed = enums::UpdateWorkflowExecutionLifecycleStage::Completed;
     let start_response = |response: workflowservice::ExecuteMultiOperationResponse| match response
@@ -3492,7 +4930,11 @@ async fn a_multi_operation_reactivates_its_pinned_version_only_where_it_starts_a
         .expect("started"),
     );
     assert!(started.started);
-    assert_eq!(taken(), vec![reactivation("started")]);
+    writes.draining.notified().await;
+    assert_eq!(
+        deployment_status(&store, "absent-deployment", "started").await,
+        WorkerDeploymentVersionStatus::Draining
+    );
 
     // USE_EXISTING on the running workflow.
     let mut existing = deployment_pinned_start("workflow", "use-existing");
@@ -3513,7 +4955,10 @@ async fn a_multi_operation_reactivates_its_pinned_version_only_where_it_starts_a
     );
     assert!(!used.started);
     assert_eq!(used.run_id, started.run_id);
-    assert_eq!(taken(), vec![]);
+    assert_eq!(
+        deployment_status(&store, "absent-deployment", "use-existing").await,
+        WorkerDeploymentVersionStatus::Inactive
+    );
 
     // Started, and the update then fails: the workflow is terminated while
     // the call waits for the update to complete.
@@ -3523,9 +4968,7 @@ async fn a_multi_operation_reactivates_its_pinned_version_only_where_it_starts_a
         update_request("failing", completed),
     );
     let close = async {
-        while describe_run(&grpc, "failing").await.is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
+        writes.draining.notified().await;
         terminate(&grpc, "failing").await;
     };
     let (outcome, ()) = tokio::join!(call, close);
@@ -3534,7 +4977,10 @@ async fn a_multi_operation_reactivates_its_pinned_version_only_where_it_starts_a
     assert_eq!(statuses[0].0, Code::Ok as i32, "{statuses:?}");
     assert_ne!(statuses[1].0, Code::Ok as i32, "{statuses:?}");
     assert_ne!(statuses[1].0, Code::Aborted as i32, "{statuses:?}");
-    assert_eq!(taken(), vec![reactivation("update-failed")]);
+    assert_eq!(
+        deployment_status(&store, "absent-deployment", "update-failed").await,
+        WorkerDeploymentVersionStatus::Draining
+    );
 }
 
 /// A StartWorkflowExecution whose request ID the closed latest run records

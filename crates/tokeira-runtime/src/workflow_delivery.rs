@@ -13,10 +13,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokeira_clock::Clock;
-use tokeira_kernel::{
-    ContinueAsNewVersioningBehavior, LoadedRun, VersioningBehavior, WorkerDeploymentVersionRef,
-    WorkflowState,
-};
+use tokeira_kernel::{LoadedRun, VersioningBehavior, WorkerDeploymentVersionRef, WorkflowState};
 use tokeira_storage::{
     RunRepository, WorkflowDispatchRouting, WorkflowOfferHint, derive_workflow_dispatch,
 };
@@ -27,7 +24,9 @@ use crate::{
     broker::InMemoryBroker,
     deployment_registry::DeploymentRegistry,
     discovery::{PlacementQueueHomes, QueueHomeProvider},
-    runtime::workflow_task::{resolve_workflow_task_target_version, routing_config_target},
+    runtime::workflow_task::{
+        directive_target_with_revision, resolve_workflow_task_target_version, use_ramping_version,
+    },
     shard::ShardAcquisition,
     workflow_offers::{OfferAdmission, OfferSource},
 };
@@ -49,12 +48,8 @@ pub(crate) async fn fallback_target(
         return Ok(queue);
     }
     if let Some(registry) = registry {
-        let preferred = state
-            .effective_deployment()
-            .map(|v| v.deployment_name.as_str())
-            .or(state.worker_deployment_name.as_deref());
         let routing = registry
-            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0, preferred)
+            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
             .await?;
         if let Some(version) =
             resolve_workflow_task_target_version(&routing, state).deployment_version
@@ -168,11 +163,7 @@ impl WorkflowOfferDirective {
             behavior,
             deployment: state.effective_deployment().cloned(),
             assigned_build_id,
-            use_ramping_version: state.previous_started_event_id == 0
-                && state.versioning_info.as_ref().is_some_and(|info| {
-                    info.continue_as_new_initial_versioning_behavior
-                        == ContinueAsNewVersioningBehavior::UseRampingVersion
-                }),
+            use_ramping_version: use_ramping_version(state),
         }
     }
 }
@@ -314,30 +305,15 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
             .as_ref()
             .map_or(&offer.hint.task.queue, |origin| &origin.normal_queue);
         let routing = registry
-            .workflow_task_routing_config(
-                queue.namespace_id,
-                &queue.task_queue.0,
-                offer
-                    .directive
-                    .deployment
-                    .as_ref()
-                    .map(|version| version.deployment_name.as_str()),
-            )
+            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
             .await
             .map_err(|_| WorkflowOfferError::Routing)?;
-        if offer.directive.use_ramping_version
-            && (routing.ramping_version.is_some() || routing.ramping_to_unversioned)
-        {
-            return Ok(routing.ramping_version.map(|v| WorkerDeploymentVersionRef {
-                deployment_name: v.deployment_name.0,
-                build_id: v.build_id.0,
-            }));
-        }
-        // Use the same current/ramping selection as Tokeira's start path.
-        Ok(routing_config_target(
+        Ok(directive_target_with_revision(
             &routing,
             &offer.directive.workflow_id,
-        ))
+            offer.directive.use_ramping_version,
+        )
+        .0)
     }
     async fn deployment_changed(&self, offer: &WorkflowOffer) -> Result<bool, WorkflowOfferError> {
         // getPhysicalQueuesForAdd, service/matching/task_queue_partition_manager.go

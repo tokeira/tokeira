@@ -80,17 +80,20 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .enable_all()
         .build()
         .expect("runtime")
-        .block_on(future)
+        .block_on(Box::pin(future))
 }
 
 #[tokio::test]
 async fn memory_read_from_batches_of_any_size() {
-    read_from_batches_of_any_size(&InMemoryStore::default()).await;
+    Box::pin(read_from_batches_of_any_size(&InMemoryStore::default())).await;
 }
 
 #[tokio::test]
 async fn memory_read_from_a_reset_successors_copied_batches() {
-    read_from_a_reset_successors_copied_batches(&InMemoryStore::default()).await;
+    Box::pin(read_from_a_reset_successors_copied_batches(
+        &InMemoryStore::default(),
+    ))
+    .await;
 }
 
 #[tokio::test]

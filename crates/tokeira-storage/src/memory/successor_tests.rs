@@ -3,19 +3,24 @@
 use super::*;
 use crate::{
     DefinitiveOutcome, IntentKind, IntentRetirement, PublicationResult, RecoveryError,
-    RunPreparation, ScanBound, memory::projection_accumulator_tests::applied,
+    RunPreparation, ScanBound,
+    memory::projection_accumulator_tests::applied,
+    outbound::intent_codec::{decode, tests::released_successor},
 };
 use proptest::prelude::*;
 use time::Duration;
-use tokeira_kernel::{Command, Kernel, StartRequest};
+use tokeira_kernel::{
+    Command, Kernel, RetryState, StartRequest, VersionTarget, WorkflowExecutionTimedOutRequest,
+    WorkflowTimeoutType,
+};
 use tokeira_types::RequestContext;
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn block_on<F: std::future::Future>(case: impl FnOnce() -> F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(future)
+        .block_on(crate::pin_case(case))
 }
 
 pub(crate) fn start_request(
@@ -116,14 +121,100 @@ async fn fixture(
     (store, state, close, start, successor)
 }
 
+#[tokio::test]
+async fn released_successor_intent_publishes_and_releases_the_reservation() {
+    let crate::IntentPayload::Successor { start } = decode(&released_successor()).unwrap() else {
+        unreachable!()
+    };
+    let store = InMemoryStore::default();
+    let mut initial = crate::atomic_successors_test_support::start();
+    let state = &mut initial.next_state;
+    state.namespace_id = start.namespace_id;
+    state.workflow_id = start.workflow_id.clone();
+    state.run_id = start.continued_execution_run_id.unwrap();
+    state.run_key = RunKey::derive(state.namespace_id, &state.workflow_id, state.run_id);
+    state.started_at = start.now;
+    let before = applied(
+        store
+            .commit_transition(state.run_key, initial, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+    );
+    let close = BasicKernel
+        .apply(
+            LoadedRun::Existing(before.clone()),
+            Command::WorkflowExecutionTimedOut(WorkflowExecutionTimedOutRequest {
+                timeout_type: WorkflowTimeoutType::RunTimeout,
+                retry_state: RetryState::InProgress,
+                new_execution_run_id: Some(start.run_id),
+                now: start.now,
+            }),
+        )
+        .unwrap();
+    applied(
+        store
+            .commit_successor_fallback(before.run_key, close, start.clone(), WriteFence::Unfenced)
+            .await
+            .unwrap(),
+    );
+    let page = store
+        .read_intent_page(ShardId(0), ScanBound::Capture, None, 100)
+        .await
+        .unwrap();
+    let key = page
+        .rows
+        .iter()
+        .find(|row| row.key.kind == IntentKind::Successor)
+        .unwrap()
+        .key;
+    let successor = BasicKernel
+        .apply(LoadedRun::Absent, Command::Start(*start.clone()))
+        .unwrap();
+    let manifest = RunPreparation {
+        request_key: key.storage_id(),
+        expected_current: Some(before.run_key),
+        participants: vec![],
+        new_run: Box::new(successor),
+        successor_intent: Some(key),
+    };
+    let token = store
+        .prepare_run_publication(Box::new(manifest), WriteFence::Unfenced)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .publish_prepared_run(token, WriteFence::Unfenced)
+            .await
+            .unwrap(),
+        PublicationResult::Applied { .. }
+    ));
+    assert!(store.load_intent(key).await.unwrap().is_none());
+    let LoadedRun::Existing(run) = store.load_run(start.run_key).await.unwrap() else {
+        panic!("missing published successor")
+    };
+    assert_eq!(run.run_id, start.run_id);
+    let info = run.versioning_info.unwrap();
+    assert_eq!(
+        info.declined_target_version_upgrade,
+        Some(VersionTarget::Unversioned)
+    );
+    assert_eq!(info.declined_revision, 0);
+    let inner = store.inner.lock().await;
+    assert!(inner.successor_reservations.is_empty());
+    assert_eq!(
+        inner.current_execution[&(start.namespace_id, start.workflow_id.0)],
+        start.run_key
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
     // Feature: outbound-dispatch-recovery, Property 14: Successor fallback preserves the chain claim
     #[test]
     fn reservation_survives_restart_and_blocks_competing_pointer_writers(kind in 0u8..4, bytes in 0usize..4096, restart in any::<bool>(), lose_reply in any::<bool>()) {
-        block_on(async {
-            let (store, before, close, start, successor) = fixture(kind, bytes).await;
+        block_on(|| async {
+            let (store, before, close, start, successor) = crate::pin_case(|| fixture(kind, bytes)).await;
             let closed = applied(store.commit_successor_fallback(before.run_key, close.clone(), Box::new(start.clone()), WriteFence::Unfenced).await.unwrap());
             let store = if restart { InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap() } else { store };
             prop_assert!(matches!(store.commit_successor_fallback(before.run_key, close, Box::new(start.clone()), WriteFence::Unfenced).await.unwrap(), CommitResult::Duplicate));
@@ -165,8 +256,8 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 14: Successor fallback preserves the chain claim
     #[test]
     fn refused_fallback_exposes_neither_close_nor_reservation(kind in 0u8..4, malformed_recipe in any::<bool>(), bytes in 0usize..4096) {
-        block_on(async {
-            let (store, before, mut close, mut start, _) = fixture(kind, bytes).await;
+        block_on(|| async {
+            let (store, before, mut close, mut start, _) = crate::pin_case(|| fixture(kind, bytes)).await;
             let original = store.snapshot().await.unwrap();
             if malformed_recipe { start.run_id = RunId::new(); }
             else { close.event_principals.clear(); }

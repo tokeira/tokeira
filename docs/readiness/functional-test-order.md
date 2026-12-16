@@ -16,7 +16,9 @@ on `f7632349` with the same fork supplies the other activity counts in
 rows 6.34, 13.74 and 13.60 and the context metadata exclusion.
 The [Nexus checkpoint](./conformance.md#nexus-checkpoint) supplies the
 callback, link, Nexus, signal and update SDK counts from three runs on
-`913246b3`. The [successor mappings](../../.kiro/specs/temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md#successor-mappings)
+`913246b3`. The [worker deployments checkpoint](./conformance.md#worker-deployments-checkpoint)
+repeats those results and supplies the deployment, versioning and queue
+counts from three runs. The [successor mappings](../../.kiro/specs/temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md#successor-mappings)
 keep renamed and split suites under their original numbers.
 
 ## Ordering principle
@@ -35,7 +37,7 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 | 1 | `TestWorkflowTestSuite` | Start → WFT → complete; the spine. |
 | 2 | `TestWorkflowTaskTestSuite` | WFT lifecycle, completion commands, failures. |
 | 3 | `TestActivityTestSuite`, `TestActivityClientTestSuite` | Scheduling, worker replies, heartbeats and timeouts. Both suites match the standalone checkpoint test for test. 9 / 0 / 0 / 0 and 5 / 0 / 0 / 0. |
-| 4 | `TestStickyTqTestSuite` | Sticky task-queue replay boundary. |
+| 4 | `TestStickyTqTestSuite` | Sticky task-queue replay boundary. 2 / 0 / 0 / 0. |
 | 5 | `TestUserTimersTestSuite`, `TestWorkflowTimerTestSuite` | Timer start/fire/cancel. |
 | 6 | `TestTransientTaskSuite` | Transient WFT / retry. |
 | 7 | `TestWorkflowFailuresTestSuite` | Failure propagation + `Failure` object fidelity. |
@@ -75,7 +77,7 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 | 26 | `TestWorkflowAliasSearchAttributeTestSuite` | Search-attribute aliasing. |
 | 27 | `TestUserMetadataSuite` | `user_metadata` threading. |
 | 28 | `TestNamespaceSuite`, `TestNamespaceInterceptorTestSuite` | Namespace CRUD + admission guard. |
-| 29 | `TestTaskQueueSuite`, `TestPollerScalingFunctionalSuite` | Queue descriptions, partition checks and poller scaling (`v132-batch-operations-and-workers`). Two AdminService tests are excluded before they start. 7 / 0 / 4 / 0 and 4 / 0 / 0 / 0. |
+| 29 | `TestTaskQueueSuite`, `TestPollerScalingFunctionalSuite` | Queue descriptions, partition checks and poller scaling (`v132-batch-operations-and-workers`). The registry excludes four matching cases and two AdminService reads. 7 / 0 / 4 / 0 and 4 / 0 / 0 / 0. |
 
 ### Tier 5 — Schedules, links, callbacks
 
@@ -110,9 +112,9 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 
 | # | Suite | Exercises |
 |---|-------|-----------|
-| 39 | `TestWorkerDeploymentSuite` | Worker deployment creation, routing and deletion. 56 / 0 / 3 / 0. |
-| 40 | `TestDeploymentVersionSuite` | Deployment version descriptions, including queue statistics, and current and ramping versions. 65 / 0 / 0 / 0. |
-| 41 | `TestVersioning3FunctionalSuite` | Deployment-based (V3) routing. **Confirm V3 = GA worker-deployment versioning, not legacy.** |
+| 39 | `TestWorkerDeploymentSuite` | Worker deployment creation, routing, version summaries and deletion. Three corpus skips and two registry exclusions. 56 / 0 / 3 / 0. |
+| 40 | `TestDeploymentVersionSuite` | Deployment version descriptions, queue statistics and current and ramping versions. One registry exclusion. 65 / 0 / 0 / 0. |
+| 41 | `TestVersioning3FunctionalSuite` | Deployment-based routing, pins, transitions and inheritance. Four corpus skips and 42 excluded methods. Each [15-minute run](./conformance.md#worker-deployments-checkpoint) counts terminal tests only. 287 / 0 / 4 / 0. |
 | 42 | `TestWorkerRegistryTestSuite` | Worker heartbeat/registry (worker inventory). |
 
 ### Tier 9 — Edges of the public surface
@@ -134,7 +136,7 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 |---|-------|-----------|
 | 46 | `TestWorkflowTypeEncodingSuite` | Workflow type names on the wire (`v132-lifecycle-fidelity`). 16 / 0 / 0 / 0. |
 | 47 | `TestSignalWorkflowTestSuiteChasm` | Signal delivery through CHASM (`v132-lifecycle-fidelity`). 11 / 0 / 0 / 0. |
-| 48 | `TestVersioning3OneTimeOverrideFunctionalSuite` | One-time deployment overrides (`v132-worker-deployments`). |
+| 48 | `TestVersioning3OneTimeOverrideFunctionalSuite` | One-time deployment overrides (`v132-worker-deployments`). The registry excludes one child override method that installs an internal routing revision. 12 / 0 / 0 / 0. |
 | 49 | `TestWorkflowCompletionPaginationTestSuite` | Workflow task completion pagination (`v132-gated-surfaces`). |
 | 50 | `TestWorkerCommandsTaskSuite` | Delivery of worker commands (`v132-gated-surfaces`). |
 | 51 | `TestDispatchCancelToWorkerWithEagerActivity` | Cancellation on an eager activity dispatch (`v132-gated-surfaces`). |

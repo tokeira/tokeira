@@ -13,10 +13,11 @@ use std::{
 use anyhow::{Result, anyhow};
 use time::OffsetDateTime;
 use tokeira_storage::{
-    DeploymentKey, DeploymentTaskQueueType, StoredVersion, WorkerComputeControllerAdmission,
-    WorkerComputeControllerClaim, WorkerComputeControllerCommitResult,
-    WorkerComputeControllerRecord, WorkerComputeQueueSample, WorkerComputeRepository,
-    WorkerComputeScalingGroupState, WorkerDeploymentRepository,
+    ComputeConfig, DeploymentKey, DeploymentTaskQueueType, StoredVersion,
+    WorkerComputeControllerAdmission, WorkerComputeControllerClaim,
+    WorkerComputeControllerCommitResult, WorkerComputeControllerRecord, WorkerComputeProviderCheck,
+    WorkerComputeQueueSample, WorkerComputeRepository, WorkerComputeScalingGroupState,
+    WorkerDeploymentRepository,
 };
 use tokeira_types::{
     BuildId, ConfigurationFingerprint, ControllerInstanceKey, DeploymentId, IncarnationId,
@@ -31,16 +32,22 @@ use super::{
     ProviderActionInput, QUEUE_SAMPLE_TTL, ScalerDecision, UnsupportedScalingGroup,
     UnsupportedScalingGroupReason, ValidatedComputeConfig, ValidatedScalingGroup,
     WorkerComputeNamespace, WorkerComputeNamespaceCatalog, aggregate_queue_samples,
-    build_provider_action, evaluate_metrics, evaluate_task_add, metrics_for_group,
-    validate_compute_config,
+    build_provider_action,
+    config::{check_compute_providers, compute_config_digest},
+    evaluate_metrics, evaluate_task_add, metrics_for_group, validate_compute_config,
 };
-use crate::metrics as runtime_metrics;
+use crate::{NexusEndpointRegistry, metrics as runtime_metrics};
+
+// The controller uses the default cadence without a dynamic setting.
+// wci/client/config.go:86-90 @ v1.32.0
+const PROVIDER_CHECK_INTERVAL: time::Duration = time::Duration::hours(6);
 
 /// Durable reconciler for Worker Deployment Version controller instances.
 #[derive(Clone)]
 pub struct WorkerComputeReconciler {
     deployment_repository: Arc<dyn WorkerDeploymentRepository>,
     controller_repository: Arc<dyn WorkerComputeRepository>,
+    endpoints: NexusEndpointRegistry,
     owner: IncarnationId,
 }
 
@@ -58,13 +65,155 @@ impl WorkerComputeReconciler {
     pub fn new(
         deployment_repository: Arc<dyn WorkerDeploymentRepository>,
         controller_repository: Arc<dyn WorkerComputeRepository>,
+        endpoints: NexusEndpointRegistry,
         owner: IncarnationId,
     ) -> Self {
         Self {
             deployment_repository,
             controller_repository,
+            endpoints,
             owner,
         }
+    }
+
+    /// Read the revision before the catalog so a concurrent check fences this attempt.
+    pub(crate) async fn load_controller(
+        &self,
+        key: &ControllerInstanceKey,
+    ) -> Result<Option<WorkerComputeControllerRecord>> {
+        self.controller_repository.load_controller(key).await
+    }
+
+    /// Read all projected builds together so a summary page needs one controller
+    /// query per deployment, even when current, ramping and latest differ.
+    pub(crate) async fn load_provider_checks(
+        &self,
+        deployment: &DeploymentKey,
+        build_ids: &[&str],
+    ) -> Result<BTreeMap<String, WorkerComputeProviderCheck>> {
+        self.controller_repository
+            .load_provider_checks(deployment, build_ids)
+            .await
+    }
+
+    /// A removal and an identical restore can both commit between sweeps.
+    /// Record the removal even if the restore is already visible, or its
+    /// digest could match the old check for six hours.
+    pub(crate) async fn observe_removal(&self, key: &ControllerInstanceKey) -> Result<()> {
+        // Retry within the registry's contention bound. Reloading both records
+        // preserves the latest result and its version match. If the restore
+        // was already checked, marking it due costs one extra check.
+        for _ in 0..crate::deployment_registry::MAX_CAS_ATTEMPTS {
+            let Some(current) = self.load_controller(key).await? else {
+                return Ok(());
+            };
+            let Some(version) = self.load_version(key).await? else {
+                return Ok(());
+            };
+            if self.mark_check_due(&current, version.create_time).await? {
+                return Ok(());
+            }
+        }
+        Err(anyhow!(
+            "worker compute removal conflicted with concurrent writes"
+        ))
+    }
+
+    // The public result survives removal. Using the empty digest makes the next
+    // nonempty configuration due on any node, including after a restart.
+    async fn mark_check_due(
+        &self,
+        current: &WorkerComputeControllerRecord,
+        version_create_time: OffsetDateTime,
+    ) -> Result<bool> {
+        let Some(check) = current
+            .provider_check
+            .as_ref()
+            .filter(|check| check.version_create_time == version_create_time)
+        else {
+            return Ok(true);
+        };
+        let empty = compute_config_digest(&ComputeConfig::default());
+        if check.config_digest == empty {
+            return Ok(true);
+        }
+        self.controller_repository
+            .record_provider_check(
+                &current.key,
+                &current.namespace_name,
+                Some(current.revision),
+                WorkerComputeProviderCheck {
+                    config_digest: empty,
+                    ..check.clone()
+                },
+            )
+            .await
+    }
+
+    /// Explicit validation bypasses the clock. A lost race returns no result
+    /// so the caller can reload both the configuration and the controller.
+    pub(crate) async fn check_provider(
+        &self,
+        namespace: &WorkerComputeNamespace,
+        key: &ControllerInstanceKey,
+        version: &StoredVersion,
+        current: Option<&WorkerComputeControllerRecord>,
+        now: OffsetDateTime,
+        force: bool,
+    ) -> Result<Option<WorkerComputeProviderCheck>> {
+        let config = &version.compute_config;
+        if config.scaling_groups.is_empty() {
+            if let Some(record) = current
+                && !self.mark_check_due(record, version.create_time).await?
+            {
+                self.observe_removal(key).await?;
+            }
+            return Ok(None);
+        }
+        let config_digest = compute_config_digest(config);
+        let due = current
+            .and_then(|record| record.provider_check.as_ref())
+            .is_none_or(|check| {
+                check.version_create_time != version.create_time
+                    || check.config_digest != config_digest
+                    || now - check.checked_at >= PROVIDER_CHECK_INTERVAL
+            });
+        if !force && !due {
+            return Ok(None);
+        }
+        let check = WorkerComputeProviderCheck {
+            version_create_time: version.create_time,
+            checked_at: now,
+            config_digest,
+            error_message: check_compute_providers(config, |name| {
+                self.endpoints.resolve(name).is_some()
+            })
+            .err()
+            .unwrap_or_default(),
+        };
+        let applied = self
+            .controller_repository
+            .record_provider_check(
+                key,
+                &namespace.name,
+                current.map(|record| record.revision),
+                check.clone(),
+            )
+            .await;
+        // Only an early explicit check can fail while the stored result still
+        // looks fresh. A second write is best effort during a storage outage.
+        // The old revision protects even a successful write whose reply was lost.
+        if applied.is_err()
+            && !due
+            && let Some(record) = current
+            && let Err(error) = self.mark_check_due(record, version.create_time).await
+        {
+            tracing::warn!(
+                ?error,
+                "could not mark failed provider validation for retry"
+            );
+        }
+        Ok(applied?.then_some(check))
     }
 
     /// Run one complete active-namespace catalog sweep.
@@ -76,10 +225,13 @@ impl WorkerComputeReconciler {
         catalog: &dyn WorkerComputeNamespaceCatalog,
         now: OffsetDateTime,
     ) -> Result<()> {
+        let mut first_error = None;
         for namespace in catalog.list_active().await? {
-            self.reconcile_namespace(&namespace, now).await?;
+            if let Err(error) = self.reconcile_namespace(&namespace, now).await {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Reconcile every Deployment Version in one active namespace.
@@ -88,30 +240,44 @@ impl WorkerComputeReconciler {
         namespace: &WorkerComputeNamespace,
         now: OffsetDateTime,
     ) -> Result<()> {
+        // Snapshot revisions first. An older configuration must never displace
+        // a newer check written while the catalog is being read.
+        let existing = self
+            .controller_repository
+            .list_controllers(namespace.namespace_id)
+            .await?
+            .into_iter()
+            .map(|record| (record.key.clone(), record))
+            .collect::<BTreeMap<_, _>>();
         let deployments = self
             .deployment_repository
             .list_all_for_namespace(namespace.namespace_id)
             .await?;
-        let existing = self
-            .controller_repository
-            .list_controllers(namespace.namespace_id)
-            .await?;
+        let mut check_error = None;
         let mut desired = BTreeSet::new();
         let mut candidates = Vec::new();
 
         for deployment in deployments {
             for version in deployment.versions.values() {
+                let key = ControllerInstanceKey {
+                    namespace_id: namespace.namespace_id,
+                    deployment_name: DeploymentId(deployment.name.0.clone()),
+                    build_id: BuildId(version.build_id.0.clone()),
+                };
+                // An unavailable status write must not starve other versions
+                // or prevent the controller from scaling eligible workers.
+                if let Err(error) = self
+                    .check_provider(namespace, &key, version, existing.get(&key), now, false)
+                    .await
+                {
+                    check_error.get_or_insert(error);
+                }
                 let Ok(validated) = validate_compute_config(&version.compute_config) else {
                     continue;
                 };
                 if !has_eligible_group(&validated) {
                     continue;
                 }
-                let key = ControllerInstanceKey {
-                    namespace_id: namespace.namespace_id,
-                    deployment_name: DeploymentId(deployment.name.0.clone()),
-                    build_id: BuildId(version.build_id.0.clone()),
-                };
                 desired.insert(key.clone());
                 candidates.push((key, version.clone(), validated));
             }
@@ -119,8 +285,10 @@ impl WorkerComputeReconciler {
 
         // Release obsolete slots before admission so a waiting version can be
         // promoted in this same bounded sweep rather than one interval later.
-        for record in existing {
-            if !desired.contains(&record.key) {
+        for record in existing.into_values() {
+            if record.lifecycle != WorkerComputeControllerLifecycle::Inactive
+                && !desired.contains(&record.key)
+            {
                 self.controller_repository
                     .inactivate_controller(&record.key, now)
                     .await?;
@@ -130,7 +298,7 @@ impl WorkerComputeReconciler {
             self.reconcile_version(namespace, key, &version, validated, now)
                 .await?;
         }
-        Ok(())
+        check_error.map_or(Ok(()), Err)
     }
 
     async fn reconcile_version(
@@ -271,34 +439,26 @@ impl WorkerComputeReconciler {
         key: &ControllerInstanceKey,
         now: OffsetDateTime,
     ) -> Result<()> {
-        let deployment = self
-            .deployment_repository
-            .load_deployment(&DeploymentKey {
-                namespace_id: key.namespace_id,
-                deployment_name: tokeira_storage::DeploymentName(key.deployment_name.0.clone()),
-            })
-            .await?;
-        let Some(version) = deployment.as_ref().and_then(|record| {
-            record
-                .versions
-                .get(&tokeira_storage::BuildId(key.build_id.0.clone()))
-        }) else {
-            self.controller_repository
-                .inactivate_controller(key, now)
-                .await?;
-            return Ok(());
+        let current = self.load_controller(key).await?;
+        let Some(version) = self.load_version(key).await? else {
+            return self.inactivate_key(key, now).await;
         };
+        // Report a check write failure after scaling so an advisory status
+        // outage cannot delay activation until the next catalog sweep.
+        let check = self
+            .check_provider(namespace, key, &version, current.as_ref(), now, false)
+            .await;
         let validated = validate_compute_config(&version.compute_config)
             .map_err(|error| anyhow!(error.to_string()))?;
         if has_eligible_group(&validated) {
-            self.reconcile_version(namespace, key.clone(), version, validated, now)
-                .await
-        } else {
-            self.controller_repository
-                .inactivate_controller(key, now)
+            self.reconcile_version(namespace, key.clone(), &version, validated, now)
                 .await?;
-            Ok(())
+        } else if current
+            .is_some_and(|record| record.lifecycle != WorkerComputeControllerLifecycle::Inactive)
+        {
+            self.inactivate_key(key, now).await?;
         }
+        check.map(|_| ())
     }
 
     /// Retain a removed namespace/version controller as inactive audit state.
@@ -440,10 +600,7 @@ impl WorkerComputeReconciler {
         Ok(())
     }
 
-    async fn load_current_eligible_version(
-        &self,
-        key: &ControllerInstanceKey,
-    ) -> Result<Option<(StoredVersion, ValidatedComputeConfig)>> {
+    async fn load_version(&self, key: &ControllerInstanceKey) -> Result<Option<StoredVersion>> {
         let deployment = self
             .deployment_repository
             .load_deployment(&DeploymentKey {
@@ -451,12 +608,18 @@ impl WorkerComputeReconciler {
                 deployment_name: tokeira_storage::DeploymentName(key.deployment_name.0.clone()),
             })
             .await?;
-        let Some(version) = deployment.and_then(|record| {
+        Ok(deployment.and_then(|mut record| {
             record
                 .versions
-                .get(&tokeira_storage::BuildId(key.build_id.0.clone()))
-                .cloned()
-        }) else {
+                .remove(&tokeira_storage::BuildId(key.build_id.0.clone()))
+        }))
+    }
+
+    async fn load_current_eligible_version(
+        &self,
+        key: &ControllerInstanceKey,
+    ) -> Result<Option<(StoredVersion, ValidatedComputeConfig)>> {
+        let Some(version) = self.load_version(key).await? else {
             return Ok(None);
         };
         let validated = validate_compute_config(&version.compute_config)
@@ -570,6 +733,7 @@ fn candidate_record(
     now: OffsetDateTime,
 ) -> WorkerComputeControllerRecord {
     WorkerComputeControllerRecord {
+        provider_check: None,
         format_version: tokeira_storage::WORKER_COMPUTE_RECORD_FORMAT_VERSION,
         key,
         namespace_name: namespace.name.clone(),
@@ -841,12 +1005,14 @@ mod tests {
             namespace_id,
             name: DeploymentName("deployment-a".to_owned()),
             create_time: OffsetDateTime::UNIX_EPOCH,
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig::default(),
             last_modifier_identity: "test".to_owned(),
             manager_identity: None,
             routing_config_update_state: RoutingConfigUpdateState::Completed,
             versions: BTreeMap::from([(version.build_id.clone(), version)]),
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::new(),
         }
     }
@@ -894,6 +1060,7 @@ mod tests {
         let reconciler = WorkerComputeReconciler::new(
             deployments.clone(),
             controllers.clone(),
+            NexusEndpointRegistry::default(),
             IncarnationId::new(),
         );
         (namespace, key, deployments, controllers, reconciler)
@@ -1132,8 +1299,12 @@ mod tests {
         );
         let scale_action = workflow.last_action_id.expect("backlog action");
 
-        let restarted =
-            WorkerComputeReconciler::new(deployments, controllers.clone(), IncarnationId::new());
+        let restarted = WorkerComputeReconciler::new(
+            deployments,
+            controllers.clone(),
+            NexusEndpointRegistry::default(),
+            IncarnationId::new(),
+        );
         restarted
             .evaluate_metrics_snapshot(&namespace, &key, decision_at + Duration::milliseconds(50))
             .await
@@ -1257,6 +1428,7 @@ mod tests {
         let reconciler = WorkerComputeReconciler::new(
             deployments.clone(),
             controllers.clone(),
+            NexusEndpointRegistry::default(),
             IncarnationId::new(),
         );
         let now = OffsetDateTime::now_utc();

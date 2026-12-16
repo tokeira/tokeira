@@ -269,6 +269,7 @@ impl Fixture {
                         polled_task_queue: start.task_queue.clone(),
                         now: start.now,
                         target_version_changed_enabled: false,
+                        target_revision_number: 0,
                         target_deployment_version: None,
                     }),
                 )
@@ -322,6 +323,7 @@ impl Fixture {
 
     fn child_command(&self, bytes: Vec<u8>) -> WorkflowCommand {
         WorkflowCommand::StartChildWorkflow {
+            versioning_override: None,
             child_workflow_id: self.target.workflow_id.clone(),
             namespace_id: self.target.namespace_id,
             namespace: None,
@@ -544,7 +546,7 @@ async fn child_fan_out_starts_every_child() -> Result<()> {
 // Feature: outbound-dispatch-recovery, Property 21: A close's outbound writes stay within budget
 #[test]
 fn obsolete_leftover_operation_reconciles_source() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         let fixture = Fixture::new(0).await;
         let commands = (0..4)
             .map(
@@ -617,13 +619,13 @@ fn obsolete_leftover_operation_reconciles_source() {
             .await
             .unwrap();
         assert_eq!(remaining.rows.len(), 2);
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn source_outcome_survives_unrelated_source_advance() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         let fixture = Fixture::new(0).await;
         let before = fixture
             .complete(
@@ -671,7 +673,7 @@ fn source_outcome_survives_unrelated_source_advance() {
                 .is_empty()
         );
         assert_eq!(fixture.repo.reconcile_calls.load(Ordering::SeqCst), 0);
-    });
+    }));
 }
 
 fn sibling_transition(source: &WorkflowState) -> tokeira_kernel::Transition {
@@ -694,6 +696,101 @@ fn sibling_transition(source: &WorkflowState) -> tokeira_kernel::Transition {
             }),
         )
         .unwrap()
+}
+
+#[tokio::test]
+async fn child_membership_retries_startup_and_rechecks_a_reserved_seed() {
+    for lose_seed_reply in [false, true] {
+        let fixture = Fixture::new(0).await;
+        let mut command = fixture.child_command(Vec::new());
+        let WorkflowCommand::StartChildWorkflow {
+            versioning_override,
+            ..
+        } = &mut command
+        else {
+            unreachable!()
+        };
+        *versioning_override = Some(Ok(tokeira_kernel::VersioningOverride::OneTime {
+            target: tokeira_kernel::WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: "b".into(),
+            },
+        }));
+        let before = fixture.complete(&fixture.source, vec![command]).await;
+        let row = tokeira_storage::derive_operations(&before, ShardId(0))
+            .unwrap()
+            .remove(0);
+        let slot = Arc::new(RwLock::new(None));
+        let publisher = fixture
+            .publisher()
+            .with_worker_deployment_registry(slot.clone());
+        let drive = || {
+            publisher.drive_outbound_operation(
+                row.clone(),
+                super::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap(),
+                &fixture.owner,
+            )
+        };
+        let error = drive().await.unwrap_err();
+        assert!(
+            error.to_string().contains("registry installation"),
+            "{error}"
+        );
+        assert_eq!(state(&fixture.repo, before.run_key).await, before);
+
+        if lose_seed_reply {
+            let registry = crate::DeploymentRegistry::new(
+                Arc::new(InMemoryStore::default()),
+                Default::default(),
+            );
+            registry
+                .register_polled_deployment(crate::RegisterPolledDeployment {
+                    namespace_id: fixture.target.namespace_id,
+                    deployment_name: tokeira_storage::DeploymentName("d".into()),
+                    build_id: tokeira_storage::BuildId("b".into()),
+                    task_queue: fixture.target.task_queue.0.clone(),
+                    task_queue_type: tokeira_storage::DeploymentTaskQueueType::Workflow,
+                    identity: "worker".into(),
+                })
+                .await
+                .unwrap();
+            *slot.write().unwrap() = Some(registry);
+            fixture
+                .repo
+                .lose_child_seed_reply
+                .store(true, Ordering::SeqCst);
+            assert!(
+                drive()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lost child seed")
+            );
+            let seeded = state(&fixture.repo, before.run_key).await;
+            assert!(
+                seeded
+                    .outbound
+                    .unwrap()
+                    .child_seeds
+                    .contains_key(&row.incarnation.key.initiating_event)
+            );
+        }
+        *slot.write().unwrap() = Some(crate::DeploymentRegistry::new(
+            Arc::new(InMemoryStore::default()),
+            Default::default(),
+        ));
+        drive().await.unwrap();
+        let after = state(&fixture.repo, before.run_key).await;
+        assert!(after.children.is_empty());
+        assert!(
+            tokeira_storage::derive_operations(&after, ShardId(0))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(fixture.repo.read_history(before.run_key, before.last_event_id, 10).await.unwrap().iter().any(|event|
+            matches!(&event.kind, HistoryEventKind::StartChildWorkflowExecutionFailed {cause, ..} if cause == "INVALID_VERSIONING_OVERRIDE")
+        ));
+    }
 }
 
 async fn metadata_fixture(release: bool, retries: u32) -> Fixture {
@@ -720,7 +817,7 @@ async fn metadata_fixture(release: bool, retries: u32) -> Fixture {
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn child_metadata_retries_sibling_commits_within_the_attempt() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         for release in [false, true] {
             let fixture = metadata_fixture(release, 2).await;
             let before = state(&fixture.repo, fixture.source.run_key).await;
@@ -770,13 +867,13 @@ fn child_metadata_retries_sibling_commits_within_the_attempt() {
             }
             assert_eq!(fixture.repo.reconcile_calls.load(Ordering::SeqCst), 0);
         }
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn child_metadata_retry_refuses_a_resolved_operation_without_writing() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         for release in [false, true] {
             let fixture = metadata_fixture(release, 2).await;
             let before = state(&fixture.repo, fixture.source.run_key).await;
@@ -826,13 +923,13 @@ fn child_metadata_retry_refuses_a_resolved_operation_without_writing() {
                 );
             }
         }
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn child_metadata_retry_exhaustion_uses_the_lane_budget() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         for release in [false, true] {
             for retries in [0, 2] {
                 let fixture = metadata_fixture(release, retries).await;
@@ -883,13 +980,13 @@ fn child_metadata_retry_exhaustion_uses_the_lane_budget() {
                 );
             }
         }
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn child_metadata_retry_adopts_the_committed_seed() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         let fixture = metadata_fixture(false, 2).await;
         let before = state(&fixture.repo, fixture.source.run_key).await;
         let row = tokeira_storage::derive_operations(&before, ShardId(0))
@@ -936,13 +1033,13 @@ fn child_metadata_retry_adopts_the_committed_seed() {
             after.children[&fixture.target.workflow_id].child_run_id,
             Some(winning.child_run_id)
         );
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn obsolete_destination_after_current_pointer_moves_does_not_reconcile() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         let fixture = metadata_fixture(false, 2).await;
         let before = state(&fixture.repo, fixture.source.run_key).await;
         let row = tokeira_storage::derive_operations(&before, ShardId(0))
@@ -980,7 +1077,7 @@ fn obsolete_destination_after_current_pointer_moves_does_not_reconcile() {
             LoadedRun::Absent
         );
         assert_eq!(fixture.repo.reconcile_calls.load(Ordering::SeqCst), 0);
-    });
+    }));
 }
 
 fn check_external_delivery_survives_lost_publication(
@@ -1228,7 +1325,7 @@ async fn expired_worker_offer_balances_demand_once_with_or_without_poll() {
         );
         broker
             .publish_recoverable_workflow(
-                key.clone(),
+                crate::nexus::NexusDispatch::fixed(key.clone()),
                 source.run_key,
                 "operation".into(),
                 row.incarnation.key.initiating_event,
@@ -1840,7 +1937,7 @@ proptest! {
     fn close_batch_survives_restarts_and_lost_replies(
         seed in any::<u64>(), count in 8usize..15, cuts in 0u8..4,
     ) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture
                 .repo
@@ -2033,13 +2130,13 @@ proptest! {
                 .await
                 .unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement.
     #[test]
     fn request_cancel_releases_child_after_parent_close(seed in any::<u64>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.create_confirmed_child_with_owed_release(ParentClosePolicy::RequestCancel)
                 .await;
@@ -2063,13 +2160,13 @@ proptest! {
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5))
                 .await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement.
     #[test]
     fn release_intent_after_cancel_retires(seed in any::<u64>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.repo.hold_child_releases.store(true, Ordering::SeqCst);
             fixture.create_confirmed_child_with_owed_release(ParentClosePolicy::Abandon).await;
@@ -2107,13 +2204,13 @@ proptest! {
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5))
                 .await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement.
     #[test]
     fn abandon_release_survives_parent_deletion(seed in any::<u64>(), open in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.create_confirmed_child_with_owed_release(ParentClosePolicy::Abandon).await;
             if !open {
@@ -2172,13 +2269,13 @@ proptest! {
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5))
                 .await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 9: Callback recovery preservation.
     #[test]
     fn callback_recovery_preserves_payload_deadline_and_one_attempt_authority(seed in any::<u64>(), bytes in proptest::collection::vec(any::<u8>(), 0..256), phase in 0u8..5, failed in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.target.completion_callbacks = vec![tokeira_kernel::CompletionCallback {
                 spec: tokeira_kernel::CallbackSpec::Nexus { url: "https://callback.example.test".into(), header: Default::default() },
@@ -2232,13 +2329,13 @@ proptest! {
             let shutdown = runtime.shutdown_handle(); shutdown.begin_shutdown(); drop(runtime);
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)).await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
     #[test]
     fn child_start_survives_lost_publication(seed in any::<u64>(), bytes in proptest::collection::vec(any::<u8>(), 0..64), lost_replies in 0u8..16) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             let pending = fixture.complete(&fixture.source, vec![fixture.child_command(bytes.clone())]).await;
             assert_eq!(pending.children.len(), 1);
@@ -2265,7 +2362,7 @@ proptest! {
             prop_assert_eq!(starts.len(), 1);
             prop_assert_eq!(starts[0], &Payloads(vec![Payload::new(bytes)]));
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
@@ -2283,7 +2380,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 6: Child start precedes execution exactly once
     #[test]
     fn child_confirmation_is_idempotent(seed in any::<u64>(), copies in 2usize..5) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             let pending = fixture.complete(&fixture.source, vec![fixture.child_command(Vec::new())]).await;
             let child = pending.children.get(&fixture.target.workflow_id).unwrap();
@@ -2300,7 +2397,7 @@ proptest! {
             let count = history.iter().filter(|event| matches!(event.kind, HistoryEventKind::ChildWorkflowExecutionStarted { .. })).count();
             prop_assert_eq!(count, 1, "duplicate child confirmation authored duplicate history");
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
@@ -2324,7 +2421,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 10: Parent-close actions stay within the child chain.
     #[test]
     fn parent_close_checks_first_run_parent_and_initiation(seed in any::<u64>(), policy in 0u8..3, lineage in 0u8..5, lost_reply in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             let policy = match policy { 0 => ParentClosePolicy::Abandon, 1 => ParentClosePolicy::RequestCancel, _ => ParentClosePolicy::Terminate };
             fixture.create_confirmed_child_with_policy(policy).await;
@@ -2353,7 +2450,7 @@ proptest! {
             let shutdown = runtime.shutdown_handle(); shutdown.begin_shutdown(); drop(runtime);
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)).await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
@@ -2365,7 +2462,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 6: Child start precedes execution exactly once
     #[test]
     fn child_first_task_waits_for_parent_confirmation(seed in any::<u64>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             let parent = fixture.complete(&fixture.source, vec![fixture.child_command(Vec::new())]).await;
             fixture.target.parent_run_key = Some(fixture.source.run_key);
@@ -2383,13 +2480,13 @@ proptest! {
             }, 100).await.unwrap();
             prop_assert!(tasks.is_empty(), "child first task became runnable before parent recorded its start");
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 12: Reset publication is all or nothing
     #[test]
     fn complete_reset_is_visible_and_retry_uses_published_identity(seed in any::<u64>(), distinct in any::<bool>(), lost_reply in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             fixture.complete(&fixture.source, if distinct { vec![WorkflowCommand::CompleteWorkflow { result: Payloads::default() }] } else { Vec::new() }).await;
             let mut current = fixture.source.clone();
@@ -2432,13 +2529,13 @@ proptest! {
             let shutdown = runtime.shutdown_handle(); shutdown.begin_shutdown(); drop(runtime);
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)).await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 13: Reset retry preserves request and semantic order.
     #[test]
     fn reset_reconnects_child_and_retains_deleted_redirect_until_result(seed in any::<u64>(), delete_base in any::<bool>(), lost_reply in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.create_confirmed_child().await;
             fixture.complete(&fixture.source, Vec::new()).await;
@@ -2487,7 +2584,7 @@ proptest! {
             let shutdown = runtime.shutdown_handle(); shutdown.begin_shutdown(); drop(runtime);
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)).await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
@@ -2505,7 +2602,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
     #[test]
     fn oversized_successor_survives_lost_separate_start(seed in any::<u64>(), lose_publish_reply in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             let successor = RunId(uuid::Uuid::from_u128(u128::from(seed) * 8 + 5));
             let key = RunKey::derive(fixture.source.namespace_id, &fixture.source.workflow_id, successor);
@@ -2527,7 +2624,7 @@ proptest! {
             prop_assert!(restarted.workflow_timeout_tracking().snapshot().iter().any(|entry| entry.run_key == key),
                 "lost publication reply must not lose successor deadlines after intent retirement");
             Ok(())
-        })?;
+        }))?;
     }
 }
 

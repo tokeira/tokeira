@@ -199,10 +199,10 @@ WCI_Pin defaults; scaler tuning remains in the public `ComputeScaler.details` pa
 | `details` (2) | Opaque `Payload`; stored and forwarded byte-for-byte | Existing payload-size validation | Forwarded only to the configured provider |
 | `nexus_endpoint` (10) | Empty means existing direct/inert provider behavior; non-empty names a registered Nexus endpoint | No mutation-time existence check; an unresolved endpoint sets Controller_Health to misconfigured | Selects the effectful provider transport |
 
-The endpoint is resolved when an action is delivered rather than during ComputeConfig
-mutation. This preserves the existing ability to create resources in either order and
-handles endpoint deletion without making Worker Deployment state dependent on a
-second registry transaction.
+The controller resolves the endpoint during a Provider_Check and again on
+delivery. A store validates shape alone, so operators can create resources
+in either order. For example, storing a group that names `capacity` succeeds
+before that endpoint exists. The check reports the missing registration.
 
 ### Existing `ComputeScaler`
 
@@ -319,6 +319,44 @@ specific remote-provider or cloud-provider type.
 11. WHEN provider eligibility validation fails, THE
     Worker_Deployment_Registry SHALL leave the previously committed ComputeConfig
     unchanged.
+12. WHILE worker compute is enabled, THE Worker_Compute_Controller SHALL
+    check every nonempty stored configuration within one catalog sweep of
+    storage or replacement, even when no group is eligible. It SHALL repeat
+    the Provider_Check six hours after the last check. Removal stops the
+    checks and preserves the result. Restoring the same configuration
+    SHALL make a check due on the next sweep, even after a restart or
+    when the restore commits before the reconciler reads the version.
+    Criterion 13 covers the exception for a failed removal write.
+    A build created again after deletion or eviction SHALL start unchecked
+    (`service/worker/workerdeployment/util.go:449-473 @ v1.32.0`).
+13. WHEN asked to validate a stored configuration without changes, THE
+    Worker_Deployment_Registry SHALL record the Provider_Check before replying
+    and return `INVALID_ARGUMENT` on failure. A request proposing changes
+    SHALL check shape alone and leave the result unchanged. IF storage
+    rejects an early validation result, THE registry SHALL return the
+    storage error and request a retry on a best-effort basis. If storage
+    also rejects the retry request, the last stored deadline still applies.
+    Recording a committed removal is also best effort. IF that write fails,
+    THEN THE registry SHALL log a warning and return success. A hint or sweep
+    can still record the empty configuration. IF the same configuration
+    returns before either observes the removal, THEN THE controller SHALL
+    keep the previous deadline. For example, restoring `main` one hour after
+    its last check can leave five hours until the next check.
+14. WHEN checking providers, THE Worker_Compute_Controller SHALL visit keys
+    in ascending order, check the provider before the scaler, and record the
+    first failure below or an empty message for success. For example, when
+    `main` uses an unregistered `capacity` endpoint, the result is
+    `main: cannot connect to the compute provider: Nexus endpoint 'capacity' is not registered`.
+
+    | Condition | Message |
+    |---|---|
+    | No endpoint | `<key>: Could not instantiate compute provider with type '<type>'` |
+    | Unregistered endpoint | `<key>: cannot connect to the compute provider: Nexus endpoint '<name>' is not registered` |
+    | Rate-based scaler | `<key>: Could not instantiate scaling algorithm with type 'rate-based'` |
+
+    See `.kiro/specs/v132-worker-deployments/requirements.md` § Version compute
+    status and `wci/workflow/activities.go:199-232`, `wci/workflow/workflow.go:312-328,524-558`
+    in `go.temporal.io/auto-scaled-workers@v0.2.0-1.32.0.158.0`.
 
 ### Requirement 3: Scaler Decoding and Validation
 

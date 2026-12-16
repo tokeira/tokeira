@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker deployments keep separate deployment and version modifiers, report routing errors in Temporal's order and preserve routing times on unaffected versions.
+time: 2026-12-15T16:33:31+00:00
+custom:
+    Slice: aff12e1b-c3e3-4696-b306-eb941e9869fd

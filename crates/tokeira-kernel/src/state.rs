@@ -467,18 +467,18 @@ impl WorkflowState {
 
     /// Resolve the deployment version that currently controls dispatch.
     ///
-    /// Precedence (v1.31.0 `GetEffectiveDeployment`,
-    /// `service/history/workflow/util.go @ v1.31.0`): an in-flight transition
-    /// wins, then a pinned override, then the worker-reported deployment — but
-    /// only when the effective behavior is versioned. A run whose effective
-    /// behavior is UNSPECIFIED is unversioned, so its deployment is nil even if
-    /// a stale `deployment_version` lingers.
+    /// A transition takes precedence over the override target. Without either,
+    /// only a versioned run uses the reported deployment
+    /// (service/history/workflow/util.go:180-206 @ v1.32.0).
     pub fn effective_deployment(&self) -> Option<&WorkerDeploymentVersionRef> {
         let info = self.versioning_info.as_ref()?;
         if let Some(transition) = &info.version_transition {
-            return Some(transition);
+            return transition.deployment();
         }
-        if let Some(VersioningOverride::Pinned { version }) = &info.versioning_override {
+        if let Some(version) = self
+            .versioning_override()
+            .and_then(VersioningOverride::target)
+        {
             return Some(version);
         }
         (self.effective_behavior() != VersioningBehavior::Unspecified)
@@ -488,10 +488,10 @@ impl WorkflowState {
 
     /// Resolve the versioning behavior that currently controls dispatch.
     ///
-    /// Precedence (v1.31.0 `GetEffectiveVersioningBehavior`,
-    /// `service/history/workflow/util.go @ v1.31.0`): an in-flight transition
-    /// always reads as AUTO_UPGRADE; otherwise an override wins over the
-    /// worker-reported behavior; otherwise the worker-reported behavior.
+    /// A transition is always auto-upgrade. Otherwise even a pin with
+    /// unknown behavior is effectively pinned, independently of its target
+    /// (service/history/workflow/util.go:216-225 and
+    /// common/worker_versioning/worker_versioning.go:691-700 @ v1.32.0).
     pub fn effective_behavior(&self) -> VersioningBehavior {
         let Some(info) = self.versioning_info.as_ref() else {
             return VersioningBehavior::Unspecified;
@@ -500,25 +500,31 @@ impl WorkflowState {
             return VersioningBehavior::AutoUpgrade;
         }
         match &info.versioning_override {
-            Some(VersioningOverride::Pinned { .. }) => VersioningBehavior::Pinned,
+            Some(
+                VersioningOverride::Pinned { .. }
+                | VersioningOverride::OneTime { .. }
+                | VersioningOverride::PinnedUnrecognised { .. },
+            ) => VersioningBehavior::Pinned,
             Some(VersioningOverride::AutoUpgrade) => VersioningBehavior::AutoUpgrade,
             None => info.behavior,
         }
     }
 
-    /// Start an in-flight transition toward a new Worker Deployment Version.
-    ///
-    /// Mirrors v1.31.0 `MutableState.StartDeploymentTransition`
-    /// (`service/history/workflow/mutable_state_impl.go @ v1.31.0`). Pinned runs
-    /// cannot transition — a pinned workflow must stay on its version, so a
-    /// differing poller's task is dropped by the caller rather than moved.
+    /// Replace any pending target with the poller's target, including unversioned.
+    /// A pin or a redundant target rejects the move before stickiness, revision
+    /// or delivery can change. A pending target already counts as effective
+    /// (service/history/workflow/mutable_state_impl.go:9741-9789 and
+    /// service/history/workflow/util.go:180-189 @ v1.32.0).
     pub fn start_version_transition(
         &mut self,
-        target: WorkerDeploymentVersionRef,
+        target: VersionTarget,
         revision_number: i64,
     ) -> Result<(), VersionTransitionError> {
         if self.effective_behavior() == VersioningBehavior::Pinned {
             return Err(VersionTransitionError::PinnedWorkflowCannotTransition);
+        }
+        if self.effective_deployment() == target.deployment() {
+            return Err(VersionTransitionError::AlreadyEffective);
         }
 
         let info = self
@@ -541,72 +547,120 @@ impl WorkflowState {
         Ok(())
     }
 
-    /// Apply a runtime-resolved target observation at workflow-task start.
-    ///
-    /// The runtime supplies both mutable operands (policy and routing target);
-    /// this method owns only the deterministic per-run lineage transition.
-    /// The branch order matches `workflow_task_state_machine.go:495-532 @
-    /// v1.31.0`: disabled/unversioned executions preserve lineage, overrides
-    /// and equal targets clear it, AutoUpgrade and declined targets suppress
-    /// notification, and every other pinned difference records a notification.
+    /// Apply one routing answer and return the SDK flag for this start.
+    /// Revision zero is a real answer. A start without one supplies -1.
     pub fn apply_target_version_observation(
         &mut self,
         enabled: bool,
         target_deployment_version: Option<WorkerDeploymentVersionRef>,
+        revision: i64,
     ) -> bool {
-        let behavior = self.effective_behavior();
-        if !enabled || behavior == VersioningBehavior::Unspecified {
-            return false;
-        }
-
-        let has_override = self.versioning_override().is_some();
-        let effective_target = VersionTarget::from_deployment(self.effective_deployment().cloned());
-        let target = VersionTarget::from_deployment(target_deployment_version);
-        let info = self
-            .versioning_info
-            .get_or_insert_with(WorkflowVersioningInfo::default);
-
-        if has_override {
-            info.declined_target_version_upgrade = None;
-            info.last_notified_target_version = None;
-            return false;
-        }
-        if behavior == VersioningBehavior::AutoUpgrade {
-            return false;
-        }
-        if effective_target == target {
-            info.declined_target_version_upgrade = None;
-            info.last_notified_target_version = None;
-            return false;
-        }
-        if info.declined_target_version_upgrade.as_ref() == Some(&target) {
-            return false;
-        }
-
-        info.last_notified_target_version = Some(target);
-        info.declined_target_version_upgrade = None;
-        true
+        self.apply_start_target(enabled, target_deployment_version, revision)
+            .0
     }
 
-    /// Apply worker-completed versioning fields from a workflow task completion.
+    /// Return the started flag and the revision needed to reconstruct this
+    /// decision. Compare both outcomes against the same pre-start lineage so
+    /// a redundant routing answer costs no history bytes.
+    pub(crate) fn apply_start_target(
+        &mut self,
+        enabled: bool,
+        target_deployment_version: Option<WorkerDeploymentVersionRef>,
+        revision: i64,
+    ) -> (bool, i64) {
+        let behavior = self.effective_behavior();
+        if !enabled || behavior == VersioningBehavior::Unspecified {
+            return (false, 0);
+        }
+        let pinned = behavior == VersioningBehavior::Pinned;
+        let on_target = self.effective_deployment() == target_deployment_version.as_ref();
+        let info = self
+            .versioning_info
+            .as_mut()
+            .expect("versioned run has versioning info");
+        if info.versioning_override.is_some() {
+            info.clear_target_observations();
+            return (false, 0);
+        }
+        if !pinned {
+            return (false, 0);
+        }
+
+        let target = VersionTarget::from_deployment(target_deployment_version);
+        let seen = info.last_notified_revision.max(info.declined_revision);
+        // Equal revisions may re-fire a notification but can never undo a
+        // decline unless the workflow is already on target. A stale match
+        // must not erase either. The flag follows the surviving notification.
+        // service/history/workflow/workflow_task_state_machine.go:492-541,883-887 @ v1.32.0
+        let notified = info
+            .last_notified_target_version
+            .as_ref()
+            .map(|v| (v, info.last_notified_revision));
+        let declined = info
+            .declined_target_version_upgrade
+            .as_ref()
+            .map(|v| (v, info.declined_revision));
+        let previous = (notified, declined, notified.is_some());
+        let decide = |r| {
+            if r >= seen && on_target {
+                (None, None, false)
+            } else if r >= seen && (declined.is_none() || r > info.declined_revision) {
+                (Some((&target, r)), None, true)
+            } else {
+                previous
+            }
+        };
+        let outcome = decide(revision);
+        let replay_revision = if revision == 0 || outcome == decide(0) {
+            0
+        } else {
+            revision
+        };
+        let changed = outcome.2;
+        if outcome != previous {
+            // The only mutations are clearing both entries or replacing both
+            // with the incoming notification. A stale answer allocates nothing.
+            info.clear_target_observations();
+            if changed {
+                info.last_notified_target_version = Some(target);
+                info.last_notified_revision = revision;
+            }
+        }
+        (changed, replay_revision)
+    }
+
+    /// Apply the completion and report whether waiting activities need fresh delivery.
     ///
-    /// Mirrors v1.31.0 `afterAddWorkflowTaskCompletedEvent`
-    /// (`service/history/workflow/workflow_task_state_machine.go @ v1.31.0`).
+    /// Live application and replay both use the completed event's version.
+    /// Comparing the effective version would consume a move on the old worker
+    /// (service/history/workflow/workflow_task_state_machine.go:1382-1390,1438-1447 @ v1.32.0).
     pub fn apply_wft_versioning(
         &mut self,
         behavior: VersioningBehavior,
         deployment_version: Option<WorkerDeploymentVersionRef>,
         worker_deployment_name: Option<String>,
-    ) {
+    ) -> bool {
+        let previous = self.effective_deployment().cloned();
+        let previous_behavior = self.effective_behavior();
         let info = self
             .versioning_info
             .get_or_insert_with(WorkflowVersioningInfo::default);
-        // Complete the transition only when this WFT actually completed on the
-        // transition's target deployment. A WFT that was already started when
-        // the transition began can complete on the *old* deployment; that does
-        // not finish the transition, and a fresh WFT is scheduled to drive it.
-        if info.version_transition.as_ref() == deployment_version.as_ref() {
+        // Matching can discard activities during a transition, even if the
+        // target returns to the original build. A task already running on a
+        // different build leaves the transition open and cannot release them.
+        // service/history/workflow/workflow_task_state_machine.go:1341-1355,1391-1405
+        // and service/history/workflow/mutable_state_impl.go:9825-9856 @ v1.32.0
+        let completed_transition = info
+            .version_transition
+            .as_ref()
+            .is_some_and(|target| target.deployment() == deployment_version.as_ref());
+        if completed_transition {
             info.version_transition = None;
+        }
+        if matches!(&info.versioning_override, Some(VersioningOverride::OneTime { target })
+            if Some(target) == deployment_version.as_ref())
+        {
+            info.versioning_override = None;
         }
         info.behavior = behavior;
         if behavior == VersioningBehavior::Unspecified {
@@ -624,6 +678,17 @@ impl WorkflowState {
         // An unversioned worker that reports a deployment name still records it.
         self.worker_deployment_name = worker_deployment_name;
         self.compact_versioning_info();
+        let effective_behavior = self.effective_behavior();
+        // An eager first task can have an exact start route even without a
+        // pin. Retaining it bypasses matching when current is later unset.
+        // service/history/worker_versioning_util.go:200-211 and
+        // common/worker_versioning/worker_versioning.go:268-285 @ v1.32.0
+        if effective_behavior == VersioningBehavior::AutoUpgrade {
+            self.release_start_route();
+        }
+        completed_transition
+            || effective_behavior != previous_behavior
+            || self.effective_deployment() != previous.as_ref()
     }
 
     /// Add the version a recorded workflow task completion reported to the run's
@@ -715,17 +780,18 @@ impl WorkflowState {
         }
     }
 
-    /// Update the execution-scoped versioning override while preserving any
-    /// other populated versioning fields.
-    pub fn set_versioning_override(&mut self, override_: Option<VersioningOverride>) {
+    /// Return whether pending delivery needs a fresh route. Compare the
+    /// effective values so an override masked by an in-flight transition
+    /// leaves the transition intact (service/history/workflow/util.go:180-225
+    /// and service/history/workflow/mutable_state_impl.go:5972-5974,6038-6075 @ v1.32.0).
+    pub fn set_versioning_override(&mut self, override_: Option<VersioningOverride>) -> bool {
+        let previous = self.effective_deployment().cloned();
+        let behavior = self.effective_behavior();
         match override_ {
             Some(override_) => {
-                // A pinned override immediately becomes the effective deployment,
-                // so DescribeWorkflowExecution must expose its deployment name.
-                // AUTO_UPGRADE deliberately leaves the last worker deployment name
-                // unchanged (`updateVersioningOverride`,
-                // `service/history/workflow/mutable_state_impl.go @ v1.31.0`).
-                if let VersioningOverride::Pinned { version } = &override_ {
+                // Only a routing target updates the name immediately
+                // (service/history/workflow/mutable_state_impl.go:6027-6035 @ v1.32.0).
+                if let Some(version) = override_.target() {
                     self.worker_deployment_name = Some(version.deployment_name.clone());
                 }
                 self.versioning_info
@@ -748,6 +814,27 @@ impl WorkflowState {
                     self.worker_deployment_name = None;
                 }
             }
+        }
+        // A pin replaced by a move to the same build still loses its exact
+        // start route. Otherwise that route bypasses live routing even after
+        // the move clears (service/history/workflow/workflow_task_state_machine.go:1382-1390
+        // and service/history/workflow/util.go:180-206 @ v1.32.0).
+        self.release_start_route();
+        if self.effective_behavior() == behavior && self.effective_deployment() == previous.as_ref()
+        {
+            return false;
+        }
+        if let Some(info) = &mut self.versioning_info {
+            info.version_transition = None;
+        }
+        self.sticky = None;
+        true
+    }
+
+    fn release_start_route(&mut self) {
+        // A legacy build assignment has no deployment and survives the move.
+        if self.deployment.take().is_some() {
+            self.build_id = None;
         }
     }
 
@@ -773,6 +860,9 @@ pub enum VersionTransitionError {
     /// Pinned workflows cannot start deployment-version transitions.
     #[error("pinned workflow cannot start a deployment-version transition")]
     PinnedWorkflowCannotTransition,
+    /// An internal caller failed to compare the poller with the effective deployment.
+    #[error("start transition should receive a version different from effective version")]
+    AlreadyEffective,
 }
 
 /// Authoritative record of a pending workflow task.
@@ -831,9 +921,15 @@ pub struct PendingWorkflowTask {
     /// updates without consulting mutable runtime configuration.
     #[serde(default)]
     pub target_version_changed_enabled: bool,
-    /// Routing target observed at task start. `None` means the unversioned
-    /// target, not an unresolved target; runtime always resolves it before
-    /// invoking the pure transition.
+    /// Replay operand for a start that may materialize after a restart.
+    /// Stored outside the frozen pending-task layout with the lineage.
+    #[serde(skip)]
+    pub target_revision_number: i64,
+    /// Modern routing records the target for change notifications. An empty
+    /// deployment name identifies a legacy build matched at start, which can
+    /// differ from the run's assignment after a redirect. Older tasks with
+    /// `None` compare against the empty build ID, just like an unversioned
+    /// start (service/history/api/respondworkflowtaskcompleted/api.go:231-242 @ v1.32.0).
     #[serde(default)]
     pub target_deployment_version: Option<WorkerDeploymentVersionRef>,
     /// Continue-as-new Advice recorded when this task last started and
@@ -844,6 +940,17 @@ pub struct PendingWorkflowTask {
     /// `proto/internal/temporal/server/api/persistence/v1/executions.proto:90-93 @ v1.31.0`).
     #[serde(default)]
     pub advice: RecordedAdvice,
+}
+
+impl PendingWorkflowTask {
+    /// A retained schedule can outlive its start. A new attempt must never
+    /// materialize the failed worker's build or routing decision.
+    pub(crate) fn clear_start_target(&mut self) {
+        self.target_worker_deployment_version_changed = false;
+        self.target_version_changed_enabled = false;
+        self.target_revision_number = 0;
+        self.target_deployment_version = None;
+    }
 }
 
 /// The continue-as-new Advice recorded on a `WorkflowTaskStarted` event: the
@@ -1398,6 +1505,49 @@ pub struct PendingNexusOperation {
     pub cancellation: Option<NexusOperationCancellation>,
 }
 
+pub(crate) mod versioning_with_revisions {
+    //! Start and continue-as-new events must carry the same decline across
+    //! recovery. Commands and TKH3 include the revisions directly, while
+    //! the positional hot state and TKH2 share the frozen, revisionless type.
+
+    use super::{VersionTarget, WorkflowVersioningInfo};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Preserve absent wrappers, including on a mixed TKH3 batch.
+    pub(crate) fn serialize<S: Serializer>(
+        value: &Option<WorkflowVersioningInfo>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        // Named targets can round-trip through positional history. Commands
+        // and events have no workflow-state section 12 for the unversioned case.
+        if value
+            .as_ref()
+            .is_some_and(|info| info.version_transition == Some(VersionTarget::Unversioned))
+        {
+            return Err(serde::ser::Error::custom(
+                "an inherited move to unversioned would be lost",
+            ));
+        }
+        value
+            .as_ref()
+            .map(|info| (info, info.last_notified_revision, info.declined_revision))
+            .serialize(serializer)
+    }
+
+    /// Only the revised form reaches this reader. Frozen events use the
+    /// positional type directly and leave both revisions at zero.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<WorkflowVersioningInfo>, D::Error> {
+        let value = Option::<(WorkflowVersioningInfo, i64, i64)>::deserialize(deserializer)?;
+        Ok(value.map(|(mut info, notified, declined)| {
+            info.last_notified_revision = notified;
+            info.declined_revision = declined;
+            info
+        }))
+    }
+}
+
 /// Stored form of `WorkflowExecutionVersioningInfo` for one run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowVersioningInfo {
@@ -1407,9 +1557,12 @@ pub struct WorkflowVersioningInfo {
     pub deployment_version: Option<WorkerDeploymentVersionRef>,
     /// Execution-scoped override with precedence over behavior.
     pub versioning_override: Option<VersioningOverride>,
-    /// In-flight transition target while a task is moving to a new version.
-    pub version_transition: Option<WorkerDeploymentVersionRef>,
-    /// Monotonic routing-decision counter used as a dispatch staleness fence.
+    /// A present target can itself be unversioned. The positional snapshot
+    /// holds only named targets. Storage restores the other case from section 12.
+    #[serde(with = "transition_version")]
+    pub version_transition: Option<VersionTarget>,
+    /// Dispatch revision of the current directive. Moving to the default
+    /// queue can reset it to zero (service/matching/task_queue_partition_manager.go:2139,2215,2263-2267 @ v1.32.0).
     pub revision_number: i64,
     /// Continue-as-new behavior for the first task of this run and retries.
     pub continue_as_new_initial_versioning_behavior: ContinueAsNewVersioningBehavior,
@@ -1429,9 +1582,23 @@ pub struct WorkflowVersioningInfo {
     /// Target the current Continue-as-New chain has already declined.
     #[serde(default)]
     pub declined_target_version_upgrade: Option<VersionTarget>,
+    /// Matching revision of the last notification, independent of the
+    /// dispatch fence. Storage keeps both revisions in the state extension.
+    #[serde(skip)]
+    pub last_notified_revision: i64,
+    /// Revision inherited with the decline. Zero includes legacy declines.
+    #[serde(skip)]
+    pub declined_revision: i64,
 }
 
 impl WorkflowVersioningInfo {
+    fn clear_target_observations(&mut self) {
+        self.last_notified_target_version = None;
+        self.last_notified_revision = 0;
+        self.declined_target_version_upgrade = None;
+        self.declined_revision = 0;
+    }
+
     /// Whether this value carries routing-facing execution versioning data.
     ///
     /// Legacy BuildIds bookkeeping alone must not manufacture a non-empty
@@ -1464,7 +1631,33 @@ pub struct WorkerDeploymentVersionRef {
     pub build_id: String,
 }
 
-/// Version target retained by per-run notification lineage.
+mod transition_version {
+    //! Keep the frozen optional version in positional state and history.
+    //! A pending move belongs to the run and never passes to a successor.
+    use super::{VersionTarget, WorkerDeploymentVersionRef};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        target: &Option<VersionTarget>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        target
+            .as_ref()
+            .and_then(VersionTarget::deployment)
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<VersionTarget>, D::Error> {
+        Ok(
+            Option::<WorkerDeploymentVersionRef>::deserialize(deserializer)?
+                .map(VersionTarget::Deployment),
+        )
+    }
+}
+
+/// Version target retained by transitions and per-run notification lineage.
 ///
 /// `Option<VersionTarget>` is intentionally two-layered: `None` means no
 /// observation exists, while `Some(Unversioned)` preserves a present Temporal
@@ -1478,6 +1671,15 @@ pub enum VersionTarget {
 }
 
 impl VersionTarget {
+    /// The effective deployment of a present target. An unversioned target
+    /// masks the previous deployment even though it has no version of its own.
+    pub fn deployment(&self) -> Option<&WorkerDeploymentVersionRef> {
+        match self {
+            Self::Deployment(version) => Some(version),
+            Self::Unversioned => None,
+        }
+    }
+
     /// Convert a runtime-resolved routing target into its durable lineage form.
     pub fn from_deployment(version: Option<WorkerDeploymentVersionRef>) -> Self {
         version.map_or(Self::Unversioned, Self::Deployment)
@@ -1521,6 +1723,39 @@ pub enum VersioningOverride {
     Pinned { version: WorkerDeploymentVersionRef },
     /// Force the execution into auto-upgrade behavior.
     AutoUpgrade,
+    // Postcard stores variant indices in history and state. Append only.
+    /// Route to this version until a task completes there.
+    OneTime {
+        /// Both deployment name and build ID must match.
+        target: WorkerDeploymentVersionRef,
+    },
+    /// Preserve a nonzero, unknown pinned behavior without routing to its version.
+    PinnedUnrecognised {
+        /// Checked against the queue even though the override has no target.
+        version: WorkerDeploymentVersionRef,
+        /// Raw enum value retained for history and describe.
+        behavior: i32,
+    },
+}
+
+impl VersioningOverride {
+    /// Explicit routing and inheritance target. Unknown pin behaviors have
+    /// none (common/worker_versioning/worker_versioning.go:654-689 @ v1.32.0).
+    pub fn target(&self) -> Option<&WorkerDeploymentVersionRef> {
+        match self {
+            Self::Pinned { version } | Self::OneTime { target: version } => Some(version),
+            Self::PinnedUnrecognised { .. } | Self::AutoUpgrade => None,
+        }
+    }
+
+    /// Version to check when the wire form requires membership. A pin's
+    /// behavior does not affect validation (common/worker_versioning/worker_versioning.go:821-839 @ v1.32.0).
+    pub fn membership_version(&self) -> Option<&WorkerDeploymentVersionRef> {
+        match self {
+            Self::PinnedUnrecognised { version, .. } => Some(version),
+            _ => self.target(),
+        }
+    }
 }
 
 /// SDK-authored summary/details metadata retained with the run.
@@ -1821,6 +2056,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stale_match_cannot_clear_a_notification_and_a_fresh_match_can() {
+        let mut state = open_state();
+        let pin = version("d", "pin");
+        state.versioning_info = Some(WorkflowVersioningInfo {
+            behavior: VersioningBehavior::Pinned,
+            deployment_version: Some(pin.clone()),
+            ..Default::default()
+        });
+        assert!(!state.apply_target_version_observation(true, None, -1));
+        assert!(state.apply_target_version_observation(true, None, 0));
+        assert!(state.apply_target_version_observation(true, Some(version("d", "new")), 7));
+        let notified = state.versioning_info.clone();
+        assert!(state.apply_target_version_observation(true, Some(pin.clone()), 6));
+        assert!(state.apply_target_version_observation(true, None, 5));
+        assert_eq!(state.versioning_info, notified);
+        assert!(state.apply_target_version_observation(true, None, 7));
+        assert_eq!(
+            state
+                .versioning_info
+                .as_ref()
+                .unwrap()
+                .last_notified_target_version,
+            Some(VersionTarget::Unversioned)
+        );
+        assert!(!state.apply_target_version_observation(true, Some(pin), 7));
+        let info = state.versioning_info.unwrap();
+        assert_eq!(info.last_notified_target_version, None);
+        assert_eq!(info.last_notified_revision, 0);
+    }
+
+    #[test]
     fn effective_versioning_precedence_prefers_transition_then_override_then_behavior() {
         let behavior_version = version("deployment", "behavior");
         let override_version = version("deployment", "override");
@@ -1850,7 +2116,7 @@ pub(crate) mod tests {
             .versioning_info
             .as_mut()
             .expect("versioning info")
-            .version_transition = Some(transition_version.clone());
+            .version_transition = Some(VersionTarget::Deployment(transition_version.clone()));
         assert_eq!(state.effective_behavior(), VersioningBehavior::AutoUpgrade);
         assert_eq!(state.effective_deployment(), Some(&transition_version));
     }
@@ -1924,7 +2190,7 @@ pub(crate) mod tests {
         });
         let before = state.clone();
 
-        let result = state.start_version_transition(target_version, 12);
+        let result = state.start_version_transition(VersionTarget::Deployment(target_version), 12);
 
         assert_eq!(
             result,
@@ -1949,6 +2215,7 @@ pub(crate) mod tests {
             schedule_to_start_deadline: None,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             logical_seq: LogicalTaskSeq(2),
             scheduled_event_id: 10,
@@ -1960,13 +2227,16 @@ pub(crate) mod tests {
         state.workflow_task_attempt = 5;
 
         state
-            .start_version_transition(target_version.clone(), 42)
+            .start_version_transition(VersionTarget::Deployment(target_version.clone()), 42)
             .expect("unpinned workflow can transition");
 
         let info = state
             .versioning_info
             .expect("transition creates versioning info");
-        assert_eq!(info.version_transition, Some(target_version));
+        assert_eq!(
+            info.version_transition,
+            Some(VersionTarget::Deployment(target_version))
+        );
         assert_eq!(info.revision_number, 42);
         assert_eq!(state.sticky, None);
         let pending = state.pending_workflow_task.expect("pending workflow task");
@@ -1986,6 +2256,7 @@ pub(crate) mod tests {
             schedule_to_start_deadline: None,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             logical_seq: LogicalTaskSeq(2),
             scheduled_event_id: 10,
@@ -1997,7 +2268,7 @@ pub(crate) mod tests {
         state.workflow_task_attempt = 5;
 
         state
-            .start_version_transition(target_version.clone(), 42)
+            .start_version_transition(VersionTarget::Deployment(target_version.clone()), 42)
             .expect("unpinned workflow can transition");
 
         let pending = state.pending_workflow_task.expect("pending workflow task");
@@ -2048,7 +2319,7 @@ pub(crate) mod tests {
             behavior: VersioningBehavior::AutoUpgrade,
             deployment_version: None,
             versioning_override: None,
-            version_transition: Some(transition_version.clone()),
+            version_transition: Some(VersionTarget::Deployment(transition_version.clone())),
             revision_number: 9,
             continue_as_new_initial_versioning_behavior:
                 ContinueAsNewVersioningBehavior::Unspecified,
@@ -2061,7 +2332,10 @@ pub(crate) mod tests {
             Some("deployment".into()),
         );
         let info = state.versioning_info.as_ref().expect("versioning info");
-        assert_eq!(info.version_transition, Some(transition_version.clone()));
+        assert_eq!(
+            info.version_transition,
+            Some(VersionTarget::Deployment(transition_version.clone()))
+        );
         assert_eq!(info.deployment_version, Some(other_version));
         assert_eq!(state.effective_deployment(), Some(&transition_version));
 

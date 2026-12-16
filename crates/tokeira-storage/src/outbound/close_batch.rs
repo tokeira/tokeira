@@ -28,7 +28,7 @@ pub(crate) fn fits(cost: WriteCost, budget: WriteBudget) -> bool {
 
 /// Price the SQL payload envelope, overflow rows and the separately stored target.
 pub(crate) fn intent_cost(row: &IntentRow) -> Result<WriteCost> {
-    let bytes = postcard::to_allocvec(&(1_u32, &row.payload))?.len();
+    let bytes = crate::outbound::intent_codec::encode(&row.payload)?.len();
     Ok(WriteCost {
         rows: value_parts::parts_of(bytes),
         bytes: bytes

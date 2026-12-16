@@ -519,27 +519,26 @@ async fn a_resets_reapplied_updates_count_in_flight() -> Result<()> {
 
     let base = stored(&store, run_key).await?;
     let new_run_id = RunId::new();
-    runtime
-        .reset_workflow(
-            ExecutionRef {
-                namespace_id,
-                workflow_id: WorkflowId(WORKFLOW.to_string()),
-                run_id: Some(base.run_id),
-            },
-            ResetRequest {
-                // The first task's WorkflowTaskCompleted, before every acceptance.
-                fork_event_id: 4,
-                new_run_id,
-                reapply_exclude_signal: false,
-                reapply_exclude_update: false,
-                post_reset_versioning_overrides: Vec::new(),
-                expected_current_run_key: None,
-                reason: "reapply the accepted updates".to_string(),
-                request: context("reset"),
-                now: OffsetDateTime::now_utc(),
-            },
-        )
-        .await?;
+    Box::pin(runtime.reset_workflow(
+        ExecutionRef {
+            namespace_id,
+            workflow_id: WorkflowId(WORKFLOW.to_string()),
+            run_id: Some(base.run_id),
+        },
+        ResetRequest {
+            // The first task's WorkflowTaskCompleted, before every acceptance.
+            fork_event_id: 4,
+            new_run_id,
+            reapply_exclude_signal: false,
+            reapply_exclude_update: false,
+            post_reset_versioning_overrides: Vec::new(),
+            expected_current_run_key: None,
+            reason: "reapply the accepted updates".to_string(),
+            request: context("reset"),
+            now: OffsetDateTime::now_utc(),
+        },
+    ))
+    .await?;
     let successor = stored(
         &store,
         RunKey::derive(namespace_id, &WorkflowId(WORKFLOW.to_string()), new_run_id),

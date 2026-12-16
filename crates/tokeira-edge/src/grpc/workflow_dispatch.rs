@@ -299,6 +299,30 @@ async fn receive_start_response(
     }
 }
 
+fn forwarded_start_error(error: anyhow::Error) -> Status {
+    if error.is::<WorkflowOfferRejected>() {
+        return stale_offer_status();
+    }
+    if let Some(rejected) = error.downcast_ref::<tokeira_runtime::KernelRejected>() {
+        match rejected.0 {
+            tokeira_kernel::Reject::MissingRun
+            | tokeira_kernel::Reject::RunClosed(_)
+            | tokeira_kernel::Reject::NoPendingWorkflowTask
+            | tokeira_kernel::Reject::WorkflowPaused
+            | tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
+            | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. } => {
+                return stale_offer_status();
+            }
+            // service/history/workflow/mutable_state_impl.go:9756-9759 @ v1.32.0
+            tokeira_kernel::Reject::DeploymentAlreadyEffective => {
+                return Status::internal(rejected.0.to_string());
+            }
+            _ => {}
+        }
+    }
+    Status::unavailable(error.to_string())
+}
+
 fn stale_offer_status() -> Status {
     let mut status = Status::not_found("workflow offer is no longer startable");
     status.metadata_mut().insert(
@@ -548,25 +572,7 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
             .runtime
             .start_prepared_workflow_task(prepared, task, worker)
             .await
-            .map_err(|error| {
-                if error.is::<WorkflowOfferRejected>() {
-                    return stale_offer_status();
-                }
-                if let Some(rejected) = error.downcast_ref::<tokeira_runtime::KernelRejected>() {
-                    match rejected.0 {
-                        tokeira_kernel::Reject::MissingRun
-                        | tokeira_kernel::Reject::RunClosed(_)
-                        | tokeira_kernel::Reject::NoPendingWorkflowTask
-                        | tokeira_kernel::Reject::WorkflowPaused
-                        | tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
-                        | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. } => {
-                            return stale_offer_status();
-                        }
-                        _ => {}
-                    }
-                }
-                Status::unavailable(error.to_string())
-            })?;
+            .map_err(forwarded_start_error)?;
         let task_token = crate::task_token::encode(started.token.clone(), namespace_id)
             .map_err(|_| Status::internal("failed to encode workflow token"))?;
         // Match the immutable poll-history boundary, including a transient or
@@ -685,6 +691,16 @@ mod tests {
             }
             Ok(None)
         }
+    }
+
+    #[test]
+    fn equal_transition_target_is_internal_on_both_start_paths() {
+        let rejection =
+            || tokeira_runtime::KernelRejected(tokeira_kernel::Reject::DeploymentAlreadyEffective);
+        let forwarded = forwarded_start_error(anyhow::Error::new(rejection()));
+        assert_eq!(forwarded.code(), tonic::Code::Internal);
+        let local = Status::from(EdgeError::from(anyhow!(rejection().to_string())));
+        assert_eq!(local.code(), tonic::Code::Internal);
     }
 
     #[tokio::test(start_paused = true)]

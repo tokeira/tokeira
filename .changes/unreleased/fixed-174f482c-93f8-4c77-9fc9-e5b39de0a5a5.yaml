@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker polls and version updates preserve deployment conflict tokens. Mixed builds can return different tokens and reject mismatches. Finish the rollout before relying on tokens.
+time: 2026-12-15T20:10:08+00:00
+custom:
+    Slice: 174f482c-93f8-4c77-9fc9-e5b39de0a5a5

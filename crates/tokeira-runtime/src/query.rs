@@ -712,6 +712,7 @@ mod tests {
                 deployment_version: None,
                 worker_deployment_name: None,
                 sticky: Some(tokeira_kernel::StickySpec {
+                    legacy_deployment: false,
                     queue: tokeira_types::TaskQueueName("sticky-q".into()),
                     schedule_to_start_timeout: time::Duration::seconds(30),
                 }),

@@ -1,0 +1,5 @@
+kind: fixed
+body: gRPC resource exhaustion headers use Temporal's short cause and scope names.
+time: 2026-12-15T17:27:34+00:00
+custom:
+    Slice: 683a7836-e6fb-4a44-97d3-54635c78a39b

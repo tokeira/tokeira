@@ -54,6 +54,7 @@ pub(crate) async fn reset_successor(repo: &dyn RunRepository) -> Result<Workflow
             suggest_continue_as_new_reasons: vec![],
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
     ] {

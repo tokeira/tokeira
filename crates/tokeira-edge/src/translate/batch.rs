@@ -443,6 +443,10 @@ pub fn start_batch_request_to_edge(
                     .map(|fault| format!("error parsing UpdateMask: {fault}"))
                     .or(update.priority_fault.map(|fault| fault.to_string())),
                 versioning_override: update.override_fault,
+                implied_pinned: update.implied_pinned,
+                membership: update.checked_override.as_ref()
+                    .filter(|value| value.checks_membership())
+                    .and_then(|value| crate::translate::to_internal::versioning_override_to_kernel(value).membership_version().cloned()),
                 merge: update.merge_fault,
             };
             let versioning_override = kernel_override_change(update.versioning_override);

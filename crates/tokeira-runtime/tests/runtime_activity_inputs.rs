@@ -768,7 +768,7 @@ proptest! {
     ) {
         let delivered = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(deliver(path, &activities))
+            .block_on(Box::pin(deliver(path, &activities)))
             .unwrap();
         prop_assert_eq!(delivered.len(), activities.len());
         for (index, scheduled) in activities.iter().enumerate() {
@@ -999,7 +999,7 @@ proptest! {
     ) {
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(take_steps(&activities, &steps))
+            .block_on(Box::pin(take_steps(&activities, &steps)))
             .unwrap();
     }
 }

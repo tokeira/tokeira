@@ -8,7 +8,8 @@ use anyhow::{Result, ensure};
 use time::OffsetDateTime;
 use tokeira_kernel::{
     ChildStartConfirmedRequest, ChildStartResult, ChildStartSeed, Command, HistoryEventKind,
-    LoadedRun, StartRequest, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState,
+    LoadedRun, StartRequest, VersioningOverride, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
+    WorkflowState,
 };
 use tokeira_storage::{CommitResult, OperationRow, RecoveryError, RunRepository};
 use tokeira_types::{ExecutionRef, ExecutionStatus, RequestContext, RequestId, RunId, RunKey};
@@ -185,17 +186,98 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             run: source.run_key,
             detail: "child initiation reuse policy requires verified repair",
         })?;
+        // A missing namespace wins over a membership refusal
+        // (service/history/transfer_queue_active_task_executor.go:933-956 @ v1.32.0).
+        attempt.validate(owner)?;
+        if let Some(resolver) = &self.namespace_resolver
+            && resolver.name_for_id(namespace_id).await?.is_none()
+        {
+            return self
+                .confirm_child(
+                    &row,
+                    &attempt,
+                    owner,
+                    child_workflow_id.clone(),
+                    ChildStartResult::Failed {
+                        cause: "NAMESPACE_NOT_FOUND".into(),
+                    },
+                )
+                .await;
+        }
         let lane = self.pick_lane(source.run_key);
         let mut retries = 0;
-        let seed = loop {
+        let explicit = event.kind.child_versioning_override();
+        let registry = self.deployment_registry();
+        let (seed, reactivation) = loop {
             attempt.validate(owner)?;
-            if let Some(seed) = source
+            let committed = source
                 .outbound
                 .as_ref()
-                .and_then(|outbound| outbound.child_seeds.get(&initiating_event))
-                .cloned()
-            {
-                break seed;
+                .and_then(|outbound| outbound.child_seeds.get(&initiating_event));
+            if let Some(seed) = committed {
+                // A seed reserves identity, not membership. A verified
+                // destination, however, owes only confirmation and first-task
+                // release. Reporting failure after a lost reply would orphan
+                // that child. Every actual start attempt below checks again
+                // (service/history/api/startworkflow/api.go:138-142 @ v1.32.0).
+                let target = RunKey::derive(namespace_id, child_workflow_id, seed.child_run_id);
+                if let LoadedRun::Existing(child) = self.repo.load_outbound_source(target).await? {
+                    self.verify_child_start(&source, initiating_event, seed, &child, &row)
+                        .await?;
+                    return self
+                        .confirm_child(
+                            &row,
+                            &attempt,
+                            owner,
+                            child_workflow_id.clone(),
+                            ChildStartResult::Started {
+                                child_run_id: seed.child_run_id,
+                                workflow_type: workflow_type.clone(),
+                            },
+                        )
+                        .await;
+                }
+            }
+            // The initiated event already uses v0.32 pins, even for deprecated
+            // input. An unknown pin behavior needs membership but has no target
+            // (common/worker_versioning/worker_versioning.go:654-689,821-829 @ v1.32.0).
+            let reactivation =
+                if let Some(version) = explicit.and_then(VersioningOverride::membership_version) {
+                    // Unlike a direct request on an unversioned service,
+                    // recovery can run before the production engine installs
+                    // the registry. The same empty slot on a bare runtime
+                    // keeps the child pending too. Bypassing membership here
+                    // could permanently admit an invalid child during startup.
+                    let registry = registry.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "child version membership awaiting deployment registry installation"
+                        )
+                    })?;
+                    let member = registry
+                        .child_membership(namespace_id, task_queue, version)
+                        .await?;
+                    if !member.present {
+                        // Only a membership miss is terminal. A lookup failure must
+                        // leave the operation live for redelivery
+                        // (service/history/transfer_queue_active_task_executor.go:1113-1123 @ v1.32.0).
+                        return self
+                            .confirm_child(
+                                &row,
+                                &attempt,
+                                owner,
+                                child_workflow_id.clone(),
+                                ChildStartResult::Failed {
+                                    cause: "INVALID_VERSIONING_OVERRIDE".into(),
+                                },
+                            )
+                            .await;
+                    };
+                    member.reactivation
+                } else {
+                    crate::VersionReactivation::Unchecked
+                };
+            if let Some(seed) = committed {
+                break (seed.clone(), reactivation);
             }
             // Registry observations are selected against this exact source
             // sequence. An OCC loser never sends its uncommitted candidate.
@@ -228,9 +310,15 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     source.priority.as_ref(),
                     priority.as_ref(),
                 ),
-                versioning_info: self
-                    .child_versioning_from_state(&source, namespace_id, task_queue)
-                    .await?,
+                // No inherited source, build or override survives an explicit
+                // choice, including auto-upgrade
+                // (service/history/transfer_queue_active_task_executor.go:965-1023,1692-1717 @ v1.32.0).
+                versioning_info: if explicit.is_some() {
+                    None
+                } else {
+                    self.child_versioning_from_state(&source, namespace_id, task_queue)
+                        .await?
+                },
             };
             source
                 .outbound
@@ -250,31 +338,18 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
                 result => {
                     source = require_applied(result)?;
-                    break candidate;
+                    break (candidate, reactivation);
                 }
             }
         };
         attempt.validate(owner)?;
-        if let Some(resolver) = &self.namespace_resolver
-            && resolver.name_for_id(namespace_id).await?.is_none()
-        {
-            return self
-                .confirm_child(
-                    &row,
-                    &attempt,
-                    owner,
-                    child_workflow_id.clone(),
-                    ChildStartResult::Failed {
-                        cause: "NAMESPACE_NOT_FOUND".into(),
-                    },
-                )
-                .await;
-        }
         let target = RunKey::derive(namespace_id, child_workflow_id, seed.child_run_id);
-        if let LoadedRun::Existing(child) = self.repo.load_outbound_source(target).await? {
-            self.verify_child_start(&source, initiating_event, &seed, &child, &row)
-                .await?;
-            return self
+        // First confirm the verified creation on the parent. Neither its
+        // started record nor first-task release waits on the registry
+        // (service/history/transfer_queue_active_task_executor.go:1157-1173 and
+        // service/history/api/worker_versioning_util.go:56-61 @ v1.32.0).
+        let confirm_started = async {
+            let result = self
                 .confirm_child(
                     &row,
                     &attempt,
@@ -286,7 +361,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     },
                 )
                 .await;
-        }
+            if let Some(registry) = &registry {
+                let value = explicit
+                    .or_else(|| seed.versioning_info.as_ref()?.versioning_override.as_ref());
+                registry.reactivate_override(namespace_id, value, reactivation);
+            }
+            result
+        };
         // Closed workflow-ID reuse is distinct from a retry of this exact run.
         // Only these documented statuses admit ALLOW_DUPLICATE_FAILED_ONLY
         // (resolveWorkflowIDReusePolicy, service/history/api/workflow_id_dedup.go @ v1.31.0).
@@ -321,18 +402,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 if let LoadedRun::Existing(child) = self.repo.load_outbound_source(target).await? {
                     self.verify_child_start(&source, initiating_event, &seed, &child, &row)
                         .await?;
-                    return self
-                        .confirm_child(
-                            &row,
-                            &attempt,
-                            owner,
-                            child_workflow_id.clone(),
-                            ChildStartResult::Started {
-                                child_run_id: seed.child_run_id,
-                                workflow_type: workflow_type.clone(),
-                            },
-                        )
-                        .await;
+                    return confirm_started.await;
                 }
                 // Only a size refusal leaves the terminate without a child. A
                 // fresh discovery also resumes this state after a release cutover.
@@ -382,17 +452,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         if let LoadedRun::Existing(child) = self.repo.load_outbound_source(target).await? {
             self.verify_child_start(&source, initiating_event, &seed, &child, &row)
                 .await?;
-            self.confirm_child(
-                &row,
-                &attempt,
-                owner,
-                child_workflow_id.clone(),
-                ChildStartResult::Started {
-                    child_run_id: seed.child_run_id,
-                    workflow_type: workflow_type.clone(),
-                },
-            )
-            .await
+            confirm_started.await
         } else {
             match result? {
                 CommitResult::CurrentExecutionConflict { .. } => Ok(()),
@@ -842,7 +902,7 @@ pub(super) fn child_start_request(
         task_queue: task_queue.clone(),
         deployment: None,
         build_id: None,
-        versioning_override: None,
+        versioning_override: event.kind.child_versioning_override().cloned(),
         workflow_start_delay: cron_schedule
             .as_ref()
             .filter(|schedule| !schedule.is_empty())

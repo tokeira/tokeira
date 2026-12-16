@@ -24,8 +24,8 @@ use tokeira_types::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-/// Current postcard document version for controller and action records.
-pub const WORKER_COMPUTE_RECORD_FORMAT_VERSION: u16 = 1;
+/// Current postcard document version for controller records.
+pub const WORKER_COMPUTE_RECORD_FORMAT_VERSION: u16 = 2;
 /// Hard safety bound represented by namespace slot rows `0..=99`.
 pub const WORKER_COMPUTE_NAMESPACE_SLOT_LIMIT: usize = 100;
 /// Number of UUID-derived action due buckets.
@@ -58,6 +58,22 @@ pub struct WorkerComputeScalingGroupState {
     pub last_failure_category: Option<WorkerComputeFailureCategory>,
 }
 
+/// Last validation of a stored configuration, independent of scaling eligibility.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerComputeProviderCheck {
+    /// Controller keys survive deletion. Matching a check to its version relies
+    /// on successive versions of one build having distinct creation times so a
+    /// reused build starts unchecked (service/worker/workerdeployment/util.go:449-473 @ v1.32.0).
+    pub version_create_time: OffsetDateTime,
+    /// Time of the check, preserved across scaling decisions.
+    pub checked_at: OffsetDateTime,
+    /// Empty on success, otherwise the first failing scaling group's diagnostic.
+    pub error_message: String,
+    /// The empty configuration's digest makes any restored configuration due
+    /// without changing the last check time or diagnostic.
+    pub config_digest: ConfigurationFingerprint,
+}
+
 /// Durable state for one exact Worker Deployment Version controller.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerComputeControllerRecord {
@@ -83,8 +99,48 @@ pub struct WorkerComputeControllerRecord {
     pub groups: BTreeMap<ScalingGroupId, WorkerComputeScalingGroupState>,
     /// Earliest metrics evaluation requested by any group.
     pub next_metrics_poll_at: Option<OffsetDateTime>,
-    /// Last successful catalog reconciliation.
+    /// Last successful catalog reconciliation. Sweeps skip inactivation of
+    /// already inactive records, so a record created only for a provider check
+    /// keeps the Unix epoch until admission.
     pub reconciled_at: OffsetDateTime,
+    /// The DSQL codec appends this separately to keep the positional prefix readable.
+    #[serde(skip)]
+    pub provider_check: Option<WorkerComputeProviderCheck>,
+}
+
+impl WorkerComputeControllerRecord {
+    // An absent row is distinct from the initial revision of an admitted controller.
+    // Both repositories compare under their write fence before calling this helper.
+    pub(crate) fn with_provider_check(
+        current: Option<Self>,
+        key: &ControllerInstanceKey,
+        namespace_name: &str,
+        check: WorkerComputeProviderCheck,
+    ) -> Result<Self> {
+        let mut record = current.unwrap_or_else(|| Self {
+            format_version: WORKER_COMPUTE_RECORD_FORMAT_VERSION,
+            key: key.clone(),
+            namespace_name: namespace_name.to_owned(),
+            revision: 0,
+            lifecycle: WorkerComputeControllerLifecycle::Inactive,
+            slot: None,
+            owner: None,
+            owner_epoch: 0,
+            lease_until: None,
+            groups: BTreeMap::new(),
+            next_metrics_poll_at: None,
+            // The positional record prefix requires a timestamp even before admission.
+            reconciled_at: OffsetDateTime::UNIX_EPOCH,
+            provider_check: None,
+        });
+        record.format_version = WORKER_COMPUTE_RECORD_FORMAT_VERSION;
+        record.revision = record
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("worker compute controller revision exhausted"))?;
+        record.provider_check = Some(check);
+        Ok(record)
+    }
 }
 
 /// Immutable provider action plus mutable delivery/audit fields.
@@ -316,6 +372,32 @@ pub struct WorkerComputeControllerHealthView {
 /// Provider-neutral durable contract consumed by controller orchestration.
 #[async_trait]
 pub trait WorkerComputeRepository: Send + Sync {
+    /// A missing controller has no result. A failed read must reach the caller.
+    async fn load_controller(
+        &self,
+        key: &ControllerInstanceKey,
+    ) -> Result<Option<WorkerComputeControllerRecord>>;
+
+    /// Read a deployment's requested checks in one snapshot, keyed by build ID.
+    /// Missing checks are omitted. Callers match the version creation time
+    /// against the catalog because a controller outlives its version.
+    async fn load_provider_checks(
+        &self,
+        deployment: &crate::DeploymentKey,
+        build_ids: &[&str],
+    ) -> Result<BTreeMap<String, WorkerComputeProviderCheck>>;
+
+    /// Replace only the provider result at this revision. None requires an absent
+    /// record and inserts an inactive controller without taking a namespace slot.
+    /// False means another writer won and the caller must reconsider the check.
+    async fn record_provider_check(
+        &self,
+        key: &ControllerInstanceKey,
+        namespace_name: &str,
+        expected_revision: Option<u64>,
+        check: WorkerComputeProviderCheck,
+    ) -> Result<bool>;
+
     /// List retained controller records for one namespace in deterministic order.
     async fn list_controllers(
         &self,
@@ -452,6 +534,59 @@ impl InMemoryWorkerComputeState {
 
 #[async_trait]
 impl WorkerComputeRepository for InMemoryWorkerComputeRepository {
+    async fn load_controller(
+        &self,
+        key: &ControllerInstanceKey,
+    ) -> Result<Option<WorkerComputeControllerRecord>> {
+        Ok(self.state.lock().await.controllers.get(key).cloned())
+    }
+
+    async fn load_provider_checks(
+        &self,
+        deployment: &crate::DeploymentKey,
+        build_ids: &[&str],
+    ) -> Result<BTreeMap<String, WorkerComputeProviderCheck>> {
+        let state = self.state.lock().await;
+        let mut checks = BTreeMap::new();
+        for &build in build_ids {
+            let key = ControllerInstanceKey {
+                namespace_id: deployment.namespace_id,
+                deployment_name: tokeira_types::DeploymentId(deployment.deployment_name.0.clone()),
+                build_id: tokeira_types::BuildId(build.to_owned()),
+            };
+            if let Some(check) = state
+                .controllers
+                .get(&key)
+                .and_then(|record| record.provider_check.as_ref())
+            {
+                checks.insert(key.build_id.0, check.clone());
+            }
+        }
+        Ok(checks)
+    }
+
+    async fn record_provider_check(
+        &self,
+        key: &ControllerInstanceKey,
+        namespace_name: &str,
+        expected_revision: Option<u64>,
+        check: WorkerComputeProviderCheck,
+    ) -> Result<bool> {
+        let mut state = self.state.lock().await;
+        let current = state.controllers.get(key);
+        if current.map(|record| record.revision) != expected_revision {
+            return Ok(false);
+        }
+        let next = WorkerComputeControllerRecord::with_provider_check(
+            current.cloned(),
+            key,
+            namespace_name,
+            check,
+        )?;
+        state.controllers.insert(key.clone(), next);
+        Ok(true)
+    }
+
     async fn list_controllers(
         &self,
         namespace_id: NamespaceId,
@@ -509,6 +644,7 @@ impl WorkerComputeRepository for InMemoryWorkerComputeRepository {
         if let Some(existing) = state.controllers.get(&candidate.key) {
             candidate.revision = existing.revision.saturating_add(1);
             candidate.owner_epoch = existing.owner_epoch;
+            candidate.provider_check = existing.provider_check.clone();
         }
 
         let limit = namespace_limit.min(WORKER_COMPUTE_NAMESPACE_SLOT_LIMIT);
@@ -954,6 +1090,7 @@ mod tests {
         now: OffsetDateTime,
     ) -> WorkerComputeControllerRecord {
         WorkerComputeControllerRecord {
+            provider_check: None,
             format_version: WORKER_COMPUTE_RECORD_FORMAT_VERSION,
             key: key(namespace_id, index),
             namespace_name: "namespace-a".to_owned(),
@@ -967,6 +1104,148 @@ mod tests {
             next_metrics_poll_at: Some(now),
             reconciled_at: now,
         }
+    }
+
+    fn provider_check() -> WorkerComputeProviderCheck {
+        WorkerComputeProviderCheck {
+            version_create_time: OffsetDateTime::UNIX_EPOCH,
+            checked_at: OffsetDateTime::UNIX_EPOCH + Duration::hours(1),
+            error_message: "failed".into(),
+            config_digest: ConfigurationFingerprint::from_canonical_bytes(b"configuration"),
+        }
+    }
+
+    #[cfg(feature = "dsql")]
+    mod document {
+        use super::*;
+        use crate::dsql::codec::{
+            decode_worker_compute_controller as decode, encode_worker_compute_controller as encode,
+        };
+
+        const V1: &[u8] = &[
+            1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 100, 101, 112, 108, 111,
+            121, 109, 101, 110, 116, 45, 48, 48, 49, 9, 98, 117, 105, 108, 100, 45, 48, 48, 49, 11,
+            110, 97, 109, 101, 115, 112, 97, 99, 101, 45, 97, 0, 2, 0, 0, 0, 0, 1, 7, 112, 114,
+            105, 109, 97, 114, 121, 72, 252, 114, 31, 187, 193, 114, 224, 146, 95, 162, 122, 241,
+            103, 29, 226, 37, 186, 146, 113, 52, 128, 41, 152, 177, 10, 21, 104, 161, 136, 101, 43,
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 228, 30, 1, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+
+        #[test]
+        fn frozen_controller_v1() {
+            let mut expected = controller(NamespaceId(Uuid::nil()), 1, OffsetDateTime::UNIX_EPOCH);
+            expected.format_version = 1;
+            assert_eq!(decode(V1).unwrap(), expected);
+            assert_eq!(encode(&expected).unwrap(), V1);
+        }
+
+        #[test]
+        fn controller_v2_round_trips_and_requires_complete_suffix() {
+            let mut record = decode(V1).unwrap();
+            record.format_version = WORKER_COMPUTE_RECORD_FORMAT_VERSION;
+            assert_eq!(record.format_version, 2);
+            record.provider_check = Some(provider_check());
+            let mut bytes = encode(&record).unwrap();
+            assert_eq!(decode(&bytes).unwrap(), record);
+            bytes.push(0);
+            assert!(decode(&bytes).is_err());
+        }
+
+        #[test]
+        fn controller_v2_survives_older_reader_and_rewrite() {
+            let mut record = decode(V1).unwrap();
+            record.format_version = 2;
+            record.provider_check = Some(provider_check());
+            let bytes = encode(&record).unwrap();
+            assert_eq!(&bytes[1..V1.len()], &V1[1..]);
+            assert!(bytes.len() > V1.len());
+            let old = postcard::from_bytes::<WorkerComputeControllerRecord>(&bytes).unwrap();
+            record.provider_check = None;
+            assert_eq!(old, record);
+            assert_eq!(
+                decode(&postcard::to_allocvec(&old).unwrap()).unwrap(),
+                record
+            );
+        }
+
+        #[test]
+        fn controller_v3_is_refused_by_name() {
+            let mut bytes = V1.to_vec();
+            bytes[0] = 3;
+            assert!(
+                decode(&bytes)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("controller format version 3")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_check_fences_an_in_flight_scaling_decision() {
+        let repo = InMemoryWorkerComputeRepository::default();
+        let claimed = admit_and_claim(&repo, NamespaceId::new(), OffsetDateTime::now_utc()).await;
+        let mut next = claimed.record.clone();
+        let key = &claimed.record.key;
+        assert!(
+            repo.record_provider_check(key, "namespace-a", Some(next.revision), provider_check())
+                .await
+                .unwrap()
+        );
+        next.revision += 1;
+        assert_eq!(
+            repo.commit_decision(&claimed.claim, claimed.record.revision, next, None)
+                .await
+                .unwrap(),
+            WorkerComputeControllerCommitResult::Conflict
+        );
+        let stored = repo.load_controller(key).await.unwrap().unwrap();
+        assert_eq!(stored.owner_epoch, claimed.record.owner_epoch);
+        assert_eq!(stored.provider_check, Some(provider_check()));
+    }
+
+    #[tokio::test]
+    async fn provider_check_is_fenced_and_survives_admission_decision_and_inactivation() {
+        let repo = InMemoryWorkerComputeRepository::default();
+        let namespace = NamespaceId::new();
+        let key = key(namespace, 0);
+        assert!(
+            repo.record_provider_check(&key, "namespace-a", None, provider_check())
+                .await
+                .unwrap()
+        );
+        let before = repo.load_controller(&key).await.unwrap().unwrap();
+        assert_eq!(before.lifecycle, WorkerComputeControllerLifecycle::Inactive);
+        assert_eq!(before.reconciled_at, OffsetDateTime::UNIX_EPOCH);
+        assert!(before.slot.is_none());
+        assert!(repo.state.lock().await.slots.is_empty());
+        for revision in [None, Some(before.revision + 1)] {
+            let mut stale = provider_check();
+            stale.error_message.clear();
+            assert!(
+                !repo
+                    .record_provider_check(&key, "namespace-a", revision, stale)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(repo.load_controller(&key).await.unwrap().unwrap(), before);
+        }
+        let claimed = admit_and_claim(&repo, namespace, OffsetDateTime::now_utc()).await;
+        let mut next = claimed.record.clone();
+        next.revision += 1;
+        assert_eq!(
+            repo.commit_decision(&claimed.claim, claimed.record.revision, next, None)
+                .await
+                .unwrap(),
+            WorkerComputeControllerCommitResult::Applied
+        );
+        let inactive = repo
+            .inactivate_controller(&key, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inactive.provider_check, Some(provider_check()));
     }
 
     fn action(

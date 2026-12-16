@@ -103,8 +103,16 @@ where
         command: Command,
         check: Option<super::workflow_task::WorkflowStartCheck>,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, false, None, check, None, None)
-            .await
+        self.submit_admitted(
+            run_key,
+            command,
+            false,
+            None,
+            check.map(Box::new).map(crate::lane::WorkflowCheck::Start),
+            None,
+            None,
+        )
+        .await
     }
 
     /// A replacement uses ordinary admission on the incumbent's lane.
@@ -131,13 +139,13 @@ where
 
     // All admission variants share the same ownership and post-commit boundary.
     #[allow(clippy::too_many_arguments)]
-    fn submit_admitted(
+    pub(super) fn submit_admitted(
         &self,
         run_key: RunKey,
         command: Command,
         reserve_poller: bool,
         reservation: Option<SubmitReservation>,
-        check: Option<super::workflow_task::WorkflowStartCheck>,
+        check: Option<crate::lane::WorkflowCheck>,
         replacement: Option<Command>,
         outbound: Option<crate::lane::OutboundSubmission>,
     ) -> impl std::future::Future<Output = Result<CommitResult>> + '_ {
@@ -187,7 +195,7 @@ where
                 }
                 None => (
                     reservation
-                        .submit_checked_start(command, reserve_poller, check, outbound)
+                        .submit_checked(command, reserve_poller, check, outbound)
                         .await?,
                     None,
                 ),
@@ -226,7 +234,7 @@ where
         run_key: RunKey,
         command: Command,
     ) -> Result<CommitResult> {
-        self.submit_for_owned_shard_with_successor(run_key, command, None)
+        self.submit_for_owned_shard_with_successor(run_key, command, None, None)
             .await
     }
 
@@ -236,10 +244,17 @@ where
         run_key: RunKey,
         command: Command,
         successor_plan: Option<SuccessorPlan>,
+        deployment: Option<super::CompletionDeployment>,
     ) -> Result<CommitResult> {
         let shard_id = self.command_home(run_key, &command).await?;
-        self.submit_for_owned_home_with_successor(run_key, shard_id, command, successor_plan)
-            .await
+        self.submit_for_owned_home_with_successor(
+            run_key,
+            shard_id,
+            command,
+            successor_plan,
+            deployment,
+        )
+        .await
     }
 
     /// Submit using identity already validated from the run's state. The lane
@@ -251,7 +266,7 @@ where
         shard_id: ShardId,
         command: Command,
     ) -> Result<CommitResult> {
-        self.submit_for_owned_home_with_successor(run_key, shard_id, command, None)
+        self.submit_for_owned_home_with_successor(run_key, shard_id, command, None, None)
             .await
     }
 
@@ -261,13 +276,14 @@ where
         shard_id: ShardId,
         command: Command,
         successor_plan: Option<SuccessorPlan>,
+        deployment: Option<super::CompletionDeployment>,
     ) -> Result<CommitResult> {
         self.ensure_home_recorded(shard_id)?;
         let lane = self.pick_lane(run_key);
         let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
         let started = std::time::Instant::now();
         let result = lane
-            .submit_with_successor(run_key, command, successor_plan)
+            .submit_with_completion_check(run_key, command, successor_plan, deployment)
             .await?;
         runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
         self.handle_post_commit(run_key, &result);

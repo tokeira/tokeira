@@ -1,6 +1,7 @@
 //! TKHB and TKH2 share the original three-field event. Postcard cannot
 //! distinguish an appended field from the start of the next event.
-//! Keep this positional definition independent of the live event envelope.
+//! Snapshot 8 embeds this layout twice, in history and the transition audit.
+//! Keep both independent of changes to the live event envelope.
 
 use serde::{Deserialize, Serialize, Serializer};
 use time::{Duration, OffsetDateTime};
@@ -45,26 +46,41 @@ impl<'a> From<&'a HistoryEvent> for EventRef<'a> {
     }
 }
 
-#[derive(Deserialize)]
-struct Event {
+/// Snapshot 8 embeds events without a history batch header.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Event {
     event_id: i64,
     happened_at: OffsetDateTime,
-    #[serde(deserialize_with = "Kind::deserialize")]
+    #[serde(with = "Kind")]
     kind: HistoryEventKind,
 }
 
-pub(super) fn decode(bytes: &[u8]) -> anyhow::Result<Vec<HistoryEvent>> {
-    let events: Vec<Event> = super::decode(bytes)?;
-    Ok(events
-        .into_iter()
-        .map(|event| HistoryEvent {
+impl From<HistoryEvent> for Event {
+    fn from(event: HistoryEvent) -> Self {
+        debug_assert!(!super::requires_v3(&event));
+        Self {
+            event_id: event.event_id,
+            happened_at: event.happened_at,
+            kind: event.kind,
+        }
+    }
+}
+
+impl From<Event> for HistoryEvent {
+    fn from(event: Event) -> Self {
+        Self {
             event_id: event.event_id,
             happened_at: event.happened_at,
             kind: event.kind,
             event_group_markers: Vec::new(),
             user_metadata: None,
-        })
-        .collect())
+        }
+    }
+}
+
+pub(super) fn decode(bytes: &[u8]) -> anyhow::Result<Vec<HistoryEvent>> {
+    let events: Vec<Event> = super::decode(bytes)?;
+    Ok(events.into_iter().map(Into::into).collect())
 }
 
 // Remote derive checks the frozen field names against the kernel at compile
@@ -179,6 +195,8 @@ enum Kind {
         target_worker_deployment_version_changed: bool,
         #[serde(default)]
         target_version_changed_enabled: bool,
+        #[serde(skip)]
+        target_revision_number: i64,
         #[serde(default)]
         target_deployment_version: Option<WorkerDeploymentVersionRef>,
     },
@@ -641,6 +659,10 @@ enum Kind {
         #[serde(default)]
         priority: Option<Priority>,
         reuse_policy: tokeira_kernel::WorkflowIdReusePolicy,
+        // TKH2 has no option tag here. Reading even a zero byte would consume
+        // the next event or run past the end of the batch.
+        #[serde(skip)]
+        versioning_override: Option<VersioningOverride>,
     },
     ExternalWorkflowExecutionSignaledV2 {
         initiated_event_id: i64,

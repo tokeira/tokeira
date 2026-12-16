@@ -11,7 +11,8 @@
 //! consistent, version-stamped cut of the durable-equivalent state
 //! ([`InMemoryStore::snapshot`]) and a boot-only constructor that loads it
 //! ([`InMemoryStore::from_snapshot`]). The format is deliberately unstable
-//! across Tokeira versions — mismatched snapshots are refused, never migrated.
+//! across Tokeira versions. Restore selects an explicit positional layout
+//! before decoding history, audit records or successor recipes.
 
 mod namespace;
 
@@ -819,38 +820,37 @@ impl InMemoryStore {
     /// in sorted-key order, so the bytes are independent of `HashMap`
     /// iteration order (the crate's standing determinism hazard).
     ///
-    /// The format is version-stamped but **unstable**: this is the
-    /// dev/embedded tier, and a snapshot written by one Tokeira version is
-    /// refused — never migrated — by any other (see
-    /// [`InMemoryStore::from_snapshot`]). Test-only hooks (injected OCC
-    /// conflicts, injected conflict policy) are not part of the snapshot.
-    ///
-    /// Data that runs carry outside `WorkflowState`'s positional layout (each
-    /// activity's last heartbeat time) follows the document as a snapshot
-    /// extension: [`SNAPSHOT_EXTENSION_MAGIC`], then a section listing each
-    /// such run's state extension in run-key order. A store with no such data
-    /// writes no extension, so its snapshot is byte-identical to one written by
-    /// Tokeira 0.2.0–0.5.1 (activity-heartbeat-time, Requirement 7).
+    /// Version 8 embeds three-field events in history and the transition
+    /// audit. Version 9 is required for a TKH3 event in either copy, a
+    /// successor recipe, a routing revision or Nexus attempt data. Its
+    /// extension frame is mandatory so losing the entire trailer cannot
+    /// make a stopped Nexus delivery eligible for dispatch.
+    /// Test-only conflict injection and policy are omitted.
     pub async fn snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
-        let (version, doc, extension) = {
-            let store = self.inner.lock().await;
-            if store.runs.values().any(|run| {
-                run.outbound.as_ref().is_some_and(|outbound| {
-                    outbound.version != tokeira_kernel::OUTBOUND_STATE_VERSION
-                })
-            }) {
-                return Err(SnapshotError::Extension(
-                    "unsupported outbound state version",
-                ));
-            }
-            (
-                snapshot_version(&store),
-                SnapshotDoc::capture(&store),
-                snapshot_extension(&store)?,
-            )
-        };
-        let mut bytes = postcard::to_allocvec(&version).map_err(SnapshotError::Encode)?;
-        bytes.extend_from_slice(&postcard::to_allocvec(&doc).map_err(SnapshotError::Encode)?);
+        let store = self.inner.lock().await;
+        if store.runs.values().any(|run| {
+            run.outbound
+                .as_ref()
+                .is_some_and(|outbound| outbound.version != tokeira_kernel::OUTBOUND_STATE_VERSION)
+        }) {
+            return Err(SnapshotError::Extension(
+                "unsupported outbound state version".into(),
+            ));
+        }
+        let version = snapshot_version(&store);
+        let extension = snapshot_extension(&store, version)?;
+        // Capture both copies with the same layout while the lock is held.
+        // Encoding the owned document need not block the next commit.
+        let mut bytes = if version == SNAPSHOT_V8 {
+            let doc = SnapshotDocV8Write::capture(&store);
+            drop(store);
+            postcard::to_allocvec(&(version, doc))
+        } else {
+            let doc = SnapshotDoc::capture(&store);
+            drop(store);
+            postcard::to_allocvec(&(version, doc))
+        }
+        .map_err(SnapshotError::Encode)?;
         bytes.extend_from_slice(&extension);
         Ok(bytes)
     }
@@ -876,8 +876,9 @@ impl InMemoryStore {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError::VersionMismatch`] when the version stamp differs from
-    /// both supported versions (checked before any payload decoding);
+    /// [`SnapshotError::VersionMismatch`] for stamps other than 8 and 9
+    /// (checked before any payload decoding). Version 8 supplies zero
+    /// revisions and the default notification policy for successors.
     /// [`SnapshotError::Decode`] for truncated or corrupt input;
     /// [`SnapshotError::TrailingBytes`] when decodable payload is followed by
     /// bytes that do not open a snapshot extension;
@@ -886,23 +887,34 @@ impl InMemoryStore {
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let (found, rest) =
             postcard::take_from_bytes::<u32>(bytes).map_err(SnapshotError::Decode)?;
-        if !matches!(
-            found,
-            SNAPSHOT_FORMAT_VERSION | SNAPSHOT_WITH_NEXUS_TIMES_OR_STOPS
-        ) {
-            return Err(SnapshotError::VersionMismatch {
-                found,
-                supported: SNAPSHOT_FORMAT_VERSION,
-            });
-        }
-        let (doc, trailing) =
-            postcard::take_from_bytes::<SnapshotDoc>(rest).map_err(SnapshotError::Decode)?;
-        let legacy_runs = doc.legacy_runs.clone();
-        let mut state = doc.into_state();
+        // Postcard gives the nested events and intents no boundaries. A
+        // default on a new field could consume the following record instead.
+        let (mut state, legacy_runs, trailing) = match found {
+            SNAPSHOT_V8 => {
+                let (doc, trailing) = postcard::take_from_bytes::<SnapshotDocV8>(rest)
+                    .map_err(SnapshotError::Decode)?;
+                let legacy_runs = doc.legacy_runs.clone();
+                (doc.into_state(), legacy_runs, trailing)
+            }
+            SNAPSHOT_FORMAT_VERSION => {
+                let (doc, trailing) = postcard::take_from_bytes::<SnapshotDoc>(rest)
+                    .map_err(SnapshotError::Decode)?;
+                let legacy_runs = doc.legacy_runs.clone();
+                (doc.into_state(), legacy_runs, trailing)
+            }
+            _ => {
+                return Err(SnapshotError::VersionMismatch {
+                    found,
+                    supported: SNAPSHOT_FORMAT_VERSION,
+                });
+            }
+        };
         if legacy_runs.windows(2).any(|keys| keys[0] >= keys[1])
             || legacy_runs.iter().any(|key| !state.runs.contains_key(key))
         {
-            return Err(SnapshotError::Extension("invalid legacy source inventory"));
+            return Err(SnapshotError::Extension(
+                "invalid legacy source inventory".into(),
+            ));
         }
         if !trailing.is_empty() {
             let opens_extension = matches!(
@@ -914,14 +926,20 @@ impl InMemoryStore {
             }
             apply_snapshot_extension(&mut state, trailing).map_err(SnapshotError::Extension)?;
         }
-        if found != snapshot_version(&state) {
+        // A released version 8 successor upgrades in memory, so comparing
+        // its re-encoded version with the input stamp would reject valid
+        // snapshots. Only the new run sections are forbidden in version 8.
+        if (found == SNAPSHOT_V8 && state.runs.values().any(requires_v9_state))
+            || (found == SNAPSHOT_FORMAT_VERSION
+                && (trailing.is_empty() || snapshot_version(&state) != found))
+        {
             return Err(SnapshotError::Extension(
-                "Nexus attempt extension and snapshot version disagree",
+                "snapshot contents and version disagree".into(),
             ));
         }
         for (key, bytes) in &state.retained_runs {
             let retained = crate::codec::decode_workflow_state(*key, bytes)
-                .map_err(|_| SnapshotError::Extension("invalid retained outbound source"))?;
+                .map_err(|_| SnapshotError::Extension("invalid retained outbound source".into()))?;
             if retained.is_open()
                 || state.runs.contains_key(key)
                 || !state
@@ -930,16 +948,16 @@ impl InMemoryStore {
                     .is_some_and(|record| record.phase == BulkWritePhase::Purging)
             {
                 return Err(SnapshotError::Extension(
-                    "retained source is not logically deleted",
+                    "retained source is not logically deleted".into(),
                 ));
             }
         }
-        // This snapshot version establishes the compatible-writer boundary. Empty
-        // outbound metadata needs no extension; an older snapshot is rejected above.
+        // Every supported writer records legacy runs explicitly. An omitted
+        // outbound extension on any other run means empty prepared metadata.
         for run in state.runs.values_mut() {
             if legacy_runs.contains(&run.run_key) && run.outbound.is_some() {
                 return Err(SnapshotError::Extension(
-                    "legacy run has current outbound metadata",
+                    "legacy run has current outbound metadata".into(),
                 ));
             }
             if !legacy_runs.contains(&run.run_key) {
@@ -954,9 +972,9 @@ impl InMemoryStore {
             );
             // Restore completes deferred deletions by rebuilding only current causes;
             // obsolete index rows carry no authoritative state.
-            for row in crate::derive_operations(run, home)
-                .map_err(|_| SnapshotError::Extension("invalid outbound operation metadata"))?
-            {
+            for row in crate::derive_operations(run, home).map_err(|_| {
+                SnapshotError::Extension("invalid outbound operation metadata".into())
+            })? {
                 state.outbound_operations.insert(row.incarnation.key, row);
             }
         }
@@ -988,28 +1006,40 @@ impl InMemoryStore {
     }
 }
 
-// Snapshots embed positional run state and the same extensions as hot
-// storage. A v8 reader would accept and silently discard section 11.
-const SNAPSHOT_WITH_NEXUS_TIMES_OR_STOPS: u32 = 9;
+const SNAPSHOT_V8: u32 = 8;
 
+fn requires_v9_state(run: &WorkflowState) -> bool {
+    crate::codec::has_nexus_attempt_extension(run) || crate::codec::target_revisions(run).is_some()
+}
+
+// History and audit can be retained independently. A single event needing
+// TKH3 changes the positional layout of both collections. The same applies
+// to an embedded successor, whose recipe has no independent version tag.
 fn snapshot_version(store: &StoreState) -> u32 {
-    if store
-        .runs
-        .values()
-        .any(crate::codec::has_nexus_attempt_extension)
+    if store.runs.values().any(requires_v9_state)
+        || store
+            .history
+            .values()
+            .flatten()
+            .any(crate::codec::requires_v3)
+        || store
+            .transition_audit
+            .values()
+            .flatten()
+            .any(|record| record.history_events.iter().any(crate::codec::requires_v3))
+        || store
+            .outbound_intents
+            .values()
+            .any(|row| crate::outbound::intent_codec::payload_version(&row.payload) != 1)
     {
-        SNAPSHOT_WITH_NEXUS_TIMES_OR_STOPS
-    } else {
         SNAPSHOT_FORMAT_VERSION
+    } else {
+        SNAPSHOT_V8
     }
 }
 
-/// Default snapshot format for runs without Nexus attempt times or stops.
-///
-/// Bump on ANY change to the snapshot document or a type reachable from it. Old
-/// snapshots are refused with [`SnapshotError::VersionMismatch`], never
-/// migrated — the format is a dev/embedded-tier convenience, not a
-/// compatibility surface.
+/// Newest supported snapshot. A positional change to any nested
+/// record needs a new version and an explicit reader for each retained layout.
 // v2: `ActivityDispatchEntry.dispatch_at` and
 // `ActivityState.last_attempt_complete_time` (durable activity dispatch).
 // v3: retired the `TransitionAuditRecord.projection_ops` delta field. Version
@@ -1032,7 +1062,9 @@ fn snapshot_version(store: &StoreState) -> u32 {
 // v7: retained deleted sources and intent target lineage pins.
 // v8: complete activity row coordinates and required start-request receipts.
 // Old readers must not discard the receipt extension and start a request twice.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
+// v9: TKH3 events, expanded successor recipes, routing revisions and
+// Nexus attempt times or stops share one layout with a required trailer.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 9;
 
 /// Magic that opens the snapshot extension after a snapshot's document (`"TKSX"`).
 pub const SNAPSHOT_EXTENSION_MAGIC: u32 = 0x544B_5358;
@@ -1064,20 +1096,28 @@ pub const NAMESPACE_SECTION: u32 = 4;
 /// restores none, and startup seeds the default namespace.
 pub const NAMESPACE_DOCUMENT_SECTION: u32 = 5;
 
+/// A version byte then a postcard map from deployment keys to routing
+/// tables. The version 1 layout is frozen. Earlier readers skip the section,
+/// so no positional field moves in the embedded deployment records.
+const QUEUE_ROUTING_SECTION: u32 = 6;
+
+// Keep the token separate so a reader that knows only the routing section
+// can still restore all deliveries when it skips this section.
+const DEPLOYMENT_TOKEN_SECTION: u32 = 7;
+
 /// Errors from the [`InMemoryStore`] snapshot persist/restore surface.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
     /// The snapshot was written under a different format version. The format
     /// is unstable across Tokeira versions; re-snapshot from a live store.
     #[error(
-        "snapshot format version {found} is not supported (supported: {supported}); \
-         the in-memory snapshot format is unstable across Tokeira versions and old \
-         snapshots cannot be loaded"
+        "snapshot format version {found} is not supported (supported: 8 through {supported}); \
+         load the snapshot with a compatible Tokeira release"
     )]
     VersionMismatch {
         /// Version stamped in the provided bytes.
         found: u32,
-        /// The only version this build can load.
+        /// The latest version this build can load.
         supported: u32,
     },
     /// The payload failed to decode (truncated or corrupt input).
@@ -1090,10 +1130,60 @@ pub enum SnapshotError {
     /// The snapshot extension after the payload is malformed, or names a run
     /// the snapshot does not hold or names one twice.
     #[error("snapshot extension is malformed: {0}")]
-    Extension(&'static str),
+    Extension(String),
     /// The state failed to encode.
     #[error("failed to encode snapshot: {0}")]
     Encode(postcard::Error),
+}
+
+type SnapshotDoc = SnapshotLayout<tokeira_kernel::HistoryEvent, TransitionAuditRecord>;
+
+// History appears twice in a snapshot. Both copies must consume the same
+// legacy event layout or an audit entry can shift the whole document.
+type SnapshotDocV8 = SnapshotLayout<
+    crate::codec::SnapshotEventV8,
+    LegacyAuditRecord,
+    crate::outbound::intent_codec::SnapshotIntent,
+>;
+// The writer can use live intents because snapshot_version excludes every
+// recipe whose layout differs from version 1. The reader also needs to
+// handle version 1 successors present in snapshots from earlier releases.
+type SnapshotDocV8Write = SnapshotLayout<crate::codec::SnapshotEventV8, LegacyAuditRecord>;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegacyAuditRecord {
+    run_key: RunKey,
+    transition_seq: tokeira_types::TransitionSeq,
+    history_events: Vec<crate::codec::SnapshotEventV8>,
+    activity_ops: Vec<tokeira_kernel::ActivityOp>,
+    timer_ops: Vec<TimerOp>,
+    dispatch_ops: Vec<tokeira_kernel::DispatchOp>,
+}
+
+impl From<TransitionAuditRecord> for LegacyAuditRecord {
+    fn from(record: TransitionAuditRecord) -> Self {
+        Self {
+            run_key: record.run_key,
+            transition_seq: record.transition_seq,
+            history_events: record.history_events.into_iter().map(Into::into).collect(),
+            activity_ops: record.activity_ops,
+            timer_ops: record.timer_ops,
+            dispatch_ops: record.dispatch_ops,
+        }
+    }
+}
+
+impl From<LegacyAuditRecord> for TransitionAuditRecord {
+    fn from(old: LegacyAuditRecord) -> Self {
+        Self {
+            run_key: old.run_key,
+            transition_seq: old.transition_seq,
+            history_events: old.history_events.into_iter().map(Into::into).collect(),
+            activity_ops: old.activity_ops,
+            timer_ops: old.timer_ops,
+            dispatch_ops: old.dispatch_ops,
+        }
+    }
 }
 
 /// Canonical serialization mirror of [`StoreState`].
@@ -1105,7 +1195,7 @@ pub enum SnapshotError {
 /// `StoreState` fields (`conflict_injections`, `conflict_policy`) have no
 /// counterpart here and are reset to defaults on restore.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SnapshotDoc {
+struct SnapshotLayout<Event, Audit, Intent = crate::IntentRow> {
     legacy_runs: Vec<RunKey>,
     outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
     successor_reservations: Vec<(
@@ -1113,7 +1203,7 @@ struct SnapshotDoc {
         crate::outbound::successor::SuccessorReservation,
     )>,
     preparations: Vec<(uuid::Uuid, crate::outbound::preparation::PreparationRecord)>,
-    outbound_intents: Vec<(crate::IntentKey, crate::IntentRow)>,
+    outbound_intents: Vec<(crate::IntentKey, Intent)>,
     current_open: Vec<((NamespaceId, String), RunKey)>,
     current_execution: Vec<((NamespaceId, String), RunKey)>,
     execution_index: Vec<((NamespaceId, String, RunId), RunKey)>,
@@ -1125,10 +1215,10 @@ struct SnapshotDoc {
     task_queue_configs: Vec<(StoredTaskQueueConfigKey, StoredTaskQueueConfig)>,
     worker_task_provenance: Vec<([u8; 32], WorkerTaskProvenance)>,
     deployment_token_hwm: Vec<(DeploymentKey, u64)>,
-    history: Vec<(RunKey, Vec<tokeira_kernel::HistoryEvent>)>,
+    history: Vec<(RunKey, Vec<Event>)>,
     history_principals: Vec<(RunKey, Vec<Option<tokeira_types::EventPrincipal>>)>,
     request_dedupe: Vec<((NamespaceId, String, String), RequestRecord)>,
-    transition_audit: Vec<(RunKey, Vec<TransitionAuditRecord>)>,
+    transition_audit: Vec<(RunKey, Vec<Audit>)>,
     projection_log: Vec<ProjectionRecord>,
     bundle_leases: Vec<(ShardId, BundleLeaseRow)>,
     routing_generation: GenerationCounter,
@@ -1144,15 +1234,15 @@ struct SnapshotDoc {
     shard_count: u32,
 }
 
-/// The snapshot extension for `state`, or no bytes when no run has a state
-/// extension.
-fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
+/// Version 8 omits an empty extension. Version 9 always frames it because
+/// the stamp alone cannot distinguish a revision from a Nexus delivery stop.
+fn snapshot_extension(state: &StoreState, version: u32) -> Result<Vec<u8>, SnapshotError> {
     let mut run_keys = state.runs.keys().collect::<Vec<_>>();
     run_keys.sort_unstable();
     let mut runs = Vec::new();
     for run_key in run_keys {
         crate::codec::validate_state_extension(&state.runs[run_key])
-            .map_err(SnapshotError::Extension)?;
+            .map_err(|message| SnapshotError::Extension(message.into()))?;
         let extension =
             encode_state_extension(&state.runs[run_key]).map_err(SnapshotError::Encode)?;
         if !extension.is_empty() {
@@ -1179,17 +1269,46 @@ fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
             .iter()
             .map(|(_, record)| crate::namespace::encode_namespace_document(record))
             .collect::<anyhow::Result<Vec<_>>>()
-            .map_err(|_| SnapshotError::Extension("unencodable namespace record"))?;
+            .map_err(|_| SnapshotError::Extension("unencodable namespace record".into()))?;
         sections.push(ExtensionSection {
             tag: NAMESPACE_DOCUMENT_SECTION,
             payload: postcard::to_allocvec(&documents).map_err(SnapshotError::Encode)?,
         });
     }
-    encode_extension(SNAPSHOT_EXTENSION_MAGIC, &sections).map_err(SnapshotError::Encode)
+    let routes = state
+        .worker_deployments
+        .iter()
+        .filter(|(_, record)| !record.queue_routing.is_empty())
+        .map(|(key, record)| crate::api::QueueRoutingTable::pack(record).map(|table| (key, table)))
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()
+        .map_err(|error| SnapshotError::Extension(error.to_string()))?;
+    if !routes.is_empty() {
+        sections.push(ExtensionSection {
+            tag: QUEUE_ROUTING_SECTION,
+            payload: postcard::to_allocvec(&(crate::api::QUEUE_ROUTING_VERSION, &routes))
+                .map_err(SnapshotError::Encode)?,
+        });
+    }
+    let tokens = state
+        .worker_deployments
+        .iter()
+        .filter_map(|(key, record)| record.public_conflict_token.map(|token| (key, token)))
+        .collect::<BTreeMap<_, _>>();
+    if !tokens.is_empty() {
+        sections.push(ExtensionSection {
+            tag: DEPLOYMENT_TOKEN_SECTION,
+            payload: postcard::to_allocvec(&tokens).map_err(SnapshotError::Encode)?,
+        });
+    }
+    if version == SNAPSHOT_FORMAT_VERSION {
+        postcard::to_allocvec(&(SNAPSHOT_EXTENSION_MAGIC, sections)).map_err(SnapshotError::Encode)
+    } else {
+        encode_extension(SNAPSHOT_EXTENSION_MAGIC, &sections).map_err(SnapshotError::Encode)
+    }
 }
 
 /// Apply a snapshot extension to the store restored from the same snapshot.
-fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), &'static str> {
+fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), String> {
     for section in decode_extension(SNAPSHOT_EXTENSION_MAGIC, bytes)? {
         if section.tag == NAMESPACE_SECTION || section.tag == NAMESPACE_DOCUMENT_SECTION {
             let records: Vec<crate::StoredNamespace> = if section.tag == NAMESPACE_SECTION {
@@ -1222,8 +1341,63 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
                         .insert(record.namespace_id, record)
                         .is_some()
                 {
-                    return Err("invalid or duplicate namespace in snapshot extension");
+                    return Err("invalid or duplicate namespace in snapshot extension".into());
                 }
+            }
+            continue;
+        }
+        if section.tag == DEPLOYMENT_TOKEN_SECTION {
+            let tokens = decode_exact::<Vec<(DeploymentKey, ConflictToken)>>(&section.payload)
+                .ok_or("undecodable deployment token section")?;
+            for (key, token) in tokens {
+                let name = &key.deployment_name.0;
+                let deployment = state
+                    .worker_deployments
+                    .get_mut(&key)
+                    .ok_or_else(|| format!("conflict token names missing deployment {name}"))?;
+                if deployment.public_conflict_token.replace(token).is_some() {
+                    return Err(format!("duplicate conflict token for deployment {name}"));
+                }
+            }
+            continue;
+        }
+        if section.tag == QUEUE_ROUTING_SECTION {
+            let Some((&version, payload)) = section.payload.split_first() else {
+                return Err("missing queue routing version".into());
+            };
+            if version != crate::api::QUEUE_ROUTING_VERSION {
+                tracing::warn!(
+                    version,
+                    "Ignoring unknown snapshot queue routing version. Upgrade before changing routing."
+                );
+                continue;
+            }
+            // Decode each map after its key so a corrupt value identifies the
+            // affected deployment even when it ends halfway through a field.
+            let malformed = "undecodable queue routing section";
+            let (count, mut rest) =
+                postcard::take_from_bytes::<usize>(payload).map_err(|_| malformed)?;
+            let mut listed = BTreeSet::new();
+            for _ in 0..count {
+                let (key, tail) =
+                    postcard::take_from_bytes::<DeploymentKey>(rest).map_err(|_| malformed)?;
+                let name = &key.deployment_name.0;
+                let deployment = state
+                    .worker_deployments
+                    .get_mut(&key)
+                    .ok_or_else(|| format!("queue routing names missing deployment {name}"))?;
+                if !listed.insert(key.clone()) {
+                    return Err(format!("duplicate queue routing for deployment {name}"));
+                }
+                let invalid = || format!("undecodable queue routing for deployment {name}");
+                let (table, remaining) =
+                    postcard::take_from_bytes::<crate::api::QueueRoutingTable>(tail)
+                        .map_err(|_| invalid())?;
+                deployment.queue_routing = table.unpack(deployment).ok_or_else(invalid)?;
+                rest = remaining;
+            }
+            if !rest.is_empty() {
+                return Err("trailing bytes in queue routing section".into());
             }
             continue;
         }
@@ -1236,10 +1410,12 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
                 .ok_or("undecodable bulk-write section")?;
             for record in records {
                 if state.runs.contains_key(&record.run_key) {
-                    return Err("snapshot extension records a bulk write for a run with state");
+                    return Err(
+                        "snapshot extension records a bulk write for a run with state".into(),
+                    );
                 }
                 if state.bulk_writes.insert(record.run_key, record).is_some() {
-                    return Err("bulk write recorded twice in the snapshot extension");
+                    return Err("bulk write recorded twice in the snapshot extension".into());
                 }
             }
             continue;
@@ -1253,7 +1429,7 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
         let mut listed = BTreeSet::new();
         for (run_key, extension) in runs {
             if !listed.insert(run_key) {
-                return Err("run listed twice in the snapshot extension");
+                return Err("run listed twice in the snapshot extension".into());
             }
             let run = state
                 .runs
@@ -1276,7 +1452,11 @@ fn sorted_pairs<K: Ord + Clone, V: Clone>(map: &HashMap<K, V>) -> Vec<(K, V)> {
     pairs
 }
 
-impl SnapshotDoc {
+impl<Event, Audit> SnapshotLayout<Event, Audit>
+where
+    Event: From<tokeira_kernel::HistoryEvent>,
+    Audit: From<TransitionAuditRecord>,
+{
     fn capture(state: &StoreState) -> Self {
         // Exhaustive destructuring, deliberately without a `..` rest pattern:
         // adding a field to `StoreState` must fail to compile here until the
@@ -1380,10 +1560,16 @@ impl SnapshotDoc {
             task_queue_configs: sorted_pairs(task_queue_configs),
             worker_task_provenance: sorted_pairs(worker_task_provenance),
             deployment_token_hwm: sorted_pairs(deployment_token_hwm),
-            history: sorted_pairs(history),
+            history: sorted_pairs(history)
+                .into_iter()
+                .map(|(key, rows)| (key, rows.into_iter().map(Into::into).collect()))
+                .collect(),
             history_principals: sorted_pairs(history_principals),
             request_dedupe: sorted_pairs(request_dedupe),
-            transition_audit: sorted_pairs(transition_audit),
+            transition_audit: sorted_pairs(transition_audit)
+                .into_iter()
+                .map(|(key, rows)| (key, rows.into_iter().map(Into::into).collect()))
+                .collect(),
             projection_log: projection_log.values().cloned().collect(),
             bundle_leases: sorted_pairs(bundle_leases),
             routing_generation: *routing_generation,
@@ -1404,7 +1590,14 @@ impl SnapshotDoc {
             shard_count: *shard_count,
         }
     }
+}
 
+impl<Event, Audit, Intent> SnapshotLayout<Event, Audit, Intent>
+where
+    Event: Into<tokeira_kernel::HistoryEvent>,
+    Audit: Into<TransitionAuditRecord>,
+    Intent: Into<crate::IntentRow>,
+{
     fn into_state(self) -> StoreState {
         let run_shard_map: HashMap<_, _> = self.run_shard_map.into_iter().collect();
         let timer_bucket = self
@@ -1423,7 +1616,11 @@ impl SnapshotDoc {
             retained_runs: self.retained_runs.into_iter().collect(),
             workflow_dispatch: HashMap::new(),
             outbound_operations: BTreeMap::new(),
-            outbound_intents: self.outbound_intents.into_iter().collect(),
+            outbound_intents: self
+                .outbound_intents
+                .into_iter()
+                .map(|(key, row)| (key, row.into()))
+                .collect(),
             preparations: self.preparations.into_iter().collect(),
             successor_reservations: self.successor_reservations.into_iter().collect(),
             history_size: self.history_size.into_iter().collect(),
@@ -1437,10 +1634,18 @@ impl SnapshotDoc {
             task_queue_configs: self.task_queue_configs.into_iter().collect(),
             worker_task_provenance: self.worker_task_provenance.into_iter().collect(),
             deployment_token_hwm: self.deployment_token_hwm.into_iter().collect(),
-            history: self.history.into_iter().collect(),
+            history: self
+                .history
+                .into_iter()
+                .map(|(key, entries)| (key, entries.into_iter().map(Into::into).collect()))
+                .collect(),
             history_principals: self.history_principals.into_iter().collect(),
             request_dedupe: self.request_dedupe.into_iter().collect(),
-            transition_audit: self.transition_audit.into_iter().collect(),
+            transition_audit: self
+                .transition_audit
+                .into_iter()
+                .map(|(key, entries)| (key, entries.into_iter().map(Into::into).collect()))
+                .collect(),
             // Any order restores: the log's key order is the map's.
             projection_log: self
                 .projection_log
@@ -3487,6 +3692,16 @@ impl WorkerDeploymentRepository for InMemoryStore {
         Ok(DeploymentCasResult::Applied { token })
     }
 
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        let store = self.inner.lock().await;
+        Ok(store
+            .worker_deployments
+            .keys()
+            .filter(|key| key.namespace_id == namespace_id)
+            .take(limit)
+            .count())
+    }
+
     async fn list_deployments(
         &self,
         namespace_id: NamespaceId,
@@ -3974,12 +4189,14 @@ mod tests {
             namespace_id,
             name: DeploymentName(name.to_owned()),
             create_time: fixed_now(),
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig::default(),
             last_modifier_identity: "tester".to_owned(),
             manager_identity: None,
             routing_config_update_state: RoutingConfigUpdateState::default(),
             versions: BTreeMap::new(),
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::from([format!("create-{name}")]),
         }
     }
@@ -3989,6 +4206,79 @@ mod tests {
             namespace_id,
             deployment_name: DeploymentName(name.to_owned()),
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_preserves_the_public_deployment_token_and_the_write_generation() {
+        let ns = NamespaceId::new();
+        let key = deployment_key(ns, "orders");
+        let store = InMemoryStore::default();
+        store
+            .put_deployment(sample_deployment(ns, "orders"), None)
+            .await
+            .unwrap();
+        let legacy = InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap();
+        let mut record = legacy.load_deployment(&key).await.unwrap().unwrap();
+        let token = record.conflict_token;
+        assert_eq!(record.public_conflict_token(), token);
+        record.public_conflict_token = Some(token);
+        legacy.put_deployment(record, Some(token)).await.unwrap();
+        let restored = InMemoryStore::from_snapshot(&legacy.snapshot().await.unwrap()).unwrap();
+        let loaded = restored.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(loaded.public_conflict_token(), token);
+        assert_ne!(loaded.conflict_token, token);
+        assert_eq!(loaded, legacy.load_deployment(&key).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn snapshot_queue_routing_rejects_corruption_and_missing_deployments_but_skips_future_versions()
+     {
+        let ns = NamespaceId::new();
+        let key = deployment_key(ns, "orders");
+        let store = InMemoryStore::default();
+        let empty = store.snapshot().await.unwrap();
+        store
+            .put_deployment(sample_deployment(ns, "orders"), None)
+            .await
+            .unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        let restore = |base: &[u8], payload| {
+            let mut bytes = base.to_vec();
+            bytes.extend(framed_snapshot_extension(
+                SNAPSHOT_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: QUEUE_ROUTING_SECTION,
+                    payload,
+                }],
+            ));
+            InMemoryStore::from_snapshot(&bytes)
+        };
+        let version = crate::api::QUEUE_ROUTING_VERSION;
+        let payload = postcard::to_allocvec(&(
+            version,
+            BTreeMap::from([(
+                key.clone(),
+                (Vec::<crate::StoredQueueRouting>::new(), Vec::<u32>::new()),
+            )]),
+        ))
+        .unwrap();
+        let missing = restore(&empty, payload.clone()).unwrap_err().to_string();
+        assert!(missing.contains("missing deployment orders"));
+        let corrupt = restore(&snapshot, payload[..payload.len() - 1].to_vec())
+            .unwrap_err()
+            .to_string();
+        assert!(corrupt.contains("undecodable queue routing for deployment orders"));
+        assert!(restore(&snapshot, vec![version, 0xff]).is_err());
+        let restored = restore(&snapshot, vec![version + 1, 0xff]).unwrap();
+        assert!(
+            restored
+                .load_deployment(&key)
+                .await
+                .unwrap()
+                .unwrap()
+                .queue_routing
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -4112,6 +4402,10 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(other_result, DeploymentCasResult::Applied { .. }));
+
+        assert_eq!(store.count_deployments(namespace_id, 0).await.unwrap(), 0);
+        assert_eq!(store.count_deployments(namespace_id, 3).await.unwrap(), 3);
+        assert_eq!(store.count_deployments(namespace_id, 6).await.unwrap(), 5);
 
         let mut after = None;
         let mut seen = Vec::new();
@@ -4379,6 +4673,7 @@ mod tests {
                 attempt: 1,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             }),
             previous_started_event_id: 0,
@@ -4513,8 +4808,8 @@ mod tests {
                 let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
                 assert_eq!(restored.inner.lock().await.runs[&run_key], state);
 
-                let doc = SnapshotDoc::capture(&*store.inner.lock().await);
-                let positional = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, &doc)).unwrap();
+                let doc = SnapshotDocV8Write::capture(&*store.inner.lock().await);
+                let positional = postcard::to_allocvec(&(SNAPSHOT_V8, &doc)).unwrap();
                 assert!(snapshot.starts_with(&positional));
                 let mut broken_payload = postcard::to_allocvec(&versions.unwrap_or_default()).unwrap();
                 broken_payload.push(0);
@@ -5001,6 +5296,38 @@ mod tests {
         assert_eq!(attributed.len(), 1);
         assert_eq!(attributed[0].principal, Some(principal));
         assert_eq!(attributed[0].event.event_id, 1);
+    }
+
+    #[test]
+    fn pending_move_projects_like_a_pin_until_consumed() {
+        let mut state = sample_state(RunKey::new());
+        let target = WorkerDeploymentVersionRef {
+            deployment_name: "next".into(),
+            build_id: "v2".into(),
+        };
+        state.set_versioning_override(Some(VersioningOverride::Pinned {
+            version: target.clone(),
+        }));
+        let pinned = prepare_workflow_projection(&state, 0).unwrap();
+        state.set_versioning_override(Some(VersioningOverride::OneTime {
+            target: target.clone(),
+        }));
+        let pending = prepare_workflow_projection(&state, 0).unwrap();
+        assert_eq!(pending.search_attributes, pinned.search_attributes);
+        state.apply_wft_versioning(
+            tokeira_kernel::VersioningBehavior::AutoUpgrade,
+            Some(target),
+            Some("next".into()),
+        );
+        let consumed = prepare_workflow_projection(&state, 0).unwrap();
+        assert_eq!(
+            consumed
+                .search_attributes
+                .0
+                .get("TemporalWorkflowVersioningBehavior"),
+            Some(&SearchAttrValue::Keyword("AutoUpgrade".into()))
+        );
+        assert!(!consumed.search_attributes.0.contains_key("BuildIds"));
     }
 
     #[test]
@@ -7041,6 +7368,7 @@ mod tests {
                     suggest_continue_as_new: false,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 },
             ),
@@ -8684,9 +9012,12 @@ mod tests {
 
     /// The bytes after a snapshot's document.
     fn snapshot_trailer(snapshot: &[u8]) -> &[u8] {
-        let (_, rest) = postcard::take_from_bytes::<u32>(snapshot).unwrap();
-        let (_, trailer) = postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap();
-        trailer
+        let (version, rest) = postcard::take_from_bytes::<u32>(snapshot).unwrap();
+        match version {
+            SNAPSHOT_V8 => postcard::take_from_bytes::<SnapshotDocV8>(rest).unwrap().1,
+            SNAPSHOT_FORMAT_VERSION => postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap().1,
+            _ => panic!("unexpected snapshot version"),
+        }
     }
 
     fn framed_snapshot_extension(magic: u32, sections: &[ExtensionSection]) -> Vec<u8> {
@@ -8781,9 +9112,7 @@ mod tests {
         #[test]
         fn property_malformed_snapshot_extensions_are_rejected(
             malformed in arb_malformed_snapshot_extension(),
-            // Tags 1–5 hold run state, bulk writes, physical placement, the earlier
-            // namespace records and the namespace documents.
-            unknown_tag in (NAMESPACE_DOCUMENT_SECTION + 1)..64,
+            unknown_tag in (DEPLOYMENT_TOKEN_SECTION + 1)..64,
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -8908,7 +9237,7 @@ mod tests {
             trailing in prop::collection::vec(any::<u8>(), 1..16),
             cut in any::<prop::sample::Index>(),
         ) {
-            prop_assume!(!matches!(other_version, SNAPSHOT_FORMAT_VERSION | SNAPSHOT_WITH_NEXUS_TIMES_OR_STOPS));
+            prop_assume!(!matches!(other_version, SNAPSHOT_FORMAT_VERSION | SNAPSHOT_V8));
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -9022,6 +9351,15 @@ mod tests {
         let key = RunKey::new();
         let mut run = sample_state(key);
         let now = run.started_at;
+        run.admitted_updates.insert("u".into());
+        run.held_update_callbacks.insert(
+            "u".into(),
+            vec![tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: "r".into(),
+                attached_completion_callbacks: vec![vec![0, 255]],
+            }],
+        );
         run.pending_nexus_operations.insert(
             "op".into(),
             tokeira_kernel::PendingNexusOperation {
@@ -9049,6 +9387,12 @@ mod tests {
         store.inner.lock().await.runs.insert(key, run);
         let old = store.snapshot().await.unwrap();
         assert_eq!(old[0], 8);
+        let mut missing = old.clone();
+        missing[0] = 9;
+        assert!(matches!(
+            InMemoryStore::from_snapshot(&missing),
+            Err(SnapshotError::Extension(_))
+        ));
         assert!(
             InMemoryStore::from_snapshot(&old)
                 .unwrap()
@@ -9080,22 +9424,203 @@ mod tests {
             let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
             {
                 let inner = restored.inner.lock().await;
-                let op = &inner.runs[&key].pending_nexus_operations["op"];
+                let run = &inner.runs[&key];
+                assert_eq!(run.held_update_callbacks["u"][0].attached_request_id, "r");
+                let op = &run.pending_nexus_operations["op"];
                 assert_eq!(op.last_attempt_complete_time, time);
                 assert_eq!(op.delivery_stopped, stopped);
             }
             assert_eq!(restored.snapshot().await.unwrap(), snapshot);
+            let positional = &snapshot[..snapshot.len() - snapshot_trailer(&snapshot).len()];
+            assert!(matches!(
+                InMemoryStore::from_snapshot(positional),
+                Err(SnapshotError::Extension(_))
+            ));
             snapshot[0] = 8;
-            assert!(InMemoryStore::from_snapshot(&snapshot).is_err());
+            assert!(matches!(
+                InMemoryStore::from_snapshot(&snapshot),
+                Err(SnapshotError::Extension(_))
+            ));
         }
+
+        // A second reason to choose 9 must not mask a lost delivery stop.
+        {
+            let mut inner = store.inner.lock().await;
+            inner.runs.get_mut(&key).unwrap().versioning_info = Some(WorkflowVersioningInfo {
+                declined_target_version_upgrade: Some(tokeira_kernel::VersionTarget::Unversioned),
+                declined_revision: 7,
+                ..Default::default()
+            });
+            let mut events = scheduled_events(1, 1);
+            events[0].kind = HistoryEventKind::NexusOperationCanceledWithFailure {
+                operation_id: "other".into(),
+                scheduled_event_id: 2,
+                failure: tokeira_types::Payload::new(vec![1, 2, 3]),
+            };
+            inner.history.insert(key, events);
+        }
+        let mixed = store.snapshot().await.unwrap();
+        assert_eq!(mixed[0], 9);
+        let restored = InMemoryStore::from_snapshot(&mixed).unwrap();
+        let inner = restored.inner.lock().await;
+        let run = &inner.runs[&key];
+        assert_eq!(run.versioning_info.as_ref().unwrap().declined_revision, 7);
+        assert!(run.pending_nexus_operations["op"].delivery_stopped);
+        assert!(matches!(
+            inner.history[&key][0].kind,
+            HistoryEventKind::NexusOperationCanceledWithFailure { .. }
+        ));
+        assert!(matches!(
+            InMemoryStore::from_snapshot(&mixed[..mixed.len() - snapshot_trailer(&mixed).len()]),
+            Err(SnapshotError::Extension(_))
+        ));
+    }
+
+    // Version 8 on the release branch embeds the three-field TKH2 event
+    // twice. The second event starts immediately after the first one's
+    // target option. No annotation bytes or revision precede its ID.
+    fn released_snapshot_8(key: RunKey, successor: bool) -> Vec<u8> {
+        let mut bytes = vec![8, 0, 0, 0, 0, u8::from(successor)];
+        if successor {
+            let intent = crate::IntentKey {
+                source_run: key,
+                close_seq: TransitionSeq(2),
+                kind: crate::IntentKind::Successor,
+                ordinal: 0,
+            };
+            bytes.extend(
+                postcard::to_allocvec(&(intent, intent, ShardId(0), fixed_now(), false)).unwrap(),
+            );
+            bytes.extend_from_slice(
+                &crate::outbound::intent_codec::tests::released_successor()[1..],
+            );
+        }
+        bytes.extend([0; 11]);
+        let events: &[u8] = &[
+            2, 2, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 8, 1, 2, 1, 0, 0, 0, 0, 0, 1, 1, 0, 4, 228, 30,
+            1, 0, 0, 0, 0, 0, 0, 0, 41, 2, 111, 112, 14, 1, 101, 1, 115, 1, 110, 0,
+        ];
+        bytes.extend(postcard::to_allocvec(&(1u32, key)).unwrap());
+        bytes.extend_from_slice(events);
+        bytes.extend([0; 2]);
+        bytes.extend(postcard::to_allocvec(&(1u32, key, 1u32, key, TransitionSeq(1))).unwrap());
+        bytes.extend_from_slice(events);
+        bytes.extend([0; 12]);
+        bytes.push(1);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn released_snapshot_8_restores_history_audit_and_successor() {
+        let key = RunKey(uuid::Uuid::nil());
+        for successor in [false, true] {
+            let bytes = released_snapshot_8(key, successor);
+            let store = InMemoryStore::from_snapshot(&bytes).unwrap();
+            {
+                let mut inner = store.inner.lock().await;
+                let events = &inner.history[&key];
+                assert_eq!(events, &inner.transition_audit[&key][0].history_events);
+                assert!(matches!(
+                    events[0].kind,
+                    HistoryEventKind::WorkflowTaskStarted {
+                        target_revision_number: 0,
+                        ..
+                    }
+                ));
+                assert!(events[0].event_group_markers.is_empty());
+                assert!(events[0].user_metadata.is_none());
+                assert!(matches!(
+                    events[1].kind,
+                    HistoryEventKind::NexusOperationCanceled { .. }
+                ));
+                if successor {
+                    let crate::IntentPayload::Successor { start } =
+                        &mut inner.outbound_intents.values_mut().next().unwrap().payload
+                    else {
+                        panic!("expected successor")
+                    };
+                    assert!(start.advice_policy.target_version_changed_enabled);
+                    assert_eq!(
+                        start
+                            .inherited_versioning_info
+                            .as_ref()
+                            .unwrap()
+                            .declined_revision,
+                        0
+                    );
+                    assert_eq!(start.input.0[0].metadata["encoding"], b"raw");
+                    start.input.0[0].metadata.get_mut("encoding").unwrap()[0] = 255;
+                }
+            }
+            let rewritten = store.snapshot().await.unwrap();
+            if successor {
+                // The version is followed directly by the four empty fields
+                // and intent count. The required TKSX frame has no sections.
+                assert_eq!(&rewritten[..6], &[9, 0, 0, 0, 0, 1]);
+                assert_eq!(
+                    snapshot_trailer(&rewritten),
+                    &[0xd8, 0xa6, 0xad, 0xa2, 0x05, 0]
+                );
+                let restored = InMemoryStore::from_snapshot(&rewritten).unwrap();
+                assert_eq!(restored.snapshot().await.unwrap(), rewritten);
+            } else {
+                assert_eq!(rewritten, bytes);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn either_history_copy_and_run_revisions_independently_select_snapshot_9() {
+        let key = RunKey(uuid::Uuid::nil());
+        for audit in [false, true] {
+            let store = InMemoryStore::from_snapshot(&released_snapshot_8(key, false)).unwrap();
+            {
+                let mut inner = store.inner.lock().await;
+                let events = if audit {
+                    &mut inner.transition_audit.get_mut(&key).unwrap()[0].history_events
+                } else {
+                    inner.history.get_mut(&key).unwrap()
+                };
+                let HistoryEventKind::WorkflowTaskStarted {
+                    target_revision_number,
+                    ..
+                } = &mut events[0].kind
+                else {
+                    panic!("expected task start")
+                };
+                *target_revision_number = 9;
+            }
+            let bytes = store.snapshot().await.unwrap();
+            assert_eq!(bytes[0], 9);
+            let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+            assert_eq!(restored.snapshot().await.unwrap(), bytes);
+        }
+
+        let store = InMemoryStore::default();
+        let mut run = sample_state(key);
+        run.versioning_info = Some(WorkflowVersioningInfo {
+            declined_target_version_upgrade: Some(tokeira_kernel::VersionTarget::Unversioned),
+            declined_revision: 7,
+            ..Default::default()
+        });
+        store.inner.lock().await.runs.insert(key, run);
+        let mut bytes = store.snapshot().await.unwrap();
+        assert_eq!(bytes[0], 9);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(restored.snapshot().await.unwrap(), bytes);
+        bytes[0] = 8;
+        assert!(matches!(
+            InMemoryStore::from_snapshot(&bytes),
+            Err(SnapshotError::Extension(_))
+        ));
     }
 
     #[test]
     fn from_snapshot_refuses_other_format_versions() {
-        let bytes = postcard::to_allocvec(&(SNAPSHOT_WITH_NEXUS_TIMES_OR_STOPS + 1)).unwrap();
+        let bytes = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION + 1)).unwrap();
         match InMemoryStore::from_snapshot(&bytes) {
             Err(SnapshotError::VersionMismatch { found, supported }) => {
-                assert_eq!(found, SNAPSHOT_WITH_NEXUS_TIMES_OR_STOPS + 1);
+                assert_eq!(found, SNAPSHOT_FORMAT_VERSION + 1);
                 assert_eq!(supported, SNAPSHOT_FORMAT_VERSION);
             }
             other => panic!("expected VersionMismatch, got {other:?}"),
@@ -9119,7 +9644,6 @@ mod tests {
     /// (`activity-inputs-from-history`).
     #[test]
     fn from_snapshot_refuses_v4_whose_entries_carry_inputs() {
-        assert_eq!(SNAPSHOT_FORMAT_VERSION, 8);
         let bytes = postcard::to_allocvec(&4_u32).unwrap();
         match InMemoryStore::from_snapshot(&bytes) {
             Err(SnapshotError::VersionMismatch { found, supported }) => {
@@ -9311,10 +9835,12 @@ mod tests {
     }
 
     /// The snapshot document a store writes, decoded.
-    async fn snapshot_doc(store: &InMemoryStore) -> SnapshotDoc {
+    async fn snapshot_doc(store: &InMemoryStore) -> SnapshotDocV8Write {
         let bytes = store.snapshot().await.unwrap();
         let (_, rest) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
-        postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap().0
+        postcard::take_from_bytes::<SnapshotDocV8Write>(rest)
+            .unwrap()
+            .0
     }
 
     proptest! {
@@ -9366,7 +9892,7 @@ mod tests {
                 // The same snapshot, with the activity state table an earlier
                 // release would have written.
                 let (version, rest) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
-                let (mut doc, extension) = postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap();
+                let (mut doc, extension) = postcard::take_from_bytes::<SnapshotDocV8Write>(rest).unwrap();
                 prop_assert!(doc.activity_state_table.is_empty());
                 doc.activity_state_table = earlier
                     .iter()

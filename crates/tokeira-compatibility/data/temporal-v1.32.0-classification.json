@@ -3282,7 +3282,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "conformance-only-override",
-      "tokeira_treatment": "Target false -> true enables reactivation signals independently of the false demotion-signal gate. Tokeira still defaults reactivation off; the worker-deployment delta owns that change and revision-based deduplication. No production raw-key control is added.",
+      "tokeira_treatment": "Reactivation defaults to true. After a successful write, the registry moves an inactive or drained target to draining. Only the conformance build can disable it.",
       "owner": ".kiro/specs/v132-worker-deployments",
       "conformance_override": "wired",
       "evidence": [
@@ -3292,7 +3292,7 @@
         ".kiro/specs/v132-worker-deployments"
       ],
       "default_changed_from": "false",
-      "change_notes": "Target false -> true enables reactivation signals independently of the false demotion-signal gate. Tokeira still defaults reactivation off; the worker-deployment delta owns that change and revision-based deduplication."
+      "change_notes": "Reactivation defaults to true. After a successful write, the registry moves an inactive or drained target to draining. Only the conformance build can disable it."
     },
     {
       "temporal_key": "history.enableWorkflowExecutionTimeoutTimer",
@@ -5000,13 +5000,15 @@
       "temporal_key": "history.versionMembershipCacheMaxSize",
       "temporal_default": "10000",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
+      "classification": "pinned-behavioral-constant",
+      "tokeira_treatment": "The registry keeps at most 10,000 queue membership entries, including negative answers, and evicts expired entries first.",
+      "owner": ".kiro/specs/v132-worker-deployments",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:3246 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        "service/history/fx.go:509-511 @ v1.32.0",
+        ".kiro/specs/v132-worker-deployments",
+        "crates/tokeira-runtime/src/deployment_registry.rs"
       ]
     },
     {
@@ -6027,8 +6029,8 @@
     },
     {
       "temporal_key": "matching.enableWorkerDeploymentVersionDemotionSignal",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default false preserves the update-based demotion path while version reactivation becomes enabled separately. The worker-deployment delta owns the two independent contracts.",
+      "classification": "architecturally-irrelevant-or-excluded",
+      "tokeira_treatment": "Temporal defaults to update-based demotion. Tokeira commits the demotion and routing change together and sends no signal.",
       "owner": ".kiro/specs/v132-worker-deployments",
       "conformance_override": "none",
       "evidence": [
@@ -6268,10 +6270,10 @@
       "temporal_key": "matching.maxDeployments",
       "temporal_default": "100",
       "temporal_scope": "Namespace",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "Production admits up to 100 worker deployments per namespace. Conformance tests can override this limit.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:1518 @ v1.32.0",
         ".kiro/specs/configuration-policy/requirements.md"
@@ -6372,10 +6374,10 @@
       "temporal_key": "matching.maxVersionsInTaskQueue",
       "temporal_default": "200",
       "temporal_scope": "Namespace",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:1528 @ v1.32.0",
         ".kiro/specs/configuration-policy/requirements.md"
@@ -9015,8 +9017,8 @@
     },
     {
       "temporal_key": "worker.reactivationSignalDedupCacheMaxSize",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target bounds a revision-based worker-client dedup cache at 10000 entries, replacing the old history cache. The worker-deployment delta owns the semantic migration; it is not a TTL alias.",
+      "classification": "architecturally-irrelevant-or-excluded",
+      "tokeira_treatment": "Tokeira has no signal cache to size. The registry checks the durable version status again on every conditional write.",
       "owner": ".kiro/specs/v132-worker-deployments",
       "conformance_override": "none",
       "evidence": [
@@ -9031,7 +9033,7 @@
       "renamed_from": [
         "history.versionReactivationSignalCacheMaxSize"
       ],
-      "change_notes": "Target bounds a revision-based worker-client dedup cache at 10000 entries, replacing the old history cache. The worker-deployment delta owns the semantic migration; it is not a TTL alias."
+      "change_notes": "Tokeira has no signal cache to size. The registry checks the durable version status again on every conditional write."
     },
     {
       "temporal_key": "worker.removableBuildIdDurationSinceDefault",
@@ -9245,10 +9247,10 @@
       "temporal_key": "history.versionReactivationSignalCacheTTL",
       "temporal_default": "10 * time.Second",
       "temporal_scope": "Global",
-      "classification": "conformance-only-override",
-      "tokeira_treatment": "Removed without a replacement TTL: target worker-client deduplication is revision-based with bounded LRU storage. Tokeira retains its old wired TTL consult site until the worker-deployment delta migrates the behavior.",
+      "classification": "architecturally-irrelevant-or-excluded",
+      "tokeira_treatment": "Temporal v1.32.0 removes the time limit. Tokeira deduplicates each move to draining through a conditional registry write.",
       "owner": ".kiro/specs/v132-worker-deployments",
-      "conformance_override": "wired",
+      "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:2889 @ v1.31.0",
         "common/dynamicconfig/constants.go @ v1.32.0",
@@ -9257,7 +9259,7 @@
         "crates/tokeira-runtime/src/deployment_registry.rs"
       ],
       "removed_in": "v1.32.0",
-      "change_notes": "Removed without a replacement TTL: target worker-client deduplication is revision-based with bounded LRU storage. Tokeira retains its old wired TTL consult site until the worker-deployment delta migrates the behavior."
+      "change_notes": "Temporal v1.32.0 removes the time limit. Tokeira deduplicates each move to draining through a conditional registry write."
     },
     {
       "temporal_key": "matching.enableMigration",

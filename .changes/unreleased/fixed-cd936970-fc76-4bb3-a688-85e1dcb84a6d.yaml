@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker polls wait five seconds on registration failures and enforce deployment and queue limits. Routing without pollers reports a masked internal error at version capacity.
+time: 2026-12-15T18:32:39+00:00
+custom:
+    Slice: cd936970-fc76-4bb3-a688-85e1dcb84a6d

@@ -285,6 +285,7 @@ mod tests {
             schedule_to_start_deadline: None,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             logical_seq: SEQ,
             scheduled_event_id: scheduled,

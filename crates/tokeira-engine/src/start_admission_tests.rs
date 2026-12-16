@@ -723,7 +723,7 @@ proptest! {
             .start_paused(true)
             .build()
             .expect("test runtime")
-            .block_on(nothing_but_a_client_new_run_start_consults_the_limit(seed_value, calls));
+            .block_on(Box::pin(nothing_but_a_client_new_run_start_consults_the_limit(seed_value, calls)));
     }
 }
 
@@ -855,7 +855,7 @@ fn an_sdk_client_retries_the_refusal_and_starts_the_workflow() {
             .enable_all()
             .build()
             .expect("test runtime")
-            .block_on(async {
+            .block_on(Box::pin(async {
                 let engine = Engine::start_with_config(TokeiraConfig::default())
                     .await
                     .expect("engine starts");
@@ -888,7 +888,7 @@ fn an_sdk_client_retries_the_refusal_and_starts_the_workflow() {
                     .expect("the SDK retries until the start is admitted");
                 assert_eq!(describe_code(&endpoint, "sdk").await, Ok(()));
                 engine.shutdown().await.expect("engine shuts down");
-            });
+            }));
     });
     assert!(
         starts_refused(&recorder)

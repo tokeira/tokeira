@@ -92,32 +92,32 @@ async fn bulk_spill_of_large_entries() {
 
 #[tokio::test]
 async fn bulk_deletion_of_a_large_run() {
-    deletion_of_a_large_run(&InMemoryStore::default()).await;
+    Box::pin(deletion_of_a_large_run(&InMemoryStore::default())).await;
 }
 
 #[tokio::test]
 async fn bulk_reset_over_one_mib() {
-    reset_over_one_mib(&InMemoryStore::default()).await;
+    Box::pin(reset_over_one_mib(&InMemoryStore::default())).await;
 }
 
 #[tokio::test]
 async fn bulk_reset_over_ten_mib() {
-    reset_over_ten_mib(&InMemoryStore::default()).await;
+    Box::pin(reset_over_ten_mib(&InMemoryStore::default())).await;
 }
 
 #[tokio::test]
 async fn bulk_reset_with_many_timers() {
-    reset_with_many_timers(&InMemoryStore::default()).await;
+    Box::pin(reset_with_many_timers(&InMemoryStore::default())).await;
 }
 
 #[tokio::test]
 async fn bulk_plain_reset_of_a_closed_workflow() {
-    plain_reset_of_a_closed_workflow(&InMemoryStore::default()).await;
+    Box::pin(plain_reset_of_a_closed_workflow(&InMemoryStore::default())).await;
 }
 
 #[tokio::test]
 async fn bulk_reset_with_a_start_between() {
-    reset_with_a_start_between(&InMemoryStore::default()).await;
+    Box::pin(reset_with_a_start_between(&InMemoryStore::default())).await;
 }
 
 #[tokio::test]

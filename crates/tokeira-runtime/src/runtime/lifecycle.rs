@@ -15,9 +15,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokeira_kernel::deadline_after;
+use tokeira_proto::public::temporal::api::workflow::v1::versioning_override::PinnedOverrideBehavior;
 
 use super::*;
 use crate::{
+    VersionReactivation,
     admission::{StartCall, StartRefusedForLoad},
     lane::OutboundSubmission,
     outbound::delivery::{committed_by_attempt, system_request_record},
@@ -862,15 +864,17 @@ where
                 } => execution_status.is_open() && (*started_by_request || use_existing),
                 _ => false,
             };
-            if !attaches {
+            let reactivation = if !attaches {
                 refuse(&refusals.history)?;
-                self.refuse_absent_pinned_version(&request, &refusals)
-                    .await?;
+                let reactivation = self.check_start_version(&request, &refusals).await?;
                 refuse_payload()?;
                 if callbacks_without_request_id {
                     return Err(refuse_callbacks().into());
                 }
-            }
+                reactivation
+            } else {
+                VersionReactivation::Skip
+            };
             match resolution {
                 ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
                     refuse(&refusals.own)?;
@@ -878,6 +882,7 @@ where
                     match self
                         .start_and_update_fresh(
                             &request,
+                            reactivation,
                             &update,
                             update_timeout,
                             wait_policy.clone(),
@@ -896,6 +901,7 @@ where
                     match self
                         .start_and_update_fresh(
                             &request,
+                            reactivation,
                             &update,
                             update_timeout,
                             wait_policy.clone(),
@@ -986,26 +992,26 @@ where
         ))
     }
 
-    /// History's last check of a start: a pinned override's version must be
-    /// present in the start's task queue
-    /// (`service/history/api/startworkflow/api.go:133-142`;
-    /// `common/worker_versioning/worker_versioning.go:626-670, 685-706
-    /// @ v1.31.0`). A runtime without a deployment registry makes no check.
-    async fn refuse_absent_pinned_version(
+    /// Keep the start's admission decision through the commit.
+    /// Skipping membership always permits an attempt, including for a
+    /// deprecated deployment pin (common/worker_versioning/worker_versioning.go:814-839 @ v1.32.0).
+    async fn check_start_version(
         &self,
         request: &StartRequest,
         refusals: &NewRunRefusals,
-    ) -> Result<()> {
+    ) -> Result<VersionReactivation> {
         if !refusals.pinned_version_membership {
-            return Ok(());
+            return Ok(VersionReactivation::Unchecked);
         }
-        let Some(tokeira_kernel::VersioningOverride::Pinned { version }) =
-            request.versioning_override.as_ref()
+        let Some(version) = request
+            .versioning_override
+            .as_ref()
+            .and_then(tokeira_kernel::VersioningOverride::membership_version)
         else {
-            return Ok(());
+            return Ok(VersionReactivation::Skip);
         };
         let Some(registry) = self.deployment_registry() else {
-            return Ok(());
+            return Ok(VersionReactivation::Skip);
         };
         registry
             .validate_pinned_workflow_version(
@@ -1028,6 +1034,7 @@ where
     async fn start_and_update_fresh(
         &self,
         request: &StartRequest,
+        reactivation: VersionReactivation,
         update: &AdmittedUpdateRequest,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -1050,7 +1057,22 @@ where
             .await
         {
             Ok(StartCommitOutcome {
-                commit_result: CommitResult::Applied { .. } | CommitResult::Duplicate,
+                commit_result: CommitResult::Applied { .. },
+                ..
+            }) => {
+                // The update may time out or fail after the start commits.
+                // Use this attempt's membership decision before waiting
+                // (service/history/api/startworkflow/api.go:206-224 @ v1.32.0).
+                if let Some(registry) = self.deployment_registry() {
+                    registry.reactivate_override(
+                        request.namespace_id,
+                        request.versioning_override.as_ref(),
+                        reactivation,
+                    );
+                }
+            }
+            Ok(StartCommitOutcome {
+                commit_result: CommitResult::Duplicate,
                 ..
             }) => {}
             Ok(StartCommitOutcome {
@@ -1669,17 +1691,18 @@ where
         self.nexus_task_broker.remove_run(run_key).await;
     }
 
-    /// Apply an `UpdateWorkflowExecutionOptions` change to a running execution as a
-    /// per-run `UpdateExecutionOptions` transition (the same kernel command the
-    /// UseExisting-conflict attach path uses, but carrying only the `versioning_override`
-    /// change). The kernel emits `WorkflowExecutionOptionsUpdated` and persists the
-    /// override, so it survives restart and steers subsequent workflow-task dispatch.
+    /// Apply the selected options under the run fence. The optional implied
+    /// pin is validated even when the mask leaves the override unchanged.
+    /// `reactivation` comes from the requested override. An implied pin
+    /// supplies its own observation each time the run is reloaded.
     pub async fn update_workflow_execution_options(
         &self,
         execution: ExecutionRef,
         versioning_override: VersioningOverrideChange,
         priority: FieldChange<tokeira_kernel::Priority>,
         request: RequestContext,
+        implied_pin: Option<ImpliedPin>,
+        reactivation: VersionReactivation,
     ) -> Result<CommitResult> {
         let run_key = self
             .repo
@@ -1697,8 +1720,114 @@ where
             now: self.clock.now(),
             completion_callback_limit: None,
         };
-        self.submit(run_key, Command::UpdateExecutionOptions(update))
-            .await
+        // A slow registry lookup must not hold up other runs on the lane.
+        // Reprepare from the original request if the lane observes a newer
+        // run. This is another OCC conflict, so the lane's retry limit also
+        // bounds the number of times we can lose this race.
+        let mut retries = 0;
+        loop {
+            let (resolved, inferred_at, reactivation) = if let Some(pin) = &implied_pin {
+                let (resolved, seq, reactivation) = self
+                    .prepare_implied_pin(run_key, update.clone(), pin)
+                    .await?;
+                (resolved, Some(seq), reactivation)
+            } else {
+                (update.clone(), None, reactivation)
+            };
+            // An unselected override can supply eligibility for a different
+            // merged pin. Its generation says nothing about that target
+            // (service/history/api/updateworkflowoptions/api.go:85-107,123-125 @ v1.32.0).
+            let reactivation = match (&resolved.versioning_override, reactivation) {
+                (VersioningOverrideChange::Unchanged, VersionReactivation::Observed(_)) => {
+                    VersionReactivation::Unchecked
+                }
+                _ => reactivation,
+            };
+            let check = crate::lane::WorkflowCheck::Options {
+                inferred_at,
+                reactivation: if reactivation == VersionReactivation::Skip {
+                    None
+                } else {
+                    self.deployment_registry()
+                        .map(|registry| Box::new((registry, reactivation)))
+                },
+            };
+            let result = self
+                .submit_admitted(
+                    run_key,
+                    Command::UpdateExecutionOptions(resolved),
+                    false,
+                    None,
+                    Some(check),
+                    None,
+                    None,
+                )
+                .await;
+            if retries >= self.config.max_occ_retries
+                || !matches!(&result, Err(error) if error.is::<crate::lane::StaleImpliedPin>())
+            {
+                return result;
+            }
+            retries += 1;
+        }
+    }
+
+    async fn prepare_implied_pin(
+        &self,
+        run_key: RunKey,
+        mut update: UpdateExecutionOptionsRequest,
+        pin: &ImpliedPin,
+    ) -> Result<(
+        UpdateExecutionOptionsRequest,
+        TransitionSeq,
+        VersionReactivation,
+    )> {
+        // Even when the mask excludes the pin, inference and membership
+        // precede merge errors (service/history/api/updateworkflowoptions/api.go:55-94 @ v1.32.0).
+        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
+            return Err(crate::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
+        };
+        if !state.is_open() {
+            return Err(
+                crate::KernelRejected(tokeira_kernel::Reject::RunClosed(state.status)).into(),
+            );
+        }
+        let version = tokeira_kernel::implied_pinned_version(&state)
+            .map_err(crate::KernelRejected)?
+            .ok_or_else(|| {
+                crate::InvalidWorkflowOptions(
+                    tokeira_kernel::Reject::MissingPinnedVersion.to_string(),
+                )
+            })?;
+        let mut reactivation = VersionReactivation::Skip;
+        if let Some(registry) = self.deployment_registry() {
+            reactivation = registry
+                .validate_pinned_workflow_version(
+                    state.namespace_id,
+                    &state.task_queue.0,
+                    &version.deployment_name,
+                    &version.build_id,
+                )
+                .await?;
+        }
+        if let Some(fault) = &pin.merge_fault {
+            return Err(crate::InvalidWorkflowOptions(fault.clone()).into());
+        }
+        if update.versioning_override == VersioningOverrideChange::SetImpliedPinned {
+            let version = version.clone();
+            // Only PINNED supplies a target, even though both forms
+            // require membership (common/worker_versioning/worker_versioning.go:654-689,821-829 @ v1.32.0).
+            let value = if pin.behavior == PinnedOverrideBehavior::Pinned as i32 {
+                tokeira_kernel::VersioningOverride::Pinned { version }
+            } else {
+                tokeira_kernel::VersioningOverride::PinnedUnrecognised {
+                    version,
+                    behavior: pin.behavior,
+                }
+            };
+            update.versioning_override = VersioningOverrideChange::Set(value);
+        }
+        Ok((update, state.transition_seq, reactivation))
     }
 
     /// Request cooperative cancellation of a workflow.

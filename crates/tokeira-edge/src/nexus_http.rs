@@ -799,7 +799,7 @@ impl NexusHttpHandler {
         );
         worker_request.dispatch_deadline = dispatch_deadline;
         let mut waiter = self.waiters.register();
-        let delivery_lease = self
+        let delivery_lease = match self
             .broker
             .publish_http(
                 target.namespace_id,
@@ -807,7 +807,20 @@ impl NexusHttpHandler {
                 waiter.id().to_owned(),
                 NexusTaskRequest::Http(worker_request),
             )
-            .await;
+            .await
+        {
+            Ok(lease) => lease,
+            Err(_) => {
+                record_terminal(
+                    &target,
+                    endpoint_metric,
+                    operation.method(),
+                    "matching_timeout",
+                    metric_started.elapsed(),
+                );
+                return HandlerError::matching_timeout().into_response(caller_failure_support);
+            }
+        };
         let wait_for = (dispatch_deadline - self.clock.now())
             .max(Duration::ZERO)
             .try_into()
@@ -2116,6 +2129,14 @@ struct HandlerError {
 }
 
 impl HandlerError {
+    // No worker has received the task when initialization runs out of
+    // time. Both operations leave the failure source unset.
+    // service/frontend/nexus_handler.go:450-455,669-674,
+    // common/nexus/failure.go:415-422 @ v1.32.0
+    fn matching_timeout() -> Self {
+        Self::upstream_timeout("request timeout")
+    }
+
     fn new(error_type: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             error_type: error_type.into(),
@@ -2262,6 +2283,67 @@ mod tests {
             body_too_large: false,
             body_read_failed: false,
         }
+    }
+
+    #[test]
+    fn matching_lookup_timeout_has_no_worker_source() {
+        let response = HandlerError::matching_timeout().into_response(true);
+        assert_eq!(response.status, 520);
+        assert!(
+            !response
+                .headers
+                .iter()
+                .any(|(name, _)| name == FAILURE_SOURCE_HEADER)
+        );
+        let body: JsonValue = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["message"], "request timeout");
+        assert_eq!(body["details"]["type"], "UPSTREAM_TIMEOUT");
+    }
+
+    #[tokio::test]
+    async fn missing_request_timeout_gives_http_dispatch_the_full_matching_minute() {
+        #[derive(Debug)]
+        struct FixedClock;
+        impl Clock for FixedClock {
+            fn now(&self) -> OffsetDateTime {
+                OffsetDateTime::UNIX_EPOCH
+            }
+        }
+
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        namespaces
+            .insert(ResolvedNamespace::default())
+            .await
+            .unwrap();
+        let broker = NexusTaskBroker::default();
+        let handler = NexusHttpHandler::new(
+            namespaces,
+            Arc::new(InMemoryNexusEndpointStore::new()),
+            broker.clone(),
+            NexusHttpWaiterRegistry::default(),
+            Arc::new(RecordingAuthorizer {
+                decision: NexusAuthorizationDecision::Allow,
+                targets: Mutex::new(Vec::new()),
+            }),
+        )
+        .with_clock(Arc::new(FixedClock));
+        let request = start_request(
+            "/namespaces/default/task-queues/queue/nexus-services/service/operation".to_owned(),
+            b"\"input\"".to_vec(),
+        );
+        let task = tokio::select! {
+            biased;
+            response = handler.handle(request) => panic!("dispatch ended before handout: {response:?}"),
+            task = broker.poll(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                TaskQueueName("queue".to_owned()),
+                std::time::Duration::from_secs(1),
+            ) => task.unwrap(),
+        };
+        let NexusTaskRequest::Http(http) = task.request else {
+            panic!("expected an HTTP task");
+        };
+        assert_eq!(http.dispatch_deadline - FixedClock.now(), Duration::MINUTE);
     }
 
     #[test]

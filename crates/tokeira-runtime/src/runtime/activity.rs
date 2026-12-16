@@ -39,7 +39,9 @@ use crate::{
         resolve_workflow_task_target_version, route_activity_task_queue,
     },
 };
-use tokeira_kernel::{ActivityStartMode, ActivityStartRequest, limits::RunLimitExceeded};
+use tokeira_kernel::{
+    ActivityStartMode, ActivityStartRequest, VersionTarget, limits::RunLimitExceeded,
+};
 use tokeira_observability::OutcomeLabel;
 use tokeira_types::{TaskKind, WorkerTaskClass, WorkerTaskOrigin};
 use tracing::Instrument as _;
@@ -132,35 +134,33 @@ pub(super) fn activity_start_response(
 
 /// Decide whether an activity-start poller should move the workflow deployment.
 ///
-/// Activity starts are stricter than workflow-task starts. Temporal v1.31.0
-/// allows independently-versioned activities, so a differing activity poller
-/// starts a workflow transition only when it is the same deployment the WFT
-/// would currently target, or when it is in that deployment and was dispatched
-/// at a revision strictly newer than the WFT target
-/// (`service/history/api/recordactivitytaskstarted/api.go:188, :283 @
-/// v1.31.0`). Equal revision is intentionally not enough: it represents a
-/// non-backlogged activity whose deployment choice should not pull the workflow
-/// away from its current effective deployment.
+/// A different activity build may be independent of this workflow. Only
+/// the workflow queue's target or a newer revision in that deployment can
+/// move the run (service/history/api/recordactivitytaskstarted/api.go:198-234 @ v1.32.0).
 fn transition_for_polled_activity_task(
     state: &WorkflowState,
     wft_target: &ResolvedWorkflowTaskTarget,
     queue: &QueueKey,
     dispatch_revision: i64,
-) -> Option<tokeira_kernel::WorkerDeploymentVersionRef> {
+) -> Option<VersionTarget> {
     if state.effective_behavior() == tokeira_kernel::VersioningBehavior::Pinned {
         return None;
     }
 
-    let poller_version = poller_deployment_version(queue)?;
-    if state.effective_deployment() == Some(&poller_version) {
+    let poller = poller_deployment_version(queue);
+    if state.effective_deployment() == poller.as_ref() {
         return None;
     }
 
-    let wft_version = wft_target.deployment_version.as_ref()?;
-    let same_deployment = poller_version.deployment_name == wft_version.deployment_name;
-    let ahead_of_wft_revision = dispatch_revision > wft_target.revision_number;
-    (poller_version == *wft_version || (same_deployment && ahead_of_wft_revision))
-        .then_some(poller_version)
+    // Two absent versions agree. A revision can override a different
+    // build only within the same named deployment.
+    let workflow = wft_target.deployment_version.as_ref();
+    let ahead = dispatch_revision > wft_target.revision_number
+        && poller
+            .as_ref()
+            .zip(workflow)
+            .is_some_and(|(worker, target)| worker.deployment_name == target.deployment_name);
+    (poller.as_ref() == workflow || ahead).then(|| VersionTarget::from_deployment(poller))
 }
 
 fn activity_start_rejected_by_in_flight_transition(state: &WorkflowState) -> bool {
@@ -2189,46 +2189,29 @@ where
                 return Ok(ActivityStartOutcome::Suppressed);
             }
 
-            // The activity poller is on an activity task queue, but the
-            // transition question is "where would the workflow task route now?"
-            // Temporal reads workflow-task routing when evaluating an activity
-            // start transition (`getDeploymentVersionAndRevisionNumberForWorkflowID`,
-            // recordactivitytaskstarted/api.go:283 @ v1.31.0).
-            let workflow_queue = QueueKey {
-                namespace_id: state.namespace_id,
-                task_queue: state.task_queue.clone(),
-                task_kind: TaskKind::Workflow,
-                // An unversioned run has no durable deployment family yet. In
-                // that case v1.31.0 still looks up the workflow queue's Current
-                // target using the polling activity worker's Deployment before
-                // deciding whether to start a transition and withhold the
-                // activity (`recordactivitytaskstarted/api.go:188-225 @
-                // v1.31.0`). The poller's version is only a registry lookup
-                // hint; the workflow task queue name remains authoritative.
-                deployment: state
-                    .deployment
-                    .clone()
-                    .or_else(|| task.queue.deployment.clone()),
-                build_id: state
-                    .build_id
-                    .clone()
-                    .or_else(|| task.queue.build_id.clone()),
-            };
-            let routing_config = self
-                .load_worker_deployment_routing_config(&state, &workflow_queue)
-                .await?;
-            let wft_target = resolve_workflow_task_target_version(&routing_config, &state);
-            if let Some(target) = transition_for_polled_activity_task(
-                &state,
-                &wft_target,
-                &task.queue,
-                task.dispatch_revision,
-            ) {
-                // Temporal v1.31.0 `recordactivitytaskstarted/api.go:188`
-                // rejects activity starts during/for deployment transitions.
-                // The matching mutable-state path starts the transition and
-                // requests `CreateWorkflowTask`; this kernel command applies
-                // the same transition and schedules a WFT when needed.
+            // Only a redirect of an unpinned activity can move its workflow.
+            // Compare with the workflow queue's winners, even if neither is
+            // in the polling worker's deployment. A pin or same-version poll
+            // needs no registry read.
+            // service/history/api/recordactivitytaskstarted/api.go:198-234,315-342 @ v1.32.0
+            if state.effective_behavior() != tokeira_kernel::VersioningBehavior::Pinned
+                && state.effective_deployment() != poller_deployment_version(&task.queue).as_ref()
+                && let Some(registry) = self.deployment_registry()
+                && let Some(target) = transition_for_polled_activity_task(
+                    &state,
+                    &resolve_workflow_task_target_version(
+                        &registry
+                            .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
+                            .await?,
+                        &state,
+                    ),
+                    &task.queue,
+                    task.dispatch_revision,
+                )
+            {
+                // Commit the transition before suppressing this offer. The
+                // workflow task completion will replace waiting deliveries.
+                // service/history/workflow/workflow_task_state_machine.go:1391-1405 @ v1.32.0
                 let command = Command::StartDeploymentTransition(
                     tokeira_kernel::StartDeploymentTransitionRequest {
                         target,
@@ -3423,7 +3406,10 @@ mod tests {
             behavior: VersioningBehavior::AutoUpgrade,
             deployment_version: Some(version_ref("deployment", "current")),
             versioning_override: Some(VersioningOverride::AutoUpgrade),
-            version_transition: Some(version_ref("deployment", "transition")),
+            version_transition: Some(VersionTarget::Deployment(version_ref(
+                "deployment",
+                "transition",
+            ))),
             revision_number: 10,
             continue_as_new_initial_versioning_behavior:
                 ContinueAsNewVersioningBehavior::Unspecified,
@@ -3875,8 +3861,79 @@ mod tests {
         assert!(after_revision > before_revision);
     }
 
+    #[test]
+    fn an_activity_on_the_effective_deployment_never_requests_a_transition() {
+        for (state, name, build) in [
+            (open_state(None), None, None),
+            (auto_upgrade_state("v1"), Some("deployment"), Some("v1")),
+        ] {
+            let workflow = wft_target(name, build, 10, false);
+            let poller = activity_queue(name, build);
+            assert_eq!(
+                transition_for_polled_activity_task(&state, &workflow, &poller, 11),
+                None
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn unversioned_run_uses_activity_poller_family_to_find_workflow_current() {
+    async fn unversioned_activity_starts_one_transition_and_suppresses_repeated_offers() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = inputs_runtime(repo.clone()).with_worker_deployment_repository(repo.clone());
+        let (mut state, _, task) = seed_scheduled_activity_with_versioning(
+            &runtime,
+            &repo,
+            auto_upgrade_state("v1").versioning_info,
+        )
+        .await;
+        state.previous_started_event_id = 2;
+        state.last_event_id = task.schedule_event_id;
+        replace_activity_fixture(&repo, state).await;
+        let start = async || {
+            runtime
+                .start_forwarded_activity_task(ActivityTaskStartRequest {
+                    offered: task.clone(),
+                    request_id: Uuid::new_v4(),
+                    worker: WorkerIdentity("unversioned".into()),
+                })
+                .await
+                .unwrap()
+        };
+        assert!(matches!(start().await, ActivityStartOutcome::Suppressed));
+        let LoadedRun::Existing(after) = repo.load_run(task.run_key).await.unwrap() else {
+            panic!("run");
+        };
+        let info = after.versioning_info.as_ref().unwrap();
+        assert_eq!(info.version_transition, Some(VersionTarget::Unversioned));
+        assert_eq!(info.deployment_version.as_ref().unwrap().build_id, "v1");
+        assert_eq!(after.effective_deployment(), None);
+        assert!(after.pending_workflow_task.is_some());
+        assert!(
+            after.activities[&task.activity_id]
+                .started_event_id
+                .is_none()
+        );
+        assert!(after.activity_start_receipts.is_empty());
+        let restored = InMemoryStore::from_snapshot(&repo.snapshot().await.unwrap()).unwrap();
+        assert_eq!(
+            restored.load_run(task.run_key).await.unwrap(),
+            LoadedRun::Existing(after.clone())
+        );
+        assert!(matches!(start().await, ActivityStartOutcome::Suppressed));
+        let LoadedRun::Existing(retried) = repo.load_run(task.run_key).await.unwrap() else {
+            panic!("run");
+        };
+        assert_eq!(retried, after);
+    }
+
+    #[tokio::test]
+    async fn unversioned_run_transitions_only_when_its_workflow_queue_selects_the_activity_worker()
+    {
+        check_activity_redirect(false).await;
+        check_activity_redirect(true).await;
+    }
+
+    async fn check_activity_redirect(serves_workflow_queue: bool) {
         let repo = Arc::new(InMemoryStore::default());
         let runtime = TokeiraRuntime::new(
             repo.clone(),
@@ -3898,6 +3955,22 @@ mod tests {
             &source.task_queue.0,
         )
         .await;
+        // Activity membership alone makes this an independent activity.
+        // History checks the workflow queue even for an unversioned run.
+        // service/history/api/recordactivitytaskstarted/api.go:204-234,329-342 @ v1.32.0
+        if serves_workflow_queue {
+            registry
+                .register_polled_deployment(RegisterPolledDeployment {
+                    namespace_id: state.namespace_id,
+                    deployment_name: DeploymentName("deployment".into()),
+                    build_id: StoredBuildId("current".into()),
+                    task_queue: state.task_queue.0.clone(),
+                    task_queue_type: DeploymentTaskQueueType::Workflow,
+                    identity: "workflow-worker".into(),
+                })
+                .await
+                .unwrap();
+        }
         set_current_activity_version(&registry, state.namespace_id, "deployment", "current").await;
         task.queue.deployment = Some(DeploymentId("deployment".to_string()));
         task.queue.build_id = Some(RuntimeBuildId("current".to_string()));
@@ -3911,11 +3984,7 @@ mod tests {
             )
             .await
             .expect("activity poll should be evaluated");
-        assert!(
-            started.is_none(),
-            "the activity is withheld while the workflow transitions"
-        );
-
+        assert_eq!(started.is_none(), serves_workflow_queue);
         let LoadedRun::Existing(after) = repo.load_run(task.run_key).await.unwrap() else {
             panic!("seeded run should exist");
         };
@@ -3924,13 +3993,16 @@ mod tests {
                 .versioning_info
                 .as_ref()
                 .and_then(|info| info.version_transition.as_ref()),
-            Some(&version_ref("deployment", "current"))
+            serves_workflow_queue
+                .then(|| VersionTarget::Deployment(version_ref("deployment", "current")))
+                .as_ref()
         );
-        assert!(after.pending_workflow_task.is_some());
-        assert!(
+        assert_eq!(after.pending_workflow_task.is_some(), serves_workflow_queue);
+        assert_eq!(
             after.activities[&task.activity_id]
                 .started_event_id
-                .is_none()
+                .is_none(),
+            serves_workflow_queue
         );
     }
 
@@ -5327,7 +5399,7 @@ mod tests {
                             &queue,
                             wft_revision,
                         ),
-                        Some(version_ref("deployment", "target"))
+                        Some(VersionTarget::Deployment(version_ref("deployment", "target")))
                     );
                 }
                 ActivityTransitionCase::NameAheadRevision => {
@@ -5343,7 +5415,7 @@ mod tests {
                             &queue,
                             wft_revision + 1,
                         ),
-                        Some(version_ref("deployment", "ahead"))
+                        Some(VersionTarget::Deployment(version_ref("deployment", "ahead")))
                     );
                 }
                 ActivityTransitionCase::EqualRevision => {
@@ -6187,7 +6259,7 @@ mod tests {
                 prop_assert_eq!(after.transition_seq, if case == 5 { state.transition_seq } else { state.transition_seq.next() });
                 prop_assert_eq!(after.activity_start_receipts.len(), usize::from(started));
                 if case < 2 {
-                    prop_assert_eq!(after.versioning_info.as_ref().unwrap().version_transition.as_ref(), Some(&version_ref("deployment", if case == 0 { "current" } else { "other" })));
+                    prop_assert_eq!(after.versioning_info.as_ref().unwrap().version_transition.as_ref(), Some(&VersionTarget::Deployment(version_ref("deployment", if case == 0 { "current" } else { "other" }))));
                     prop_assert!(after.pending_workflow_task.is_some());
                 } else {
                     prop_assert_eq!(after.versioning_info.as_ref().unwrap().version_transition.as_ref(), state.versioning_info.as_ref().unwrap().version_transition.as_ref());

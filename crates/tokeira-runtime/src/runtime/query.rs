@@ -185,16 +185,8 @@ where
         if state.versioning_info.is_some()
             && let Some(registry) = self.deployment_registry()
         {
-            let preferred_deployment = state
-                .effective_deployment()
-                .map(|version| version.deployment_name.as_str())
-                .or(state.worker_deployment_name.as_deref());
             let routing = registry
-                .workflow_task_routing_config(
-                    state.namespace_id,
-                    &state.task_queue.0,
-                    preferred_deployment,
-                )
+                .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
                 .await?;
             routed_version =
                 super::workflow_task::resolve_workflow_task_target_version(&routing, &state)

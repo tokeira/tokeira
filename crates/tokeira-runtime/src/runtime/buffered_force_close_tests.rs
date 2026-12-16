@@ -38,6 +38,7 @@ async fn force_close_history(kind: TaskKindUnderTest) {
             request.request = context("sticky", 2);
             request.force_new_workflow_task = true;
             request.sticky = Some(StickySpec {
+                legacy_deployment: false,
                 queue: TaskQueueName("cache".into()),
                 schedule_to_start_timeout: Duration::seconds(5),
             });

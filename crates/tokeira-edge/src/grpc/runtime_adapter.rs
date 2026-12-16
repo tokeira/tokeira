@@ -14,7 +14,7 @@ use tokeira_runtime::{
     SetRampingOutcome, SignalWithStartResult, StartWorkflowResult, StartedActivityTask,
     TaskQueueVersioningView, TokeiraRuntime, UpdateActivitiesOptionsRequest, UpdateComputeConfig,
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
-    ValidateComputeConfig, VersionMetadataView, VersionView, WorkflowDeletion,
+    ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView, WorkflowDeletion,
 };
 use tokeira_storage::{
     CommitResult, ConflictToken, DeploymentKey, DeploymentTaskQueueType, RunRepository,
@@ -299,6 +299,16 @@ where
         self.runtime.broker().is_worker_denied(queue, worker).await
     }
 
+    async fn preflight_workflow_task_completion(
+        &self,
+        req: &WorkflowTaskCompletedRequest,
+        deployment: tokeira_runtime::CompletionDeployment,
+    ) -> Result<()> {
+        self.runtime
+            .preflight_workflow_task_completion(req, deployment)
+            .await
+    }
+
     async fn reject_paginated_workflow_task(
         &self,
         req: WorkflowTaskCompletedRequest,
@@ -314,13 +324,30 @@ where
         &self,
         req: WorkflowTaskCompletedRequest,
     ) -> Result<WorkflowMutationOutcome> {
+        let deployment = if req.deployment_version.is_some() {
+            tokeira_runtime::CompletionDeployment::VersionedOptions
+        } else {
+            tokeira_runtime::CompletionDeployment::None
+        };
+        self.complete_workflow_task_with_deployment(req, deployment)
+            .await
+    }
+
+    async fn complete_workflow_task_with_deployment(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: tokeira_runtime::CompletionDeployment,
+    ) -> Result<WorkflowMutationOutcome> {
         #[cfg(test)]
         let req = WorkflowTaskCompletedRequest {
             now: self.completion_now.unwrap_or(req.now),
             ..req
         };
         let started_event_id = req.token.started_event_id;
-        let completed = self.runtime.complete_workflow_task_with_result(req).await?;
+        let completed = self
+            .runtime
+            .complete_workflow_task_with_deployment(req, deployment)
+            .await?;
         let result = completed.commit;
         let details = match &result {
             CommitResult::Applied { new_state } => Some(Box::new(
@@ -508,7 +535,14 @@ where
             return;
         };
         let Ok(Some(versioning)) = registry
-            .task_queue_versioning(queue.namespace_id, &queue.task_queue.0)
+            .task_queue_versioning(
+                queue.namespace_id,
+                &queue.task_queue.0,
+                match queue.task_kind {
+                    TaskKind::Workflow => DeploymentTaskQueueType::Workflow,
+                    TaskKind::Activity => DeploymentTaskQueueType::Activity,
+                },
+            )
             .await
         else {
             return;
@@ -725,11 +759,20 @@ where
         versioning_override: tokeira_kernel::VersioningOverrideChange,
         priority: tokeira_kernel::FieldChange<tokeira_kernel::Priority>,
         request: tokeira_types::RequestContext,
+        implied_pin: Option<tokeira_runtime::ImpliedPin>,
+        reactivation: VersionReactivation,
     ) -> Result<WorkflowMutationOutcome> {
         let execution = execution_for_run(self.runtime.as_ref(), run_key).await?;
         let result = self
             .runtime
-            .update_workflow_execution_options(execution, versioning_override, priority, request)
+            .update_workflow_execution_options(
+                execution,
+                versioning_override,
+                priority,
+                request,
+                implied_pin,
+                reactivation,
+            )
             .await?;
         commit_result_to_outcome(result)
     }
@@ -1101,9 +1144,13 @@ where
         Ok(deployment_mutation_outcome(view.conflict_token, view))
     }
 
-    async fn register_polled_deployment(&self, req: RegisterPolledDeployment) -> EdgeResult<()> {
+    async fn register_polled_deployment(
+        &self,
+        req: RegisterPolledDeployment,
+        poll_deadline: tokio::time::Instant,
+    ) -> EdgeResult<()> {
         self.worker_deployment_registry()?
-            .register_polled_deployment(req)
+            .ensure_poll_registered(req, poll_deadline)
             .await
             .map_err(registry_error_to_edge)
     }
@@ -1125,9 +1172,10 @@ where
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: String,
+        queue_type: DeploymentTaskQueueType,
     ) -> EdgeResult<Option<TaskQueueVersioningView>> {
         self.worker_deployment_registry()?
-            .task_queue_versioning(namespace_id, &task_queue)
+            .task_queue_versioning(namespace_id, &task_queue, queue_type)
             .await
             .map_err(registry_error_to_edge)
     }
@@ -1138,7 +1186,7 @@ where
         task_queue: String,
         deployment_name: String,
         build_id: String,
-    ) -> EdgeResult<()> {
+    ) -> EdgeResult<VersionReactivation> {
         self.worker_deployment_registry()?
             .validate_pinned_workflow_version(
                 namespace_id,
@@ -1150,16 +1198,21 @@ where
             .map_err(registry_error_to_edge)
     }
 
-    async fn reactivate_pinned_version(
+    fn reactivate_pinned_version(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         deployment_name: String,
         build_id: String,
-    ) -> EdgeResult<()> {
-        self.worker_deployment_registry()?
-            .reactivate_pinned_version(namespace_id, &deployment_name, &build_id)
-            .await
-            .map_err(registry_error_to_edge)
+        reactivation: VersionReactivation,
+    ) {
+        match self.worker_deployment_registry() {
+            Ok(registry) => {
+                registry.spawn_reactivation(namespace_id, deployment_name, build_id, reactivation)
+            }
+            Err(error) => {
+                tracing::warn!(?namespace_id, %deployment_name, %build_id, %error, "version reactivation unavailable after commit")
+            }
+        }
     }
 }
 
@@ -1175,6 +1228,12 @@ fn deployment_mutation_outcome<T>(
 
 pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
     match error {
+        RegistryError::RoutingUnavailable => EdgeError::ServiceUnavailable(error.to_string()),
+        // The frontend passes through the matching call's deadline status.
+        // service/frontend/workflow_handler.go:3398-3404 @ v1.32.0
+        RegistryError::RoutingTimedOut => EdgeError::ForwardedStatus(Box::new(
+            tonic::Status::deadline_exceeded(super::deadline::DEADLINE_EXCEEDED_MESSAGE),
+        )),
         RegistryError::AlreadyExists => {
             EdgeError::AlreadyExists("worker deployment already exists".to_string())
         }
@@ -1184,6 +1243,24 @@ pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
         RegistryError::NotFound => EdgeError::NotFound("worker deployment not found".to_string()),
         RegistryError::NotFoundMessage(message) => EdgeError::NotFound(message),
         RegistryError::FailedPrecondition(message) => EdgeError::FailedPrecondition(message),
+        RegistryError::DeploymentVersionNotReady => {
+            EdgeError::ServiceUnavailable(error.to_string())
+        }
+        RegistryError::RegistrationCancelled => {
+            EdgeError::ForwardedStatus(Box::new(tonic::Status::cancelled(error.to_string())))
+        }
+        RegistryError::Internal(message) => {
+            crate::workflow_service::masked_internal_error(&message, "worker deployment routing")
+        }
+        // Explicit version creation and worker registration share the
+        // namespace-scoped deployment cause and the workflow's message.
+        // service/worker/workerdeployment/client.go:383-404,1361-1367 and
+        // service/matching/physical_task_queue_manager.go:809-817,828-838 @ v1.32.0
+        RegistryError::DeploymentLimitReached(_) | RegistryError::RegistrationLimitReached(_) => {
+            EdgeError::ForwardedStatus(Box::new(super::errors::deployment_limit_status(
+                error.to_string(),
+            )))
+        }
         RegistryError::ResourceExhausted(message) => EdgeError::ResourceExhausted(message),
         RegistryError::InvalidArgument(message) => EdgeError::BadRequest(message),
     }

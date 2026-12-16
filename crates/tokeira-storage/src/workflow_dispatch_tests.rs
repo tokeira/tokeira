@@ -303,7 +303,7 @@ pub(crate) fn run_atomic_cases(backend: &impl Backend, runtime: &tokio::runtime:
     });
     runner
         .run(&strategy, |(reset, steps)| {
-            runtime.block_on(atomic_case(backend, reset, steps))
+            runtime.block_on(crate::pin_case(|| atomic_case(backend, reset, steps)))
         })
         .unwrap();
 }
@@ -488,7 +488,7 @@ pub(crate) fn run_sticky_recovery_cases(backend: &impl Backend, runtime: &tokio:
     });
     runner
         .run(&strategy, |(affinity, shape, seconds, legacy)| {
-            runtime.block_on(async {
+            runtime.block_on(crate::pin_case(|| async {
                 // Feature: workflow-dispatch, Property 7: Sticky recovery and affinity independence
                 // Reloaded pending deadlines depend on task state, never the affinity hint or recovery clock.
                 let mut transition = fresh_transition(RunKey::new());
@@ -581,7 +581,7 @@ pub(crate) fn run_sticky_recovery_cases(backend: &impl Backend, runtime: &tokio:
                     }
                 }
                 Ok(())
-            })
+            }))
         })
         .unwrap();
 }
@@ -1219,7 +1219,7 @@ pub(crate) fn run_disposal_cases(
         .run(
             &(any::<bool>(), any::<bool>(), 1u32..20),
             |(interrupt, concurrent, attempt)| {
-                runtime.block_on(async {
+                runtime.block_on(crate::pin_case(|| async {
                     // Feature: workflow-dispatch, Property 10: Workflow-only backlog retirement
                     // Coverage controls disposal, never authority; activity bytes survive every restart and page.
                     let mut initial = fresh_transition(RunKey::new());
@@ -1357,7 +1357,7 @@ pub(crate) fn run_disposal_cases(
                     prop_assert!(delivered.is_empty());
                     backend.finish_repair_case(&keys).await.unwrap();
                     Ok(())
-                })
+                }))
             },
         )
         .unwrap();
@@ -1382,7 +1382,7 @@ pub(crate) fn run_completion_inline_cases(
                 // The case retains run images and backend commit futures across
                 // awaits. Heap-pin it before block_on so the larger DSQL future
                 // is not embedded in the test thread's executor stack frames.
-                runtime.block_on(Box::pin(async {
+                runtime.block_on(crate::pin_case(|| async {
                     let key = RunKey::new();
                     let mut initial = fresh_transition(key);
                     initial.next_state.status = ExecutionStatus::Running;
@@ -1420,6 +1420,7 @@ pub(crate) fn run_completion_inline_cases(
                                     polled_task_queue: state.task_queue.clone(),
                                     now: OffsetDateTime::UNIX_EPOCH,
                                     target_version_changed_enabled: false,
+                                    target_revision_number: 0,
                                     target_deployment_version: None,
                                 },
                             ),
@@ -1472,10 +1473,12 @@ pub(crate) fn run_completion_inline_cases(
                                 LoadedRun::Existing(state.clone()),
                                 Command::StartDeploymentTransition(
                                     tokeira_kernel::StartDeploymentTransitionRequest {
-                                        target: tokeira_kernel::WorkerDeploymentVersionRef {
-                                            deployment_name: "workers".into(),
-                                            build_id: "next".into(),
-                                        },
+                                        target: tokeira_kernel::VersionTarget::Deployment(
+                                            tokeira_kernel::WorkerDeploymentVersionRef {
+                                                deployment_name: "workers".into(),
+                                                build_id: "next".into(),
+                                            },
+                                        ),
                                         revision_number: 1,
                                         now: OffsetDateTime::UNIX_EPOCH,
                                     },
@@ -1508,6 +1511,7 @@ pub(crate) fn run_completion_inline_cases(
                         deployment_version: None,
                         worker_deployment_name: None,
                         sticky: sticky.then(|| tokeira_kernel::StickySpec {
+                            legacy_deployment: false,
                             queue: TaskQueueName("sticky".into()),
                             schedule_to_start_timeout: Duration::seconds(5),
                         }),

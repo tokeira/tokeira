@@ -21,10 +21,10 @@ stated so it is not mistaken for an oversight.
    (`service/worker/workerdeployment/version_workflow.go`, `workflow.go @ v1.32.0`).
    Tokeira keeps one CAS-guarded document per deployment
    (`crates/tokeira-storage/src/dsql/worker_deployment_repository.rs:1-6`). So:
-   - Reactivation is a registry mutation, not a signal. Its deduplication is the
-     mutation's status check, not a per-process cache plus a request ID. The answer is
-     the same: one move to `DRAINING` each time the version is found `INACTIVE` or
-     `DRAINED`.
+   - The registry checks status on each conditional write. This ensures one
+     move to `DRAINING` per eligible period across processes. Each process
+     suppresses repeated work only through the deployment generation
+     that a successful attempt read or stored.
    - Demotion is part of the set-current or set-ramping transition. Both `1.32.0` paths
      (update-based by default, signal-based behind a key that is off) end in the same
      routing config and `DRAINING` status, which Tokeira commits at once.
@@ -43,12 +43,11 @@ stated so it is not mistaken for an oversight.
 4. **Storage** (`crates/tokeira-storage/AGENTS.md`). Run state, history batches and
    the deployment document are postcard blobs, which are positional
    (`crates/tokeira-storage/src/codec.rs:1-45`; `crates/tokeira-storage/src/dsql/codec.rs:58-72`).
-   A field appended to a stored struct leaves older blobs short, so this design adds
-   stored data only in the three ways the codec allows, listed in § Data models:
-   enum variants appended at the end, a state-extension section whose absence means
-   the `1.31.0` behaviour, and the child override on the initiated event, which follows
-   the umbrella's shared rule for stored history (`.kiro/specs/temporal-v1.32-compatibility/design.md` § Stored history across the delta specs): it joins the one new
-   history-batch envelope version shared with `v132-gated-surfaces`. The worker-compute
+   Routing revisions use state section 13. History uses TKH3 for a child
+   override or a revision needed for replay. Command annotations and Nexus
+   cancellation failures share that layout. The shared
+   encoding rules are in `.kiro/specs/temporal-v1.32-compatibility/design.md`
+   under Stored history across the delta specs. The worker-compute
    controller record, which is not run state, gains the provider check result as a
    value written after the record, under the record's own `format_version`
    (§ Compute status). No table, column or migration is added.
@@ -59,8 +58,8 @@ stated so it is not mistaken for an oversight.
    remote provider for capacity through a registered Nexus endpoint and runs no
    provider in-process, so its Provider_Check confirms what its controller needs: the
    endpoint is registered, and the provider and scaler are ones it can drive. The
-   check's timing, its result and the summary's answer follow `1.32.0`; the check's
-   content is Tokeira's (§ Compute status).
+   controller performs this check independently of admission so an operator can
+   create the version and the endpoint in either order (§ Compute status).
 
 ## Dependencies and non-goals
 
@@ -72,7 +71,7 @@ stated so it is not mistaken for an oversight.
   `workercontroller.periodic_validation_interval_s`,
   `frontend.globalNamespaceWorkerDeploymentReadBurstRatio` (requirements § Contract
   Policy). Tokeira adds no configuration option.
-- Amended here, landed by task 5.8: `.kiro/specs/worker-compute-controller/` gains the
+- `.kiro/specs/worker-compute-controller/` defines the
   Provider_Check and the record's result (§ Compute status).
 - Out of scope: the V1/V2 APIs beyond their Stock_Rejection (umbrella).
 
@@ -80,37 +79,123 @@ stated so it is not mistaken for an oversight.
 
 ### Overrides at the edge
 
-`versioning_override_to_edge` (`crates/tokeira-edge/src/grpc/translate.rs:1262-1354`)
-gains two arms and loses `one_time_legacy_fallback`:
+`versioning_override_to_edge` in `crates/tokeira-edge/src/grpc/translate.rs`
+reads the oneof first (`common/worker_versioning/worker_versioning.go:751-805 @ v1.32.0`).
 
 ```text
 one_time { target: None }            -> INVALID_ARGUMENT "must provide target deployment
                                         version if override is one-time."
-one_time { target: Some(v) }         -> VersioningOverride::OneTime { v }
-pinned { behavior: PINNED, version } -> VersioningOverride::Pinned { v }        (unchanged)
+one_time { target: Some(v) }         -> VersioningOverride::OneTime { target: v }
+pinned { behavior: PINNED, version: Some(v) } -> VersioningOverride::Pinned { version: v }
 pinned { behavior: other ≠ 0, version: Some(v) }
-                                     -> VersioningOverride::PinnedUnrecognised { v, behavior }
+                                     -> VersioningOverride::PinnedUnrecognised { version: v, behavior }
 ```
 
-`checks_membership` (`crates/tokeira-edge/src/translate/mod.rs:61-66`) becomes true for
-`Pinned`, `PinnedUnrecognised` and `OneTime`. The membership check and its cache are
-unchanged; the Membership_Refusal text is the one Tokeira already builds for a pin.
+Membership applies to pins other than the deprecated deployment form, including
+unrecognised pins, and to one-time targets. Only an Override_Target can trigger
+reactivation (`common/worker_versioning/worker_versioning.go:654-689,807-840 @ v1.32.0`).
 
-`workflow_execution_options_change` (`translate.rs:1578-1631`) adds one fault after
-the deprecated-pair check: any path with prefix `versioning_override.` other than the
-pair answers "error applying update_options: versioning_override doesn't support
-partial updates". The implied-pinned form is still detected only for
-`behavior = PINNED`, so an Unrecognised_Pinned_Override with no version is refused by
-the existing "must provide version if override is pinned." check, as `1.32.0` refuses
-it (`worker_versioning.go:762-768 @ v1.32.0`).
+### Direct and batch options updates
 
-`worker_deployment_version_from_options` (`translate.rs:2159-2178`) answers
-"Deployment name and build id must be set together." and accepts every mode other
-than `VERSIONED`, including unknown values.
+Only an options update can fill an omitted version. Each workflow in a batch
+receives that same update. For example, behavior 42 without a version can refer to
+different versions on two runs. Starts, signal-with-start, update-with-start,
+post-reset options and child commands use structural validation without inference.
+
+The frontend validates mask paths, priority and time skipping. For every nonzero
+pinned behavior without a version the edge preserves the number independently of
+the mask. The runtime checks that the execution is running, then the implied-version
+precondition, structural validity, membership and finally the merge, even for a
+priority-only mask. The merge reports "error applying update_options: versioning_override
+fields must be updated together" before "error applying update_options: versioning_override
+doesn't support partial updates". A failed precondition wins over either merge fault.
+For example, the mask `versioning_override.pinned` cannot hide an absent version
+in the queue (`service/frontend/workflow_handler.go:7070-7115`,
+`service/history/api/updateworkflowoptions/api.go:55-94,149-156,202-235`,
+`service/worker/batcher/activities.go:780-791 @ v1.32.0`).
+
+| Effective state for workflow w | Result for an omitted version |
+|---|---|
+| AutoUpgrade | FAILED_PRECONDITION "must specify a specific pinned override version because workflow with id w has behavior AutoUpgrade and is not yet pinned to any version" |
+| Unspecified | The same refusal with "Unspecified" in place of "AutoUpgrade" |
+| Pinned to d:b, present on q | The merge can set Pinned for PINNED or PinnedUnrecognised for any other nonzero behavior, retaining d:b and the supplied number |
+| Pinned to d:b, absent from q | FAILED_PRECONDITION "Pinned version 'd:b' is not present in task queue 'q' of type 'Workflow'" |
+| Pinned without an effective deployment | INVALID_ARGUMENT "must provide version if override is pinned." |
+
+The runtime resolves an implied pin and checks membership before entering the
+lane so a registry read cannot delay another run. The lane checks the run's
+transition sequence on each attempt. A different sequence sends the original
+request back for fresh inference and membership checks, bounded by the lane's
+conflict retry limit. The commit fences a concurrent write after that check.
+History records a concrete override including the original behavior number for
+an unrecognised pin.
+
+An override update compares the effective deployment and behavior before and
+after the merge. A transition that still determines both values stays in place.
+Replacing a start pin releases its exact start route even if both values stay
+the same. For example, a one-time move to the same build must let the next
+completion restore the worker's behavior. When either effective value changes,
+the kernel clears the transition and sticky affinity. For a waiting normal task
+it advances the delivery sequence once, even if priority also changes. The
+replacement keeps its scheduled event and drops the sticky deadline. Publication and recovery use the committed
+route. A started task can finish and a speculative task keeps its own timeout
+(`service/history/workflow/util.go:180-225` and
+`service/history/workflow/mutable_state_impl.go:5963-5965,6038-6075,9861-9892 @ v1.32.0`).
+
+A change to merged workflow options refreshes every unstarted activity, even
+when only priority changes. An unchanged request writes no event. A workflow
+task completion refreshes the same activities when the effective deployment or
+behavior changes or a deployment transition finishes. The kernel increments
+each activity's stamp before applying any new schedule commands. A stale offer
+cannot start. Publication and recovery derive the replacement from the committed
+run, preserving the attempt and scheduled event. Paused activities wait for
+unpause. Started activities keep their stamp and worker
+(`service/history/api/updateworkflowoptions/api.go:158-167`,
+`service/history/workflow/mutable_state_impl.go:5885-5892,6086,9825-9856`,
+`service/history/workflow/workflow_task_state_machine.go:1341-1355,1382-1405`,
+`service/history/transfer_queue_active_task_executor.go:254-263` and
+`service/history/api/recordactivitytaskstarted/api.go:198-202 @ v1.32.0`).
+
+A live completion shifts the current attempt's schedule by the workflow task's
+schedule-to-close duration. For example, three seconds spent waiting for the
+workflow task add three seconds to the schedule-to-start deadline. The original
+schedule-to-close deadline stays fixed. Replay and options updates use zero
+elapsed time (`service/history/workflow/workflow_task_state_machine.go:251-253,850-851`,
+`service/history/workflow/mutable_state_impl.go:6086,9841-9843` and
+`service/history/workflow/timer_sequence.go:317,351-354 @ v1.32.0`).
+
+### Polls and completions
+
+Only VERSIONED options require both a name and build ID. All three polls and a
+completion report "Deployment name and build id must be set together." for either
+empty field (`service/frontend/errors.go:57` and
+`service/frontend/workflow_handler.go:6621-6635 @ v1.32.0`).
+
+The runtime shares the completion version checks across ordinary replies and
+pages. Task matching and the paused forced-task check take precedence. Missing
+deployment, a wrong non-sticky legacy build and dropped versioning follow in
+order, before pagination or command lookups. The run's assignment enables the
+legacy check. The pending task records the build that received that attempt,
+so a redirect from build a to build b requires b. A legacy target uses its build
+and an empty deployment name. The edge asks the runtime to check before resolving
+external command targets. An update acceptance alone needs no early run read
+because looking up the admitted request cannot refuse the completion.
+Continue-as-new checks the same image it uses for
+registry lookups and the lane repeats the check on each attempt
+(`service/history/workflow/workflow_task_state_machine.go:224-243` and
+`service/history/api/respondworkflowtaskcompleted/api.go:202-283 @ v1.32.0`).
+
+A version refusal preserves query and update waiters and records no workflow
+task outcome. On a speculative task, a worker that drops its cache needs full
+history. A best-effort fenced reset checks that the same speculative task is
+still pending before clearing sticky affinity. It preserves the original error.
+The edge delivers query results on a committed task failure, including a
+heartbeat timeout. A dropped transient failure leaves the results pending
+(`service/history/api/respondworkflowtaskcompleted/api.go:166-197,487-513,768-780,1159-1173 @ v1.32.0`).
 
 ### Per-run state in the kernel
 
-`VersioningOverride` (`crates/tokeira-kernel/src/state.rs:1477-1483`) becomes:
+The kernel stores the override in `crates/tokeira-kernel/src/state.rs`.
 
 ```rust
 pub enum VersioningOverride {
@@ -130,106 +215,866 @@ pub enum VersioningOverride {
 | `PinnedUnrecognised` | PINNED | none | never | never |
 | `AutoUpgrade` | AUTO_UPGRADE | none | never | never |
 
-- `effective_deployment` (`state.rs:470-481`) returns the Override_Target when there
-  is one; otherwise, for a versioned behavior, the worker-reported version.
-- `effective_behavior` (`state.rs:489-501`) maps the table above.
-- `apply_wft_versioning` (`state.rs:589-615`) clears a `OneTime` override whose target
-  equals the completed task's version **before** it records the reported behavior and
-  version. Because the input is the completed event's own deployment, live
-  application and replay agree.
-- `set_versioning_override` (`state.rs:714-733`) sets `worker_deployment_name` from
-  the Override_Target, so a one-time move updates it at once, as a pin does.
-- Search attributes read through `effective_deployment` and `effective_behavior`, so
-  they follow without a separate change.
+- `effective_deployment` uses an in-flight transition first, then an override
+  target and finally the worker-reported version for a versioned run.
+- `effective_behavior` gives an in-flight transition AutoUpgrade behavior.
+  Otherwise the table applies (`service/history/workflow/util.go:180-225 @ v1.32.0`).
+- `apply_wft_versioning` clears a matching `OneTime` before recording the
+  reported behavior and version. Both execution and replay use the completion
+  event's deployment name and build ID.
+- A one-time target lives only in the override. Both a parked poll and normal
+  delivery use it while pending. The start deployment and build fields stay as
+  for an unoverridden start so the target cannot leak into later tasks or runs
+  (`service/history/workflow/workflow_task_state_machine.go:1382-1390,1438-1447 @ v1.32.0`).
+- `set_versioning_override` updates `worker_deployment_name` immediately
+  for an override target (`service/history/workflow/mutable_state_impl.go:6027-6035 @ v1.32.0`).
+- The visibility projection and its test oracle use the target for deployment,
+  version and pinned behavior. A pin with no known target uses the reported
+  deployment and has no deprecated behavior to project
+  (`service/history/workflow/mutable_state_impl.go:9665-9702 @ v1.32.0`).
 
-The child command `StartChildWorkflow` (`crates/tokeira-kernel/src/command.rs:2389`)
-and the event `StartChildWorkflowExecutionInitiated`
-(`crates/tokeira-kernel/src/event.rs:405`) each gain
-`versioning_override: Option<VersioningOverride>` (stored as § Data models states). The edge converts
-the command's override with the same translation and records the deprecated forms in
-the `v0.32` oneof when it serialises the event (`ConvertOverrideToV32`). A translation
-error fails the workflow task with `BAD_START_CHILD_EXECUTION_ATTRIBUTES` through the
-existing bad-attributes path.
+The edge carries either the translated override or its shape error on
+`StartChildWorkflow`. Namespace resolution and search attribute lookup use the
+child's target namespace. A lookup failure for the namespace leaves the workflow
+task open. The kernel reports a shape error after child attribute checks and before
+size limits (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1156-1222`,
+`service/history/api/command_attr_validator.go:458-546 @ v1.32.0`).
+Only an accepted override reaches `StartChildWorkflowExecutionInitiatedV2` as
+`Option<VersioningOverride>`. Legacy initiations have no override. For example, the
+deprecated pin `d.b` becomes a pin to deployment `d`, build `b`. A missing one-time
+target fails the workflow task with
+`BadStartChildExecutionAttributes: must provide target deployment version if override is one-time.`
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1203-1206,1614-1621`,
+`service/history/historybuilder/event_factory.go:876`,
+`common/worker_versioning/worker_versioning.go:751-805,1150-1183 @ v1.32.0`).
 
 ### Target-change notification
 
-The notification lineage gains a revision for each of its two targets
-(`last_notified_target_version` and `declined_target_version_upgrade`,
-`state.rs:1387`). The two revisions are held outside `WorkflowState`'s positional
-layout, in one new state-extension section (`codec.rs:13-40`): a reader without the
-section reads both revisions as `0`, which is exactly the `1.31.0` lineage, so the
-section meets the codec's rule that its absence leaves behaviour as it was.
+The runtime sends the target and its routing revision together. A workflow
+pinned to b1 can receive a task on b1 and learn that the queue routes to b2 at
+revision 7. The selected current or ramping answer supplies its own revision.
+Absent and legacy answers keep zero even if another target has advanced.
+Legacy assigned-build dispatch also uses zero. A modern directive takes
+precedence over a retained build assignment
+(`common/worker_versioning/worker_versioning.go:268-295,844-870,899-907,917-934,1039-1066`,
+`service/matching/task_queue_partition_manager.go:2214-2229,2325-2349`,
+`service/matching/task_queue_partition_manager.go:2156-2166,2198-2209` and
+`service/history/api/recordworkflowtaskstarted/api.go:163-174 @ v1.32.0`).
 
-`StartWorkflowTaskRequest` gains `target_revision_number: i64`. The runtime fills it
-from the routing answer it already resolves (`crates/tokeira-runtime/src/runtime/workflow_task.rs:2085-2099`);
-the inline start (`crates/tokeira-kernel/src/kernel.rs:9140-9153`), the eager start
-and the reset's synthetic start pass `-1` with the notification setting in force.
-`apply_target_version_observation` (`state.rs:537-582`) implements the six-step order
-of Requirement 7.3. The history serializer writes the declined revision into
-`DeclinedTargetVersionUpgrade.revision_number`
-(`crates/tokeira-edge/src/translate/history_serializer.rs:2190-2202`). An older stored
-run reads revision `0`, which is what `1.31.0` stored.
+Only a routing change advances the deployment revision. Repeating the same
+target, ramp percentage if applicable and modifier returns the existing
+token and previous values before checking the conflict token or manager.
+A different modifier must pass both checks and changes only the identity
+and token. For example,
+if a pin declined C at revision 5, another operator setting C again leaves
+the next task's notification flag false. Promoting the ramp, including a
+ramp to unversioned workers, clears it in the same revision
+(`service/worker/workerdeployment/workflow.go:795-824,895-938,964-965,1303-1320,1410-1447,1531-1532`
+and `service/worker/workerdeployment/client.go:905-913,1022-1033 @ v1.32.0`).
+
+#### Deployment modifiers and validation
+
+A poll starts a deployment and its version with empty modifiers. Explicit
+creation records the creator on the object created. For example, if Pat
+creates a deployment and Sam creates a version, Describe reports Pat on
+the deployment and Sam on the version. Metadata and compute updates record
+their caller on the version alone. Routing and manager changes record the
+caller on the deployment. A user deleting a version without an identity
+gets a fresh request UUID. That UUID identifies the caller to the manager
+check and becomes the deployment modifier on success. For example, after
+that deletion, a caller with an empty identity setting the same current
+version must pass the token check. Automatic eviction leaves the modifier
+intact
+(`service/worker/workerdeployment/client.go:1063-1070` and
+`service/worker/workerdeployment/workflow.go:1182-1184,1213-1215,1305-1310 @ v1.32.0`).
+Routing records the supplied identity even when it is empty
+(`service/worker/workerdeployment/client.go:376-379,1207-1215,1429-1432,1537-1545,1604-1610,2033-2037`,
+`service/worker/workerdeployment/workflow.go:627-635,650-663,881-885,964-965,1213-1215,1292-1294,1381-1385,1531-1532`
+and `service/worker/workerdeployment/version_workflow.go:424,471-474 @ v1.32.0`).
+
+Read the stored modifier as written, including on a deployment created by
+an earlier build. The document cannot distinguish a first poller from a
+later operator using that identity. Guessing would change which retries
+succeed. For example, a record with modifier `worker` keeps it until a
+deployment write replaces it. The existing identity and time fields suffice.
+The decoder preserves the recorded routing times without trying to infer
+when a version first took its role.
+
+Explicit creation, a first poll and routing with `allow_no_pollers` check
+the namespace limit before starting a deployment. At 100 deployments a
+new name returns `RESOURCE_EXHAUSTED` with
+`reached maximum deployments in namespace (100)`, cause
+`WORKER_DEPLOYMENT_LIMITS` and scope `NAMESPACE`. An existing deployment
+can still register a version. The check precedes the conditional write,
+so concurrent starts under different names can both observe room
+(`common/dynamicconfig/constants.go:1518-1522` and
+`service/worker/workerdeployment/client.go:376-382,398-403,1184-1202,1521-1535,1566-1584 @ v1.32.0`).
+
+Counting deployments needs only the keys up to the namespace limit.
+DSQL limits the input to the count using the namespace prefix of the
+primary key. The in-memory store counts matching keys up to the same
+bound. Neither count reads deployment documents.
+
+Matching checks the queue before asking the deployment to register a
+worker. It uses the routing snapshot to count versions across deployments
+for one queue family and type. At 200 versions it lets the deployment try
+to evict a version. At 201 it refuses a new member. An existing member can
+still poll (`common/dynamicconfig/constants.go:1528-1533`,
+`common/worker_versioning/worker_versioning.go:401-417,462-476` and
+`service/matching/physical_task_queue_manager.go:758-817 @ v1.32.0`).
+Only conformance builds read an override for `matching.maxVersionsInTaskQueue`.
+For example, with a limit of five, a sixth version can register and a
+seventh receives `RESOURCE_EXHAUSTED` with `limit = 5`
+(`tests/versioning_3_test.go:4538-4568,4575-4594 @ v1.32.0`).
+
+**Decision on read partitions.** A root queue admits four registrations
+at once for the same deployment, build and queue type. Each refusal holds
+one permit for five seconds. For example, eight refused polls for `q`
+finish four after five seconds and four after ten. An explicit partition
+such as `/_sys/q/1` keeps a single permit under its own name.
+
+Temporal spreads root polls across four read partitions by default. Each
+partition has its own physical queue for that version. Four permits preserve
+that refusal rate while keeping one broker queue and owner for the root.
+Concurrent registrations can cost extra compare-and-swap retries on one
+deployment. Each losing writer reloads the winning record and checks
+membership again. A repeat succeeds without writing, and a new member
+receives the configuration from the same record it changes
+(`client/matching/client.go:419,440-454`,
+`client/matching/loadbalancer.go:191-212,239-261`,
+`common/dynamicconfig/constants.go:1356-1360`,
+`common/dynamicconfig/shared_constants.go:9-11,48-51` and
+`service/matching/task_queue_partition_manager.go:749-757,848,2026-2037 @ v1.32.0`).
+
+Matching checks membership before waiting for a permit. The wait ends
+at the jittered poll deadline or one second before the caller's deadline,
+whichever comes first. For example, a queued poll with three seconds left
+receives `DEADLINE_EXCEEDED` after two seconds. Without a caller deadline
+matching still bounds the wait by the poll interval. The public frontend
+rejects a poll missing its deadline with `INVALID_ARGUMENT` before matching
+(`service/frontend/workflow_handler.go:1071-1077,1341-1347,6287-6289`,
+`common/util.go:126,644-647,663-676`, `common/contextutil/deadline.go:25-38`,
+`service/matching/matching_engine.go:3036-3050,3069` and
+`service/matching/physical_task_queue_manager.go:41,758-800 @ v1.32.0`).
+
+**Decision on cancellation during registration.** Temporal sleeps for
+the full interval once a refusal hold starts. Tokeira releases the permit
+if the request ends or the runtime shuts down, so a departed caller cannot
+delay a live poll or keep shutdown waiting. For example, a three-second
+RPC deadline ends an immediate hold after three seconds.
+
+Shutdown cancels the permit wait and the hold. A queued poll is cancelled
+even if the poll ahead of it registered the same member in the meantime.
+Shutdown does not race either membership read or the registration write.
+Each read has a 60-second matching timeout. The caller's deadline bounds
+the write and can end a read earlier. A poll that finds its membership on
+the first read needs no permit
+(`service/matching/physical_task_queue_manager.go:52,758-786,802-838 @ v1.32.0`).
+
+**Decision for concurrent starts with the same name.** At capacity Tokeira
+checks the name again and always retries against a concurrent winner.
+The retry needs no new slot and preserves idempotency even if the name
+sorts beyond the counted keys. Temporal checks the name before counting
+deployments in visibility. If two callers see the name as absent, the
+second can hit the limit when the count includes the winner. If the count
+misses the winner and admits the second create, the same request ID
+succeeds and a different request ID returns `ALREADY_EXISTS`. Tokeira
+applies that request ID check whenever it finds the winner
+(`service/worker/workerdeployment/client.go:1184-1202,1253-1254,1521-1534,1566-1584`,
+`service/worker/workerdeployment/util.go:269-270,424-432` and
+`service/worker/workerdeployment/workflow.go:510-517 @ v1.32.0`).
+For example, two creates of `z` with the same request ID return the
+winner's token even when another start takes the namespace to 101 deployments.
+
+Production uses 100. Conformance builds read `matching.maxDeployments`
+on each admission attempt and report the limit used in the error. For
+example, the versioning suite sets the limit to 1,000
+(`tests/versioning_3_test.go:75-77 @ v1.32.0`).
+
+The gRPC headers use Go's short strings for every typed resource
+exhaustion error. For example, the deployment limit sends
+`X-Resource-Exhausted-Cause` with `WorkerDeploymentLimits` and
+`X-Resource-Exhausted-Scope` with `Namespace`. A start refused under load
+sends `SystemOverloaded` and `System`. The trailers carry the numeric
+cause and scope in `ResourceExhaustedFailure`
+(`common/rpc/interceptor/frontend_service_error.go:16-20,40-50 @ v1.32.0`
+and `enums/v1/failed_cause.pb.go:566-596,644-656` in go.temporal.io/api v1.63.5).
+
+With `allow_no_pollers`, a missing deployment starts with unversioned
+current, no ramp, an empty modifier and its own conflict token. The registry
+creates that record conditionally before validating the update. A failed
+update leaves the deployment in place. If another writer wins creation or
+changes the record, the registry reloads it and repeats validation
+(`service/worker/workerdeployment/client.go:859-879,978-995,1537-1554`,
+`service/history/api/multioperation/api.go:344-376` and
+`service/worker/workerdeployment/workflow.go:281-295,853-861,1358-1365 @ v1.32.0`).
+
+An exact repeat succeeds even for a caller who is no longer the manager.
+For other current and ramp requests, including unsets, the first applicable
+answer wins.
+
+| Condition | Answer |
+|---|---|
+| Supplied token differs | `FAILED_PRECONDITION` with `conflict token mismatch` |
+| Requested ramp targets current, including unversioned current | `FAILED_PRECONDITION` naming the version already current |
+| Named version is absent and creation is disabled | `NOT_FOUND` naming the build and deployment |
+| Another identity manages the deployment | `FAILED_PRECONDITION` naming the manager and caller |
+
+Clearing the ramp at zero has no target. Setting current to unversioned
+needs no version record. Allowing creation skips only the missing version
+error. Authorization precedes version creation, eviction and queue checks
+(`service/frontend/workflow_handler.go:4084-4096,4129-4157`,
+`service/worker/workerdeployment/workflow.go:796-823,869-886,1303-1319,1371-1395`
+and `service/worker/workerdeployment/client.go:406-410,905-915,1022-1035 @ v1.32.0`).
+
+A missing queue can prevent routing to a version after the version starts.
+For example, if C serves a busy queue and the operator allows creation of
+R, a rejected ramp to R keeps R and any eviction needed to admit it. The
+routing revision, change times and deployment modifier stay unchanged.
+The deployment summary shows R as `INACTIVE` and the version itself reports
+`CREATED`. An explicit create always records a request ID. A created version
+without one identifies a start by a routing request. The registry commits
+the version under the same fence as a successful routing update. If a poll
+wins that write, the retry checks the queues again before returning an error
+(`service/frontend/workflow_handler.go:198-210`,
+`service/worker/workerdeployment/workflow.go:650-657,678-693,869-888,946-965,1031-1049,1371-1406`,
+`service/worker/workerdeployment/activities.go:293-300` and
+`service/worker/workerdeployment/client.go:1431,1720-1724,1831-1845 @ v1.32.0`).
+
+**List timing decision.** Tokeira lists the committed version immediately.
+For example, if R is the newest version after a failed queue check,
+`ListWorkerDeployments` shows R as latest while C stays current. Temporal
+reads the latest summary from the visibility memo. Adding R does not
+refresh that memo, and the failed check returns before the routing update
+would refresh it. List can therefore show the previous version until a
+later memo update reaches visibility. This lag is transient and has no
+defined ordering against a caller's next List. Reading the same document
+as Describe avoids inventing a delay or storing a second summary
+(`service/worker/workerdeployment/client.go:729-743,760-785` and
+`service/worker/workerdeployment/workflow.go:678-693,946-970,1031-1049,1371-1406,1531-1537,1795-1804,1832-1838 @ v1.32.0`).
+
+Deletion by a non-manager succeeds for an absent version. A current or
+ramping version returns `FAILED_PRECONDITION` with “cannot be deleted
+since it is current or ramping”.
+Any other existing version returns the manager mismatch before drainage
+or poller checks. Setting the manager itself checks an exact repeat first,
+then the token. Transfer needs no permission from the existing manager
+(`service/worker/workerdeployment/workflow.go:1163-1206,1250-1258,1284-1299`
+and `service/worker/workerdeployment/client.go:309-322,1102-1109 @ v1.32.0`).
+
+#### Deployment conflict tokens
+
+A deployment token lets an operator detect another configuration change.
+For example, Describe can return generation 7, two polls can commit at
+8 and 9, and SetCurrent with token 7 can succeed and return token 10.
+
+| Worker Deployment call | Conflict token in the request | Conflict token in the response |
+|---|---|---|
+| Create | None | Initial token or current token on a matching request ID |
+| Describe | None | Current public token |
+| SetCurrent, SetRamping, SetManager | Optional bytes, compared only after the exact repeat check | Existing token on a repeat, new token on a change |
+| All other calls, including both deletes | None | None |
+
+The fields are bytes in
+`proto/upstream/temporal/api/workflowservice/v1/request_response.proto:2520,2573,2600,2630,2660,2694,2863,2873`.
+Empty bytes omit the condition. Any unequal nonempty value, including an
+unexpected length, gives `FAILED_PRECONDITION` with `conflict token mismatch`
+on a non-repeat. SetManager compares the resolved manager identity.
+Version deletion can change the last modifier without changing the token.
+Propagation acknowledges a revision without issuing another token
+(`service/worker/workerdeployment/workflow.go:188-238,796-804,1209-1217,1250-1256,1305-1310`
+and `service/worker/workerdeployment/client.go:278-333,406-410,905-915,1022-1035 @ v1.32.0`).
+
+**Decision on encoding.** Temporal marshals the workflow or routing
+update time with Go's `Time.MarshalBinary` and compares the bytes for
+equality (`service/worker/workerdeployment/workflow.go:294,548,802-804,964,1294,1531 @ v1.32.0`).
+Tokeira uses the eight big-endian bytes of the generation assigned to
+the last successful deployment configuration write. This keeps tokens
+issued before upgrade valid and prevents reuse on a fast delete and
+recreate even with a fixed clock. Clients treat both values as opaque.
+
+`StoredWorkerDeployment.conflict_token` fences every conditional write
+and remains the generation observed by reactivation. An absent
+`public_conflict_token` means the same generation. Creation and successful
+setter changes use that representation so the store can allocate the
+generation at commit. Other writes carry the observed public token
+forward, including a version start that survives a failed routing check.
+Each retry reloads both values. Create and the setters return the result
+of that attempt so a concurrent writer cannot replace the response token.
+
+DSQL suffix version 2 holds eight token bytes and an optional version 1
+routing table. Only an unreleased intermediate build requires an exact
+version 1 payload. A separate token selects version 2. Without a separate
+token, routes select version 1 and a record without routes has no suffix.
+An earlier build
+ignores the entire unknown suffix, reconstructs routing from deployment
+fields and drops the token and any retained deliveries on rewrite.
+Embedded snapshots keep the tokens in a separate section 7 keyed by
+deployment, so a reader of section 6 can keep the deliveries. An earlier
+writer drops section 7 on rewrite. In either store the public token then
+defaults to the record generation. During a rolling upgrade, nodes can
+return different tokens for the same record and reject mismatches, so
+finish the rollout before relying on tokens and Describe again before retrying.
+
+#### Version routing times
+
+Both Describe responses use the times of the version's own routing change.
+Promotion sets current since, last current and routing change to the current
+change time. A ramp takes its start from the ramp target change and its
+routing change from the percentage change. A demotion clears both active
+start times and uses the latest of the three routing times. Promotion of
+the ramp displaces only the former current. The first activation survives
+every subsequent change
+(`service/worker/workerdeployment/workflow.go:899-929,1421-1459,1485-1496`,
+`service/worker/workerdeployment/version_workflow.go:952-971,1005-1029`
+and `service/worker/workerdeployment/client.go:1720-1728,1832-1844 @ v1.32.0`).
+
+For example, starting a ramp to R, increasing it and clearing it leave
+current C's promotion time intact. C also keeps its times when it delivers
+a ramp to unversioned workers. Changing current from C to B leaves a
+continuing ramp to R untouched
+(`service/worker/workerdeployment/workflow.go:996-1005,1063-1098,1421-1430 @ v1.32.0`).
+
+#### Routing received by a task queue
+
+Each queue name and type keeps its last delivery within the deployment. For
+example, a pin declines C at revision 6 while 10% of workflows go to
+unversioned workers. Clearing the ramp delivers C at 7, so the next task
+reports the change. Moving the ramp to R instead leaves queues served
+only by C at 6, with the same 10% split and no repeat notification
+(`service/history/workflow/workflow_task_state_machine.go:527-541,883-887`
+and `service/worker/workerdeployment/workflow.go:989-1005,1063-1126 @ v1.32.0`).
+This can happen when the caller permits missing queues or the queue has
+no backlog or add rate
+(`service/worker/workerdeployment/workflow.go:1031-1049` and
+`service/worker/workerdeployment/client.go:1901-1923,1950-1954,1983-1992 @ v1.32.0`).
+
+| Operation | Queues receiving the full configuration |
+|---|---|
+| First registration of a queue name and type on a build | That queue, even on an inactive build |
+| Repeat poll or modifier change alone | None |
+| Current changes | Previous and new current builds, with any promotion applied |
+| Set a named ramp or change its percentage | New and previous named ramp builds |
+| Set a ramp to unversioned workers or change its percentage | Current and any displaced named ramp build |
+| Clear a ramp | Previous named ramp build, or current for an unversioned ramp |
+
+The senders follow `service/worker/workerdeployment/workflow.go:728-741,895-941,989-1005,1063-1126,1433-1508`
+and `service/worker/workerdeployment/version_workflow.go:190-219,774-794,1345-1369,1440-1466,1531-1552 @ v1.32.0`.
+Drainage sends status alone. Deletion and eviction remove membership.
+Only the last removal for that queue and type discards its configuration.
+An empty deployment can be deleted with no queue records left
+(`service/worker/workerdeployment/version_workflow.go:588-640,1200-1212`,
+`service/worker/workerdeployment/version_activities.go:72-97`,
+`service/matching/matching_engine.go:3857-3894` and
+`service/worker/workerdeployment/workflow.go:764-787 @ v1.32.0`).
+
+**Atomic delivery.** Temporal accepts a higher revision even when sends
+arrive out of order (`service/matching/matching_engine.go:2314-2323 @ v1.32.0`).
+Tokeira commits delivery in the deployment compare-and-swap. This avoids
+a second durable work queue for propagation and invalidates the local routing cache
+as soon as the change commits. If registration wins, a retried routing change
+uses the new membership. If routing wins, registration retries with the
+new configuration. Two senders for a shared queue carry the same revision
+and contents. A failed write publishes neither change. The run's committed
+history remains authoritative for each start and notification.
+
+**Which delivery applies.** A queue uses its own type's record. For example,
+when the workflow and activity queues share a name but only workflow workers
+poll R, the activity queue keeps its 10% unversioned ramp when the workflow
+queue starts ramping to R. Auto-upgrade and independent activities use the
+activity queue's split. A pinned activity stays with its workflow's build
+if that build serves the activity queue. Describe and backlog attribution
+use the same typed record
+(`proto/upstream/temporal/api/workflowservice/v1/request_response.proto:1213-1221`
+and `service/matching/task_queue_partition_manager.go:1256-1282,1380-1409,2144-2165,2186-2239 @ v1.32.0`).
+
+A successor requesting the ramping version goes to a named ramp even at
+zero percent. An unversioned ramp still splits by workflow ID. At 10%,
+`wf-1` goes to current and `wf-3` to unversioned. Sticky delivery, task
+start and notification use the same target and revision. The directive
+expires on the first successful completion
+(`common/worker_versioning/worker_versioning.go:844-870,949-956`,
+`service/history/workflow/mutable_state_impl.go:9805-9820` and
+`service/matching/task_queue_partition_manager.go:2156-2172,2198-2209 @ v1.32.0`).
+
+The selected routing revision and the dispatch revision serve different
+purposes. For example, an unversioned ramp delivered at revision 6 gives a
+pin an unversioned notification target at 6. Temporal returns 6 for the pin
+but leaves `TaskDispatchRevisionNumber` at zero on an unpinned default
+queue. Tokeira keeps the selected revision with the target internally so
+the pin check cannot lose it. An auto-upgrade successor sends no notification,
+and a transition to unversioned workers stores dispatch revision zero
+(`service/matching/task_queue_partition_manager.go:2139,2156-2172,2198-2209,2214-2230,2263-2267,2349`,
+`service/history/api/recordworkflowtaskstarted/api.go:163-174` and
+`service/history/workflow/workflow_task_state_machine.go:509-518 @ v1.32.0`).
+
+Nexus dispatch uses the endpoint's namespace and Nexus queue, even when
+the caller is pinned. The workflow ID is empty. For a partial ramp the
+threshold is a random number in [0, 1), compared directly with the percentage.
+For example, a percentage of 10 selects the ramp for every Nexus request
+(`service/matching/task_queue_partition_manager.go:1118-1128,2144-2165`
+and `common/worker_versioning/worker_versioning.go:857-869,949-956 @ v1.32.0`).
+The broker resolves the destination before exposing a task to a poller so
+a failed read cannot leave a task without its response route.
+
+**Routing reads.** All three queue types share a namespace listing for
+one second after the read completes unless a local write invalidates it.
+For example, a two-second read of an empty namespace serves workflow,
+activity and Nexus dispatch for the next second. The interval is fixed
+so the history membership cache setting cannot change routing propagation.
+Concurrent requests share one current read per namespace. An applied
+local write or deletion invalidates the listing and signals the Nexus
+watcher. A failed conditional write does neither.
+
+**Local writes.** A successful write clears the retry delay and detaches
+the current read. The next lookup can start a shared read. A workflow
+root caller and a Nexus watcher refreshing invalidated data wait for that
+read. A non-root caller with a delivery takes a new result if it is ready
+immediately. Otherwise it uses its last delivery, even if it started the
+read. The pending read continues under its own one-minute matching
+deadline. A registry with a shutdown handle cancels it on runtime shutdown.
+The production runtime supplies that handle.
+
+The workflow root is the workflow partition named for the queue family.
+For example, workflow partition `/_sys/q/1` and the activity and Nexus
+roots for `q` fetch from workflow queue `q`
+(`common/tqid/task_queue_id.go:18-19,276-278,394-396,430-445`
+and `service/matching/user_data_manager.go:164-176,258-275 @ v1.32.0`).
+
+After a local promotion from C to R, a dispatch already reading C can finish
+with C. A new workflow root caller needs a read started after promotion.
+Non-root queues can use C immediately while that read runs. If a read of D
+starts after the read of C but before promotion to R, it can still deliver D to
+those partitions. The registry orders deliveries by read start so a late C
+cannot replace D. A write cancels the earlier read's notification token.
+The registry excludes cancelled answers from fresh results and the watcher
+skips them when checking a refresh for redirects.
+
+**Decision during storage outages.** Tokeira requires a complete namespace
+listing to propagate a local write. Other nodes can change which deployments
+serve the same queue. Patching one deployment into a cached listing could
+therefore combine routing decisions that never held together. If storage
+becomes unavailable after promotion, activity, Nexus and non-root workflow
+queues can keep routing to C while the namespace stays active and C is the
+latest delivery. Without a delivery from a read started after the local
+write, the workflow root returns errors on timeout, failure and during the
+retry delay. Durable work stays pending. The registry checks routing writes
+against durable state. Workflow start captures the queue's routing from
+one complete listing before lane submission. The lane checks the offered
+task against the run and that same routing on every retry. A separate
+read of the worker's deployment could miss a winner in another deployment.
+Every workflow task start, including an unversioned run, and the check
+for a redirected activity use the same workflow root snapshot as dispatch.
+After a local registry write a hanging listing can delay these starts
+for up to 60 seconds, subject to an earlier caller deadline.
+
+In Temporal the workflow root is the only writer. It installs R in memory
+under the lock used to read routing. Other partitions keep serving their
+loaded data while fetching from a parent over a matching RPC. The loaded
+root can send R without another successful storage read
+(`service/matching/user_data_manager.go:164-176,193-214,258-275,314-350,464-471,517-520,560-576,595-625,861-865`
+and `service/matching/task_queue_partition_manager.go:2144-2156,2451-2457 @ v1.32.0`).
+
+**Decision for writes on other nodes.** Tokeira keeps the namespace scan
+outside the lock so a slow refresh cannot stall every queue sharing the
+listing. A write on another node does not invalidate this node's listing.
+After a remote promotion to R, a workflow root caller here can still
+use C during another caller's refresh or the one-second retry delay.
+A root caller that starts a refresh waits for it and can time out.
+Temporal's single workflow root sees its own writes and holds its lock
+during a database refresh
+(`service/matching/user_data_manager.go:193-203,420-437,464-471,517-520,560-576 @ v1.32.0`).
+
+**Refresh and retry.** The registry logs each listing error once. Only
+failure or cancellation of the current read starts a one-second delay.
+For example, a read detached by promotion cannot delay the next read
+or change its retry time. A zero budget passed to `wait_for_routing`
+expires before any cache lookup or read. An outer timeout can still poll
+the lookup once and cancel a read owned by the caller. The reader
+publishes the retry time before waking its callers so short deadlines
+cannot bypass the delay. Matching shares partition initialization
+(`service/matching/matching_engine.go:462-483,526-541` and
+`service/matching/task_queue_partition_manager.go:236-247,487-493 @ v1.32.0`).
+Between local writes Tokeira uses the same one-second interval after
+successful and failed reads to bound namespace scans regardless of traffic.
+
+The registry retains the latest delivery for five minutes after a lookup
+or completion of a current read. A current load, a waiter on the registered
+initializer or a reader holding that delivery also keeps the entry alive.
+For example, traffic a minute apart keeps C available through repeated
+failures. A completed initializer releases its reference to the
+delivery so it cannot keep an idle namespace alive. The next routing
+read sweeps idle entries at most once a second. With no traffic the cache
+cannot grow.
+Five minutes is matching's default idle timeout. Activity resets the timer
+and expiry of the default queue unloads the partition
+(`common/dynamicconfig/constants.go:1320-1324`,
+`service/matching/physical_task_queue_manager.go:172-176,303,546-548,867-868`,
+`service/matching/liveness.go:35-48` and
+`service/matching/task_queue_partition_manager.go:1946-1955 @ v1.32.0`).
+
+A failed first read cannot establish that a queue is unversioned.
+A workflow root description returns the load error. Enhanced descriptions
+also start at that root, even with an empty selection
+(`service/frontend/workflow_handler.go:3373-3379` and
+`service/matching/matching_engine.go:1438-1450,2037-2049 @ v1.32.0`).
+Nexus HTTP requests and descriptions of activity queues, Nexus queues
+and non-root workflow partitions wait for initial routing. For example,
+a short request can time out while a longer one gets the next answer.
+Matching loads the workflow root from storage and retries parent reads
+for the other types
+(`service/matching/user_data_manager.go:164-176,224-240,266-275,320-341,357-367,398-416`,
+`service/matching/task_queue_partition_manager.go:236-247,487-493`,
+`service/matching/matching_engine.go:462-475,1593-1602,2645-2653` and
+`common/future/future_impl.go:42-55 @ v1.32.0`).
+Tokeira leaves durable work pending for retry. Worker compute reports a
+retryable transport failure. One waiter drives each shared initializer's
+retry timer. If it leaves, another waiter can take over. The initializer
+checks for any delivery before sleeping and wakes if a detached read
+supplies one during the delay. For example, a description with half a
+second left can use C without waiting a second for a retry.
+
+**Deadlines.** Each routing wait is bounded by one minute and any earlier
+caller deadline. A description with no caller deadline that exhausts the
+minute returns `DeadlineExceeded` with “context deadline exceeded”.
+Matching uses its regular call timeout for descriptions and Nexus
+dispatch. The frontend passes through a description error
+(`client/client_bean.go:242`, `client/matching/client.go:29-33,366-368,457-459`,
+`client/matching/client_gen.go:193-210` and
+`service/frontend/workflow_handler.go:3398-3404 @ v1.32.0`).
+Without a timeout header the edge gives a Nexus HTTP request one minute
+from dispatch. An HTTP lookup timeout returns HTTP 520, `UPSTREAM_TIMEOUT`,
+with “request timeout” and no worker source
+(`service/frontend/nexus_handler.go:450-455,669-674`,
+`common/nexus/failure.go:415-422` and
+`common/nexus/nexusrpc/server.go:158-159 @ v1.32.0`).
+
+**Waiting Nexus tasks.** A live task stays available at its last destination
+until a refresh shows that its queue's routing changed. For example, if C
+has no poller and R becomes current, the same task can reach a poller on R
+with the same token. A poller on C can take the task while a read is slow
+or failing. Matching selects again on a data change and runs the add hooks
+again (`service/matching/matcher_data.go:403-417` and
+`service/matching/task_queue_partition_manager.go:1116-1156 @ v1.32.0`).
+
+One watcher per namespace refreshes on invalidation or expiry even without
+another request. The watcher waits at least one second after each attempt
+before starting another so slow or failing storage cannot cause continuous
+reads. Once that interval passes, it joins any read still replacing the
+invalidated delivery and can move live tasks when the read succeeds.
+It removes expired tasks it watches before reading and exits if that
+check finds no live tasks to watch.
+Only a changed revision or changed routing for this queue triggers a new
+selection. An unrelated change leaves a random split alone. The broker
+moves only waiting tasks and updates their authorization and private
+response route under the same lock as handout.
+
+For a named build, the first enqueue, a move to that build and a repeated
+selection of that build each try to report no-poller demand once if no
+worker is waiting and no named worker has polled that destination in
+the last five seconds.
+For example, changing a ramp from 10 to 20 can select R again. A poll
+on R two seconds ago suppresses the signal. A poll on C does not.
+A recent poll does not suppress a sync match
+(`service/matching/task_queue_partition_manager.go:832-856,1116-1163`,
+`service/matching/physical_task_queue_manager.go:646-654` and
+`common/dynamicconfig/constants.go:1461-1465 @ v1.32.0`).
+An enqueue reports demand at the destination chosen under the broker lock,
+including any redirect applied before publication.
+
+Neither a refresh nor a redirect extends the attempt deadline. A workflow's
+Nexus start or cancellation keeps the earliest applicable operation deadline,
+measured from scheduling or start
+(`components/nexusoperations/executors.go:220-229,253,716-726 @ v1.32.0`).
+
+A Nexus queue description returns its own routing.
+
+**Stored fields and cost.** `StoredWorkerDeployment.queue_routing` maps a
+`VersionTaskQueue` (family name and type) to one `StoredQueueRouting`.
+The value holds current and ramp build IDs relative to the deployment,
+current change time, ramp percentage and its change time, and one revision
+(`proto/upstream/temporal/api/deployment/v1/message.proto:299-333`).
+A missing ramp build with positive percentage means unversioned. A missing
+current with no change time means no current answer. Named targets require
+live membership. An explicit unversioned ramp can survive the loss of a
+named current on that queue
+(`common/worker_versioning/worker_versioning.go:401-419,899-907,917-934,1013-1048 @ v1.32.0`).
+
+DSQL reads and writes the extra bytes in `worker_deployments.record_data`.
+Storage adds no statements, rows or transactions to a registry mutation.
+The prefix keeps its positional fields. The version 1 suffix is one
+version byte followed by a postcard vector of distinct routing values
+and a vector of unsigned 32-bit indices. The indices follow the sorted
+union of membership keys, by name and then type. Zero means no delivery.
+Other indices start at one in order of first use. No queue name appears
+in the suffix. Deliveries with identical content share one value. Legacy
+answers at the same revision can differ and keep separate values.
+Snapshot section 6 has one version byte and a map from deployment keys
+in sorted order to these same tables. Both layouts are frozen. No
+migration is needed.
+
+At maximum default membership, 100 versions with 100 distinct families
+each and three types per family give 30,000 keys. With 31-byte queue
+names, 24-byte build IDs and 100 different deliveries containing both
+targets and both change times, the prefix takes 1,002,382 bytes. The
+complete value with a separate token takes **1,040,533 bytes**, leaving **8,043 bytes** of
+DSQL's 1,048,576 bytes
+(`queue_routing_default_membership_limit_fits_one_dsql_value` in
+`crates/tokeira-storage/src/dsql/worker_deployment_repository.rs`).
+This is the longest uniform name that fits this maximum-cardinality
+example. One more byte per name adds 30,000 bytes. Counts alone cannot
+bound arbitrary names, distinct revisions or metadata. The store checks
+the complete encoded value against `DSQL_MAX_VALUE_BYTES` before the
+write. It accepts exactly the limit. Above it the transaction fails with
+the deployment name, size, limit and advice to reduce metadata or split
+queues across deployments.
+
+The first write after upgrade records routing for every existing queue
+membership. A deployment close to the limit can still be read but a write
+that no longer fits fails with `FAILED_PRECONDITION`, including poll
+registration and drainage refresh. For example, with a 38,151-byte suffix
+a prefix of 1,010,425 bytes fits exactly and one more byte exceeds the
+limit. The actual suffix depends on membership and distinct deliveries.
+Tokeira rejects the whole write because omitting deliveries to fit would
+change routing on queues that retained a different ramp. Reduce metadata
+or split queues before upgrade when a deployment is near the limit.
+
+**Upgrade and rollback.** Finish the rollout before changing routing.
+Once routing changes, do not roll back past this build. Earlier readers
+ignore the extra data and use deployment fields, so answers can change
+and pinned workflows can be notified again. Earlier writers drop the
+records even on a registration or a drainage refresh triggered by describe
+or list. The 10% ramp retained by a skipped queue is then lost.
+
+An unknown suffix version warns once per process for each namespace
+and deployment. The reader uses the same fallback as for absent data,
+so a namespace listing can proceed. This build's next write replaces
+the later build's data with its own. Snapshot restore skips an unknown
+section version with a warning. Malformed known data fails the entire
+namespace listing or snapshot restore and identifies the deployment when
+the key is readable. Failing loudly avoids dispatching from a partial set
+of deployments or silently changing a named target to unversioned.
+
+Without a map, one eligible target keeps its own revision, two active
+targets with nonzero revisions share the deployment revision, and an
+unversioned ramp applies on current's queues. A write freezes these
+answers before changing membership or routing. A successful write that
+rebuilds missing records for a deployment with queues and a positive
+revision increments `tokeira_runtime_queue_routing_reseeds_total` once.
+Expect one warning per routed deployment on upgrade. The warning names
+the namespace, deployment and queue count. A queue may have lost a
+retained ramp, but the missing data cannot establish whether it had one.
+Another write by an earlier build can cause another warning on recovery.
+A failed compare-and-swap counts nothing.
+
+For example, C is current at revision 5 and the first ramp to R starts at
+10% at revision 6. With the default asynchronous propagation, R sends the
+full configuration to its registered queues. Of the queues already registered,
+one served by both versions sees C and R at 6. One served only by C keeps C at 5.
+A queue served only by R sees R at 6 and an absent current answer at zero.
+DescribeWorkerDeployment reports 6. With synchronous propagation, version
+data carries no routing revision and the answers use zero
+(`common/dynamicconfig/constants.go:1499-1503`,
+`service/worker/workerdeployment/fx.go:26-36,123-127`,
+`service/worker/workerdeployment/workflow.go:893-896,920-938,1057-1072`,
+`service/worker/workerdeployment/version_workflow.go:913-933,1344-1373`,
+`service/matching/matching_engine.go:2314-2323` and
+`common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1048 @ v1.32.0`).
+
+#### Starts and successors
+
+An inline, eager or synthetic reset start uses the current notification
+setting and revision `-1`. When notification is enabled and the effective
+behavior is versioned, a pending override clears both observations.
+With notification enabled and no override, a pin already notified at revision 7
+still reports the change inline. The kernel tests the flag after the ordered
+decision (`service/history/workflow/workflow_task_state_machine.go:492-541,883-887`,
+`service/history/api/respondworkflowtaskcompleted/api.go:624-635,751-762`,
+`service/history/api/create_workflow_util.go:107-118` and
+`service/history/ndc/workflow_resetter.go:601-613 @ v1.32.0`).
+
+A continue-as-new successor declines a target only if it inherits the pin.
+It takes the last notification and its revision, or the previous decline when
+there is no notification. A retry or cron successor copies the decline from the
+original started event into its own started event. Only a continued execution
+with an inherited pin also keeps that decline in state. For example, a run
+that switches to auto-upgrade and retries reports its original decline at
+revision 7, but a later pin can notify at revision 7. An unversioned decline
+has a revision even though its deployment version is absent
+(`service/history/workflow/mutable_state_impl.go:2669-2683,2735,2852-2866,3148-3161`,
+`service/history/workflow/retry.go:116-127,215-243,298-301` and
+`service/history/historybuilder/event_factory.go:80-86 @ v1.32.0`).
+
+A task start records its revision only when using zero instead would change
+either lineage entry or the started flag. For example, an on-target answer
+at revision 7 with no prior observations needs no revision. An inline or
+synthetic reset start on that pin writes TKH3. For example, a signal arrives
+while a worker on current build b1 is running a task pinned to b1. Taking the
+next task inline records `-1` because zero would notify the workflow of an
+unversioned target. A started task keeps that operand until its event can
+be recorded, including across a restart. A failed attempt clears all
+per-start target fields before retry. Section 13 is absent
+when the two lineage revisions and the pending operand are zero.
 
 ### Child start in the runtime
 
-`resolve_child_versioning` (`crates/tokeira-runtime/src/runtime/workflow_task.rs:507`),
-called from `child_versioning_from_state` (`crates/tokeira-runtime/src/publisher.rs:552`),
-first looks at the initiated event's override:
+The runtime chooses inheritance when it commits the child start seed. A conflict
+reloads the parent and repeats the decision or uses the winning seed. The child start
+reads the explicit override from the immutable initiated event
+(`crates/tokeira-runtime/src/publisher/outbound/child.rs`).
 
-- Present: skip inheritance. If it has an Override_Target, check the target's
-  membership in the child's workflow task queue; on a miss, record
+A seed reserves the child's identity. Every attempt to create the child checks
+membership, including a retry with a seed. An unavailable registry leaves the
+operation pending because both storage backends install it after starting the lanes.
+A bare runtime without a registry also keeps the child pending. Recovery cannot
+distinguish that case from a production engine still starting up. A direct
+request to a service built without a deployment adapter skips membership and
+reactivation because that service dispatches unversioned. Both production
+backends install the registry before serving requests.
+Only a membership miss fails the start
+(`service/history/api/startworkflow/api.go:138-142`,
+`service/history/transfer_queue_active_task_executor.go:1113-1123 @ v1.32.0`).
+If the chosen run already exists and its identity and parent match, Tokeira
+confirms that creation and releases its first task. Repeating admission after
+creation could strand an existing child when a successful reply is lost.
+
+- With an explicit override the child inherits no versioning information. Every
+  pin, including an unrecognised pin and a converted deprecated pin, and every
+  one-time target needs membership in the child's workflow queue. For example,
+  a pin with behavior 42 and a missing version produces
   `StartChildWorkflowExecutionFailed` with cause
-  `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE`
-  (`transfer_queue_active_task_executor.go:1112-1121 @ v1.32.0`). Otherwise start the
-  child with the override and no inherited version.
-- Absent: the existing inheritance, extended so a parent's `OneTime` override is
-  inherited under the same queue rule as `Pinned`
-  (`transfer_queue_active_task_executor.go:1003-1012 @ v1.32.0`).
+  `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE`.
+  A present version starts the child with behavior 42 but supplies no Override_Target
+  (`service/history/transfer_queue_active_task_executor.go:949-966,1113-1123,1692-1717`,
+  `common/worker_versioning/worker_versioning.go:654-689,821-829 @ v1.32.0`).
+- With no explicit override, `child_versioning_from_state` and
+  `resolve_child_versioning` apply the inheritance table above
+  (`service/history/transfer_queue_active_task_executor.go:966-1023 @ v1.32.0`).
 
 ### Reactivation
 
-`reactivate_pinned_version_with_policy`
-(`crates/tokeira-runtime/src/deployment_registry.rs:515-571`) keeps its CAS mutation
-and changes three things:
+Reactivation defaults to enabled. Only the conformance override can disable it.
+The queue membership observation includes the status check, so an active or
+draining target skips reactivation. A deprecated deployment pin skips membership
+on a direct start. Its status is checked in the registry mutation
+(`common/worker_versioning/worker_versioning.go:435-460,711-748,821-839 @ v1.32.0`).
 
-1. The enabled flag is the constant `true` outside the conformance override.
-2. The ten-second `reactivation_cache` and its key are removed. The runtime attempts
-   the CAS mutation only when the registry record it already reads for the membership
-   check shows the target `INACTIVE` or `DRAINED`; the mutation re-checks the status
-   and moves the version only then.
-3. Callers pass any override with an Override_Target, so one-time, deprecated pinned
-   forms and child starts reactivate; `PinnedUnrecognised` and auto-upgrade do not.
+The lane uses the committed options for both direct and batch updates. The
+requested override supplies the eligibility check, even when the mask omits
+it. An absent requested override permits reactivation. For example, changing
+only priority on a run pinned to a drained version reactivates it. If another
+writer clears the override first, the merge has no target. An unchanged
+request does not commit and triggers no reactivation
+(`service/history/api/updateworkflowoptions/api.go:85-125,174-188`,
+`common/worker_versioning/worker_versioning.go:814-829 @ v1.32.0`).
 
-`1.32.0` deduplicates with a per-process cache keyed on the version's own data
-revision and a request ID derived from it (`client.go:2054-2123 @ v1.32.0`). That
-revision changes with every status change of the version
-(`proto/internal/temporal/server/api/deployment/v1/message.proto:52-59 @ v1.32.0`), so
-the cache only suppresses signals that would find the version already `DRAINING`. The
-CAS status check gives the same answer with no cache: a second write against the same
-status finds the version `DRAINING` and changes nothing, and a version that has drained
-again is moved again. No stored field is added.
+A committed pin or one-time override can reactivate its target, including on a
+child start. Auto-upgrade and an unrecognised pin have no target. After commit,
+the runtime schedules a separate write. Child confirmation precedes that work.
+A stalled write cannot delay the child's first task, an update wait or the
+reply. The runtime logs failures and limits the write to the history signal's
+30-second deadline. Shutdown cancels outstanding writes so shard release can
+use the remaining shutdown budget. An abandoned attempt is lost, as a detached
+signal can be lost when the process exits
+(`service/history/api/worker_versioning_util.go:41-61`,
+`service/worker/workerdeployment/client.go:2114`, `client/client_bean.go:60`,
+`client/history/client_gen.go:1290-1302`, `client/history/client.go:33-34,287-289 @ v1.32.0`).
+
+Shutdown cancels runtime tasks before draining RPCs, so a start that commits
+during the drain abandons its attempt before the first read just like other
+pending attempts, even though Temporal's detached signal would usually run
+(`crates/tokeira-engine/src/lib.rs:1199-1205,1230-1242`,
+`service/history/api/worker_versioning_util.go:56-61 @ v1.32.0`).
+
+Temporal increments the version revision on status changes. After a successful
+signal it suppresses repeats at that revision or below in the same process
+and uses a deterministic request ID across processes
+(`service/worker/workerdeployment/version_workflow.go:1200-1212,1343-1350`,
+`service/worker/workerdeployment/client.go:2054-2123 @ v1.32.0`). Tokeira keeps
+the status in one durable deployment document. A conditional write moves the
+version to `DRAINING` only from `INACTIVE` or `DRAINED`. On conflict the registry
+reloads and checks status again. This rule prevents duplicate moves across
+processes (`service/worker/workerdeployment/version_workflow.go:161-182 @ v1.32.0`).
+
+A start carries the deployment's repository generation through
+commit. Expiry or replacement of a queue entry cannot change that observation.
+For example, a cached answer can describe a drain at generation 7. If a
+delayed read of the same queue observes another drain at generation 9,
+reactivation at generation 8 covers only the first drain
+(`service/history/api/startworkflow/api.go:138-142,206-224`,
+`service/history/api/signalwithstartworkflow/api.go:73-94`,
+`service/history/api/resetworkflow/api.go:205-211,278-289 @ v1.32.0`).
+
+A successful attempt covers observations only through the generation
+it stored, or the one it read if the status required no change. A failure or
+timeout leaves eligibility intact. The registry shares one running attempt per
+namespace, deployment and build in each process to avoid repeated reads during
+a burst. A start that commits during the attempt can request a further check.
+The same task checks again if the highest requested generation is newer than
+the one it covered. A waiting request without a generation for the committed
+target also gets a further check. For example, a priority-only update can
+leave a pin in place without checking it. When the mask excludes a requested
+override, Temporal passes the requested revision with the merged target
+(`service/history/api/updateworkflowoptions/api.go:85-107,123-125 @ v1.32.0`).
+Tokeira keeps the eligibility decision and checks the merged target again
+because the requested generation can belong to another deployment. The
+reservation outlives eviction and ends when the task finishes or is cancelled.
+
+For example, a priority change reads `DRAINING` at generation 7. The deployment
+then reaches `DRAINED` at generation 8 and a pinned start observes it. Even if
+that start commits before the first attempt returns, the registry checks again
+and moves the version to `DRAINING`. A separate timer could hide this drain.
+
+Membership and eligibility share one read per queue so a burst of starts
+does not multiply the load on the store. The cache holds up to 10,000 entries,
+including negative answers and pending reads. Only completed answers enter
+the expiry index. This keeps a slow read available to its waiters even after
+the default one-second expiry. For example, 10,000 misses on different builds
+cannot displace a pending read. If every slot is pending, a miss for another
+queue reads the store without caching the result. This keeps the bound without
+making admission wait for an unrelated queue. The last cancellation frees a
+pending slot. On failure all waiters receive the same error and the next
+admission can retry. A late failure cannot discard a replacement read.
+
+The registry evicts the earliest expiry first, so expired answers go before
+live ones and a single ordered index suffices even when all keys are distinct.
+Temporal uses recency for capacity eviction
+(`common/cache/lru.go:202-214,399-413`, `common/dynamicconfig/constants.go:3240-3258`,
+`service/history/fx.go:504-518`, `common/worker_versioning/worker_versioning.go:711-748 @ v1.32.0`).
 
 ### Compute status
 
-**Seam.** The worker-compute reconciler already runs when a compute configuration is
-stored, through the registry's reconcile hint
-(`crates/tokeira-runtime/src/deployment_registry.rs:1731`), and on every catalog sweep
-(`crates/tokeira-runtime/src/worker_compute/service.rs:124-150`, once a minute per
-`worker_compute/mod.rs:75`). The Provider_Check runs there, in
-`reconcile_namespace` and `reconcile_key`
-(`crates/tokeira-runtime/src/worker_compute/reconciliation.rs:86-134, 268-302`), for
-every version whose stored configuration has at least one scaling group. It is due when
-any of these holds:
+With worker compute enabled, the reconciler checks each version with a
+nonempty configuration. A store sends a hint, and the one-minute catalog
+sweep also checks for work so a lost hint costs at most one interval.
+A missing result, a changed configuration digest or six hours since the
+last check makes a check due. Removal stops checks and preserves the result.
+Once the registry removes the last group, the reconciler records the empty
+configuration's digest even if a restore has already committed. It matches
+the version creation time and keeps the latest check's time and message.
+On a revision conflict it reloads the controller and version within the
+registry's retry bound. For example, if `main` returns before the reconciler
+reads the version, the next hint or sweep still sees a changed digest.
+If another node has already checked the restore, this can cause one extra check.
 
-- the record holds no result;
-- the result's `config_digest` differs from the digest of the configuration now stored,
-  which is how a replaced configuration is noticed even when the store's hint was
-  dropped;
-- six hours have passed since the result's `checked_at` (`PROVIDER_CHECK_INTERVAL`, a
-  constant equal to `1.32.0`'s default, `wci/client/config.go:86-90`).
+A failed write leaves a due check due. If an early explicit validation
+cannot save its result, the reconciler tries to save the empty digest at
+the same revision. A concurrent write or a successful write whose reply
+was lost fences this retry. If storage remains unavailable, the previous
+deadline governs the next sweep because only committed state survives
+a restart. A failed check write does not prevent scaling on a hint or sweep.
 
-A configuration with no scaling groups is never due, so removal stops the checks and
-keeps the last result (Requirement 11.8).
+Recording a removal is also best effort. The removal has already committed,
+so if the digest write fails the registry logs a warning and returns success.
+A hint or sweep that sees the empty configuration can still save its digest.
+If the identical configuration returns before either sees it, the stored
+digest still matches and the previous six-hour deadline applies.
+
+The controller uses six hours from the last result so a restart can recover
+the deadline from the controller record alone. The upstream controller arms
+a periodic timer at startup, independent of explicit checks
+(`wci/workflow/workflow.go:224-244`, `wci/client/config.go:86-90` in
+`go.temporal.io/auto-scaled-workers@v0.2.0-1.32.0.158.0`).
 
 `check_compute_providers(config, is_registered)` is a pure function beside
 `validate_compute_config` (`worker_compute/config.rs:158`). It walks the groups in
@@ -237,90 +1082,89 @@ ascending key order and returns the first failure's message, or success. `1.32.0
 walks a Go map, whose order is unspecified (`wci/workflow/activities.go:199`), so
 Tokeira's answer is one of the answers `1.32.0` can give. `is_registered` asks the
 `NexusEndpointRegistry` the delivery path already resolves against
-(`worker_compute/provider.rs:104`); the reconciler gains that handle in its
-constructor. The check makes no network call. Endpoint registration is what
+(`worker_compute/provider.rs:104`). The reconciler shares that registry. The check makes no network call. Endpoint registration is what
 Tokeira's controller needs before it can deliver a capacity request, and it is the one
 fact the controller can establish without the provider's cooperation: the provider's
 `details` are opaque to Tokeira and are judged only by the provider
 (`.kiro/specs/worker-compute-controller/requirements.md`, § Existing `ComputeProvider`).
 
-The result is written with `record_provider_check(key, namespace_name,
-expected_revision, check)`, a new repository method that compares the record's
-revision and sets the result. It works for a record in any lifecycle and inserts an
-`Inactive` record, holding no slot, when the version has none: a version whose groups
-the controller does not scale has no record today
-(`reconciliation.rs:102-118`), and Requirement 11.4 needs one. The existing paths keep
-the result untouched: `inactivate_controller` returns an `Inactive` record unchanged
-(`crates/tokeira-storage/src/worker_compute.rs:470-495`), and admission and scaling
-decisions copy the record they were given. A revision mismatch drops the write; the
-next sweep runs the check again (Requirement 11.9).
+The reconciler reads controller revisions before loading deployment configurations.
+A check therefore cannot replace a result committed while the configuration was
+being read. `record_provider_check` compares the revision, including absence,
+and advances it on success. A missing controller becomes inactive and holds no
+slot. Admission copies the result from an inactive or capacity-limited record.
+A decision works from a claimed record. A conflicting writer must read again.
 
-`ValidateWorkerDeploymentVersionComputeConfig` with no changes
-(`deployment_registry.rs:1740-1751`) runs the same check against the stored
-configuration and records it with the same method before answering (Requirement 11.2).
+Stores and validation requests that propose changes check shape alone. This lets
+operators create a version and its endpoint in either order. The provider check
+runs separately on a store. In v1.32.0 a provider error can reject the proposed
+configuration (`wci/workflow/workflow.go:296-318,386-406`). A validation with
+no changes always checks the stored configuration before replying, even just
+after a sweep. On failure the caller gets `INVALID_ARGUMENT` and the summary
+shows the error. With no prior configuration the caller gets `INVALID_ARGUMENT`
+and the summary stays unchanged
+(`wci/client/client.go:340-357`, `wci/workflow/workflow.go:313-328` and
+`service/worker/workerdeployment/client.go:2148-2160 @ v1.32.0`).
 
-**Read path.** `VersionView` (`deployment_registry.rs:2371`) gains `provider_check:
+**Read path.** `VersionView` (`deployment_registry.rs`) carries `provider_check:
 Option<WorkerComputeProviderCheck>`. The registry's describe and list paths fill it
-with `load_controller(key)`, a new point read, for each version they return: every
-version on a describe, and the latest, current and ramping versions on a list page. A
-failed read fails the request with the error a failed registry read gives; leaving the
-field unset would report a checked version as never checked.
+with one `load_provider_checks` query per deployment with summaries.
+Describe requests every build. List requests only the distinct latest,
+current and ramping builds on the returned page. Temporal copies these
+results directly from deployment state
+(`service/worker/workerdeployment/client.go:1830-1847` and
+`service/worker/workerdeployment/workflow.go:1865-1881 @ v1.32.0`).
+A failed read fails the request just like a failed registry read. Leaving
+the field unset would report a checked version as never checked.
 `worker_deployment_version_summary_from_edge`
-(`crates/tokeira-edge/src/grpc/translate.rs:3321-3327`) maps it to
+(`crates/tokeira-edge/src/grpc/translate.rs`) maps it to
 `ComputeStatus { provider_validation: { error_message, last_check_time } }`, and leaves
 `compute_status` unset when it is `None`.
 
 **Record change.** `WorkerComputeControllerRecord`
-(`crates/tokeira-storage/src/worker_compute.rs:61-89`) gains
+(`crates/tokeira-storage/src/worker_compute.rs`) carries
 
 ```rust
 /// The last Provider_Check of the version's stored compute configuration.
 pub struct WorkerComputeProviderCheck {
+    pub version_create_time: OffsetDateTime,
     pub checked_at: OffsetDateTime,
     /// Empty when the check passed.
     pub error_message: String,
-    /// Digest of the whole configuration that was checked.
+    /// The empty digest requests a check of any nonempty configuration.
     pub config_digest: ConfigurationFingerprint,
 }
 ```
 
-as `provider_check: Option<WorkerComputeProviderCheck>`. `config_digest` comes from a
-new `compute_config_digest(&ComputeConfig)` that hashes every group's key, task types,
-provider and scaler under its own domain string, as `configuration_fingerprint` does
-for one group (`worker_compute/config.rs:500-515`). The message is built from the
-group key, provider type and endpoint name, each already bounded by the configuration's
-own limits, so the record's size stays bounded.
+as `provider_check: Option<WorkerComputeProviderCheck>`.
+Controller records survive deletion and eviction. Both summary reads and
+the due check treat a result with a different version creation time as
+absent. For example, a poller registering a deleted build gets a new
+version with no status even if its configuration matches the old one
+(`service/worker/workerdeployment/util.go:449-473 @ v1.32.0`).
+`compute_config_digest(&ComputeConfig)` hashes every key, task list, provider
+and scaler under its own domain string. Payload metadata, data and external
+references all contribute. The message uses only the
+group key and the provider type, endpoint name or scaler type. It excludes
+the opaque payload.
 
-**Stored format.** The record is a positional postcard blob
-(`crates/tokeira-storage/src/dsql/codec.rs:75-83`), and today nothing reads its
-`format_version`. A field appended inside the struct would leave every existing record
-short. So the result is written after the record, as `codec.rs` writes a state
-extension after `WorkflowState` (`crates/tokeira-storage/src/codec.rs:13-40`):
+**Stored format.** Format version 2 keeps the positional postcard record in
+`record_data`. The codec appends the optional result separately so a version
+1 record remains readable (`crates/tokeira-storage/src/dsql/codec.rs`).
 
 ```text
 WorkerComputeControllerRecord (postcard)   provider_check is #[serde(skip)]
-[ Option<WorkerComputeProviderCheck> ]     present when format_version >= 2
+Option<WorkerComputeProviderCheck>         appended by a version 2 writer
 ```
 
-`WORKER_COMPUTE_RECORD_FORMAT_VERSION` becomes `2`.
-`encode_worker_compute_controller` writes the trailing value when the record's
-`format_version` is `2`. `decode_worker_compute_controller` decodes the record with
-`postcard::take_from_bytes` and then:
+The decoder treats version 1 as unchecked. For version 2 a present suffix
+must decode fully. An unknown version fails with an error naming it. The
+in-memory repository holds the record itself. The schema stays unchanged.
 
-- for version `1`, sets `provider_check` to `None`;
-- for version `2`, decodes the trailing value, which must use the rest of the bytes, or
-  reads `None` when no bytes follow;
-- for any later version, fails with an error that names the version. This is the record's
-  first forward fence.
-
-The in-memory repository holds the struct itself and needs no change. No table, column
-or migration is added (`crates/tokeira-storage/AGENTS.md`).
-
-**Rollback.** An older release decodes the record with `postcard::from_bytes`, which
-ignores bytes after the value, so it reads every record this release writes. When it
-rewrites a record it drops the trailing result. The summary then reports
-`compute_status` unset until the next check, which runs within one sweep of this
-release's return, because a missing result is due. No record becomes unreadable.
+**Rollback.** An older release uses `postcard::from_bytes` and ignores
+the suffix. Rewriting the record drops the result. A version 2 record
+without a suffix therefore means unchecked. On return to this release,
+the next sweep checks each nonempty configuration missing a result.
 
 **Architecture.** `1.32.0` runs the check in a per-version controller workflow, signals
 the version workflow with the result, and copies it into the deployment workflow's
@@ -341,33 +1185,180 @@ name: no public path can produce a stale partition in Tokeira.
 
 ### Task queues in several deployments
 
-`task_queue_versioning_view` and `workflow_task_routing_config`
-(`crates/tokeira-runtime/src/deployment_registry.rs:849-935, 943`) stop resolving
-against the lexicographically first deployment. One pure function,
-`choose_current_and_ramping(records, task_queue)`, takes every deployment record with a
-version serving the task queue and picks, independently:
+Each candidate comes from a delivery to the requested queue name and type.
+For example, a 10% ramp delivered at 10:00 and adjusted to 20% at 12:00
+wins over a different build's ramp delivered at 11:00. The first ramp's
+percentage changed more recently even though its build has been ramping
+longer.
 
-- the current version: among records whose current version serves the queue, the one
-  with the latest `current_version_changed_time`; if there is none, unversioned;
-- the ramping version: among records whose ramping version serves the queue, the one
-  with the latest `ramping_version_changed_time`; if there is none, the latest-changed
-  record with no ramping version, whose unversioned ramp and percentage apply.
+Use the namespace snapshot shared by dispatch, registration and describe.
+For each deployment, check the delivered targets against membership of the
+requested queue name and type in that same snapshot. A named nonmember
+contributes no candidate. Select current by `current_version_changed_time`
+and ramp independently by `ramping_version_percentage_changed_time`.
+Prefer a serving build for each choice. If none serves, use the most
+recent delivery with an absent build for that choice. A nil ramp with
+zero percentage clears the ramp. An implicit current has revision zero.
+Each winner supplies its own revision and change time to dispatch,
+notification, describe and backlog attribution
+(`common/worker_versioning/worker_versioning.go:899-907,917-934,1013-1048 @ v1.32.0`).
 
-This is `CalculateTaskQueueVersioningInfo`'s rule
-(`common/worker_versioning/worker_versioning.go:962-1066 @ v1.32.0`). Equal times fall
-back to the deployment name, so the answer stays deterministic; `1.32.0` keeps the
-first seen on a tie, and its map order is not specified. The registry read is
-unchanged: the records come from the same `list_all_for_namespace` call.
+**Decision on equal times.** For equally eligible targets with the same
+change time, the first deployment in ascending name order wins. This keeps
+dispatch, notification and backlog attribution consistent across readers.
+Temporal retains the first candidate encountered in map iteration, whose
+order is unspecified
+(`common/worker_versioning/worker_versioning.go:1013-1036 @ v1.32.0`).
+
+A pin decides which worker receives a task. Its notification still uses
+the queue's selected target and revision, even if both winners are outside
+the pinned deployment. When a different activity worker could start a
+transition, the runtime checks the workflow queue's selection. For example,
+an independent activity on deployment B cannot by itself move a workflow
+whose queue selects A
+(`service/matching/task_queue_partition_manager.go:2156-2172,2198-2209` and
+`service/history/api/recordactivitytaskstarted/api.go:198-234,315-342 @ v1.32.0`).
+
+### Moving to unversioned workers
+
+Unsetting current lets an unpinned workflow move to unversioned workers.
+For example, a workflow reports v1. After current is unset, an unversioned
+worker starts its next task. Describe still shows v1 as the reported version
+and shows the pending move separately.
+
+An eager task can have an exact start route. When completion establishes
+auto-upgrade behavior, the kernel releases that route so later tasks follow
+the queue. Otherwise unsetting current could leave the run on v1. A pinned
+run keeps its route. A legacy build assignment has no deployment and
+keeps its build ID
+(`service/history/worker_versioning_util.go:200-211` and
+`common/worker_versioning/worker_versioning.go:268-296 @ v1.32.0`).
+
+| Target in the kernel and start commands | Effective deployment | Describe `version_transition` |
+|---|---|---|
+| No transition | Resolve the override and reported version | Absent |
+| `Some(VersionTarget::Deployment(v))` | v | Structured version and `deployment.build` |
+| `Some(VersionTarget::Unversioned)` | None | No structured version and `version = "__unversioned__"` |
+
+The transition message and its deployment version have independent presence
+(`proto/upstream/temporal/api/workflow/v1/message.proto:229,264-271`).
+History clones the stored information. The frontend fills in the legacy
+string on a present transition, including one without a version
+(`service/history/api/describeworkflow/api.go:140`,
+`service/frontend/workflow_handler.go:3335` and
+`common/worker_versioning/worker_versioning.go:42,1124-1129,1210-1215 @ v1.32.0`).
+
+A pending move uses auto-upgrade behavior. Matching can therefore send the
+next task to a different worker if current changes again. A newer directive
+wins over an older queue revision within the same named deployment. When
+the queue selects unversioned workers, the default queue supplies dispatch
+revision zero. A non-speculative start compares the actual poller with the
+effective deployment and replaces the target after marking the task started.
+This leaves that task running. A pin prevents the move
+(`service/history/workflow/util.go:180-189,216-225`,
+`service/matching/task_queue_partition_manager.go:2139,2156-2166,2214-2230,2263-2267,2355-2374`
+and `service/history/api/recordworkflowtaskstarted/api.go:151-205 @ v1.32.0`).
+
+The kernel leaves the replacement task's normal queue free of a deployment
+and build ID. The run keeps the transition target and revision. Publication,
+recovery and forwarded start validation each use
+`resolve_workflow_task_target_version` with the routing data available at
+that point. For example, a move to v2 at revision 5 can deliver to v3 at
+revision 6 if current advances before publication. A start on v3 replaces
+the pending target. Naming v2 on the delivery would bypass that lookup
+(`service/history/workflow/mutable_state_impl.go:9861-9892`,
+`service/history/transfer_queue_active_task_executor.go:325-337`,
+`service/history/worker_versioning_util.go:200-211` and
+`service/matching/task_queue_partition_manager.go:2355-2374 @ v1.32.0`).
+
+Workflow and activity starts skip a move when the poller already matches
+the effective deployment. A pending move counts as effective, even when
+it targets unversioned workers. After checking for a pin, the kernel
+rejects a redundant request with `DeploymentAlreadyEffective`, an internal
+error. The edge returns `INTERNAL` for local and forwarded starts.
+For example, a repeated request for v2 during a move to v2 cannot
+replace its revision or invalidate another task
+(`service/history/api/recordworkflowtaskstarted/api.go:180-195`,
+`service/history/api/recordactivitytaskstarted/api.go:198-206` and
+`service/history/workflow/mutable_state_impl.go:9741-9759 @ v1.32.0`).
+
+A different activity worker can start the same move if the workflow queue
+also selects that worker. Two absent versions match. An independent
+unversioned activity leaves a workflow whose queue selects v1 on v1.
+The runtime commits the move under the run's fence, clears sticky affinity,
+replaces an unstarted normal task or schedules a missing task, and drops the
+activity offer. It also drops later offers during the move. Both refusals
+correspond to `ActivityStartDuringTransition` in history and produce no
+activity start for the worker
+(`service/history/api/recordactivitytaskstarted/api.go:71-91,198-248`,
+`service/history/workflow/mutable_state_impl.go:9741-9792,9861-9892`
+and `service/matching/matching_engine.go:1067-1083 @ v1.32.0`).
+
+The kernel applies a recorded completion before deciding sticky affinity.
+The event can use the deprecated deployment to clear a matching transition.
+For example, reporting only a deprecated v1 deployment finishes a move to
+v1 and permits the worker's sticky queue. For any remaining move the
+kernel compares the deployment name and build ID from versioned options
+alone. Two absent deployments match, so the same worker can keep its
+queue during a move to unversioned workers
+(`common/worker_versioning/worker_versioning.go:234-242`,
+`service/history/api/respondworkflowtaskcompleted/api.go:222,337-365` and
+`service/history/workflow/workflow_task_state_machine.go:826-838,1336-1352 @ v1.32.0`).
+An assigned legacy build also requires a matching worker stamp. Missing
+sticky attributes clear affinity. A discarded speculative task and an
+expired heartbeat use the same gate. For example, a worker sending v1 in
+its options cannot restore its cache queue during a move to unversioned workers
+(`service/history/api/respondworkflowtaskcompleted/api.go:221-232,317-365`,
+`service/history/workflow/mutable_state_impl.go:9705-9720` and
+`service/matching/task_queue_partition_manager.go:2214-2225,2263-2267 @ v1.32.0`).
+
+Only completion on the latest target ends the transition. An unversioned
+completion with unspecified behavior clears the reported deployment.
+The kernel refreshes waiting activities even when the move returns to its
+source. A snapshot carries the pending move. History records the completion,
+so replay applies the worker's reported version and behavior without
+inferring the poller from the queue's notification target
+(`service/history/workflow/mutable_state_rebuilder.go:233-263`,
+`service/history/workflow/workflow_task_state_machine.go:204-253,1337-1405`
+and `service/history/workflow/mutable_state_impl.go:9825-9856 @ v1.32.0`).
+
+Only the run that begins a move carries the transition. A child or
+successor can inherit an effective version, but its start command and
+history have no workflow-state section for a pending move. Serialization
+fails if either carries an inherited move to unversioned workers. Otherwise
+a commit could silently lose the move. Tag 11 is reserved for Nexus workflow state.
+The positional version stays optional. An empty workflow-state section 12
+marks a pending move to unversioned workers. A nonempty marker, a marker
+without versioning information or a marker beside a named transition is
+invalid. Earlier builds ignore the marker, see no pending move and drop the
+marker on rewrite. They can start activities during the move. If the run
+still reports v1, the next unversioned start on a build that understands
+the marker can start the move again. The workflow-state envelope, history
+bytes and database schema stay unchanged.
 
 ## Existing criteria this spec changes
 
 | Spec and criterion | New wording |
 |--------------------|-------------|
-| `worker-deployments` Req 14.3 | "WHEN reactivation is enabled (stock on) AND a successful … commits an override with an Override_Target …"; adds child starts and one-time overrides. |
-| `worker-deployments` Req 14.4 | Replaced by Requirement 6.4 of this spec: one move each time the version is found `INACTIVE` or `DRAINED`; the TTL cache and key are retired. |
+| `worker-deployments` Req 1.1, 2.16 and the `CreateWorkerDeployment` error column for `deployment_name` | At the namespace limit, explicit creation and first poll registration of a new name return `RESOURCE_EXHAUSTED` and create nothing. Existing names still allow registration and idempotent create retries (`service/worker/workerdeployment/client.go:1194-1202,1525-1535 @ v1.32.0`). |
+| `worker-deployments` Req 3.1, 3.4, 3.7, 4.1, 4.5, 4.8 and Property 5 | Only changes to current, ramp or percentage advance routing. A modifier-only write checks and replaces the token without changing routing or its timestamps (`service/worker/workerdeployment/workflow.go:895-897,964-965,1410-1412,1531-1532 @ v1.32.0`). |
+| `worker-deployments` Property 6 | An exact repeat returns the existing token before conflict validation. A token mismatch rejects the update but keeps a deployment started for it (`service/worker/workerdeployment/workflow.go:796-804,1250-1258,1303-1310` and `service/history/api/multioperation/api.go:344-374 @ v1.32.0`). |
+| `worker-deployments` Property 7 | A failed queue check preserves the version started by a current or ramp request and leaves routing unchanged (`service/worker/workerdeployment/workflow.go:869-888,946-965,1031-1049,1371-1406 @ v1.32.0`). |
+| `worker-deployments` Req 7.5–7.7 and Property 10 | An exact current or ramp repeat succeeds even for a non-manager. Otherwise target errors precede manager checks. An exact manager repeat returns the existing token and the same manager. Other manager updates check the token and allow transfer by any caller (`service/worker/workerdeployment/workflow.go:796-824,1250-1258,1291-1299,1303-1320` and `service/worker/workerdeployment/client.go:309-322 @ v1.32.0`). |
+| `worker-deployments` Req 12.1 and Property 15 | Deployment and version modifiers are independent. Deleting a version without an identity uses the request UUID for authorization and attribution (`service/worker/workerdeployment/client.go:1063-1070` and `service/worker/workerdeployment/workflow.go:1182-1184,1213-1215 @ v1.32.0`). |
+| `worker-deployments` Req 12.4 and Property 16 | Rejection leaves successful starts intact. For example, a failed update with start can leave an empty deployment, and a failed queue check can leave a version (`service/history/api/multioperation/api.go:344-374` and `service/worker/workerdeployment/workflow.go:869-888,1031-1049,1371-1406 @ v1.32.0`). |
+| `worker-deployments` Req 14.2 | The membership cache holds 10,000 entries. Waiters share a failed read and a new admission retries. |
+| `worker-deployments` Req 14.3 | Reactivation defaults on for eligible starts, child starts, post-reset overrides and committed options changes. Options use the merged target and the request's eligibility. |
+| `worker-deployments` Req 14.4 | One move per drain. A successful attempt covers observations only through the deployment generation it read or stored. |
 | `worker-deployments` Req 14.5 | Adds `PinnedUnrecognised` and a deleted target to the no-change list. |
-| `worker-deployments` Req 15.10 | Replaced by Requirement 7.3 of this spec: the declined check compares revisions, not versions. |
+| `worker-deployments` Req 15.3 | An enabled pin reports the notification remaining after the revision decision. |
+| `worker-deployments` Req 15.5 | An override suppresses the flag when notification is enabled and the effective behavior is versioned. |
+| `worker-deployments` Req 15.6 | Under the same conditions an override clears both lineage entries. |
+| `worker-deployments` Req 15.8 | A match at or above both revisions clears both entries and the flag. |
+| `worker-deployments` Req 15.9 | A stale match preserves both entries and the flag follows the remaining notification. |
+| `worker-deployments` Req 15.10 | Requirement 7.3 orders the decision by revision. |
 | `worker-deployments` Req 15.11 | The lineage also records the Routing_Revision of each target. |
+| `worker-deployments` Property 22 | Property 6 covers revision order and replay of the started flag and lineage. |
 | `edge-worker-versioning-transport` one-time interim | The interim legacy-field reading of `one_time` is removed. |
 
 ## Correctness Properties
@@ -397,7 +1388,8 @@ inherit `Pinned` only; an explicit child override replaces every inherited field
 ### Property 3: Override admission
 
 *For any* `VersioningOverride` message (oneof form, behavior value, version presence,
-deprecated fields), the edge's answer equals the reference model of
+deprecated fields), after any implied version is filled, the structural answer
+equals the reference model of
 `ValidateVersioningOverrideStructure` (`worker_versioning.go:751-805 @ v1.32.0`): the
 same accept/refuse decision, the same text, and a stored form whose Override_Target
 matches `GetOverrideTargetDeploymentVersion`.
@@ -406,19 +1398,21 @@ matches `GetOverrideTargetDeploymentVersion`.
 
 ### Property 4: Partial mask refusal
 
-*For any* mask over `WorkflowExecutionOptions` paths, the options update is refused
+*For any* valid mask over `WorkflowExecutionOptions` paths that reaches the
+merge, the options update is refused
 with the partial-update text iff some path has prefix `versioning_override.` and is
 not one of the deprecated pair, and the deprecated pair rule is not violated; when
 both faults apply, the pair rule's text is the answer.
 
-**Validates: Requirements 4.1, 4.2, 4.3**
+**Validates: Requirements 4.1, 4.2, 4.3, 4.4**
 
 ### Property 5: Reactivation once per drained period
 
 *For any* interleaving of status changes and concurrent writes targeting one version,
 the number of moves to `DRAINING` equals the number of distinct periods in which the
-version was `INACTIVE` or `DRAINED` and some write targeted it; no write targeting a
-`CURRENT`, `RAMPING`, `DRAINING` or deleted version moves it.
+version was `INACTIVE` or `DRAINED` and an eligible reactivation reached the
+registry and succeeded. No write targeting a `CURRENT`, `RAMPING`, `DRAINING`
+or deleted version moves it.
 
 **Validates: Requirements 6.2, 6.3, 6.4**
 
@@ -459,12 +1453,12 @@ one of the two is empty.
 
 ### Property 10: Current and ramping version across deployments
 
-*For any* set of deployment records, each with a current and ramping version, change
-times and the task queues each version serves, and any task queue, the chosen current
-version is the latest-changed current version that serves the queue, or unversioned if
-none does; the chosen ramp is the latest-changed ramping version that serves the queue,
-or else the latest-changed record with no ramping version; and renaming the deployments
-changes neither choice unless two change times are equal.
+*For any* queue name and type and set of deliveries, the chosen current
+SHALL be the serving build with the latest current change. The chosen
+ramp SHALL be the serving ramp build with the latest percentage change.
+For either choice without a serving build, the latest change for that
+choice with no build supplies the answer. Renaming deployments changes
+neither choice unless the relevant timestamps tie.
 
 **Validates: Requirements 14.1, 14.2, 14.3**
 
@@ -476,32 +1470,102 @@ in any key order), removals, validate requests with no changes, endpoint registr
 and deletions, sweeps, failed result writes and clock advances, the reported
 `compute_status` equals a reference model. The model holds the last recorded check:
 unset until the first, replaced by each check of a configuration with at least one
-group when that check is due, and unchanged by a removal or a failed write. Each
-check's error message names the first group in key order whose endpoint is
+group when that check is due, and unchanged by a removal or a failed write.
+A recorded removal makes even an identical restore due. If the removal
+write fails and no hint or sweep sees the empty configuration, an identical
+restore keeps the previous deadline. Each check's error message names the
+first group in key order whose endpoint is
 unregistered, whose provider names no endpoint, or whose scaler is `rate-based`, and
 is empty when there is none.
 
 **Validates: Requirements 11.1, 11.2, 11.3, 11.4, 11.5, 11.6, 11.7, 11.8, 11.9**
 
+### Property 12: Task queue delivery
+
+*For any* sequence of registrations, current and ramp changes, drainage,
+deletion, eviction and reads of documents without queue records, each
+queue name and type SHALL return the targets, split and revisions of a model
+that copies deliveries only to the recipients in the table, checks live
+membership and forgets a delivery with its last member.
+
+**Validates: Requirements 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7**
+
+### Property 13: Public conflict tokens
+
+*For any* setter, number of queue registrations and valid ramp percentage,
+the public token SHALL survive registration, metadata changes, duplicate
+creation and exact retries. A target, percentage or modifier change SHALL
+replace it and a different request carrying the prior token SHALL fail
+without writing. The runtime test interleaves these operations and compares
+the token and stored record after each attempt.
+
+**Validates: Requirements 17.1, 17.2, 17.3, 17.4**
+
+### Property 14: Completing a replacement transition
+
+*For any* named version and routing revision, after replacing a transition
+between that version and unversioned workers in either direction, the
+kernel SHALL reject a repeat of the new target without mutation, keep
+the new target through a completion on the displaced
+target and release waiting activities exactly once on the matching completion.
+
+**Validates: Requirements 18.4, 18.6, 18.11**
+
 ## Data models
 
 | Stored data | Change | How existing blobs read | How an older release reads new blobs |
 |-------------|--------|-------------------------|--------------------------------------|
+| Unversioned transition | Empty workflow-state section 12 | The positional version determines whether a transition exists | Sees no transition and drops the marker on rewrite |
+| Deployment conflict token | Optional generation in DSQL suffix version 2 or snapshot section 7 | Use the record generation | Ignores and drops the extension on rewrite. DSQL readers also skip the routing table in version 2. |
+| Task queue routing | Versioned map by name and type after the deployment record or in a snapshot extension | Start from the deployment fields and membership | Ignores the map and drops it on rewrite |
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | unchanged: no old blob holds them | fails loudly on a run that holds one; reads every other run |
-| Notification revisions | one new state-extension section | section absent: both revisions `0` | ignores the section, as the codec allows |
-| `StartChildWorkflowExecutionInitiated` | `versioning_override` field | the shared new history-batch envelope version of the umbrella's stored-history rule; batches in today's layout decode through a frozen copy of the whole pre-change event enum, as `None` (today one type decodes both accepted versions, `codec.rs:694-704`), with frozen-bytes fixture tests. That frozen copy is a sizeable storage change, introduced once for every delta spec. A batch is written in the new version only when one of its initiated events carries an override; every other batch keeps today's layout | refuses a batch in the new version with `BlobFormatError`; reads every batch written in today's layout |
-| `StartChildWorkflow` command | `versioning_override` field | only if the command is persisted: same rule as the event | same |
+| `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
+| `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2 before publication. |
+| Embedded snapshot | Version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch`. |
+| Notification revisions | Section 13 holds the last notification, decline and pending start revisions. | A missing section means zero for each revision. Sections 10 and 11 hold update callbacks and Nexus attempts respectively. | Ignores section 13 and drops it on rewrite. |
+| Workflow task start, execution start and continue-as-new close | TKH3 carries the replay revision on a task start and lineage revisions with execution versioning information. | TKHB and TKH2 supply zero. A recorded notification at zero survives replay even after a different decline at zero. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
+| `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in TKH3 | TKHB and TKH2 supply no override. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
+| `StartChildWorkflow` command | Optional override or validation error | Only the event is stored. | The event's rollback rule applies. |
 | `WorkerComputeControllerRecord` | `provider_check` written after the record; `format_version` `2` | version `1`: no result, so the check is due at once | reads the record and ignores the trailing result; drops it on rewrite |
+
+A batch needs TKH3 for a nonzero lineage revision, a task revision whose
+replacement by zero changes the outcome, an explicit child override, a
+command marker, command metadata or a Nexus cancellation with a recorded
+failure. All other batches keep TKH2 bytes and History Size.
+
+Each TKH3 task start includes a revision. Each present execution versioning
+value on a start or continue-as-new close includes two revisions. Each V2 child
+initiation includes an option tag for the override. For example, a task start
+at revision 9 and a Nexus cancellation failure share a single TKH3 batch.
+
+A memory snapshot uses version 9 when any run needs section 11 or 13, either
+history or the transition audit needs a TKH3 event, or an intent holds a
+successor recipe. Otherwise it uses version 8. Both event collections use
+the same layout. For example, a plain task start in a version 8 snapshot
+has no annotation or revision fields. With a pending successor, the same
+start uses the TKH3 layout in version 9. The successor embeds its notification
+setting and inherited revisions without a separate version tag. Version 9
+always includes the snapshot extension frame, even if empty, so a truncated
+snapshot cannot silently lose a Nexus delivery stop.
 
 Reactivation adds no stored data (§ Reactivation). The provider check result is
 controller state, not run state or history, so the umbrella's rule for stored history
 does not apply to it.
 
-**Rollback.** After a rollback to the previous release, a run that holds a one-time or
-unrecognised pinned override in its state or history fails loudly with a postcard decode
-error, and a run with a batch holding a child start that carried an explicit override is
-refused with `BlobFormatError`. A controller record keeps its provider check until the
-previous release rewrites it; then the summary reports `compute_status` unset until the
-next check after the release returns. The notification-revision section is dropped when the
-previous release rewrites a run, which falls back to the `1.31.0` behaviour. Every other
-run reads as before. The release note says so.
+**Rollback.** A release without TKH3 rejects batches containing worker deployment fields with
+`BlobFormatError`, including during a rolling upgrade. This includes routine
+inline and synthetic reset starts on a pinned run when zero would notify
+the workflow of an unversioned target. Even a pin to the current build can
+therefore leave history an older node cannot read.
+A reader unaware of section 13 ignores it and drops its revisions on rewrite.
+For example, a decline at revision 7 then reads at zero. A release without a
+one-time or unrecognised pinned override variant rejects it in state or history.
+
+A v0.9.1 node can still process parent close, child result, child release
+and close batch intents. It refuses version 2 successor intents on decode
+or version validation. Drain those successors before rollback. Otherwise a
+closed predecessor can retain its successor reservation until a compatible
+node publishes the run.
+A reader limited to version 8 cannot restore a version 9 snapshot. A controller
+record keeps its provider check until the previous release rewrites it. The
+summary then reports `compute_status` unset until the next check.

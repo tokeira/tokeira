@@ -1,8 +1,8 @@
 //! Pure ComputeConfig validation, eligibility, and configuration identity.
 //!
-//! The Worker Deployment registry invokes this module before its CAS commit. It never
-//! resolves Nexus endpoints or performs provider I/O: resources may be created in
-//! either order, and delivery resolves the current endpoint record for every attempt.
+//! Admission checks shape alone so resources may be created in either order.
+//! A separate provider check uses the same endpoint lookup as delivery. Neither
+//! check invokes a provider or inspects its opaque configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -493,6 +493,84 @@ fn float_field(
     Ok(parsed)
 }
 
+/// Check the configured providers without making a capacity request.
+/// BTreeMap order makes the first error stable. Provider lookup precedes
+/// scaler lookup as in wci/workflow/activities.go:199-232 @ v1.32.0.
+pub(crate) fn check_compute_providers(
+    config: &ComputeConfig,
+    is_registered: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    for (key, group) in &config.scaling_groups {
+        let endpoint = group.provider.as_ref().map_or("", |p| &p.nexus_endpoint);
+        if endpoint.is_empty() {
+            let kind = group
+                .provider
+                .as_ref()
+                .map_or("", |p| p.provider_type.as_str());
+            return Err(format!(
+                "{key}: Could not instantiate compute provider with type '{kind}'"
+            ));
+        }
+        if !is_registered(endpoint) {
+            return Err(format!(
+                "{key}: cannot connect to the compute provider: Nexus endpoint '{endpoint}' is not registered"
+            ));
+        }
+        if group
+            .scaler
+            .as_ref()
+            .is_some_and(|scaler| scaler.scaler_type == RATE_BASED_SCALER)
+        {
+            return Err(format!(
+                "{key}: Could not instantiate scaling algorithm with type 'rate-based'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Unlike the scaler fence, this digest covers even unsupported groups and
+/// unexpanded task lists. Map order is canonical, list order is significant.
+pub(crate) fn compute_config_digest(config: &ComputeConfig) -> ConfigurationFingerprint {
+    let mut bytes = b"tokeira.worker-compute.provider-check.v1\0".to_vec();
+    append_u64(&mut bytes, config.scaling_groups.len() as u64);
+    for (key, group) in &config.scaling_groups {
+        append_bytes(&mut bytes, key.as_bytes());
+        append_u64(&mut bytes, group.task_queue_types.len() as u64);
+        for ty in &group.task_queue_types {
+            bytes.push(match ty {
+                DeploymentTaskQueueType::Unspecified => 0,
+                DeploymentTaskQueueType::Workflow => 1,
+                DeploymentTaskQueueType::Activity => 2,
+                DeploymentTaskQueueType::Nexus => 3,
+            });
+        }
+        bytes.push(u8::from(group.provider.is_some()));
+        if let Some(provider) = &group.provider {
+            append_bytes(&mut bytes, provider.provider_type.as_bytes());
+            append_bytes(&mut bytes, provider.nexus_endpoint.as_bytes());
+            append_check_payload(&mut bytes, provider.details.as_ref());
+        }
+        bytes.push(u8::from(group.scaler.is_some()));
+        if let Some(scaler) = &group.scaler {
+            append_bytes(&mut bytes, scaler.scaler_type.as_bytes());
+            append_check_payload(&mut bytes, scaler.details.as_ref());
+        }
+    }
+    ConfigurationFingerprint::from_canonical_bytes(&bytes)
+}
+
+fn append_check_payload(bytes: &mut Vec<u8>, payload: Option<&Payload>) {
+    // Leave the persisted scaler fingerprint stable across upgrades.
+    append_payload(bytes, payload);
+    if let Some(payload) = payload {
+        append_u64(bytes, payload.external_payloads.len() as u64);
+        for detail in &payload.external_payloads {
+            bytes.extend_from_slice(&detail.size_bytes.to_le_bytes());
+        }
+    }
+}
+
 fn configuration_fingerprint(
     group_id: &str,
     task_types: &BTreeSet<WorkerComputeTaskType>,
@@ -743,6 +821,111 @@ mod tests {
             )]),
         };
         assert!(validate_compute_config(&config).is_err());
+    }
+
+    #[test]
+    fn provider_check_reports_first_key_then_provider_before_scaler() {
+        let mut config = ComputeConfig::default();
+        config
+            .scaling_groups
+            .insert("z".into(), group("aws-lambda", "", None, None, vec![]));
+        config.scaling_groups.insert(
+            "a".into(),
+            group("remote", "capacity", Some("rate-based"), None, vec![]),
+        );
+        assert_eq!(
+            check_compute_providers(&config, |_| false).unwrap_err(),
+            "a: cannot connect to the compute provider: Nexus endpoint 'capacity' is not registered"
+        );
+        assert_eq!(
+            check_compute_providers(&config, |_| true).unwrap_err(),
+            "a: Could not instantiate scaling algorithm with type 'rate-based'"
+        );
+        config
+            .scaling_groups
+            .get_mut("a")
+            .unwrap()
+            .scaler
+            .as_mut()
+            .unwrap()
+            .scaler_type = "no-sync".into();
+        assert_eq!(
+            check_compute_providers(&config, |_| true).unwrap_err(),
+            "z: Could not instantiate compute provider with type 'aws-lambda'"
+        );
+        config.scaling_groups.remove("z");
+        assert!(check_compute_providers(&config, |name| name == "capacity").is_ok());
+    }
+
+    #[test]
+    fn compute_digest_covers_all_fields_in_key_order() {
+        let mut entry = group(
+            "remote",
+            "capacity",
+            Some("no-sync"),
+            Some(Payload::new([1])),
+            vec![DeploymentTaskQueueType::Activity],
+        );
+        entry.provider.as_mut().unwrap().details = Some(json_payload(serde_json::json!({"a": 2})));
+        let config = ComputeConfig {
+            scaling_groups: BTreeMap::from([
+                ("b".into(), entry.clone()),
+                ("a".into(), entry.clone()),
+            ]),
+        };
+        let original = compute_config_digest(&config);
+        let reversed = ComputeConfig {
+            scaling_groups: config.scaling_groups.clone().into_iter().rev().collect(),
+        };
+        assert_eq!(compute_config_digest(&reversed), original);
+        let mut renamed = config.clone();
+        renamed.scaling_groups.remove("a");
+        renamed.scaling_groups.insert("c".into(), entry);
+        assert_ne!(compute_config_digest(&renamed), original);
+        let mutations: &[fn(&mut ComputeConfigScalingGroup)] = &[
+            |g| g.task_queue_types.clear(),
+            |g| g.provider = None,
+            |g| g.provider.as_mut().unwrap().provider_type.push('x'),
+            |g| g.provider.as_mut().unwrap().nexus_endpoint.push('x'),
+            |g| {
+                g.provider
+                    .as_mut()
+                    .unwrap()
+                    .details
+                    .as_mut()
+                    .unwrap()
+                    .data
+                    .push(3)
+            },
+            |g| {
+                g.provider
+                    .as_mut()
+                    .unwrap()
+                    .details
+                    .as_mut()
+                    .unwrap()
+                    .metadata
+                    .clear()
+            },
+            |g| g.scaler = None,
+            |g| g.scaler.as_mut().unwrap().scaler_type.push('x'),
+            |g| g.scaler.as_mut().unwrap().details = None,
+            |g| {
+                g.scaler
+                    .as_mut()
+                    .unwrap()
+                    .details
+                    .as_mut()
+                    .unwrap()
+                    .external_payloads
+                    .push(ExternalPayloadDetail { size_bytes: 3 })
+            },
+        ];
+        for mutate in mutations {
+            let mut changed = config.clone();
+            mutate(changed.scaling_groups.get_mut("b").unwrap());
+            assert_ne!(compute_config_digest(&changed), original);
+        }
     }
 
     #[test]

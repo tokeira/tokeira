@@ -13,7 +13,6 @@ use tokeira_kernel::{
 use tokeira_proto::{
     common::Payload,
     conversions::common::payload_from_domain,
-    enums::ResourceExhaustedScope,
     failure::{Failure, ServerFailureInfo, failure::FailureInfo},
     public::temporal::api::command::v1::{
         Command, ScheduleNexusOperationCommandAttributes as Schedule, command::Attributes,
@@ -30,7 +29,11 @@ use tonic::{Code, Status};
 use super::{WorkerReply, WorkflowService};
 use crate::{
     EdgeContext, EdgeError, EdgeResult, RequestId,
-    grpc::{errors::proto_conversion_status, translate},
+    grpc::{
+        errors::proto_conversion_status,
+        resource_exhausted::{SCOPE_HEADER, SYSTEM_SCOPE},
+        translate,
+    },
     http_api::decode_nexus_json,
     translate::{nexus::wrap_handler_failure_as_resolution, to_internal::link_to_kernel},
 };
@@ -291,8 +294,8 @@ fn service_error(error: EdgeError) -> SystemNexusFailure {
         system_resource_exhausted: status.code() == Code::ResourceExhausted
             && status
                 .metadata()
-                .get(crate::grpc::resource_exhausted::SCOPE_HEADER)
-                .is_some_and(|scope| scope == ResourceExhaustedScope::System.as_str_name()),
+                .get(SCOPE_HEADER)
+                .is_some_and(|scope| scope == SYSTEM_SCOPE),
         code: status.code(),
         message: format!("{kind}: {text}"),
     }

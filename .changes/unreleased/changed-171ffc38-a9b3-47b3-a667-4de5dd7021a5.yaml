@@ -1,0 +1,5 @@
+kind: changed
+body: Pinned starts and child overrides can write TKH3. Older nodes reject TKH3, v2 successor intents and v9 snapshots, and drop section 13 routing revisions on rewrite.
+time: 2026-12-14T21:16:17+00:00
+custom:
+    Slice: 171ffc38-a9b3-47b3-a667-4de5dd7021a5

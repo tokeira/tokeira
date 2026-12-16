@@ -74,6 +74,7 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
         attempt: 1,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
     });
     state.last_event_id = scheduled_event_id + 1;
@@ -107,6 +108,7 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
                 suggest_continue_as_new_reasons: Vec::new(),
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         },
@@ -335,7 +337,7 @@ async fn a_closing_completion_lists_its_version_in_the_closing_image() {
     for command in [complete_workflow, continue_as_new] {
         let store = InMemoryStore::default();
         let key = RunKey::new();
-        let state = started_run(&store, key).await;
+        let state = Box::pin(started_run(&store, key)).await;
         let transition = complete_with(
             &state,
             Some(version("v1")),
@@ -388,7 +390,7 @@ proptest! {
     #[test]
     fn images_carry_the_list(writes in writes(), inherited in prop::option::of(0usize..4)) {
         let pool = ["v0", "v1", "v2", "v3"].map(version);
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::runtime::Runtime::new().unwrap().block_on(Box::pin(async {
             let store = InMemoryStore::default();
             let key = RunKey::new();
             let mut start = fresh_transition(key);
@@ -420,6 +422,6 @@ proptest! {
                 prop_assert_eq!(image_list(&store, key).await, (!list.is_empty()).then_some(list));
             }
             Ok(())
-        })?;
+        }))?;
     }
 }

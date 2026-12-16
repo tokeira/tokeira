@@ -14,12 +14,12 @@ use crate::{
     outbound::close_batch,
 };
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn block_on<F: std::future::Future>(case: impl FnOnce() -> F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(future)
+        .block_on(crate::pin_case(case))
 }
 
 fn parent(count: usize, id_len: usize, mixed: bool) -> Transition {
@@ -118,7 +118,7 @@ proptest! {
         count in 1usize..55, limit in 6usize..20, id_len in 4usize..1001,
         child_result in any::<bool>(), restart_pages in any::<bool>(),
     ) {
-        block_on(async {
+        block_on(|| async {
             let budget = WriteBudget {
                 rows: limit,
                 bytes: (count * (id_len + 80) + 3_000).min(100_000),
@@ -283,7 +283,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 21: A close's outbound writes stay within budget
     #[test]
     fn close_batch_preserves_direct_successor(count in 8usize..40, bytes in 0usize..1_500) {
-        block_on(async {
+        block_on(|| async {
             let budget = WriteBudget {
                 rows: 6,
                 bytes: 100_000,
@@ -374,7 +374,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 4: Ownership changes cannot authorize stale commits
     #[test]
     fn close_batch_expansion_keeps_original_fence(count in 8usize..40, lost in any::<bool>()) {
-        block_on(async {
+        block_on(|| async {
             let store = InMemoryStore::default();
             store
                 .set_outbound_write_budget(WriteBudget {
@@ -429,7 +429,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 19: Retention cannot erase outstanding proof
     #[test]
     fn close_batch_and_expanded_children_pin_parent(count in 9usize..40, cut in 0usize..12) {
-        block_on(async {
+        block_on(|| async {
             let budget = WriteBudget {
                 rows: 6,
                 bytes: 100_000,
@@ -515,7 +515,7 @@ proptest! {
         count in 25usize..90, limit in 4usize..12,
         absent in any::<bool>(), keep_open in any::<bool>(),
     ) {
-        block_on(async {
+        block_on(|| async {
             let store = InMemoryStore::default();
             let budget = WriteBudget {
                 rows: limit,
@@ -600,6 +600,10 @@ fn committed_is_direct(rows: &[crate::IntentRow], budget: WriteBudget) -> bool {
 // Feature: outbound-dispatch-recovery, Property 21: A close's outbound writes stay within budget
 #[tokio::test]
 async fn oversized_direct_successor_does_not_refuse_close() {
+    crate::pin_case(oversized_direct_successor).await;
+}
+
+async fn oversized_direct_successor() {
     for count in [0, 2, 8] {
         let budget = WriteBudget {
             rows: 6,

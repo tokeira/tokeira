@@ -269,6 +269,15 @@ pub(crate) fn versioning_override_to_kernel(
                 build_id: build_id.clone(),
             },
         },
+        VersioningOverride::OneTime { target } => KernelVersioningOverride::OneTime {
+            target: target.clone(),
+        },
+        VersioningOverride::PinnedUnrecognised { version, behavior } => {
+            KernelVersioningOverride::PinnedUnrecognised {
+                version: version.clone(),
+                behavior: *behavior,
+            }
+        }
         VersioningOverride::AutoUpgrade => KernelVersioningOverride::AutoUpgrade,
     }
 }
@@ -391,9 +400,15 @@ fn start_versioning(
             Some(DeploymentId(deployment_series.clone())),
             Some(BuildId(build_id.clone())),
         ),
-        // v0.2 assignment rules are gated off (never populated), so a start
-        // without a pinned override is unversioned.
-        Some(VersioningOverride::AutoUpgrade) | None => (None, None),
+        // Start coordinates survive completion and are copied to successors.
+        // Only the live override may route a one-time move
+        // (service/history/workflow/workflow_task_state_machine.go:1382-1390 @ v1.32.0).
+        Some(
+            VersioningOverride::OneTime { .. }
+            | VersioningOverride::AutoUpgrade
+            | VersioningOverride::PinnedUnrecognised { .. },
+        )
+        | None => (None, None),
     }
 }
 

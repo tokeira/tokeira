@@ -65,6 +65,7 @@ async fn start_task(repo: &InMemoryStore, state: WorkflowState, backlinks: bool)
         polled_task_queue: state.task_queue.clone(),
         now: state.started_at,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
     };
     commit_command(
@@ -342,22 +343,22 @@ async fn reset_resolves_buffered_backlinks(buffered_on: bool, reset_on: bool) {
 // (service/history/workflow/mutable_state_impl.go:1136-1141, 8604-8644 @ v1.32.0).
 #[tokio::test]
 async fn reset_resolves_the_current_runs_buffered_backlinks() {
-    reset_resolves_buffered_backlinks(true, true).await;
+    Box::pin(reset_resolves_buffered_backlinks(true, true)).await;
 }
 
 #[tokio::test]
 async fn reset_leaves_no_backlinks_with_backlinks_off() {
-    reset_resolves_buffered_backlinks(false, false).await;
+    Box::pin(reset_resolves_buffered_backlinks(false, false)).await;
 }
 
 #[tokio::test]
 async fn reset_with_backlinks_off_leaves_a_buffered_backlink_buffered() {
-    reset_resolves_buffered_backlinks(true, false).await;
+    Box::pin(reset_resolves_buffered_backlinks(true, false)).await;
 }
 
 #[tokio::test]
 async fn reset_with_backlinks_on_records_no_old_buffer() {
-    reset_resolves_buffered_backlinks(false, true).await;
+    Box::pin(reset_resolves_buffered_backlinks(false, true)).await;
 }
 
 // Feature: v132-lifecycle-fidelity, Property 9: a flush resolves backlinks only while the override is on
@@ -406,12 +407,12 @@ async fn a_flush_resolves_buffered_backlinks_only_while_the_override_is_on() {
 // (service/history/workflow/mutable_state_impl.go:6156-6190 @ v1.32.0).
 #[tokio::test]
 async fn reset_run_records_copied_and_reapplied_signals() {
-    reset_run_signal_backlinks(true).await;
+    Box::pin(reset_run_signal_backlinks(true)).await;
 }
 
 #[tokio::test]
 async fn reset_run_records_no_signals_with_backlinks_off() {
-    reset_run_signal_backlinks(false).await;
+    Box::pin(reset_run_signal_backlinks(false)).await;
 }
 
 proptest! {
@@ -1082,6 +1083,6 @@ proptest! {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(reset_linkage_and_chain_reapply(signals, base, deleted))?;
+            .block_on(Box::pin(reset_linkage_and_chain_reapply(signals, base, deleted)))?;
     }
 }

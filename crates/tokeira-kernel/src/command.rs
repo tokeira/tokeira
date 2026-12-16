@@ -15,8 +15,8 @@ use crate::{
     event::{ActivityResolution, EventGroupMarker, HistoryEventKind},
     state::{
         ActivityState, CompletionCallback, ContinueAsNewVersioningBehavior, Link,
-        OnConflictOptions, ParentClosePolicy, Priority, UserMetadata, VersioningBehavior,
-        VersioningOverride, WorkerDeploymentVersionRef, WorkflowVersioningInfo,
+        OnConflictOptions, ParentClosePolicy, Priority, UserMetadata, VersionTarget,
+        VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef, WorkflowVersioningInfo,
     },
 };
 
@@ -238,11 +238,9 @@ pub enum FieldChange<T> {
 
 /// Versioning-override mutation carried into the serialized run transition.
 ///
-/// Unlike a generic optional-field patch, the v0.32 pinned form may omit its
-/// version. Temporal resolves that form while holding the workflow lease
-/// (`service/history/api/updateworkflowoptions/api.go @ v1.31.0`). Tokeira
-/// carries the unresolved intent to the pure kernel so resolution observes
-/// authoritative lane order without adding I/O to the state machine.
+/// A pin can omit its version. The runtime checks membership on each
+/// attempt and supplies a concrete change to the kernel
+/// (service/history/api/updateworkflowoptions/api.go:55-94 @ v1.32.0).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum VersioningOverrideChange {
     /// Keep the current override.
@@ -697,7 +695,7 @@ pub struct StartRequest {
     ///
     /// Registry and task-queue membership reads happen before this request is
     /// constructed; the kernel only records and applies the concrete result.
-    #[serde(default)]
+    #[serde(default, with = "crate::state::versioning_with_revisions")]
     pub inherited_versioning_info: Option<WorkflowVersioningInfo>,
 }
 
@@ -1348,17 +1346,23 @@ pub struct ContinueAsNewAdvicePolicy {
     /// `TOO_MANY_UPDATES` when in-flight plus completed updates reach this
     /// value; `0` disables the reason (`registry.go:497-500 @ v1.31.0`).
     pub total_updates_suggest_threshold: u32,
+    /// Namespace notification setting for starts that bypass matching.
+    /// Inline, eager and synthetic reset starts still evaluate the target
+    /// flag (service/history/workflow/workflow_task_state_machine.go:883-887 @ v1.32.0).
+    pub target_version_changed_enabled: bool,
 }
 
 impl ContinueAsNewAdvicePolicy {
     /// The v1.31.0 defaults: 4 MiB, 4096 events, and ceil(2000 × 0.9) = 1800
     /// updates (`common/dynamicconfig/constants.go:370-375, 412-417, 2299-2308
-    /// @ v1.31.0`). The runtime pins these as the policy it hands to every
-    /// start; the kernel itself never consults them.
+    /// @ v1.31.0`). The kernel also reads the notification setting when a
+    /// task starts without matching. It defaults to enabled
+    /// (`common/dynamicconfig/constants.go:1020-1024 @ v1.32.0`).
     pub const V1_31_0: Self = Self {
         history_size_threshold_bytes: 4 * 1024 * 1024,
         history_count_threshold: 4 * 1024,
         total_updates_suggest_threshold: 1800,
+        target_version_changed_enabled: true,
     };
 }
 
@@ -1378,7 +1382,7 @@ pub struct StartWorkflowTaskRequest {
     /// Thresholds in force at this start.
     pub advice_policy: ContinueAsNewAdvicePolicy,
     /// If set, the worker's deployment version differs from the run's effective version.
-    pub deployment_transition: Option<WorkerDeploymentVersionRef>,
+    pub deployment_transition: Option<VersionTarget>,
     /// Routing revision attached to the deployment transition decision.
     pub deployment_transition_revision_number: Option<i64>,
     /// Queue from which the runtime delivered this task.
@@ -1392,6 +1396,10 @@ pub struct StartWorkflowTaskRequest {
     /// Runtime resolves the conformance policy before kernel invocation.
     #[serde(default)]
     pub target_version_changed_enabled: bool,
+    /// Revision selected with the routing target, even on pinned dispatch.
+    /// Starts that bypass matching pass -1.
+    #[serde(default)]
+    pub target_revision_number: i64,
     /// Current/Ramping routing target offered to the workflow. `None` means
     /// the resolved unversioned target.
     #[serde(default)]
@@ -1410,6 +1418,11 @@ pub struct ResetStickyRequest {
 /// (`StickyExecutionAttributes` @ v1.31.0; sticky raise S1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StickySpec {
+    /// The completion's version came only from the deprecated deployment field.
+    /// History uses that fallback, but the sticky gate sees an unversioned worker
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:222,357 @ v1.32.0).
+    #[serde(default)]
+    pub legacy_deployment: bool,
     /// The sticky task queue the completing worker polls; the next WFT is
     /// dispatched onto this queue while the affinity holds.
     pub queue: TaskQueueName,
@@ -1430,8 +1443,8 @@ pub struct StickySpec {
 /// (`service/history/api/recordactivitytaskstarted/api.go:75 @ v1.31.0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StartDeploymentTransitionRequest {
-    /// Target Worker Deployment Version chosen by runtime routing.
-    pub target: WorkerDeploymentVersionRef,
+    /// The poller's target, including a move to unversioned workers.
+    pub target: VersionTarget,
     /// Routing revision that justified this transition.
     ///
     /// This is the activity dispatch revision, not a freshly-loaded registry
@@ -2508,7 +2521,7 @@ pub enum WorkflowCommand {
         initial_versioning_behavior: ContinueAsNewVersioningBehavior,
         /// Concrete successor decision prepared by runtime before completion.
         /// The kernel commits it with the predecessor close event.
-        #[serde(default)]
+        #[serde(default, with = "crate::state::versioning_with_revisions")]
         successor_versioning_info: Option<WorkflowVersioningInfo>,
     },
     /// Cancel the workflow (cooperative cancellation
@@ -2555,6 +2568,11 @@ pub enum WorkflowCommand {
         /// Raw child-level Priority override.
         #[serde(default)]
         priority: Option<Priority>,
+        /// Keep a shape error with its child so namespace, search attribute
+        /// and other child validation can take precedence. Only a valid
+        /// override reaches history and suppresses parent version inheritance.
+        #[serde(default)]
+        versioning_override: Option<Result<VersioningOverride, String>>,
     },
     /// Send a signal to an external workflow.
     SignalExternalWorkflowExecution {
@@ -2627,7 +2645,8 @@ pub enum WorkflowCommand {
     /// the compatibility edge; this sentinel lets the pure kernel author the
     /// durable v1.31.0 failure event atomically with WFT rescheduling.
     InvalidSearchAttributes { message: String },
-    /// Preserve proto-only duration errors until the kernel can atomically fail
+    /// Preserve wire validation errors (durations and child override shape)
+    /// that the typed command cannot represent until the kernel can atomically fail
     /// and reschedule the workflow task. Continue-as-new context is resolved
     /// against the authoritative run, because omitted names inherit its values.
     /// An activity schedule carries its task queue too, because `1.32.0` checks

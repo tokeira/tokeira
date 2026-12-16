@@ -209,11 +209,11 @@ proptest! {
         case.choices = choices;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all().start_paused(true).build().unwrap();
-        let (first, second) = runtime.block_on(async {
+        let (first, second) = runtime.block_on(Box::pin(async {
             let first = replay_host(&case, false).await;
             let second = replay_host(&case, true).await;
             (first, second)
-        });
+        }));
         let expected_runs = match example {
             3 => 2,
             7 => 0,

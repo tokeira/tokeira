@@ -162,14 +162,11 @@ test task. Corpus checkpoints run the named suites on
     - DONE. The event envelope holds ordered markers and optional metadata.
       Completions carry annotations by command index.
   - [x] 3.2 History-batch envelope version, written only when needed
-    - Follow the umbrella's § Stored history across the delta specs. If
-      `v132-worker-deployments` has not yet introduced the shared new version, introduce
-      it here: a new magic, a frozen decoder for today's layout (`"TKH2"` and `"TKHB"`)
-      that sets empty markers and no metadata, and frozen-bytes fixtures. If it has, add
-      these two fields to that same version. Write the new version only for a batch
-      with a marker or command metadata, in `encode_history_events` and in
-      `reset_history_batches`' size arithmetic; update the module docs' frozen-layout
-      statement; fix the raw `Vec<HistoryEvent>` fixtures at `codec.rs:307`.
+    - Follow the umbrella's § Stored history across the delta specs.
+      TKH3 carries markers and command metadata alongside child overrides,
+      routing revisions and Nexus cancellation failures. TKHB and TKH2
+      supply empty markers and no metadata. Use the same layout selection
+      in `encode_history_events` and `reset_history_batches`.
     - Release note: the runs a rollback can no longer read (design § Data Models).
     - _Requirements: 9.6_
     - DONE. TKH3 holds batches that need either field. The TKH2 and TKHB

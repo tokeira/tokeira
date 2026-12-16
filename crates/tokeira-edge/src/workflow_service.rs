@@ -54,10 +54,11 @@ use tokeira_runtime::{
     TaskQueueConfigKind, TaskQueueConfigStore, TaskQueueConfigStoreError, TaskQueueVersioningView,
     UpdateActivitiesOptionsRequest, UpdateComputeConfig, UpdateLifecycleError,
     UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
-    ValidateComputeConfig, VersionMetadataView, VersionView, WorkerRegistrationKey, WorkerRegistry,
-    WorkerVersionMetadata, WorkflowActivation, WorkflowDeletion, WorkflowDeletionNotFound,
-    WorkflowExecution, WorkflowExecutionStatus, decide_overlap, schedule_backfill_times,
-    schedule_workflow_id, scheduled_workflow_search_attributes,
+    ValidateComputeConfig, VersionMetadataView, VersionReactivation, VersionView,
+    WorkerRegistrationKey, WorkerRegistry, WorkerVersionMetadata, WorkflowActivation,
+    WorkflowDeletion, WorkflowDeletionNotFound, WorkflowExecution, WorkflowExecutionStatus,
+    decide_overlap, schedule_backfill_times, schedule_workflow_id,
+    scheduled_workflow_search_attributes,
 };
 use tokeira_storage::{
     AttributedHistoryEvent, ConflictToken, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
@@ -751,6 +752,26 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         req: WorkflowTaskCompletedRequest,
     ) -> Result<WorkflowMutationOutcome>;
 
+    /// Check the worker before resolving a command's external inputs. Test
+    /// doubles without versioned workflows have no version checks to apply.
+    async fn preflight_workflow_task_completion(
+        &self,
+        _req: &WorkflowTaskCompletedRequest,
+        _deployment: tokeira_runtime::CompletionDeployment,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Carry the original wire form into runtime validation. Test doubles
+    /// that do not implement versioning can consume the translated task.
+    async fn complete_workflow_task_with_deployment(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        _deployment: tokeira_runtime::CompletionDeployment,
+    ) -> Result<WorkflowMutationOutcome> {
+        self.complete_workflow_task(req).await
+    }
+
     /// Check the page against the started task without consuming it. A
     /// runtime without this check must never submit a partial completion.
     async fn reject_paginated_workflow_task(
@@ -1093,17 +1114,25 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         Err(anyhow!("delete_workflow is not implemented"))
     }
 
-    /// Apply an `UpdateWorkflowExecutionOptions` change (currently the
-    /// `versioning_override`) to a running execution. Defaults to unimplemented so test
-    /// doubles need no change; the runtime adapter overrides it.
+    /// Apply the selected fields. An eligible request permits the runtime
+    /// to reactivate the merged target only after a durable change.
     async fn update_workflow_execution_options(
         &self,
         run_key: RunKey,
         versioning_override: tokeira_kernel::VersioningOverrideChange,
         priority: FieldChange<tokeira_kernel::Priority>,
         request: RequestContext,
+        implied_pin: Option<tokeira_runtime::ImpliedPin>,
+        reactivation: VersionReactivation,
     ) -> Result<WorkflowMutationOutcome> {
-        let _ = (run_key, versioning_override, priority, request);
+        let _ = (
+            run_key,
+            versioning_override,
+            priority,
+            request,
+            implied_pin,
+            reactivation,
+        );
         Err(anyhow!(
             "update_workflow_execution_options is not implemented"
         ))
@@ -1326,9 +1355,13 @@ pub trait WorkerDeploymentRuntimeApi: Send + Sync + 'static {
         req: SetManager,
     ) -> EdgeResult<DeploymentMutationOutcome<SetManagerOutcome>>;
 
-    /// Lazily register the deployment/version implied by a versioned worker poll.
-    /// A no-op for unversioned polls. Idempotent.
-    async fn register_polled_deployment(&self, req: RegisterPolledDeployment) -> EdgeResult<()>;
+    /// Register a versioned worker poll idempotently. Unversioned polls and
+    /// known members skip the lock. A waiter uses the poll's matching deadline.
+    async fn register_polled_deployment(
+        &self,
+        req: RegisterPolledDeployment,
+        poll_deadline: tokio::time::Instant,
+    ) -> EdgeResult<()>;
 
     /// Apply a `sync-drainage-status` signal addressed to a version entity
     /// workflow onto the registry. No-op for an absent deployment/version or a
@@ -1347,31 +1380,34 @@ pub trait WorkerDeploymentRuntimeApi: Send + Sync + 'static {
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: String,
+        queue_type: DeploymentTaskQueueType,
     ) -> EdgeResult<Option<TaskQueueVersioningView>>;
 
-    /// Validate one pinned version against workflow-task-queue membership.
+    /// Refuse a missing workflow queue and carry the membership observation
+    /// through commit so a later read cannot change this start's decision.
     async fn validate_pinned_workflow_version(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: String,
         deployment_name: String,
         build_id: String,
-    ) -> EdgeResult<()> {
+    ) -> EdgeResult<VersionReactivation> {
         let _ = (namespace_id, task_queue, deployment_name, build_id);
         Err(EdgeError::Unimplemented(
             "pinned version membership validation is not configured".to_string(),
         ))
     }
 
-    /// Best-effort reactivation after a successful operation pins a workflow.
-    async fn reactivate_pinned_version(
+    /// Schedule reactivation after commit without waiting for registry I/O.
+    /// Pass the decision returned for this start's version.
+    fn reactivate_pinned_version(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         deployment_name: String,
         build_id: String,
-    ) -> EdgeResult<()> {
-        let _ = (namespace_id, deployment_name, build_id);
-        Ok(())
+        reactivation: VersionReactivation,
+    ) {
+        let _ = (namespace_id, deployment_name, build_id, reactivation);
     }
 }
 
@@ -2218,55 +2254,75 @@ impl WorkflowService {
         })
     }
 
-    /// Check that a pinned override's version is present in the task queue,
-    /// and return the version to reactivate once the operation has pinned a
-    /// workflow to it. `membership` is false for the deprecated deployment
-    /// form of a pin, which v1.31.0 does not check
-    /// (`common/worker_versioning/worker_versioning.go:685-706 @ v1.31.0`).
+    /// Membership also covers unknown pin behaviors. Only routing targets
+    /// can trigger reactivation (common/worker_versioning/worker_versioning.go:654-689,821-839 @ v1.32.0).
     async fn validate_pinned_override(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: &str,
         override_: Option<&tokeira_kernel::VersioningOverride>,
         membership: bool,
-    ) -> EdgeResult<Option<(String, String)>> {
-        let Some(tokeira_kernel::VersioningOverride::Pinned { version }) = override_ else {
-            return Ok(None);
+    ) -> EdgeResult<Option<PinnedReactivation>> {
+        let reactivation = if membership
+            && let Some(version) =
+                override_.and_then(tokeira_kernel::VersioningOverride::membership_version)
+        {
+            self.validate_version_membership(namespace_id, task_queue, version)
+                .await?
+        } else {
+            VersionReactivation::Unchecked
         };
-        if membership && let Some(worker_deployments) = self.worker_deployments.as_ref() {
-            worker_deployments
+        if reactivation == VersionReactivation::Skip {
+            return Ok(None);
+        }
+        Ok(override_
+            .and_then(tokeira_kernel::VersioningOverride::target)
+            .map(|version| PinnedReactivation {
+                version: version.clone(),
+                reactivation,
+            }))
+    }
+
+    async fn validate_version_membership(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        task_queue: &str,
+        version: &tokeira_kernel::WorkerDeploymentVersionRef,
+    ) -> EdgeResult<VersionReactivation> {
+        if let Some(worker_deployments) = self.worker_deployments.as_ref() {
+            return worker_deployments
                 .validate_pinned_workflow_version(
                     namespace_id,
-                    task_queue.to_string(),
+                    task_queue.to_owned(),
                     version.deployment_name.clone(),
                     version.build_id.clone(),
                 )
-                .await?;
+                .await;
         }
-        Ok(Some((
-            version.deployment_name.clone(),
-            version.build_id.clone(),
-        )))
+        // Without a deployment adapter this service dispatches unversioned.
+        // A direct request can skip membership and reactivation. Child recovery
+        // must retry an empty registry slot because lanes can recover before
+        // the engine installs the registry and starts serving requests.
+        Ok(VersionReactivation::Skip)
     }
 
-    async fn reactivate_pinned_override(
+    fn reactivate_pinned_override(
         &self,
         namespace_id: tokeira_types::NamespaceId,
-        pinned: Option<(String, String)>,
+        pinned: Option<PinnedReactivation>,
     ) {
-        let (Some(worker_deployments), Some((deployment_name, build_id))) =
-            (self.worker_deployments.as_ref(), pinned)
+        let (Some(worker_deployments), Some(pinned)) = (self.worker_deployments.as_ref(), pinned)
         else {
             return;
         };
-        // v1.31.0 deliberately makes reactivation fire-and-forget: the workflow
-        // operation has already committed and a control-plane signal failure must
-        // not turn that success into an API error (`worker_versioning_util.go @
-        // v1.31.0`). Tokeira awaits its direct registry equivalent for ordering but
-        // preserves the same error isolation.
-        let _ = worker_deployments
-            .reactivate_pinned_version(namespace_id, deployment_name, build_id)
-            .await;
+        // The run is committed. Registry failure cannot change the reply
+        // (service/history/api/worker_versioning_util.go:56-61 @ v1.32.0).
+        worker_deployments.reactivate_pinned_version(
+            namespace_id,
+            pinned.version.deployment_name,
+            pinned.version.build_id,
+            pinned.reactivation,
+        );
     }
 
     pub fn worker_registry(&self) -> WorkerRegistry {
@@ -3130,16 +3186,20 @@ impl WorkflowService {
                 if let (Some(worker_deployments), Some(version)) =
                     (self.worker_deployments.as_ref(), req.deployment.as_ref())
                 {
-                    worker_deployments
-                        .register_polled_deployment(RegisterPolledDeployment {
+                    register_poll_with_deadline(
+                        worker_deployments.as_ref(),
+                        poll_deadline,
+                        req.caller_deadline,
+                        RegisterPolledDeployment {
                             namespace_id,
                             deployment_name: DeploymentName(version.deployment_name.clone()),
                             build_id: tokeira_storage::BuildId(version.build_id.clone()),
                             task_queue: req.task_queue.clone(),
                             task_queue_type: DeploymentTaskQueueType::Nexus,
                             identity: req.worker_identity.clone(),
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                 }
                 let (_, task_queue) =
                     crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
@@ -4280,7 +4340,7 @@ impl WorkflowService {
         changes: Vec<(tokeira_kernel::VersioningOverrideChange, bool)>,
     ) -> EdgeResult<(
         Vec<tokeira_kernel::VersioningOverrideChange>,
-        Vec<(String, String)>,
+        Vec<PinnedReactivation>,
     )> {
         let mut resolved_post_reset = Vec::new();
         let mut pinned_versions = Vec::new();
@@ -4394,8 +4454,7 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?;
         for pinned in pinned_versions {
-            self.reactivate_pinned_override(base_state.namespace_id, Some(pinned))
-                .await;
+            self.reactivate_pinned_override(base_state.namespace_id, Some(pinned));
         }
         self.notify_history_run_key(result.successor_run_key, 0)
             .await;
@@ -4471,12 +4530,10 @@ impl WorkflowService {
         priority: tokeira_runtime::BatchPriorityChange,
         faults: &tokeira_runtime::BatchOptionsFaults,
     ) -> EdgeResult<()> {
-        // The options update's order for one workflow: the frontend's request
-        // faults before any lookup; then, once the workflow is found open,
-        // the override's fault and then the merge's
-        // (service/frontend/workflow_handler.go:7070-7104;
-        // service/history/api/updateworkflowoptions/api.go:35-90, 189-203
-        // @ v1.32.0). A fault never commits anything.
+        // Each batch item receives the direct RPC's request checks before
+        // lookup and run-dependent checks before the merge
+        // (service/worker/batcher/activities.go:780-791 and
+        // service/history/api/updateworkflowoptions/api.go:55-94 @ v1.32.0).
         if let Some(fault) = faults.request.clone() {
             return Err(EdgeError::BadRequest(fault));
         }
@@ -4512,23 +4569,14 @@ impl WorkflowService {
         if let Some(fault) = faults.versioning_override.clone() {
             return Err(EdgeError::BadRequest(fault));
         }
-        if let Some(fault) = faults.merge.clone() {
-            return Err(EdgeError::BadRequest(fault));
-        }
+        let reactivation = if let Some(version) = &faults.membership {
+            self.validate_version_membership(state.namespace_id, &state.task_queue.0, version)
+                .await?
+        } else {
+            VersionReactivation::Unchecked
+        };
+        let implied_pin = options_pin_check(faults.implied_pinned, faults.merge.as_deref())?;
         let priority = resolve_batch_priority_change(state.priority.as_ref(), priority);
-        let pinned = self
-            .validate_pinned_override(
-                state.namespace_id,
-                &state.task_queue.0,
-                match &versioning_override {
-                    tokeira_kernel::VersioningOverrideChange::Set(override_) => Some(override_),
-                    tokeira_kernel::VersioningOverrideChange::Clear
-                    | tokeira_kernel::VersioningOverrideChange::Unchanged
-                    | tokeira_kernel::VersioningOverrideChange::SetImpliedPinned => None,
-                },
-                true,
-            )
-            .await?;
         let outcome = self
             .runtime
             .update_workflow_execution_options(
@@ -4536,21 +4584,11 @@ impl WorkflowService {
                 versioning_override,
                 priority,
                 batch_request_context(ctx),
+                implied_pin,
+                reactivation,
             )
             .await
             .map_err(EdgeError::from)?;
-        let post_state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
-            LoadedRun::Existing(post_state) => post_state,
-            LoadedRun::Absent => state.clone(),
-        };
-        let changed = state.versioning_override() != post_state.versioning_override();
-        let pinned = if changed {
-            pinned.or_else(|| pinned_override_ref(post_state.versioning_override()))
-        } else {
-            None
-        };
-        self.reactivate_pinned_override(state.namespace_id, pinned)
-            .await;
         self.notify_history_run_key(run_key, outcome.last_event_id)
             .await;
         Ok(())
@@ -5399,8 +5437,7 @@ impl WorkflowService {
                 // (service/history/api/startworkflow/api.go:212-217, 224
                 // @ v1.31.0).
                 if matches!(&outcome, StartWorkflowResult::Started { .. }) {
-                    self.reactivate_pinned_override(internal.namespace_id, pinned)
-                        .await;
+                    self.reactivate_pinned_override(internal.namespace_id, pinned);
                 }
                 match outcome {
                     StartWorkflowResult::Started {
@@ -5807,26 +5844,27 @@ impl WorkflowService {
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
                 );
-                // A versioned poll is admitted only after its deployment/version/task
-                // queue registration commits. v1.31.0 returns the registration limit
-                // failure to the poller (`physical_task_queue_manager.go:768-786`), so
-                // treating this as best-effort would silently violate the public limit.
-                // Unversioned polls carry no deployment/build id and skip registration.
+                // Registration must finish before matching can hand out a task.
+                // service/matching/physical_task_queue_manager.go:499-510 @ v1.32.0
                 if let (Some(worker_deployments), Some(deployment), Some(build_id)) = (
                     self.worker_deployments.as_ref(),
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
                 ) {
-                    worker_deployments
-                        .register_polled_deployment(RegisterPolledDeployment {
+                    register_poll_with_deadline(
+                        worker_deployments.as_ref(),
+                        poll_deadline,
+                        req.caller_deadline,
+                        RegisterPolledDeployment {
                             namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
                             task_queue: req.task_queue.clone(),
                             task_queue_type: DeploymentTaskQueueType::Workflow,
                             identity: req.worker_identity.clone(),
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                 }
                 let forwarded_decorations = Arc::new(std::sync::Mutex::new(None));
                 let forwarding = crate::grpc::workflow_dispatch::ForwardedPoll {
@@ -6090,7 +6128,7 @@ impl WorkflowService {
                     provenance,
                     ..
                 } = reply;
-                req.namespace = namespace;
+                req.namespace.clone_from(&namespace);
                 let namespace_id = match context.namespace.as_ref() {
                     Some(_) => resolved_namespace_id(&context, &req.namespace)?,
                     None => match self
@@ -6109,6 +6147,12 @@ impl WorkflowService {
                 };
                 let cross_namespace_targets =
                     cross_namespace_authorization_targets(&req.namespace, &req.commands);
+                // Only fallible lookups can mask a worker refusal. Peeking
+                // at an admitted update is best effort, so a protocol message
+                // alone needs no extra run load before the lane check.
+                let resolves_command_inputs = !cross_namespace_targets.is_empty()
+                    || req.commands.iter().any(|command| matches!(command.semantic_command(),
+                        WorkflowCommand::UpsertSearchAttributesPatch(_)));
                 if !scoped_worker_allows_completion_targets(&context, &cross_namespace_targets) {
                     // A scoped Worker may schedule work onto another queue in
                     // its current namespace, but its credential never grants
@@ -6149,12 +6193,18 @@ impl WorkflowService {
                     return self.runtime.reject_paginated_workflow_task(internal, &name, deployment)
                         .await.map(|never| match never {}).map_err(EdgeError::from);
                 }
-                // Commands retain their wire namespace name through translation.
-                // Bind their keys only after admission, using the source record for
-                // same-namespace commands. Resolve every explicit target before
-                // any completion effects so a missing namespace rejects the whole
-                // batch (`service/history/api/respondworkflowtaskcompleted/
-                // workflow_task_completed_handler.go:878,1055,1163 @ v1.31.0`).
+                let query_only = task_token.logical_seq.0 == 0;
+                let deployment = req.completion_deployment;
+                let results = std::mem::take(&mut req.query_results);
+                let mut req = to_internal::workflow_task_completed_with_token(
+                    req, task_token, &context, self.clock().now(),
+                ).map_err(EdgeError::from)?;
+                // Target namespace lookups belong to command handling, after
+                // the worker checks (service/history/api/respondworkflowtaskcompleted/api.go:202-283
+                // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:985-986,1161-1162,1274-1275 @ v1.32.0).
+                if resolves_command_inputs && !query_only {
+                    self.runtime.preflight_workflow_task_completion(&req, deployment).await.map_err(EdgeError::from)?;
+                }
                 for command in &mut req.commands {
                     let (name, id) = match command {
                         WorkflowCommand::StartChildWorkflow {
@@ -6175,64 +6225,76 @@ impl WorkflowService {
                         _ => continue,
                     };
                     if let Some(name) = name.filter(|name| !name.is_empty()) {
-                        *id = if name == req.namespace {
+                        *id = if name == namespace {
                             namespace_id
                         } else {
                             self.resolve_command_target_namespace_id(name).await?
                         };
                     }
                 }
-                let query_only = task_token.logical_seq.0 == 0;
-
-                for (query_id, result) in &req.query_results {
-                    if let Some(sender) = self.pending_queries.take(&bytes, query_id).await
-                    {
-                        let _ = sender.send(match result {
-                            QueryResultDto::Answered { result } => QueryResult::Completed {
-                                result: result.clone(),
-                            },
-                            QueryResultDto::Failed {
-                                error_message,
-                                failure,
-                            } => QueryResult::Failed {
-                                message: error_message.clone(),
-                                failure: failure.clone(),
-                            },
-                            QueryResultDto::ResultTooLarge => QueryResult::ResultTooLarge,
-                        });
+                let answer_queries = async {
+                    for (query_id, result) in &results {
+                        if let Some(sender) = self.pending_queries.take(&bytes, query_id).await
+                        {
+                            let _ = sender.send(match result {
+                                QueryResultDto::Answered { result } => QueryResult::Completed {
+                                    result: result.clone(),
+                                },
+                                QueryResultDto::Failed {
+                                    error_message,
+                                    failure,
+                                } => QueryResult::Failed {
+                                    message: error_message.clone(),
+                                    failure: failure.clone(),
+                                },
+                                QueryResultDto::ResultTooLarge => QueryResult::ResultTooLarge,
+                            });
+                        }
                     }
-                }
+                };
 
                 // Search-attribute registration is namespace-scoped edge state,
                 // so validate here and turn only the offending command into a
                 // kernel sentinel. The completion must still enter the
-                // authoritative transition: v1.31.0 records WorkflowTaskFailed
-                // with BAD_SEARCH_ATTRIBUTES and schedules the replacement WFT
-                // before returning InvalidArgument
-                // (`workflow_task_completed_handler.go @ v1.31.0`).
+                // authoritative transition so BAD_SEARCH_ATTRIBUTES is
+                // recorded before returning InvalidArgument
+                // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
                 for command_index in 0..req.commands.len() {
-                    let keys = match &req.commands[command_index] {
-                        tokeira_kernel::WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
-                            patch.0.keys().cloned().collect::<Vec<_>>()
+                    let (namespace_id, namespace, keys) = match &req.commands[command_index] {
+                        WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
+                            // Upserts check the key count before registration
+                            // (common/searchattribute/validator.go:79-96 @ v1.32.0).
+                            let limit = crate::grpc::payload_limits::search_attributes_number_of_keys_limit();
+                            let count = patch.0.len();
+                            if count > limit {
+                                req.commands[command_index] = WorkflowCommand::InvalidSearchAttributes {
+                                    message: format!("number of search attributes {count} exceeds limit {limit}"),
+                                };
+                                break;
+                            }
+                            (namespace_id, namespace.as_str(), patch.0.keys().cloned().collect())
+                        }
+                        WorkflowCommand::StartChildWorkflow {
+                            namespace_id: target, namespace: name, search_attributes, ..
+                        } => {
+                            // Resolve the child's original keys before validation,
+                            // including keys with nil values filtered from history.
+                            // Wire sizes retain those names. Internal callers can
+                            // omit the sizes (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1206
+                            // and service/history/historybuilder/event_factory.go:873 @ v1.32.0).
+                            let keys = match req.command_sizes.get(command_index)
+                                .and_then(|sizes| sizes.search_attributes.as_ref())
+                            {
+                                Some(sizes) => crate::search_attribute_admission::mappable_keys(sizes.value_sizes.keys()),
+                                None => crate::search_attribute_admission::mappable_keys(search_attributes.0.keys()),
+                            };
+                            if keys.is_empty() {
+                                continue;
+                            }
+                            (*target, name.as_deref().unwrap_or(&namespace), keys)
                         }
                         _ => continue,
                     };
-                    // The key count comes before the registered-key check, as
-                    // in v1.31.0's `Validate` (`common/searchattribute/
-                    // validator.go:60-75 @ v1.31.0`;
-                    // `workflow-task-command-limits` criterion 2.5).
-                    let keys_limit =
-                        crate::grpc::payload_limits::search_attributes_number_of_keys_limit();
-                    if keys.len() > keys_limit {
-                        req.commands[command_index] =
-                            tokeira_kernel::WorkflowCommand::InvalidSearchAttributes {
-                                message: format!(
-                                    "number of search attributes {} exceeds limit {keys_limit}",
-                                    keys.len()
-                                ),
-                            };
-                        break;
-                    }
                     if let tokeira_projection::SearchAttributeLookup::Unknown(unknown) = self
                         .visibility
                         .search_attribute_types(namespace_id, &keys)
@@ -6243,7 +6305,7 @@ impl WorkflowService {
                             tokeira_kernel::WorkflowCommand::InvalidSearchAttributes {
                                 message: format!(
                                     "Namespace {} has no mapping defined for search attribute {unknown}",
-                                    req.namespace
+                                    namespace
                                 ),
                             };
                         break;
@@ -6274,7 +6336,7 @@ impl WorkflowService {
                     } = cmd
                         && let Ok(Some(admitted)) = self
                             .runtime
-                            .peek_update_info(task_token.run_key, update_id.clone())
+                            .peek_update_info(req.token.run_key, update_id.clone())
                             .await
                     {
                         // The request this node admitted is the one the
@@ -6287,6 +6349,7 @@ impl WorkflowService {
                 }
 
                 if query_only && req.commands.is_empty() {
+                    answer_queries.await;
                     self.delete_consumed_task_provenance(
                         provenance,
                         Action::RespondWorkflowTaskCompleted,
@@ -6337,16 +6400,22 @@ impl WorkflowService {
                     )
                 };
 
-                let internal = to_internal::workflow_task_completed_with_token(
-                    req, task_token, &context, self.clock().now(),
-                )
-                    .map_err(EdgeError::from)?;
-                let run_key = internal.token.run_key;
-                let mut outcome = self
+                let run_key = req.token.run_key;
+                let outcome = self
                     .runtime
-                    .complete_workflow_task(internal)
-                    .await
-                    .map_err(EdgeError::from)?;
+                    .complete_workflow_task_with_deployment(req, deployment)
+                    .await;
+                // A persisted task failure still carries query answers. A
+                // version refusal or a dropped transient failure bypasses them
+                // (service/history/api/respondworkflowtaskcompleted/api.go:221-272,510-513,768-780 @ v1.32.0).
+                if outcome.as_ref().err().is_none_or(|error| {
+                    error.is::<tokeira_runtime::WorkflowTaskHeartbeatTimedOut>()
+                        || error.downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>().is_some_and(|e| e.task_failed)
+                        || error.downcast_ref::<tokeira_runtime::UpdateMessageNotFound>().is_some_and(|e| e.task_failed)
+                }) {
+                    answer_queries.await;
+                }
+                let mut outcome = outcome.map_err(EdgeError::from)?;
                 self.delete_consumed_task_provenance(
                     provenance,
                     Action::RespondWorkflowTaskCompleted,
@@ -7202,19 +7271,41 @@ impl WorkflowService {
                     )
                     .await?;
 
+                // The placement router distinguishes workflow and activity homes.
+                // Keep the wire type for matching, where Nexus has separate data.
+                // service/matching/task_queue_partition_manager.go:1256-1262 @ v1.32.0
+                let task_kind = match req.task_queue_type {
+                    DeploymentTaskQueueType::Activity => TaskKind::Activity,
+                    _ => TaskKind::Workflow,
+                };
                 ensure_local(
                     self.router
-                        .route_task_queue(context.namespace_id()?, &req.task_queue, req.task_kind)
+                        .route_task_queue(context.namespace_id()?, &req.task_queue, task_kind)
                         .await?,
                 )?;
 
                 let queue = queue_key_for_poll(
                     context.namespace_id()?,
                     &req.task_queue,
-                    req.task_kind,
+                    task_kind,
                     None,
                     None,
                 );
+                // Enhanced describe initializes the workflow root even
+                // when no build is selected and no versioning view is sent.
+                // service/matching/matching_engine.go:1438-1450,2037-2049 @ v1.32.0
+                let versioning_view = match self.worker_deployments.as_ref() {
+                    Some(worker_deployments) => {
+                        worker_deployments
+                            .task_queue_versioning(
+                                context.namespace_id()?,
+                                req.task_queue.clone(),
+                                req.task_queue_type,
+                            )
+                            .await?
+                    }
+                    None => None,
+                };
                 if let Some(selection) = req.enhanced {
                     let versions_info = self
                         .enhanced_task_queue_info(&queue, selection, req.report_stats)
@@ -7236,9 +7327,10 @@ impl WorkflowService {
                     .get(&TaskQueueConfigKey {
                         namespace_id,
                         task_queue,
-                        kind: match req.task_kind {
-                            TaskKind::Workflow => TaskQueueConfigKind::Workflow,
-                            TaskKind::Activity => TaskQueueConfigKind::Activity,
+                        kind: match req.task_queue_type {
+                            DeploymentTaskQueueType::Activity => TaskQueueConfigKind::Activity,
+                            DeploymentTaskQueueType::Nexus => TaskQueueConfigKind::Nexus,
+                            _ => TaskQueueConfigKind::Workflow,
                         },
                     })
                     .await
@@ -7246,16 +7338,12 @@ impl WorkflowService {
                     .map(task_queue_config_to_edge)
                     .unwrap_or_default();
 
-                let versioning_view = match self.worker_deployments.as_ref() {
-                    Some(worker_deployments) => {
-                        worker_deployments
-                            .task_queue_versioning(namespace_id, req.task_queue.clone())
-                            .await?
-                    }
-                    None => None,
-                };
                 let (stats, stats_by_priority_key) = if req.report_stats {
-                    let bands = if req.sticky {
+                    let bands = if req.task_queue_type == DeploymentTaskQueueType::Nexus {
+                        // Nexus uses synchronous handout and has no workflow backlog.
+                        // service/matching/task_queue_partition_manager.go:1118-1154 @ v1.32.0
+                        BTreeMap::new()
+                    } else if req.sticky {
                         self.runtime
                             .sticky_task_queue_backlog_stats_by_priority(&queue)
                             .await
@@ -7286,20 +7374,18 @@ impl WorkflowService {
                     (None, BTreeMap::new())
                 };
 
-                // Surface Worker Deployment versioning for this task queue (current /
-                // ramping version) the way Temporal's matching layer does from synced
-                // task-queue user data (`task_queue_partition_manager.go:976 @ v1.31.0`).
-                // Derived from the registry; absent when no deployment version has
-                // polled the queue or when the registry is not configured.
                 let versioning_info = versioning_view.map(task_queue_versioning_view_to_edge);
 
                 Ok(DescribeTaskQueueResponse {
-                    pollers: self
-                        .poller_registry
-                        .pollers(&queue, self.clock().now())
-                        .into_iter()
-                        .map(active_poller_to_edge)
-                        .collect(),
+                    pollers: if req.task_queue_type == DeploymentTaskQueueType::Nexus {
+                        Vec::new()
+                    } else {
+                        self.poller_registry
+                            .pollers(&queue, self.clock().now())
+                            .into_iter()
+                            .map(active_poller_to_edge)
+                            .collect()
+                    },
                     backlog_count_hint: req
                         .include_status
                         .then_some(stats.map_or(0, |value| value.approximate_backlog_count)),
@@ -7418,12 +7504,9 @@ impl WorkflowService {
                     }
                 };
 
-                // History's order once the workflow is found: a closed
-                // workflow; the requested override's validation, whatever
-                // the mask names, its pinned version checked against the
-                // task queue; then the merge's own fault
-                // (service/history/api/updateworkflowoptions/api.go:35-90,
-                // 189-203 @ v1.31.0).
+                // Even unselected overrides must pass validation before the
+                // merge. The lane checks implied pins against its own run image
+                // (service/history/api/updateworkflowoptions/api.go:55-94,149-156 @ v1.32.0).
                 if !state.is_open() {
                     return Err(EdgeError::NotFound(
                         "workflow execution already completed".to_string(),
@@ -7436,34 +7519,38 @@ impl WorkflowService {
                     .checked_override
                     .as_ref()
                     .map(to_internal::versioning_override_to_kernel);
-                let checked_pinned = self
-                    .validate_pinned_override(
+                // No requested override means "do not skip". A priority
+                // change can still reactivate the merged pin
+                // (common/worker_versioning/worker_versioning.go:814-829 and
+                // service/history/api/updateworkflowoptions/api.go:85-107 @ v1.32.0).
+                let reactivation = if req
+                    .checked_override
+                    .as_ref()
+                    .is_some_and(VersioningOverride::checks_membership)
+                    && let Some(version) = checked_override
+                        .as_ref()
+                        .and_then(tokeira_kernel::VersioningOverride::membership_version)
+                {
+                    self.validate_version_membership(
                         state.namespace_id,
                         &state.task_queue.0,
-                        checked_override.as_ref(),
-                        req.checked_override
-                            .as_ref()
-                            .is_some_and(VersioningOverride::checks_membership),
+                        version,
                     )
-                    .await?;
-                if let Some(fault) = req.merge_fault.clone() {
-                    return Err(EdgeError::BadRequest(fault));
-                }
+                    .await?
+                } else {
+                    VersionReactivation::Unchecked
+                };
+                let implied_pin =
+                    options_pin_check(req.implied_pinned, req.merge_fault.as_deref())?;
 
                 let versioning_override =
                     resolve_versioning_override_change(&req.versioning_override);
                 let priority = resolve_priority_change(state.priority.as_ref(), &req.priority);
-                // The version to reactivate is the one this call sets.
-                let pinned = match &versioning_override {
-                    tokeira_kernel::VersioningOverrideChange::Set(_) => checked_pinned,
-                    tokeira_kernel::VersioningOverrideChange::Clear
-                    | tokeira_kernel::VersioningOverrideChange::Unchanged
-                    | tokeira_kernel::VersioningOverrideChange::SetImpliedPinned => None,
-                };
                 if matches!(
                     versioning_override,
                     tokeira_kernel::VersioningOverrideChange::Unchanged
                 ) && matches!(priority, FieldChange::Unchanged)
+                    && implied_pin.is_none()
                 {
                     return Ok(UpdateWorkflowExecutionOptionsResponse {
                         versioning_override: state
@@ -7485,6 +7572,8 @@ impl WorkflowService {
                         versioning_override,
                         priority,
                         request,
+                        implied_pin,
+                        reactivation,
                     )
                     .await
                     .map_err(EdgeError::from)?;
@@ -7497,15 +7586,6 @@ impl WorkflowService {
                         });
                     }
                 };
-                let changed = state.versioning_override() != post_state.versioning_override();
-                let pinned = if changed {
-                    pinned.or_else(|| pinned_override_ref(post_state.versioning_override()))
-                } else {
-                    None
-                };
-                self.reactivate_pinned_override(state.namespace_id, pinned)
-                    .await;
-
                 Ok(UpdateWorkflowExecutionOptionsResponse {
                     versioning_override: post_state
                         .versioning_override()
@@ -7704,8 +7784,7 @@ impl WorkflowService {
                     .await
                     .map_err(EdgeError::from)?;
                 for pinned in pinned_versions {
-                    self.reactivate_pinned_override(base_state.namespace_id, Some(pinned))
-                        .await;
+                    self.reactivate_pinned_override(base_state.namespace_id, Some(pinned));
                 }
 
                 let last_event_id =
@@ -7769,7 +7848,7 @@ impl WorkflowService {
         &self,
         ctx: &EdgeContext,
         req: &mut SignalWithStartWorkflowExecutionRequest,
-    ) -> EdgeResult<(SignalWithStartRequest, Option<(String, String)>)> {
+    ) -> EdgeResult<(SignalWithStartRequest, Option<PinnedReactivation>)> {
         if let Some(attributes) = self
             .admit_start_search_attributes(
                 ctx.namespace_id()?,
@@ -7786,10 +7865,9 @@ impl WorkflowService {
             self.clock().now(),
             self.identities().as_ref(),
         )?;
-        // History's order: the override's pinned version against the
-        // task queue, then the signal's size
-        // (service/history/api/signalwithstartworkflow/api.go:74;
-        // signal_with_start_workflow.go:36-43, 85-94 @ v1.31.0).
+        // Membership errors take precedence over signal size errors on both paths
+        // (service/history/api/signalwithstartworkflow/api.go:72-85,
+        // service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:106-113,319-326 @ v1.32.0).
         let pinned = self
             .validate_pinned_override(
                 internal.namespace_id,
@@ -7810,17 +7888,15 @@ impl WorkflowService {
         &self,
         ctx: &EdgeContext,
         req: &SignalWithStartWorkflowExecutionRequest,
-        pinned: Option<(String, String)>,
+        pinned: Option<PinnedReactivation>,
         signal_request_id: String,
         outcome: SignalWithStartResult,
     ) -> EdgeResult<SignalWithStartWorkflowExecutionResponse> {
-        // Only a run this call started reactivates its pinned
-        // version, not a running workflow it signalled
-        // (service/history/api/signalwithstartworkflow/api.go:92-94
-        // @ v1.31.0).
+        // Only a new run uses the generation observed at admission. Signalling
+        // an existing run leaves its routing unchanged
+        // (service/history/api/signalwithstartworkflow/api.go:72-93 @ v1.32.0).
         if matches!(&outcome, SignalWithStartResult::Started { .. }) {
-            self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
-                .await;
+            self.reactivate_pinned_override(ctx.namespace_id()?, pinned);
         }
         match outcome {
             SignalWithStartResult::Started {
@@ -7995,8 +8071,6 @@ impl WorkflowService {
                     self.clock().now(),
                     self.identities().as_ref(),
                 )?;
-                let namespace_id = internal.namespace_id;
-                let pinned = pinned_override_ref(internal.versioning_override.as_ref());
 
                 // Wait-policy defaulting matches standalone update
                 // (`update_workflow_execution` above): Unspecified waits for
@@ -8056,13 +8130,6 @@ impl WorkflowService {
                     .await
                 {
                     Ok(result) => {
-                        if result.started {
-                            // As after a start on its own: only a run this
-                            // call started reactivates its pinned version
-                            // (service/history/api/startworkflow/api.go:212-217,
-                            // 224 @ v1.31.0).
-                            self.reactivate_pinned_override(namespace_id, pinned).await;
-                        }
                         let last_event_id =
                             read_last_event_id(self.repo.as_ref(), result.run_key).await?;
                         self.notify_history_run_key(result.run_key, last_event_id)
@@ -8143,26 +8210,16 @@ impl WorkflowService {
                         // typed aborts (NotFound closing-abort,
                         // ResourceExhausted WorkflowClosing) keep their codes
                         // and details (Req 4.6).
-                        Ok(MultiOperationError::UpdateFailed { started, source }) => {
-                            if started {
-                                // The start reactivates its pinned version as
-                                // soon as the run is made, whatever becomes of
-                                // the update
-                                // (service/history/api/startworkflow/api.go:212-217,
-                                // 224 @ v1.31.0).
-                                self.reactivate_pinned_override(namespace_id, pinned).await;
-                            }
-                            Ok(ExecuteMultiOperationOutcome::Failed(
-                                MultiOperationFailure::Update {
-                                    started,
-                                    error: public_start_error(map_update_lifecycle_error(
-                                        source,
-                                        &req.namespace,
-                                        &workflow_id,
-                                    )),
-                                },
-                            ))
-                        }
+                        Ok(MultiOperationError::UpdateFailed { started, source }) => Ok(
+                            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Update {
+                                started,
+                                error: public_start_error(map_update_lifecycle_error(
+                                    source,
+                                    &req.namespace,
+                                    &workflow_id,
+                                )),
+                            }),
+                        ),
                         // Anything else is a plain edge failure with no
                         // structured multi-operation detail, matching the
                         // frontend, which only wraps per-operation errors.
@@ -8387,25 +8444,25 @@ impl WorkflowService {
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
                 );
-                // Activity polls use the same authoritative admission as workflow
-                // polls. Both task types are recorded, while the configured capacity
-                // counts distinct task-queue family names (`version_workflow.go:625-642
-                // @ v1.31.0`).
                 if let (Some(worker_deployments), Some(deployment), Some(build_id)) = (
                     self.worker_deployments.as_ref(),
                     req.deployment.as_ref(),
                     req.build_id.as_ref(),
                 ) {
-                    worker_deployments
-                        .register_polled_deployment(RegisterPolledDeployment {
+                    register_poll_with_deadline(
+                        worker_deployments.as_ref(),
+                        deadline,
+                        req.caller_deadline,
+                        RegisterPolledDeployment {
                             namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
                             task_queue: req.task_queue.clone(),
                             task_queue_type: DeploymentTaskQueueType::Activity,
                             identity: req.worker_identity.clone(),
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                 }
                 let forwarding = crate::grpc::activity_dispatch::ForwardedActivityPoll {
                     headers: self.interceptors.forwarding_headers(headers),
@@ -10831,7 +10888,14 @@ fn validate_poll_task_queue(task_queue_present: bool, task_queue: &str) -> EdgeR
     Ok(())
 }
 
-fn validate_complete_modern_poll_version(
+/// Shared by all three polls and ordinary or paginated completions
+/// (service/frontend/errors.go:57 and service/frontend/workflow_handler.go:6621-6635 @ v1.32.0).
+pub(crate) const INCOMPLETE_DEPLOYMENT_OPTIONS: &str =
+    "Deployment name and build id must be set together.";
+
+/// Called after authentication so a scoped worker cannot discover queue
+/// details from a malformed request.
+pub(crate) fn validate_complete_modern_poll_version(
     scoped_versioned: bool,
     deployment_name: Option<&str>,
     build_id: Option<&str>,
@@ -10840,7 +10904,7 @@ fn validate_complete_modern_poll_version(
         && (deployment_name.is_none_or(str::is_empty) || build_id.is_none_or(str::is_empty))
     {
         return Err(EdgeError::BadRequest(
-            "deployment_options must set deployment_name and build_id in VERSIONED mode".to_owned(),
+            INCOMPLETE_DEPLOYMENT_OPTIONS.to_owned(),
         ));
     }
     Ok(())
@@ -11041,6 +11105,7 @@ async fn append_transient_suffix(
                 target_worker_deployment_version_changed: pending
                     .target_worker_deployment_version_changed,
                 target_version_changed_enabled: pending.target_version_changed_enabled,
+                target_revision_number: pending.target_revision_number,
                 target_deployment_version: pending.target_deployment_version.clone(),
             },
         });
@@ -11228,6 +11293,22 @@ pub(crate) fn batch_request_context(ctx: &BatchDispatchContext) -> RequestContex
     }
 }
 
+// Even a priority-only mask must resolve an implied version and check
+// membership before reporting a merge error (service/history/api/updateworkflowoptions/api.go:55-91 @ v1.32.0).
+fn options_pin_check(
+    behavior: Option<i32>,
+    merge_fault: Option<&str>,
+) -> EdgeResult<Option<tokeira_runtime::ImpliedPin>> {
+    match (behavior, merge_fault) {
+        (Some(behavior), fault) => Ok(Some(tokeira_runtime::ImpliedPin {
+            behavior,
+            merge_fault: fault.map(str::to_owned),
+        })),
+        (None, Some(fault)) => Err(EdgeError::BadRequest(fault.to_owned())),
+        (None, None) => Ok(None),
+    }
+}
+
 fn resolve_versioning_override_change(
     change: &VersioningOverrideChange,
 ) -> tokeira_kernel::VersioningOverrideChange {
@@ -11335,6 +11416,15 @@ fn kernel_versioning_override_to_edge(
             deployment_series: version.deployment_name.clone(),
             build_id: version.build_id.clone(),
         },
+        tokeira_kernel::VersioningOverride::OneTime { target } => VersioningOverride::OneTime {
+            target: target.clone(),
+        },
+        tokeira_kernel::VersioningOverride::PinnedUnrecognised { version, behavior } => {
+            VersioningOverride::PinnedUnrecognised {
+                version: version.clone(),
+                behavior: *behavior,
+            }
+        }
         tokeira_kernel::VersioningOverride::AutoUpgrade => VersioningOverride::AutoUpgrade,
     }
 }
@@ -11348,25 +11438,50 @@ fn update_admitted_wait_not_supported() -> EdgeError {
     }
 }
 
-fn pinned_override_ref(
-    override_: Option<&tokeira_kernel::VersioningOverride>,
-) -> Option<(String, String)> {
-    let Some(tokeira_kernel::VersioningOverride::Pinned { version }) = override_ else {
-        return None;
-    };
-    Some((version.deployment_name.clone(), version.build_id.clone()))
+struct PinnedReactivation {
+    version: tokeira_kernel::WorkerDeploymentVersionRef,
+    reactivation: VersionReactivation,
 }
 
-// Backend diagnostics can contain storage identities. The hash correlates the
-// masked error with its server log without changing the classified status
-// (`common/rpc/interceptor/mask_internal_error.go` and `common/util.go @ v1.31.0`).
+// The lock wait shares matching's jittered, buffered deadline even without
+// an RPC deadline. Temporal sleeps through that cutoff on a refusal. Tokeira
+// releases the lock when the RPC itself ends so a departed caller cannot
+// delay the next worker.
+// service/matching/matching_engine.go:3036-3050,3069 and
+// service/matching/physical_task_queue_manager.go:771-786,809-817,823-838 @ v1.32.0
+async fn register_poll_with_deadline(
+    deployments: &dyn WorkerDeploymentRuntimeApi,
+    poll_deadline: tokio::time::Instant,
+    caller_deadline: Option<tokio::time::Instant>,
+    request: RegisterPolledDeployment,
+) -> EdgeResult<()> {
+    let registration = deployments.register_polled_deployment(request, poll_deadline);
+    match caller_deadline {
+        None => registration.await,
+        Some(deadline) => tokio::time::timeout_at(deadline, registration)
+            .await
+            .map_err(|_| {
+                EdgeError::ForwardedStatus(Box::new(tonic::Status::deadline_exceeded(
+                    crate::grpc::deadline::DEADLINE_EXCEEDED_MESSAGE,
+                )))
+            })?,
+    }
+}
+
+/// Keep backend diagnostics in the server log. The caller can identify the
+/// failure by the same hash the frontend computes from the original message.
+/// common/dynamicconfig/constants.go:864-868,
+/// common/rpc/interceptor/mask_internal_error.go:21,67-87 and
+/// common/util.go:409-414 @ v1.32.0
+pub(crate) fn masked_internal_error(message: &str, operation: &str) -> EdgeError {
+    let hash = format!("{:08x}", tokeira_runtime::fingerprint32(message.as_bytes()));
+    tracing::warn!(%message, %hash, "{operation} failed");
+    EdgeError::Internal(format!("something went wrong, please retry ({hash})"))
+}
+
 fn public_start_error(error: EdgeError) -> EdgeError {
     match error {
-        EdgeError::Internal(message) => {
-            let hash = format!("{:08x}", tokeira_runtime::fingerprint32(message.as_bytes()));
-            tracing::warn!(%message, %hash, "workflow start failed");
-            EdgeError::Internal(format!("something went wrong, please retry ({hash})"))
-        }
+        EdgeError::Internal(message) => masked_internal_error(&message, "workflow start"),
         error => error,
     }
 }
@@ -12084,6 +12199,7 @@ mod tests {
             control: String::new(),
         };
         let child = WorkflowCommand::StartChildWorkflow {
+            versioning_override: None,
             child_workflow_id: WorkflowId("child".into()),
             namespace_id: target_namespace_id,
             namespace: Some("target".into()),
@@ -12636,6 +12752,111 @@ mod tests {
         Ok((service, runtime, namespace_id, workflow_id, run_id))
     }
 
+    #[tokio::test]
+    async fn batch_implied_pin_is_checked_per_workflow_before_merge() -> Result<()> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let ctx = super::BatchDispatchContext {
+            namespace_id,
+            namespace_name: "default".into(),
+            identity: "batch".into(),
+            edge_context: test_edge_context(),
+        };
+        let item = tokeira_runtime::WorkflowExecutionRef {
+            workflow_id: workflow_id.0.clone(),
+            run_id: Some(run_id.0.to_string()),
+        };
+        let apply = |merge| async {
+            let checks = tokeira_runtime::BatchOptionsFaults {
+                implied_pinned: Some(42),
+                merge,
+                ..Default::default()
+            };
+            service
+                .update_workflow_execution_options_batch_internal(
+                    &ctx,
+                    &item,
+                    tokeira_kernel::VersioningOverrideChange::SetImpliedPinned,
+                    tokeira_runtime::BatchPriorityChange::Unchanged,
+                    &checks,
+                )
+                .await
+        };
+        let partial =
+            "error applying update_options: versioning_override doesn't support partial updates";
+        let error = tonic::Status::from(apply(Some(partial.into())).await.unwrap_err());
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "must specify a specific pinned override version because workflow with id update-edge-workflow has behavior Unspecified and is not yet pinned to any version"
+        );
+        let version = tokeira_kernel::WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        };
+        runtime
+            .update_workflow_execution_options(
+                tokeira_types::ExecutionRef {
+                    namespace_id,
+                    workflow_id,
+                    run_id: Some(run_id),
+                },
+                tokeira_kernel::VersioningOverrideChange::Set(
+                    tokeira_kernel::VersioningOverride::Pinned {
+                        version: version.clone(),
+                    },
+                ),
+                FieldChange::Unchanged,
+                RequestContext::unattributed(OffsetDateTime::now_utc()),
+                None,
+                tokeira_runtime::VersionReactivation::Unchecked,
+            )
+            .await?;
+        let error = tonic::Status::from(apply(Some(partial.into())).await.unwrap_err());
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), partial);
+        apply(None).await?;
+        let key = service.resolve_batch_run_key(&ctx, &item).await?;
+        let tokeira_kernel::LoadedRun::Existing(state) = service.repo.load_run(key).await? else {
+            panic!("missing run")
+        };
+        assert_eq!(
+            state.versioning_override(),
+            Some(&tokeira_kernel::VersioningOverride::PinnedUnrecognised {
+                version,
+                behavior: 42
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_version_refusals_have_the_history_status_and_text() {
+        for (error, code, text) in [
+            (
+                tokeira_runtime::WorkflowTaskPageError::MissingDeployment,
+                tonic::Code::InvalidArgument,
+                "versioning behavior cannot be specified without deployment options being set with versioned mode",
+            ),
+            (
+                tokeira_runtime::WorkflowTaskPageError::WrongBuild {
+                    expected: "old".into(),
+                    actual: "new".into(),
+                },
+                tonic::Code::NotFound,
+                "this workflow task was dispatched to Build ID old, not new",
+            ),
+            (
+                tokeira_runtime::WorkflowTaskPageError::VersioningRequired,
+                tonic::Code::InvalidArgument,
+                "Workflow using versioning must continue to use versioning.",
+            ),
+        ] {
+            let status = tonic::Status::from(EdgeError::from(anyhow::Error::new(error)));
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), text);
+        }
+    }
+
     fn scoped_activity_origin() -> WorkerTaskOrigin {
         WorkerTaskOrigin {
             namespace_id: payments_namespace().namespace_id,
@@ -12905,6 +13126,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn version_refusal_precedes_child_namespace_and_preserves_query_until_task_failure()
+    -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let first = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .unwrap();
+        let token = crate::task_token::encode(first.token, namespace_id)?;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        service.pending_queries.insert(&token, "q".into(), tx).await;
+        let mut request = scoped_workflow_completion(
+            token,
+            vec![WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
+                child_workflow_id: WorkflowId("child".into()),
+                namespace_id,
+                namespace: Some("missing".into()),
+                workflow_type: WorkflowType("child-type".into()),
+                task_queue: TaskQueueName("queue-a".into()),
+                input: Payloads::default(),
+                header: None,
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                workflow_execution_timeout: None,
+                workflow_run_timeout: None,
+                workflow_task_timeout: Duration::seconds(10),
+                retry_policy: None,
+                cron_schedule: None,
+                parent_close_policy: ParentClosePolicy::Terminate,
+                reuse_policy: Default::default(),
+                priority: None,
+            }],
+        );
+        request.namespace = "default".into();
+        request.query_results.insert(
+            "q".into(),
+            super::QueryResultDto::Answered {
+                result: Payloads::default(),
+            },
+        );
+        request.versioning_behavior = tokeira_kernel::VersioningBehavior::Pinned;
+        let before = service.repo.load_run(first.run_key).await?;
+        let error = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request.clone())
+            .await
+            .unwrap_err();
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            tokeira_runtime::WorkflowTaskPageError::MissingDeployment.to_string()
+        );
+        assert_eq!(service.repo.load_run(first.run_key).await?, before);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        request.versioning_behavior = tokeira_kernel::VersioningBehavior::Unspecified;
+        let error = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EdgeError::NamespaceNotFound(_)),
+            "{error:?}"
+        );
+        request.commands = vec![WorkflowCommand::InvalidSearchAttributes {
+            message: "unknown key".into(),
+        }];
+        let error = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            tonic::Status::from(error).code(),
+            tonic::Code::InvalidArgument
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(tokeira_runtime::QueryResult::Completed { .. })
+        ));
+        assert!(
+            service
+                .repo
+                .read_history_to_end(first.run_key, 0)
+                .await?
+                .iter()
+                .any(|event| matches!(
+                    event.kind,
+                    tokeira_kernel::HistoryEventKind::WorkflowTaskFailed { .. }
+                ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn heartbeat_paused_completion_is_refused_without_commit() -> Result<()> {
         let (service, runtime, namespace_id, _, _) = update_test_service().await?;
         let first = runtime
@@ -13095,6 +13422,7 @@ mod tests {
             req.force_create_new_workflow_task = true;
             if step < 226 || request_sticky {
                 req.sticky = Some(tokeira_kernel::StickySpec {
+                    legacy_deployment: false,
                     queue: TaskQueueName("heartbeat-cache".into()),
                     schedule_to_start_timeout: Duration::seconds(5),
                 });
@@ -13371,6 +13699,7 @@ mod tests {
         request.return_new_workflow_task = return_new;
         request.force_create_new_workflow_task = heartbeat;
         request.sticky = Some(tokeira_kernel::StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("sticky-a".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -13612,6 +13941,7 @@ mod tests {
         request.namespace = "default".into();
         request.return_new_workflow_task = true;
         request.sticky = Some(tokeira_kernel::StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("inline-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -13837,6 +14167,7 @@ mod tests {
         request.return_new_workflow_task = true;
         request.force_create_new_workflow_task = true;
         request.versioning_behavior = tokeira_kernel::VersioningBehavior::AutoUpgrade;
+        request.completion_deployment = tokeira_runtime::CompletionDeployment::VersionedOptions;
         request.deployment_version = Some(tokeira_kernel::WorkerDeploymentVersionRef {
             deployment_name: "payments".into(),
             build_id: "build-a".into(),
@@ -14559,6 +14890,7 @@ mod tests {
         };
 
         let cross_namespace = WorkflowCommand::StartChildWorkflow {
+            versioning_override: None,
             child_workflow_id: WorkflowId("cross-namespace-child".to_owned()),
             namespace_id: ResolvedNamespace::active("other").namespace_id,
             namespace: Some("other".to_owned()),
@@ -15571,8 +15903,12 @@ mod tests {
         // The worker accepts each update without echoing its request, and the
         // accepted event carries the request the worker received.
         for (task_token, update_id, sequencing_event_id) in tokens {
-            service
-                .respond_workflow_task_completed(
+            let (token, _) =
+                crate::task_token::decode::<tokeira_types::WorkflowTaskToken>(&task_token)?;
+            let reads = tokeira_storage::read_probe::ReadProbe::start(token.run_key, &update_id);
+            tokeira_storage::read_probe::scope(
+                "accept-update",
+                service.respond_workflow_task_completed(
                     &HeaderMap::new(),
                     RespondWorkflowTaskCompletedRequest {
                         namespace: "default".to_owned(),
@@ -15588,8 +15924,19 @@ mod tests {
                             }],
                         )
                     },
-                )
-                .await?;
+                ),
+            )
+            .await?;
+            let report = reads.report();
+            assert_eq!(
+                report
+                    .counts
+                    .get(&("accept-update", "logical"))
+                    .copied()
+                    .unwrap_or_default(),
+                0,
+                "{report:?}"
+            );
         }
         for (workflow_id, update_id) in [
             (workflow_id, "plain-update"),

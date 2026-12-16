@@ -67,6 +67,7 @@ pub(super) fn historical(call: &StoreCall) -> Option<bool> {
         ("WorkerComputeRepository", "list_controllers") => Some(false),
         ("WorkerComputeRepository", "list_health") => Some(false),
         ("WorkerComputeRepository", "list_queue_samples") => Some(false),
+        ("WorkerDeploymentRepository", "count_deployments") => Some(false),
         ("WorkerDeploymentRepository", "list_all_for_namespace") => Some(false),
         ("WorkerDeploymentRepository", "list_deployments") => Some(false),
         ("WorkerDeploymentRepository", "load_deployment") => Some(false),

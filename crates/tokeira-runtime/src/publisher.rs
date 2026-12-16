@@ -399,6 +399,14 @@ where
         crate::workflow_delivery::fallback_target(Some(&registry), &state, queue).await
     }
 
+    fn deployment_registry(&self) -> Option<DeploymentRegistry> {
+        self.worker_deployment_registry.as_ref().and_then(|slot| {
+            slot.read()
+                .expect("worker deployment registry lock poisoned")
+                .clone()
+        })
+    }
+
     fn worker_deployment_routing_enabled(&self) -> bool {
         self.worker_deployment_registry
             .as_ref()
@@ -454,11 +462,7 @@ where
         queue: QueueKey,
         dispatch_revision: i64,
     ) -> Result<(QueueKey, i64)> {
-        let registry = self.worker_deployment_registry.as_ref().and_then(|slot| {
-            slot.read()
-                .expect("worker deployment registry lock poisoned")
-                .clone()
-        });
+        let registry = self.deployment_registry();
         let Some(registry) = registry else {
             return Ok((queue, dispatch_revision));
         };
@@ -589,17 +593,11 @@ where
 
         let cross_task_queue = *child_task_queue != parent.task_queue;
         let source_version = parent.effective_deployment().cloned();
-        let pinned_override_version = parent.versioning_override().and_then(|override_| {
-            let tokeira_kernel::VersioningOverride::Pinned { version } = override_ else {
-                return None;
-            };
-            Some(version.clone())
-        });
-        let registry = self.worker_deployment_registry.as_ref().and_then(|slot| {
-            slot.read()
-                .expect("worker deployment registry lock poisoned")
-                .clone()
-        });
+        let pinned_override_version = parent
+            .versioning_override()
+            .and_then(tokeira_kernel::VersioningOverride::target)
+            .cloned();
+        let registry = self.deployment_registry();
         let source_version_has_child_queue = if !cross_task_queue {
             true
         } else if let (Some(registry), Some(version)) = (registry.as_ref(), source_version.as_ref())

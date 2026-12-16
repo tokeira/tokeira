@@ -797,6 +797,7 @@ async fn restart_preserves_wft_completion_routing_metadata() -> Result<()> {
             }),
             worker_deployment_name: Some(deployment.clone()),
             sticky: Some(tokeira_kernel::StickySpec {
+                legacy_deployment: false,
                 queue: tokeira_types::TaskQueueName("sticky-worker-a".to_owned()),
                 schedule_to_start_timeout: Duration::seconds(60),
             }),

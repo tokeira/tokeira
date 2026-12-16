@@ -55,12 +55,14 @@ fn deployment() -> StoredWorkerDeployment {
         namespace_id: namespace(),
         name: DeploymentName("deployment".into()),
         create_time: OffsetDateTime::UNIX_EPOCH,
+        queue_routing: Default::default(),
         routing_config: StoredRoutingConfig::default(),
         last_modifier_identity: "worker".into(),
         manager_identity: None,
         routing_config_update_state: RoutingConfigUpdateState::default(),
         versions: BTreeMap::new(),
         conflict_token: ConflictToken::default(),
+        public_conflict_token: None,
         create_request_ids: BTreeSet::from(["create".into()]),
     }
 }

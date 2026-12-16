@@ -954,6 +954,7 @@ async fn child_release_fixture_complete(
             polled_task_queue: start.task_queue.clone(),
             now: OffsetDateTime::now_utc(),
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         }),
     )
@@ -1068,6 +1069,7 @@ async fn child_fan_out_live_starts_every_child() -> Result<()> {
         let commands = children
             .iter()
             .map(|id| WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
                 child_workflow_id: id.clone(),
                 namespace_id: parent.namespace_id,
                 namespace: None,
@@ -1451,6 +1453,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
             repo.as_ref(),
             &parent,
             vec![WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
                 child_workflow_id: child.workflow_id.clone(),
                 namespace_id: child.namespace_id,
                 namespace: None,

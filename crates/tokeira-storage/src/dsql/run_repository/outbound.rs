@@ -334,7 +334,7 @@ pub(super) async fn insert_intent(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     row: &IntentRow,
 ) -> Result<()> {
-    let bytes = postcard::to_allocvec(&(1_u32, &row.payload))?;
+    let bytes = crate::outbound::intent_codec::encode(&row.payload)?;
     let parts = value_parts::split(&bytes);
     // No upsert: a conflicting immutable key means the caller failed its source
     // sequence check. Replacing its payload would hide a correctness violation.
@@ -642,22 +642,7 @@ pub(super) async fn load_intent(
         (count > 1).then_some(count),
         parts,
     )?;
-    let ((version, payload), trailing) = postcard::take_from_bytes::<(u32, IntentPayload)>(&bytes)?;
-    anyhow::ensure!(
-        version == 1 && trailing.is_empty(),
-        "unsupported or malformed outbound intent payload"
-    );
-    let expected_kind = match &payload {
-        IntentPayload::ParentClose { .. } => IntentKind::ParentClose,
-        IntentPayload::ChildResult { .. } => IntentKind::ChildResult,
-        IntentPayload::Successor { .. } => IntentKind::Successor,
-        IntentPayload::ChildRelease { .. } => IntentKind::ChildRelease,
-        IntentPayload::CloseBatch { .. } => IntentKind::CloseBatch,
-    };
-    anyhow::ensure!(
-        key == descriptor.key && key.kind == expected_kind,
-        "outbound intent payload/key mismatch"
-    );
+    let payload = decode_intent_payload(key, descriptor.key, &bytes)?;
     Ok(Some(IntentRow {
         key,
         source_home: descriptor.source_home,
@@ -672,6 +657,26 @@ pub(super) async fn load_intent(
         },
         payload,
     }))
+}
+
+fn decode_intent_payload(
+    key: IntentKey,
+    stored_key: IntentKey,
+    bytes: &[u8],
+) -> Result<IntentPayload> {
+    let payload = crate::outbound::intent_codec::decode(bytes)?;
+    let expected_kind = match &payload {
+        IntentPayload::ParentClose { .. } => IntentKind::ParentClose,
+        IntentPayload::ChildResult { .. } => IntentKind::ChildResult,
+        IntentPayload::Successor { .. } => IntentKind::Successor,
+        IntentPayload::ChildRelease { .. } => IntentKind::ChildRelease,
+        IntentPayload::CloseBatch { .. } => IntentKind::CloseBatch,
+    };
+    anyhow::ensure!(
+        key == stored_key && key.kind == expected_kind,
+        "outbound intent payload/key mismatch"
+    );
+    Ok(payload)
 }
 
 async fn delete_operations(
@@ -710,4 +715,39 @@ async fn delete_intent(
             .rows_affected()
             != 0,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbound::intent_codec::tests::released_successor;
+
+    #[test]
+    fn dsql_reads_released_successor_and_checks_its_key() {
+        let key = IntentKey {
+            source_run: RunKey(Uuid::from_u128(1)),
+            close_seq: TransitionSeq(2),
+            kind: IntentKind::Successor,
+            ordinal: 0,
+        };
+        let bytes = released_successor();
+        let IntentPayload::Successor { start } = decode_intent_payload(key, key, &bytes).unwrap()
+        else {
+            panic!("expected a successor")
+        };
+        assert_eq!(start.workflow_id.0, "chain");
+        assert!(start.advice_policy.target_version_changed_enabled);
+        let info = start.inherited_versioning_info.unwrap();
+        assert_eq!(info.revision_number, 42);
+        assert_eq!(
+            (info.last_notified_revision, info.declined_revision),
+            (0, 0)
+        );
+        let wrong = IntentKey {
+            kind: IntentKind::ChildResult,
+            ..key
+        };
+        assert!(decode_intent_payload(wrong, wrong, &bytes).is_err());
+        assert!(decode_intent_payload(key, wrong, &bytes).is_err());
+    }
 }

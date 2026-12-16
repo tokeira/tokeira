@@ -54,6 +54,7 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
                 child_workflow_id: child_workflow_id.clone(),
                 namespace_id,
                 namespace: None,
@@ -359,6 +360,7 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
                 child_workflow_id: child_workflow_id.clone(),
                 namespace_id,
                 namespace: None,
@@ -441,6 +443,7 @@ async fn start_parent_with_child(
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
                 child_workflow_id: child_workflow_id.clone(),
                 namespace_id,
                 namespace: None,

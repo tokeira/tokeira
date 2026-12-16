@@ -262,6 +262,7 @@ fn completion(command: WorkflowCommand) -> (WorkflowState, WorkflowTaskCompleted
         polled_task_queue: request.task_queue.clone(),
         now: request.now,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
     };
     let state = BasicKernel

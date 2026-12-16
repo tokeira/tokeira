@@ -609,6 +609,7 @@ async fn reset_uses_execution_home(fixture: &Fixture) -> Result<()> {
             suggest_continue_as_new_reasons: Vec::new(),
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
     ] {

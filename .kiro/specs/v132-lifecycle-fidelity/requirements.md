@@ -1253,16 +1253,14 @@ proxy or client can act on them without decoding the status.
 1. WHEN a public `WorkflowService` or `OperatorService` call over gRPC answers
    `RESOURCE_EXHAUSTED` with a `ResourceExhaustedFailure` cause and scope, THE answer
    SHALL carry the response headers `x-resource-exhausted-cause` and
-   `x-resource-exhausted-scope`, whose values are the enum value names, in a header
-   frame ahead of the trailers that carry the status
-   (`NewFrontendServiceErrorInterceptor`,
-   `common/rpc/interceptor/frontend_service_error.go:15-55`; installed in
-   `service/frontend/fx.go:291 @ v1.32.0`). For example, a start refused under load
-   answers `RESOURCE_EXHAUSTED` with the headers `x-resource-exhausted-cause:
-   RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED` and `x-resource-exhausted-scope:
-   RESOURCE_EXHAUSTED_SCOPE_SYSTEM`, and an update over the in-flight limit answers
-   with `RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT` and
-   `RESOURCE_EXHAUSTED_SCOPE_NAMESPACE`.
+   `x-resource-exhausted-scope` in a header frame ahead of the status trailers.
+   The values SHALL be the short names returned by the Go API's `String()`
+   methods (`common/rpc/interceptor/frontend_service_error.go:16-20,40-50` and
+   `service/frontend/fx.go:291 @ v1.32.0`, `enums/v1/failed_cause.pb.go:566-596,644-656`
+   in `go.temporal.io/api` v1.63.5). For example, a start refused under load
+   sends `x-resource-exhausted-cause: SystemOverloaded` and
+   `x-resource-exhausted-scope: System`. An update over the in-flight limit sends
+   `ConcurrentLimit` and `Namespace`.
 2. A `RESOURCE_EXHAUSTED` answer without that detail, such as a transport's frame
    limit, SHALL carry neither header, and no other status SHALL carry them.
 3. THE HTTP API SHALL send neither header: `1.32.0`'s HTTP error handler writes only

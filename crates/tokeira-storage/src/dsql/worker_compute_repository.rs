@@ -14,7 +14,7 @@
 //! every read of an action, each in a transaction, joins the parts it reads there.
 
 use crate::dsql::in_operation;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
@@ -36,7 +36,7 @@ use crate::{
     WorkerComputeControllerAdmission, WorkerComputeControllerClaim,
     WorkerComputeControllerCommitResult, WorkerComputeControllerHealthView,
     WorkerComputeControllerRecord, WorkerComputeHealthFilter, WorkerComputeProviderAction,
-    WorkerComputeQueueSample, WorkerComputeRepository,
+    WorkerComputeProviderCheck, WorkerComputeQueueSample, WorkerComputeRepository,
 };
 
 use super::{
@@ -472,6 +472,135 @@ impl DsqlWorkerComputeRepository {
 // (`tokeira_observability::statement_accounting`).
 #[async_trait]
 impl WorkerComputeRepository for DsqlWorkerComputeRepository {
+    async fn load_controller(
+        &self,
+        key: &ControllerInstanceKey,
+    ) -> Result<Option<WorkerComputeControllerRecord>> {
+        in_operation(
+            tracing::debug_span!("dsql.worker_compute.load_controller"),
+            async move {
+                let mut permit = self.director.acquire(DbClass::Read).await?;
+                let row = sqlx::query(
+                    "SELECT revision, lease_epoch, record_data FROM worker_compute_controller
+                 WHERE namespace_id = $1 AND deployment_name = $2 AND build_id = $3",
+                )
+                .bind(key.namespace_id.0)
+                .bind(&key.deployment_name.0)
+                .bind(&key.build_id.0)
+                .fetch_optional(permit.connection()?)
+                .await?;
+                row.as_ref().map(Self::decode_controller_row).transpose()
+            },
+        )
+        .await
+    }
+
+    async fn load_provider_checks(
+        &self,
+        deployment: &crate::DeploymentKey,
+        build_ids: &[&str],
+    ) -> Result<BTreeMap<String, WorkerComputeProviderCheck>> {
+        in_operation(
+            tracing::debug_span!("dsql.worker_compute.load_provider_checks"),
+            async move {
+                let mut permit = self.director.acquire(DbClass::Read).await?;
+                // Retained controllers include deleted builds. Bound the read
+                // to the versions the catalog actually projects on this page.
+                let rows = sqlx::query(
+                    "SELECT revision, lease_epoch, record_data FROM worker_compute_controller
+                     WHERE namespace_id = $1 AND deployment_name = $2 AND build_id = ANY($3)",
+                )
+                .bind(deployment.namespace_id.0)
+                .bind(&deployment.deployment_name.0)
+                .bind(build_ids)
+                .fetch_all(permit.connection()?)
+                .await?;
+                let mut checks = BTreeMap::new();
+                for row in &rows {
+                    let record = Self::decode_controller_row(row)?;
+                    if let Some(check) = record.provider_check {
+                        checks.insert(record.key.build_id.0, check);
+                    }
+                }
+                Ok(checks)
+            },
+        )
+        .await
+    }
+
+    async fn record_provider_check(
+        &self,
+        key: &ControllerInstanceKey,
+        namespace_name: &str,
+        expected_revision: Option<u64>,
+        check: WorkerComputeProviderCheck,
+    ) -> Result<bool> {
+        in_operation(tracing::debug_span!("dsql.worker_compute.record_provider_check"), async move {
+            let mut permit = self.director.acquire(DbClass::Commit).await?;
+            let mut tx = permit.begin().await?;
+            // A claim changes the lease embedded in record_data without advancing
+            // the revision. Read and patch in one transaction so OCC also fences
+            // a concurrent claim and we never write back an obsolete lease.
+            let row = sqlx::query(
+                "SELECT revision, lease_epoch, record_data FROM worker_compute_controller
+                 WHERE namespace_id = $1 AND deployment_name = $2 AND build_id = $3",
+            )
+            .bind(key.namespace_id.0)
+            .bind(&key.deployment_name.0)
+            .bind(&key.build_id.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let current = row.as_ref().map(Self::decode_controller_row).transpose()?;
+            if current.as_ref().map(|record| record.revision) != expected_revision {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let now = check.checked_at;
+            let next = WorkerComputeControllerRecord::with_provider_check(current, key, namespace_name, check)?;
+            let data = codec::encode_worker_compute_controller(&next)?;
+            let revision = Self::i64(next.revision, "controller revision")?;
+            let result = if let Some(previous) = expected_revision {
+                // Removal preserves the previous check's time. Binding it here
+                // would backdate updated_at, so use the database write time.
+                sqlx::query(
+                    "UPDATE worker_compute_controller SET revision = $4, record_data = $5, updated_at = now()
+                     WHERE namespace_id = $1 AND deployment_name = $2 AND build_id = $3 AND revision = $6",
+                )
+                .bind(key.namespace_id.0)
+                .bind(&key.deployment_name.0)
+                .bind(&key.build_id.0)
+                .bind(revision)
+                .bind(data)
+                .bind(Self::i64(previous, "previous controller revision")?)
+                .execute(&mut *tx).await?
+            } else {
+                sqlx::query(
+                    "INSERT INTO worker_compute_controller
+                     (namespace_id, deployment_name, build_id, revision, active, slot,
+                      next_metrics_poll_at, lease_owner, lease_epoch, lease_until, record_data, updated_at)
+                     VALUES ($1, $2, $3, $4, FALSE, NULL, NULL, NULL, 0, NULL, $5, $6)
+                     ON CONFLICT (namespace_id, deployment_name, build_id) DO NOTHING",
+                )
+                .bind(key.namespace_id.0)
+                .bind(&key.deployment_name.0)
+                .bind(&key.build_id.0)
+                .bind(revision)
+                .bind(data)
+                .bind(now)
+                .execute(&mut *tx).await?
+            };
+            if result.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            match tx.commit().await {
+                Ok(()) => Ok(true),
+                Err(error) if DsqlRunRepository::is_serialization_failure(&error) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }).await
+    }
+
     async fn list_controllers(
         &self,
         namespace_id: NamespaceId,
@@ -615,6 +744,7 @@ impl WorkerComputeRepository for DsqlWorkerComputeRepository {
                     }
                     candidate.revision = existing.revision.saturating_add(1);
                     candidate.owner_epoch = existing.owner_epoch;
+                    candidate.provider_check = existing.provider_check.clone();
                 }
 
                 let limit = namespace_limit.min(WORKER_COMPUTE_NAMESPACE_SLOT_LIMIT);
@@ -1368,6 +1498,7 @@ mod tests {
     #[test]
     fn controller_document_codec_is_stable_across_reload() {
         let record = WorkerComputeControllerRecord {
+            provider_check: None,
             format_version: crate::WORKER_COMPUTE_RECORD_FORMAT_VERSION,
             key: ControllerInstanceKey {
                 namespace_id: NamespaceId::new(),

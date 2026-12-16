@@ -4379,6 +4379,19 @@ where
             let _start_limit_ticks = engine_tasks.track_join(ticks);
         }
     }
+    let worker_compute_reconciler = worker_compute_repository.as_ref().map(|controllers| {
+        let reconciler = WorkerComputeReconciler::new(
+            worker_compute_deployment_repository,
+            controllers.clone(),
+            nexus_registry.clone(),
+            node_id,
+        );
+        runtime
+            .deployment_registry()
+            .expect("Worker Deployment repository was installed above")
+            .set_worker_compute_reconciler(reconciler.clone());
+        reconciler
+    });
     let _worker_compute_service = if background && effective_config.policy.worker_compute.enabled {
         let controller_repository = worker_compute_repository
             .clone()
@@ -4411,11 +4424,8 @@ where
         let catalog = Arc::new(WorkerComputeNamespaceCatalogAdapter::new(
             namespaces.clone(),
         ));
-        let reconciler = WorkerComputeReconciler::new(
-            worker_compute_deployment_repository,
-            controller_repository.clone(),
-            node_id,
-        );
+        let reconciler =
+            worker_compute_reconciler.context("worker-compute enabled without a reconciler")?;
         let sampler = runtime.worker_compute_queue_sampler(controller_repository.clone(), node_id);
         let provider = Arc::new(NexusWorkerComputeProvider::new(
             nexus_registry.clone(),

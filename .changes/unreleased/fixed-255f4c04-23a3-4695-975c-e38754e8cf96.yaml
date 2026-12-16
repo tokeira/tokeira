@@ -1,0 +1,5 @@
+kind: fixed
+body: Four polls per version can register at once on a root queue. Registration waits respect the poll deadline and registered workers can still poll during shutdown.
+time: 2026-12-15T18:54:12+00:00
+custom:
+    Slice: 255f4c04-23a3-4695-975c-e38754e8cf96

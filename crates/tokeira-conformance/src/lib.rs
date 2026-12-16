@@ -331,12 +331,24 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::TaskQueueDuration,
         disposition: Disposition::Wired,
     },
-    // Worker Deployment admission and drainage are runtime-registry policy. The
-    // v1.31.0 corpus overrides these limits/intervals to exercise boundary and
-    // lifecycle behavior without changing the production defaults
-    // (`common/dynamicconfig/constants.go:492-503,1380-1396 @ v1.31.0`).
+    // The versioning suite needs room for many deployments in one namespace.
+    // Deployment tests also vary version and task queue limits, shorten poller
+    // history and speed up drainage checks. These overrides let the registry
+    // exercise admission, eviction and drainage with production defaults intact.
+    // tests/versioning_3_test.go:75-77,4538-4542 and
+    // tests/worker_deployment_test.go:53-55,286-290,1785-1786 @ v1.32.0
+    KeySpec {
+        key: "matching.maxDeployments",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
     KeySpec {
         key: "matching.maxVersionsInDeployment",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "matching.maxVersionsInTaskQueue",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
@@ -360,18 +372,10 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Duration,
         disposition: Disposition::Wired,
     },
-    // Pinned-override admission caches both membership outcomes, and successful
-    // pinned operations deduplicate version reactivation. These are runtime
-    // registry policies in Tokeira rather than Temporal history/matching service
-    // objects (`version_membership_cache.go` and
-    // `version_reactivation_signal_cache.go @ v1.31.0`).
+    // Both membership answers expire. The separate reactivation switch controls
+    // the post-commit move to draining (common/dynamicconfig/constants.go:3260-3266 @ v1.32.0).
     KeySpec {
         key: "history.versionMembershipCacheTTL",
-        value_type: ValueType::Duration,
-        disposition: Disposition::Wired,
-    },
-    KeySpec {
-        key: "history.versionReactivationSignalCacheTTL",
         value_type: ValueType::Duration,
         disposition: Disposition::Wired,
     },
@@ -795,7 +799,9 @@ mod tests {
         "system.enableCrossNamespaceCommands",
     ];
     const WORKER_DEPLOYMENT_KEYS: &[(&str, ValueType)] = &[
+        ("matching.maxDeployments", ValueType::Int),
         ("matching.maxVersionsInDeployment", ValueType::Int),
+        ("matching.maxVersionsInTaskQueue", ValueType::Int),
         ("matching.maxTaskQueuesInDeploymentVersion", ValueType::Int),
         ("matching.PollerHistoryTTL", ValueType::Duration),
         (
@@ -807,10 +813,6 @@ mod tests {
             ValueType::Duration,
         ),
         ("history.versionMembershipCacheTTL", ValueType::Duration),
-        (
-            "history.versionReactivationSignalCacheTTL",
-            ValueType::Duration,
-        ),
         ("history.enableVersionReactivationSignals", ValueType::Bool),
     ];
     const PENDING_COMMAND_LIMIT_KEYS: &[&str] = &[

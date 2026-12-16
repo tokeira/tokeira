@@ -74,6 +74,7 @@ mod tests {
                 attempt: 1,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             }),
             previous_started_event_id: 0,
@@ -713,6 +714,7 @@ mod tests {
             namespace_id,
             name,
             create_time,
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig {
                 current_version,
                 ramping_version,
@@ -730,6 +732,7 @@ mod tests {
             routing_config_update_state,
             versions,
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::from([format!("create-deployment-{case_index}")]),
         }
     }

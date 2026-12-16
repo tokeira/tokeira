@@ -102,6 +102,7 @@ impl Fixture {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: offer.queue.task_queue,
                 now: at(seconds),
@@ -236,6 +237,7 @@ async fn history_case(problem: Problem, sticky: bool, signal: bool) {
         request.request = context("sticky-complete", 2);
         request.force_new_workflow_task = true;
         request.sticky = Some(StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });

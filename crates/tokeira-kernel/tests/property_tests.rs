@@ -234,6 +234,7 @@ fn with_pending_wft(
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(logical_seq),
         scheduled_event_id: state.last_event_id - 1,
@@ -299,6 +300,7 @@ fn bounded_workflow_command(
 ) -> WorkflowCommand {
     match resource {
         0 => WorkflowCommand::StartChildWorkflow {
+            versioning_override: None,
             child_workflow_id: WorkflowId(format!("child-{index}")),
             namespace_id,
             namespace: None,
@@ -1223,7 +1225,7 @@ fn arb_workflow_versioning_info() -> impl Strategy<Value = WorkflowVersioningInf
                 behavior,
                 deployment_version,
                 versioning_override,
-                version_transition,
+                version_transition: version_transition.map(VersionTarget::Deployment),
                 revision_number,
                 continue_as_new_initial_versioning_behavior,
                 ..WorkflowVersioningInfo::default()
@@ -1714,6 +1716,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now,
@@ -1742,6 +1745,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 .prop_map(
                     |(child_workflow_id, workflow_type, task_queue, input, parent_close_policy)| {
                         vec![WorkflowCommand::StartChildWorkflow {
+                            versioning_override: None,
                             child_workflow_id: WorkflowId(child_workflow_id),
                             namespace_id: NamespaceId::new(),
                             namespace: None,
@@ -2646,6 +2650,7 @@ proptest! {
                     polled_task_queue,
                     now: start_time,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 }),
             )
@@ -3035,6 +3040,7 @@ proptest! {
                             polled_task_queue: hot_state.task_queue.clone(),
                             now: fixed_now() + Duration::seconds(index as i64 + 1),
                             target_version_changed_enabled: false,
+                            target_revision_number: 0,
                             target_deployment_version: None,
                         }),
                     )
@@ -3081,6 +3087,7 @@ proptest! {
                 deployment_version: None,
                 worker_deployment_name: None,
                 sticky: Some(tokeira_kernel::StickySpec {
+                    legacy_deployment: false,
                     queue: tokeira_types::TaskQueueName("sticky-q".into()),
                     schedule_to_start_timeout: sticky_ttl,
                 }),
@@ -3771,6 +3778,7 @@ proptest! {
                     suggest_continue_as_new: false,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 },
             });
@@ -4963,6 +4971,7 @@ proptest! {
         let child_request = completion_request(
             &initial,
             vec![WorkflowCommand::StartChildWorkflow {
+                versioning_override: None,
                 child_workflow_id: WorkflowId("priority-child".into()),
                 namespace_id: initial.namespace_id,
                 namespace: None,
@@ -5079,6 +5088,7 @@ proptest! {
                         polled_task_queue: TaskQueueName("queue".into()),
                         now,
                         target_version_changed_enabled: false,
+                        target_revision_number: 0,
                         target_deployment_version: None,
                     }),
                 )
@@ -5521,6 +5531,7 @@ proptest! {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::StartChildWorkflow {
+                    versioning_override: None,
                     child_workflow_id: WorkflowId(child_workflow_id.clone()),
                     namespace_id: NamespaceId::new(),
                     namespace: None,
@@ -6592,14 +6603,19 @@ proptest! {
             Command::UpdateExecutionOptions(req),
         ).unwrap();
 
-        prop_assert_eq!(
-            transition
-                .dispatch_ops
-                .iter()
-                .all(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })),
-            true
-        );
-        prop_assert_eq!(transition.next_state.pending_workflow_task, pending);
+        let deliveries = transition.dispatch_ops.iter().filter_map(|op| match op {
+            DispatchOp::EnqueueWorkflowTask { logical_seq, .. } => Some(*logical_seq),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let mut expected = pending;
+        if let Some(task) = &mut expected && transition.next_state.versioning_override().is_some() {
+            prop_assert_eq!(deliveries.len(), 1);
+            prop_assert_ne!(task.logical_seq, deliveries[0]);
+            task.logical_seq = deliveries[0];
+        } else {
+            prop_assert!(deliveries.is_empty());
+        }
+        prop_assert_eq!(transition.next_state.pending_workflow_task, expected);
         prop_assert_eq!(transition.next_state.status, ExecutionStatus::Running);
     }
 
@@ -8469,13 +8485,18 @@ fn wft_failed_with_buffered_events_schedules_fresh_normal_task() {
 fn reference_target_version_observation(
     info: &mut WorkflowVersioningInfo,
     enabled: bool,
+    revision: i64,
     target_deployment_version: Option<WorkerDeploymentVersionRef>,
 ) -> bool {
     let effective_behavior = if info.version_transition.is_some() {
         VersioningBehavior::AutoUpgrade
     } else {
         match &info.versioning_override {
-            Some(VersioningOverride::Pinned { .. }) => VersioningBehavior::Pinned,
+            Some(
+                VersioningOverride::Pinned { .. }
+                | VersioningOverride::OneTime { .. }
+                | VersioningOverride::PinnedUnrecognised { .. },
+            ) => VersioningBehavior::Pinned,
             Some(VersioningOverride::AutoUpgrade) => VersioningBehavior::AutoUpgrade,
             None => info.behavior,
         }
@@ -8484,85 +8505,137 @@ fn reference_target_version_observation(
         return false;
     }
 
-    let effective_deployment =
-        info.version_transition
-            .clone()
-            .or_else(|| match &info.versioning_override {
-                Some(VersioningOverride::Pinned { version }) => Some(version.clone()),
-                Some(VersioningOverride::AutoUpgrade) | None => (effective_behavior
-                    != VersioningBehavior::Unspecified)
-                    .then(|| info.deployment_version.clone())
-                    .flatten(),
-            });
-    let effective_target = VersionTarget::from_deployment(effective_deployment);
+    let effective_target = info.version_transition.clone().unwrap_or_else(|| {
+        VersionTarget::from_deployment(match &info.versioning_override {
+            Some(
+                VersioningOverride::Pinned { version }
+                | VersioningOverride::OneTime { target: version },
+            ) => Some(version.clone()),
+            Some(
+                VersioningOverride::AutoUpgrade | VersioningOverride::PinnedUnrecognised { .. },
+            )
+            | None => (effective_behavior != VersioningBehavior::Unspecified)
+                .then(|| info.deployment_version.clone())
+                .flatten(),
+        })
+    });
     let routing_target = VersionTarget::from_deployment(target_deployment_version);
 
-    match (
-        info.versioning_override.is_some(),
-        effective_behavior,
-        effective_target == routing_target,
-        info.declined_target_version_upgrade.as_ref() == Some(&routing_target),
-    ) {
-        (true, _, _, _) => {
-            info.last_notified_target_version = None;
-            info.declined_target_version_upgrade = None;
-            false
-        }
-        (false, VersioningBehavior::AutoUpgrade, _, _) => false,
-        (false, _, true, _) => {
-            info.last_notified_target_version = None;
-            info.declined_target_version_upgrade = None;
-            false
-        }
-        (false, VersioningBehavior::Pinned, false, true) => false,
-        (false, VersioningBehavior::Pinned, false, false) => {
+    // Ordered cases from service/history/workflow/workflow_task_state_machine.go:492-541,883-887 @ v1.32.0.
+    let seen = info.last_notified_revision.max(info.declined_revision);
+    let clear = |info: &mut WorkflowVersioningInfo| {
+        info.last_notified_target_version = None;
+        info.last_notified_revision = 0;
+        info.declined_target_version_upgrade = None;
+        info.declined_revision = 0;
+    };
+    match () {
+        _ if info.versioning_override.is_some() => clear(info),
+        _ if effective_behavior == VersioningBehavior::AutoUpgrade => {}
+        _ if effective_target == routing_target && revision >= seen => clear(info),
+        _ if info.declined_target_version_upgrade.is_some()
+            && revision <= info.declined_revision => {}
+        _ if revision < seen => {}
+        _ => {
             info.last_notified_target_version = Some(routing_target);
+            info.last_notified_revision = revision;
             info.declined_target_version_upgrade = None;
-            true
+            info.declined_revision = 0;
         }
-        (false, VersioningBehavior::Unspecified, _, _) => false,
     }
+    effective_behavior == VersioningBehavior::Pinned && info.last_notified_target_version.is_some()
 }
 
 proptest! {
-    // Feature: worker-deployments, Property 22: target-change notification state machine
+    // Feature: v132-worker-deployments, Property 14
+    // Only a completion on the latest target releases activities after a reversal.
     #[test]
-    fn property_75_target_change_notification_matches_v1_31_reference(
+    fn replacing_an_unversioned_transition_only_completes_on_the_latest_target(
+        version in arb_worker_deployment_version_ref(),
+        unversioned_first in any::<bool>(),
+        revision in 1i64..i64::MAX,
+    ) {
+        let mut state = make_open_state(fixed_now());
+        let named = VersionTarget::Deployment(version.clone());
+        let (first, last) = if unversioned_first {
+            state.apply_wft_versioning(VersioningBehavior::AutoUpgrade, Some(version), None);
+            (VersionTarget::Unversioned, named)
+        } else {
+            (named, VersionTarget::Unversioned)
+        };
+        state.start_version_transition(first.clone(), revision).unwrap();
+        state.start_version_transition(last.clone(), revision + 1).unwrap();
+        let before = state.clone();
+        prop_assert_eq!(
+            state.start_version_transition(last.clone(), revision),
+            Err(tokeira_kernel::state::VersionTransitionError::AlreadyEffective)
+        );
+        prop_assert_eq!(&state, &before);
+        let complete = |state: &mut WorkflowState, target: &VersionTarget| {
+            let behavior = if target.deployment().is_none() {
+                VersioningBehavior::Unspecified
+            } else {
+                VersioningBehavior::AutoUpgrade
+            };
+            state.apply_wft_versioning(behavior, target.deployment().cloned(), None)
+        };
+        prop_assert!(!complete(&mut state, &first));
+        prop_assert_eq!(state.effective_deployment(), last.deployment());
+        prop_assert_eq!(state.effective_behavior(), VersioningBehavior::AutoUpgrade);
+        let info = state.versioning_info.as_ref().unwrap();
+        prop_assert_eq!(info.version_transition.as_ref(), Some(&last));
+        prop_assert_eq!(info.revision_number, revision + 1);
+        prop_assert!(complete(&mut state, &last));
+        prop_assert!(state.versioning_info.as_ref().unwrap().version_transition.is_none());
+        prop_assert_eq!(state.effective_deployment(), last.deployment());
+        prop_assert!(!complete(&mut state, &last));
+    }
+
+    // Feature: v132-worker-deployments, Property 6: notification revision order
+    // Both lineage entries and the started flag agree with the ordered model for every observation.
+    #[test]
+    fn notification_revision_order_matches_v1_32_reference(
         enabled in any::<bool>(),
         behavior in arb_versioning_behavior(),
         deployment_version in prop::option::of(arb_worker_deployment_version_ref()),
-        versioning_override in prop::option::of(arb_versioning_override()),
-        version_transition in prop::option::of(arb_worker_deployment_version_ref()),
-        routing_target in prop::option::of(arb_worker_deployment_version_ref()),
+        versioning_override in prop_oneof![
+            4 => Just(None),
+            1 => arb_versioning_override().prop_map(Some),
+            1 => arb_worker_deployment_version_ref().prop_map(|target| Some(VersioningOverride::OneTime { target })),
+            1 => arb_worker_deployment_version_ref().prop_map(|version| Some(VersioningOverride::PinnedUnrecognised { version, behavior: 42 })),
+        ],
+        version_transition in arb_version_target_lineage(),
+        mut routing_target in prop::option::of(arb_worker_deployment_version_ref()),
+        on_target in any::<bool>(),
         last_notified in arb_version_target_lineage(),
         declined in arb_version_target_lineage(),
+        notified_revision in 0i64..5,
+        declined_revision in 0i64..5,
+        revision in prop_oneof![5 => -1i64..6, 1 => Just(i64::MAX)],
     ) {
         let now = fixed_now();
+        if on_target {
+            routing_target = deployment_version.clone();
+        }
         let mut info = WorkflowVersioningInfo {
             behavior,
             deployment_version,
             versioning_override,
             version_transition,
-            last_notified_target_version: last_notified.clone(),
-            declined_target_version_upgrade: declined.clone(),
-            ..WorkflowVersioningInfo::default()
-        };
-        let expected_notification = reference_target_version_observation(
-            &mut info,
-            enabled,
-            routing_target.clone(),
-        );
-
-        let mut state = with_pending_wft(make_open_state(now), 30, None, 1);
-        state.versioning_info = Some(WorkflowVersioningInfo {
-            behavior,
-            deployment_version: info.deployment_version.clone(),
-            versioning_override: info.versioning_override.clone(),
-            version_transition: info.version_transition.clone(),
+            last_notified_revision: if last_notified.is_some() { notified_revision } else { 0 },
+            declined_revision: if declined.is_some() { declined_revision } else { 0 },
             last_notified_target_version: last_notified,
             declined_target_version_upgrade: declined,
             ..WorkflowVersioningInfo::default()
-        });
+        };
+        let mut state = with_pending_wft(make_open_state(now), 30, None, 1);
+        state.versioning_info = Some(info.clone());
+        let expected_notification = reference_target_version_observation(
+            &mut info,
+            enabled,
+            revision,
+            routing_target.clone(),
+        );
         let command = Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
             logical_seq: LogicalTaskSeq(30),
@@ -8572,6 +8645,7 @@ proptest! {
             deployment_transition: None,
             deployment_transition_revision_number: None,
             target_version_changed_enabled: enabled,
+            target_revision_number: revision,
             target_deployment_version: routing_target.clone(),
             polled_task_queue: TaskQueueName("queue".into()),
             now,
@@ -8602,15 +8676,123 @@ proptest! {
         prop_assert_eq!(first.next_state.versioning_info.as_ref(), Some(&info));
         prop_assert_eq!(first, second);
     }
+
+    // Feature: v132-worker-deployments, Property 6: notification revision order
+    // Replaying the emitted start must recover both lineage entries and the SDK flag.
+    #[test]
+    fn target_notification_live_start_matches_replay(
+        enabled in any::<bool>(),
+        last in arb_version_target_lineage(),
+        decline in arb_version_target_lineage(),
+        notified_revision in 0i64..5,
+        declined_revision in 0i64..5,
+        revision in -1i64..7,
+        target in 0u8..3,
+        behavior in arb_versioning_behavior(),
+        override_ in prop::option::weighted(0.2, arb_versioning_override()),
+    ) {
+        let now = fixed_now();
+        let pin = WorkerDeploymentVersionRef { deployment_name: "d".into(), build_id: "pin".into() };
+        let mut start = advice_start_request(now, None);
+        start.continued_execution_run_id = Some(RunId::new());
+        start.inherited_versioning_info = Some(WorkflowVersioningInfo {
+            behavior, deployment_version: Some(pin.clone()), versioning_override: override_,
+            last_notified_revision: if last.is_some() { notified_revision } else { 0 },
+            declined_revision: if decline.is_some() { declined_revision } else { 0 },
+            last_notified_target_version: last,
+            declined_target_version_upgrade: decline,
+            ..Default::default()
+        });
+        let ctx = ReplayContext {
+            run_key: start.run_key, namespace_id: start.namespace_id, workflow_id: start.workflow_id.clone(),
+            run_id: start.run_id, deployment: None, build_id: None, parent_run_key: None,
+            parent_workflow_id: None, first_run_started_at: start.first_run_started_at,
+        };
+        let initial = kernel().apply(LoadedRun::Absent, Command::Start(start)).unwrap();
+        let mut req = advice_start_wft_request(&initial.next_state, 0, advice_policy(10,10,10), now);
+        req.target_deployment_version = match target {
+            0 => None,
+            1 => Some(pin),
+            _ => Some(WorkerDeploymentVersionRef { deployment_name: "d".into(), build_id: "other".into() }),
+        };
+        req.target_version_changed_enabled = enabled;
+        req.target_revision_number = revision;
+        let mut zero = initial.next_state.clone();
+        let zero_flag = zero.apply_target_version_observation(enabled, req.target_deployment_version.clone(), 0);
+        let live = kernel().apply(LoadedRun::Existing(initial.next_state), Command::WorkflowTaskStarted(req)).unwrap();
+        let mut events = initial.history_events;
+        events.extend(live.history_events);
+        let replay = kernel().replay_history_prefix(ctx, &events).unwrap();
+        let task = live.next_state.pending_workflow_task.unwrap();
+        let equivalent = zero.versioning_info == live.next_state.versioning_info && zero_flag == task.target_worker_deployment_version_changed;
+        prop_assert_eq!(task.target_revision_number, if equivalent { 0 } else { revision });
+        prop_assert_eq!(replay.versioning_info, live.next_state.versioning_info);
+        prop_assert_eq!(replay.pending_workflow_task.unwrap().target_worker_deployment_version_changed,
+            task.target_worker_deployment_version_changed);
+    }
 }
 
 // ── Continue-as-new advice ──────────────────────────────────────────────
+
+#[test]
+fn eager_and_reset_starts_without_matching_preserve_the_pin_notification() {
+    let now = fixed_now();
+    let info = WorkflowVersioningInfo {
+        behavior: VersioningBehavior::Pinned,
+        deployment_version: Some(WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        }),
+        last_notified_target_version: Some(VersionTarget::Unversioned),
+        last_notified_revision: 6,
+        ..Default::default()
+    };
+    for enabled in [true, false] {
+        let policy = tokeira_kernel::ContinueAsNewAdvicePolicy {
+            target_version_changed_enabled: enabled,
+            ..tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0
+        };
+        let mut request = advice_start_request(now, Some(WorkerIdentity("worker".into())));
+        request.eager_execution_accepted = true;
+        request.inherited_versioning_info = Some(info.clone());
+        request.advice_policy = policy;
+        let eager = kernel()
+            .apply(LoadedRun::Absent, Command::Start(request.clone()))
+            .unwrap();
+        request.eager_execution_accepted = false;
+        request.reserved_poller_identity = None;
+        let state = kernel()
+            .apply(LoadedRun::Absent, Command::Start(request))
+            .unwrap()
+            .next_state;
+        let failure = advice_wft_failed_request(
+            &state,
+            WorkflowTaskFailedCause::ResetWorkflow,
+            0,
+            policy,
+            now,
+        );
+        let reset = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskFailed(failure),
+            )
+            .unwrap();
+        for transition in [eager, reset] {
+            assert_eq!(transition.next_state.versioning_info.as_ref(), Some(&info));
+            assert!(transition.history_events.iter().any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskStarted {
+                target_worker_deployment_version_changed, target_version_changed_enabled, ..
+            } if target_worker_deployment_version_changed == enabled && target_version_changed_enabled == enabled)));
+        }
+    }
+}
 
 fn advice_policy(size: i64, count: i64, updates: u32) -> tokeira_kernel::ContinueAsNewAdvicePolicy {
     tokeira_kernel::ContinueAsNewAdvicePolicy {
         history_size_threshold_bytes: size,
         history_count_threshold: count,
         total_updates_suggest_threshold: updates,
+        target_version_changed_enabled: true,
     }
 }
 
@@ -8700,6 +8882,7 @@ fn advice_start_wft_request(
         deployment_transition: None,
         deployment_transition_revision_number: None,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         polled_task_queue: TaskQueueName("queue".into()),
         now,
@@ -9341,6 +9524,7 @@ fn run_with_task(mode: TaskMode, started: bool, now: OffsetDateTime) -> Workflow
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(4),
         scheduled_event_id: 15,
@@ -9423,6 +9607,7 @@ fn step_input(
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: at,
@@ -10042,4 +10227,140 @@ proptest! {
         prop_assert_eq!(renumbered.scheduled_event_id, first_new);
         prop_assert_eq!(renumbered.started_event_id, Some(first_new + 1));
     }
+}
+
+#[test]
+fn earlier_override_bytes_still_decode() {
+    let version = WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: "b".into(),
+    };
+    for (bytes, expected) in [
+        (
+            &[0, 1, b'd', 1, b'b'][..],
+            VersioningOverride::Pinned {
+                version: version.clone(),
+            },
+        ),
+        (&[1][..], VersioningOverride::AutoUpgrade),
+        (
+            &[2, 1, b'd', 1, b'b'][..],
+            VersioningOverride::OneTime {
+                target: version.clone(),
+            },
+        ),
+        (
+            &[3, 1, b'd', 1, b'b', 84][..],
+            VersioningOverride::PinnedUnrecognised {
+                version,
+                behavior: 42,
+            },
+        ),
+    ] {
+        assert_eq!(
+            postcard::from_bytes::<VersioningOverride>(bytes).unwrap(),
+            expected
+        );
+        assert_eq!(postcard::to_allocvec(&expected).unwrap(), bytes);
+    }
+    assert_eq!(
+        postcard::from_bytes::<VersioningOverrideChange>(&[2]).unwrap(),
+        VersioningOverrideChange::SetImpliedPinned
+    );
+}
+
+proptest! {
+    // Feature: v132-worker-deployments, Property 1: one-time override lifecycle
+    // The first exact deployment and build match consumes the move in live state and replay.
+    #[test]
+    fn one_time_override_lifecycle(
+        target in arb_worker_deployment_version_ref(),
+        reports in prop::collection::vec((0..4u8, arb_versioning_behavior()), 1..9),
+    ) {
+        let now = fixed_now();
+        let kernel = kernel();
+        let mut start = advice_start_request(now, None);
+        let movement = VersioningOverride::OneTime { target: target.clone() };
+        start.versioning_override = Some(movement.clone());
+        let started = kernel.apply(LoadedRun::Absent, Command::Start(start)).unwrap();
+        let mut history = started.history_events.to_vec();
+        let mut state = started.next_state;
+        prop_assert_eq!(state.worker_deployment_name.as_ref(), Some(&target.deployment_name));
+        let mut pending = true;
+        for (case, behavior) in reports {
+            let request = advice_start_wft_request(&state, 0, tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0, now);
+            let started = kernel.apply(LoadedRun::Existing(state), Command::WorkflowTaskStarted(request)).unwrap();
+            history.extend(started.history_events.iter().cloned());
+            let mut reported = target.clone();
+            match case {
+                1 => reported.deployment_name.push('x'),
+                2 => reported.build_id.push('x'),
+                _ => {}
+            }
+            let version = (case != 3).then_some(reported);
+            pending &= version.as_ref() != Some(&target);
+            let mut completion = completion_request(&started.next_state, vec![], Default::default(), None, version.clone(), true, now);
+            completion.versioning_behavior = behavior;
+            completion.worker_deployment_name = version.as_ref().map(|v| v.deployment_name.clone());
+            let completed = kernel.apply(LoadedRun::Existing(started.next_state), Command::WorkflowTaskCompleted(completion)).unwrap();
+            prop_assert_eq!(completed.history_events.len(), 2);
+            history.extend(completed.history_events.iter().cloned());
+            state = completed.next_state;
+            prop_assert_eq!(state.versioning_override(), pending.then_some(&movement));
+            prop_assert_eq!(state.effective_behavior(), if pending {VersioningBehavior::Pinned} else {behavior});
+            let expected = if pending {Some(&target)} else if behavior == VersioningBehavior::Unspecified {None} else {version.as_ref()};
+            prop_assert_eq!(state.effective_deployment(), expected);
+            let replay = kernel.replay_history_prefix(ReplayContext {
+                run_key: state.run_key, namespace_id: state.namespace_id,
+                workflow_id: state.workflow_id.clone(), run_id: state.run_id,
+                deployment: None, build_id: None, parent_run_key: None,
+                parent_workflow_id: None, first_run_started_at: None,
+            }, &history).unwrap();
+            prop_assert_eq!(&state.versioning_info, &replay.versioning_info);
+            prop_assert_eq!(&state.worker_deployment_name, &replay.worker_deployment_name);
+        }
+    }
+}
+
+#[test]
+fn reset_reapplies_the_pending_one_time_override() {
+    let now = fixed_now();
+    let state = with_pending_wft(make_open_state(now), 5, Some(19), 1);
+    let movement = VersioningOverride::OneTime {
+        target: WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        },
+    };
+    let options = HistoryEventKind::WorkflowExecutionOptionsUpdated {
+        identity: "operator".into(),
+        versioning_override: FieldChange::Set(movement.clone()),
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: vec![],
+        attached_links: vec![],
+        attached_request_id: None,
+        priority: FieldChange::Unchanged,
+    };
+    let fork = tokeira_kernel::ResetFork {
+        base_run_id: RunId::new(),
+        request: ResetRequest {
+            fork_event_id: state.last_event_id + 1,
+            new_run_id: state.run_id,
+            reapply_exclude_signal: false,
+            reapply_exclude_update: false,
+            post_reset_versioning_overrides: vec![],
+            expected_current_run_key: None,
+            reason: "reset".into(),
+            request: request_context("reset", now),
+            now,
+        },
+        reapply: vec![(options, None)],
+        workflow_task_failure: Payload::new("fork"),
+        activity_failures: Default::default(),
+        history_size_bytes: 0,
+        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+    };
+    let reset = BasicKernel.prepare_reset_fork(state, fork).unwrap();
+    assert_eq!(reset.next_state.versioning_override(), Some(&movement));
+    assert_eq!(reset.next_state.effective_deployment(), movement.target());
 }

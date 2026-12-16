@@ -146,6 +146,23 @@ impl NexusWorkerComputeProvider {
                 namespace_id,
                 task_queue,
             } => {
+                // Resolve before allocating a waiter so a registry error
+                // can take the same retry path as a transport failure.
+                let queue = match self
+                    .task_broker
+                    .dispatch_queue(namespace_id, task_queue)
+                    .await
+                {
+                    Ok(queue) => queue,
+                    Err(_) => {
+                        return WorkerComputeProviderAttempt {
+                            target_kind: WorkerComputeProviderTargetKind::Worker,
+                            outcome: WorkerComputeProviderOutcome::RetryableFailure(
+                                tokeira_types::WorkerComputeFailureCategory::Transport,
+                            ),
+                        };
+                    }
+                };
                 let Some(receiver) = self
                     .task_broker
                     .register_worker_compute_waiter(action.action_id, claim_epoch)
@@ -185,13 +202,7 @@ impl NexusWorkerComputeProvider {
                 });
                 let lease = self
                     .task_broker
-                    .publish_worker_compute(
-                        namespace_id,
-                        task_queue,
-                        action.action_id,
-                        claim_epoch,
-                        request,
-                    )
+                    .publish_worker_compute(queue, action.action_id, claim_epoch, request)
                     .await;
                 let completion = tokio::time::timeout(self.attempt_timeout, receiver).await;
                 lease.cancel().await;

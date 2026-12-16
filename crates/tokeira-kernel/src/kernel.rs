@@ -57,9 +57,9 @@ use crate::{
         EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED, Link, LoadedRun, NexusOperationCancellation,
         NexusOperationCancellationState, ParentClosePolicy, PauseInfo, PendingExternalCancel,
         PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask,
-        RecordedAdvice, RequestIdInfo, RetiredField, TimerState, VersioningBehavior,
-        VersioningOverride, WorkflowState, WorkflowTaskProblem, WorkflowTaskType,
-        WorkflowVersioningInfo, merge_priority,
+        RecordedAdvice, RequestIdInfo, RetiredField, TimerState, VersionTransitionError,
+        VersioningBehavior, VersioningOverride, WorkflowState, WorkflowTaskProblem,
+        WorkflowTaskType, WorkflowVersioningInfo, merge_priority,
     },
     transition::{
         ActivityOp, CallbackCompletionOutcome, DispatchOp, RequestDedupeOp, TimerOp, Transition,
@@ -514,6 +514,7 @@ impl BasicKernel {
             links,
             priority,
             versioning_info,
+            continued_execution_run_id,
             worker_deployment_name,
             request_id,
             ..
@@ -543,6 +544,7 @@ impl BasicKernel {
             links,
             priority,
             versioning_info,
+            continued_execution_run_id,
             worker_deployment_name,
             request_id,
             ..
@@ -569,7 +571,10 @@ impl BasicKernel {
             task_queue: task_queue.clone(),
             deployment: ctx.deployment,
             build_id: ctx.build_id,
-            versioning_info: versioning_info.clone(),
+            versioning_info: initial_state_versioning(
+                versioning_info.clone(),
+                *continued_execution_run_id,
+            ),
             worker_deployment_name: worker_deployment_name.clone(),
             status: ExecutionStatus::Running,
             transition_seq: TransitionSeq::ZERO,
@@ -712,7 +717,10 @@ impl BasicKernel {
             task_queue: req.task_queue.clone(),
             deployment: req.deployment.clone(),
             build_id: req.build_id.clone(),
-            versioning_info: initial_versioning_info.clone(),
+            versioning_info: initial_state_versioning(
+                initial_versioning_info.clone(),
+                req.continued_execution_run_id,
+            ),
             worker_deployment_name: initial_worker_deployment_name.clone(),
             status: ExecutionStatus::Running,
             transition_seq: TransitionSeq::ZERO,
@@ -1949,24 +1957,27 @@ impl BasicKernel {
             record_attachment_id(&mut builder.state, attached_request_id, options_event_id);
         }
 
-        match versioning_override {
-            FieldChange::Set(versioning_override) => {
-                builder
-                    .state
-                    .set_versioning_override(Some(versioning_override));
-            }
-            FieldChange::Clear => {
-                builder.state.set_versioning_override(None);
-            }
-            FieldChange::Unchanged => {}
-        }
+        // Even a priority-only merge applies the merged override (or
+        // explicitly unsets it). A UseExisting attachment alone does neither
+        // (service/history/api/updateworkflowoptions/api.go:158-167 and
+        // service/history/workflow/mutable_state_impl.go:5885-5892,6086 @ v1.32.0).
+        let refresh_activities =
+            priority_changed || !matches!(versioning_override, FieldChange::Unchanged);
+        let routing_changed = match versioning_override {
+            FieldChange::Set(value) => builder.state.set_versioning_override(Some(value)),
+            FieldChange::Clear => builder.state.set_versioning_override(None),
+            FieldChange::Unchanged => false,
+        };
         match priority {
             FieldChange::Set(priority) => builder.state.priority = Some(priority),
             FieldChange::Clear => builder.state.priority = None,
             FieldChange::Unchanged => {}
         }
-        if priority_changed {
-            builder.redispatch_pending_workflow_task_for_priority();
+        if priority_changed || routing_changed {
+            builder.redispatch_pending_workflow_task_for_options(routing_changed);
+        }
+        if refresh_activities {
+            builder.redispatch_pending_activities(Duration::ZERO);
         }
 
         match completion_callbacks {
@@ -2029,14 +2040,10 @@ impl BasicKernel {
 
     /// Start a Worker Deployment transition and ensure a WFT exists to observe it.
     ///
-    /// This mirrors the activity-start coupling in Temporal v1.31.0
-    /// `service/history/api/recordactivitytaskstarted/api.go:75`, where a
-    /// transition-triggering activity start mutates mutable state and requests
-    /// `CreateWorkflowTask`, and
-    /// `service/history/workflow/mutable_state_impl.go:9060`, where
-    /// `StartDeploymentTransition` reschedules pending WFTs. The runtime owns
-    /// the live routing decision; this command only applies that decision in the
-    /// deterministic kernel.
+    /// A redirect rejects the activity. Without a replacement workflow task
+    /// the transition could then wait forever for a completion.
+    /// service/history/api/recordactivitytaskstarted/api.go:71-91 and
+    /// service/history/workflow/mutable_state_impl.go:9770-9778,9861-9892 @ v1.32.0
     fn apply_start_deployment_transition(
         &self,
         loaded: LoadedRun,
@@ -2046,16 +2053,11 @@ impl BasicKernel {
         let mut builder = TransitionBuilder::new(state, req.now, None);
         builder
             .state
-            .start_version_transition(req.target.clone(), req.revision_number)
-            .map_err(|error| match error {
-                crate::state::VersionTransitionError::PinnedWorkflowCannotTransition => {
-                    Reject::PinnedWorkflowCannotTransition
-                }
-            })?;
+            .start_version_transition(req.target, req.revision_number)?;
         if builder.state.pending_workflow_task.is_none() {
             builder.schedule_workflow_task();
         } else {
-            builder.redispatch_pending_workflow_task_for_transition(&req.target);
+            builder.redispatch_pending_workflow_task_for_transition();
         }
         builder.finish()
     }
@@ -2118,6 +2120,44 @@ impl BasicKernel {
         if state.status == ExecutionStatus::Paused && req.force_new_workflow_task {
             return Err(Reject::ForcedWorkflowTaskWhilePaused);
         }
+        let completion_deployment_version = req.deployment_version.clone();
+        // Apply affinity only after materialization or timeout has used the old
+        // queue. Even a discarded speculative completion can otherwise send
+        // the next task back to a worker displaced by an activity start.
+        // service/history/api/respondworkflowtaskcompleted/api.go:221-232,337-365 @ v1.32.0
+        let apply_sticky = |state: &mut WorkflowState| {
+            let Some(spec) = req.sticky.filter(|spec| !spec.queue.0.is_empty()) else {
+                state.sticky = None;
+                return;
+            };
+            let stamp = inline_worker_version
+                .as_ref()
+                .and_then(|worker| worker.stamp.as_ref());
+            let transition = state
+                .versioning_info
+                .as_ref()
+                .and_then(|info| info.version_transition.as_ref());
+            if state
+                .assigned_build_id()
+                .is_none_or(|id| stamp.is_some_and(|s| s.build_id == id.0))
+                && transition.is_none_or(|target| {
+                    // Only versioned options contribute here. History still accepts
+                    // a legacy deployment (service/history/workflow/workflow_task_state_machine.go:826
+                    // and common/worker_versioning/worker_versioning.go:234-242 @ v1.32.0).
+                    target.deployment()
+                        == completion_deployment_version
+                            .as_ref()
+                            .filter(|_| !spec.legacy_deployment)
+                })
+            {
+                state.sticky = Some(StickyAffinity {
+                    worker_identity: inline_identity.clone(),
+                    sticky_queue: spec.queue,
+                    schedule_to_start_timeout: spec.schedule_to_start_timeout,
+                });
+            }
+        };
+
         // Only the original wire request decides progress: translation can drop
         // messages. Equality is still inside the heartbeat window
         // (respondworkflowtaskcompleted/api.go:288-299 @ v1.31.0).
@@ -2132,17 +2172,7 @@ impl BasicKernel {
         if expired {
             let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
             builder.timeout_started_workflow_task(&pending, started_event_id, false);
-            // Timeout clears old affinity; completion then applies the request's
-            // attributes (respondworkflowtaskcompleted/api.go:298-342 @ v1.31.0).
-            builder.state.sticky = req
-                .sticky
-                .as_ref()
-                .filter(|sticky| !sticky.queue.0.is_empty())
-                .map(|sticky| StickyAffinity {
-                    worker_identity: inline_identity.clone(),
-                    sticky_queue: sticky.queue.clone(),
-                    schedule_to_start_timeout: sticky.schedule_to_start_timeout,
-                });
+            apply_sticky(&mut builder.state);
             builder.schedule_workflow_task();
             builder.start_completion_workflow_task(
                 req.inline_workflow_task.as_ref(),
@@ -2248,20 +2278,12 @@ impl BasicKernel {
                         namespace_id: builder.state.namespace_id,
                         committed: false,
                     });
+                apply_sticky(&mut builder.state);
                 // K7: updates admitted while this task ran still need a
                 // delivery vehicle — schedule a follow-up task. An
                 // update its event delivers needs none: it reaches the worker
                 // in history (`needToSend`, `update/update.go:404-437 @
                 // v1.31.0`).
-                builder.state.sticky = req
-                    .sticky
-                    .as_ref()
-                    .filter(|sticky| !sticky.queue.0.is_empty())
-                    .map(|sticky| StickyAffinity {
-                        worker_identity: inline_identity.clone(),
-                        sticky_queue: sticky.queue.clone(),
-                        schedule_to_start_timeout: sticky.schedule_to_start_timeout,
-                    });
                 if builder
                     .state
                     .versioning_info
@@ -2340,6 +2362,7 @@ impl BasicKernel {
                         target_worker_deployment_version_changed: pending
                             .target_worker_deployment_version_changed,
                         target_version_changed_enabled: pending.target_version_changed_enabled,
+                        target_revision_number: pending.target_revision_number,
                         target_deployment_version: pending.target_deployment_version.clone(),
                     },
                 );
@@ -2349,7 +2372,6 @@ impl BasicKernel {
             };
 
         let worker_version = req.worker_version.clone();
-        let completion_deployment_version = req.deployment_version.clone();
         let wft_completed_event_id = builder.emit(HistoryEventKind::WorkflowTaskCompleted {
             logical_seq: req.token.logical_seq,
             scheduled_event_id,
@@ -2391,24 +2413,21 @@ impl BasicKernel {
         builder
             .state
             .apply_wft_worker_version(worker_version.as_ref(), req.versioning_behavior);
-        builder.state.apply_wft_versioning(
+        if builder.state.apply_wft_versioning(
             req.versioning_behavior,
             req.deployment_version,
             req.worker_deployment_name,
-        );
-
-        // Materialize the task with the queue current before this completion;
-        // only then apply the request's sticky attributes for its commands and
-        // successor (service/history/api/respondworkflowtaskcompleted/api.go:316-342;
-        // service/history/workflow/workflow_task_state_machine.go:766-772 @ v1.31.0).
-        builder.state.sticky = req
-            .sticky
-            .filter(|spec| !spec.queue.0.is_empty())
-            .map(|spec| StickyAffinity {
-                worker_identity: inline_identity.clone(),
-                sticky_queue: spec.queue,
-                schedule_to_start_timeout: spec.schedule_to_start_timeout,
-            });
+        ) {
+            // Only activities already pending at completion need a new
+            // delivery. Commands below schedule directly on the new route
+            // (service/history/workflow/workflow_task_state_machine.go:850-851,1382-1405 @ v1.32.0).
+            builder.redispatch_pending_activities(req.now - pending.scheduled_at);
+        }
+        // The completed event can finish a named move using the deprecated
+        // deployment. Only a remaining move must match the deployment options
+        // (service/history/workflow/workflow_task_state_machine.go:826-838,1336-1352
+        // and service/history/api/respondworkflowtaskcompleted/api.go:222,337-365 @ v1.32.0).
+        apply_sticky(&mut builder.state);
 
         let limits = req.limits;
         let command_sizes = req.command_sizes;
@@ -3904,6 +3923,7 @@ impl BasicKernel {
                     target_worker_deployment_version_changed: pending
                         .target_worker_deployment_version_changed,
                     target_version_changed_enabled: pending.target_version_changed_enabled,
+                    target_revision_number: pending.target_revision_number,
                     target_deployment_version: pending.target_deployment_version.clone(),
                 },
             );
@@ -3931,6 +3951,11 @@ impl BasicKernel {
                 builder.state.completed_update_count,
                 req.advice_policy,
             );
+            // The fork can inherit a notification even though the synthetic
+            // start bypasses matching (service/history/ndc/workflow_resetter.go:601-613 @ v1.32.0).
+            let enabled = req.advice_policy.target_version_changed_enabled;
+            let (changed, target_revision_number) =
+                builder.state.apply_start_target(enabled, None, -1);
             let started = builder.emit_at(
                 req.now,
                 HistoryEventKind::WorkflowTaskStarted {
@@ -3942,10 +3967,10 @@ impl BasicKernel {
                     history_size_bytes: advice.history_size_bytes,
                     suggest_continue_as_new: advice.suggest_continue_as_new,
                     suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
-                    target_worker_deployment_version_changed: pending
-                        .target_worker_deployment_version_changed,
-                    target_version_changed_enabled: pending.target_version_changed_enabled,
-                    target_deployment_version: pending.target_deployment_version.clone(),
+                    target_worker_deployment_version_changed: changed,
+                    target_version_changed_enabled: enabled,
+                    target_revision_number,
+                    target_deployment_version: None,
                 },
             );
             let current = builder
@@ -4127,6 +4152,11 @@ impl BasicKernel {
                         attached_request_id: _,
                         priority,
                     } => {
+                        if !matches!(versioning_override, FieldChange::Unchanged)
+                            || !matches!(priority, FieldChange::Unchanged)
+                        {
+                            refresh_pending_activities(&mut builder.state, Duration::ZERO);
+                        }
                         match versioning_override {
                             FieldChange::Set(value) => {
                                 builder.state.set_versioning_override(Some(value.clone()));
@@ -4333,6 +4363,7 @@ impl BasicKernel {
                 .expect("validated pending workflow task must still exist");
             current.started_event_id = None;
             current.started_at = None;
+            current.clear_start_target();
             // A failed attempt starts a fresh scheduling/heartbeat window even
             // when its Scheduled event is suppressed
             // (workflow_task_state_machine.go:357-391 @ v1.31.0).
@@ -4747,6 +4778,7 @@ impl BasicKernel {
                     schedule_to_start_deadline: None,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                     advice: RecordedAdvice::default(),
                     logical_seq: *logical_seq,
@@ -4770,12 +4802,25 @@ impl BasicKernel {
                 suggest_continue_as_new_reasons,
                 target_worker_deployment_version_changed,
                 target_version_changed_enabled,
+                target_revision_number,
                 target_deployment_version,
                 ..
             } => {
+                // A legacy start could notify a different target at revision
+                // zero despite a decline at zero. The recorded flag is
+                // authoritative for that history, even after the rule changed.
+                if *target_worker_deployment_version_changed
+                    && *target_revision_number == 0
+                    && let Some(info) = state.versioning_info.as_mut()
+                    && info.declined_revision == 0
+                    && info.last_notified_target_version.is_none()
+                {
+                    info.declined_target_version_upgrade = None;
+                }
                 let replayed_decision = state.apply_target_version_observation(
                     *target_version_changed_enabled,
                     target_deployment_version.clone(),
+                    *target_revision_number,
                 );
                 debug_assert_eq!(
                     replayed_decision, *target_worker_deployment_version_changed,
@@ -4791,6 +4836,7 @@ impl BasicKernel {
                     target_worker_deployment_version_changed:
                         *target_worker_deployment_version_changed,
                     target_version_changed_enabled: *target_version_changed_enabled,
+                    target_revision_number: *target_revision_number,
                     target_deployment_version: target_deployment_version.clone(),
                     // Rebuild copies the recorded Advice; it never recomputes it
                     // and reads no thresholds (`mutable_state_rebuilder.go:235-239
@@ -4843,11 +4889,15 @@ impl BasicKernel {
                 state.last_workflow_task_problem = None;
                 state.pending_workflow_task = None;
                 state.apply_wft_worker_version(worker_version.as_ref(), *versioning_behavior);
-                state.apply_wft_versioning(
+                if state.apply_wft_versioning(
                     *versioning_behavior,
                     deployment_version.clone(),
                     worker_deployment_name.clone(),
-                );
+                ) {
+                    // Rebuilding history has no live wait to discount
+                    // (service/history/workflow/workflow_task_state_machine.go:251-253 @ v1.32.0).
+                    refresh_pending_activities(state, Duration::ZERO);
+                }
             }
             HistoryEventKind::WorkflowTaskFailed {
                 logical_seq,
@@ -4885,6 +4935,7 @@ impl BasicKernel {
                         schedule_to_start_deadline: None,
                         target_worker_deployment_version_changed: false,
                         target_version_changed_enabled: false,
+                        target_revision_number: 0,
                         target_deployment_version: None,
                         logical_seq: *logical_seq,
                         scheduled_event_id: *scheduled_event_id,
@@ -4936,6 +4987,7 @@ impl BasicKernel {
                     schedule_to_start_deadline: None,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                     logical_seq: *logical_seq,
                     scheduled_event_id: *scheduled_event_id,
@@ -5428,6 +5480,11 @@ impl BasicKernel {
                         },
                     );
                 }
+                if !matches!(versioning_override, FieldChange::Unchanged)
+                    || !matches!(priority, FieldChange::Unchanged)
+                {
+                    refresh_pending_activities(state, Duration::ZERO);
+                }
                 match versioning_override {
                     FieldChange::Set(value) => {
                         state.set_versioning_override(Some(value.clone()));
@@ -5517,10 +5574,33 @@ fn combined_initial_versioning_info(
     let mut info = inherited.unwrap_or_default();
     if let Some(versioning_override) = versioning_override {
         // The runtime has already checked cross-task-queue membership. The
-        // explicit start override remains the highest-precedence input, while
-        // the inherited source/revision and decline remain durable lineage
-        // (`mutable_state_impl.go:2485-2630 @ v1.31.0`).
+        // explicit override takes precedence without replacing the inherited
+        // fields on the started event (service/history/historybuilder/event_factory.go:80-86 @ v1.32.0).
         info.versioning_override = Some(versioning_override);
+    }
+    Some(info)
+}
+
+// Both retry and cron publish the original decline, but only a continued
+// execution with an inherited pin may suppress future notifications. Apply
+// the same gate during replay so repinning cannot revive an old decline.
+// service/history/workflow/retry.go:215-243,298-301 and
+// service/history/workflow/mutable_state_impl.go:3148-3161 @ v1.32.0
+fn initial_state_versioning(
+    info: Option<WorkflowVersioningInfo>,
+    continued_execution_run_id: Option<RunId>,
+) -> Option<WorkflowVersioningInfo> {
+    let mut info = info?;
+    if info.declined_target_version_upgrade.is_some()
+        && (continued_execution_run_id.is_none()
+            || info.behavior != VersioningBehavior::Pinned
+            || info.deployment_version.is_none())
+    {
+        info.declined_target_version_upgrade = None;
+        info.declined_revision = 0;
+        if info == WorkflowVersioningInfo::default() {
+            return None;
+        }
     }
     Some(info)
 }
@@ -5529,22 +5609,19 @@ fn initial_worker_deployment_name_from_info(
     versioning_info: Option<&WorkflowVersioningInfo>,
 ) -> Option<String> {
     let info = versioning_info?;
-    match info.versioning_override.as_ref() {
-        Some(VersioningOverride::Pinned { version }) => Some(version.deployment_name.clone()),
-        Some(VersioningOverride::AutoUpgrade) | None => info
-            .deployment_version
+    initial_worker_deployment_name(info.versioning_override.as_ref()).or_else(|| {
+        info.deployment_version
             .as_ref()
-            .map(|version| version.deployment_name.clone()),
-    }
+            .map(|version| version.deployment_name.clone())
+    })
 }
 
 fn initial_worker_deployment_name(
     versioning_override: Option<&VersioningOverride>,
 ) -> Option<String> {
-    match versioning_override {
-        Some(VersioningOverride::Pinned { version }) => Some(version.deployment_name.clone()),
-        Some(VersioningOverride::AutoUpgrade) | None => None,
-    }
+    versioning_override
+        .and_then(VersioningOverride::target)
+        .map(|v| v.deployment_name.clone())
 }
 
 fn expect_open(loaded: LoadedRun) -> Result<WorkflowState, Reject> {
@@ -5661,27 +5738,46 @@ fn apply_optional_duration_change(
     }
 }
 
-/// Emit the standard durable activity dispatch effect for a state snapshot.
+// A pending offer may already be in matching. Its stamp must fail at
+// start even when only the behavior changed. Discount the workflow task's
+// wait from schedule-to-start without moving the original close deadline
+// (service/history/workflow/mutable_state_impl.go:9825-9856 and
+// service/history/workflow/timer_sequence.go:317,351-354 @ v1.32.0).
+fn refresh_pending_activities(state: &mut WorkflowState, elapsed: Duration) {
+    for activity in state
+        .activities
+        .values_mut()
+        .filter(|a| a.started_at.is_none())
+    {
+        activity.stamp += 1;
+        if let Some(scheduled) = &mut activity.current_attempt_scheduled_at {
+            *scheduled = deadline_after(*scheduled, elapsed);
+        }
+    }
+}
+
 fn enqueue_activity_dispatch(builder: &mut TransitionBuilder, activity: &ActivityState) {
-    builder.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
+    builder
+        .dispatch_ops
+        .push(activity_dispatch(&builder.state, activity));
+}
+
+fn activity_dispatch(state: &WorkflowState, activity: &ActivityState) -> DispatchOp {
+    DispatchOp::EnqueueActivityTask {
         queue: QueueKey {
-            namespace_id: builder.state.namespace_id,
+            namespace_id: state.namespace_id,
             task_queue: activity.task_queue.clone(),
             task_kind: tokeira_types::TaskKind::Activity,
             deployment: activity
                 .deployment
                 .clone()
-                .or_else(|| builder.state.deployment.clone()),
-            build_id: activity
-                .build_id
-                .clone()
-                .or_else(|| builder.state.build_id.clone()),
+                .or_else(|| state.deployment.clone()),
+            build_id: activity.build_id.clone().or_else(|| state.build_id.clone()),
         },
         activity_id: activity.activity_id.clone(),
         schedule_event_id: activity.schedule_event_id,
         attempt: activity.attempt,
-        dispatch_revision: builder
-            .state
+        dispatch_revision: state
             .versioning_info
             .as_ref()
             .map(|info| info.revision_number)
@@ -5697,8 +5793,8 @@ fn enqueue_activity_dispatch(builder: &mut TransitionBuilder, activity: &Activit
         schedule_to_start_timeout: activity.schedule_to_start_timeout,
         start_to_close_timeout: activity.start_to_close_timeout,
         heartbeat_timeout: activity.heartbeat_timeout,
-        priority: merge_priority(builder.state.priority.as_ref(), activity.priority.as_ref()),
-    });
+        priority: merge_priority(state.priority.as_ref(), activity.priority.as_ref()),
+    }
 }
 
 /// Merge a memo patch using Temporal's null-means-delete semantics.
@@ -6808,6 +6904,7 @@ fn apply_workflow_command(
             parent_close_policy,
             reuse_policy,
             priority,
+            versioning_override,
         } => {
             if builder.state.children.contains_key(&child_workflow_id) {
                 return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
@@ -6850,10 +6947,6 @@ fn apply_workflow_command(
                     )),
                 });
             }
-            // The key count ends attribute validation; then the input, memo
-            // and search attribute sizes, before the pending count
-            // (command_attr_validator.go:524-526;
-            // workflow_task_completed_handler.go:1106-1134 @ v1.31.0).
             reject_if_too_many_search_attributes(
                 sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
                 limits,
@@ -6867,6 +6960,15 @@ fn apply_workflow_command(
                     )
                 },
             )?;
+            // The override follows child attribute validation but precedes
+            // payload and pending limits (service/history/api/command_attr_validator.go:458-546
+            // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1188-1222 @ v1.32.0).
+            let versioning_override = versioning_override.transpose().map_err(|message| {
+                Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                    message: Some(message),
+                }
+            })?;
             reject_if_start_payloads_too_large(
                 sizes,
                 limits,
@@ -6916,6 +7018,7 @@ fn apply_workflow_command(
                     parent_close_policy,
                     priority,
                     reuse_policy,
+                    versioning_override,
                 });
             builder.state.children.insert(
                 child_workflow_id.clone(),
@@ -8780,6 +8883,7 @@ impl TransitionBuilder {
                 target_worker_deployment_version_changed: pending
                     .target_worker_deployment_version_changed,
                 target_version_changed_enabled: pending.target_version_changed_enabled,
+                target_revision_number: pending.target_revision_number,
                 target_deployment_version: pending.target_deployment_version.clone(),
             },
         );
@@ -8912,16 +9016,13 @@ impl TransitionBuilder {
 
     /// Fence and regenerate delivery for an unstarted WFT after its deployment target changes.
     ///
-    /// Temporal v1.31.0 bumps `WorkflowTaskStamp` and regenerates the scheduling
-    /// task without changing history (`mutable_state_impl.go:9178-9212`).
+    /// Temporal bumps `WorkflowTaskStamp` and regenerates the scheduling task
+    /// without changing history (service/history/workflow/mutable_state_impl.go:9861-9892 @ v1.32.0).
     /// Tokeira's broker token is `logical_seq`, so advancing that internal value
     /// makes any already-offered task stale while the replacement effect carries
     /// the same history schedule id and attempt. The effect remains declarative:
     /// only the runtime performs the eventual queue write.
-    fn redispatch_pending_workflow_task_for_transition(
-        &mut self,
-        target: &crate::state::WorkerDeploymentVersionRef,
-    ) {
+    fn redispatch_pending_workflow_task_for_transition(&mut self) {
         let Some(mut pending) = self.state.pending_workflow_task.clone() else {
             return;
         };
@@ -8935,17 +9036,18 @@ impl TransitionBuilder {
         };
         self.state.wft_stamp = self.state.wft_stamp.saturating_add(1);
         pending.logical_seq = logical_seq;
-        pending.target_worker_deployment_version_changed = false;
-        pending.target_version_changed_enabled = false;
-        pending.target_deployment_version = None;
+        pending.clear_start_target();
         self.state.pending_workflow_task = Some(pending);
         self.dispatch_ops.push(DispatchOp::EnqueueWorkflowTask {
             queue: QueueKey {
                 namespace_id: self.state.namespace_id,
                 task_queue: self.state.task_queue.clone(),
                 task_kind: tokeira_types::TaskKind::Workflow,
-                deployment: Some(DeploymentId(target.deployment_name.clone())),
-                build_id: Some(BuildId(target.build_id.clone())),
+                // A transition uses auto-upgrade. Naming a build here would bypass
+                // routing if current changed before publication (service/history/workflow/util.go:216-225
+                // and service/matching/task_queue_partition_manager.go:2355-2374 @ v1.32.0).
+                deployment: None,
+                build_id: None,
             },
             logical_seq,
             sticky_preferred: None,
@@ -8955,15 +9057,30 @@ impl TransitionBuilder {
         });
     }
 
-    /// Fence and regenerate an unstarted WFT after workflow Priority changes.
-    ///
-    /// v1.31.0 advances `WorkflowTaskStamp` and generates another matching task
-    /// for the same scheduled event, while leaving started and speculative
-    /// tasks alone (`MutableStateImpl.reschedulePendingWorkflowTask`,
-    /// mutable_state_impl.go:9178-9212 @ v1.31.0). Tokeira advances the
-    /// equivalent logical delivery identity and emits only a declarative
-    /// post-commit dispatch.
-    fn redispatch_pending_workflow_task_for_priority(&mut self) {
+    fn redispatch_pending_activities(&mut self, elapsed: Duration) {
+        refresh_pending_activities(&mut self.state, elapsed);
+        for activity in self
+            .state
+            .activities
+            .values()
+            .filter(|a| a.started_at.is_none())
+        {
+            self.activity_ops.push(ActivityOp::Upsert(activity.clone()));
+            // Paused attempts still fence old offers. Unpause derives their
+            // replacement from the latest state. Backoff keeps its eligibility
+            // time on the dispatch effect, including across recovery
+            // (service/history/transfer_queue_active_task_executor.go:254-263 @ v1.32.0).
+            if self.state.status != ExecutionStatus::Paused && activity.pause_info.is_none() {
+                self.dispatch_ops
+                    .push(activity_dispatch(&self.state, activity));
+            }
+        }
+    }
+
+    /// A single fresh delivery fences both priority and routing changes,
+    /// preserving the scheduled event and any task already running
+    /// (service/history/workflow/mutable_state_impl.go:5963-5965,9861-9892 @ v1.32.0).
+    fn redispatch_pending_workflow_task_for_options(&mut self, routing_changed: bool) {
         let Some(mut pending) = self.state.pending_workflow_task.clone() else {
             return;
         };
@@ -8977,6 +9094,11 @@ impl TransitionBuilder {
         };
         self.state.wft_stamp = self.state.wft_stamp.saturating_add(1);
         pending.logical_seq = logical_seq;
+        if routing_changed {
+            // The displaced sticky offer's timeout cannot apply to a new
+            // normal-queue delivery of the same scheduled event.
+            pending.schedule_to_start_deadline = None;
+        }
         self.state.pending_workflow_task = Some(pending);
 
         let sticky = self.state.sticky.as_ref().filter(|sticky| {
@@ -9097,6 +9219,7 @@ impl TransitionBuilder {
             schedule_to_start_deadline,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             // Cleared at schedule so the next start recomputes it
             // (workflow_task_state_machine.go:98-99, 158-159 @ v1.31.0).
@@ -9148,10 +9271,12 @@ impl TransitionBuilder {
 
         let target_version_changed_enabled = req.target_version_changed_enabled;
         let target_deployment_version = req.target_deployment_version.clone();
-        let target_worker_deployment_version_changed = self.state.apply_target_version_observation(
-            target_version_changed_enabled,
-            target_deployment_version.clone(),
-        );
+        let (target_worker_deployment_version_changed, target_revision_number) =
+            self.state.apply_start_target(
+                target_version_changed_enabled,
+                target_deployment_version.clone(),
+                req.target_revision_number,
+            );
         let attempt = pending.attempt.max(1);
         // The count operand is the id the next event would receive at this
         // moment (`GetNextEventID()`, workflow_task_state_machine.go:1452 @
@@ -9207,6 +9332,7 @@ impl TransitionBuilder {
                 suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
                 target_worker_deployment_version_changed,
                 target_version_changed_enabled,
+                target_revision_number,
                 target_deployment_version: target_deployment_version.clone(),
             });
             (scheduled, started)
@@ -9222,6 +9348,7 @@ impl TransitionBuilder {
                 suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
                 target_worker_deployment_version_changed,
                 target_version_changed_enabled,
+                target_revision_number,
                 target_deployment_version: target_deployment_version.clone(),
             });
             (pending.scheduled_event_id, started)
@@ -9238,6 +9365,7 @@ impl TransitionBuilder {
         current.attempt = self.state.workflow_task_attempt;
         current.target_worker_deployment_version_changed = target_worker_deployment_version_changed;
         current.target_version_changed_enabled = target_version_changed_enabled;
+        current.target_revision_number = target_revision_number;
         current.target_deployment_version = target_deployment_version;
         // Recorded so a suppressed start's later materialization or synthesis
         // carries exactly this decision (Requirement 2.6).
@@ -9259,17 +9387,11 @@ impl TransitionBuilder {
         }
 
         if let Some(target) = req.deployment_transition {
-            self.state
-                .start_version_transition(
-                    target,
-                    req.deployment_transition_revision_number
-                        .unwrap_or_default(),
-                )
-                .map_err(|error| match error {
-                    crate::state::VersionTransitionError::PinnedWorkflowCannotTransition => {
-                        Reject::PinnedWorkflowCannotTransition
-                    }
-                })?;
+            self.state.start_version_transition(
+                target,
+                req.deployment_transition_revision_number
+                    .unwrap_or_default(),
+            )?;
         }
 
         Ok(())
@@ -9337,6 +9459,7 @@ impl TransitionBuilder {
                         target_worker_deployment_version_changed: pending
                             .target_worker_deployment_version_changed,
                         target_version_changed_enabled: pending.target_version_changed_enabled,
+                        target_revision_number: pending.target_revision_number,
                         target_deployment_version: pending.target_deployment_version.clone(),
                     },
                 );
@@ -9662,8 +9785,19 @@ impl TransitionBuilder {
             deployment_transition_revision_number: None,
             polled_task_queue: queue.task_queue,
             now: self.now,
-            target_version_changed_enabled: false,
-            target_deployment_version: None,
+            // Inline delivery has no matching answer, but a previous
+            // notification may still be outstanding (service/history/api/respondworkflowtaskcompleted/api.go:624-635,751-762 @ v1.32.0).
+            target_version_changed_enabled: inline.advice_policy.target_version_changed_enabled,
+            target_revision_number: -1,
+            // Inline starts take their legacy build from the completing
+            // worker's versioned stamp (service/history/api/respondworkflowtaskcompleted/api.go:744-762 @ v1.32.0).
+            target_deployment_version: worker_version
+                .and_then(|worker| worker.stamp.as_ref())
+                .filter(|stamp| stamp.use_versioning && self.state.assigned_build_id().is_some())
+                .map(|stamp| crate::WorkerDeploymentVersionRef {
+                    deployment_name: String::new(),
+                    build_id: stamp.build_id.clone(),
+                }),
         })?;
         // Publication consumes explicit ops, so final-state row derivation alone
         // cannot prevent the poll race. Remove the only offer-producing effect
@@ -9700,6 +9834,20 @@ impl TransitionBuilder {
             self.state.completed_update_count,
             advice_policy,
         );
+        // The reserved poll matched the start queue exactly. Snapshot its
+        // legacy build for the same check as an ordinary poll start
+        // (service/history/workflow/workflow_task_state_machine.go:224-243 @ v1.32.0).
+        let target = self
+            .state
+            .assigned_build_id()
+            .map(|id| crate::WorkerDeploymentVersionRef {
+                deployment_name: String::new(),
+                build_id: id.0.clone(),
+            });
+        // An eager first task bypasses matching (service/history/api/create_workflow_util.go:107-118 @ v1.32.0).
+        let enabled = advice_policy.target_version_changed_enabled;
+        let (changed, target_revision_number) =
+            self.state.apply_start_target(enabled, target.clone(), -1);
         let started_event_id = self.emit(HistoryEventKind::WorkflowTaskStarted {
             logical_seq: pending.logical_seq,
             scheduled_event_id: pending.scheduled_event_id,
@@ -9709,9 +9857,10 @@ impl TransitionBuilder {
             history_size_bytes: advice.history_size_bytes,
             suggest_continue_as_new: advice.suggest_continue_as_new,
             suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
-            target_worker_deployment_version_changed: false,
-            target_version_changed_enabled: false,
-            target_deployment_version: None,
+            target_worker_deployment_version_changed: changed,
+            target_version_changed_enabled: enabled,
+            target_revision_number,
+            target_deployment_version: target.clone(),
         });
         let current = self
             .state
@@ -9721,6 +9870,10 @@ impl TransitionBuilder {
         current.started_event_id = Some(started_event_id);
         current.started_at = Some(self.now);
         current.attempt = attempt;
+        current.target_worker_deployment_version_changed = changed;
+        current.target_version_changed_enabled = enabled;
+        current.target_revision_number = target_revision_number;
+        current.target_deployment_version = target;
         current.advice = advice;
     }
 
@@ -9957,14 +10110,9 @@ fn resolve_versioning_override_change(
         VersioningOverrideChange::Set(value) => Some(value),
         VersioningOverrideChange::Clear => None,
         VersioningOverrideChange::SetImpliedPinned => {
-            let behavior = state.effective_behavior();
-            if behavior != VersioningBehavior::Pinned {
-                return Err(implied_pinned_reject(state, behavior));
-            }
-            let version = state
-                .effective_deployment()
+            let version = implied_pinned_version(state)?
                 .cloned()
-                .ok_or_else(|| implied_pinned_reject(state, behavior))?;
+                .ok_or(Reject::MissingPinnedVersion)?;
             Some(VersioningOverride::Pinned { version })
         }
     };
@@ -9976,6 +10124,19 @@ fn resolve_versioning_override_change(
         Some(value) => FieldChange::Set(value),
         None => FieldChange::Clear,
     })
+}
+
+/// Resolve the implied pin precondition for the loaded transition. A pinned
+/// run without a version passes this check. Structural validation then sees
+/// an absent version (service/history/api/updateworkflowoptions/api.go:67-85 @ v1.32.0).
+pub fn implied_pinned_version(
+    state: &WorkflowState,
+) -> Result<Option<&crate::WorkerDeploymentVersionRef>, Reject> {
+    let behavior = state.effective_behavior();
+    if behavior != VersioningBehavior::Pinned {
+        return Err(implied_pinned_reject(state, behavior));
+    }
+    Ok(state.effective_deployment())
 }
 
 fn implied_pinned_reject(state: &WorkflowState, behavior: VersioningBehavior) -> Reject {
@@ -10026,6 +10187,17 @@ fn activity_id_not_started_details() -> Payloads {
         metadata,
         external_payloads: Vec::new(),
     }])
+}
+
+impl From<VersionTransitionError> for Reject {
+    fn from(error: VersionTransitionError) -> Self {
+        match error {
+            VersionTransitionError::PinnedWorkflowCannotTransition => {
+                Self::PinnedWorkflowCannotTransition
+            }
+            VersionTransitionError::AlreadyEffective => Self::DeploymentAlreadyEffective,
+        }
+    }
 }
 
 /// Reasons the kernel rejects a command.
@@ -10096,11 +10268,20 @@ pub enum Reject {
     /// A `WorkflowTaskStarted` transition attempted to move a pinned workflow.
     #[error("pinned workflow cannot start a deployment-version transition")]
     PinnedWorkflowCannotTransition,
+    /// An internal error because both start paths must skip a matching poller
+    /// (service/history/workflow/mutable_state_impl.go:9756-9759 @ v1.32.0).
+    #[error("{}", VersionTransitionError::AlreadyEffective)]
+    DeploymentAlreadyEffective,
     /// An execution-options mutation is structurally valid but incompatible
     /// with authoritative run state. The edge maps this state-dependent reject
     /// to `FAILED_PRECONDITION`, matching updateworkflowoptions at v1.31.0.
     #[error("{0}")]
     InvalidVersioningOverride(String),
+    /// A pinned run can lack a deployment. Inference then passes and
+    /// structural validation fails (service/history/api/updateworkflowoptions/api.go:67-85
+    /// and common/worker_versioning/worker_versioning.go:762-769 @ v1.32.0).
+    #[error("must provide version if override is pinned.")]
+    MissingPinnedVersion,
     /// Append-only callback attachment would exceed the configured per-run
     /// limit. Temporal evaluates the total against mutable state and returns
     /// `FAILED_PRECONDITION` (`addCompletionCallbacksHsm`,

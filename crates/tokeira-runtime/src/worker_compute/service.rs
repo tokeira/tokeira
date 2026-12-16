@@ -560,12 +560,14 @@ mod tests {
             namespace_id,
             name: DeploymentName("deployment".to_owned()),
             create_time: OffsetDateTime::UNIX_EPOCH,
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig::default(),
             last_modifier_identity: "test".to_owned(),
             manager_identity: None,
             routing_config_update_state: RoutingConfigUpdateState::Completed,
             versions: BTreeMap::from([(version.build_id.clone(), version)]),
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::new(),
         }
     }
@@ -613,6 +615,7 @@ mod tests {
         let reconciler = WorkerComputeReconciler::new(
             deployment_repository.clone(),
             controller_repository.clone(),
+            NexusEndpointRegistry::default(),
             owner,
         );
         let sampler = WorkerComputeQueueSampler::new(

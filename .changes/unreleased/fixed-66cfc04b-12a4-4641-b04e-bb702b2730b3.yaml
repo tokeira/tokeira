@@ -1,0 +1,5 @@
+kind: fixed
+body: The namespace limit counts each worker deployment once, even on concurrent creates. Failed queue checks keep started versions. Anonymous version deletion uses a request UUID.
+time: 2026-12-15T17:00:16+00:00
+custom:
+    Slice: 66cfc04b-12a4-4641-b04e-bb702b2730b3

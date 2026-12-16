@@ -237,8 +237,7 @@ pub struct HistoryEvent {
     pub happened_at: OffsetDateTime,
     pub kind: HistoryEventKind,
     /// Appended last, with `user_metadata`: postcard is positional, so these two
-    /// fields live only in the shared new history-batch envelope version (see Data
-    /// Models).
+    /// fields live only in the shared TKH3 layout (see Data Models).
     pub event_group_markers: Vec<EventGroupMarker>,
     /// A command's user metadata, copied as sent (workflow_task_completed_handler.go:382-384
     /// @ v1.32.0). The started event keeps its own metadata inside its kind.
@@ -280,7 +279,7 @@ This spec follows the umbrella's shared rule for stored history (`.kiro/specs/te
 
 | Change | Where | Stored-format effect |
 |---|---|---|
-| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | A batch with any marker or command metadata uses TKH3. Every other batch uses TKH2 with unchanged bytes and History Size. The frozen decoder for TKHB and TKH2 supplies empty markers and absent metadata. In TKH3 each unannotated event costs two additional bytes for the empty list and absent option. Reset measures both layouts because the last event can select TKH3 for the entire batch. |
+| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | A batch with any marker, command metadata, Nexus cancellation failure, child override or routing revision uses TKH3. Every other batch uses TKH2 with unchanged bytes and History Size. The frozen decoder for TKHB and TKH2 supplies empty markers and absent metadata. In TKH3 each unannotated event uses two bytes for the empty list and absent option. Reset measures both layouts because the last event can select TKH3 for the entire batch. |
 | `WorkflowTaskCompletedRequest.command_annotations` | kernel command | None: commands are not persisted |
 | `WorkflowTaskFailedCause::Reported(i32)` | kernel enum, appended as the last variant | Older blobs decode unchanged, because postcard writes a variant's index; no envelope moves. The cause is stored in two places: the `WorkflowTaskFailed` event in a history batch, and `WorkflowTaskProblem::Failed` in the run's hot state (`crates/tokeira-kernel/src/state.rs:26`). The hot-state envelope does not move for it |
 
@@ -368,11 +367,12 @@ them byte for byte.
 
 ### Property 6: Each batch is written in the oldest layout that holds it, and every layout reads
 
-*For any* generated batch of events, the writer uses the new envelope version if and
-only if some event holds a marker or command metadata; a batch without them encodes to
-exactly the bytes the previous layout would write. *For any* batch encoded in either
-layout, and *for any* frozen fixture the current release wrote, decoding returns the
-encoded events, with empty markers and no metadata for the previous layout.
+*For any* generated batch of events, the writer uses TKH3 if and only if some event
+holds a marker, command metadata, a Nexus cancellation failure, a child override or a
+nonzero routing revision. Otherwise the batch keeps its exact TKH2 bytes.
+*For any* batch encoded in either layout, and *for any* frozen fixture the current
+release wrote, decoding returns the encoded events, with empty markers and no
+metadata for the previous layout.
 
 **Validates: Requirements 9.5–9.7 and Data Models**
 

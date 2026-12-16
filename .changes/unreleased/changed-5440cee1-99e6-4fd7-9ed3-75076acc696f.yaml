@@ -1,0 +1,5 @@
+kind: changed
+body: Child starts honor versioning overrides and drained targets reactivate by default. Older nodes cannot read runs whose history records an explicit child override.
+time: 2026-12-14T15:09:38+00:00
+custom:
+    Slice: 5440cee1-99e6-4fd7-9ed3-75076acc696f

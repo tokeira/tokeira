@@ -14,8 +14,7 @@ use tokeira_kernel::{
     Command, HistoryEventKind, Link, LinkWorkflowEventReference, NexusCancellationAttemptOutcome,
     NexusCancellationAttemptedRequest, NexusCancellationRetryRequest,
     NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
-    OperationKind, PendingNexusOperation, WorkerDeploymentVersionRef,
-    limits::SYSTEM_NEXUS_ENDPOINT,
+    OperationKind, PendingNexusOperation, limits::SYSTEM_NEXUS_ENDPOINT,
 };
 use tokeira_proto::{conversions::common::failure_to_payload, enums::EventType};
 use tokeira_storage::{CommitResult, OperationRow, RecoveryError, RunRepository};
@@ -27,9 +26,9 @@ use super::super::{
 use crate::{
     nexus::{
         EndpointTarget, NEXUS_MIN_REQUEST_TIMEOUT, NEXUS_REQUEST_TIMEOUT, NexusCancelResult,
-        NexusDeliveryAuthority, NexusQueueKey, NexusRequestOptions, NexusStartCallback,
-        NexusStartResult, NexusTaskRequest, NexusTransportError, NexusWorkflowAttempt,
-        evaluate_nexus_timeout, nexus_backoff_at,
+        NexusDeliveryAuthority, NexusRequestOptions, NexusStartCallback, NexusStartResult,
+        NexusTaskRequest, NexusTransportError, NexusWorkflowAttempt, evaluate_nexus_timeout,
+        nexus_backoff_at,
     },
     nexus_http::{
         HEADER_OPERATION_TIMEOUT, NexusResponseError, cancel_headers, http_headers, post_error,
@@ -364,14 +363,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             // using the phase snapshot that existed before it committed.
             return Ok(());
         }
-        let version = source.effective_deployment().cloned();
         match row.incarnation.key.kind {
             OperationKind::NexusStart => {
-                self.invoke_nexus_start(&row, &source, pending, version, &acquisition, owner)
+                self.invoke_nexus_start(&row, &source, pending, &acquisition, owner)
                     .await
             }
             OperationKind::NexusCancel => {
-                self.invoke_nexus_cancel(&row, pending, version, &acquisition, owner)
+                self.invoke_nexus_cancel(&row, pending, &acquisition, owner)
                     .await
             }
             _ => Err(RecoveryError::InvalidIdentity {
@@ -563,7 +561,6 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         row: &OperationRow,
         source: &tokeira_kernel::WorkflowState,
         pending: PendingNexusOperation,
-        originator_version: Option<WorkerDeploymentVersionRef>,
         acquisition: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
     ) -> Result<()> {
@@ -776,24 +773,26 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 callback_url,
                                 callback_token,
                             };
+                            // Routing can wait on storage. Charge that wait to the same
+                            // call as matching and the worker reply (components/nexusoperations/executors.go:253-276 @ v1.32.0).
+                            let authority = NexusDeliveryAuthority::for_operation(
+                                row.clone(),
+                                acquisition.clone(),
+                                now,
+                                timeouts.request,
+                                &pending,
+                            );
                             self.nexus_broker
                                 .publish_recoverable_workflow(
-                                    NexusQueueKey::from_version(
-                                        *namespace_id,
-                                        task_queue.clone(),
-                                        originator_version.as_ref(),
-                                    ),
+                                    self.nexus_broker
+                                        .dispatch_queue(*namespace_id, task_queue.clone())
+                                        .await?,
                                     originator_run_key,
                                     operation_id,
                                     scheduled_event_id,
                                     delivery,
                                     request,
-                                    NexusDeliveryAuthority::new(
-                                        row.clone(),
-                                        acquisition.clone(),
-                                        now,
-                                        timeouts.request,
-                                    ),
+                                    authority,
                                     timeouts.headers,
                                 )
                                 .await;
@@ -826,7 +825,6 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         &self,
         row: &OperationRow,
         pending: PendingNexusOperation,
-        originator_version: Option<WorkerDeploymentVersionRef>,
         acquisition: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
     ) -> Result<()> {
@@ -1039,24 +1037,24 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     operation: pending.operation.clone(),
                     operation_token: pending.operation_token.clone(),
                 };
+                let authority = NexusDeliveryAuthority::for_operation(
+                    row.clone(),
+                    acquisition.clone(),
+                    sent_at,
+                    timeouts.request,
+                    &pending,
+                );
                 self.nexus_broker
                     .publish_recoverable_workflow(
-                        NexusQueueKey::from_version(
-                            *namespace_id,
-                            task_queue.clone(),
-                            originator_version.as_ref(),
-                        ),
+                        self.nexus_broker
+                            .dispatch_queue(*namespace_id, task_queue.clone())
+                            .await?,
                         originator_run_key,
                         operation_id,
                         scheduled_event_id,
                         delivery,
                         request,
-                        NexusDeliveryAuthority::new(
-                            row.clone(),
-                            acquisition.clone(),
-                            sent_at,
-                            timeouts.request,
-                        ),
+                        authority,
                         timeouts.headers,
                     )
                     .await;

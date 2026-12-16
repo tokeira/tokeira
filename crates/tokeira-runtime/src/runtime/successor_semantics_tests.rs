@@ -1,20 +1,26 @@
 //! Successor contracts exercised through the real runtime, kernel and memory store.
 //! Explicit scanner calls and request times make failures reproducible without sleeps.
 
-use super::*;
+use super::{
+    repair_tests::{Point, Repo},
+    *,
+};
 use crate::{
     successor::started_event_inputs,
     timeout::{WorkflowTimeoutViolation, submit_workflow_timeout},
     update::{UpdateResolution, UpdateWaitPolicy},
 };
+use metrics_util::debugging::DebuggingRecorder;
 use proptest::prelude::*;
 use prost::Message as _;
+use std::sync::atomic::Ordering;
 use tokeira_kernel::{
     BasicKernel, HistoryEvent, Kernel, Link, RetryState, StartWorkflowTaskRequest,
-    WorkflowStartDelayElapsedRequest,
+    VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef, WorkerVersionStamp,
+    WorkflowStartDelayElapsedRequest, WorkflowTaskWorkerVersion, WorkflowVersioningInfo,
 };
 use tokeira_proto::failure::{ApplicationFailureInfo, Failure, failure::FailureInfo};
-use tokeira_storage::{InMemoryStore, WriteFence};
+use tokeira_storage::{InMemoryStore, WorkerDeploymentRepository, WriteFence};
 use tokeira_types::{Memo, SearchAttrValue, SearchAttributes};
 
 fn clock() -> OffsetDateTime {
@@ -134,6 +140,14 @@ async fn start_task(
     runtime: &TokeiraRuntime<InMemoryStore>,
     request: &StartRequest,
 ) -> WorkflowTaskCompletedRequest {
+    start_task_on(runtime, request, None).await
+}
+
+async fn start_task_on(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    request: &StartRequest,
+    target_deployment_version: Option<WorkerDeploymentVersionRef>,
+) -> WorkflowTaskCompletedRequest {
     let LoadedRun::Existing(state) = runtime.repo.load_run(request.run_key).await.unwrap() else {
         panic!("missing run")
     };
@@ -152,7 +166,8 @@ async fn start_task(
                 polled_task_queue: request.task_queue.clone(),
                 now: request.now + Duration::milliseconds(1),
                 target_version_changed_enabled: false,
-                target_deployment_version: None,
+                target_revision_number: 0,
+                target_deployment_version,
             }),
         )
         .await
@@ -243,7 +258,7 @@ async fn timeout_at(
     .unwrap();
 }
 
-fn continue_command(start: &StartRequest) -> WorkflowCommand {
+pub(super) fn continue_command(start: &StartRequest) -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
         new_run_id: RunId::new(),
         workflow_type: start.workflow_type.clone(),
@@ -1083,4 +1098,558 @@ async fn run_timeout_retry_one_nanosecond_before_expiration_starts_new_run() {
         RetryState::InProgress,
     )
     .await;
+}
+
+fn execution_of(start: &StartRequest) -> ExecutionRef {
+    ExecutionRef {
+        namespace_id: start.namespace_id,
+        workflow_id: start.workflow_id.clone(),
+        run_id: Some(start.run_id),
+    }
+}
+
+fn version(build: &str) -> WorkerDeploymentVersionRef {
+    WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: build.into(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_one_time_override_refuses_each_close_as_unhandled() {
+    for kind in 0..3 {
+        let runtime = runtime().await;
+        let start = request(vec![1]);
+        let mut reply = seed_history(&runtime, &start, 0).await;
+        reply.commands = vec![match kind {
+            0 => continue_command(&start),
+            1 => WorkflowCommand::FailWorkflow { failure: failure() },
+            _ => WorkflowCommand::CompleteWorkflow {
+                result: Payloads::default(),
+            },
+        }];
+        let movement = VersioningOverride::OneTime {
+            target: version("b"),
+        };
+        runtime
+            .update_workflow_execution_options(
+                execution_of(&start),
+                VersioningOverrideChange::Set(movement.clone()),
+                FieldChange::Unchanged,
+                RequestContext::unattributed(start.now),
+                None,
+                crate::VersionReactivation::Unchecked,
+            )
+            .await
+            .unwrap();
+        let error = runtime.complete_workflow_task(reply).await.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::InvalidWorkflowCommand>()
+                .unwrap()
+                .message,
+            "UnhandledCommand"
+        );
+        let LoadedRun::Existing(stored) = runtime.repo.load_run(start.run_key).await.unwrap()
+        else {
+            panic!("missing run")
+        };
+        assert!(stored.is_open());
+        assert_eq!(stored.versioning_override(), Some(&movement));
+        assert!(successor(&runtime, &start).await.is_none());
+        assert!(runtime.repo.history_snapshot().await[&start.run_key].iter().any(|event|
+            matches!(&event.kind, HistoryEventKind::WorkflowExecutionOptionsUpdated {
+                versioning_override: FieldChange::Set(value), .. } if value == &movement)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects() {
+    for expected in [
+        crate::WorkflowTaskPageError::MissingDeployment,
+        crate::WorkflowTaskPageError::WrongBuild {
+            expected: "old".into(),
+            actual: "new".into(),
+        },
+        crate::WorkflowTaskPageError::VersioningRequired,
+    ] {
+        let runtime = runtime().await;
+        let mut start = request(vec![1]);
+        if expected != crate::WorkflowTaskPageError::VersioningRequired {
+            start.build_id = Some(BuildId("new".into()));
+        }
+        start.inherited_versioning_info = Some(WorkflowVersioningInfo {
+            most_recent_worker_version_stamp: Some(WorkerVersionStamp {
+                build_id: "old".into(),
+                use_versioning: true,
+            }),
+            ..Default::default()
+        });
+        runtime.start_workflow(start.clone()).await.unwrap();
+        runtime
+            .update_workflow(
+                execution_of(&start),
+                AdmittedUpdateRequest::new("update", "name", Payloads::default()),
+                RequestContext::unattributed(start.now),
+                Duration::ZERO,
+                UpdateWaitPolicy::Admitted,
+                0,
+                false,
+            )
+            .await
+            .unwrap();
+        runtime
+            .update_registry
+            .clear_waiter(start.run_key, "update");
+        let mut reply = start_task_on(
+            &runtime,
+            &start,
+            Some(WorkerDeploymentVersionRef {
+                deployment_name: String::new(),
+                build_id: "old".into(),
+            }),
+        )
+        .await;
+        if expected == crate::WorkflowTaskPageError::MissingDeployment {
+            reply.versioning_behavior = VersioningBehavior::Pinned;
+        }
+        reply.worker_version = Some(WorkflowTaskWorkerVersion {
+            binary_checksum: String::new(),
+            stamp: Some(WorkerVersionStamp {
+                build_id: "new".into(),
+                use_versioning: false,
+            }),
+        });
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        assert!(runtime.update_registry.attach_waiter(
+            start.run_key,
+            "update",
+            UpdateWaitPolicy::Completed,
+            tx,
+        ));
+        assert_eq!(
+            runtime
+                .update_registry
+                .take_task_updates(&reply.token)
+                .len(),
+            1
+        );
+        let (response_tx, mut query) = tokio::sync::oneshot::channel();
+        runtime
+            .buffered_queries
+            .buffer(
+                start.run_key,
+                crate::buffered_queries::BufferedQuery {
+                    query_id: "q".into(),
+                    query_type: "query".into(),
+                    query_args: Payloads::default(),
+                    required_barrier: reply.token.started_event_id,
+                    deadline: runtime.clock.now() + Duration::minutes(1),
+                    enqueued_at: std::time::Instant::now(),
+                    response_tx,
+                },
+            )
+            .unwrap();
+        reply.commands = vec![WorkflowCommand::UpdateRejected {
+            update_id: "update".into(),
+            failure: failure(),
+        }];
+        let stored = runtime.repo.load_run(start.run_key).await.unwrap();
+        let history = runtime.repo.history_snapshot().await;
+        let effects = runtime.repo.snapshot().await.unwrap();
+        let recorder = DebuggingRecorder::new();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        let error = runtime
+            .complete_workflow_task_with_deployment(reply.clone(), CompletionDeployment::None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::WorkflowTaskPageError>(),
+            Some(&expected),
+            "{error}"
+        );
+        assert_eq!(runtime.repo.load_run(start.run_key).await.unwrap(), stored);
+        assert_eq!(runtime.repo.history_snapshot().await, history);
+        assert_eq!(runtime.repo.snapshot().await.unwrap(), effects);
+        assert_eq!(
+            runtime.update_registry.sent_update_ids(start.run_key),
+            ["update"]
+        );
+        assert!(runtime.buffered_queries.has_buffered(start.run_key));
+        assert!(matches!(
+            query.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            runtime
+                .update_registry
+                .take_entry_waiters(start.run_key, "update")
+                .len(),
+            1
+        );
+        assert!(
+            !recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .iter()
+                .any(|(key, ..)| key.key().name() == crate::metrics::WORKFLOW_TASK_COMPLETED_TOTAL)
+        );
+        if matches!(expected, crate::WorkflowTaskPageError::WrongBuild { .. }) {
+            reply.commands.clear();
+            reply.worker_version.as_mut().unwrap().stamp = Some(WorkerVersionStamp {
+                build_id: "old".into(),
+                use_versioning: true,
+            });
+            runtime
+                .complete_workflow_task_with_deployment(reply, CompletionDeployment::None)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_task_without_a_recorded_target_expects_an_empty_build() {
+    let runtime = runtime().await;
+    let mut start = request(vec![1]);
+    start.build_id = Some(BuildId("assigned".into()));
+    runtime.start_workflow(start.clone()).await.unwrap();
+    let mut reply = start_task(&runtime, &start).await;
+    reply.commands.clear();
+    reply.worker_version = Some(WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(WorkerVersionStamp {
+            build_id: "assigned".into(),
+            use_versioning: true,
+        }),
+    });
+    let error = runtime
+        .complete_workflow_task_with_deployment(reply.clone(), CompletionDeployment::None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::WorkflowTaskPageError>(),
+        Some(&crate::WorkflowTaskPageError::WrongBuild {
+            expected: String::new(),
+            actual: "assigned".into()
+        })
+    );
+    reply.worker_version = None;
+    runtime
+        .complete_workflow_task_with_deployment(reply, CompletionDeployment::None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn implied_pin_checks_the_filled_version_before_the_mask() {
+    for behavior in [1, 42, -1] {
+        for case in 0..5 {
+            let runtime = runtime().await;
+            let repo = runtime.repo.clone();
+            let runtime = runtime.with_worker_deployment_repository(repo.clone());
+            let mut start = request(vec![1]);
+            start.workflow_id = tokeira_types::WorkflowId("w".into());
+            start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+            start.task_queue = TaskQueueName("q".into());
+            start.inherited_versioning_info = Some(WorkflowVersioningInfo {
+                behavior: match case {
+                    0 => VersioningBehavior::AutoUpgrade,
+                    1 => VersioningBehavior::Unspecified,
+                    _ => VersioningBehavior::Pinned,
+                },
+                deployment_version: (case != 4).then(|| version("b")),
+                ..Default::default()
+            });
+            if case == 2 {
+                runtime
+                    .deployment_registry()
+                    .unwrap()
+                    .register_polled_deployment(crate::RegisterPolledDeployment {
+                        namespace_id: start.namespace_id,
+                        deployment_name: tokeira_storage::DeploymentName("d".into()),
+                        build_id: tokeira_storage::BuildId("b".into()),
+                        task_queue: "q".into(),
+                        task_queue_type: tokeira_storage::DeploymentTaskQueueType::Workflow,
+                        identity: "worker".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            runtime.start_workflow(start.clone()).await.unwrap();
+            let partial = "error applying update_options: versioning_override doesn't support partial updates";
+            if case == 2 {
+                let CommitResult::Applied { new_state } = runtime
+                    .update_workflow_execution_options(
+                        execution_of(&start),
+                        VersioningOverrideChange::Unchanged,
+                        FieldChange::Set(tokeira_kernel::Priority {
+                            priority_key: 1,
+                            fairness_key: String::new(),
+                            fairness_weight: 0.0,
+                        }),
+                        RequestContext {
+                            request_id: RequestId("priority-only".into()),
+                            ..RequestContext::unattributed(start.now)
+                        },
+                        Some(ImpliedPin {
+                            behavior,
+                            merge_fault: None,
+                        }),
+                        crate::VersionReactivation::Unchecked,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("priority refused")
+                };
+                assert!(new_state.versioning_override().is_none());
+                assert_eq!(new_state.priority.unwrap().priority_key, 1);
+            }
+            let before = repo.load_run(start.run_key).await.unwrap();
+            for merge_fault in [Some(partial.to_owned()), None] {
+                let check = Some(ImpliedPin {
+                    behavior,
+                    merge_fault: merge_fault.clone(),
+                });
+                let change = if merge_fault.is_none() {
+                    VersioningOverrideChange::SetImpliedPinned
+                } else {
+                    VersioningOverrideChange::Unchanged
+                };
+                let result = runtime
+                    .update_workflow_execution_options(
+                        execution_of(&start),
+                        change,
+                        FieldChange::Unchanged,
+                        RequestContext::unattributed(start.now),
+                        check,
+                        crate::VersionReactivation::Unchecked,
+                    )
+                    .await;
+                if case == 2 && merge_fault.is_none() {
+                    let CommitResult::Applied { new_state } = result.unwrap() else {
+                        panic!("pin refused")
+                    };
+                    let expected = if behavior == 1 {
+                        VersioningOverride::Pinned {
+                            version: version("b"),
+                        }
+                    } else {
+                        VersioningOverride::PinnedUnrecognised {
+                            version: version("b"),
+                            behavior,
+                        }
+                    };
+                    assert_eq!(new_state.versioning_override(), Some(&expected));
+                    assert_eq!(expected.target().is_some(), behavior == 1);
+                    continue;
+                }
+                let error = result.unwrap_err();
+                match case {
+                    0 | 1 => {
+                        let name = if case == 0 { "AutoUpgrade" } else { "Unspecified" };
+                        assert!(matches!(error.downcast_ref::<crate::KernelRejected>(),
+                            Some(crate::KernelRejected(tokeira_kernel::Reject::InvalidVersioningOverride(message)))
+                            if *message == format!("must specify a specific pinned override version because workflow with id w has behavior {name} and is not yet pinned to any version")), "{error}");
+                    }
+                    2 => assert_eq!(error.to_string(), partial),
+                    3 => assert_eq!(
+                        error.downcast_ref::<crate::RegistryError>(),
+                        Some(&crate::RegistryError::FailedPrecondition(
+                            "Pinned version 'd:b' is not present in task queue 'q' of type 'Workflow'".into()
+                        ))
+                    ),
+                    _ => assert_eq!(error.to_string(), "must provide version if override is pinned."),
+                }
+                assert_eq!(repo.load_run(start.run_key).await.unwrap(), before);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn implied_pin_reloads_a_new_version_after_conflict() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let runtime = TokeiraRuntime::new_with_config(repo.clone(), RuntimeConfig::default())
+        .with_worker_deployment_repository(Arc::new(repo.inner.clone()));
+    let mut start = request(vec![1]);
+    start.versioning_override = Some(VersioningOverride::Pinned {
+        version: version("old"),
+    });
+    runtime
+        .deployment_registry()
+        .unwrap()
+        .register_polled_deployment(crate::RegisterPolledDeployment {
+            namespace_id: start.namespace_id,
+            deployment_name: tokeira_storage::DeploymentName("d".into()),
+            build_id: tokeira_storage::BuildId("old".into()),
+            task_queue: start.task_queue.0.clone(),
+            task_queue_type: tokeira_storage::DeploymentTaskQueueType::Workflow,
+            identity: "worker".into(),
+        })
+        .await
+        .unwrap();
+    runtime.start_workflow(start.clone()).await.unwrap();
+    let racing = BasicKernel
+        .apply(
+            repo.load_run(start.run_key).await.unwrap(),
+            Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+                versioning_override: VersioningOverrideChange::Set(VersioningOverride::Pinned {
+                    version: version("new"),
+                }),
+                completion_callbacks: FieldChange::Unchanged,
+                priority: FieldChange::Unchanged,
+                attached_completion_callbacks: vec![],
+                attached_links: vec![],
+                attached_request_id: None,
+                request: RequestContext::unattributed(start.now),
+                now: start.now,
+                completion_callback_limit: None,
+            }),
+        )
+        .unwrap();
+    let (entered, resume) = repo.pause(Point::Commit);
+    let race = async {
+        entered.await.unwrap();
+        assert!(matches!(
+            repo.inner
+                .commit_transition(start.run_key, racing, WriteFence::Unfenced)
+                .await
+                .unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        let before = repo.load_run(start.run_key).await.unwrap();
+        resume.send(()).unwrap();
+        before
+    };
+    let update = runtime.update_workflow_execution_options(
+        execution_of(&start),
+        VersioningOverrideChange::SetImpliedPinned,
+        FieldChange::Unchanged,
+        RequestContext::unattributed(start.now),
+        Some(ImpliedPin {
+            behavior: 42,
+            merge_fault: None,
+        }),
+        crate::VersionReactivation::Unchecked,
+    );
+    let (before, result) = tokio::join!(race, update);
+    assert_eq!(repo.commit_conflicts.load(Ordering::SeqCst), 1);
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<crate::RegistryError>(),Some(crate::RegistryError::FailedPrecondition(text)) if text.contains("'d:new'")),
+        "{error}"
+    );
+    assert_eq!(repo.load_run(start.run_key).await.unwrap(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn priority_update_after_concurrent_clear_does_not_reactivate_the_old_pin() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let runtime = TokeiraRuntime::new_with_config(repo.clone(), RuntimeConfig::default())
+        .with_worker_deployment_repository(Arc::new(repo.inner.clone()));
+    let mut start = request(vec![1]);
+    start.versioning_override = Some(VersioningOverride::Pinned {
+        version: version("old"),
+    });
+    let key = tokeira_storage::DeploymentKey {
+        namespace_id: start.namespace_id,
+        deployment_name: tokeira_storage::DeploymentName("d".into()),
+    };
+    let build = tokeira_storage::BuildId("old".into());
+    let registry = runtime.deployment_registry().unwrap();
+    registry
+        .register_polled_deployment(crate::RegisterPolledDeployment {
+            namespace_id: key.namespace_id,
+            deployment_name: key.deployment_name.clone(),
+            build_id: build.clone(),
+            task_queue: start.task_queue.0.clone(),
+            task_queue_type: tokeira_storage::DeploymentTaskQueueType::Workflow,
+            identity: "worker".into(),
+        })
+        .await
+        .unwrap();
+    runtime.start_workflow(start.clone()).await.unwrap();
+    registry
+        .apply_version_drainage(
+            key.namespace_id,
+            key.deployment_name.clone(),
+            build.clone(),
+            tokeira_storage::VersionDrainageStatus::Drained,
+        )
+        .await
+        .unwrap();
+    let clear = BasicKernel
+        .apply(
+            repo.load_run(start.run_key).await.unwrap(),
+            Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+                versioning_override: VersioningOverrideChange::Clear,
+                priority: FieldChange::Unchanged,
+                completion_callbacks: FieldChange::Unchanged,
+                attached_completion_callbacks: vec![],
+                attached_links: vec![],
+                attached_request_id: None,
+                request: RequestContext::unattributed(start.now),
+                now: start.now,
+                completion_callback_limit: None,
+            }),
+        )
+        .unwrap();
+    let (entered, resume) = repo.pause(Point::Commit);
+    let race = async {
+        entered.await.unwrap();
+        assert!(matches!(
+            repo.inner
+                .commit_transition(start.run_key, clear, WriteFence::Unfenced)
+                .await
+                .unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        resume.send(()).unwrap();
+    };
+    let update = runtime.update_workflow_execution_options(
+        execution_of(&start),
+        VersioningOverrideChange::Unchanged,
+        FieldChange::Set(tokeira_kernel::Priority {
+            priority_key: 2,
+            fairness_key: String::new(),
+            fairness_weight: 0.0,
+        }),
+        RequestContext {
+            request_id: RequestId("priority".into()),
+            ..RequestContext::unattributed(start.now)
+        },
+        None,
+        crate::VersionReactivation::Unchecked,
+    );
+    let ((), result) = tokio::join!(race, update);
+    assert_eq!(repo.commit_conflicts.load(Ordering::SeqCst), 1);
+    let CommitResult::Applied { new_state } = result.unwrap() else {
+        panic!("priority refused")
+    };
+    assert!(new_state.versioning_override().is_none());
+    assert_eq!(new_state.priority.unwrap().priority_key, 2);
+    let shutdown = runtime.shutdown_handle();
+    shutdown.begin_shutdown();
+    drop(runtime);
+    shutdown
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.inner
+            .load_deployment(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .versions[&build]
+            .status,
+        tokeira_storage::WorkerDeploymentVersionStatus::Drained
+    );
 }

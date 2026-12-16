@@ -1,10 +1,14 @@
 //! Completion-owned task contracts through real persistence and timeout recovery.
 
 use super::{discovery_tests::stop, *};
+use crate::{RegisterPolledDeployment, SetCurrent};
 use tokeira_kernel::{
     CompletionWorkflowTaskStart, StickySpec, UpdateProtocolBody, WorkflowCommand, WorkflowTaskType,
 };
-use tokeira_storage::{InMemoryStore, WorkflowDiscoveryRange, WorkflowDispatchRouting};
+use tokeira_storage::{
+    BuildId as StoredBuildId, DeploymentName, DeploymentTaskQueueType, InMemoryStore,
+    WorkflowDiscoveryRange, WorkflowDispatchRouting,
+};
 use tokeira_types::TaskQueueName;
 
 pub(super) async fn fixture() -> (
@@ -209,12 +213,198 @@ async fn update_only_inline_is_virtual_and_rejection_discards_it() {
 }
 
 #[tokio::test]
+async fn speculative_version_refusal_only_clears_sticky_affinity() {
+    for page in [false, true] {
+        let (store, runtime, first, _) = fixture().await;
+        admit(&runtime, &first, "new").await;
+        let mut request = completion(&first, true);
+        request.sticky = Some(StickySpec {
+            legacy_deployment: false,
+            queue: TaskQueueName("inline-cache".into()),
+            schedule_to_start_timeout: Duration::seconds(5),
+        });
+        let inline = runtime
+            .complete_workflow_task_with_result(request)
+            .await
+            .unwrap()
+            .workflow_task
+            .unwrap();
+        let LoadedRun::Existing(before) = store.load_run(first.run_key).await.unwrap() else {
+            panic!("missing run")
+        };
+        assert!(before.sticky.is_some());
+        assert_eq!(
+            before.pending_workflow_task.as_ref().unwrap().task_type,
+            WorkflowTaskType::Speculative
+        );
+        let history = store.history_snapshot().await;
+        let mut request = completion(&inline, false);
+        request.versioning_behavior = tokeira_kernel::VersioningBehavior::Pinned;
+        let error = if page {
+            runtime
+                .reject_paginated_workflow_task(request, "ns", CompletionDeployment::None)
+                .await
+                .unwrap_err()
+        } else {
+            runtime
+                .complete_workflow_task_with_deployment(request, CompletionDeployment::None)
+                .await
+                .unwrap_err()
+        };
+        assert_eq!(
+            error.downcast_ref::<crate::WorkflowTaskPageError>(),
+            Some(&crate::WorkflowTaskPageError::MissingDeployment)
+        );
+        let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else {
+            panic!("missing run")
+        };
+        assert!(after.sticky.is_none());
+        assert_eq!(after.pending_workflow_task, before.pending_workflow_task);
+        assert_eq!(after.admitted_updates, before.admitted_updates);
+        assert_eq!(store.history_snapshot().await, history);
+        stop(&runtime).await;
+    }
+}
+
+#[tokio::test]
+async fn options_update_fences_an_activity_offer_already_in_matching() {
+    let (store, runtime, first, queue) = fixture().await;
+    let mut schedule = completion_eager_tests::schedule("waiting", false);
+    let WorkflowCommand::ScheduleActivity {
+        request_eager_execution,
+        ..
+    } = &mut schedule
+    else {
+        panic!("expected an activity")
+    };
+    *request_eager_execution = false;
+    let mut request = completion(&first, false);
+    request.commands.push(schedule);
+    runtime.complete_workflow_task(request).await.unwrap();
+    let queue = QueueKey {
+        task_kind: TaskKind::Activity,
+        task_queue: TaskQueueName("activities".into()),
+        ..queue
+    };
+    let worker = WorkerIdentity("activity-worker".into());
+    let poll = || {
+        runtime.poll_activity_task_offer(
+            queue.clone(),
+            worker.clone(),
+            std::time::Duration::from_secs(2),
+        )
+    };
+    let old = poll().await.unwrap().unwrap();
+    let stamp = old.task.stamp;
+    let result = runtime
+        .update_workflow_execution_options(
+            ExecutionRef {
+                namespace_id: queue.namespace_id,
+                workflow_id: first.workflow_id,
+                run_id: Some(first.run_id),
+            },
+            VersioningOverrideChange::Set(tokeira_kernel::VersioningOverride::AutoUpgrade),
+            FieldChange::Unchanged,
+            RequestContext::unattributed(OffsetDateTime::now_utc()),
+            None,
+            crate::VersionReactivation::Unchecked,
+        )
+        .await
+        .unwrap();
+    let CommitResult::Applied { new_state } = result else {
+        panic!("missing commit")
+    };
+    assert_eq!(new_state.activities["waiting"].stamp, stamp + 1);
+    assert!(
+        runtime
+            .start_activity_task_offer(old, worker.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.load_run(first.run_key).await.unwrap(),
+        LoadedRun::Existing(new_state)
+    );
+    let replacement = poll().await.unwrap().unwrap();
+    assert_eq!(replacement.task.stamp, stamp + 1);
+    assert!(
+        runtime
+            .start_activity_task_offer(replacement, worker)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    stop(&runtime).await;
+}
+
+#[tokio::test]
+async fn late_speculative_refusal_preserves_successor_sticky_affinity() {
+    let (store, runtime, first, _) = fixture().await;
+    admit(&runtime, &first, "first").await;
+    let sticky = |queue: &str| {
+        Some(StickySpec {
+            legacy_deployment: false,
+            queue: TaskQueueName(queue.into()),
+            schedule_to_start_timeout: Duration::seconds(5),
+        })
+    };
+    let mut request = completion(&first, true);
+    request.sticky = sticky("old-cache");
+    let old = runtime
+        .complete_workflow_task_with_result(request)
+        .await
+        .unwrap()
+        .workflow_task
+        .unwrap();
+    let before = store.load_run(first.run_key).await.unwrap();
+    assert!(workflow_task::speculative_sticky_matches(
+        &before, &old.token
+    ));
+    assert_eq!(
+        runtime
+            .pending_update_transports(first.run_key, false)
+            .len(),
+        1
+    );
+    admit(&runtime, &old, "second").await;
+    let mut reject = completion(&old, true);
+    reject.sticky = sticky("new-cache");
+    reject.commands.push(WorkflowCommand::ProtocolMessage {
+        message_id: "reject".into(),
+        body: UpdateProtocolBody::Rejected {
+            update_id: "first".into(),
+            failure: tokeira_types::Payload::new(Vec::new()),
+        },
+    });
+    let next = runtime
+        .complete_workflow_task_with_result(reject)
+        .await
+        .unwrap()
+        .workflow_task
+        .unwrap();
+    let successor = store.load_run(first.run_key).await.unwrap();
+    assert!(workflow_task::speculative_sticky_matches(
+        &successor,
+        &next.token
+    ));
+    let LoadedRun::Existing(state) = &successor else {
+        panic!("missing run")
+    };
+    assert_eq!(state.sticky.as_ref().unwrap().sticky_queue.0, "new-cache");
+    runtime.clear_speculative_sticky(&old.token).await;
+    assert_eq!(store.load_run(first.run_key).await.unwrap(), successor);
+    stop(&runtime).await;
+}
+
+#[tokio::test]
 async fn inline_speculative_materializes_on_completion_and_timeout() {
     for timeout in [false, true] {
         let (store, runtime, first, queue) = fixture().await;
         admit(&runtime, &first, "new").await;
         let mut request = completion(&first, true);
         request.sticky = Some(StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("inline-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -254,6 +444,7 @@ async fn inline_speculative_materializes_on_completion_and_timeout() {
         } else {
             let mut request = completion(&inline, false);
             request.sticky = Some(StickySpec {
+                legacy_deployment: false,
                 queue: TaskQueueName("inline-cache".into()),
                 schedule_to_start_timeout: Duration::seconds(5),
             });
@@ -394,6 +585,7 @@ async fn lost_inline_reply_reloads_started_and_times_out_before_poll_delivery() 
     let mut request = completion(&first, true);
     request.force_new_workflow_task = true;
     request.sticky = Some(StickySpec {
+        legacy_deployment: false,
         queue: TaskQueueName("sticky-a".into()),
         schedule_to_start_timeout: Duration::seconds(5),
     });
@@ -608,12 +800,13 @@ async fn failed_completion_never_returns_inline_work() {
 async fn completion_inline_scope_denial_leaves_task_for_authorized_poll() {
     let store = Arc::new(InMemoryStore::default());
     let runtime = TokeiraRuntime::new(
-        store,
+        store.clone(),
         1,
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-    );
+    )
+    .with_worker_deployment_repository(store);
     let mut start = tests::sample_start_request(None, None);
     start.deployment = Some(tokeira_types::DeploymentId("workers".into()));
     start.build_id = Some(tokeira_types::BuildId("build".into()));
@@ -624,6 +817,32 @@ async fn completion_inline_scope_denial_leaves_task_for_authorized_poll() {
         deployment: start.deployment.clone(),
         build_id: start.build_id.clone(),
     };
+    let registry = runtime.deployment_registry().unwrap();
+    let deployment_name = DeploymentName("workers".into());
+    let build_id = StoredBuildId("build".into());
+    registry
+        .register_polled_deployment(RegisterPolledDeployment {
+            namespace_id: queue.namespace_id,
+            deployment_name: deployment_name.clone(),
+            build_id: build_id.clone(),
+            task_queue: queue.task_queue.0.clone(),
+            task_queue_type: DeploymentTaskQueueType::Workflow,
+            identity: "a".into(),
+        })
+        .await
+        .unwrap();
+    registry
+        .set_current_version(SetCurrent {
+            namespace_id: queue.namespace_id,
+            deployment_name,
+            build_id: Some(build_id),
+            conflict_token: None,
+            identity: "operator".into(),
+            allow_no_pollers: false,
+            ignore_missing_task_queues: false,
+        })
+        .await
+        .unwrap();
     runtime.start_workflow(start).await.unwrap();
     let first = runtime
         .poll_workflow_task(
@@ -670,6 +889,7 @@ async fn completion_inline_scope_denial_leaves_task_for_authorized_poll() {
         build_id: "build".into(),
     });
     request.sticky = Some(StickySpec {
+        legacy_deployment: false,
         queue: TaskQueueName("b-cache".into()),
         schedule_to_start_timeout: Duration::seconds(5),
     });
@@ -735,7 +955,7 @@ proptest::proptest! {
             let LoadedRun::Existing(before) = store.load_run(first.run_key).await.unwrap() else { panic!("run"); };
             let mut request = completion(&first, return_new);
             request.force_new_workflow_task = !update;
-            request.sticky = sticky.then(|| StickySpec { queue: TaskQueueName("cache".into()), schedule_to_start_timeout: Duration::seconds(5) });
+            request.sticky = sticky.then(|| StickySpec { legacy_deployment: false, queue: TaskQueueName("cache".into()), schedule_to_start_timeout: Duration::seconds(5) });
             if failed { request.commands.push(WorkflowCommand::RequestCancelActivity { scheduled_event_id: i64::MAX }); }
             let outcome = runtime.complete_workflow_task_with_result(request).await;
             let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else { panic!("run"); };

@@ -133,6 +133,7 @@ fn started(mut state: WorkflowState) -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(30),
         scheduled_event_id: 13,
@@ -237,6 +238,7 @@ fn signal_external(index: usize) -> WorkflowCommand {
 
 fn start_child(index: usize) -> WorkflowCommand {
     WorkflowCommand::StartChildWorkflow {
+        versioning_override: None,
         child_workflow_id: WorkflowId(format!("child-{index}")),
         namespace_id: NamespaceId::new(),
         namespace: Some("default".into()),
@@ -951,6 +953,42 @@ fn pending_nexus_operation(index: usize) -> PendingNexusOperation {
         input: Default::default(),
         cancellation: None,
     }
+}
+
+#[test]
+fn child_override_fault_follows_attribute_count_and_precedes_payload_size() {
+    let state = started(open_state());
+    let mut child = start_child(1);
+    let WorkflowCommand::StartChildWorkflow {
+        versioning_override,
+        ..
+    } = &mut child
+    else {
+        unreachable!()
+    };
+    *versioning_override = Some(Err("missing target".into()));
+    let rejected = |too_many| {
+        apply(
+            &state,
+            vec![child.clone()],
+            vec![start_sizes([true, true, too_many, true])],
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(
+        rejected(true),
+        Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadSearchAttributes,
+            ..
+        }
+    ));
+    assert_eq!(
+        rejected(false),
+        Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+            message: Some("missing target".into()),
+        }
+    );
 }
 
 // A child workflow or continue-as-new from a run on an ordinary queue that

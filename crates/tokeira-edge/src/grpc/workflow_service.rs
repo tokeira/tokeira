@@ -7147,6 +7147,19 @@ mod tests {
 
         let (grpc, _broker) = versioning_test_service();
 
+        // Cloud Run has its own capability bit and defaults to false when
+        // omitted. Neither deprecated API is enabled by default.
+        // service/frontend/workflow_handler.go:3486-3499,5529-5531,5571-5573,
+        // 5604-5606,5644-5646,5683-5685 and common/dynamicconfig/constants.go:1159-1173 @ v1.32.0
+        let capabilities = grpc
+            .get_system_info(Request::new(Default::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .capabilities
+            .unwrap();
+        assert!(!capabilities.server_scaled_provider_cloud_run);
+
         let update_v1 = grpc
             .update_worker_build_id_compatibility(Request::new(
                 workflowservice::UpdateWorkerBuildIdCompatibilityRequest {
@@ -10718,7 +10731,8 @@ mod tests {
                     },
                 }),
             )
-            .await;
+            .await
+            .unwrap();
         let task = broker
             .poll(namespace_id, task_queue, std::time::Duration::ZERO)
             .await

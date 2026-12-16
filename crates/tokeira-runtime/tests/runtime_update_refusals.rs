@@ -1426,31 +1426,37 @@ fn pin_to_an_absent_version(request: &mut StartRequest) {
 
 #[tokio::test]
 async fn update_with_start_checks_the_start_only_when_it_starts_a_run() -> Result<()> {
-    assert_start_refusals_apply_only_to_a_new_run(tokeira_runtime::NewRunRefusals {
-        history: Some(HISTORY_REFUSAL.to_string()),
-        pinned_version_membership: false,
-        own: None,
-    })
+    Box::pin(assert_start_refusals_apply_only_to_a_new_run(
+        tokeira_runtime::NewRunRefusals {
+            history: Some(HISTORY_REFUSAL.to_string()),
+            pinned_version_membership: false,
+            own: None,
+        },
+    ))
     .await
 }
 
 #[tokio::test]
 async fn update_with_start_makes_its_own_refusal_only_where_a_run_starts() -> Result<()> {
-    assert_start_refusals_apply_only_to_a_new_run(tokeira_runtime::NewRunRefusals {
-        history: None,
-        pinned_version_membership: false,
-        own: Some(OWN_REFUSAL.to_string()),
-    })
+    Box::pin(assert_start_refusals_apply_only_to_a_new_run(
+        tokeira_runtime::NewRunRefusals {
+            history: None,
+            pinned_version_membership: false,
+            own: Some(OWN_REFUSAL.to_string()),
+        },
+    ))
     .await
 }
 
 #[tokio::test]
 async fn update_with_start_answers_historys_refusal_ahead_of_its_own() -> Result<()> {
-    assert_start_refusals_apply_only_to_a_new_run(tokeira_runtime::NewRunRefusals {
-        history: Some(HISTORY_REFUSAL.to_string()),
-        pinned_version_membership: false,
-        own: Some(OWN_REFUSAL.to_string()),
-    })
+    Box::pin(assert_start_refusals_apply_only_to_a_new_run(
+        tokeira_runtime::NewRunRefusals {
+            history: Some(HISTORY_REFUSAL.to_string()),
+            pinned_version_membership: false,
+            own: Some(OWN_REFUSAL.to_string()),
+        },
+    ))
     .await
 }
 

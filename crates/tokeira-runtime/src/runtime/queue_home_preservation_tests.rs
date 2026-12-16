@@ -155,7 +155,7 @@ proptest! {
             runtime.start_workflow(req).await.unwrap();
             let first = runtime.poll_workflow_task(q.clone(), WorkerIdentity("worker".into()), std::time::Duration::ZERO).await.unwrap().unwrap();
             let mut completion = completion_inline_tests::completion(&first, false); completion.now = clock.now(); completion.request = RequestContext::unattributed(clock.now());
-            completion.force_new_workflow_task = true; completion.sticky = Some(StickySpec { queue: TaskQueueName("sticky".into()), schedule_to_start_timeout: Duration::seconds(seconds) });
+            completion.force_new_workflow_task = true; completion.sticky = Some(StickySpec { legacy_deployment: false, queue: TaskQueueName("sticky".into()), schedule_to_start_timeout: Duration::seconds(seconds) });
             runtime.complete_workflow_task_with_result(completion).await.unwrap();
             let LoadedRun::Existing(before) = store.load_run(key).await.unwrap() else { panic!("state") };
             let deadline = before.pending_workflow_task.as_ref().unwrap().schedule_to_start_deadline.unwrap();

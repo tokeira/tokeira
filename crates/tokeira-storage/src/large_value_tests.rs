@@ -132,7 +132,7 @@ pub(crate) async fn a_state_over_the_part_size_loads_back(backend: &impl Backend
 async fn base_with_values_over_the_part_size(backend: &impl Backend) -> (WorkflowState, i64) {
     let mut start = fresh_transition(RunKey::new());
     start.next_state.last_completion_result = Some(payloads(2 * MIB, 7));
-    commit_base_from(
+    Box::pin(commit_base_from(
         backend,
         start,
         vec![
@@ -140,7 +140,7 @@ async fn base_with_values_over_the_part_size(backend: &impl Backend) -> (Workflo
             vec![signal(1, 4 * MIB - 128 * 1024)],
             vec![signal(2, 600_000)],
         ],
-    )
+    ))
     .await
 }
 
@@ -184,7 +184,7 @@ pub(crate) async fn closed_run_with_split_values(
 // Feature: large-value-parts, Property 6: Removing a value removes its parts
 /// The deletion and purge of a run with split values leave none of its rows.
 pub(crate) async fn deletion_of_a_run_with_split_values(backend: &impl Backend) {
-    let (state, _) = closed_run_with_split_values(backend).await;
+    let (state, _) = Box::pin(closed_run_with_split_values(backend)).await;
     delete_and_purge(backend, &state).await;
     assert_eq!(
         backend.owned_rows(state.run_key).await.unwrap(),
@@ -391,6 +391,7 @@ const SCALING_GROUP: &str = "primary";
 /// A controller for a deployment of its own, not yet admitted.
 fn controller(namespace_id: NamespaceId, now: OffsetDateTime) -> WorkerComputeControllerRecord {
     WorkerComputeControllerRecord {
+        provider_check: None,
         format_version: WORKER_COMPUTE_RECORD_FORMAT_VERSION,
         key: ControllerInstanceKey {
             namespace_id,
@@ -575,10 +576,16 @@ async fn memory_a_state_over_the_part_size_loads_back() {
 
 #[tokio::test]
 async fn memory_a_reset_copies_values_over_the_part_size() {
-    a_reset_copies_values_over_the_part_size(&InMemoryStore::default()).await;
+    Box::pin(a_reset_copies_values_over_the_part_size(
+        &InMemoryStore::default(),
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn memory_deletion_of_a_run_with_split_values() {
-    deletion_of_a_run_with_split_values(&InMemoryStore::default()).await;
+    Box::pin(deletion_of_a_run_with_split_values(
+        &InMemoryStore::default(),
+    ))
+    .await;
 }

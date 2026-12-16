@@ -201,7 +201,7 @@ pub enum HistoryEventKind {
         links: Vec<Link>,
         #[serde(default)]
         priority: Option<Priority>,
-        #[serde(default)]
+        #[serde(default, with = "crate::state::versioning_with_revisions")]
         versioning_info: Option<WorkflowVersioningInfo>,
         #[serde(default)]
         worker_deployment_name: Option<String>,
@@ -281,12 +281,15 @@ pub enum HistoryEventKind {
         suggest_continue_as_new: bool,
         /// Reasons in enum order (field 8; `workflow.proto:208-226`).
         suggest_continue_as_new_reasons: Vec<SuggestContinueAsNewReason>,
-        /// Public v1.31.0 target-change notification decision.
+        /// SDK flag at start, including a notification still outstanding.
         #[serde(default)]
         target_worker_deployment_version_changed: bool,
         /// Private policy operand retained solely for deterministic replay.
         #[serde(default)]
         target_version_changed_enabled: bool,
+        /// Matching revision needed to replay the recorded observation.
+        #[serde(default)]
+        target_revision_number: i64,
         /// Private routing-target operand retained solely for deterministic
         /// replay. `None` represents the unversioned target.
         #[serde(default)]
@@ -791,7 +794,7 @@ pub enum HistoryEventKind {
         initial_versioning_behavior: ContinueAsNewVersioningBehavior,
         /// Runtime-resolved successor state committed with the predecessor
         /// close so crash recovery does not repeat mutable registry reads.
-        #[serde(default)]
+        #[serde(default, with = "crate::state::versioning_with_revisions")]
         successor_versioning_info: Option<WorkflowVersioningInfo>,
     },
     /// The workflow was canceled via a `CancelWorkflow`
@@ -901,6 +904,7 @@ pub enum HistoryEventKind {
         /// Matching priority attached to derived tasks.
         priority: Option<Priority>,
         /// Worker-versioning state captured at start.
+        #[serde(with = "crate::state::versioning_with_revisions")]
         versioning_info: Option<WorkflowVersioningInfo>,
         /// Worker Deployment name associated with the run.
         worker_deployment_name: Option<String>,
@@ -959,6 +963,9 @@ pub enum HistoryEventKind {
         priority: Option<Priority>,
         /// Accepted reuse policy; legacy initiation events did not persist it.
         reuse_policy: crate::WorkflowIdReusePolicy,
+        /// The accepted override survives retries independently of parent routing.
+        #[serde(default)]
+        versioning_override: Option<VersioningOverride>,
     },
     /// Resolution retaining the accepted control value and completion identity.
     ExternalWorkflowExecutionSignaledV2 {
@@ -1131,6 +1138,20 @@ impl HistoryEventKind {
             _ => None,
         }
     }
+
+    /// Returns the explicit override recorded at child initiation. Legacy
+    /// initiations, omitted overrides and unrelated events return `None`.
+    #[must_use]
+    pub fn child_versioning_override(&self) -> Option<&VersioningOverride> {
+        match self {
+            Self::StartChildWorkflowExecutionInitiatedV2 {
+                versioning_override,
+                ..
+            } => versioning_override.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Accepted child reuse policy, or `None` when this event carries no policy.
     /// Legacy child initiations must not be recovered by guessing a default.
     #[must_use]

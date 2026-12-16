@@ -1,3 +1,5 @@
 kind: fixed
 body: Changing a workflow’s effective version or behavior clears sticky affinity and redirects a waiting workflow task to the new route.
 time: 2026-12-14T13:19:27+00:00
+custom:
+    Slice: 2873bf6d-a015-411e-ad7c-b22f3a249b67

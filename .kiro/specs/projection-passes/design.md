@@ -62,7 +62,9 @@ never:     a position that outlives its pass
   delays the next pass by 100 ms, doubling on consecutive such passes up to 1 s. Otherwise a productive
   pass repeats immediately. A pass that applied and deleted nothing waits 100 ms if an immediate retry
   is due and 1 s otherwise. The short pause avoids polling a failing sink continuously while keeping
-  a lone retry eligible sooner than the idle poll.
+  a lone retry eligible sooner than the idle poll. An image arriving just after an idle pass normally
+  applies within about a second, inside the four-second visibility settle window
+  (`tests/testcore/constants.go:11 @ v1.32.0`).
 - **Throughput.** Applying only each run's newest image skips the superseded ones. Runs of different stripes are
   applied concurrently, within the projection class's connections; their rows and counter rows are disjoint, so they
   never conflict. Batched multi-row applies can follow if live measurement asks for them.
@@ -74,8 +76,11 @@ For example, if transition 8 fails, transition 9 can apply on the next pass.
 The projector chooses the newest image in the page before checking its deadline.
 If transition 9 also fails, its history replaces that of transition 8. When the
 run spans pages, an older image on an earlier page cannot replace the newer
-history. A successful or current result clears the history it covers. Only
-a complete pass can establish that another owner has removed a tracked image.
+history. Workflow images and tombstones in the log all use authority epoch
+zero, so transition order within a run agrees with the sink's version order.
+Components with a failover epoch apply directly to the sink. A successful
+or current result clears the history it covers. Only a complete pass
+can establish that another owner has removed a tracked image.
 
 The next eligible pass plays the role of immediate resubmission. Attempts
 start at one and advance on failure. The first nine ordinary failures can
@@ -100,10 +105,19 @@ repair source until the sink has an equal or newer row.
 
 A full table keeps every live history. For example, when 257 runs fail in
 key order, the first 256 reach their tenth failure and start waiting on
-individual deadlines. The last failure backs off the partition. Replacing
-the earliest deadline would discard the next run due on each pass and
-could keep every counter at one. Overflow indicates a wider outage, so
-the projector slows the next pass but still scans for runs that can apply.
+individual deadlines. While the table stays full, the 257th image is
+retried on every pass. It has no individual backoff and cannot trigger
+the report at 70 unexpected failures. Repeated failures keep the partition
+at its one-second pause, so it retries about once a second. Each untracked
+failure increments `tokeira_projection_image_retry_overflow_total` with
+only the `partition_id` label. Once a slot opens, the next failure starts
+a fresh history.
+
+One page covers every image in one read failing to apply. More than 256
+failing runs in one partition indicate a wider outage. Slowing the partition limits
+repeated attempts while the projector continues to scan for healthy runs.
+Evicting the earliest deadline would discard the next run due on each pass
+and could keep every counter at one.
 
 Temporal checks the queue's total pending count before loading more tasks.
 The visibility queue's default reader pauses at 10,000 by default

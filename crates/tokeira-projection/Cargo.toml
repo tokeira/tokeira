@@ -42,6 +42,8 @@ dsql = ["dep:sqlx", "tokeira-storage/dsql"]
 dsql-integration = ["dsql", "tokeira-storage/dsql-integration"]
 
 [dev-dependencies]
+# The projector tests hold retry deadlines fixed across passes.
+tokio = { workspace = true, features = ["test-util"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"] }
 tokeira-storage = { path = "../tokeira-storage", features = ["test-support"] }
 metrics-util.workspace = true

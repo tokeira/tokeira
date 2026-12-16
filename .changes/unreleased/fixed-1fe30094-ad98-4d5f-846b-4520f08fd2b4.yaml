@@ -1,0 +1,5 @@
+kind: fixed
+body: Visibility queries and batch selectors now return “max ast depth reached” when the parsed SQL tree reaches depth 1,000.
+time: 2026-12-16T22:30:03+00:00
+custom:
+    Slice: 1fe30094-ad98-4d5f-846b-4520f08fd2b4

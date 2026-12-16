@@ -63,6 +63,10 @@ First show the defects, with tests that fail on the current code. Then:
       skipped).
   - [ ] 5.4 Report the pass metrics, and remove the checkpoint metrics
     - _Requirements: 2.12_
+  - [x] 5.5 Report untracked apply failures per partition.
+    - DONE. The overflow test checks repeated attempts, the sole partition label and admission
+      after a slot opens. Three tests hold the clock fixed across passes to check retry eligibility.
+    - _Requirements: 2.6, 2.7, 2.12_
 
 - [ ] 6. Ownership
   - [ ] 6.1 Expose a partition's home acquisition from the runtime

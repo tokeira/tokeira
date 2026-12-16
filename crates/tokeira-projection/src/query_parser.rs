@@ -15,15 +15,19 @@
 //!   `sqlparser` itself applies (`incNesting`, `sql.go:22-28`,
 //!   `github.com/temporalio/sqlparser@v0.1.0`). CASE bodies use an explicit work list
 //!   because sqlparser accepts them without incrementing that counter.
-//! - A refusal is the text after `invalid query: `, starting `malformed SQL query: `,
-//!   in the `syntax error at position <n> near '<token>'` shape `sqlparser` prints
+//! - The statement height is checked after syntax and before conversion.
+//!   The height stack retains the original shape even for balanced or discarded nodes.
+//! - A visibility read reports `invalid query: malformed SQL query: `,
+//!   with token errors in the `syntax error at position <n> near '<token>'` shape `sqlparser` prints
 //!   (`Tokenizer.Error`, `token.go:434-441`, same module), `<n>` counted over the
 //!   prefixed statement `1.32.0` actually parses.
 
 use std::{collections::HashSet, fmt, sync::LazyLock};
 
+mod depth;
 mod display;
 
+use depth::Heights;
 use display::{Spelling, Suffix, signed_sql};
 
 /// The statement `1.32.0` builds around the query (`converter.go:245-249 @ v1.32.0`);
@@ -416,7 +420,14 @@ pub(crate) fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
     let has_where =
         !query.is_empty() && !starts_with_clause("order by") && !starts_with_clause("group by");
     let offset = SELECT_PREFIX_LEN + if has_where { WHERE_PREFIX_LEN } else { 0 };
-    parse_statement(query, offset, has_where)
+    // Only the converter wraps the parser's depth refusal as malformed SQL
+    // (common/persistence/visibility/store/query/converter.go:245-254 @ v1.32.0).
+    parse_statement(
+        query,
+        offset,
+        has_where,
+        "malformed SQL query: max ast depth reached",
+    )
 }
 
 /// Check the SQL condition of a batch selector without resolving search attributes.
@@ -424,24 +435,40 @@ pub(crate) fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
 /// ORDER BY clauses are errors even though ordinary visibility reads allow them
 /// (service/frontend/workflow_handler.go:5765-5771 and common/sqlquery/query.go:14 @ v1.32.0).
 pub fn validate_batch_query_syntax(query: &str) -> Result<(), String> {
-    parse_statement(query, "select * from dummy where ".len(), true)
-        .map(|_| ())
-        .map_err(|error| error.0)
+    parse_statement(
+        query,
+        "select * from dummy where ".len(),
+        true,
+        "max ast depth reached",
+    )
+    .map(|_| ())
+    .map_err(|error| error.0)
 }
 
-fn parse_statement(query: &str, offset: usize, has_where: bool) -> Result<ParsedQuery, ParseError> {
+fn parse_statement(
+    query: &str,
+    offset: usize,
+    has_where: bool,
+    depth_error: &str,
+) -> Result<ParsedQuery, ParseError> {
     let tokens = tokenize(query, offset)?;
     let mut parser = Parser {
         tokens,
         pos: 0,
         nesting: 0,
         cases: Vec::new(),
+        heights: Heights::default(),
         in_sign: false,
         offset,
         len: query.len(),
     };
     let mut query = ParsedQuery::default();
-    let mut parsed = parser.parse_clauses(has_where, &mut query);
+    // Select → TableExprs → AliasedTableExpr → TableName → TableIdent
+    // also covers the prefixed star (sqlparser v0.1.0, ast.go:333-347,1648-1699).
+    parser.heights.push(4);
+    let mut parsed = parser
+        .parse_clauses(has_where, &mut query)
+        .and_then(|()| parser.parse_tail(&mut query));
     if parsed.is_ok() {
         // An outer UNION yields a nil Select in Temporal
         // (common/persistence/visibility/store/query/converter.go:247-266 @ v1.32.0).
@@ -467,6 +494,9 @@ fn parse_statement(query: &str, offset: usize, has_where: bool) -> Result<Parsed
             ))
         }
     })?;
+    if parser.heights.too_deep() {
+        return Err(ParseError(depth_error.into()));
+    }
     Ok(query)
 }
 
@@ -489,26 +519,37 @@ enum Join {
 type Parsed<T> = Result<T, Failure>;
 
 impl Parser {
+    // Select walks through a Where (also for HAVING), GroupBy or Limit
+    // to each expression. OrderBy also visits an Order per item
+    // (sqlparser v0.1.0, ast.go:333-347,1928-1936,3068-3161).
     fn parse_clauses(&mut self, has_where: bool, query: &mut ParsedQuery) -> Parsed<()> {
         if has_where {
             query.filter = Some(self.parse_expr()?);
+            self.heights.wrap(2);
+            self.heights.merge();
         }
         if self.eat_keyword(Keyword::Group) {
             self.expect_keyword(Keyword::By)?;
             query.group_by = self.parse_value_list()?;
+            self.heights.wrap(2);
+            self.heights.merge();
         }
         // HAVING must be grammatical, but the converter only visits WHERE,
         // GROUP BY and ORDER BY (query/converter.go:257-324 @ v1.32.0).
         if self.eat_word("having") {
             self.parse_expr()?;
+            self.heights.wrap(2);
+            self.heights.merge();
         }
-        self.parse_tail(query)
+        Ok(())
     }
 
     fn parse_tail(&mut self, query: &mut ParsedQuery) -> Parsed<()> {
         if self.eat_keyword(Keyword::Order) {
             self.expect_keyword(Keyword::By)?;
             self.parse_order(Some(&mut query.order_by))?;
+            self.heights.wrap(1);
+            self.heights.merge();
         }
         if self.eat_keyword(Keyword::Limit) {
             query.has_limit = true;
@@ -516,12 +557,16 @@ impl Parser {
             self.parse_expr()?;
             if self.eat(&Tok::Comma) {
                 self.parse_expr()?;
+                self.heights.merge();
             } else if self.eat_word("offset") {
                 self.tokens[self.pos - 1].spelling = Spelling::Offset;
                 self.tokens[limit].spelling = Spelling::ReverseLimit;
                 self.parse_expr()?;
+                self.heights.merge();
                 self.tokens[self.pos - 1].suffix = Suffix::RowCount;
             }
+            self.heights.wrap(2);
+            self.heights.merge();
         }
         // The final lock clause is syntax only (sqlparser v0.1.0,
         // sql.y:333-345,2717-2728). Visibility reads never acquire a lock
@@ -1073,7 +1118,8 @@ struct Parser {
     tokens: Vec<Spanned>,
     pos: usize,
     nesting: usize,
-    cases: Vec<(usize, usize)>,
+    cases: Vec<(usize, usize, usize)>,
+    heights: Heights,
     in_sign: bool,
     offset: usize,
     len: usize,
@@ -1193,11 +1239,19 @@ impl Parser {
         let mut or = Chain::default();
         loop {
             let term = self.parse_predicate()?;
+            // The SQL tree is left associative at each precedence even
+            // though Chain balances the representation used by conversion.
+            if and.count != 0 {
+                self.heights.binary();
+            }
             if self.eat_keyword(Keyword::And) {
                 and.push(term, Expr::And);
                 continue;
             }
             let conjunction = and.finish(term, Expr::And);
+            if or.count != 0 {
+                self.heights.binary();
+            }
             if !self.eat_keyword(Keyword::Or) {
                 return Ok(or.finish(conjunction, Expr::Or));
             }
@@ -1211,6 +1265,7 @@ impl Parser {
             self.advance();
             let inner = self.parse_predicate()?;
             self.leave();
+            self.heights.wrap(1);
             return Ok(Box::new(Expr::Not(inner)));
         }
         let predicate = self.parse_condition()?;
@@ -1224,6 +1279,7 @@ impl Parser {
         // node type before inspecting its children or the outer suffix
         // (common/persistence/visibility/store/query/converter.go:467-493 @ v1.32.0).
         while self.eat_keyword(Keyword::Is) {
+            self.heights.wrap(1);
             predicate = Box::new(Expr::Is {
                 left: Box::new(predicate.into_value()),
                 suffix: self.is_suffix()?,
@@ -1248,6 +1304,7 @@ impl Parser {
             let inner = self.parse_expr()?;
             self.expect(&Tok::RParen)?;
             self.leave();
+            self.heights.wrap(1);
             return Ok(Box::new(Expr::Paren(inner)));
         }
         let left = self.parse_value()?;
@@ -1291,6 +1348,7 @@ impl Parser {
         self.advance();
         let right = if matches!(op, ComparisonOp::In | ComparisonOp::NotIn) {
             if self.eat(&Tok::ListArg) {
+                self.heights.push(0);
                 Box::new(Value::Unsupported("sqlparser.ListArg"))
             } else {
                 self.parse_parenthesised(true)?
@@ -1300,7 +1358,9 @@ impl Parser {
         };
         if matches!(op, ComparisonOp::Like | ComparisonOp::NotLike) && self.eat_word("escape") {
             self.parse_value()?;
+            self.heights.merge();
         }
+        self.heights.binary();
         Ok(Box::new(Expr::Comparison { left, op, right }))
     }
 
@@ -1330,6 +1390,7 @@ impl Parser {
             self.advance();
             self.close()?;
         }
+        self.heights.push(0);
         let left = Box::new(Value::Unsupported("*sqlparser.Default"));
         Ok(Box::new(Expr::Value(left)))
     }
@@ -1338,6 +1399,7 @@ impl Parser {
         self.open()?;
         self.parse_select()?;
         self.close()?;
+        self.heights.wrap(2); // ExistsExpr → Subquery → Select
         let value = Value::Unsupported("*sqlparser.ExistsExpr");
         Ok(Box::new(Expr::Value(Box::new(value))))
     }
@@ -1346,6 +1408,8 @@ impl Parser {
         let from = self.parse_value()?;
         self.expect_keyword(Keyword::And)?;
         let to = self.parse_value()?;
+        self.heights.merge();
+        self.heights.binary();
         Ok(Box::new(Expr::Range {
             left,
             negated,
@@ -1394,6 +1458,9 @@ impl Parser {
         let mut values = Vec::new();
         loop {
             self.parse_expr()?.append_value(&mut values);
+            if values.len() > 1 {
+                self.heights.merge();
+            }
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -1407,6 +1474,7 @@ impl Parser {
         if self.starts_select(self.pos) {
             self.parse_select()?;
             self.close()?;
+            self.heights.wrap(1);
             return Ok(Box::new(Value::Unsupported("*sqlparser.Subquery")));
         }
         self.parse_tuple(list)
@@ -1416,23 +1484,21 @@ impl Parser {
         let values = self.parse_value_list()?;
         self.close()?;
         if !list && values.len() == 1 {
+            self.heights.wrap(1);
             let value = values.into_iter().next().expect("one value");
             return Ok(Box::new(Value::Paren(Box::new(value))));
         }
+        // ValTuple walks through Exprs even for IN (1) (ast.go:2482-2484).
+        self.heights.wrap(2);
         Ok(Box::new(Value::Tuple(values)))
     }
 
     fn parse_value(&mut self) -> Parsed<Box<Value>> {
         let mut value = self.parse_operand()?;
-        // Every arithmetic precedence reduces to BinaryExpr. Consume the
-        // operands iteratively so a long sum never grows the stack or the tree
-        // (sqlparser v0.1.0, sql.y:2127-2179).
-        while matches!(
-            self.peek(),
-            Tok::Op("+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>")
-        ) || self.at_word("div")
-            || self.at_word("mod")
-        {
+        let mut pending = Vec::new();
+        while let Some(precedence) = self.arithmetic_precedence() {
+            self.heights.reduce(&mut pending, precedence);
+            pending.push(precedence);
             if self.at_word("mod") {
                 self.tokens[self.pos].spelling = Spelling::Modulo;
             }
@@ -1440,7 +1506,24 @@ impl Parser {
             self.parse_operand()?;
             *value = Value::Unsupported("*sqlparser.BinaryExpr");
         }
+        self.heights.reduce(&mut pending, 0);
         Ok(value)
+    }
+
+    // The height of a * b + c * d differs from that of a + b + c + d.
+    // Reduce equal precedence left to right. Only strictly increasing
+    // precedence can remain pending (sqlparser v0.1.0, sql.y:137-142).
+    fn arithmetic_precedence(&self) -> Option<u8> {
+        Some(match self.peek() {
+            Tok::Op("|") => 1,
+            Tok::Op("&") => 2,
+            Tok::Op("<<" | ">>") => 3,
+            Tok::Op("+" | "-") => 4,
+            Tok::Op("*" | "/" | "%") => 5,
+            Tok::Op("^") => 6,
+            _ if self.at_word("div") || self.at_word("mod") => 5,
+            _ => return None,
+        })
     }
 
     // COLLATE binds more tightly than a sign. Extraction accepts only a
@@ -1465,10 +1548,12 @@ impl Parser {
                 return Err(Failure::Syntax);
             }
             self.advance();
+            self.heights.wrap(1);
             *value = Value::Unsupported("*sqlparser.BinaryExpr");
         }
         while self.eat_word("collate") {
             self.charset()?;
+            self.heights.wrap(1);
             *value = Value::Unsupported("*sqlparser.CollateExpr");
         }
         Ok(())
@@ -1507,12 +1592,7 @@ impl Parser {
                 self.advance();
                 self.parse_call("")
             }
-            Tok::Case(end) => {
-                let end = *end;
-                self.cases.push((self.pos + 1, self.nesting));
-                self.pos = end;
-                Ok(Box::new(Value::Unsupported("*sqlparser.CaseExpr")))
-            }
+            Tok::Case(end) => Ok(self.defer_case(*end)),
             Tok::Reserved if self.at_word("interval") => self.parse_interval(),
             Tok::Reserved if self.at_word("binary") => self.parse_unary("binary "),
             Tok::Reserved if self.at_word("_binary") => self.parse_unary("_binary "),
@@ -1520,6 +1600,13 @@ impl Parser {
             Tok::Op(op @ ("-" | "+" | "!" | "~")) => self.parse_unary(op),
             _ => self.parse_leaf(),
         }
+    }
+
+    fn defer_case(&mut self, end: usize) -> Box<Value> {
+        self.cases
+            .push((self.pos + 1, self.nesting, self.heights.begin_case()));
+        self.pos = end;
+        Box::new(Value::Unsupported("*sqlparser.CaseExpr"))
     }
 
     // CASE never charges nesting (sqlparser v0.1.0, sql.y:2369-2372).
@@ -1531,14 +1618,16 @@ impl Parser {
         let depth = self.nesting;
         let mut result = Ok(());
         while self.cases.len() > base {
-            let (start, nesting) = self.cases.pop().expect("pending CASE");
+            let (start, nesting, slot) = self.cases.pop().expect("pending CASE");
             self.pos = start;
             self.nesting = nesting;
-            if let Err(error) = self.case_body()
-                && self.pos <= first
-            {
-                first = self.pos;
-                result = Err(error);
+            match self.case_body() {
+                Ok(()) => self.heights.finish_case(slot),
+                Err(error) if self.pos <= first => {
+                    first = self.pos;
+                    result = Err(error);
+                }
+                Err(_) => {}
             }
         }
         self.pos = first;
@@ -1547,7 +1636,9 @@ impl Parser {
     }
 
     fn case_body(&mut self) -> Parsed<()> {
-        if !self.at_word("when") {
+        if self.at_word("when") {
+            self.heights.push(0);
+        } else {
             self.parse_expr()?;
         }
         self.expect_word("when")?;
@@ -1555,12 +1646,17 @@ impl Parser {
             self.parse_expr()?;
             self.expect_word("then")?;
             self.parse_expr()?;
+            // WHEN adds an edge absent from the base and ELSE paths
+            // (sqlparser v0.1.0, ast.go:2989-3003,3045-3053).
+            self.heights.binary();
+            self.heights.merge();
             if !self.eat_word("when") {
                 break;
             }
         }
         if self.eat_word("else") {
             self.parse_expr()?;
+            self.heights.merge();
         }
         self.expect_word("end")
     }
@@ -1573,6 +1669,7 @@ impl Parser {
         self.tokens[self.pos].spelling = Spelling::Bare;
         self.identifier()?;
         self.leave();
+        self.heights.wrap(1);
         Ok(Box::new(Value::Unsupported("*sqlparser.IntervalExpr")))
     }
 
@@ -1595,6 +1692,7 @@ impl Parser {
             _ => return Err(Failure::Syntax),
         };
         self.advance();
+        self.heights.push(0);
         Ok(Box::new(value))
     }
 
@@ -1645,6 +1743,7 @@ impl Parser {
             };
             return Box::new(Value::Int(folded));
         }
+        self.heights.wrap(1);
         self.tokens[start].spelling = if matches!(*operand, Value::Unary { .. }) {
             Spelling::NestedUnary
         } else {
@@ -1688,6 +1787,9 @@ impl Parser {
     // A column may have both a database and a table qualifier
     // (sqlparser v0.1.0, sql.y:1867-1876,2577-2590).
     fn column_name(&mut self) -> Parsed<()> {
+        // Even an unqualified ColName visits its empty TableName and
+        // TableIdent (sqlparser v0.1.0, ast.go:1758-1764,2439-2448).
+        self.heights.push(2);
         self.table_name()?;
         if self.eat(&Tok::Dot) {
             self.identifier()?;
@@ -1706,9 +1808,11 @@ impl Parser {
     // GROUP_CONCAT needs the SQL spelling only. Keep conversion of
     // the boxed expression out of the recursive ORDER BY frame.
     fn parse_order(&mut self, mut columns: Option<&mut Vec<Value>>) -> Parsed<()> {
+        self.heights.push(0);
         loop {
             let start = self.pos;
             let expr = self.parse_expr()?;
+            self.heights.merge();
             self.order_direction(start, &expr);
             if let Some(out) = &mut columns {
                 expr.append_value(out);
@@ -1717,6 +1821,7 @@ impl Parser {
                 break;
             }
         }
+        self.heights.wrap(2);
         Ok(())
     }
 
@@ -1766,15 +1871,23 @@ impl Parser {
     }
 
     fn select_items(&mut self) -> Parsed<()> {
+        // SelectExprs visits each AliasedExpr or StarExpr separately
+        // (sqlparser v0.1.0, ast.go:1494-1502,1526-1534,1550-1559).
+        self.heights.push(0);
         loop {
-            if !self.eat_star() {
+            if self.eat_star() {
+                self.heights.push(2);
+            } else {
                 self.parse_expr()?;
                 self.alias(false)?;
+                self.heights.wrap(1);
             }
+            self.heights.merge();
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
+        self.heights.wrap(1);
         Ok(())
     }
 
@@ -1849,10 +1962,13 @@ impl Parser {
             }
             if self.peek() == &Tok::LParen {
                 self.select_arm()?;
-                self.parse_tail(&mut ParsedQuery::default())?;
             } else {
                 self.base_select(false)?;
             }
+            self.heights.binary();
+            self.heights.push(0);
+            self.parse_tail(&mut ParsedQuery::default())?;
+            self.heights.discard_union_tail();
             if !self.eat_word("union") {
                 return Ok(());
             }
@@ -1862,10 +1978,11 @@ impl Parser {
     fn select_arm(&mut self) -> Parsed<()> {
         self.open()?;
         self.parse_select()?;
+        self.heights.wrap(1); // ParenSelect
         self.close()
     }
 
-    fn base_select(&mut self, allow_next: bool) -> Parsed<()> {
+    fn base_select(&mut self, standalone: bool) -> Parsed<()> {
         if !matches!(self.peek(), Tok::Select(_)) {
             return Err(Failure::Syntax);
         }
@@ -1875,7 +1992,8 @@ impl Parser {
         }
         // NEXT is a select_statement, so only parentheses allow it on
         // the right of UNION (sqlparser v0.1.0, sql.y:346-349,374-383).
-        if allow_next && self.eat_word("next") {
+        if standalone && self.eat_word("next") {
+            self.heights.push(4);
             return self.next_value();
         }
         self.eat_word("distinct");
@@ -1885,9 +2003,16 @@ impl Parser {
             self.parse_tables()?;
         } else {
             self.tokens[self.pos - 1].suffix = Suffix::FromDual;
+            self.heights.push(3);
         }
+        self.heights.binary();
         let has_where = self.eat_word("where");
-        self.parse_clauses(has_where, &mut ParsedQuery::default())
+        let mut query = ParsedQuery::default();
+        self.parse_clauses(has_where, &mut query)?;
+        if standalone {
+            self.parse_tail(&mut query)?;
+        }
+        Ok(())
     }
 
     // NEXT VALUE abbreviates NEXT 1 VALUES, and FOR prints as FROM
@@ -1920,26 +2045,35 @@ impl Parser {
     fn parse_tables(&mut self) -> Parsed<()> {
         // LEFT/RIGHT JOIN take a table reference on the right, so several
         // conditions can be pending without another open parenthesis.
-        // Count them instead of recursing down an unbounded join chain
-        // (sqlparser v0.1.0, sql.y:1744-1778,1805-1855).
+        // Their left heights wait on the heap until ON or USING closes
+        // the corresponding join (sqlparser v0.1.0, sql.y:1744-1778,1805-1855).
+        self.heights.push(0);
         self.table_factor()?;
         let mut pending = 0;
         loop {
             if let Some(join) = self.join()? {
                 self.table_factor()?;
                 match join {
-                    Join::Outer => pending += 1,
+                    Join::Outer => {
+                        pending += 1;
+                        continue;
+                    }
                     Join::Inner if self.at_word("using") => self.join_condition()?,
                     Join::Inner | Join::Straight if self.at_word("on") => self.join_condition()?,
                     _ => {}
                 }
+                self.heights.binary();
             } else if pending > 0 {
                 self.join_condition()?;
+                self.heights.binary();
                 pending -= 1;
-            } else if self.eat(&Tok::Comma) {
-                self.table_factor()?;
             } else {
-                return Ok(());
+                self.heights.merge();
+                if !self.eat(&Tok::Comma) {
+                    self.heights.wrap(1); // TableExprs
+                    return Ok(());
+                }
+                self.table_factor()?;
             }
         }
     }
@@ -1981,7 +2115,11 @@ impl Parser {
             self.expect(&Tok::LParen)?;
             self.identifiers()?;
             self.expect(&Tok::RParen)?;
+            self.heights.push(1); // Columns → ColIdent
         }
+        // JoinCondition is a child alongside both tables (ast.go:1819-1827,1851-1860).
+        self.heights.wrap(1);
+        self.heights.merge();
         Ok(())
     }
 
@@ -2000,13 +2138,16 @@ impl Parser {
             self.open()?;
             if self.starts_select(self.pos) {
                 self.parse_select()?;
+                self.heights.wrap(2); // AliasedTableExpr → Subquery → Select
                 self.close()?;
                 return self.alias(true);
             }
             self.parse_tables()?;
+            self.heights.wrap(1); // ParenTableExpr
             return self.close();
         }
         self.table_name()?;
+        self.heights.push(2); // AliasedTableExpr → TableName → TableIdent
         // PARTITION by itself is a valid alias (sqlparser v0.1.0,
         // sql.y:1707-1715,1727-1736,1785-1803).
         if self.peek_at(1) == &Tok::LParen && self.eat_word("partition") {
@@ -2040,6 +2181,7 @@ impl Parser {
                 } else {
                     self.tokens[self.pos - 1].spelling = Spelling::Clock;
                 }
+                self.heights.push(1);
                 Ok(Box::new(Value::Func))
             }
             "database" | "if" | "left" | "right" | "mod" | "replace" | "group_concat"
@@ -2085,11 +2227,15 @@ impl Parser {
                         self.eat_word("distinct");
                     }
                     self.select_items()?;
+                } else {
+                    self.heights.push(0);
                 }
+                self.heights.wrap(1);
                 self.close()?;
                 return Ok(Box::new(Value::Func));
             }
         };
+        self.heights.wrap(1);
         self.close()?;
         Ok(Box::new(Value::Unsupported(node)))
     }
@@ -2099,14 +2245,18 @@ impl Parser {
         if self.eat_word("from") {
             self.tokens[self.pos - 1].spelling = Spelling::Comma;
             self.parse_value()?;
+            self.heights.merge();
             self.expect_word("for")?;
             self.tokens[self.pos - 1].spelling = Spelling::Comma;
             self.parse_value()?;
+            self.heights.merge();
         } else {
             self.expect(&Tok::Comma)?;
             self.parse_value()?;
+            self.heights.merge();
             if self.eat(&Tok::Comma) {
                 self.parse_value()?;
+                self.heights.merge();
             }
         }
         Ok(())
@@ -2135,6 +2285,7 @@ impl Parser {
         if self.eat_keyword(Keyword::Order) {
             self.expect_keyword(Keyword::By)?;
             self.parse_order(None)?;
+            self.heights.merge();
         }
         if self.eat_word("separator") {
             if !matches!(self.peek(), Tok::Str(_)) {
@@ -2152,6 +2303,7 @@ impl Parser {
         self.expect_word("against")?;
         self.open()?;
         self.parse_value()?;
+        self.heights.merge();
         // BOOLEAN MODE cannot be combined with query expansion
         // (sqlparser v0.1.0, sql.y:2446-2466).
         if self.eat_keyword(Keyword::In) {
@@ -2440,6 +2592,95 @@ mod tests {
         }
     }
 
+    fn assert_depth_error(query: &str) {
+        assert_eq!(
+            parse(query).unwrap_err(),
+            "malformed SQL query: max ast depth reached"
+        );
+        assert_eq!(
+            validate_batch_query_syntax(query).unwrap_err(),
+            "max ast depth reached"
+        );
+    }
+
+    #[test]
+    fn depth_counts_the_original_sql_tree_before_conversion() {
+        for (prefix, term, suffix, first_refusal) in [
+            ("1", " AND 1", "", 998),
+            ("1", " OR 1", "", 998),
+            ("WorkflowId = 'a'", " AND WorkflowId = 'b'", "", 995),
+            ("WorkflowId = 'a'", " OR WorkflowId = 'b'", "", 995),
+            ("1", " + 1", "", 998),
+            ("1 * 2", " + 1 * 2", "", 997),
+            ("HistoryLength = 1", " + 1", "", 997),
+            ("WorkflowId", " IS NULL", "", 996),
+            ("WorkflowId = 'x'", " IS TRUE", "", 995),
+            ("1", " COLLATE x", "", 998),
+            ("(1", " + 1", ")", 997),
+            ("- (1", " + 1", ")", 996),
+            ("+ (1", " + 1", ")", 996),
+            ("- 1", " + 1", "", 998),
+            ("NOT 1", " + 1", "", 997),
+            ("(SELECT 1", " + 1", ")", 994),
+            ("(SELECT 1", " UNION SELECT 1", ")", 993),
+            ("(SELECT 1 FROM t", " JOIN u", ")", 993),
+            ("1 IN (1", " + 1", ")", 995),
+            ("(1, 1", " + 1", ")", 996),
+            ("f(1, 1", " + 1", ")", 995),
+            ("CASE WHEN 1 THEN 1", " + 1", " END", 996),
+            ("CASE WHEN 1 THEN 1 ELSE 1", " + 1", " END", 997),
+            ("1 LIKE 1 ESCAPE 1", " + 1", "", 997),
+            ("1 HAVING 1", " + 1", "", 998),
+            ("1 ORDER BY 1", " + 1", "", 997),
+            ("1 LIMIT 1", " + 1", "", 998),
+        ] {
+            let query = |n| format!("{prefix}{}{suffix}", term.repeat(n));
+            let below = query(first_refusal - 1);
+            parse(&below).unwrap_or_else(|e| panic!("{prefix} {term}: {e}"));
+            validate_batch_query_syntax(&below).unwrap();
+            assert_depth_error(&query(first_refusal));
+            assert_depth_error(&query(first_refusal + 1));
+        }
+    }
+
+    #[test]
+    fn deferred_cases_count_when_edges_and_preserve_syntax_priority() {
+        for (open, close, first_refusal) in [
+            ("CASE WHEN 1 THEN ", " END", 499),
+            ("CASE WHEN ", " THEN 1 END", 499),
+            ("CASE ", " WHEN 1 THEN 1 END", 997),
+            ("CASE WHEN 1 THEN 1 ELSE ", " END", 997),
+        ] {
+            let query = |n| format!("{}1{}", open.repeat(n), close.repeat(n));
+            parse(&query(first_refusal - 1)).unwrap();
+            assert_depth_error(&query(first_refusal));
+            assert_depth_error(&query(first_refusal + 1));
+        }
+        let sum = format!("1{}", " + 1".repeat(998));
+        for query in [
+            format!("{sum} AND"),
+            format!("CASE WHEN THEN {sum} END"),
+            format!("{sum} OR CASE WHEN 1 THEN END"),
+            format!("{sum} = 1 = 1"),
+        ] {
+            assert!(
+                parse(&query)
+                    .unwrap_err()
+                    .contains("syntax error at position")
+            );
+        }
+        assert!(
+            parse(&format!("{sum} AND {}1", "NOT ".repeat(200)))
+                .unwrap_err()
+                .contains("max nesting level reached")
+        );
+        parse(&format!(
+            "(SELECT 1 UNION SELECT 1 ORDER BY {sum} LIMIT {sum})"
+        ))
+        .unwrap();
+        parse(&format!("WorkflowId IN ({}'z')", "'x',".repeat(2000))).unwrap();
+    }
+
     #[test]
     fn deepest_expressions_fit_a_small_debug_stack() {
         // Half the default Rust worker stack leaves the other half for the
@@ -2465,7 +2706,6 @@ mod tests {
                     ("(SELECT SQL_NO_CACHE ", " LOCK IN SHARE MODE)"),
                     ("(SELECT SQL_CACHE DISTINCT STRAIGHT_JOIN ", " FOR UPDATE)"),
                     ("(SELECT ", " FROM t NATURAL LEFT OUTER JOIN u)"),
-                    ("(SELECT 1 FROM t STRAIGHT_JOIN u ON 1 BETWEEN 0 AND ", ")"),
                     ("(SELECT 1 FROM t JOIN u USING (a, b) WHERE ", ")"),
                     ("MATCH(", ") AGAINST ('x' WITH QUERY EXPANSION)"),
                     ("SUBSTR(a FROM ", " FOR 1)"),
@@ -2480,7 +2720,6 @@ mod tests {
                     ("INTERVAL ", " DAY"),
                     ("1 + (", ")"),
                     ("(SELECT 1 FROM t GROUP BY 1 BETWEEN 0 AND ", ")"),
-                    ("(SELECT 1 WHERE 0 OR 1 AND 1 BETWEEN 0 AND ", ")"),
                     ("(1, 1 BETWEEN 0 AND ", ")"),
                     ("(SELECT 1 ORDER BY ", ")"),
                     ("(SELECT 1 LIMIT ", ")"),
@@ -2547,14 +2786,6 @@ mod tests {
                     ("WorkflowId = ", "- ", "'a' COLLATE x", "", "", n),
                     (
                         "WorkflowId = - ",
-                        "CASE WHEN 1 THEN ",
-                        "CURRENT_TIMESTAMP",
-                        " END",
-                        "",
-                        2048,
-                    ),
-                    (
-                        "WorkflowId = - ",
                         "GROUP_CONCAT(DISTINCT 1 BETWEEN 0 AND ",
                         "1",
                         ")",
@@ -2576,9 +2807,19 @@ mod tests {
                     ")".repeat(n)
                 );
                 validate_batch_query_syntax(&selector).unwrap();
+                for open in [
+                    "(SELECT 1 FROM t STRAIGHT_JOIN u ON 1 BETWEEN 0 AND ",
+                    "(SELECT 1 WHERE 0 OR 1 AND 1 BETWEEN 0 AND ",
+                ] {
+                    assert_depth_error(&format!("{}1{}", open.repeat(n), ")".repeat(n)));
+                }
+                assert_depth_error(&format!(
+                    "WorkflowId = - {}CURRENT_TIMESTAMP{}",
+                    "CASE WHEN 1 THEN ".repeat(2048),
+                    " END".repeat(2048),
+                ));
                 for op in [" AND ", " OR ", " + "] {
-                    let chain = format!("{}1", format!("1{op}").repeat(20_000));
-                    validate_batch_query_syntax(&chain).unwrap();
+                    assert_depth_error(&format!("{}1", format!("1{op}").repeat(20_000)));
                 }
             })
             .unwrap()
@@ -2608,7 +2849,7 @@ mod tests {
             "CASE WHEN 1 THEN ".repeat(2048),
             " END".repeat(2048)
         );
-        assert!(parse(&cases).is_ok());
+        assert_depth_error(&cases);
         let nested = format!(
             "{}CASE WHEN 1 THEN (1) END{}",
             "(".repeat(199),

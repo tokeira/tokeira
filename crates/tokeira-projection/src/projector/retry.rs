@@ -9,7 +9,7 @@ use tokeira_storage::{PersistenceCapacityExhausted, ProjectionImageKey};
 use uuid::Uuid;
 
 use super::PAGE_SIZE;
-use crate::metrics::record_image_retry_threshold;
+use crate::metrics::{record_image_retry_overflow, record_image_retry_threshold};
 
 // service/history/queues/executable.go:93-101,795-820 and
 // common/dynamicconfig/constants.go:2860-2869 @ v1.32.0.
@@ -35,7 +35,8 @@ struct Attempt {
     seen: bool,
 }
 
-// One standard page can fail together during a sink outage.
+// One standard page covers a whole failed read. More failures indicate
+// a sink outage, where pacing the partition bounds untracked retries.
 // At most 48 bytes per entry costs 12 KiB per held partition, or 192 KiB
 // for a node holding all 16 default partitions, plus one Vec per owner.
 // Temporal pauses loading at a queue-wide count (10,000 by default).
@@ -64,6 +65,10 @@ impl ImageRetries {
         let attempt = &mut self.attempts[index];
         // A run can straddle pages. A superseded image on an earlier
         // page must never replace the newer image's failure history.
+        // Workflow images and tombstones both come from storage's
+        // projection_context at epoch zero. CHASM writes directly to
+        // the sink. Thus for this run, key order agrees with newest_image
+        // as long as the log has only that single authority epoch.
         if key != attempt.key {
             return key > attempt.key;
         }
@@ -119,6 +124,7 @@ impl ImageRetries {
                     transition_seq = key.transition_seq.0,
                     "projection retry table full, backing off partition"
                 );
+                record_image_retry_overflow(partition);
                 return Retry::Partition;
             }
             Err(index) => {
@@ -210,7 +216,10 @@ mod tests {
     use tracing::{Event, Level, Metadata, Subscriber, field::Field, span};
 
     use super::*;
-    use crate::{metrics::IMAGE_RETRY_THRESHOLD_TOTAL, projector::tests::key};
+    use crate::{
+        metrics::{IMAGE_RETRY_OVERFLOW_TOTAL, IMAGE_RETRY_THRESHOLD_TOTAL},
+        projector::tests::key,
+    };
 
     #[test]
     fn resubmissions_count_toward_the_exponent_and_jitter_follows_the_cap() {
@@ -269,6 +278,42 @@ mod tests {
         assert!(retries.ready(key(1, 2), now));
         retries.finish_pass(true);
         assert_eq!(retries.attempts.len(), 1);
+    }
+
+    #[test]
+    fn overflow_counts_each_untracked_attempt_by_partition_only() {
+        let mut retries = ImageRetries::default();
+        let now = Instant::now();
+        let error = anyhow::anyhow!("offline");
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || {
+            for run in 1..=PAGE_SIZE as u128 {
+                retries.failed(key(run, 1), 3, &error, now);
+            }
+            let untracked = key(PAGE_SIZE as u128 + 1, 1);
+            for _ in 0..=UNEXPECTED_FAILURE_THRESHOLD {
+                assert!(retries.ready(untracked, now));
+                assert!(matches!(
+                    retries.failed(untracked, 3, &error, now),
+                    Retry::Partition
+                ));
+            }
+            retries.forget(key(1, 1));
+            assert!(matches!(
+                retries.failed(untracked, 3, &error, now),
+                Retry::Immediate
+            ));
+        });
+        let counters = recorder.snapshotter().snapshot().into_vec();
+        assert_eq!(counters.len(), 1);
+        let metric = counters[0].0.key();
+        assert_eq!(metric.name(), IMAGE_RETRY_OVERFLOW_TOTAL);
+        let labels = metric
+            .labels()
+            .map(|label| (label.key(), label.value()))
+            .collect::<Vec<_>>();
+        assert_eq!(labels, [("partition_id", "3")]);
+        assert_eq!(counters[0].3, DebugValue::Counter(71));
     }
 
     #[test]

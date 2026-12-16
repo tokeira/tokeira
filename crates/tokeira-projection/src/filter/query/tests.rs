@@ -163,6 +163,21 @@ async fn is_checks_the_immediate_operand_before_the_suffix() {
 }
 
 #[tokio::test]
+async fn depth_refusal_precedes_is_conversion_and_limit_validation() {
+    let chain = |n| format!("WorkflowId{}", " IS NULL".repeat(n));
+    assert_eq!(
+        refused(&chain(995)).await,
+        "invalid expression: must be a column name but was *sqlparser.IsExpr"
+    );
+    for query in [chain(996), format!("{} LIMIT 1", chain(996))] {
+        assert_eq!(
+            refused(&query).await,
+            "malformed SQL query: max ast depth reached"
+        );
+    }
+}
+
+#[tokio::test]
 async fn refusal_texts_match_the_v1_32_0_examples() {
     for (query, expected) in [
         (
@@ -982,12 +997,17 @@ proptest! {
         order in 0..3usize,
         limit in any::<bool>(),
         malformed in any::<bool>(),
+        too_deep in any::<bool>(),
     ) {
         let mut query = atoms
             .iter()
             .map(|index| WHERE_ATOMS[*index].0)
             .collect::<Vec<_>>()
             .join(" AND ");
+        if too_deep {
+            query.push_str(" AND WorkflowId");
+            query.push_str(&" IS NULL".repeat(996));
+        }
         query.push_str(match group {
             0 => "",
             1 => " GROUP BY ExecutionStatus",
@@ -1008,6 +1028,8 @@ proptest! {
         let where_failure = atoms.iter().find_map(|index| WHERE_ATOMS[*index].1);
         let expected = if malformed {
             None
+        } else if too_deep {
+            Some("malformed SQL query: max ast depth reached")
         } else if limit {
             Some("operation is not supported: 'LIMIT' clause")
         } else if let Some(failure) = where_failure {
@@ -1026,7 +1048,7 @@ proptest! {
         let outcome = block_on(workflow(&query));
         match expected {
             None => prop_assert!(
-                outcome.as_ref().is_err_and(|message| message.starts_with("malformed SQL query: ")),
+                outcome.as_ref().is_err_and(|message| message.starts_with("malformed SQL query: syntax error at position ")),
                 "{query}: {outcome:?}"
             ),
             Some("") => prop_assert!(outcome.is_ok(), "{query}: {outcome:?}"),

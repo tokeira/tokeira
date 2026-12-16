@@ -21,6 +21,9 @@ pub const PASS_FAILURES_TOTAL: &str = "tokeira_projection_pass_failures_total";
 /// Images reaching the unexpected failure threshold, counted once
 /// while their retry history remains on the partition owner.
 pub const IMAGE_RETRY_THRESHOLD_TOTAL: &str = "tokeira_projection_image_retry_threshold_total";
+/// Failed applies without a retry slot. Repeated failures of the same
+/// untracked image count separately, once per failed attempt.
+pub const IMAGE_RETRY_OVERFLOW_TOTAL: &str = "tokeira_projection_image_retry_overflow_total";
 pub const PASS_DURATION_SECONDS: &str = "tokeira_projection_pass_duration_seconds";
 pub const OLDEST_IMAGE_AGE_SECONDS: &str = "tokeira_projection_oldest_image_age_seconds";
 
@@ -40,6 +43,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (IMAGES_DELETED_TOTAL, MetricType::Counter),
     (PASS_FAILURES_TOTAL, MetricType::Counter),
     (IMAGE_RETRY_THRESHOLD_TOTAL, MetricType::Counter),
+    (IMAGE_RETRY_OVERFLOW_TOTAL, MetricType::Counter),
     (PASS_DURATION_SECONDS, MetricType::DurationHistogram),
     (OLDEST_IMAGE_AGE_SECONDS, MetricType::Gauge),
 ];
@@ -100,6 +104,10 @@ pub fn record_images_read(partition_id: u32, count: usize) {
 /// Count the images a pass deleted from its partition.
 pub fn record_images_deleted(partition_id: u32, count: u64) {
     counter!(IMAGES_DELETED_TOTAL, "partition_id" => partition_id.to_string()).increment(count);
+}
+
+pub(crate) fn record_image_retry_overflow(partition_id: u32) {
+    counter!(IMAGE_RETRY_OVERFLOW_TOTAL, "partition_id" => partition_id.to_string()).increment(1);
 }
 
 pub(crate) fn record_image_retry_threshold(partition_id: u32) {

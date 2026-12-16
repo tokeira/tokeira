@@ -354,3 +354,9 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - DONE. [Projection passes](../projection-passes/tasks.md) covers timing,
       the failure threshold, a later correction, overflow and manual passes.
     - _Requirements: 13.22_
+  - [x] 3.13 Check the original SQL statement depth after syntax validation.
+    - DONE. Boundary tests cover both parser entry points, precedence,
+      nested statements and deferred CASE bodies. `prop_refusal_precedence`
+      combines depth failures with malformed syntax and conversion errors.
+      Both stack tests exercise the parser on 1 MiB threads.
+    - _Requirements: 1.5, 2.9, 13.13_

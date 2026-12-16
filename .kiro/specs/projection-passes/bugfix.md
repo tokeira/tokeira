@@ -120,7 +120,12 @@ projector SHALL leave the image in the log and continue the pass. THE projector 
 standard page of [retry histories](design.md#image-retries) per partition, one per run. WHEN a newer
 transition fails THEN its history SHALL replace that run's older history. WHEN a different run fails
 at capacity THEN the projector SHALL keep every live history and back off the partition. For example,
-a failure on the 257th run leaves the first 256 counters and deadlines intact. WHEN a tracked image
+a failure on the 257th run leaves the first 256 counters and deadlines intact. One page covers failures
+for every image in one read. More failures indicate a wider outage. WHILE the table
+remains full, THE projector SHALL retry the untracked image every pass without individual backoff
+or a report at 70 failures. Persistent overflow keeps the partition at a one-second pause, about one
+attempt per second. THE projector SHALL count each untracked failure in
+`tokeira_projection_image_retry_overflow_total` with only the `partition_id` label. WHEN a tracked image
 reaches 70 unexpected failures THEN the projector SHALL log its run key, transition and last error at
 error level and count the event once per retained history. Both automatic and manual passes SHALL retain
 histories during one acquisition. A restart or change of owner starts with all images eligible.
@@ -180,5 +185,5 @@ are.
 - **Batched multi-row applies** ([projection-batched-apply-and-failure-policies](../projection-batched-apply-and-failure-policies/requirements.md)).
   Its batching can follow; its cursor and checkpoint rules no longer apply.
 - **Dropping `projection_checkpoint`.** A later migration drops it, once no node of an earlier release can run.
-- **A dead-letter store** for images that can never apply. Such an image is retried each pass, and counted.
+- **A dead-letter store** for images that can never apply. Such an image stays in the log and retries when eligible.
 - **Images under the partition ids of an earlier partition count.** Neither the workers nor the projector read them.

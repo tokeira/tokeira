@@ -47,7 +47,9 @@ use crate::{
 /// Images read in one page of a pass.
 pub const PAGE_SIZE: usize = 256;
 
-/// Poll an idle partition once per second unless an image can retry immediately.
+/// An image arriving just after an idle pass normally applies within
+/// about a second, inside the four-second visibility settle window
+/// (tests/testcore/constants.go:11 @ v1.32.0).
 pub const IDLE_PAUSE: Duration = Duration::from_secs(1);
 
 /// Minimum pause for an otherwise idle pass with an immediate retry.
@@ -1100,7 +1102,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_outage_backs_off_the_partition_without_losing_tracked_retries() {
         let (sink, log) = TestSink::with_log();
         let projector = projector(&log, &sink, PAGE_SIZE);
@@ -1126,7 +1128,7 @@ mod tests {
         assert!(log.deletes.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_lone_failure_has_a_short_pause_only_for_immediate_retries() {
         let (sink, log) = TestSink::with_log();
         let projector = projector(&log, &sink, PAGE_SIZE);
@@ -1152,7 +1154,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failing_image_delays_neither_its_neighbour_nor_a_correction() {
         let (sink, log) = TestSink::with_log();
         let projector = projector(&log, &sink, PAGE_SIZE);

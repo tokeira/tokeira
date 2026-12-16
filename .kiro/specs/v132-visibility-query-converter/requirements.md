@@ -153,10 +153,10 @@ works against Tokeira, and one that fails fails the same way.
 4. THE converter SHALL return a refusal, never abort the process, for any input string;
    an internal fault while converting SHALL surface as an error on that request only
    (`converter.go:189-194 @ v1.32.0`, `metrics.CapturePanic`).
-5. THE converter SHALL refuse a query with the first failure it meets in this order:
-   parse; `LIMIT`; the `WHERE` expression, left to right; the number of `GROUP BY`
-   fields; each `GROUP BY` field; each `ORDER BY` field; then the store's `ORDER BY`
-   refusal (`converter.go:238-323 @ v1.32.0`;
+5. THE converter SHALL report the first failure it encounters while checking
+   syntax, statement depth, `LIMIT`, the `WHERE` expression from left to right, the number of `GROUP BY`
+   fields, each `GROUP BY` field, each `ORDER BY` field, then the store's `ORDER BY`
+   refusal (`converter.go:238-323 @ v1.32.0`,
    `store/sql/visibility_store.go:935-975 @ v1.32.0`).
    - Example: `WorkflowType = 'a' AND Bogus = 1 GROUP BY TaskQueue` →
      `invalid query: invalid search attribute: Bogus`.
@@ -214,6 +214,17 @@ query builders and saved queries are portable.
    refuse it with `invalid query: invalid expression: 'IS' operator can only be used as
    'IS NULL' or 'IS NOT NULL'` (`converter.go:467-483 @ v1.32.0`).
    - Example: `CustomBoolField IS TRUE` → that refusal.
+9. WHEN a syntactically valid statement reaches depth 1,000 from its root
+   at depth zero, THE parser SHALL refuse it before conversion. For example,
+   `WorkflowId` followed by 995 `IS NULL` suffixes reaches the column check.
+   With 996 suffixes a visibility read returns `INVALID_ARGUMENT` with
+   `invalid query: malformed SQL query: max ast depth reached`. A batch
+   selector returns `invalid visibility query: max ast depth reached`.
+   A trailing `AND` without an operand gives the syntax error in either case
+   (sqlparser v0.1.0 `ast.go:44-67,112-129`, `go.mod:52 @ v1.32.0`,
+   `common/persistence/visibility/store/query/converter.go:238-254 @ v1.32.0`,
+   `common/persistence/visibility/store/query/errors.go:18-35 @ v1.32.0`,
+   `service/frontend/workflow_handler.go:5765-5771 @ v1.32.0`).
 
 ### Requirement 3: Field resolution
 

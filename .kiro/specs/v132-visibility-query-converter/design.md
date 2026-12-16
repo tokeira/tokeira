@@ -335,6 +335,30 @@ only: no registry, no types.
   does not increase that counter (`sql.y:2369-2372,2552-2575`). The parser
   pairs each `CASE` with its `END` and checks the bodies iteratively with
   the enclosing depth. It keeps the earliest syntax error.
+- Syntax takes precedence over statement depth. After all clauses and
+  `CASE` bodies parse, a path of 1,000 edges from the outer `Select`
+  gives `max ast depth reached` before conversion, even with a `LIMIT`.
+  For example, `WorkflowId` under `WHERE` has depth four through
+  `Select → Where → ColName → TableName → TableIdent`. Each `IS NULL`
+  adds one edge. A literal in its place starts at depth two
+  (sqlparser v0.1.0 `ast.go:44-67,112-129,333-347,1758-1764,1928-1936,2233-2241,2439-2448`,
+  `go.mod:52 @ v1.32.0`,
+  `common/persistence/visibility/store/query/converter.go:238-268 @ v1.32.0`).
+- The parser keeps subtree heights on a heap stack. It combines children
+  in SQL precedence order before balancing Boolean chains or dropping
+  unsupported operands. A list takes its deepest item's height plus the
+  wrappers the parser visits. For example, `IN (1)` visits both
+  `ValTuple` and `Exprs`. A subquery visits the statement, its select
+  list and each aliased expression. A `UNION` visits only its two arms.
+  Its own sort and limit still need valid syntax
+  (sqlparser v0.1.0 `ast.go:458-467,1494-1502,1550-1559,2019-2026,2482-2513`,
+  `sql.y:132-145,333-383`).
+- A deferred `CASE` leaves a slot for its body. The parser fills that slot
+  and resolves dependent heights iteratively. A condition or result under
+  `WHEN` adds two edges through `CaseExpr` and `When`. A base or `ELSE`
+  expression adds one. For example, 499 nested `CASE WHEN 1 THEN`
+  expressions around a literal reach depth 1,000
+  (sqlparser v0.1.0 `ast.go:2989-3003,3045-3053`).
 - Recursive frames carry pointers to values and a small error code. The
   parser formats the diagnostic at the outer boundary. It balances flat
   `AND` and `OR` chains while retaining left-to-right operand order so that
@@ -345,8 +369,8 @@ only: no registry, no types.
 - The parser and service fit the 1 MiB regression test stacks.
   Across 102 probes in the workspace debug profile on macOS arm64,
   the largest minimum stack requests measured in 1 KiB steps are
-  673 KiB for Count and List on nested tuples and 593 KiB for batch
-  syntax on nested sorts, including `ORDER BY 1 BETWEEN 0 AND …`.
+  673 KiB for Count and List on nested tuples and 561 KiB for batch
+  syntax on nested tuples or parenthesised `CASE` expressions with `BETWEEN`.
 
 The parser's private types (`Token`, the syntax-tree enum) are local to the module and
 are not part of any interface.
@@ -642,12 +666,12 @@ returns an empty page and no token.
 
 ### Property 7: Refusal precedence
 
-*For any* query that combines failures from several stages (parse, `LIMIT`, `WHERE`,
-`GROUP BY` count, `GROUP BY` field, `ORDER BY` field, `ORDER BY`), the refusal is the
-one of the earliest stage in requirements Requirement 1.5's order, and within `WHERE`
-the leftmost failing comparison's.
+*For any* query with multiple errors, the converter SHALL report the
+first one in the order given in Requirement 1.5. For example, a missing
+operand takes precedence over an excessive statement depth, which takes
+precedence over `LIMIT`. Within `WHERE`, the leftmost failing comparison wins.
 
-**Validates: Requirements 1.5, 7.1–7.3, 13.6–13.7**
+**Validates: Requirements 1.5, 2.9, 7.1–7.3, 13.6–13.7**
 
 ### Property 8: Three-valued negation
 

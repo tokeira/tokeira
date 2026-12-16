@@ -492,6 +492,42 @@ pub(crate) fn directive_target_with_revision(
     )
 }
 
+// Validate only a new command. A recorded close already owns both values,
+// including an absent run timeout, so rebuilding its successor must never
+// apply these defaults again (service/history/api/command_attr_validator.go:435-445,
+// service/history/historybuilder/event_factory.go:489-490 @ v1.32.0).
+fn resolve_continue_as_new_timeouts(
+    predecessor: &WorkflowState,
+    requested_run: Option<Duration>,
+    requested_task: Duration,
+) -> (Option<Duration>, Duration) {
+    // The chain duration bounds the run even when neither run sets a limit.
+    // The timeout scanner separately enforces the chain's absolute deadline
+    // (service/history/api/create_workflow_util.go:362-374 and
+    // service/history/workflow/mutable_state_impl.go:3070-3084 @ v1.32.0).
+    let run = requested_run
+        .filter(|timeout| timeout.is_positive())
+        .or(predecessor.workflow_run_timeout);
+    let run = [run, predecessor.workflow_execution_timeout]
+        .into_iter()
+        .flatten()
+        .filter(|timeout| timeout.is_positive())
+        .min();
+
+    // The stock default is a fallback only if the run has none. The server's
+    // task maximum applies even on an unlimited run (common/primitives/constants.go:15-16,
+    // service/history/api/create_workflow_util.go:28-29,376-395 @ v1.32.0).
+    let task = if requested_task.is_positive() {
+        requested_task
+    } else if predecessor.workflow_task_timeout.is_positive() {
+        predecessor.workflow_task_timeout
+    } else {
+        Duration::seconds(10)
+    };
+    let task = task.min(Duration::seconds(120));
+    (run, run.map_or(task, |limit| task.min(limit)))
+}
+
 /// Resolve the versioning state committed with a Continue-as-New successor.
 ///
 /// All mutable membership observations are Boolean inputs supplied by runtime;
@@ -1133,7 +1169,7 @@ where
         Ok((target, routing))
     }
 
-    async fn prepare_continue_as_new_versioning(
+    async fn prepare_continue_as_new(
         &self,
         predecessor: &WorkflowState,
         completion_behavior: VersioningBehavior,
@@ -1222,10 +1258,19 @@ where
         );
         if let WorkflowCommand::ContinueAsNew {
             successor_versioning_info: slot,
+            workflow_run_timeout,
+            workflow_task_timeout,
             ..
         } = commands[command_index].semantic_command_mut()
         {
             *slot = successor_versioning_info;
+            // These defaults are fixed by this run's start, so a fenced retry
+            // for the same run key can reuse the prepared command.
+            (*workflow_run_timeout, *workflow_task_timeout) = resolve_continue_as_new_timeouts(
+                &predecessor,
+                *workflow_run_timeout,
+                *workflow_task_timeout,
+            );
         }
         Ok(())
     }
@@ -1781,7 +1826,11 @@ where
         };
         let started = Box::new(load_started_event_inputs(&*self.repo, run_key).await?);
         if matches!(close, Some(WorkflowCommand::ContinueAsNew { .. })) {
-            self.prepare_continue_as_new_versioning(
+            // Resolve queue membership and timeouts before the pure transition.
+            // The close event must suffice to start the successor after a crash
+            // without consulting a registry that may have changed in the meantime
+            // (service/history/workflow/mutable_state_impl.go:2641-2746 @ v1.32.0).
+            self.prepare_continue_as_new(
                 &state,
                 req.versioning_behavior,
                 req.deployment_version.clone(),
@@ -4963,6 +5012,37 @@ pub(crate) mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
+
+        // Feature: v132-lifecycle-fidelity, Property 30
+        // A command overrides the corresponding run default before either timeout is capped.
+        #[test]
+        fn continue_as_new_timeout_limits(
+            execution in prop::option::of(0i64..400),
+            current_run in prop::option::of(0i64..400),
+            current_task in prop_oneof![Just(0i64), 1i64..200],
+            requested_run in prop_oneof![Just(None), Just(Some(0i64)), (1i64..400).prop_map(Some)],
+            requested_task in prop_oneof![Just(0i64), 1i64..200],
+        ) {
+            let mut state = open_state("continue-timeouts".into(), None);
+            state.workflow_execution_timeout = execution.map(Duration::seconds);
+            state.workflow_run_timeout = current_run.map(Duration::seconds);
+            state.workflow_task_timeout = Duration::seconds(current_task);
+            let actual = resolve_continue_as_new_timeouts(
+                &state, requested_run.map(Duration::seconds), Duration::seconds(requested_task),
+            );
+            let run = match requested_run {
+                None | Some(0) => current_run.unwrap_or_default(),
+                Some(explicit) => explicit,
+            };
+            let expected_run = match execution {
+                Some(limit) if limit > 0 && (run == 0 || run > limit) => Some(limit),
+                _ if run > 0 => Some(run),
+                _ => None,
+            };
+            let task = [requested_task, current_task, 10].into_iter().find(|t| *t > 0).unwrap();
+            let expected_task = task.min(120).min(expected_run.unwrap_or(i64::MAX));
+            prop_assert_eq!(actual, (expected_run.map(Duration::seconds), Duration::seconds(expected_task)));
+        }
 
         // Feature: worker-deployments, Property 23: Continue-as-New versioning decision
         #[test]

@@ -107,7 +107,8 @@ not the kernel), the design says so explicitly.
 - Every Start_Path response and AlreadyStarted_Failure carries the Chain_Head, and
   `SignalWithStartWorkflowExecutionResponse.signal_link` and
   `SignalWorkflowExecutionResponse.link` carry a Request_Id_Ref_Link.
-- Continue-as-new honours the command's `backoff_start_interval`.
+- Continue-as-new honours the command's `backoff_start_interval` and records
+  the resolved run and workflow task timeouts on both sides of the transition.
 - Update admission enforces the Total_Updates_Limit; update-with-start re-executes
   once on a Closing_Abort; the running-workflow start leg carries a
   Started_Event_Ref_Link; `UpdateWorkflowExecutionResponse.link` is populated.
@@ -165,6 +166,10 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
   (`runtime/mod.rs:360-383, 447-460`) carry only `run_id`; the edge emits empty
   strings (`crates/tokeira-edge/src/grpc/translate.rs:3257-3264, 4762-4769`,
   `grpc/errors.rs:282-289`).
+- **Continue-as-new timeouts.** `prepare_continue_as_new` in
+  `crates/tokeira-runtime/src/runtime/workflow_task.rs` resolves both timeouts
+  before the kernel records the command. `build_continue_as_new_start` in
+  `crates/tokeira-runtime/src/successor.rs` uses the recorded values.
 - **Continue-as-new backoff.** A command that carries `backoff_start_interval` reaches
   the kernel as `WorkflowCommand::ContinueAsNewWithBackoff`, a separate command that
   wraps `ContinueAsNew` so the existing command's encoding is unchanged
@@ -226,6 +231,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `StartWorkflowExecutionResponse.first_execution_run_id` (6) | Chain_Head of the resolved run on every outcome: new start (`startworkflow/api.go:226-232`, or `:543-549` when it terminates the current run), dedup (`:353, 579, 600`), use-existing (`:755`), and `generateResponse`, which new and eager starts return through (`:817`, eager `:846`) | populate |
 | `SignalWithStartWorkflowExecutionResponse.first_execution_run_id` (4) | `signalwithstartworkflow/api.go:96-99` from the resolved run | populate |
 | `WorkflowExecutionAlreadyStartedFailure.first_execution_run_id` (3), `.start_request_id` (1) | `workflow_id_dedup.go:236-256` | populate both |
+| `ContinueAsNewWorkflowExecutionCommandAttributes.workflow_run_timeout` (4), `.workflow_task_timeout` (5) | Absent or zero inherits from the current run. Invalid durations fail the task with `BAD_CONTINUE_AS_NEW_ATTRIBUTES` (`service/history/api/command_attr_validator.go:397,423-445 @ v1.32.0`). | Record the bounded durations on the close (5, 6) and successor start (8, 9). |
 | `StartWorkflowExecutionResponse.link` (4) on the multi-operation running-workflow leg | Started_Event_Ref_Link, `started = false`, `status = RUNNING` (`multioperation/api.go:334-339`) | populate |
 | `SignalWorkflowExecutionResponse.link` (1) | Request_Id_Ref_Link(`request_id`, `WORKFLOW_EXECUTION_SIGNALED`), unconditional (`signalworkflow/api.go:115-122`) | populate |
 | `SignalWithStartWorkflowExecutionResponse.signal_link` | same rule (`workflow_handler.go:2386`) | populate |
@@ -1428,6 +1434,43 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    third hits the limit produce two warnings and one exceeded count
    (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
    and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
+
+### Requirement 28: Timeouts when a workflow continues as new
+
+**User Story:** As a workflow author, I want the next run to keep the current
+run's timeouts when I omit them so that the workflow retains its deadlines.
+For example, a run with a 30-second run timeout and a 7-second workflow task
+timeout continues with 30 and 7 seconds. Requesting a 5-second run timeout
+gives the next run 5 seconds for both.
+
+#### Acceptance Criteria
+
+1. WHEN a workflow continues as new, THE runtime SHALL use the command's
+   `workflow_run_timeout` if nonzero and the current run's timeout otherwise
+   (`service/history/api/command_attr_validator.go:435-437 @ v1.32.0`).
+2. WHEN the chain has an execution timeout, THE runtime SHALL use it as the
+   run timeout if the selected run timeout is zero or exceeds it. With both
+   unset the run has no deadline
+   (`service/history/api/create_workflow_util.go:362-374 @ v1.32.0`).
+3. WHEN the command omits `workflow_task_timeout` or sets it to zero, THE
+   runtime SHALL select the current run's default workflow task timeout,
+   falling back to 10 seconds if that too is zero
+   (`service/history/api/command_attr_validator.go:439-445`,
+   `service/history/api/create_workflow_util.go:384-386`,
+   `common/dynamicconfig/constants.go:2733-2736`,
+   `common/primitives/constants.go:15-16` and `common/debug/not_debug.go:8 @ v1.32.0`).
+4. THE runtime SHALL cap the explicit or inherited workflow task timeout at
+   120 seconds and at the resolved run timeout when it is positive
+   (`service/history/api/create_workflow_util.go:28-29,388-394 @ v1.32.0`).
+5. WHEN the workflow continues as new, THE continued-as-new event and the
+   next run's started event SHALL record the same resolved timeouts. The
+   run deadline includes the first task delay and respects the chain deadline
+   (`service/history/historybuilder/event_factory.go:54-57,489-491` and
+   `service/history/workflow/mutable_state_impl.go:2744-2746,3070-3084 @ v1.32.0`).
+6. WHEN reading recorded history, THE successor builder and replay SHALL
+   use the recorded timeouts unchanged. For example, a close with no run
+   timeout still starts a run with no run timeout even if its predecessor
+   had a 30-second timeout.
 
 ## Iteration and Feedback Notes
 

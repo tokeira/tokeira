@@ -549,6 +549,23 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       runs on server `6ef121a6` and fork `af21f04b` (Ledger row 12.54).
     - _Requirements: 27.1–27.6_
 
+- [x] 9. Keep run and workflow task timeouts across continue-as-new
+  - [x] 9.1 Preserve omitted timeouts and resolve them before the close.
+    - DONE. The edge keeps zero distinct from an explicit 10 seconds.
+      The runtime uses the current run's defaults and applies the execution,
+      run and workflow task limits before submitting the command.
+    - _Requirements: 28.1–28.4_
+  - [x] 9.2 Test Property 30 and the recorded deadlines.
+    - DONE. `continue_as_new_timeout_limits` checks generated timeouts.
+      Examples cover explicit and omitted values, both history events,
+      the first task delay and the successor's run deadline.
+    - _Requirements: 28.1–28.5_
+  - [x] 9.3 Check replay and review the other successor paths.
+    - DONE. A close with no recorded run timeout retains that value through
+      successor creation and replay. Retry and cron use the run's timeouts
+      independently. No deferred timeout handling remains on this path.
+    - _Requirements: 28.5, 28.6_
+
 ## Task Dependency Graph
 
 ```json
@@ -568,7 +585,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4", "6.5"],
   "6.1": [], "6.2": ["6.1"], "6.3": ["6.2"], "6.4": ["6.3"], "6.5": ["6.4"],
   "7.1": [], "7.2": ["7.1"],
-  "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"]
+  "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"],
+  "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"]
 }
 ```
 

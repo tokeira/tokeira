@@ -7134,10 +7134,11 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     .unwrap_or_default(),
                 workflow_execution_timeout: None,
                 workflow_run_timeout: workflow_timeout_to_time(attrs.workflow_run_timeout.as_ref()),
-                workflow_task_timeout: workflow_task_timeout_to_time(
-                    attrs.workflow_task_timeout.as_ref(),
-                )
-                .unwrap_or(time::Duration::seconds(10)),
+                // Zero asks for the current run's default. Substituting 10s here
+                // would hide that request from the runtime when the default differs
+                // (service/history/api/command_attr_validator.go:435-445 @ v1.32.0).
+                workflow_task_timeout: proto_duration_to_time(attrs.workflow_task_timeout.as_ref())
+                    .unwrap_or(time::Duration::ZERO),
                 retry_policy: attrs
                     .retry_policy
                     .as_ref()
@@ -10344,6 +10345,41 @@ mod tests {
         let metadata = proto.user_metadata.expect("metadata must be present");
         assert_eq!(metadata.summary, Some(payload_from_domain(&summary)));
         assert_eq!(metadata.details, Some(payload_from_domain(&details)));
+    }
+
+    #[test]
+    fn continue_as_new_preserves_unset_timeouts_for_the_runtime() {
+        let zero = Some(prost_types::Duration::default());
+        let explicit = time::Duration::seconds(10);
+        let ten = Some(to_proto_duration(explicit));
+        for (wire_run, wire_task, run, task) in [
+            (None, None, None, time::Duration::ZERO),
+            (zero, zero, None, time::Duration::ZERO),
+            (ten, None, Some(explicit), time::Duration::ZERO),
+            (None, ten, None, explicit),
+        ] {
+            let command = command::Command {
+                attributes: Some(
+                    command::command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                        command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                            workflow_run_timeout: wire_run,
+                            workflow_task_timeout: wire_task,
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                ..Default::default()
+            };
+            let WorkflowCommand::ContinueAsNew {
+                workflow_run_timeout,
+                workflow_task_timeout,
+                ..
+            } = proto_command_to_workflow_command(command, "default").unwrap()
+            else {
+                panic!("expected continue-as-new");
+            };
+            assert_eq!((workflow_run_timeout, workflow_task_timeout), (run, task));
+        }
     }
 
     #[test]

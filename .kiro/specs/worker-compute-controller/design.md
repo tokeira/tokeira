@@ -402,14 +402,19 @@ Checks carry the version creation time because retained controllers can
 outlive a deleted or evicted build. A different creation time means no
 result on either read path and makes a nonempty configuration due.
 
-Removing the last group saves the empty configuration's digest while
-preserving the check time and message. The reconciler also records it
-when a hint or sweep observes an empty configuration. Restoring the same
-groups then makes a check due on any node. A failed early validation
+After removal of the last group commits, the reconciler saves the empty
+configuration's digest while preserving the check time and message. Even
+if the same group returns before the reconciler reads the version, the
+empty digest makes a check due on any node. A failed early validation
 write uses the same mechanism to request a retry if storage permits.
-An inactive record needs no inactivation transaction on later sweeps.
-Until the first catalog reconciliation, the fixed `reconciled_at` field
-holds the Unix epoch.
+If recording the removal fails, the update still succeeds. A hint or sweep
+can still record the empty configuration. If an identical restore arrives
+first, the previous six-hour deadline applies.
+
+Sweeps skip inactivation for records that are already inactive. A record
+created only for a provider check therefore keeps the Unix epoch in
+`reconciled_at` until admission writes a reconciliation time, even if
+several sweeps have checked the provider.
 
 `record_provider_check` compares the revision, including absence. DSQL
 reads and updates the record in one transaction because a claim can

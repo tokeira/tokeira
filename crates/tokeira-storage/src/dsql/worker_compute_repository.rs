@@ -560,6 +560,8 @@ impl WorkerComputeRepository for DsqlWorkerComputeRepository {
             let data = codec::encode_worker_compute_controller(&next)?;
             let revision = Self::i64(next.revision, "controller revision")?;
             let result = if let Some(previous) = expected_revision {
+                // Removal preserves the previous check's time. Binding it here
+                // would backdate updated_at, so use the database write time.
                 sqlx::query(
                     "UPDATE worker_compute_controller SET revision = $4, record_data = $5, updated_at = now()
                      WHERE namespace_id = $1 AND deployment_name = $2 AND build_id = $3 AND revision = $6",

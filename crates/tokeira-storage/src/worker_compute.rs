@@ -61,8 +61,9 @@ pub struct WorkerComputeScalingGroupState {
 /// Last validation of a stored configuration, independent of scaling eligibility.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerComputeProviderCheck {
-    /// Controller keys survive deletion. A reused build starts without the old
-    /// version's status (service/worker/workerdeployment/util.go:449-473 @ v1.32.0).
+    /// Controller keys survive deletion. Matching a check to its version relies
+    /// on successive versions of one build having distinct creation times so a
+    /// reused build starts unchecked (service/worker/workerdeployment/util.go:449-473 @ v1.32.0).
     pub version_create_time: OffsetDateTime,
     /// Time of the check, preserved across scaling decisions.
     pub checked_at: OffsetDateTime,
@@ -98,7 +99,9 @@ pub struct WorkerComputeControllerRecord {
     pub groups: BTreeMap<ScalingGroupId, WorkerComputeScalingGroupState>,
     /// Earliest metrics evaluation requested by any group.
     pub next_metrics_poll_at: Option<OffsetDateTime>,
-    /// Last successful catalog reconciliation, or the Unix epoch until the first.
+    /// Last successful catalog reconciliation. Sweeps skip inactivation of
+    /// already inactive records, so a record created only for a provider check
+    /// keeps the Unix epoch until admission.
     pub reconciled_at: OffsetDateTime,
     /// The DSQL codec appends this separately to keep the positional prefix readable.
     #[serde(skip)]
@@ -126,8 +129,7 @@ impl WorkerComputeControllerRecord {
             lease_until: None,
             groups: BTreeMap::new(),
             next_metrics_poll_at: None,
-            // A validation can precede admission. Keep the fixed positional
-            // timestamp in the existing record prefix until reconciliation.
+            // The positional record prefix requires a timestamp even before admission.
             reconciled_at: OffsetDateTime::UNIX_EPOCH,
             provider_check: None,
         });

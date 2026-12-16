@@ -379,10 +379,14 @@ built with `--features conformance`.
     - DONE. `provider_check_on_hint_or_sweep_tracks_replacement_removal_and_six_hours`
       checks both paths with a manual clock.
       `restoring_identical_config_is_due_on_another_node` covers the empty digest.
+      `identical_restore_before_removal_reads_the_version_is_due_on_hint`
+      covers a restore that commits before the removal reads the version.
+      `failed_removal_write_keeps_deadline_if_restore_precedes_sweep`
+      covers a failed write when no hint or sweep sees the removal.
       `hint_still_activates_scaling_when_check_write_fails` and
       `sweep_skips_inactive_check_only_records` cover independent scaling and
-      the inactive record shortcut.
-    - _Requirements: 11.1, 11.3, 11.7, 11.8_
+      the Unix epoch on an inactive record until admission.
+    - _Requirements: 11.1, 11.3, 11.7, 11.8, 11.9_
   - [x] 5.5 Validate with no changes
     - `ValidateWorkerDeploymentVersionComputeConfig` with no scaling-group changes runs
       the check against the stored configuration and records it; with changes it

@@ -645,8 +645,8 @@ a service (`.kiro/specs/worker-compute-controller/design.md` § Startup policy a
    THE worker-compute controller SHALL run the Provider_Check against it and record the
    result within one catalog sweep interval of the store
    (`CATALOG_RECONCILE_INTERVAL` in `crates/tokeira-runtime/src/worker_compute/mod.rs`)
-   even when the store's
-   reconcile hint is dropped.
+   even when the store's reconcile hint is dropped. Criterion 9 covers the
+   exception for an identical restore after a failed removal write.
 2. WHEN a `ValidateWorkerDeploymentVersionComputeConfig` request names no scaling group
    to add, change or remove, and the version's stored configuration has at least one
    scaling group, THE server SHALL run the Provider_Check against that configuration
@@ -683,9 +683,9 @@ a service (`.kiro/specs/worker-compute-controller/design.md` § Startup policy a
    modifier. The status changes on a validation signal or initial synchronization
    (`service/worker/workerdeployment/version_workflow.go:238-241,471-474,1261-1274 @ v1.32.0`).
    Removing every group deletes the controller and cancels its timer
-   (`wci/workflow/workflow.go:370-382, 455-460`). A configuration stored again later is
-   checked as in criterion 1, even if the same configuration returns within
-   six hours and a different node runs the sweep.
+   (`wci/workflow/workflow.go:370-382, 455-460`). A restore SHALL make a check
+   due as in criterion 1, even if the identical configuration returns before
+   the reconciler reads the version and a different node runs the sweep.
 9. IF recording a result fails, THEN THE controller SHALL preserve the last
    committed result and retry a due check on the next sweep. A transient
    failure also preserves the status in `1.32.0`
@@ -693,6 +693,12 @@ a service (`.kiro/specs/worker-compute-controller/design.md` § Startup policy a
    the deadline, THE server SHALL report the storage error and make a
    best-effort write to request a retry. If storage also rejects that write,
    the previous deadline still applies because no durable retry request exists.
+   Recording a committed removal is also best effort. IF that write fails,
+   THEN THE server SHALL log a warning and return success. A hint or sweep
+   can still record the empty configuration. IF the same configuration
+   returns before either observes the removal, THEN THE controller SHALL
+   keep the previous deadline. For example, restoring `main` one hour after
+   its last check can leave five hours until the next check.
 10. WHEN a configuration is stored, or validated with changes, THE server SHALL answer
     from the configuration's shape alone and SHALL NOT refuse it for a failing
     Provider_Check; a store's check is recorded as criterion 1 states. `1.32.0`

@@ -1,0 +1,5 @@
+kind: fixed
+body: Restoring the same worker compute configuration while its removal is being recorded triggers a fresh provider check without waiting six hours.
+time: 2026-12-16T00:19:58+00:00
+custom:
+    Slice: ec97b658-3440-4d19-87e7-97f933fb2bb3

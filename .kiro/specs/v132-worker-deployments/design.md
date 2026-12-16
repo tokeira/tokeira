@@ -1049,14 +1049,13 @@ nonempty configuration. A store sends a hint, and the one-minute catalog
 sweep also checks for work so a lost hint costs at most one interval.
 A missing result, a changed configuration digest or six hours since the
 last check makes a check due. Removal stops checks and preserves the result.
-When the last group is removed, the update path asks the reconciler to
-save the empty configuration's digest against the current revision. It
-keeps the time and message. A revision conflict reloads the controller and
-version within the registry's retry bound so a newer result wins.
-The hint and sweep perform the same write if
-they find an empty configuration with a different digest. For example,
-restoring the same group before a different node's next sweep makes the
-check due because the restored configuration differs from the empty one.
+Once the registry removes the last group, the reconciler records the empty
+configuration's digest even if a restore has already committed. It matches
+the version creation time and keeps the latest check's time and message.
+On a revision conflict it reloads the controller and version within the
+registry's retry bound. For example, if `main` returns before the reconciler
+reads the version, the next hint or sweep still sees a changed digest.
+If another node has already checked the restore, this can cause one extra check.
 
 A failed write leaves a due check due. If an early explicit validation
 cannot save its result, the reconciler tries to save the empty digest at
@@ -1064,6 +1063,12 @@ the same revision. A concurrent write or a successful write whose reply
 was lost fences this retry. If storage remains unavailable, the previous
 deadline governs the next sweep because only committed state survives
 a restart. A failed check write does not prevent scaling on a hint or sweep.
+
+Recording a removal is also best effort. The removal has already committed,
+so if the digest write fails the registry logs a warning and returns success.
+A hint or sweep that sees the empty configuration can still save its digest.
+If the identical configuration returns before either sees it, the stored
+digest still matches and the previous six-hour deadline applies.
 
 The controller uses six hours from the last result so a restart can recover
 the deadline from the controller record alone. The upstream controller arms
@@ -1465,9 +1470,11 @@ in any key order), removals, validate requests with no changes, endpoint registr
 and deletions, sweeps, failed result writes and clock advances, the reported
 `compute_status` equals a reference model. The model holds the last recorded check:
 unset until the first, replaced by each check of a configuration with at least one
-group when that check is due, and unchanged by a removal or a failed write. A restored configuration
-requires a check even when identical to the removed one. Each
-check's error message names the first group in key order whose endpoint is
+group when that check is due, and unchanged by a removal or a failed write.
+A recorded removal makes even an identical restore due. If the removal
+write fails and no hint or sweep sees the empty configuration, an identical
+restore keeps the previous deadline. Each check's error message names the
+first group in key order whose endpoint is
 unregistered, whose provider names no endpoint, or whose scaler is `rate-based`, and
 is empty when there is none.
 

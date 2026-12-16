@@ -96,12 +96,13 @@ impl WorkerComputeReconciler {
             .await
     }
 
-    /// A remove and restore can both commit between sweeps. Persist an observed
-    /// removal before the update returns, even if the background hint is lost.
+    /// A removal and an identical restore can both commit between sweeps.
+    /// Record the removal even if the restore is already visible, or its
+    /// digest could match the old check for six hours.
     pub(crate) async fn observe_removal(&self, key: &ControllerInstanceKey) -> Result<()> {
-        // A scaling decision can advance the revision without changing the
-        // check. Retry within the registry's contention bound, reloading both
-        // records so a newer check after a restore always wins.
+        // Retry within the registry's contention bound. Reloading both records
+        // preserves the latest result and its version match. If the restore
+        // was already checked, marking it due costs one extra check.
         for _ in 0..crate::deployment_registry::MAX_CAS_ATTEMPTS {
             let Some(current) = self.load_controller(key).await? else {
                 return Ok(());
@@ -109,9 +110,7 @@ impl WorkerComputeReconciler {
             let Some(version) = self.load_version(key).await? else {
                 return Ok(());
             };
-            if !version.compute_config.scaling_groups.is_empty()
-                || self.mark_check_due(&current, version.create_time).await?
-            {
+            if self.mark_check_due(&current, version.create_time).await? {
                 return Ok(());
             }
         }

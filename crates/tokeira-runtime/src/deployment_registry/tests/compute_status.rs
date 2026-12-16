@@ -17,6 +17,9 @@ struct ControllerFaults {
     write: AtomicBool,
     fail_once: AtomicBool,
     conflict_once: AtomicBool,
+    pause_next_load: AtomicBool,
+    load_started: Notify,
+    resume_load: Notify,
     reads: AtomicUsize,
     inactive: AtomicUsize,
 }
@@ -24,6 +27,10 @@ struct ControllerFaults {
 #[async_trait::async_trait]
 impl StoreHook for ControllerFaults {
     async fn before(&self, call: &StoreCall) -> StoreDecision {
+        if call.method == "load_controller" && self.pause_next_load.swap(false, Ordering::Relaxed) {
+            self.load_started.notify_one();
+            self.resume_load.notified().await;
+        }
         let read = matches!(
             call.method.as_str(),
             "load_controller" | "load_provider_checks"
@@ -419,6 +426,62 @@ async fn restoring_identical_config_is_due_on_another_node() {
 }
 
 #[tokio::test]
+async fn identical_restore_before_removal_reads_the_version_is_due_on_hint() {
+    in_task(TaskKey::root("concurrent-restore"), async {
+        let f = Fixture::new().await;
+        f.store(Some("no-sync"), "one").await;
+        f.sweep().await;
+        let first = f.status().await.unwrap();
+        assert!(!first.error_message.is_empty());
+        f.register();
+        f.clock.advance(Duration::seconds(1));
+
+        f.fault.pause_next_load.store(true, Ordering::Relaxed);
+        let (_, key) = tokio::join!(f.store(None, "remove"), async {
+            f.fault.load_started.notified().await;
+            f.store(Some("no-sync"), "restore").await;
+            let key = f.sink.0.lock().unwrap().pop().unwrap();
+            f.fault.resume_load.notify_one();
+            key
+        });
+        let retained = f.status().await.unwrap();
+        assert_eq!(retained.checked_at, first.checked_at);
+        assert_eq!(retained.error_message, first.error_message);
+        f.background
+            .reconcile_key(&f.namespace, &key, f.clock.now())
+            .await
+            .unwrap();
+        let checked = f.status().await.unwrap();
+        assert_eq!(checked.checked_at, f.clock.now());
+        assert!(checked.error_message.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_removal_write_keeps_deadline_if_restore_precedes_sweep() {
+    in_task(TaskKey::root("missed-removal"), async {
+        let f = Fixture::new().await;
+        f.store(Some("no-sync"), "one").await;
+        f.sweep().await;
+        let first = f.status().await.unwrap();
+        f.register();
+        f.fault.fail_once.store(true, Ordering::Relaxed);
+        f.store(None, "remove").await;
+        f.store(Some("no-sync"), "restore").await;
+        f.clock.advance(Duration::hours(5));
+        f.sweep().await;
+        assert_eq!(f.status().await.unwrap(), first);
+        f.clock.advance(Duration::hours(1));
+        f.sweep().await;
+        let checked = f.status().await.unwrap();
+        assert_eq!(checked.checked_at, f.clock.now());
+        assert!(checked.error_message.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn hint_still_activates_scaling_when_check_write_fails() {
     in_task(TaskKey::root("activate"), async {
         let f = Fixture::new().await;
@@ -442,11 +505,19 @@ async fn hint_still_activates_scaling_when_check_write_fails() {
 async fn sweep_skips_inactive_check_only_records() {
     in_task(TaskKey::root("inactive"), async {
         let f = Fixture::new().await;
+        f.clock.advance(Duration::seconds(1));
         f.store(Some("rate-based"), "one").await;
+        let key = f.sink.0.lock().unwrap().pop().unwrap();
         f.sweep().await;
         assert!(f.status().await.is_some());
         f.sweep().await;
         assert_eq!(f.fault.inactive.load(Ordering::Relaxed), 0);
+        let record = f.reconciler.load_controller(&key).await.unwrap().unwrap();
+        assert_eq!(record.reconciled_at, OffsetDateTime::UNIX_EPOCH);
+        f.store(Some("no-sync"), "two").await;
+        f.sweep().await;
+        let admitted = f.reconciler.load_controller(&key).await.unwrap().unwrap();
+        assert_eq!(admitted.reconciled_at, f.clock.now());
     })
     .await;
 }

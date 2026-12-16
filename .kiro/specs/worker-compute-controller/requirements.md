@@ -324,7 +324,9 @@ specific remote-provider or cloud-provider type.
     storage or replacement, even when no group is eligible. It SHALL repeat
     the Provider_Check six hours after the last check. Removal stops the
     checks and preserves the result. Restoring the same configuration
-    SHALL make a check due on the next sweep, including after a restart.
+    SHALL make a check due on the next sweep, even after a restart or
+    when the restore commits before the reconciler reads the version.
+    Criterion 13 covers the exception for a failed removal write.
     A build created again after deletion or eviction SHALL start unchecked
     (`service/worker/workerdeployment/util.go:449-473 @ v1.32.0`).
 13. WHEN asked to validate a stored configuration without changes, THE
@@ -334,6 +336,12 @@ specific remote-provider or cloud-provider type.
     rejects an early validation result, THE registry SHALL return the
     storage error and request a retry on a best-effort basis. If storage
     also rejects the retry request, the last stored deadline still applies.
+    Recording a committed removal is also best effort. IF that write fails,
+    THEN THE registry SHALL log a warning and return success. A hint or sweep
+    can still record the empty configuration. IF the same configuration
+    returns before either observes the removal, THEN THE controller SHALL
+    keep the previous deadline. For example, restoring `main` one hour after
+    its last check can leave five hours until the next check.
 14. WHEN checking providers, THE Worker_Compute_Controller SHALL visit keys
     in ascending order, check the provider before the scaler, and record the
     first failure below or an empty message for success. For example, when

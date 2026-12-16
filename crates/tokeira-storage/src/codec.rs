@@ -3670,9 +3670,7 @@ mod tests {
             state in arb_state(),
             // Zero is also unknown. Only the contiguous assigned tags have payload rules.
             unknown in proptest::collection::btree_map(
-                (0u32..64).prop_filter("unknown workflow-state tag", |tag| {
-                    !(ACTIVITY_HEARTBEAT_SECTION..=TARGET_REVISIONS_SECTION).contains(tag)
-                }),
+                prop_oneof![Just(0u32), (TARGET_REVISIONS_SECTION + 1)..64],
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

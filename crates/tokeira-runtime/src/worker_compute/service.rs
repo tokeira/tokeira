@@ -615,6 +615,7 @@ mod tests {
         let reconciler = WorkerComputeReconciler::new(
             deployment_repository.clone(),
             controller_repository.clone(),
+            NexusEndpointRegistry::default(),
             owner,
         );
         let sampler = WorkerComputeQueueSampler::new(

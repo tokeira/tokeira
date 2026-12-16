@@ -1,0 +1,5 @@
+kind: changed
+body: With worker compute enabled, version summaries in DescribeWorkerDeployment and ListWorkerDeployments report the last provider check time and error, if any.
+time: 2026-12-15T23:04:33+00:00
+custom:
+    Slice: 5d62ea79-b953-42e9-83da-d3d545311a68

@@ -13422,6 +13422,7 @@ mod tests {
             req.force_create_new_workflow_task = true;
             if step < 226 || request_sticky {
                 req.sticky = Some(tokeira_kernel::StickySpec {
+                    legacy_deployment: false,
                     queue: TaskQueueName("heartbeat-cache".into()),
                     schedule_to_start_timeout: Duration::seconds(5),
                 });
@@ -13698,6 +13699,7 @@ mod tests {
         request.return_new_workflow_task = return_new;
         request.force_create_new_workflow_task = heartbeat;
         request.sticky = Some(tokeira_kernel::StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("sticky-a".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -13939,6 +13941,7 @@ mod tests {
         request.namespace = "default".into();
         request.return_new_workflow_task = true;
         request.sticky = Some(tokeira_kernel::StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("inline-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });

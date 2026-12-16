@@ -1520,12 +1520,14 @@ pub(crate) mod versioning_with_revisions {
     ) -> Result<S::Ok, S::Error> {
         // Named targets can round-trip through positional history. Commands
         // and events have no workflow-state section 12 for the unversioned case.
-        debug_assert!(
-            value
-                .as_ref()
-                .is_none_or(|info| info.version_transition != Some(VersionTarget::Unversioned)),
-            "an inherited move to unversioned would be lost"
-        );
+        if value
+            .as_ref()
+            .is_some_and(|info| info.version_transition == Some(VersionTarget::Unversioned))
+        {
+            return Err(serde::ser::Error::custom(
+                "an inherited move to unversioned would be lost",
+            ));
+        }
         value
             .as_ref()
             .map(|info| (info, info.last_notified_revision, info.declined_revision))

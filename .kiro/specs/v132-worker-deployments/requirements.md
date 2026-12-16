@@ -604,12 +604,12 @@ found, so that I can tell a provider that works from one that has stopped workin
 in `last_check_time`, and in `error_message` the reason it failed, or an empty string
 when it passed (`service/worker/workerdeployment/compute_util.go:110-123 @ v1.32.0`).
 The check runs when a configuration is stored, when a validate request names no
-changes, and every six hours after that
+changes, and on a periodic timer with a six-hour default
 (`go.temporal.io/auto-scaled-workers@v0.2.0-1.32.0.158.0`, `wci/workflow/workflow.go:32, 224-244, 280-330, 384-436, 524-558`;
 `wci/client/config.go:86-90`). The status lives on the per-version controller and is
 copied onto the version summary that `DescribeWorkerDeployment` and
 `ListWorkerDeployments` return (`version_workflow.go:231-243, 1253-1278`,
-`client.go:1830-1847`, `workflow.go:1865-1881 @ v1.32.0`). `1.31.0` had no such field.
+`client.go:1830-1847`, `workflow.go:1865-1881 @ v1.32.0`).
 
 Tokeira's Provider_Check is the smallest test that the configuration can be used by the
 controller that will use it. It walks the scaling groups in ascending key order and stops
@@ -635,25 +635,34 @@ deletes the endpoint, the check six hours later reports `error_message: "main: c
 connect to the compute provider: Nexus endpoint 'capacity' is not registered"` with that
 check's time.
 
+The following checks run with worker compute enabled. When the controller
+is disabled the registry accepts shape-valid configurations without starting
+a service (`.kiro/specs/worker-compute-controller/design.md` § Startup policy and bootstrap).
+
 #### Acceptance Criteria
 
 1. WHEN a compute configuration with at least one scaling group is stored for a version,
    THE worker-compute controller SHALL run the Provider_Check against it and record the
-   result, within one catalog sweep interval of the store
-   (`crates/tokeira-runtime/src/worker_compute/mod.rs:75`) even when the store's
+   result within one catalog sweep interval of the store
+   (`CATALOG_RECONCILE_INTERVAL` in `crates/tokeira-runtime/src/worker_compute/mod.rs`)
+   even when the store's
    reconcile hint is dropped.
 2. WHEN a `ValidateWorkerDeploymentVersionComputeConfig` request names no scaling group
    to add, change or remove, and the version's stored configuration has at least one
    scaling group, THE server SHALL run the Provider_Check against that configuration
    and record the result before it answers, as `1.32.0` does
-   (`wci/workflow/workflow.go:312-328`).
+   (`wci/workflow/workflow.go:312-328`). A failed check SHALL return
+   `INVALID_ARGUMENT` with the recorded message. Without a stored configuration,
+   the same request SHALL return `INVALID_ARGUMENT` without recording a result
+   (`wci/client/client.go:340-357` and
+   `service/worker/workerdeployment/client.go:2148-2160 @ v1.32.0`).
 3. WHILE a version has a compute configuration with at least one scaling group, THE
    controller SHALL run the Provider_Check again six hours after the previous one. The
    six hours are a constant: Tokeira does not adopt
    `workercontroller.periodic_validation_interval_s`.
 4. THE controller SHALL keep only the last result: the check's time and its error
    message, empty when the check passed. It SHALL keep it on the version's
-   `WorkerComputeControllerRecord` (`crates/tokeira-storage/src/worker_compute.rs:63`),
+   `WorkerComputeControllerRecord` (`crates/tokeira-storage/src/worker_compute.rs`),
    not on the deployment registry document, for every version with a stored compute
    configuration, including one whose groups the controller does not scale.
 5. WHEN `DescribeWorkerDeployment` or `ListWorkerDeployments` returns a version summary,
@@ -661,27 +670,35 @@ check's time.
    result, with `last_check_time` set to the check's time and `error_message` to its
    error message.
 6. WHILE a version has never had a Provider_Check result, THE server SHALL leave
-   `compute_status` unset. A version that has never had a compute configuration is
-   always in this state, as in `1.32.0`.
+   `compute_status` unset. A build registered again after deletion or eviction
+   starts unchecked. For example, a poller registering `v1` again sees no
+   result even if the previous `v1` failed validation
+   (`service/worker/workerdeployment/util.go:449-473 @ v1.32.0`).
 7. WHEN a version's compute configuration is replaced, THE controller SHALL check the
    new configuration and replace the last result; until that check is recorded, the
    summary reports the previous result.
 8. WHEN a version's compute configuration is removed, THE controller SHALL stop
    checking it and SHALL keep the last result, which the summary goes on reporting, as
-   `1.32.0` does: nothing in `1.32.0` clears a version's compute status
-   (`version_workflow.go:240, 471, 1270 @ v1.32.0` are its only writes), and removing
-   every group deletes the controller and cancels its timer
+   `1.32.0` does. The configuration update writes only the configuration and
+   modifier. The status changes on a validation signal or initial synchronization
+   (`service/worker/workerdeployment/version_workflow.go:238-241,471-474,1261-1274 @ v1.32.0`).
+   Removing every group deletes the controller and cancels its timer
    (`wci/workflow/workflow.go:370-382, 455-460`). A configuration stored again later is
-   checked as in criterion 1.
-9. IF recording a result fails, THEN THE previous result SHALL stay as it was and the
-   check SHALL run again on the next sweep, as `1.32.0` leaves the status unchanged on
-   a transient failure (`wci/workflow/workflow.go:541-552`).
+   checked as in criterion 1, even if the same configuration returns within
+   six hours and a different node runs the sweep.
+9. IF recording a result fails, THEN THE controller SHALL preserve the last
+   committed result and retry a due check on the next sweep. A transient
+   failure also preserves the status in `1.32.0`
+   (`wci/workflow/workflow.go:541-552`). For an explicit validation before
+   the deadline, THE server SHALL report the storage error and make a
+   best-effort write to request a retry. If storage also rejects that write,
+   the previous deadline still applies because no durable retry request exists.
 10. WHEN a configuration is stored, or validated with changes, THE server SHALL answer
     from the configuration's shape alone and SHALL NOT refuse it for a failing
     Provider_Check; a store's check is recorded as criterion 1 states. `1.32.0`
     refuses such a store or validation with `INVALID_ARGUMENT` and leaves the last
-    result unchanged (`wci/workflow/workflow.go:296-317, 386-406`). This difference
-    remains: Tokeira resolves a provider's endpoint when it uses it, so that a version
+    result unchanged (`wci/workflow/workflow.go:296-318,386-406`).
+    Tokeira resolves the endpoint separately so that a version
     and its endpoint can be created in either order
     (`.kiro/specs/worker-compute-controller/requirements.md`, § Existing
     `ComputeProvider`). It is visible only with compute configuration in use, which
@@ -1018,11 +1035,19 @@ unpinned workflows can continue on unversioned workers.
    `common/worker_versioning/worker_versioning.go:268-285 @ v1.32.0`).
 8. WHEN a worker supplies a sticky queue on completion, THE kernel SHALL
    set it only if any assigned legacy build matches the worker's stamp and
-   any pending transition matches the worker's deployment name and build ID.
+   any transition remaining after the completed event matches the worker's
+   deployment name and build ID from versioned deployment options. The event
+   can finish a named move using the deprecated deployment. For example,
+   a worker reporting only the deprecated `v1` keeps its sticky queue when
+   completing a move to `v1`. During a move to unversioned workers it can
+   also keep that queue because its versioned options are absent
+   (`service/history/workflow/workflow_task_state_machine.go:826-838,1336-1352`,
+   `common/worker_versioning/worker_versioning.go:234-242` and
+   `service/history/api/respondworkflowtaskcompleted/api.go:222,337-365 @ v1.32.0`).
    Two unversioned deployments match. This applies to a recorded completion,
    a discarded speculative task and an expired heartbeat. For example, if
    an activity starts a move to unversioned workers while v1 runs a task,
-   v1's completion leaves the next task on the normal queue
+   a completion with v1 in its options leaves the next task on the normal queue
    (`service/history/api/respondworkflowtaskcompleted/api.go:221-232,317-365` and
    `service/history/workflow/mutable_state_impl.go:9705-9720 @ v1.32.0`).
 9. WHEN a transition replaces a waiting workflow task, THE runtime SHALL
@@ -1038,7 +1063,8 @@ unpinned workflows can continue on unversioned workers.
     (`service/history/api/recordworkflowtaskstarted/api.go:180-195` and
     `service/history/api/recordactivitytaskstarted/api.go:198-206 @ v1.32.0`).
 11. IF asked to move an unpinned run to its effective deployment, THE
-    kernel SHALL return an internal error without changing the run.
+    kernel SHALL return an internal error without changing the run. Both local
+    and forwarded starts SHALL report `INTERNAL`.
     For example, asking an unversioned run to move to unversioned workers
     leaves its sticky queue and revision intact
     (`service/history/workflow/mutable_state_impl.go:9741-9759 @ v1.32.0`).

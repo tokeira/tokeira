@@ -219,6 +219,7 @@ async fn speculative_version_refusal_only_clears_sticky_affinity() {
         admit(&runtime, &first, "new").await;
         let mut request = completion(&first, true);
         request.sticky = Some(StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("inline-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -343,6 +344,7 @@ async fn late_speculative_refusal_preserves_successor_sticky_affinity() {
     admit(&runtime, &first, "first").await;
     let sticky = |queue: &str| {
         Some(StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName(queue.into()),
             schedule_to_start_timeout: Duration::seconds(5),
         })
@@ -402,6 +404,7 @@ async fn inline_speculative_materializes_on_completion_and_timeout() {
         admit(&runtime, &first, "new").await;
         let mut request = completion(&first, true);
         request.sticky = Some(StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("inline-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -441,6 +444,7 @@ async fn inline_speculative_materializes_on_completion_and_timeout() {
         } else {
             let mut request = completion(&inline, false);
             request.sticky = Some(StickySpec {
+                legacy_deployment: false,
                 queue: TaskQueueName("inline-cache".into()),
                 schedule_to_start_timeout: Duration::seconds(5),
             });
@@ -581,6 +585,7 @@ async fn lost_inline_reply_reloads_started_and_times_out_before_poll_delivery() 
     let mut request = completion(&first, true);
     request.force_new_workflow_task = true;
     request.sticky = Some(StickySpec {
+        legacy_deployment: false,
         queue: TaskQueueName("sticky-a".into()),
         schedule_to_start_timeout: Duration::seconds(5),
     });
@@ -884,6 +889,7 @@ async fn completion_inline_scope_denial_leaves_task_for_authorized_poll() {
         build_id: "build".into(),
     });
     request.sticky = Some(StickySpec {
+        legacy_deployment: false,
         queue: TaskQueueName("b-cache".into()),
         schedule_to_start_timeout: Duration::seconds(5),
     });
@@ -949,7 +955,7 @@ proptest::proptest! {
             let LoadedRun::Existing(before) = store.load_run(first.run_key).await.unwrap() else { panic!("run"); };
             let mut request = completion(&first, return_new);
             request.force_new_workflow_task = !update;
-            request.sticky = sticky.then(|| StickySpec { queue: TaskQueueName("cache".into()), schedule_to_start_timeout: Duration::seconds(5) });
+            request.sticky = sticky.then(|| StickySpec { legacy_deployment: false, queue: TaskQueueName("cache".into()), schedule_to_start_timeout: Duration::seconds(5) });
             if failed { request.commands.push(WorkflowCommand::RequestCancelActivity { scheduled_event_id: i64::MAX }); }
             let outcome = runtime.complete_workflow_task_with_result(request).await;
             let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else { panic!("run"); };

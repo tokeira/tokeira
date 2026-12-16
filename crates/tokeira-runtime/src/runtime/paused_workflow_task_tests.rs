@@ -237,6 +237,7 @@ async fn history_case(problem: Problem, sticky: bool, signal: bool) {
         request.request = context("sticky-complete", 2);
         request.force_new_workflow_task = true;
         request.sticky = Some(StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });

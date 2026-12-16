@@ -319,6 +319,12 @@ built with `--features conformance`.
       for named and unversioned targets. A routing change before publication
       reaches the new build and passes forwarded start validation. Both poll
       paths skip redundant moves. Property 14 checks rejection without mutation.
+      `deprecated_deployment_keeps_sticky_during_a_move_to_unversioned` and
+      `deprecated_deployment_finishes_a_named_move_before_setting_sticky`
+      cover the options check after history clears a matching move.
+      `equal_transition_target_is_internal_on_both_start_paths`
+      checks both statuses. `a_start_command_cannot_serialize_an_inherited_move_to_unversioned`
+      covers the serialization error.
     - _Requirements: 18.8–18.11_
   - [ ] 4.7 Checkpoint: bar green; `TestDeploymentVersionSuite`,
     `TestVersioning3FunctionalSuite`, `TestVersioning3OneTimeOverrideFunctionalSuite`
@@ -327,7 +333,7 @@ built with `--features conformance`.
     - _Requirements: 13.4_
 
 - [ ] 5. Compute status from the provider check
-  - [ ] 5.1 Stored result on the controller record
+  - [x] 5.1 Stored result on the controller record
     - Add `WorkerComputeProviderCheck` and `provider_check` (`#[serde(skip)]`) to
       `WorkerComputeControllerRecord`; raise `WORKER_COMPUTE_RECORD_FORMAT_VERSION` to
       `2`; write and read the trailing value in `encode_worker_compute_controller` and
@@ -337,21 +343,31 @@ built with `--features conformance`.
       round-trips its result; a version `2` record decodes with
       `postcard::from_bytes::<WorkerComputeControllerRecord>`, as the previous release
       reads it; a version `3` record is refused.
+    - DONE. `frozen_controller_v1`, `controller_v2_round_trips_and_requires_complete_suffix`,
+      `controller_v2_survives_older_reader_and_rewrite` and
+      `controller_v3_is_refused_by_name` cover the record boundary and
+      the version creation time in the check.
     - _Requirements: 11.4_
-  - [ ] 5.2 Repository: record a result and read one record
+  - [x] 5.2 Repository: record a result and read checks by deployment
     - `record_provider_check` (revision-compared, inserts an `Inactive` record holding
       no slot when none exists) and `load_controller` on `WorkerComputeRepository`, in
       the in-memory and DSQL repositories.
     - Tests: a write against a stale revision changes nothing; an insert takes no
       namespace slot; `inactivate_controller` and a scaling decision keep the result.
+    - DONE. `provider_check_is_fenced_and_survives_admission_decision_and_inactivation`
+      covers memory. `provider_check_fences_an_in_flight_scaling_decision`
+      checks a stale decision. `provider_check_respects_revision_and_preserves_the_claim`
+      exercises revision checks and a batched read on a live DSQL cluster.
     - _Requirements: 11.4, 11.8, 11.9_
-  - [ ] 5.3 The check and its digest
+  - [x] 5.3 The check and its digest
     - `check_compute_providers` and `compute_config_digest` in
       `worker_compute/config.rs`, with the three failure texts of Requirement 11.
     - Unit tests for each text, for key order, and for a digest that changes with any
       group field and not with map insertion order.
+    - DONE. `provider_check_reports_first_key_then_provider_before_scaler` and
+      `compute_digest_covers_all_fields_in_key_order` pin errors and identity.
     - _Requirements: 11.1_
-  - [ ] 5.4 Run the check in the reconciler
+  - [x] 5.4 Run the check in the reconciler
     - Pass the `NexusEndpointRegistry` to `WorkerComputeReconciler`; in
       `reconcile_namespace` and `reconcile_key`, run the check for every version with
       a non-empty configuration when it is due (no result, a different digest, or
@@ -360,29 +376,47 @@ built with `--features conformance`.
       dropped, on the next sweep; a replaced configuration is checked again; a removed
       one keeps its result and is not checked again; the check repeats after six hours
       and not before.
+    - DONE. `provider_check_on_hint_or_sweep_tracks_replacement_removal_and_six_hours`
+      checks both paths with a manual clock.
+      `restoring_identical_config_is_due_on_another_node` covers the empty digest.
+      `hint_still_activates_scaling_when_check_write_fails` and
+      `sweep_skips_inactive_check_only_records` cover independent scaling and
+      the inactive record shortcut.
     - _Requirements: 11.1, 11.3, 11.7, 11.8_
-  - [ ] 5.5 Validate with no changes
+  - [x] 5.5 Validate with no changes
     - `ValidateWorkerDeploymentVersionComputeConfig` with no scaling-group changes runs
       the check against the stored configuration and records it; with changes it
       checks shape only and records nothing.
     - Tests for both, each failing without the change.
+    - DONE. `validation_records_only_the_stored_configuration_and_reports_failure`
+      and `failed_early_validation_write_retries_on_the_next_sweep` cover explicit validation.
+      `failed_retry_marker_preserves_the_stored_deadline` covers a continuing outage.
     - _Requirements: 11.2, 11.10_
-  - [ ] 5.6 Report the result on version summaries
+  - [x] 5.6 Report the result on version summaries
     - `VersionView.provider_check`, filled on describe and list; map it in
       `worker_deployment_version_summary_from_edge`.
     - Translate tests: an unset field with no result; `error_message` empty and
       `last_check_time` set for a pass; the message for a failure. A runtime test that
       a failed record read fails the describe.
+    - DONE. `summary_distinguishes_absent_success_failure_and_failed_write`
+      and `failed_controller_read_fails_describe_and_list` cover both projections.
+      `summaries_read_latest_current_and_ramping_in_one_batch` checks read counts.
+      `polled_build_starts_unchecked_after_deletion_or_eviction` covers build reuse.
     - _Requirements: 11.5, 11.6_
-  - [ ] 5.7 Property test: Property 11 — compute status
+  - [x] 5.7 Property test: Property 11 — compute status
     - Tag: `// Feature: v132-worker-deployments, Property 11: compute status`
     - Drives the reconciler, the in-memory repository and the summary mapping against
       the reference model of design Property 11.
+    - DONE. `compute_status_matches_last_recorded_check` compares both wire
+      summaries with an independent model across generated operation sequences.
     - _Requirements: 11.1–11.9, 11.11_
-  - [ ] 5.8 Amend `.kiro/specs/worker-compute-controller/`: its design gains the
+  - [x] 5.8 Amend `.kiro/specs/worker-compute-controller/`: its design gains the
     Provider_Check, the record's `provider_check` value and format version `2`, and
     records for versions whose groups it does not scale; its requirements gain the
     check's timing and texts.
+    - DONE. The controller contract covers the check, inactive records and
+      rollback, exercised by `controller_v2_survives_older_reader_and_rewrite`
+      and `provider_check_on_hint_or_sweep_tracks_replacement_removal_and_six_hours`.
     - _Requirements: 11.1, 11.4_
   - [ ] 5.9 Checkpoint: bar green; `TestWorkerDeploymentSuite` and
     `TestDeploymentVersionSuite` still clean three times; the Ledger row for

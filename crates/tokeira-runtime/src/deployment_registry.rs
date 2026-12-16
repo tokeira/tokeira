@@ -27,7 +27,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use thiserror::Error;
@@ -38,8 +38,8 @@ use tokeira_storage::{
     ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
     DrainageInfo, RoutingConfigUpdateState, RunRepository, StoredQueueRouting, StoredRoutingConfig,
     StoredVersion, StoredWorkerDeployment, VersionDrainageStatus, VersionMetadata,
-    VersionTaskQueue, WorkerDeploymentRepository, WorkerDeploymentVersionKey,
-    WorkerDeploymentVersionStatus,
+    VersionTaskQueue, WorkerComputeProviderCheck, WorkerDeploymentRepository,
+    WorkerDeploymentVersionKey, WorkerDeploymentVersionStatus,
 };
 use tokeira_types::{
     BuildId as RuntimeBuildId, ControllerInstanceKey, DeploymentId, NamespaceId, Payload, TaskKind,
@@ -52,9 +52,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{DisabledWorkerComputeSink, WorkerComputeReconcileSink, WorkerRegistry};
+use crate::{
+    DisabledWorkerComputeSink, WorkerComputeNamespace, WorkerComputeReconcileSink,
+    WorkerComputeReconciler, WorkerRegistry,
+};
 
-const MAX_CAS_ATTEMPTS: usize = 32;
+/// Bound revision retries for registry mutations and the accompanying
+/// controller update so contention cannot hold a deployment RPC indefinitely.
+pub(crate) const MAX_CAS_ATTEMPTS: usize = 32;
 // The production deployment limit also bounds the namespace count because
 // admission only needs to know whether there is room for one more name.
 // common/dynamicconfig/constants.go:1518-1522 and
@@ -686,6 +691,7 @@ pub struct DeploymentRegistry {
     membership_cache: Arc<Mutex<MembershipCache>>,
     routing_cache: Arc<Mutex<RoutingCache>>,
     registrations: Arc<registration::Registrations>,
+    worker_compute: Arc<OnceLock<WorkerComputeReconciler>>,
     worker_compute_reconcile_sink: Arc<Mutex<Arc<dyn WorkerComputeReconcileSink>>>,
 }
 
@@ -721,6 +727,7 @@ impl DeploymentRegistry {
             membership_cache: Arc::default(),
             routing_cache: Arc::default(),
             registrations: Arc::default(),
+            worker_compute: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
@@ -756,6 +763,7 @@ impl DeploymentRegistry {
             membership_cache: Arc::default(),
             routing_cache: Arc::default(),
             registrations: Arc::default(),
+            worker_compute: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
             ))),
@@ -768,6 +776,14 @@ impl DeploymentRegistry {
 
     pub fn now(&self) -> OffsetDateTime {
         self.clock.now()
+    }
+
+    /// Install once at startup so all registry clones use the same controller
+    /// repository and endpoint registry, even on nodes without background tasks.
+    pub fn set_worker_compute_reconciler(&self, reconciler: WorkerComputeReconciler) {
+        self.worker_compute
+            .set(reconciler)
+            .expect("worker compute installed only once");
     }
 
     /// Share the non-blocking controller reconciliation sink with registry clones.
@@ -1760,18 +1776,73 @@ impl DeploymentRegistry {
             }))
     }
 
+    /// Load every version summary, failing if any controller cannot be read.
     pub async fn describe_deployment(
         &self,
         key: DeploymentKey,
     ) -> Result<DeploymentView, RegistryError> {
         self.refresh_due_deployment_drainage(&key).await?;
-        self.repository
+        let record = self
+            .repository
             .load_deployment(&key)
             .await
             .map_err(RegistryError::from_storage_error)?
-            .as_ref()
-            .map(deployment_view)
-            .ok_or(RegistryError::NotFound)
+            .ok_or(RegistryError::NotFound)?;
+        let mut view = deployment_view(&record);
+        self.load_provider_checks(&mut view, false).await?;
+        Ok(view)
+    }
+
+    async fn load_provider_checks(
+        &self,
+        view: &mut DeploymentView,
+        listing: bool,
+    ) -> Result<(), RegistryError> {
+        let Some(compute) = self.worker_compute.get() else {
+            return Ok(());
+        };
+        // List exposes only these three summaries. Use the same latest-version
+        // tie break as the wire projection and read overlapping builds once.
+        let latest = view
+            .versions
+            .iter()
+            .max_by_key(|version| version.record.create_time)
+            .map(|version| version.build_id.clone());
+        let routing = &view.routing_config;
+        let builds: Vec<_> = view
+            .versions
+            .iter()
+            .filter(|version| {
+                !listing
+                    || latest.as_ref() == Some(&version.build_id)
+                    || [&routing.current_version, &routing.ramping_version]
+                        .into_iter()
+                        .flatten()
+                        .any(|key| key.build_id == version.build_id)
+            })
+            .map(|version| version.build_id.0.as_str())
+            .collect();
+        if builds.is_empty() {
+            return Ok(());
+        }
+        let mut checks = compute
+            .load_provider_checks(
+                &DeploymentKey {
+                    namespace_id: view.namespace_id,
+                    deployment_name: view.name.clone(),
+                },
+                &builds,
+            )
+            .await
+            .map_err(RegistryError::from_storage_error)?;
+        for version in &mut view.versions {
+            // Deletion and eviction retain controller records. A new version
+            // with the same build ID starts unchecked (service/worker/workerdeployment/util.go:449-473 @ v1.32.0).
+            version.provider_check = checks
+                .remove(&version.build_id.0)
+                .filter(|check| check.version_create_time == version.record.create_time);
+        }
+        Ok(())
     }
 
     pub async fn delete_deployment(&self, cmd: DeleteDeployment) -> Result<(), RegistryError> {
@@ -1823,6 +1894,7 @@ impl DeploymentRegistry {
         ))
     }
 
+    /// Include checks for the latest, current and ramping summaries on this page.
     pub async fn list_deployments(
         &self,
         cmd: ListDeployments,
@@ -1866,6 +1938,9 @@ impl DeploymentRegistry {
             String::new()
         };
 
+        for view in &mut deployments {
+            self.load_provider_checks(view, true).await?;
+        }
         deployments.shrink_to_fit();
         Ok(DeploymentPage {
             deployments,
@@ -1873,6 +1948,7 @@ impl DeploymentRegistry {
         })
     }
 
+    /// A committed initial compute configuration can be reconciled before the next sweep.
     pub async fn create_version(&self, cmd: CreateVersion) -> Result<(), RegistryError> {
         if cmd.deployment_name.0.is_empty() {
             return Err(RegistryError::InvalidArgument(
@@ -1893,65 +1969,71 @@ impl DeploymentRegistry {
         let effective_request_id = effective_request_id(&cmd.request_id, self.identities.as_ref());
         let max_versions = max_versions_per_deployment();
         let poller_window = active_poller_window();
-        self.mutate_deployment(&key, |loaded, now| {
-            // Versions are only created under an existing parent deployment — Temporal
-            // uses plain update (not update-with-start) here, so a missing parent is
-            // NOT_FOUND rather than an implicit deployment create
-            // (`client.go:1238` + `util.go updateWorkflow @ v1.31.0`).
-            let Some(record) = loaded else {
-                return Err(RegistryError::NotFound);
-            };
+        let created = self
+            .mutate_deployment(&key, |loaded, now| {
+                // Versions are only created under an existing parent deployment — Temporal
+                // uses plain update (not update-with-start) here, so a missing parent is
+                // NOT_FOUND rather than an implicit deployment create
+                // (`client.go:1238` + `util.go updateWorkflow @ v1.31.0`).
+                let Some(record) = loaded else {
+                    return Err(RegistryError::NotFound);
+                };
 
-            if let Some(existing) = record.versions.get(&cmd.build_id) {
-                if request_id_matches(&existing.create_request_ids, &cmd.request_id) {
-                    return Ok(RegistryMutation::Unchanged(()));
+                if let Some(existing) = record.versions.get(&cmd.build_id) {
+                    if request_id_matches(&existing.create_request_ids, &cmd.request_id) {
+                        return Ok(RegistryMutation::Unchanged(false));
+                    }
+                    return Err(RegistryError::AlreadyExists);
                 }
-                return Err(RegistryError::AlreadyExists);
-            }
 
-            let mut next = record.clone();
-            if next.versions.len() >= max_versions
-                && !try_delete_oldest_eligible_version(
-                    &mut next,
-                    self.worker_registry(),
-                    now,
-                    poller_window,
-                )
-            {
-                return Err(RegistryError::RegistrationLimitReached(
-                    version_limit_message(&cmd.deployment_name, &cmd.build_id, max_versions),
-                ));
-            }
-            // Version writes leave the deployment modifier intact. An identity
-            // copied up to the parent could turn a routing retry into a write.
-            // service/worker/workerdeployment/workflow.go:627-635,650-663 and
-            // service/worker/workerdeployment/version_workflow.go:424,471-474 @ v1.32.0
-            next.versions.insert(
-                cmd.build_id.clone(),
-                StoredVersion {
-                    build_id: cmd.build_id.clone(),
-                    status: WorkerDeploymentVersionStatus::Created,
-                    create_time: now,
-                    routing_changed_time: None,
-                    current_since_time: None,
-                    ramping_since_time: None,
-                    first_activation_time: None,
-                    last_current_time: None,
-                    last_deactivation_time: None,
-                    ramp_percentage: 0.0,
-                    drainage_info: None,
-                    metadata: VersionMetadata::default(),
-                    compute_config: cmd.compute_config.clone(),
-                    last_modifier_identity: cmd.identity.clone(),
-                    polled_task_queues: BTreeSet::new(),
-                    create_request_ids: request_id_set(&effective_request_id),
-                    compute_config_request_ids: BTreeSet::new(),
-                },
-            );
-            Ok(RegistryMutation::Put(next, ()))
-        })
-        .await
-        .map(|_| ())
+                let mut next = record.clone();
+                if next.versions.len() >= max_versions
+                    && !try_delete_oldest_eligible_version(
+                        &mut next,
+                        self.worker_registry(),
+                        now,
+                        poller_window,
+                    )
+                {
+                    return Err(RegistryError::RegistrationLimitReached(
+                        version_limit_message(&cmd.deployment_name, &cmd.build_id, max_versions),
+                    ));
+                }
+                // Version writes leave the deployment modifier intact. An identity
+                // copied up to the parent could turn a routing retry into a write.
+                // service/worker/workerdeployment/workflow.go:627-635,650-663 and
+                // service/worker/workerdeployment/version_workflow.go:424,471-474 @ v1.32.0
+                next.versions.insert(
+                    cmd.build_id.clone(),
+                    StoredVersion {
+                        build_id: cmd.build_id.clone(),
+                        status: WorkerDeploymentVersionStatus::Created,
+                        create_time: now,
+                        routing_changed_time: None,
+                        current_since_time: None,
+                        ramping_since_time: None,
+                        first_activation_time: None,
+                        last_current_time: None,
+                        last_deactivation_time: None,
+                        ramp_percentage: 0.0,
+                        drainage_info: None,
+                        metadata: VersionMetadata::default(),
+                        compute_config: cmd.compute_config.clone(),
+                        last_modifier_identity: cmd.identity.clone(),
+                        polled_task_queues: BTreeSet::new(),
+                        create_request_ids: request_id_set(&effective_request_id),
+                        compute_config_request_ids: BTreeSet::new(),
+                    },
+                );
+                Ok(RegistryMutation::Put(next, true))
+            })
+            .await?
+            .value;
+        if created && !cmd.compute_config.scaling_groups.is_empty() {
+            self.hint_compute_check(cmd.namespace_id, cmd.deployment_name, cmd.build_id, false)
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn describe_version(
@@ -2258,6 +2340,7 @@ impl DeploymentRegistry {
         .await
     }
 
+    /// Store an admissible configuration independently of endpoint availability.
     pub async fn update_compute_config(
         &self,
         cmd: UpdateComputeConfig,
@@ -2278,7 +2361,7 @@ impl DeploymentRegistry {
                 // Idempotency dedupe is keyed per Version (its own request-id set), so a
                 // replayed compute-config update is a no-op even after other Versions changed.
                 if request_id_matches(&version_record.compute_config_request_ids, &cmd.request_id) {
-                    return Ok(RegistryMutation::Unchanged(false));
+                    return Ok(RegistryMutation::Unchanged(None));
                 }
                 validate_compute_config_change(&cmd.updates, &cmd.removals)?;
 
@@ -2303,33 +2386,120 @@ impl DeploymentRegistry {
                         .last_modifier_identity
                         .clone_from(&cmd.identity);
                 }
-                Ok(RegistryMutation::Put(next, true))
+                let removed = !version_record.compute_config.scaling_groups.is_empty()
+                    && next.versions[&version.build_id]
+                        .compute_config
+                        .scaling_groups
+                        .is_empty();
+                Ok(RegistryMutation::Put(next, Some(removed)))
             })
             .await?
             .value;
-        if changed {
-            let _ = self
-                .worker_compute_reconcile_sink
-                .lock()
-                .expect("worker-compute reconcile-sink lock poisoned")
-                .try_reconcile(ControllerInstanceKey {
-                    namespace_id: cmd.namespace_id,
-                    deployment_name: DeploymentId(version.deployment_name.0),
-                    build_id: RuntimeBuildId(version.build_id.0),
-                });
+        if let Some(removed) = changed {
+            self.hint_compute_check(
+                cmd.namespace_id,
+                version.deployment_name,
+                version.build_id,
+                removed,
+            )
+            .await;
         }
         Ok(())
     }
 
+    async fn hint_compute_check(
+        &self,
+        namespace_id: NamespaceId,
+        deployment: DeploymentName,
+        build: BuildId,
+        removed: bool,
+    ) {
+        let key = ControllerInstanceKey {
+            namespace_id,
+            deployment_name: DeploymentId(deployment.0),
+            build_id: RuntimeBuildId(build.0),
+        };
+        // The configuration already committed. If recording its removal fails,
+        // the hint and catalog sweep can still observe the empty configuration.
+        if removed
+            && let Some(compute) = self.worker_compute.get()
+            && let Err(error) = compute.observe_removal(&key).await
+        {
+            tracing::warn!(
+                ?error,
+                "could not record worker compute configuration removal"
+            );
+        }
+        let _ = self
+            .worker_compute_reconcile_sink
+            .lock()
+            .expect("worker-compute reconcile-sink lock poisoned")
+            .try_reconcile(key);
+    }
+
+    /// A dry run checks the proposed shape. Explicit validation of the stored
+    /// configuration also publishes its result when worker compute is enabled.
     pub async fn validate_compute_config(
         &self,
         cmd: ValidateComputeConfig,
     ) -> Result<(), RegistryError> {
-        // Validation is pure shape-checking: it deliberately does not load the
-        // deployment, so an unknown Version is not NOT_FOUND and stored state is never
-        // touched (`workflow_handler.go:258`, `client.go:2037 @ v1.31.0`).
-        required_version_selector(&cmd.deployment_name, cmd.build_id.as_ref())?;
+        let version = required_version_selector(&cmd.deployment_name, cmd.build_id.as_ref())?;
         validate_compute_config_change(&cmd.updates, &cmd.removals)?;
+        if cmd.updates.is_empty()
+            && cmd.removals.is_empty()
+            && let Some(compute) = self.worker_compute.get()
+        {
+            let namespace = WorkerComputeNamespace {
+                namespace_id: cmd.namespace_id,
+                name: cmd.namespace_name,
+            };
+            let key = ControllerInstanceKey {
+                namespace_id: cmd.namespace_id,
+                deployment_name: DeploymentId(version.deployment_name.0.clone()),
+                build_id: RuntimeBuildId(version.build_id.0.clone()),
+            };
+            let deployment = DeploymentKey {
+                namespace_id: cmd.namespace_id,
+                deployment_name: version.deployment_name,
+            };
+            // As with registry updates, retry from a fresh snapshot after a
+            // competing decision. An RPC must not report an unwritten check.
+            for _ in 0..MAX_CAS_ATTEMPTS {
+                let current = compute
+                    .load_controller(&key)
+                    .await
+                    .map_err(RegistryError::from_storage_error)?;
+                let record = self
+                    .repository
+                    .load_deployment(&deployment)
+                    .await
+                    .map_err(RegistryError::from_storage_error)?;
+                let Some(stored) = record
+                    .as_ref()
+                    .and_then(|d| d.versions.get(&version.build_id))
+                    .filter(|v| !v.compute_config.scaling_groups.is_empty())
+                else {
+                    // wci/client/client.go:340-357 @ v1.32.0
+                    return Err(RegistryError::InvalidArgument("No prior compute config found, which means nothing can be removed and something needs to be added to be valid".into()));
+                };
+                if let Some(check) = compute
+                    .check_provider(&namespace, &key, stored, current.as_ref(), self.now(), true)
+                    .await
+                    .map_err(RegistryError::from_storage_error)?
+                {
+                    // Record even a failing result before returning InvalidArgument
+                    // (wci/workflow/workflow.go:313-328 and service/worker/workerdeployment/client.go:2156-2159 @ v1.32.0).
+                    return if check.error_message.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(RegistryError::InvalidArgument(check.error_message))
+                    };
+                }
+            }
+            return Err(RegistryError::ResourceExhausted(
+                "worker compute validation conflicted with concurrent writes".into(),
+            ));
+        }
         let mut proposed = ComputeConfig::default();
         apply_compute_config_change(&mut proposed, &cmd.updates, &cmd.removals)?;
         validate_compute_config_shape(&proposed)
@@ -3055,6 +3225,8 @@ pub struct UpdateComputeConfig {
 /// Validate a proposed Worker Deployment Version compute-config change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidateComputeConfig {
+    /// Namespace snapshot for a first check that precedes controller admission.
+    pub namespace_name: String,
     pub namespace_id: NamespaceId,
     pub deployment_name: DeploymentName,
     pub build_id: Option<BuildId>,
@@ -3092,6 +3264,8 @@ pub struct DeploymentView {
 /// Caller-visible Worker Deployment Version record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VersionView {
+    /// Populated for deployment summaries even after configuration removal.
+    pub provider_check: Option<WorkerComputeProviderCheck>,
     pub deployment_name: DeploymentName,
     pub build_id: BuildId,
     pub record: StoredVersion,
@@ -3248,6 +3422,7 @@ pub fn version_view_with_stats(
     report_task_queue_stats: bool,
 ) -> VersionView {
     VersionView {
+        provider_check: None,
         deployment_name: deployment_name.clone(),
         build_id: record.build_id.clone(),
         record: record.clone(),
@@ -3807,7 +3982,7 @@ fn validate_compute_config_change(
 
 fn validate_compute_config_shape(compute_config: &ComputeConfig) -> Result<(), RegistryError> {
     // Remote-provider eligibility is pure and endpoint-agnostic: endpoint
-    // existence is deliberately resolved only when an action is delivered, so
+    // existence is checked separately on reconciliation and delivery, so
     // Worker Deployment and Nexus endpoint resources can be authored in either
     // order. The mutation closure applies changes to a clone before this call,
     // preserving the existing CAS atomicity on rejection.
@@ -4316,6 +4491,7 @@ fn decode_page_token(token: &str) -> Option<DeploymentName> {
 
 #[cfg(test)]
 mod tests {
+    mod compute_status;
     mod queue_routing;
     mod registration;
     mod routing_updates;
@@ -4607,6 +4783,7 @@ mod tests {
         build_id: Option<&str>,
     ) -> ValidateComputeConfig {
         ValidateComputeConfig {
+            namespace_name: "payments".into(),
             namespace_id,
             deployment_name: DeploymentName(deployment_name.to_string()),
             build_id: build_id.map(|value| BuildId(value.to_string())),

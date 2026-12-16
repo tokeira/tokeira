@@ -22,6 +22,7 @@ impl Clock for Frozen {
 }
 fn candidate() -> WorkerComputeControllerRecord {
     WorkerComputeControllerRecord {
+        provider_check: None,
         format_version: WORKER_COMPUTE_RECORD_FORMAT_VERSION,
         key: ControllerInstanceKey {
             namespace_id: NamespaceId(Uuid::from_u128(1)),

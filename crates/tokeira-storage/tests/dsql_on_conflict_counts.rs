@@ -203,6 +203,7 @@ fn controller(
     now: OffsetDateTime,
 ) -> WorkerComputeControllerRecord {
     WorkerComputeControllerRecord {
+        provider_check: None,
         format_version: WORKER_COMPUTE_RECORD_FORMAT_VERSION,
         key: ControllerInstanceKey {
             namespace_id,
@@ -261,6 +262,95 @@ fn action(
         created_at: now,
         updated_at: now,
     }
+}
+
+#[test]
+fn provider_check_respects_revision_and_preserves_the_claim() -> Result<()> {
+    let Some(live) = Live::connect()? else {
+        return Ok(());
+    };
+    live.runtime.block_on(async {
+        let repository = live.store.worker_compute_repository();
+        let now = now();
+        let candidate = controller(NamespaceId::new(), "candidate", now);
+        let key = candidate.key.clone();
+        let mut check = tokeira_storage::WorkerComputeProviderCheck {
+            version_create_time: now - Duration::minutes(1),
+            checked_at: now,
+            error_message: "failed".into(),
+            config_digest: ConfigurationFingerprint::from_canonical_bytes(b"configuration"),
+        };
+        assert!(
+            repository
+                .record_provider_check(&key, "namespace", None, check.clone())
+                .await?
+        );
+        let inactive = repository.load_controller(&key).await?.unwrap();
+        assert!(inactive.slot.is_none());
+        assert_eq!(inactive.reconciled_at, OffsetDateTime::UNIX_EPOCH);
+        let deployment = tokeira_storage::DeploymentKey {
+            namespace_id: key.namespace_id,
+            deployment_name: tokeira_storage::DeploymentName(key.deployment_name.0.clone()),
+        };
+        for build in ["second", "excluded"] {
+            let mut other = key.clone();
+            other.build_id = BuildId(build.into());
+            assert!(
+                repository
+                    .record_provider_check(&other, "namespace", None, check.clone())
+                    .await?
+            );
+        }
+        assert_eq!(
+            repository
+                .load_provider_checks(&deployment, &["build", "second", "missing"])
+                .await?,
+            BTreeMap::from([
+                ("build".into(), check.clone()),
+                ("second".into(), check.clone())
+            ])
+        );
+        assert_eq!(
+            inactive.lifecycle,
+            WorkerComputeControllerLifecycle::Inactive
+        );
+        assert!(
+            !repository
+                .record_provider_check(&key, "namespace", None, check.clone())
+                .await?
+        );
+        repository.admit_controller(candidate, 1, now).await?;
+        let claimed = repository
+            .claim_controller(&key, IncarnationId::new(), now, now + Duration::minutes(1))
+            .await?
+            .unwrap();
+        assert_eq!(claimed.record.provider_check, Some(check.clone()));
+        check.error_message.clear();
+        assert!(
+            !repository
+                .record_provider_check(&key, "namespace", Some(inactive.revision), check.clone())
+                .await?
+        );
+        assert_eq!(
+            repository.load_controller(&key).await?.unwrap(),
+            claimed.record
+        );
+        assert!(
+            repository
+                .record_provider_check(
+                    &key,
+                    "namespace",
+                    Some(claimed.record.revision),
+                    check.clone()
+                )
+                .await?
+        );
+        let mut expected = claimed.record;
+        expected.revision += 1;
+        expected.provider_check = Some(check);
+        assert_eq!(repository.load_controller(&key).await?.unwrap(), expected);
+        Ok(())
+    })
 }
 
 // Feature: on-conflict-row-counts, Property 2: A controller takes only a slot it wrote

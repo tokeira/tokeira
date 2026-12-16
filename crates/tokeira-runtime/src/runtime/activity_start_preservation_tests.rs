@@ -82,6 +82,7 @@ impl Fixture {
         completion.commands = vec![command];
         if sticky {
             completion.sticky = Some(tokeira_kernel::StickySpec {
+                legacy_deployment: false,
                 queue: TaskQueueName("sticky".into()),
                 schedule_to_start_timeout: Duration::seconds(5),
             });

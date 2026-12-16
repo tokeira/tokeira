@@ -1,5 +1,5 @@
 kind: fixed
-body: During a deployment change, workflow tasks follow current routing without waiting for the previous worker's sticky queue to time out.
+body: While a workflow moves to another Worker Deployment Version, its next workflow task follows current routing without waiting for the previous worker's sticky queue to time out.
 time: 2026-12-15T22:11:03+00:00
 custom:
     Slice: b869b5a2-641a-4f44-8502-bf08853f9e25

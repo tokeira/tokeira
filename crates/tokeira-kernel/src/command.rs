@@ -1418,6 +1418,11 @@ pub struct ResetStickyRequest {
 /// (`StickyExecutionAttributes` @ v1.31.0; sticky raise S1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StickySpec {
+    /// The completion's version came only from the deprecated deployment field.
+    /// History uses that fallback, but the sticky gate sees an unversioned worker
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:222,357 @ v1.32.0).
+    #[serde(default)]
+    pub legacy_deployment: bool,
     /// The sticky task queue the completing worker polls; the next WFT is
     /// dispatched onto this queue while the affinity holds.
     pub queue: TaskQueueName,

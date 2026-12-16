@@ -1590,6 +1590,7 @@ fn sticky_completion_dispatches_next_wft_sticky_then_s2s_times_out() {
                 deployment_version: None,
                 worker_deployment_name: None,
                 sticky: Some(tokeira_kernel::StickySpec {
+                    legacy_deployment: false,
                     queue: tokeira_types::TaskQueueName("queue-sticky".into()),
                     schedule_to_start_timeout: Duration::seconds(2),
                 }),
@@ -3635,16 +3636,14 @@ fn start_deployment_transition_fences_and_redispatches_pending_wft_without_histo
     assert_eq!(info.revision_number, 43);
 }
 
-#[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "an inherited move to unversioned would be lost")]
 fn a_start_command_cannot_serialize_an_inherited_move_to_unversioned() {
     let mut start = make_start_request();
     start.inherited_versioning_info = Some(WorkflowVersioningInfo {
         version_transition: Some(VersionTarget::Unversioned),
         ..Default::default()
     });
-    let _ = postcard::to_allocvec(&start);
+    assert!(postcard::to_allocvec(&start).is_err());
 }
 
 #[test]
@@ -12191,6 +12190,7 @@ fn completion_inline_speculative_materialization_uses_pre_completion_queue() {
         let state = admit_update(make_open_state_with_started_wft(), "new");
         let mut request = speculative_completion_request(&state, Vec::new());
         request.sticky = Some(tokeira_kernel::StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("old-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -12213,6 +12213,7 @@ fn completion_inline_speculative_materialization_uses_pre_completion_queue() {
             }],
         );
         request.sticky = set_sticky.then(|| tokeira_kernel::StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("new-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -12237,6 +12238,7 @@ fn completion_inline_speculative_materialization_uses_pre_completion_queue() {
 fn sticky_request(state: &WorkflowState) -> WorkflowTaskCompletedRequest {
     let mut request = speculative_completion_request(state, vec![]);
     request.sticky = Some(tokeira_kernel::StickySpec {
+        legacy_deployment: false,
         queue: TaskQueueName("cache".into()),
         schedule_to_start_timeout: Duration::seconds(5),
     });
@@ -12286,6 +12288,63 @@ fn check_displaced_completion(
                 if queue.task_queue == next.task_queue
         )));
     }
+}
+
+#[test]
+fn deprecated_deployment_keeps_sticky_during_a_move_to_unversioned() {
+    let mut state = make_open_state_with_started_wft();
+    let named = WorkerDeploymentVersionRef {
+        deployment_name: "workers".into(),
+        build_id: "v1".into(),
+    };
+    state.apply_wft_versioning(VersioningBehavior::AutoUpgrade, Some(named.clone()), None);
+    state
+        .start_version_transition(VersionTarget::Unversioned, 2)
+        .unwrap();
+    let mut request = sticky_request(&state);
+    request.sticky.as_mut().unwrap().legacy_deployment = true;
+    request.deployment_version = Some(named.clone());
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    assert_eq!(completed.next_state.sticky.unwrap().sticky_queue.0, "cache");
+    assert!(completed.history_events.iter().any(|event| matches!(&event.kind,
+        HistoryEventKind::WorkflowTaskCompleted { deployment_version: Some(version), .. } if version == &named)));
+}
+
+#[test]
+fn deprecated_deployment_finishes_a_named_move_before_setting_sticky() {
+    let mut state = make_open_state_with_started_wft();
+    let named = WorkerDeploymentVersionRef {
+        deployment_name: "workers".into(),
+        build_id: "v1".into(),
+    };
+    state
+        .start_version_transition(VersionTarget::Deployment(named.clone()), 2)
+        .unwrap();
+    let mut request = sticky_request(&state);
+    request.sticky.as_mut().unwrap().legacy_deployment = true;
+    request.deployment_version = Some(named);
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    assert_eq!(completed.next_state.sticky.unwrap().sticky_queue.0, "cache");
+    assert!(
+        completed
+            .next_state
+            .versioning_info
+            .unwrap()
+            .version_transition
+            .is_none()
+    );
 }
 
 #[test]

@@ -58,8 +58,8 @@ stated so it is not mistaken for an oversight.
    remote provider for capacity through a registered Nexus endpoint and runs no
    provider in-process, so its Provider_Check confirms what its controller needs: the
    endpoint is registered, and the provider and scaler are ones it can drive. The
-   check's timing, its result and the summary's answer follow `1.32.0`; the check's
-   content is Tokeira's (§ Compute status).
+   controller performs this check independently of admission so an operator can
+   create the version and the endpoint in either order (§ Compute status).
 
 ## Dependencies and non-goals
 
@@ -71,7 +71,7 @@ stated so it is not mistaken for an oversight.
   `workercontroller.periodic_validation_interval_s`,
   `frontend.globalNamespaceWorkerDeploymentReadBurstRatio` (requirements § Contract
   Policy). Tokeira adds no configuration option.
-- Amended here, landed by task 5.8: `.kiro/specs/worker-compute-controller/` gains the
+- `.kiro/specs/worker-compute-controller/` defines the
   Provider_Check and the record's result (§ Compute status).
 - Out of scope: the V1/V2 APIs beyond their Stock_Rejection (umbrella).
 
@@ -1044,25 +1044,32 @@ Temporal uses recency for capacity eviction
 
 ### Compute status
 
-**Seam.** The worker-compute reconciler already runs when a compute configuration is
-stored, through the registry's reconcile hint
-(`crates/tokeira-runtime/src/deployment_registry.rs:1731`), and on every catalog sweep
-(`crates/tokeira-runtime/src/worker_compute/service.rs:124-150`, once a minute per
-`worker_compute/mod.rs:75`). The Provider_Check runs there, in
-`reconcile_namespace` and `reconcile_key`
-(`crates/tokeira-runtime/src/worker_compute/reconciliation.rs:86-134, 268-302`), for
-every version whose stored configuration has at least one scaling group. It is due when
-any of these holds:
+With worker compute enabled, the reconciler checks each version with a
+nonempty configuration. A store sends a hint, and the one-minute catalog
+sweep also checks for work so a lost hint costs at most one interval.
+A missing result, a changed configuration digest or six hours since the
+last check makes a check due. Removal stops checks and preserves the result.
+When the last group is removed, the update path asks the reconciler to
+save the empty configuration's digest against the current revision. It
+keeps the time and message. A revision conflict reloads the controller and
+version within the registry's retry bound so a newer result wins.
+The hint and sweep perform the same write if
+they find an empty configuration with a different digest. For example,
+restoring the same group before a different node's next sweep makes the
+check due because the restored configuration differs from the empty one.
 
-- the record holds no result;
-- the result's `config_digest` differs from the digest of the configuration now stored,
-  which is how a replaced configuration is noticed even when the store's hint was
-  dropped;
-- six hours have passed since the result's `checked_at` (`PROVIDER_CHECK_INTERVAL`, a
-  constant equal to `1.32.0`'s default, `wci/client/config.go:86-90`).
+A failed write leaves a due check due. If an early explicit validation
+cannot save its result, the reconciler tries to save the empty digest at
+the same revision. A concurrent write or a successful write whose reply
+was lost fences this retry. If storage remains unavailable, the previous
+deadline governs the next sweep because only committed state survives
+a restart. A failed check write does not prevent scaling on a hint or sweep.
 
-A configuration with no scaling groups is never due, so removal stops the checks and
-keeps the last result (Requirement 11.8).
+The controller uses six hours from the last result so a restart can recover
+the deadline from the controller record alone. The upstream controller arms
+a periodic timer at startup, independent of explicit checks
+(`wci/workflow/workflow.go:224-244`, `wci/client/config.go:86-90` in
+`go.temporal.io/auto-scaled-workers@v0.2.0-1.32.0.158.0`).
 
 `check_compute_providers(config, is_registered)` is a pure function beside
 `validate_compute_config` (`worker_compute/config.rs:158`). It walks the groups in
@@ -1070,90 +1077,89 @@ ascending key order and returns the first failure's message, or success. `1.32.0
 walks a Go map, whose order is unspecified (`wci/workflow/activities.go:199`), so
 Tokeira's answer is one of the answers `1.32.0` can give. `is_registered` asks the
 `NexusEndpointRegistry` the delivery path already resolves against
-(`worker_compute/provider.rs:104`); the reconciler gains that handle in its
-constructor. The check makes no network call. Endpoint registration is what
+(`worker_compute/provider.rs:104`). The reconciler shares that registry. The check makes no network call. Endpoint registration is what
 Tokeira's controller needs before it can deliver a capacity request, and it is the one
 fact the controller can establish without the provider's cooperation: the provider's
 `details` are opaque to Tokeira and are judged only by the provider
 (`.kiro/specs/worker-compute-controller/requirements.md`, § Existing `ComputeProvider`).
 
-The result is written with `record_provider_check(key, namespace_name,
-expected_revision, check)`, a new repository method that compares the record's
-revision and sets the result. It works for a record in any lifecycle and inserts an
-`Inactive` record, holding no slot, when the version has none: a version whose groups
-the controller does not scale has no record today
-(`reconciliation.rs:102-118`), and Requirement 11.4 needs one. The existing paths keep
-the result untouched: `inactivate_controller` returns an `Inactive` record unchanged
-(`crates/tokeira-storage/src/worker_compute.rs:470-495`), and admission and scaling
-decisions copy the record they were given. A revision mismatch drops the write; the
-next sweep runs the check again (Requirement 11.9).
+The reconciler reads controller revisions before loading deployment configurations.
+A check therefore cannot replace a result committed while the configuration was
+being read. `record_provider_check` compares the revision, including absence,
+and advances it on success. A missing controller becomes inactive and holds no
+slot. Admission copies the result from an inactive or capacity-limited record.
+A decision works from a claimed record. A conflicting writer must read again.
 
-`ValidateWorkerDeploymentVersionComputeConfig` with no changes
-(`deployment_registry.rs:1740-1751`) runs the same check against the stored
-configuration and records it with the same method before answering (Requirement 11.2).
+Stores and validation requests that propose changes check shape alone. This lets
+operators create a version and its endpoint in either order. The provider check
+runs separately on a store. In v1.32.0 a provider error can reject the proposed
+configuration (`wci/workflow/workflow.go:296-318,386-406`). A validation with
+no changes always checks the stored configuration before replying, even just
+after a sweep. On failure the caller gets `INVALID_ARGUMENT` and the summary
+shows the error. With no prior configuration the caller gets `INVALID_ARGUMENT`
+and the summary stays unchanged
+(`wci/client/client.go:340-357`, `wci/workflow/workflow.go:313-328` and
+`service/worker/workerdeployment/client.go:2148-2160 @ v1.32.0`).
 
-**Read path.** `VersionView` (`deployment_registry.rs:2371`) gains `provider_check:
+**Read path.** `VersionView` (`deployment_registry.rs`) carries `provider_check:
 Option<WorkerComputeProviderCheck>`. The registry's describe and list paths fill it
-with `load_controller(key)`, a new point read, for each version they return: every
-version on a describe, and the latest, current and ramping versions on a list page. A
-failed read fails the request with the error a failed registry read gives; leaving the
-field unset would report a checked version as never checked.
+with one `load_provider_checks` query per deployment with summaries.
+Describe requests every build. List requests only the distinct latest,
+current and ramping builds on the returned page. Temporal copies these
+results directly from deployment state
+(`service/worker/workerdeployment/client.go:1830-1847` and
+`service/worker/workerdeployment/workflow.go:1865-1881 @ v1.32.0`).
+A failed read fails the request just like a failed registry read. Leaving
+the field unset would report a checked version as never checked.
 `worker_deployment_version_summary_from_edge`
-(`crates/tokeira-edge/src/grpc/translate.rs:3321-3327`) maps it to
+(`crates/tokeira-edge/src/grpc/translate.rs`) maps it to
 `ComputeStatus { provider_validation: { error_message, last_check_time } }`, and leaves
 `compute_status` unset when it is `None`.
 
 **Record change.** `WorkerComputeControllerRecord`
-(`crates/tokeira-storage/src/worker_compute.rs:61-89`) gains
+(`crates/tokeira-storage/src/worker_compute.rs`) carries
 
 ```rust
 /// The last Provider_Check of the version's stored compute configuration.
 pub struct WorkerComputeProviderCheck {
+    pub version_create_time: OffsetDateTime,
     pub checked_at: OffsetDateTime,
     /// Empty when the check passed.
     pub error_message: String,
-    /// Digest of the whole configuration that was checked.
+    /// The empty digest requests a check of any nonempty configuration.
     pub config_digest: ConfigurationFingerprint,
 }
 ```
 
-as `provider_check: Option<WorkerComputeProviderCheck>`. `config_digest` comes from a
-new `compute_config_digest(&ComputeConfig)` that hashes every group's key, task types,
-provider and scaler under its own domain string, as `configuration_fingerprint` does
-for one group (`worker_compute/config.rs:500-515`). The message is built from the
-group key, provider type and endpoint name, each already bounded by the configuration's
-own limits, so the record's size stays bounded.
+as `provider_check: Option<WorkerComputeProviderCheck>`.
+Controller records survive deletion and eviction. Both summary reads and
+the due check treat a result with a different version creation time as
+absent. For example, a poller registering a deleted build gets a new
+version with no status even if its configuration matches the old one
+(`service/worker/workerdeployment/util.go:449-473 @ v1.32.0`).
+`compute_config_digest(&ComputeConfig)` hashes every key, task list, provider
+and scaler under its own domain string. Payload metadata, data and external
+references all contribute. The message uses only the
+group key and the provider type, endpoint name or scaler type. It excludes
+the opaque payload.
 
-**Stored format.** The record is a positional postcard blob
-(`crates/tokeira-storage/src/dsql/codec.rs:75-83`), and today nothing reads its
-`format_version`. A field appended inside the struct would leave every existing record
-short. So the result is written after the record, as `codec.rs` writes a state
-extension after `WorkflowState` (`crates/tokeira-storage/src/codec.rs:13-40`):
+**Stored format.** Format version 2 keeps the positional postcard record in
+`record_data`. The codec appends the optional result separately so a version
+1 record remains readable (`crates/tokeira-storage/src/dsql/codec.rs`).
 
 ```text
 WorkerComputeControllerRecord (postcard)   provider_check is #[serde(skip)]
-[ Option<WorkerComputeProviderCheck> ]     present when format_version >= 2
+Option<WorkerComputeProviderCheck>         appended by a version 2 writer
 ```
 
-`WORKER_COMPUTE_RECORD_FORMAT_VERSION` becomes `2`.
-`encode_worker_compute_controller` writes the trailing value when the record's
-`format_version` is `2`. `decode_worker_compute_controller` decodes the record with
-`postcard::take_from_bytes` and then:
+The decoder treats version 1 as unchecked. For version 2 a present suffix
+must decode fully. An unknown version fails with an error naming it. The
+in-memory repository holds the record itself. The schema stays unchanged.
 
-- for version `1`, sets `provider_check` to `None`;
-- for version `2`, decodes the trailing value, which must use the rest of the bytes, or
-  reads `None` when no bytes follow;
-- for any later version, fails with an error that names the version. This is the record's
-  first forward fence.
-
-The in-memory repository holds the struct itself and needs no change. No table, column
-or migration is added (`crates/tokeira-storage/AGENTS.md`).
-
-**Rollback.** An older release decodes the record with `postcard::from_bytes`, which
-ignores bytes after the value, so it reads every record this release writes. When it
-rewrites a record it drops the trailing result. The summary then reports
-`compute_status` unset until the next check, which runs within one sweep of this
-release's return, because a missing result is due. No record becomes unreadable.
+**Rollback.** An older release uses `postcard::from_bytes` and ignores
+the suffix. Rewriting the record drops the result. A version 2 record
+without a suffix therefore means unchecked. On return to this release,
+the next sweep checks each nonempty configuration missing a result.
 
 **Architecture.** `1.32.0` runs the check in a per-version controller workflow, signals
 the version workflow with the result, and copies it into the deployment workflow's
@@ -1264,7 +1270,8 @@ Workflow and activity starts skip a move when the poller already matches
 the effective deployment. A pending move counts as effective, even when
 it targets unversioned workers. After checking for a pin, the kernel
 rejects a redundant request with `DeploymentAlreadyEffective`, an internal
-error. For example, a repeated request for v2 during a move to v2 cannot
+error. The edge returns `INTERNAL` for local and forwarded starts.
+For example, a repeated request for v2 during a move to v2 cannot
 replace its revision or invalidate another task
 (`service/history/api/recordworkflowtaskstarted/api.go:180-195`,
 `service/history/api/recordactivitytaskstarted/api.go:198-206` and
@@ -1282,14 +1289,20 @@ activity start for the worker
 `service/history/workflow/mutable_state_impl.go:9741-9792,9861-9892`
 and `service/matching/matching_engine.go:1067-1083 @ v1.32.0`).
 
-Completion can install a sticky queue only when the worker matches any
-remaining transition. The kernel compares both the deployment name and
-build ID. Two absent deployments match. An assigned legacy build also
-requires a matching worker stamp. Missing sticky attributes clear affinity.
-The same check runs after recording a completion, discarding a speculative
-task or timing out a heartbeat, before scheduling the next task. For example,
-v1 cannot restore its cache queue after an activity starts a move to
-unversioned workers. Matching has no named target to compare in that case
+The kernel applies a recorded completion before deciding sticky affinity.
+The event can use the deprecated deployment to clear a matching transition.
+For example, reporting only a deprecated v1 deployment finishes a move to
+v1 and permits the worker's sticky queue. For any remaining move the
+kernel compares the deployment name and build ID from versioned options
+alone. Two absent deployments match, so the same worker can keep its
+queue during a move to unversioned workers
+(`common/worker_versioning/worker_versioning.go:234-242`,
+`service/history/api/respondworkflowtaskcompleted/api.go:222,337-365` and
+`service/history/workflow/workflow_task_state_machine.go:826-838,1336-1352 @ v1.32.0`).
+An assigned legacy build also requires a matching worker stamp. Missing
+sticky attributes clear affinity. A discarded speculative task and an
+expired heartbeat use the same gate. For example, a worker sending v1 in
+its options cannot restore its cache queue during a move to unversioned workers
 (`service/history/api/respondworkflowtaskcompleted/api.go:221-232,317-365`,
 `service/history/workflow/mutable_state_impl.go:9705-9720` and
 `service/matching/task_queue_partition_manager.go:2214-2225,2263-2267 @ v1.32.0`).
@@ -1306,7 +1319,9 @@ and `service/history/workflow/mutable_state_impl.go:9825-9856 @ v1.32.0`).
 
 Only the run that begins a move carries the transition. A child or
 successor can inherit an effective version, but its start command and
-history have no workflow-state section for a pending move.
+history have no workflow-state section for a pending move. Serialization
+fails if either carries an inherited move to unversioned workers. Otherwise
+a commit could silently lose the move. Tag 11 is reserved for Nexus workflow state.
 The positional version stays optional. An empty workflow-state section 12
 marks a pending move to unversioned workers. A nonempty marker, a marker
 without versioning information or a marker beside a named transition is
@@ -1450,7 +1465,8 @@ in any key order), removals, validate requests with no changes, endpoint registr
 and deletions, sweeps, failed result writes and clock advances, the reported
 `compute_status` equals a reference model. The model holds the last recorded check:
 unset until the first, replaced by each check of a configuration with at least one
-group when that check is due, and unchanged by a removal or a failed write. Each
+group when that check is due, and unchanged by a removal or a failed write. A restored configuration
+requires a check even when identical to the removed one. Each
 check's error message names the first group in key order whose endpoint is
 unregistered, whose provider names no endpoint, or whose scaler is `rate-based`, and
 is empty when there is none.

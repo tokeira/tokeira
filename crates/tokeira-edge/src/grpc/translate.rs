@@ -2423,6 +2423,7 @@ fn worker_deployment_name_from_deprecated_deployment(
 }
 
 fn sticky_spec_from_attributes(
+    legacy_deployment: bool,
     attrs: Option<&taskqueue_proto::StickyExecutionAttributes>,
 ) -> Result<Option<tokeira_kernel::StickySpec>, ProtoConversionError> {
     let Some(attrs) = attrs else {
@@ -2449,6 +2450,7 @@ fn sticky_spec_from_attributes(
     )?
     .unwrap_or(time::Duration::seconds(30));
     Ok(Some(tokeira_kernel::StickySpec {
+        legacy_deployment,
         queue: tokeira_types::TaskQueueName(queue_name),
         schedule_to_start_timeout,
     }))
@@ -2692,6 +2694,7 @@ pub fn validate_worker_deployment_version_compute_config_to_edge(
     let version = worker_deployment_version_to_domain(req.deployment_version.as_ref())?;
     Ok(ValidateComputeConfig {
         namespace_id,
+        namespace_name: req.namespace,
         deployment_name: version.deployment_name,
         build_id: Some(version.build_id),
         updates: compute_config_scaling_group_updates_to_domain(req.compute_config_scaling_groups),
@@ -3543,7 +3546,19 @@ fn worker_deployment_version_summary_from_edge(
 ) -> deployment_proto::worker_deployment_info::WorkerDeploymentVersionSummary {
     let record = &view.record;
     deployment_proto::worker_deployment_info::WorkerDeploymentVersionSummary {
-        compute_status: None,
+        // An absent check and a successful check differ even though neither
+        // carries an error (service/worker/workerdeployment/compute_util.go:112-122 @ v1.32.0).
+        compute_status: view
+            .provider_check
+            .as_ref()
+            .map(|check| deployment_proto::ComputeStatus {
+                provider_validation: Some(
+                    deployment_proto::compute_status::ProviderValidationStatus {
+                        error_message: check.error_message.clone(),
+                        last_check_time: Some(to_proto_timestamp(check.checked_at)),
+                    },
+                ),
+            }),
         version: version_string(&view.deployment_name, &view.build_id),
         status: worker_deployment_version_status_to_proto(record.status),
         deployment_version: Some(worker_deployment_version_from_parts(
@@ -4004,7 +4019,10 @@ pub(crate) fn translate_completion(
         .or_else(|| worker_deployment_name_from_deprecated_deployment(req.deployment.as_ref()));
     let deployment_version = versioned_options
         .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
-    let sticky = sticky_spec_from_attributes(req.sticky_attributes.as_ref())?;
+    let sticky = sticky_spec_from_attributes(
+        completion_deployment == tokeira_runtime::CompletionDeployment::Legacy,
+        req.sticky_attributes.as_ref(),
+    )?;
 
     Ok(RespondWorkflowTaskCompletedRequest {
         namespace: request_namespace,
@@ -12067,6 +12085,13 @@ mod tests {
                     build_id: "legacy-build".to_string(),
                     use_versioning: true,
                 }),
+                sticky_attributes: Some(taskqueue_proto::StickyExecutionAttributes {
+                    worker_task_queue: Some(taskqueue_proto::TaskQueue {
+                        name: "cache".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 deployment: Some(deployment_proto::Deployment {
                     series_name: "legacy-deployment".to_string(),
                     build_id: "legacy-build".to_string(),
@@ -12075,6 +12100,7 @@ mod tests {
             },
         )
         .expect("deprecated fields should convert for back-compat");
+        assert!(edge.sticky.unwrap().legacy_deployment);
 
         assert_eq!(
             edge.worker_version
@@ -14531,6 +14557,10 @@ mod eager_sdk_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "compute_status_tests.rs"]
+mod compute_status_tests;
 
 #[cfg(test)]
 #[path = "activity_model_tests.rs"]

@@ -386,6 +386,44 @@ capacity-limited records when a slot becomes available. This accepts low-rate
 contention only for a genuine namespace constraint and avoids a hot aggregate
 counter.
 
+#### Provider check
+
+Every nonempty configuration gets a Provider_Check. The reconciler handles
+store hints and scans the catalog each minute. It checks the first time it
+sees a configuration, on a change to the digest of all its groups, and six
+hours after a check. A validation request without changes checks immediately.
+The lookup uses the same Nexus endpoint registry as delivery and never
+invokes the provider. For example, a version using only a direct provider
+gets a failure message and an inactive record without a namespace slot.
+
+Describe and list read the requested builds in one `load_provider_checks`
+call per deployment. List requests only latest, current and ramping builds.
+Checks carry the version creation time because retained controllers can
+outlive a deleted or evicted build. A different creation time means no
+result on either read path and makes a nonempty configuration due.
+
+Removing the last group saves the empty configuration's digest while
+preserving the check time and message. The reconciler also records it
+when a hint or sweep observes an empty configuration. Restoring the same
+groups then makes a check due on any node. A failed early validation
+write uses the same mechanism to request a retry if storage permits.
+An inactive record needs no inactivation transaction on later sweeps.
+Until the first catalog reconciliation, the fixed `reconciled_at` field
+holds the Unix epoch.
+
+`record_provider_check` compares the revision, including absence. DSQL
+reads and updates the record in one transaction because a claim can
+change the lease without changing the revision. A successful write
+advances the revision. An in-flight scaling decision based on the old
+revision is discarded and can be evaluated again on fresh input.
+If a concurrent action finalization conflicts, the transaction rolls
+back and delivery can repeat after the claim expires with the same
+action ID. This prevents a stale write from overwriting either update.
+Admission, inactivation and scaling retain the result. See
+`.kiro/specs/v132-worker-deployments/design.md` § Compute status.
+
+#### Activation
+
 For each eligible group, reconciliation compares the computed fingerprint with
 durable group state:
 
@@ -636,6 +674,25 @@ scaler. Every action count is one.
 ```rust
 #[async_trait]
 pub trait WorkerComputeRepository: Send + Sync {
+    async fn load_controller(
+        &self,
+        key: &ControllerInstanceKey,
+    ) -> Result<Option<ControllerRecord>>;
+
+    async fn load_provider_checks(
+        &self,
+        deployment: &DeploymentKey,
+        build_ids: &[&str],
+    ) -> Result<BTreeMap<String, WorkerComputeProviderCheck>>;
+
+    async fn record_provider_check(
+        &self,
+        key: &ControllerInstanceKey,
+        namespace_name: &str,
+        expected_revision: Option<u64>,
+        check: WorkerComputeProviderCheck,
+    ) -> Result<bool>;
+
     async fn admit_controller(
         &self,
         candidate: ControllerRecord,
@@ -698,7 +755,8 @@ pub trait WorkerComputeRepository: Send + Sync {
 `ControllerRecord` contains:
 
 - key, namespace-name snapshot, record format version, and monotonic revision;
-- active/capacity-limited/deleted status;
+- active, capacity-limited or inactive status
+- the optional last provider check with version creation time, check time, message and digest
 - owner ID, monotonically increasing owner epoch, and lease deadline;
 - group state keyed by Scaling Group ID;
 - next metrics poll time; and
@@ -1063,6 +1121,13 @@ provider rather than a system Workflow or in-process Firecracker actuation.
 
 ### Controller state
 
+Format version 2 keeps the positional record in `record_data` and appends
+the optional check as a separate postcard value. Version 1 and a version 2
+prefix with no suffix both mean no result. An older reader can read version
+2 and drops the check on rewrite. An unknown version fails by number.
+For example, the first sweep after an older writer drops a result checks
+the configuration again if it still has groups.
+
 ```rust
 pub struct ControllerRecord {
     pub format_version: u16,
@@ -1077,6 +1142,15 @@ pub struct ControllerRecord {
     pub groups: BTreeMap<ScalingGroupId, ScalingGroupState>,
     pub next_metrics_poll_at: Option<OffsetDateTime>,
     pub reconciled_at: OffsetDateTime,
+    #[serde(skip)]
+    pub provider_check: Option<WorkerComputeProviderCheck>,
+}
+
+pub struct WorkerComputeProviderCheck {
+    pub version_create_time: OffsetDateTime,
+    pub checked_at: OffsetDateTime,
+    pub error_message: String,
+    pub config_digest: ConfigurationFingerprint,
 }
 
 pub struct ScalingGroupState {

@@ -1511,6 +1511,7 @@ pub(crate) fn run_completion_inline_cases(
                         deployment_version: None,
                         worker_deployment_name: None,
                         sticky: sticky.then(|| tokeira_kernel::StickySpec {
+                            legacy_deployment: false,
                             queue: TaskQueueName("sticky".into()),
                             schedule_to_start_timeout: Duration::seconds(5),
                         }),

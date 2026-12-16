@@ -566,9 +566,6 @@ pub(crate) fn resolve_continue_as_new_versioning(
         info.revision_number = revision_number;
         info.continue_as_new_initial_versioning_behavior = initial_behavior;
     }
-    // A pending move belongs to the predecessor. Successor history can carry
-    // its effective version but has no section for a move to unversioned.
-    debug_assert!(info.version_transition.is_none());
     Some(info)
 }
 
@@ -637,8 +634,6 @@ pub(crate) fn resolve_child_versioning(
         info.continue_as_new_initial_versioning_behavior =
             ContinueAsNewVersioningBehavior::Unspecified;
     }
-    // Child starts use the same positional inheritance as continue-as-new.
-    debug_assert!(info.version_transition.is_none());
     Some(info)
 }
 
@@ -2655,8 +2650,6 @@ fn retry_successor_versioning_info(
             .unwrap_or_default();
     }
 
-    // A retry can inherit a source version, never the previous run's pending move.
-    debug_assert!(inherited.version_transition.is_none());
     (inherited.has_execution_versioning_info()
         || inherited.declined_target_version_upgrade.is_some())
     .then_some(inherited)

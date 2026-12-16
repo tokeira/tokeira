@@ -75,14 +75,38 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     postcard::from_bytes(bytes).map_err(Into::into)
 }
 
-/// Serialize one versioned Worker Compute Controller record.
+/// Keep the original positional prefix intact for readers that ignore trailing bytes.
 pub fn encode_worker_compute_controller(record: &WorkerComputeControllerRecord) -> Result<Vec<u8>> {
-    encode(record)
+    let mut bytes = encode(record)?;
+    match record.format_version {
+        1 => ensure!(
+            record.provider_check.is_none(),
+            "controller format version 1 cannot store a provider check"
+        ),
+        2 => bytes.extend(encode(&record.provider_check)?),
+        version => bail!("unsupported worker compute controller format version {version}"),
+    }
+    Ok(bytes)
 }
 
-/// Deserialize one versioned Worker Compute Controller record.
+/// A missing suffix is valid after an older binary rewrites a version 2 record.
+/// A partial or extended suffix cannot safely be interpreted as an absent check.
 pub fn decode_worker_compute_controller(bytes: &[u8]) -> Result<WorkerComputeControllerRecord> {
-    decode(bytes)
+    let (version, _) = postcard::take_from_bytes::<u16>(bytes)?;
+    ensure!(
+        matches!(version, 1 | 2),
+        "unsupported worker compute controller format version {version}"
+    );
+    let (mut record, suffix) = postcard::take_from_bytes::<WorkerComputeControllerRecord>(bytes)?;
+    if version == 2 && !suffix.is_empty() {
+        let (check, rest) = postcard::take_from_bytes(suffix)?;
+        ensure!(
+            rest.is_empty(),
+            "trailing data after worker compute provider check"
+        );
+        record.provider_check = check;
+    }
+    Ok(record)
 }
 
 /// The `activity_dispatch.input_data` every row is written with: an empty payload

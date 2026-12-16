@@ -2133,6 +2133,7 @@ async fn completion_inline_scope_is_rechecked_after_occ_changes_target() {
         build_id: "allowed".into(),
     });
     completion.sticky = Some(StickySpec {
+        legacy_deployment: false,
         queue: TaskQueueName("a-cache".into()),
         schedule_to_start_timeout: Duration::seconds(5),
     });

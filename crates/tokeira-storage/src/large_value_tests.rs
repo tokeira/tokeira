@@ -391,6 +391,7 @@ const SCALING_GROUP: &str = "primary";
 /// A controller for a deployment of its own, not yet admitted.
 fn controller(namespace_id: NamespaceId, now: OffsetDateTime) -> WorkerComputeControllerRecord {
     WorkerComputeControllerRecord {
+        provider_check: None,
         format_version: WORKER_COMPUTE_RECORD_FORMAT_VERSION,
         key: ControllerInstanceKey {
             namespace_id,

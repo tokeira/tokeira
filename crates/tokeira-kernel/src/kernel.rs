@@ -2141,7 +2141,13 @@ impl BasicKernel {
                 .assigned_build_id()
                 .is_none_or(|id| stamp.is_some_and(|s| s.build_id == id.0))
                 && transition.is_none_or(|target| {
-                    target.deployment() == completion_deployment_version.as_ref()
+                    // Only versioned options contribute here. History still accepts
+                    // a legacy deployment (service/history/workflow/workflow_task_state_machine.go:826
+                    // and common/worker_versioning/worker_versioning.go:234-242 @ v1.32.0).
+                    target.deployment()
+                        == completion_deployment_version
+                            .as_ref()
+                            .filter(|_| !spec.legacy_deployment)
                 })
             {
                 state.sticky = Some(StickyAffinity {
@@ -2417,7 +2423,10 @@ impl BasicKernel {
             // (service/history/workflow/workflow_task_state_machine.go:850-851,1382-1405 @ v1.32.0).
             builder.redispatch_pending_activities(req.now - pending.scheduled_at);
         }
-
+        // The completed event can finish a named move using the deprecated
+        // deployment. Only a remaining move must match the deployment options
+        // (service/history/workflow/workflow_task_state_machine.go:826-838,1336-1352
+        // and service/history/api/respondworkflowtaskcompleted/api.go:222,337-365 @ v1.32.0).
         apply_sticky(&mut builder.state);
 
         let limits = req.limits;

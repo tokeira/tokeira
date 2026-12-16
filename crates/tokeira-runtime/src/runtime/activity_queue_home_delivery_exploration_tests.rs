@@ -672,7 +672,13 @@ fn explore(path: Path, disconnected: bool) {
     runner
         .run(&(1u32..64), |variant| {
             checked.set(checked.get() + 1);
-            if !rt.block_on(publication(path, variant, false, !disconnected, false)) {
+            if !rt.block_on(Box::pin(publication(
+                path,
+                variant,
+                false,
+                !disconnected,
+                false,
+            ))) {
                 failures.set(failures.get() + 1);
             }
             Ok(())
@@ -697,7 +703,13 @@ fn explore(path: Path, disconnected: bool) {
         TestRng::from_seed(RngAlgorithm::ChaCha, &[29; 32]),
     );
     let result = runner.run(&(1u32..64), |variant| {
-        if rt.block_on(publication(path, variant, false, !disconnected, false)) {
+        if rt.block_on(Box::pin(publication(
+            path,
+            variant,
+            false,
+            !disconnected,
+            false,
+        ))) {
             Ok(())
         } else {
             Err(TestCaseError::fail(
@@ -790,18 +802,18 @@ proptest! {
     #[test]
     fn activity_queue_home_local_publication(variant in 1u32..64) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        prop_assert!(rt.block_on(publication(Path::Schedule, variant, true, true, false)));
+        prop_assert!(rt.block_on(Box::pin(publication(Path::Schedule, variant, true, true, false))));
     }
     // Feature: activity-queue-home-delivery, Property 6: Preservation outside the defect.
     #[test]
     fn activity_queue_home_discovery_recovers_lost_publication(variant in 1u32..64) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        prop_assert!(rt.block_on(publication(Path::Schedule, variant, false, false, true)));
+        prop_assert!(rt.block_on(Box::pin(publication(Path::Schedule, variant, false, false, true))));
     }
     // Feature: activity-queue-home-delivery, Property 6: Preservation outside the defect.
     #[test]
     fn activity_queue_home_eager_nonpublication(variant in 1u32..64) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(Box::pin(async {
             let (repo, owner) = timer_deadline_tests::fixture().await;
             let owner = owner.with_activity_eager_execution(true);
             let request = timer_deadline_tests::start(&owner, false);
@@ -824,7 +836,7 @@ proptest! {
             assert!(page.candidates.is_empty());
             assert!(state(&repo, run).await.activities[&format!("eager-{variant}")].started_at.is_some());
             discovery_tests::stop(&owner).await;
-        });
+        }));
     }
 }
 
@@ -839,7 +851,7 @@ proptest! {
             7 => Path::QueueMove, 8 => Path::WorkflowReset, _ => Path::Recovery,
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        prop_assert!(runtime.block_on(publication_with_fault(path, variant, false, true, fault == 3 || fault == 4, fault)));
+        prop_assert!(runtime.block_on(Box::pin(publication_with_fault(path, variant, false, true, fault == 3 || fault == 4, fault))));
     }
 }
 
@@ -849,7 +861,7 @@ proptest! {
     #[test]
     fn activity_restarted_owner_pushes_without_discovery(variant in 1u32..64) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        prop_assert!(runtime.block_on(publication_with_fault(Path::Recovery, variant, false, true, false, 6)));
+        prop_assert!(runtime.block_on(Box::pin(publication_with_fault(Path::Recovery, variant, false, true, false, 6))));
     }
 }
 
@@ -976,7 +988,7 @@ proptest! {
     // Feature: activity-queue-home-delivery, Property 1: every offer-only outcome and sender error leaves canonical dispatch rows byte-for-byte equivalent.
     #[test]
     fn activity_offer_outcomes_preserve_canonical_rows(variant in 1u32..64) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(Box::pin(async {
             let (owner, offer, _) = offer_fixture(variant).await;
             let before = canonical_rows(&owner, &offer).await;
             prop_assert_eq!(before.len(), 1);
@@ -1016,13 +1028,13 @@ proptest! {
             }
             discovery_tests::stop(&owner).await;
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: activity-queue-home-delivery, Property 1: an actual signal refresh preserves the completed delivery descriptor for an unchanged incarnation.
     #[test]
     fn activity_signal_does_not_rearm_completed_delivery(variant in 1u32..64) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(Box::pin(async {
             let (owner, offer, execution) = offer_fixture(variant).await;
             let (broker, homes) = destination(&offer.task.queue);
             let (acknowledgements, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -1043,6 +1055,6 @@ proptest! {
             prop_assert_eq!(canonical_rows(&owner, &offer).await, before);
             discovery_tests::stop(&owner).await;
             Ok(())
-        })?;
+        }))?;
     }
 }

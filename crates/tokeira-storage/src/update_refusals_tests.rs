@@ -108,7 +108,11 @@ pub(crate) async fn a_run_from_before_recovers_its_completed_updates(
 #[tokio::test]
 async fn memory_a_run_from_before_recovers_its_completed_updates() {
     let update_ids = ["update-a", "update-b"].map(String::from).into();
-    a_run_from_before_recovers_its_completed_updates(&InMemoryStore::default(), &update_ids).await;
+    Box::pin(a_run_from_before_recovers_its_completed_updates(
+        &InMemoryStore::default(),
+        &update_ids,
+    ))
+    .await;
 }
 
 proptest! {
@@ -120,9 +124,9 @@ proptest! {
         update_ids in proptest::collection::btree_set("[a-z]{1,6}", 0..5),
     ) {
         let tokio = tokio::runtime::Runtime::new().expect("a tokio runtime");
-        tokio.block_on(a_run_from_before_recovers_its_completed_updates(
+        tokio.block_on(Box::pin(a_run_from_before_recovers_its_completed_updates(
             &InMemoryStore::default(),
             &update_ids,
-        ));
+        )));
     }
 }

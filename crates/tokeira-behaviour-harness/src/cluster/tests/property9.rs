@@ -774,7 +774,7 @@ fn generated_overlap_witnesses_and_invalid_traces() {
         .run(
             &strategy,
             |(seed, choices, recipe, two, groups, requested)| {
-                rt.block_on(async {
+                rt.block_on(Box::pin(async {
                     let mut case = generated_case(seed, choices, recipe, two, &groups);
                     let mut run = replay_ok(&case).await;
                     let parent = overlap_parent(&run);
@@ -863,7 +863,7 @@ fn generated_overlap_witnesses_and_invalid_traces() {
                     }
                     mutate(&run, &mut counts.borrow_mut());
                     cases.set(cases.get() + 1);
-                });
+                }));
                 Ok(())
             },
         )

@@ -378,7 +378,7 @@ pub(crate) async fn outcomes(
     scope.place(0, HOMES[0]);
     child(&mut scope.states[0]);
     scope.states[1].workflow_id = scope.states[0].workflow_id.clone();
-    scoped(backend, &scope, async {
+    let action = Box::pin(async {
         let baseline = effects(start(&scope.states[0]), 0);
         let state = apply(backend, baseline.clone()).await?;
         let mut attempt = effects(following(&state), marker);
@@ -454,8 +454,8 @@ pub(crate) async fn outcomes(
             (_, other) => anyhow::bail!("unexpected outcome {outcome}: {other:?}"),
         }
         Ok(())
-    })
-    .await
+    });
+    scoped(backend, &scope, action).await
 }
 
 // Feature: storage-contract-tests, Property 6: Competing writers leave one coherent winner
@@ -466,7 +466,7 @@ pub(crate) async fn competing(
     let mut scope = FixtureScope::new(2);
     scope.place(0, HOMES[0]);
     scope.states[1].workflow_id = scope.states[0].workflow_id.clone();
-    scoped(backend, &scope, async {
+    let action = Box::pin(async {
         let starts = mode % 2 == 0;
         let base = if starts {
             None
@@ -546,8 +546,8 @@ pub(crate) async fn competing(
             )?;
         }
         Ok(())
-    })
-    .await
+    });
+    scoped(backend, &scope, action).await
 }
 
 async fn acquire(backend: &impl ContractBackend, owner: &str) -> Result<ShardEpoch> {
@@ -570,7 +570,7 @@ pub(crate) async fn fence(
     scope.place(0, HOMES[0]);
     let owner = format!("contract-{}", scope.key(0).0);
     let epoch = acquire(backend, &owner).await?;
-    let result = scoped(backend, &scope, async {
+    let action = Box::pin(async {
         let state = apply(backend, effects(start(&scope.states[0]), 0)).await?;
         backend.expire_lease(HOMES[0]).await?;
         let newer = acquire(backend, &format!("{owner}-new")).await?;
@@ -599,8 +599,8 @@ pub(crate) async fn fence(
             &before,
             "lost fence changed storage",
         )
-    })
-    .await;
+    });
+    let result = scoped(backend, &scope, action).await;
     let cleanup = backend.clear_lease(HOMES[0], &owner).await;
     match (result, cleanup) {
         (Err(error), Err(cleanup)) => {

@@ -79,7 +79,7 @@ pub(crate) async fn pages(
     (ranks, limit): (Vec<u8>, usize),
 ) -> Result<()> {
     let scope = FixtureScope::new(ranks.len());
-    scoped(backend, &scope, async {
+    let action = Box::pin(async {
         let mut expected = seed(backend, &scope, &ranks).await?;
         let record = expected.values().next().unwrap().clone();
         for (partition_id, fanout) in [(4, 1), (3, 2)] {
@@ -136,8 +136,8 @@ pub(crate) async fn pages(
             &before,
             "zero projection read changes nothing",
         )
-    })
-    .await
+    });
+    scoped(backend, &scope, action).await
 }
 
 // Feature: storage-contract-tests, Property 4: Image retirement cannot erase an unobserved version
@@ -146,7 +146,7 @@ pub(crate) async fn deletion(
     (ranks, limit): (Vec<u8>, usize),
 ) -> Result<()> {
     let scope = FixtureScope::new(ranks.len());
-    scoped(backend, &scope, async {
+    let action = Box::pin(async {
         let mut expected = seed(backend, &scope, &ranks).await?;
         let page = backend.log().read_page(3, 1, None, limit).await?;
         let newer = image(&apply(backend, following(&scope.states[1])).await?)?;
@@ -192,6 +192,6 @@ pub(crate) async fn deletion(
             &expected.values().cloned().collect(),
             "unobserved images survive",
         )
-    })
-    .await
+    });
+    scoped(backend, &scope, action).await
 }

@@ -224,7 +224,12 @@ pub(crate) async fn commit_base(
     backend: &impl Backend,
     chunks: Vec<Vec<HistoryEventKind>>,
 ) -> (WorkflowState, i64) {
-    commit_base_from(backend, fresh_transition(RunKey::new()), chunks).await
+    Box::pin(commit_base_from(
+        backend,
+        fresh_transition(RunKey::new()),
+        chunks,
+    ))
+    .await
 }
 
 /// As [`commit_base`], from `start`, whose state the start event records.

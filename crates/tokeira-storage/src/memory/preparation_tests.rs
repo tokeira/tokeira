@@ -7,12 +7,12 @@ use crate::{
 };
 use proptest::prelude::*;
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn block_on<F: std::future::Future>(case: impl FnOnce() -> F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(future)
+        .block_on(crate::pin_case(case))
 }
 
 async fn fixture() -> (InMemoryStore, WorkflowState, RunPreparation) {
@@ -51,8 +51,8 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 12: Reset publication is all or nothing
     #[test]
     fn staged_publication_is_invisible_and_survives_restart(restart in any::<bool>(), lose_reply in any::<bool>()) {
-        block_on(async {
-            let (store, state, manifest) = fixture().await;
+        block_on(|| async {
+            let (store, state, manifest) = crate::pin_case(fixture).await;
             let target = manifest.new_run.next_state.run_key;
             let token = store.prepare_run_publication(Box::new(manifest.clone()), WriteFence::Unfenced).await.unwrap();
             prop_assert_eq!(store.load_run(target).await.unwrap(), LoadedRun::Absent);
@@ -84,8 +84,8 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 12: Reset publication is all or nothing
     #[test]
     fn changed_participant_or_pointer_keeps_all_staged_data_invisible(change_pointer in any::<bool>(), late_purge in any::<bool>()) {
-        block_on(async {
-            let (store, state, manifest) = fixture().await;
+        block_on(|| async {
+            let (store, state, manifest) = crate::pin_case(fixture).await;
             let target = manifest.new_run.next_state.run_key;
             let token = store.prepare_run_publication(Box::new(manifest.clone()), WriteFence::Unfenced).await.unwrap();
             {
@@ -109,8 +109,8 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 15: Large recovery data round-trips within bounded writes
     #[test]
     fn manifest_preserves_required_state_extensions_and_detects_corruption(bytes in 0usize..2048, bit in 0u8..8) {
-        block_on(async {
-            let (_, _, mut manifest) = fixture().await;
+        block_on(|| async {
+            let (_, _, mut manifest) = crate::pin_case(fixture).await;
             manifest.new_run.next_state.outbound.as_mut().unwrap().reset_request_id = Some(RequestId("r".repeat(bytes + 1)));
             let encoded = manifest.encode().unwrap();
             prop_assert_eq!(RunPreparation::decode(&encoded).unwrap(), manifest.clone());
@@ -127,7 +127,7 @@ proptest! {
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn preparation_ids_share_the_stack_sequence_and_survive_retries() {
-    let (store, _, manifest) = fixture().await;
+    let (store, _, manifest) = crate::pin_case(fixture).await;
     let snapshot = store.snapshot().await.unwrap();
     let first = InMemoryStore::from_snapshot(&snapshot)
         .unwrap()

@@ -620,7 +620,7 @@ proptest! {
         delivery in 0usize..3,
     ) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        runtime.block_on(async {
+        runtime.block_on(Box::pin(async {
             let mut case = retry_case(seed);
             case.scenario.steps.push(overlapping_signals(seed).scenario.steps.pop().unwrap());
             case.choices = choices;
@@ -636,6 +636,6 @@ proptest! {
             let run = assert_replay(&case).await;
             assert!(run.result.is_ok(), "{:?}", run.result);
             assert_eq!(run.faults.len(), 2);
-        });
+        }));
     }
 }

@@ -17,12 +17,12 @@ use crate::{
     write_budget::{MAX_BYTES_PER_TRANSACTION, MAX_RESET_BATCH_BYTES, MAX_ROWS_PER_TRANSACTION},
 };
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn block_on<F: std::future::Future>(case: impl FnOnce() -> F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime")
-        .block_on(future)
+        .block_on(crate::pin_case(case))
 }
 
 /// Property 3: no run has both mutable state and a record, and a run with a
@@ -204,7 +204,7 @@ proptest! {
         stops in prop::collection::vec(0usize..6, 0..4),
         concurrent in any::<bool>(),
     ) {
-        block_on(async {
+        block_on(|| async {
             let store = InMemoryStore::default();
             let other = closed_run(&store, &[1, 2], 7, 3, 3, 3).await;
             let other_rows = store.owned_rows(other.run_key).await.unwrap();
@@ -255,7 +255,7 @@ proptest! {
         stop in prop::option::of(0usize..12),
         abandon_after in prop::option::of(0usize..12),
     ) {
-        block_on(async {
+        block_on(|| async {
             let store = InMemoryStore::default();
             let mut chunks = signals
                 .iter()
@@ -360,7 +360,7 @@ proptest! {
         base_open in any::<bool>(),
         between in 0u8..4,
     ) {
-        block_on(async {
+        block_on(|| async {
             let store = InMemoryStore::default();
             let (mut base, fork) = commit_base(&store, vec![vec![signal(0, 16)]]).await;
             if base_open {
@@ -438,7 +438,7 @@ proptest! {
         small in 0usize..2_600,
         stop in prop::option::of(0usize..6),
     ) {
-        block_on(async {
+        block_on(|| async {
             let store = InMemoryStore::default();
             let run_key = RunKey::new();
             let queue = activity_queue(NamespaceId::new());
@@ -526,7 +526,7 @@ proptest! {
     // materializing run's timers
     #[test]
     fn property_the_scanner_keeps_a_materializing_runs_timers(case in 0u8..5) {
-        block_on(async {
+        block_on(|| async {
             let store = InMemoryStore::default();
             let (run_key, reason) = match case {
                 // A successor whose materialization stopped after its record.

@@ -1465,7 +1465,7 @@ impl StoreHook for VerificationRead {
 
 #[tokio::test(start_paused = true)]
 async fn system_nexus_verification_read_error_keeps_the_attempt_pending() {
-    in_task(TaskKey::root("verify-system-reply"), async {
+    let scenario = Box::pin(async {
         let mut req = valid();
         req.workflow_id_conflict_policy = Conflict::TerminateExisting as i32;
         let (store, caller, source, op) = seed(&req, pending(&req), Case::Deliver, false).await;
@@ -1537,8 +1537,8 @@ async fn system_nexus_verification_read_error_keeps_the_attempt_pending() {
         assert_eq!(response.run_id, replacement.run_id.0.to_string());
         sender.shutdown_handle().begin_shutdown();
         receiver.shutdown_handle().begin_shutdown();
-    })
-    .await;
+    });
+    in_task(TaskKey::root("verify-system-reply"), scenario).await;
 }
 
 #[derive(Debug)]

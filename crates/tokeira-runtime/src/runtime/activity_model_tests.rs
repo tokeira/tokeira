@@ -508,17 +508,17 @@ proptest! {
     // Feature: conformance-harness, Property 10. Current-attempt rescheduling retains its completion anchor.
     #[test]
     fn model_options_generated(initial in 1i64..100, maximum in 1i64..100, coefficient in 1u32..4, worker in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause();
             reschedule(Duration::seconds(initial), Some(Duration::seconds(maximum)), f64::from(coefficient), worker, false).await;
-        });
+        }));
     }
     // Feature: conformance-harness, Property 10. Timeout retries preserve the latest worker completion.
     #[test]
     fn model_completion_generated(worker in any::<bool>(), heartbeat in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause(); completion_case(worker, heartbeat).await;
-        });
+        }));
     }
 }
 
@@ -1171,31 +1171,31 @@ proptest! {
     fn model_timeout_failure_generated(case in 0usize..12, prior in 0u8..3, details in 0u8..3, bytes in prop::collection::vec(any::<u8>(), 0..32)) {
         let kind = TIMEOUT_FAILURE_CASES[case].0;
         let details = if prior == 0 && matches!(kind, TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose) { 0 } else { details };
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause();
             timeout_failure_case(case, prior, details, bytes).await;
-        });
+        }));
     }
     // Feature: conformance-harness, Property 10. Timeout retry states and final types match the same decision.
     #[test]
     fn model_timeout_result_generated(policy in any::<bool>(), cancel in any::<bool>(), excluded in any::<bool>(), exhausted in any::<bool>(), heartbeat in any::<bool>(), expires in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async { tokio::time::pause(); timeout_result_case(policy,cancel,excluded,exhausted,heartbeat,expires).await; });
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async { tokio::time::pause(); timeout_result_case(policy,cancel,excluded,exhausted,heartbeat,expires).await; }));
     }
     // Feature: conformance-harness, Property 10. Scheduled retries cancel immediately; started attempts await the worker.
     #[test]
     fn model_cancel_command_generated(case in 0usize..5) {
         let (started,duplicate,missing,buffered) = [(true,false,false,false),(false,false,false,false),(true,true,false,false),(true,false,true,false),(true,false,false,true)][case];
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async { tokio::time::pause(); cancel_command_case(started,duplicate,missing,buffered).await; });
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async { tokio::time::pause(); cancel_command_case(started,duplicate,missing,buffered).await; }));
     }
     // Feature: conformance-harness, Property 10. Heartbeats reflect the durable request before acknowledging cancellation.
     #[test]
     fn model_heartbeat_generated(requested in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause(); let f = Fixture::new(Some(policy()), false).await;
             if requested { f.cancel().await; }
             assert_eq!(f.runtime.record_activity_heartbeat(f.token.clone(), None, None).await.unwrap().cancel_requested, model::heartbeat_cancel_requested(requested));
             discovery_tests::stop(&f.runtime).await;
-        });
+        }));
     }
 }
 
@@ -1253,7 +1253,7 @@ proptest! {
     #[test]
 
     fn model_requested_delay_generated(delay in 2i64..10) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause();
             let f = Fixture::new(Some(policy()), false).await;
             let at = f.runtime.clock.now();
@@ -1263,6 +1263,6 @@ proptest! {
             let next = f.state().await.activities[&f.token.activity_id].current_attempt_scheduled_at.unwrap();
             discovery_tests::stop(&f.runtime).await;
             assert_eq!(model::RetryDecision::After((next-at).whole_nanoseconds().try_into().unwrap()), expected);
-        });
+        }));
     }
 }

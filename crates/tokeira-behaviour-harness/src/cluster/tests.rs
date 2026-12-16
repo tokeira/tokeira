@@ -515,7 +515,7 @@ proptest! {
     #[test]
     fn fixture_isolation_and_teardown(seed in any::<u64>(), path in 0u8..4, signals in 1usize..6) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        runtime.block_on(async {
+        runtime.block_on(Box::pin(async {
             let sockets = socket_fds();
             let case = scenario();
             let mut first = TestCluster::new(&case, seed).await.unwrap();
@@ -560,7 +560,7 @@ proptest! {
             second.shutdown().await.unwrap();
             assert_eq!(b.remaining_tasks(), 0);
             assert_eq!(socket_fds(), sockets, "teardown retained a socket");
-        });
+        }));
     }
 }
 

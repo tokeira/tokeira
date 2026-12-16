@@ -3729,13 +3729,13 @@ async fn finish_with_headers(
 
 #[tokio::test]
 async fn nexus_callback_after_reset_requires_same_request_and_schedule() -> Result<()> {
-    callback_after_reset(false).await
+    Box::pin(callback_after_reset(false)).await
 }
 
 #[tokio::test]
 async fn nexus_callback_after_original_deletion_requires_identity_and_matching_operation()
 -> Result<()> {
-    callback_after_reset(true).await
+    Box::pin(callback_after_reset(true)).await
 }
 
 async fn callback_after_reset(delete: bool) -> Result<()> {

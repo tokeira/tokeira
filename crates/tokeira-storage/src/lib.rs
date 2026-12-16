@@ -91,3 +91,11 @@ pub use legacy_workflow_backlog::{LEGACY_WORKFLOW_KEYS, WorkflowBacklogDisposal}
 
 #[cfg(test)]
 mod child_replacement_test_support;
+
+// Test scenarios retain entire transitions and run images across awaits.
+// Build the box in a separate frame so even debug builds release the
+// constructor's temporary storage before polling the scenario.
+#[cfg(test)]
+fn pin_case<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}

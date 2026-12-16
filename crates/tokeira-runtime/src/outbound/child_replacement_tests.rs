@@ -85,6 +85,10 @@ fn assert_terminate(history: &[tokeira_kernel::HistoryEvent], new_run: RunId) {
 
 #[tokio::test(start_paused = true)]
 async fn child_replacement_is_one_commit_and_describe_sees_both_sides() {
+    Box::pin(replace_child()).await;
+}
+
+async fn replace_child() {
     let f = fixture(8401).await;
     let row = seed_only(&f).await;
     let child = chosen(&f, &row).await;
@@ -144,6 +148,10 @@ async fn child_replacement_is_one_commit_and_describe_sees_both_sides() {
 
 #[tokio::test(start_paused = true)]
 async fn child_replacement_refusal_preserves_both_runs_and_unknown_reply_confirms_once() {
+    Box::pin(refuse_and_retry_replacement()).await;
+}
+
+async fn refuse_and_retry_replacement() {
     let f = fixture(8402).await;
     let row = seed_only(&f).await;
     let before = f.repo.inner.snapshot().await.unwrap();
@@ -171,6 +179,10 @@ async fn child_replacement_refusal_preserves_both_runs_and_unknown_reply_confirm
 
 #[tokio::test(start_paused = true)]
 async fn child_replacement_size_fallback_and_interrupted_terminate_resume() {
+    Box::pin(resume_replacement()).await;
+}
+
+async fn resume_replacement() {
     for size_refusal in [false, true] {
         let f = fixture(if size_refusal { 8403 } else { 8404 }).await;
         let row = seed_only(&f).await;
@@ -249,6 +261,10 @@ async fn child_replacement_size_fallback_and_interrupted_terminate_resume() {
 
 #[tokio::test(start_paused = true)]
 async fn child_replacement_contender_re_resolves_on_next_attempt() {
+    Box::pin(retry_competing_replacement()).await;
+}
+
+async fn retry_competing_replacement() {
     let f = fixture(8405).await;
     let row = seed_only(&f).await;
     let child = chosen(&f, &row).await;

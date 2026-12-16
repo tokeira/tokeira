@@ -8,12 +8,12 @@ use crate::{
     memory::projection_accumulator_tests::{applied, fresh_transition},
 };
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn block_on<F: std::future::Future>(case: impl FnOnce() -> F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(future)
+        .block_on(crate::pin_case(case))
 }
 
 fn pair(state: &WorkflowState, kind: u8, bytes: Vec<u8>) -> (Transition, Transition) {
@@ -31,7 +31,7 @@ proptest! {
     // Feature: atomic-successors, Property 1: A close and its successor commit together.
     #[test]
     fn pair_is_atomic_at_every_failure(kind in 0u8..4, bytes in prop::collection::vec(any::<u8>(), 0..256)) {
-        block_on(async {
+        block_on(|| async {
             // The omitted call models a crash before the transaction. Every
             // other cut interrupts preparation before its publication boundary.
             for failure in 0..=7 {
@@ -60,7 +60,7 @@ proptest! {
     // Feature: atomic-successors, Property 2: The pointer moves only from the closing run.
     #[test]
     fn pair_requires_closing_pointer(pointer in 0u8..3, open in any::<bool>()) {
-        block_on(async {
+        block_on(|| async {
             let store = InMemoryStore::default();
             let start = fresh_transition(RunKey::new());
             let state = applied(store.commit_transition(start.next_state.run_key, start, WriteFence::Unfenced).await.unwrap());

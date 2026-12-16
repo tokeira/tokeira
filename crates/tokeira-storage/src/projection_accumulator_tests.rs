@@ -634,7 +634,7 @@ proptest! {
         old_on_even in any::<bool>(),
         boundary in 0u8..3,
     ) {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::runtime::Runtime::new().unwrap().block_on(crate::pin_case(|| async {
             for bundle in [false, true] {
                 let mut store = InMemoryStore::default();
                 let mut key = RunKey::new();
@@ -723,7 +723,7 @@ proptest! {
                 assert_eq!(lost.used_worker_deployment_versions, Some(Vec::new()));
                 assert_ne!(lost.used_worker_deployment_versions, ready.used_worker_deployment_versions);
             }
-        });
+        }));
     }
 }
 

@@ -15,12 +15,12 @@ use tokeira_kernel::{
 };
 use tokeira_types::RequestContext;
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn block_on<F: std::future::Future>(case: impl FnOnce() -> F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(future)
+        .block_on(crate::pin_case(case))
 }
 
 pub(crate) fn start_request(
@@ -213,8 +213,8 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 14: Successor fallback preserves the chain claim
     #[test]
     fn reservation_survives_restart_and_blocks_competing_pointer_writers(kind in 0u8..4, bytes in 0usize..4096, restart in any::<bool>(), lose_reply in any::<bool>()) {
-        block_on(async {
-            let (store, before, close, start, successor) = fixture(kind, bytes).await;
+        block_on(|| async {
+            let (store, before, close, start, successor) = crate::pin_case(|| fixture(kind, bytes)).await;
             let closed = applied(store.commit_successor_fallback(before.run_key, close.clone(), Box::new(start.clone()), WriteFence::Unfenced).await.unwrap());
             let store = if restart { InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap() } else { store };
             prop_assert!(matches!(store.commit_successor_fallback(before.run_key, close, Box::new(start.clone()), WriteFence::Unfenced).await.unwrap(), CommitResult::Duplicate));
@@ -256,8 +256,8 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 14: Successor fallback preserves the chain claim
     #[test]
     fn refused_fallback_exposes_neither_close_nor_reservation(kind in 0u8..4, malformed_recipe in any::<bool>(), bytes in 0usize..4096) {
-        block_on(async {
-            let (store, before, mut close, mut start, _) = fixture(kind, bytes).await;
+        block_on(|| async {
+            let (store, before, mut close, mut start, _) = crate::pin_case(|| fixture(kind, bytes)).await;
             let original = store.snapshot().await.unwrap();
             if malformed_recipe { start.run_id = RunId::new(); }
             else { close.event_principals.clear(); }

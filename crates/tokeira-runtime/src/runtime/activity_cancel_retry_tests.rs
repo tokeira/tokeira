@@ -28,7 +28,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new(policy: Option<RetryPolicy>, heartbeat: bool) -> Self {
-        let mut fixture = Self::scheduled(policy, heartbeat).await;
+        let mut fixture = Box::pin(Self::scheduled(policy, heartbeat)).await;
         fixture.next_attempt().await;
         fixture
     }
@@ -553,17 +553,17 @@ async fn retry_race(timeout: Option<bool>) {
 
 #[tokio::test(start_paused = true)]
 async fn cancel_requested_during_worker_retry_commit_ends_once() {
-    retry_race(None).await;
+    Box::pin(retry_race(None)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancel_requested_during_start_to_close_retry_commit_ends_once() {
-    retry_race(Some(false)).await;
+    Box::pin(retry_race(Some(false))).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancel_requested_during_heartbeat_retry_commit_ends_once() {
-    retry_race(Some(true)).await;
+    Box::pin(retry_race(Some(true))).await;
 }
 
 #[tokio::test(start_paused = true)]

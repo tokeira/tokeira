@@ -115,7 +115,8 @@ async fn maintenance_refusals_reach_the_host_without_database_details() {
         EmbeddedEngineStartError::VisibilityUpgradeRequired
     ));
     let message = visibility.to_string();
-    assert!(message.contains("visibility-upgrade"));
+    assert!(message.contains("tokeirad storage visibility-upgrade plan"));
+    assert!(message.contains("embedded_maintenance_store(&config)"));
     assert!(message.contains("visibility_maintenance(&store, None)"));
     assert!(message.contains("Some((&plan.digest, true))"));
     assert!(!message.contains(private));
@@ -142,6 +143,14 @@ async fn maintenance_refusals_reach_the_host_without_database_details() {
             EmbeddedEngineStartError::OutboundRecoveryRequired(_)
         ));
         assert!(error.to_string().contains(advice));
+        if !matches!(reason, OutboundPreparationError::LiveLeases) {
+            let message = error.to_string();
+            assert!(message.contains("tokeirad storage outbound-recovery"));
+            assert!(message.contains("embedded_maintenance_store(&config)"));
+            assert!(message.contains("restore_maintenance_snapshot(&bytes)"));
+            assert!(message.contains("plan_outbound_recovery"));
+            assert!(message.contains("apply_outbound_recovery"));
+        }
         assert!(!error.to_string().contains(private));
         assert!(!format!("{error:?}").contains(private));
         assert!(std::error::Error::source(&error).is_none());
@@ -154,6 +163,32 @@ async fn maintenance_refusals_reach_the_host_without_database_details() {
             phase: EmbeddedStartupPhase::Schema
         }
     ));
+}
+
+#[tokio::test]
+async fn maintenance_never_creates_a_missing_managed_cluster() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cluster.json");
+    let config = EmbeddedEngineConfig {
+        storage: EmbeddedStorageConfig::ManagedDsql(ManagedEmbeddedDsqlConfig {
+            intent: ManagedClusterIntent::CreateOrRecover,
+            descriptor_path: path.clone(),
+            region: "eu-west-2".into(),
+            migration_policy: None,
+            limits: EmbeddedDsqlLimits::default(),
+            tags: BTreeMap::new(),
+        }),
+        ..Default::default()
+    };
+    let error = embedded_maintenance_store(&config).await.unwrap_err();
+    assert!(error.to_string().contains("existing cluster descriptor"));
+    assert!(!path.exists());
+    let descriptors = LocalClusterDescriptorStore::new(path);
+    let pending =
+        ClusterDescriptorV1::pending("eu-west-2", FakeTime::new().new_client_token().unwrap());
+    descriptors.compare_and_swap(None, &pending).await.unwrap();
+    let error = embedded_maintenance_store(&config).await.unwrap_err();
+    assert!(error.to_string().contains("ready cluster descriptor"));
 }
 
 #[tokio::test]

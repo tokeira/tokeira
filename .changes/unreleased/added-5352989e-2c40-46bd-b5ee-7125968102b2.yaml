@@ -1,0 +1,5 @@
+kind: added
+body: Embedded hosts can run outbound recovery and the visibility upgrade through the engine API, opening a stopped DSQL store without DynamoDB or restoring a snapshot.
+time: 2026-12-16T18:22:28+00:00
+custom:
+    Slice: 5352989e-2c40-46bd-b5ee-7125968102b2

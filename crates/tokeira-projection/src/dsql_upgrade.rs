@@ -117,6 +117,12 @@ pub struct VisibilityUpgradePlan {
 }
 
 impl VisibilityUpgradePlan {
+    /// Writers may restart only once the final index marker is durable.
+    /// A successful plan alone does not imply completion.
+    pub fn completed(&self) -> bool {
+        self.completed
+    }
+
     fn record(&mut self, entry: Entry, unresolved: bool) {
         // Use the unresolved report's review limit for each case. Every key
         // has already contributed to the digest, including unsampled keys.

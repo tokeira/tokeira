@@ -1,7 +1,9 @@
 # Upgrade visibility attributes
 
-Run `tokeirad storage visibility-upgrade` before starting this release on an
-existing DSQL database. It restores Text values that earlier writers could
+Before starting this release on an existing DSQL database, run
+`tokeirad storage visibility-upgrade` for a fleet or use the
+[embedded calls](#run-the-upgrade-from-an-embedded-host).
+The upgrade restores Text values that earlier writers could
 omit and indexes their words in order. For example, a workflow with
 `Notes = '東京'` can be missing its entire Text index entry even though its
 state still contains the value. The command can recover that value from
@@ -9,7 +11,9 @@ verified state.
 
 Both embedded and listener-backed engines check completion before taking
 ownership. An empty database establishes completion with fixed first-key
-probes. Memory storage needs no command.
+probes. Memory storage needs no visibility upgrade. For outbound recovery
+from a snapshot, use `restore_maintenance_snapshot(&bytes)` as shown in
+[Recover an in-memory snapshot](outbound-recovery-cutover.md#recover-an-in-memory-snapshot).
 
 An embedded host gets `EmbeddedEngineStartError::VisibilityUpgradeRequired`
 when the visibility upgrade is incomplete. If startup reports
@@ -25,18 +29,20 @@ when the visibility upgrade is incomplete. If startup reports
 2. Apply the release's forward schema migrations. Complete any required
    [outbound recovery preparation](outbound-recovery-cutover.md) first. It
    can advance workflow state beyond the published visibility version.
-3. Use an explicit DSQL server configuration and the usual credential provider.
-   The command uses the normal DSQL connection director. It starts no runtime,
-   claims no node and opens no listener.
+3. For a fleet, use an explicit DSQL server configuration and the usual credential
+   provider. Both the command and `tokeira_engine::run_visibility_upgrade` use
+   the fleet's DynamoDB connection ledger. Neither starts a runtime, claims a
+   node or opens a listener.
 
 The supported state formats start at v0.2.0. Raw v0.1.x databases require
 recreation at the v0.2.0 boundary. Preserve the backup before any recreation.
 
 ## Review a plan
 
-Planning is read-only. You can inspect a plan in advance on a database with
-the required schema. Generate a fresh plan after stopping writers and
-finishing all other preparation.
+Planning is read-only. A fleet can inspect a plan in advance on a database
+with the required schema. Generate a fresh plan after stopping writers and
+finishing all other preparation. An embedded host must stop every engine
+before opening the store, even to inspect a plan.
 
 ```sh
 tokeirad storage visibility-upgrade --config file:maintenance.toml plan > visibility-plan.json
@@ -118,15 +124,33 @@ compatible pre-upgrade backup with the corresponding release.
 
 ## Run the upgrade from an embedded host
 
-The same preparation, review and restart rules apply to the Rust API.
-With a schema-checked `DsqlStore` and all writers stopped, call
-`tokeira_engine::visibility_maintenance(&store, None).await?` and review
-the returned plan as JSON. Keep the reviewed `plan.digest` for retries.
-Only after confirming every writer is stopped, call
-`tokeira_engine::visibility_maintenance(&store, Some((&plan.digest, true))).await?`.
-Verify completion in the returned report before starting the engine.
+Stop every engine **before planning** and complete any required outbound
+recovery first. Use the same embedded configuration as startup. Keep all
+writers stopped and run only one maintenance process. The opener uses a local
+connection ledger without DynamoDB. A managed cluster needs its ready
+descriptor. The opener checks the schema without migrating it and reports
+`SchemaMigrationRequired` or `SchemaIncompatible` as at embedded startup.
+It refuses live writer leases with `OutboundPreparationError::LiveLeases`.
+Wait for expiry and retry. The opener never retires DSQL leases or takes
+ownership, so keep other processes from starting during maintenance.
 
-With a configuration locator, `tokeira_engine::run_visibility_upgrade(locator, None)`
-opens and checks the store and prints the plan as JSON. Await the call and
-review the output before awaiting
-`tokeira_engine::run_visibility_upgrade(locator, Some((reviewed_digest, true)))`.
+Call `upgrade(&config, None).await?` to inspect the plan. If incomplete, review
+and save its digest. Only after confirming all writers are stopped, call
+`upgrade(&config, Some(&digest)).await?`. Reuse that digest after interruption.
+Start the engine only when the call returns `true`.
+
+```rust,no_run
+use tokeira_engine::{EmbeddedEngineConfig, embedded_maintenance_store, visibility_maintenance};
+
+async fn upgrade(config: &EmbeddedEngineConfig, reviewed: Option<&str>)
+    -> Result<bool, Box<dyn std::error::Error>>
+{
+    let store = embedded_maintenance_store(config).await?;
+    let result = visibility_maintenance(&store, reviewed.map(|digest| (digest, true))).await;
+    let shutdown = store.shutdown().await;
+    let plan = result?;
+    shutdown?;
+    println!("{plan:#?}");
+    Ok(plan.completed())
+}
+```

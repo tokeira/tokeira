@@ -55,8 +55,9 @@ fn words(s: &str) -> Phrase {
     found
 }
 
-// Only ASCII space separates alternatives. The SQL converter escapes controls
-// first. Its other escapes add only separators, which don't affect positions
+// Only ASCII space separates alternatives. Four control escapes introduce
+// letters into words. NUL stays unescaped and separates words because
+// BOUNDARIES starts at zero. Other escapes add only separators
 // (common/persistence/visibility/store/sql/query_converter.go:25-34,265-277,
 // common/persistence/visibility/store/query/util.go:109-118 and
 // common/persistence/sql/sqlplugin/sqlite/query_converter.go:267-271 @ v1.32.0).

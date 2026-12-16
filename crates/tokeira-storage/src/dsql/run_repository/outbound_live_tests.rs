@@ -10,8 +10,8 @@ use crate::{
     dsql::value_parts,
     memory::projection_accumulator_tests::{applied, fresh_transition},
     outbound_upgrade::{
-        OUTBOUND_UPGRADE, OutboundUpgradeProgress, apply_outbound_recovery, classify,
-        plan_outbound_recovery,
+        OUTBOUND_UPGRADE, OutboundPreparationError, OutboundUpgradeProgress,
+        apply_outbound_recovery, classify, plan_outbound_recovery,
     },
 };
 use tokeira_kernel::{
@@ -718,7 +718,11 @@ async fn outbound_live_interrupted_large_legacy_cutover() -> Result<()> {
         .bind(OUTBOUND_UPGRADE)
         .execute(&fixture.pool)
         .await?;
-    assert!(repo.ensure_outbound_prepared().await.is_err());
+    let error = repo.ensure_outbound_prepared().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(OutboundPreparationError::PlanRequired)
+    ));
     let plan = plan_outbound_recovery(repo, &[]).await?;
     assert_eq!(plan.unresolved_count, 0);
     assert!(plan.legacy >= 1 && plan.pending >= 33);
@@ -770,7 +774,11 @@ async fn outbound_live_interrupted_large_legacy_cutover() -> Result<()> {
             .await?;
         progress = next;
     }
-    assert!(repo.ensure_outbound_prepared().await.is_err());
+    let error = repo.ensure_outbound_prepared().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(OutboundPreparationError::Incomplete)
+    ));
     assert!(
         apply_outbound_recovery(repo, &plan.digest, true, &[])
             .await?

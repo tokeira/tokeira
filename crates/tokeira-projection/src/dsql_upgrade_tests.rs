@@ -62,12 +62,16 @@ fn review_refuses_missing_confirmation_live_writers_changes_and_unresolved_keys(
         digest: "reviewed".into(),
         ..Default::default()
     };
+    assert!(!plan.completed());
+    assert_eq!(serde_json::to_value(&plan).unwrap()["completed"], false);
     assert!(plan.approve("reviewed", true).is_ok());
     assert!(plan.approve("reviewed", false).is_err());
     assert!(plan.approve("changed", true).is_err());
     plan.live_leases = 1;
     assert!(plan.approve("reviewed", true).is_err());
     plan.completed = true;
+    assert!(plan.completed());
+    assert_eq!(serde_json::to_value(&plan).unwrap()["completed"], true);
     assert_eq!(plan.approve("reviewed", true).unwrap(), None);
     plan.completed = false;
     plan.live_leases = 0;

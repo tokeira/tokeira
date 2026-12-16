@@ -64,6 +64,11 @@ First, show the defect with live tests that fail on the current code. Then:
       originals. Tests cover bounded samples, digest coverage and retries after restart.
     - DONE. `maintenance_refusals_reach_the_host_without_database_details` checks
       the embedded visibility and outbound recovery instructions and redaction.
+    - DONE. The operations examples compile against the public engine API.
+      `interrupted_snapshot_reports_outbound_recovery_before_runtime_start`
+      checks the startup refusal, blocked apply with an owned lease, recovery
+      on a private copy and restart. `maintenance_checks_schema_before_leases_and_refuses_live_writers`
+      checks the order and types of the maintenance refusals.
     - _Requirements: 2.6, 2.7_
 
 - [x] 7. Write property tests for Properties 1 to 5

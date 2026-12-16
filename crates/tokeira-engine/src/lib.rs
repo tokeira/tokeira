@@ -93,7 +93,9 @@ mod single_node_claim_live_tests;
 #[cfg(test)]
 mod start_admission_tests;
 mod storage_maintenance;
-pub use storage_maintenance::{run_visibility_upgrade, visibility_maintenance};
+pub use storage_maintenance::{
+    embedded_maintenance_store, run_visibility_upgrade, visibility_maintenance,
+};
 
 pub use listener::{EngineListenError, EngineListener, EngineListenerShutdownError};
 pub use node_transport::NodeTransport;
@@ -113,7 +115,15 @@ pub use tokeira_config::{
     DsqlMigrationPolicy, EmbeddedEngineConfig, EmbeddedStorageConfig, SnapshotPolicyConfig,
     StartAdmission, TokeiraConfig,
 };
-pub use tokeira_storage::dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory};
+// A host can inspect the refusal and prepare either a stopped DSQL store
+// or a snapshot without taking a separate storage dependency.
+pub use tokeira_storage::{
+    InMemoryStore,
+    dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory},
+    outbound_upgrade::{
+        OutboundPreparationError, OutboundRepair, apply_outbound_recovery, plan_outbound_recovery,
+    },
+};
 
 use tokeira_edge::{
     Authenticator, CacheBackedRouter, CallbackResponse, CallbackStart, EdgeInterceptors,
@@ -304,18 +314,18 @@ use tokeira_runtime::{
     system_callback_post_url,
 };
 use tokeira_storage::{
-    ConnectionDirector, DbClass, InMemoryStore, InMemoryWorkerComputeRepository, LeaseOutcome,
-    LeaseRepository, ProjectionLog, RunRepository, TaskQueueConfigRepository,
-    WorkerComputeRepository, WorkerDeploymentRepository, WorkerTaskProvenanceStore,
+    ConnectionDirector, DbClass, InMemoryWorkerComputeRepository, LeaseOutcome, LeaseRepository,
+    ProjectionLog, RunRepository, TaskQueueConfigRepository, WorkerComputeRepository,
+    WorkerDeploymentRepository, WorkerTaskProvenanceStore,
     dsql::{
         ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome, ControlLeaseAcquireRequest,
         ControlLeaseClusterIdentity, ControlLeaseError, DsqlAuthConfig, DsqlConnectionDirector,
         DsqlCoordinationConfig, DsqlPoolConfig, DsqlStore, EXPIRED_TAKEOVER_QUIESCENCE,
         EmbeddedDsqlPoolConfig, MigrationRunner, OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION,
         OwnershipAdmissionGate, SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
-        SchemaCompatibilityError, SchemaDecision, SchemaMigrationPolicy, WarmupDeadline,
+        SchemaCompatibilityContract, SchemaCompatibilityError, SchemaDecision,
+        SchemaMigrationPolicy, WarmupDeadline,
     },
-    outbound_upgrade::OutboundPreparationError,
 };
 use tokeira_types::{
     ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, SearchAttrValue,
@@ -798,14 +808,25 @@ impl std::fmt::Display for EmbeddedEngineStartError {
                 )
             }
             Self::VisibilityUpgradeRequired => formatter.write_str(
-                "visibility-upgrade required. Stop all writers, review the plan from \
-                 tokeira_engine::visibility_maintenance(&store, None) and call \
-                 visibility_maintenance(&store, Some((&plan.digest, true))) before startup. \
+                "Visibility upgrade required. Stop all writers. In tokeira_engine, open \
+                 embedded_maintenance_store(&config), review visibility_maintenance(&store, None) \
+                 and call visibility_maintenance(&store, Some((&plan.digest, true))). \
+                 For a fleet use tokeirad storage visibility-upgrade plan and apply. \
                  See docs/operations/visibility-upgrade.md",
             ),
+            Self::OutboundRecoveryRequired(reason @ OutboundPreparationError::LiveLeases) => {
+                write!(
+                    formatter,
+                    "{reason}. See docs/operations/outbound-recovery-cutover.md"
+                )
+            }
             Self::OutboundRecoveryRequired(reason) => write!(
                 formatter,
-                "{reason}. See docs/operations/outbound-recovery-cutover.md"
+                "{reason}. For embedded maintenance with all writers stopped, use \
+                 tokeira_engine::embedded_maintenance_store(&config) and its run_repository() \
+                 or restore_maintenance_snapshot(&bytes) for an in-memory snapshot. \
+                 Use plan_outbound_recovery for review and \
+                 apply_outbound_recovery with the reviewed digest. See docs/operations/outbound-recovery-cutover.md"
             ),
             Self::OwnerQuiescenceExceedsDeadline { remaining } => write!(
                 formatter,
@@ -2175,18 +2196,14 @@ async fn restore_snapshot_store(config: &TokeiraConfig) -> Result<(InMemoryStore
     };
     match fs::read(&snapshot.location).await {
         Ok(bytes) => {
-            let store = InMemoryStore::from_snapshot(&bytes).with_context(|| {
-                format!(
-                    "failed to restore engine snapshot from {}",
-                    snapshot.location.display()
-                )
-            })?;
-            retire_snapshot_leases(&store).await.with_context(|| {
-                format!(
-                    "failed to retire prior embedded-engine leases from {}",
-                    snapshot.location.display()
-                )
-            })?;
+            let store = restore_maintenance_snapshot(&bytes)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to restore engine snapshot from {}",
+                        snapshot.location.display()
+                    )
+                })?;
             info!(
                 snapshot_path = %snapshot.location.display(),
                 "restored engine snapshot"
@@ -2203,6 +2220,19 @@ async fn restore_snapshot_store(config: &TokeiraConfig) -> Result<(InMemoryStore
             )
         }),
     }
+}
+
+/// Restore a private copy for outbound recovery with the same lease checks as startup.
+/// Stop every process that writes the snapshot first. This takes no file lock and
+/// leaves the original bytes untouched. Replace the file only after apply completes.
+///
+/// Snapshots preserve owners but omit expiry times, so an owned lease would
+/// block recovery forever. Only this fresh copy can safely retire those leases.
+/// DSQL maintenance must refuse live leases because another engine may own them.
+pub async fn restore_maintenance_snapshot(bytes: &[u8]) -> Result<InMemoryStore> {
+    let store = InMemoryStore::from_snapshot(bytes)?;
+    retire_snapshot_leases(&store).await?;
+    Ok(store)
 }
 
 async fn retire_snapshot_leases(store: &InMemoryStore) -> Result<()> {
@@ -3277,20 +3307,7 @@ fn refuse_distributed_migration_policy(config: &TokeiraConfig) -> Result<()> {
 /// every other read.
 async fn check_distributed_schema(dsql_store: &DsqlStore) -> Result<()> {
     let contract = MigrationRunner::compatibility_contract();
-    let decision = {
-        let mut permit = dsql_store
-            .connection_director()
-            .acquire(DbClass::Control)
-            .await?;
-        MigrationRunner::embedded()
-            .assess_connection(
-                permit.connection()?,
-                &contract,
-                SchemaMigrationPolicy::ValidateOnly,
-            )
-            .await
-            .context("failed to read the DSQL schema's migration ledger")?
-    };
+    let decision = assess_read_only_schema(dsql_store, &contract).await?;
     let current = distributed_schema_admission(decision)?;
     info!(
         schema_version = current,
@@ -3299,6 +3316,26 @@ async fn check_distributed_schema(dsql_store: &DsqlStore) -> Result<()> {
         "DSQL schema check passed"
     );
     Ok(())
+}
+
+// Both openers need the same read-only evidence. Each interprets it for
+// its caller so a host never receives a daemon's migration instructions.
+async fn assess_read_only_schema(
+    store: &DsqlStore,
+    contract: &SchemaCompatibilityContract,
+) -> Result<SchemaDecision> {
+    let mut permit = store
+        .connection_director()
+        .acquire(DbClass::Control)
+        .await?;
+    MigrationRunner::embedded()
+        .assess_connection(
+            permit.connection()?,
+            contract,
+            SchemaMigrationPolicy::ValidateOnly,
+        )
+        .await
+        .context("failed to read the DSQL schema's migration ledger")
 }
 
 /// Admit a listener-backed distributed node only to a schema that a

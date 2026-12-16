@@ -7,20 +7,134 @@ use async_trait::async_trait;
 use std::{
     path::Path,
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 use tokeira_chasm::{Component, ExecutionKey, VisibilitySnapshot, archetype_id_for_fqn};
 use tokeira_chasm_activity::{ActivityExecution, rebuild_visibility_snapshot};
-use tokeira_config::{ConfigStorageKind, OutboundRecoveryCommand, StorageCommand, TokeiraConfig};
+use tokeira_config::{
+    ConfigStorageKind, EmbeddedEngineConfig, EmbeddedStorageConfig, OutboundRecoveryCommand,
+    StorageCommand, TokeiraConfig,
+};
+use tokeira_managed_dsql::{
+    CanonicalClusterIdentity, ClusterDescriptorState, ClusterDescriptorStore,
+    LocalClusterDescriptorStore,
+};
 use tokeira_projection::{
     ActivityTextSource, ApplyOutcome, DsqlVisibilityStore, ProjectionSink, VisibilityUpgradePlan,
 };
 use tokeira_runtime::chasm::{ProjectionVisibilitySink, VisibilitySink};
 use tokeira_storage::{
     ChasmNodeRepository, ProjectionRecord,
-    dsql::{DsqlChasmNodeRepository, DsqlStore},
-    outbound_upgrade::{OutboundRepair, apply_outbound_recovery, plan_outbound_recovery},
+    dsql::{
+        DsqlChasmNodeRepository, DsqlStore, EmbeddedDsqlPoolConfig, MigrationRunner,
+        SchemaDecision, WarmupDeadline,
+    },
+    outbound_upgrade::{
+        OutboundPreparationError, OutboundRepair, apply_outbound_recovery, plan_outbound_recovery,
+    },
 };
 use tokeira_types::{NamespaceId, RunKey};
+
+// Compile the actual operator examples so a host can follow them using only
+// engine exports. The database calls are never run by the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/operations/visibility-upgrade.md")]
+#[doc = include_str!("../../../docs/operations/outbound-recovery-cutover.md")]
+struct MaintenanceExamples;
+
+/// Open the stopped embedded engine's DSQL store for maintenance without
+/// DynamoDB. Checks the schema without migrating it or claiming ownership.
+///
+/// Stop every writer first and run only one maintenance process. Its connection
+/// ledger is local, so it cannot coordinate with another process. Use the same
+/// config as startup, including the ready descriptor for a managed cluster.
+///
+/// Schema refusals downcast to [`crate::EmbeddedEngineStartError`] as at startup.
+/// A live writer lease refuses even a plan with [`OutboundPreparationError::LiveLeases`].
+/// Wait for leases to expire before retrying. The check takes no lock, so keep
+/// writers stopped until maintenance finishes.
+/// Call `store.shutdown().await` even if planning or applying fails.
+pub async fn embedded_maintenance_store(config: &EmbeddedEngineConfig) -> Result<DsqlStore> {
+    config.validate()?;
+    let mut server = config.server.clone();
+    let dsql = &mut server.infrastructure.dsql;
+    match &config.storage {
+        EmbeddedStorageConfig::InMemory => {
+            anyhow::bail!("maintenance requires embedded DSQL storage")
+        }
+        EmbeddedStorageConfig::ExistingDsql(existing) => {
+            CanonicalClusterIdentity::new(
+                &existing.region,
+                &existing.cluster_id,
+                &existing.cluster_arn,
+            )?;
+            // The configured endpoint may be a private network locator.
+            dsql.endpoint = Some(existing.endpoint.clone());
+            dsql.region = Some(existing.region.clone());
+        }
+        EmbeddedStorageConfig::ManagedDsql(managed) => {
+            // Maintenance must never create a replacement for a missing or
+            // unfinished cluster, even when the operator only asks for a plan.
+            let descriptor = LocalClusterDescriptorStore::new(&managed.descriptor_path)
+                .load()
+                .await?
+                .context("maintenance requires the existing cluster descriptor")?
+                .into_v1();
+            ensure!(
+                descriptor.region == managed.region,
+                "maintenance cluster region mismatch"
+            );
+            let ClusterDescriptorState::Ready { endpoint, .. } = descriptor.state else {
+                anyhow::bail!("maintenance requires a ready cluster descriptor");
+            };
+            dsql.endpoint = Some(endpoint);
+            dsql.region = Some(descriptor.region);
+        }
+    }
+    let pool = EmbeddedDsqlPoolConfig {
+        shard_count: server.infrastructure.placement.shard_count,
+        projection_partition_count: server.infrastructure.placement.partition_count,
+        ..EmbeddedDsqlPoolConfig::default()
+    };
+    // The embedded startup budget already bounds connection warmup, including
+    // waking an idle cluster. A reviewed copy can run longer than that budget.
+    let deadline = Instant::now() + Duration::from_millis(config.startup_timeout_ms);
+    let store = DsqlStore::connect_embedded(
+        super::dsql_auth_config(&server)?,
+        pool,
+        WarmupDeadline::new(deadline),
+    )
+    .await?;
+    let contract = MigrationRunner::compatibility_contract();
+    if let Err(refusal) = admit_embedded_maintenance(
+        super::assess_read_only_schema(&store, &contract),
+        store.run_repository().live_writer_leases(),
+    )
+    .await
+    {
+        // Hosts need the typed refusal to decide whether to migrate or wait.
+        if let Err(error) = store.shutdown().await {
+            tracing::warn!(cause = %super::redact_message(&error.to_string()),
+                "failed to shut down the embedded store after maintenance refusal");
+        }
+        return Err(refusal);
+    }
+    Ok(store)
+}
+
+async fn admit_embedded_maintenance(
+    schema: impl Future<Output = Result<SchemaDecision>>,
+    live_leases: impl Future<Output = Result<u64>>,
+) -> Result<()> {
+    // Older schemas can lack the lease tables. Reading them before admission
+    // would hide the actionable migration refusal behind a database error.
+    super::embedded_schema_outcome(&schema.await?)?;
+    ensure!(
+        live_leases.await? == 0,
+        OutboundPreparationError::LiveLeases
+    );
+    Ok(())
+}
 
 async fn read_repairs(path: Option<&Path>) -> Result<Vec<OutboundRepair>> {
     let Some(path) = path else {
@@ -92,8 +206,8 @@ pub(super) async fn run(command: StorageCommand) -> Result<()> {
     shutdown.context("storage maintenance finished but connection shutdown failed")
 }
 
-/// Review or apply visibility maintenance with the same director and schema
-/// admission as outbound recovery. No engine or ownership claim is started.
+/// Review or apply visibility maintenance using the fleet's DynamoDB ledger.
+/// Embedded hosts use [`embedded_maintenance_store`] and [`visibility_maintenance`].
 #[allow(clippy::print_stdout)] // The JSON is the command's review artifact.
 pub async fn run_visibility_upgrade(locator: &str, approval: Option<(String, bool)>) -> Result<()> {
     let (config, _) = TokeiraConfig::resolve(Some(locator))?;
@@ -269,6 +383,44 @@ mod tests {
     use tokeira_chasm_activity::ActivityState;
     use tokeira_proto::conversions::common::search_attributes_from_domain;
     use tokeira_types::{SearchAttrValue, SearchAttributes};
+
+    #[tokio::test]
+    async fn maintenance_checks_schema_before_leases_and_refuses_live_writers() {
+        let behind = SchemaDecision::MigrationRequired {
+            current: 3,
+            target: 9,
+        };
+        let refusal = admit_embedded_maintenance(async { Ok(behind) }, async {
+            panic!("queried leases on an unprepared schema")
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            refusal.downcast_ref::<crate::EmbeddedEngineStartError>(),
+            Some(crate::EmbeddedEngineStartError::SchemaMigrationRequired {
+                current_version: 3,
+                target_version: 9
+            })
+        ));
+
+        let compatible = || async {
+            Ok(SchemaDecision::Compatible {
+                current: 9,
+                legacy_backfill: false,
+            })
+        };
+        let refusal = admit_embedded_maintenance(compatible(), async { Ok(1) })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refusal.downcast_ref::<OutboundPreparationError>(),
+            Some(OutboundPreparationError::LiveLeases)
+        ));
+        assert!(refusal.to_string().contains("Stop every engine"));
+        admit_embedded_maintenance(compatible(), async { Ok(0) })
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn activity_recovery_checks_identity_and_never_defaults_corruption_to_absence() {

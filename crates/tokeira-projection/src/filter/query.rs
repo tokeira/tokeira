@@ -990,6 +990,11 @@ fn validate_value_type(alias: &str, attr_type: SearchAttrType, value: GoValue) -
                 ))
             }),
         (SearchAttrType::Text, GoValue::Str(text)) => {
+            // MySQL can run a nonblank literal containing NUL even though
+            // SQLite and PostgreSQL cannot. Keep it as a word separator per
+            // .kiro/specs/v132-visibility-query-converter/design.md
+            // (common/persistence/visibility/store/query/converter.go:702-712
+            // and common/persistence/sql/sqlplugin/mysql/query_converter.go:113-142 @ v1.32.0).
             if text.trim().is_empty() {
                 return refuse(format!(
                     "invalid expression: no tokens found filtering on Text type search attribute {alias}"

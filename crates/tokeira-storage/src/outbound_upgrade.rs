@@ -28,17 +28,17 @@ pub const INSPECTION_LIMIT: usize = 100;
 pub enum OutboundPreparationError {
     /// A reviewed apply has a durable continuation but has not finished.
     #[error(
-        "outbound recovery preparation is incomplete. Keep writers stopped and resume tokeirad storage outbound-recovery apply with the reviewed digest before startup"
+        "outbound recovery preparation is incomplete. Keep writers stopped and resume with the reviewed digest. For a fleet use tokeirad storage outbound-recovery apply"
     )]
     Incomplete,
     /// A nonempty database needs a reviewed plan before any writer can start.
     #[error(
-        "outbound recovery preparation required. Stop all writers, review tokeirad storage outbound-recovery plan and run apply before startup"
+        "outbound recovery preparation required. Stop all writers. For a fleet review tokeirad storage outbound-recovery plan and run apply before startup"
     )]
     PlanRequired,
-    /// Automatic preparation of an empty database requires exclusive access.
+    /// Both automatic preparation and embedded maintenance require stopped writers.
     #[error(
-        "live leases prevent outbound recovery preparation on an empty database. Stop all writers and wait for lease expiry before retrying startup"
+        "live writer leases prevent maintenance. Stop every engine and wait for lease expiry before retrying"
     )]
     LiveLeases,
 }

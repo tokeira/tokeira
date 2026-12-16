@@ -289,7 +289,8 @@ has a required property-based test task. Corpus checkpoints run the named suites
   - [x] 3.3 Check Text and KeywordList matching in both stores.
     - DONE. `text_comparison_matches_any_phrase_and_negates_the_entire_match`
       checks both SQL polarities. `text_literal_probes_match_in_memory_and_in_framed_patterns`
-      covers control characters, quotes and wordless literals. The live List and
+      covers NUL in a stored value and a query, other control characters,
+      quotes and wordless literals. The live List and
       Count cases include a late match in 70,000 alternatives.
     - DONE. `text_treats_raw_and_escaped_nul_as_word_separators` checks both
       operators, a wordless literal and a literal backslash. List and Count

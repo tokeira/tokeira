@@ -30,7 +30,7 @@ use tokeira_config::{
     DsqlMigrationPolicy, EmbeddedDsqlLimits, EmbeddedEngineConfig, EmbeddedStorageConfig,
     ExistingEmbeddedDsqlConfig,
 };
-use tokeira_engine::{Engine, TokeiraConfig};
+use tokeira_engine::{EmbeddedEngineStartError, Engine, TokeiraConfig};
 use tokeira_projection::{
     ComponentQuery, ComponentVisibility, DsqlVisibilityStore, SearchAttrType, VisibilityStore,
 };
@@ -151,7 +151,7 @@ async fn the_embedded_engine_requires_a_reviewed_visibility_upgrade() -> Result<
         .err()
         .context("unprepared store started")?;
     ensure!(
-        format!("{error:#}").contains("visibility-upgrade"),
+        matches!(error, EmbeddedEngineStartError::VisibilityUpgradeRequired),
         "{error:#}"
     );
     let mut fixtures = Fixtures::new(&pool, &store, visibility.clone()).await?;

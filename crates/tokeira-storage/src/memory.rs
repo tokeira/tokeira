@@ -2019,10 +2019,15 @@ impl RunRepository for InMemoryStore {
         }
     }
     async fn ensure_outbound_prepared(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.record_outbound_ready(&*self.inner.lock().await),
-            "outbound recovery is unprepared; run tokeirad storage outbound-recovery plan/apply with every writer stopped"
-        );
+        let store = self.inner.lock().await;
+        // Diagnose the same revision that failed readiness. Even after the
+        // last legacy run is prepared, an unfinished marker needs a resume.
+        if !self.record_outbound_ready(&store) {
+            if store.outbound_upgrade.as_ref().is_some_and(|p| !p.complete) {
+                anyhow::bail!(crate::outbound_upgrade::OutboundPreparationError::Incomplete);
+            }
+            anyhow::bail!(crate::outbound_upgrade::OutboundPreparationError::PlanRequired);
+        }
         Ok(())
     }
     async fn outbound_upgrade_status(

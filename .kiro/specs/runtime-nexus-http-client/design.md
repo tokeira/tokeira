@@ -64,6 +64,13 @@ piece. The first missing index ends the value, so the work is bounded by the hea
 Quoted and percent-decoded values remain bytes (`src/mime/mediatype.go:175-259,279-378`
 in Go 1.26.8). For example, `message-type*=utf-8''a%FF` gives the two bytes `61 ff`.
 
+The media type and extended charset must be ASCII after lowercasing. The only non-ASCII
+characters Go maps to ASCII are `İ` and `K`. The reader maps them to `i` and `k` respectively.
+For example, `applİcation/json` selects JSON. A separate combining dot remains invalid.
+Parameter names pass the ASCII token check first (Go 1.26.8
+`src/mime/mediatype.go:142-146,239-269,321-328`, `src/strings/strings.go:727-763`,
+`src/unicode/letter.go:279-286` and `src/unicode/tables.go:8635,8870`).
+
 A sender validates the HTTP fields before dispatch, including a local worker start and an
 in-process completion. A rejected field names the POST URL with the password masked and
 the field name. For example, `type` with a control byte gives
@@ -72,6 +79,20 @@ the field name. For example, `type` with a control byte gives
 `chasm/lib/nexusoperation/fx.go:155-173 @ v1.32.0`, Go 1.26.8 `src/net/http/transport.go:573-585,607-610`,
 `src/net/http/client.go:622-638,730-739` and `src/net/url/url.go:40`).
 Cancel has no payload (`common/nexus/nexusrpc/handle.go:26-36 @ v1.32.0`).
+
+The client builds the diagnostic from the supplied address on failure. The HTTP library's
+parsed URL loses the original host case, default port and empty path. Start and cancel
+join escaped path segments. Start sets the callback query parameter when present.
+For example, `https://Host:443` with service `a/b` and operation `op` gives
+`https://Host:443/a%2Fb/op`. A password is replaced with `***` by HTTP's `stripPassword`
+(`common/nexus/nexusrpc/client.go:258-265` and `common/nexus/nexusrpc/handle.go:25-26 @ v1.32.0`,
+Go 1.26.8 `src/net/http/client.go:622-638,1047-1053` and
+`src/net/url/url.go:816-863,995-1019,1233-1251`).
+
+The embedded client uses its private address only to select in-process dispatch. Errors
+name the configured local frontend and `/nexus/callback`, just as a system callback
+names the frontend selected for delivery (`components/callbacks/request.go:79-86,100-102`,
+`common/nexus/routes.go:35` and `common/rpc/rpc.go:398-423,441-451 @ v1.32.0`).
 
 ## Data Models
 
@@ -133,15 +154,22 @@ operation-token header.
   resolves the caller's operation (`components/callbacks/nexus_invocation.go:71-86,105-111`,
   `components/callbacks/statemachine.go:216-234` and
   `service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0`).
-- **Decision on callback error bodies.** Tokeira bounds a peer's callback diagnostic by the
-  same 2 MiB as a Nexus response. A failed delivery can supply arbitrary bytes that must be
-  buffered to decode a Nexus failure. An unbounded read would let one peer exhaust memory.
-  For example, the first chunk exceeding that budget stops the read and gives a retryable
-  `http: response body too large`. The external callback path in v1.32.0 reads the full
-  error body (`components/callbacks/request.go:100-106`, `common/nexus/nexusrpc/completion.go:81-86`
-  and `common/nexus/nexusrpc/client.go:404-411 @ v1.32.0`). The bound comes from the operation
-  client (`components/nexusoperations/response_size_limiter.go:44-53` and
-  `common/rpc/grpc.go:37 @ v1.32.0`).
+- **Decision on callback error bodies.** Tokeira limits a callback error body to the same
+  2 MiB as an operation response. Buffering arbitrary peer input to decode a failure could
+  exhaust memory. Temporal reads the full body (`components/callbacks/request.go:100-106`,
+  `common/nexus/nexusrpc/completion.go:81-86` and `common/nexus/nexusrpc/client.go:404-411 @ v1.32.0`).
+  The bound comes from `components/nexusoperations/response_size_limiter.go:44-53` and
+  `common/rpc/grpc.go:37 @ v1.32.0`.
+  At the limit a complete typed handler error supplies its message and retry behavior.
+  Above the limit the reader discards the entire body, even a prefix that looks complete.
+  The ordinary missing-body rules apply. A mapped status gives `handler error (<TYPE>)`
+  without a body message. HTTP 400 gives `handler error (BAD_REQUEST)` and ends delivery
+  unless `Nexus-Request-Retryable` is true. An unmapped status gives the unexpected status
+  alone, for example `unexpected response status: "502 Bad Gateway"`, and retries regardless
+  of the header. A read error still retries (`common/nexus/nexusrpc/client.go:58-74,98-134,425-462`,
+  `common/nexus/nexusrpc/failure_converter.go:134-156` and
+  `components/callbacks/nexus_invocation.go:105-111 @ v1.32.0`, Nexus SDK Go v0.6.0
+  `nexus/errors.go:255-291`).
 - The HTTP request honours the dispatch timeout (operation/schedule timeout) so a hung handler does not
   hold the dispatch task.
 - A single start attempt per dispatch; retry/backoff is out of scope (Req 5.3).

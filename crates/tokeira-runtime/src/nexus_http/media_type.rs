@@ -6,13 +6,27 @@ use std::collections::BTreeMap;
 
 type Parameters = BTreeMap<String, Vec<u8>>;
 
+// Both callers require ASCII after folding. These are the only non-ASCII
+// runes Go maps into ASCII. Full Unicode lowercasing adds a combining dot
+// to U+0130 (Go 1.26.8 src/strings/strings.go:727-763, src/unicode/letter.go:279-286,
+// src/unicode/tables.go:8635,8870 and src/mime/mediatype.go:142-146,239-258).
+fn lowercase_mime_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| match ch {
+            'İ' => 'i',
+            'K' => 'k',
+            _ => ch.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
 /// Parse a bounded Content-Type as Go 1.26.8 does (src/mime/mediatype.go:98-235).
 /// Names are lower-case. Invalid syntax and conflicting repetitions reject
 /// the whole field, while an undecodable extended value can be absent.
 pub fn parse_media_type(value: impl AsRef<[u8]>) -> Option<(String, Parameters)> {
     let value = value.as_ref();
     let base = value.split(|&b| b == b';').next()?;
-    let media_type = std::str::from_utf8(base).ok()?.trim().to_lowercase();
+    let media_type = lowercase_mime_name(std::str::from_utf8(base).ok()?.trim());
     let (_, rest) = token(media_type.as_bytes())?;
     if !rest.is_empty() {
         let (_, rest) = token(rest.strip_prefix(b"/")?)?;
@@ -80,7 +94,7 @@ fn extended_value(parts: &BTreeMap<&str, &[u8]>) -> Option<Vec<u8>> {
             let decoded = if index == 0 {
                 decode_initial(value)
             } else {
-                unescape(value)
+                super::decode_percent_bytes(value)
             };
             if let Some(piece) = decoded {
                 bytes.extend(piece);
@@ -99,23 +113,12 @@ fn decode_initial(value: &[u8]) -> Option<Vec<u8>> {
     // language. Go accepts either charset without transcoding the bytes
     // (src/mime/mediatype.go:239-259 in Go 1.26.8).
     let mut fields = value.splitn(3, |&byte| byte == b'\'');
-    let charset = fields.next()?;
-    if !charset.eq_ignore_ascii_case(b"utf-8") && !charset.eq_ignore_ascii_case(b"us-ascii") {
+    let charset = lowercase_mime_name(std::str::from_utf8(fields.next()?).ok()?);
+    if !matches!(charset.as_str(), "utf-8" | "us-ascii") {
         return None;
     }
     fields.next()?;
-    unescape(fields.next()?)
-}
-
-fn unescape(bytes: &[u8]) -> Option<Vec<u8>> {
-    // percent_decode leaves a malformed escape in place. Go rejects the
-    // entire piece (src/mime/mediatype.go:345-377 in Go 1.26.8).
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte == b'%' && !bytes.get(i + 1..i + 3)?.iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-    }
-    Some(percent_encoding::percent_decode(bytes).collect())
+    super::decode_percent_bytes(fields.next()?)
 }
 
 fn skip_space(mut bytes: &[u8]) -> &[u8] {

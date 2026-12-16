@@ -1,0 +1,5 @@
+kind: fixed
+body: Synchronous Nexus results keep their original body and binary metadata on HTTP/1.1 and HTTP/2, even when the listener has to omit an invalid header.
+time: 2026-12-16T12:10:02+00:00
+custom:
+    Slice: c486e5c2-b291-40c6-bf14-dccc756b6fa5

@@ -64,6 +64,11 @@ wire the real client into tokeirad in place of `NoopNexusHttpClient`. Ground-tru
     messages and retry classification for start, cancel and completion.
   - _Requirements: 1.2, 2.1, 3.1, 6.1-6.3_
 
+- [x] 8. Match MIME case conversion, POST diagnostics and callback error classification
+  - DONE. Tests cover Unicode lowercase mappings, escaped POST routes, masked passwords,
+    local delivery and the callback body limit with retry overrides.
+  - _Requirements: 6.3-6.5_
+
 ## Task Dependency Graph
 
 ```json
@@ -73,7 +78,8 @@ wire the real client into tokeirad in place of `NoopNexusHttpClient`. Ground-tru
     { "wave": 2, "tasks": ["2", "3"] },
     { "wave": 3, "tasks": ["4", "5"] },
     { "wave": 4, "tasks": ["6"] },
-    { "wave": 5, "tasks": ["7"] }
+    { "wave": 5, "tasks": ["7"] },
+    { "wave": 6, "tasks": ["8"] }
   ]
 }
 ```

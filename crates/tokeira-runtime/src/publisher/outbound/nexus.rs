@@ -530,30 +530,23 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         let Some(id) = self.nexus_registry.endpoint_id(&pending.endpoint) else {
             return error;
         };
-        let Ok(mut url) = url::Url::parse(&self.nexus_completion_config.system_callback_url) else {
-            return error;
-        };
-        {
-            let Ok(mut path) = url.path_segments_mut() else {
-                return error;
-            };
-            path.pop_if_empty().extend([
-                "nexus",
-                "endpoints",
-                &id,
-                "services",
-                &pending.service,
-                &pending.operation,
-            ]);
-            if cancel {
-                path.push("cancel");
-            }
+        let mut segments = vec![
+            "nexus",
+            "endpoints",
+            &id,
+            "services",
+            &pending.service,
+            &pending.operation,
+        ];
+        if cancel {
+            segments.push("cancel");
         }
-        if !cancel {
-            url.query_pairs_mut()
-                .append_pair("callback", crate::SYSTEM_CALLBACK_URL);
-        }
-        post_error(url, error)
+        post_error(
+            &self.nexus_completion_config.system_callback_url,
+            &segments,
+            (!cancel).then_some(crate::SYSTEM_CALLBACK_URL),
+            error,
+        )
     }
 
     async fn invoke_nexus_start(
@@ -1177,9 +1170,10 @@ mod tests {
     #[test]
     fn start_hides_only_the_deadline_and_cancel_keeps_the_post_error() {
         let op = pending();
-        let url = url::Url::parse("https://h/svc/op/cancel").unwrap();
         let error: anyhow::Error = post_error(
-            url,
+            "https://h/svc/op/cancel",
+            &[],
+            None,
             NexusTransportError::Deadline("context deadline exceeded".into()),
         )
         .into();
@@ -1196,7 +1190,9 @@ mod tests {
             (error, "request timed out"),
             (
                 post_error(
-                    url::Url::parse("https://h/svc/op").unwrap(),
+                    "https://h/svc/op",
+                    &[],
+                    None,
                     NexusTransportError::Request("dial tcp: lookup h: no such host".into()),
                 )
                 .into(),
@@ -1986,12 +1982,12 @@ mod tests {
             external_payloads: vec![],
         }]);
         let client = HttpNexusClient::new();
-        let base = "https://user:secret@example.test";
+        let base = "https://user:secret@EXample.test:443";
         assert_start_backoff(
             client
                 .start_operation(base, "id", "svc", "op", &input, None, &[])
                 .await,
-            r#"Post "https://user:***@example.test/svc/op": net/http: invalid header field value for "Content-Language""#,
+            r#"Post "https://user:***@EXample.test:443/svc/op": net/http: invalid header field value for "Content-Language""#,
         );
 
         let options = NexusRequestOptions {
@@ -2009,11 +2005,11 @@ mod tests {
             panic!("expected a retryable cancel attempt")
         };
         assert_eq!(payload_to_failure(&failure), call_error_failure(
-            r#"Post "https://user:***@example.test/svc/op/cancel": net/http: invalid header field value for "X-Invalid""#.into(), false));
+            r#"Post "https://user:***@EXample.test:443/svc/op/cancel": net/http: invalid header field value for "X-Invalid""#.into(), false));
 
         let result = HttpNexusCompletionClient::new()
             .complete_operation(
-                "https://user:secret@example.test/callback",
+                "https://user:secret@EXample.test:443",
                 "token",
                 "operation",
                 NexusCompletion::Succeeded(input),
@@ -2027,7 +2023,7 @@ mod tests {
         let failure = payload_to_failure(&attempt_failure_payload(&detail, false));
         assert_eq!(
             failure.message,
-            r#"Post "https://user:***@example.test/callback": net/http: invalid header field value for "Content-Language""#
+            r#"Post "https://user:***@EXample.test:443": net/http: invalid header field value for "Content-Language""#
         );
         assert_eq!(
             failure.failure_info,

@@ -130,7 +130,7 @@ builds and does not weaken the configured JWT/AWS-IAM path.
 
 | Worker/edge outcome | HTTP status and body | Required headers |
 |---|---|---|
-| Start sync success | `200`; worker payload bytes + `Content-*` metadata | Encoded `Nexus-Link` values when supplied |
+| Start sync success | `200` with the serialized result | `Content-Length` from the body, valid `Content-*` metadata and any encoded `Nexus-Link` values |
 | Start async success | `201`; JSON `{token, state:"running"}` | `Content-Type: application/json`; encoded links |
 | Start operation failed/canceled | `424`; JSON Nexus failure | `Nexus-Operation-State`; `Content-Type: application/json`; worker failure source |
 | Cancel success | `202`; empty body | None beyond common headers |
@@ -209,6 +209,11 @@ that operation handlers receive the same inputs they would under Temporal v1.31.
      type `a;b` as `message-type="a;b"`. An unclosed quote keeps the unreadable content type
      in `type` metadata (`src/mime/mediatype.go:142-343` in Go 1.26.8 and
      `common/nexus/payload_serializer.go:52-79 @ v1.32.0`).
+   - WHEN reading the media type or extended charset, THE Nexus_HTTP_Handler SHALL use
+     Go's single-character lowercase mapping. For example,
+     `applİcation/json; format=protobuf; message-type*="us-ascİİ''pkg.Msg"` selects
+     `json/protobuf` with message type `pkg.Msg` (`common/nexus/payload_serializer.go:52-72 @ v1.32.0`,
+     Go 1.26.8 `src/mime/mediatype.go:142-146,239-258` and `src/unicode/tables.go:8635`).
    - IF an `application/x-temporal-payload` body cannot be decoded, THEN THE Nexus_HTTP_Handler
      SHALL return HTTP `400` with `BAD_REQUEST` and `invalid input` before dispatch. For a
      succeeded completion it SHALL return `invalid result content` with the same status and leave
@@ -288,6 +293,24 @@ that Nexus SDKs decode success and failure without Temporal-specific knowledge.
     `Nexus-Link` headers.
 11. IF a worker outcome is empty or structurally invalid, THEN THE Nexus_HTTP_Handler SHALL return
     `500` as an internal HandlerError.
+12. WHEN a synchronous result has encoding `unknown/nexus-content`, THE Nexus_HTTP_Handler
+    SHALL return `200` with the original data and a single `Content-Length` equal to its byte
+    count. Each metadata entry except `encoding` and any supplied length becomes a
+    `Content-*` field. For example, a four-byte result with `length=700` has `Content-Length: 4`
+    (`common/nexus/payload_serializer.go:120-130`, `common/nexus/nexusrpc/server.go:73-87`
+    and `common/nexus/nexusrpc/api.go:65-69 @ v1.32.0`).
+13. WHEN writing those fields on HTTP/1.1, THE listener SHALL replace each CR and LF with
+    a space and trim surrounding spaces and tabs. For example, `a\r\nb` becomes `a  b`
+    (Go 1.26.8 `src/net/http/header.go:198-208` and `src/net/textproto/textproto.go:127-135,148-150`).
+14. WHEN writing those fields on HTTP/2, THE listener SHALL preserve the original values
+    except for fields containing control bytes other than tab. For example, it omits a
+    field containing LF (Go 1.26.8 `src/net/http/h2_bundle.go:11096-11121` and
+    `src/vendor/golang.org/x/net/http/httpguts/httplex.go:303-310`).
+15. WHEN writing either version, THE listener SHALL omit only fields with an invalid name or a value
+    that the safe HTTP header type rejects after the version-specific rules. For example,
+    a field containing NUL is omitted while a sibling value of `80 09 ff` keeps all three
+    bytes (Go 1.26.8 `src/net/http/header.go:198-208`, `src/net/http/h2_bundle.go:11096-11121`
+    and Rust `http` 1.4.0 `src/header/value.rs:212-220,557-559`).
 
 ### Requirement 7: Nexus Metrics and Telemetry
 

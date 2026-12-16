@@ -1,5 +1,5 @@
 kind: fixed
-body: Nexus retries malformed synchronous Temporal payloads and rejects malformed start and completion bodies with HTTP 400.
+body: Nexus retries malformed synchronous Temporal payloads and rejects malformed completion bodies with HTTP 400.
 time: 2026-12-16T11:18:58+00:00
 custom:
     Slice: 66f5b479-7122-4c86-9148-c41a07d9833b

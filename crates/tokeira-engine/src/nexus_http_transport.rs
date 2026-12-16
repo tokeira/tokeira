@@ -1,6 +1,6 @@
 //! Optional listener transport adapter for caller-facing Nexus HTTP requests.
 //!
-//! Tonic owns the public socket and accepts HTTP/1 for gRPC-Web. This tower
+//! Tonic serves both HTTP/1.1 and HTTP/2 on the public socket. This tower
 //! layer intercepts only the two Nexus route prefixes, bounds and collects their
 //! bodies, and delegates all other requests to tonic unchanged. Protocol and
 //! authorization decisions remain in `tokeira-edge::nexus_http`.
@@ -13,7 +13,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{Request, Response};
+use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt as _, Full};
 use tokeira_edge::nexus_http::{
     MAX_NEXUS_PAYLOAD_BYTES, NexusHttpHandler, NexusHttpRequest, NexusHttpResponse,
@@ -124,24 +124,56 @@ where
                     body_read_failed,
                 })
                 .await;
-            Ok(to_http_response(response))
+            Ok(to_http_response(response, parts.version))
         })
     }
 }
 
-fn to_http_response(response: NexusHttpResponse) -> Response<Body> {
-    let mut builder = Response::builder().status(response.status);
+fn to_http_response(response: NexusHttpResponse, version: Version) -> Response<Body> {
+    let mut result = Response::new(Body::new(Full::new(Bytes::from(response.body))));
+    *result.status_mut() =
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    *result.version_mut() = version;
+    // Validate each field separately so a bad name or value cannot
+    // turn a success into a 500 (common/nexus/nexusrpc/api.go:65-69
+    // @ v1.32.0 and Go 1.26.8 src/net/http/header.go:198-208).
     for (name, value) in response.headers {
-        builder = builder.header(name, value);
+        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        if let Some(value) = response_header_value(version, value) {
+            // Repeated Nexus links are distinct. A full map must not panic
+            // on an untrusted metadata entry.
+            let _ = result.headers_mut().try_append(name, value);
+        }
     }
-    builder
-        .body(Body::new(Full::new(Bytes::from(response.body))))
-        .unwrap_or_else(|_| {
-            Response::builder()
-                .status(500)
-                .body(Body::default())
-                .expect("static fallback response is valid")
-        })
+    result
+}
+
+fn response_header_value(version: Version, mut bytes: Vec<u8>) -> Option<HeaderValue> {
+    // HTTP/2 checks the original bytes, so even a leading CR invalidates
+    // the field (Go 1.26.8 src/net/http/h2_bundle.go:11096-11121).
+    if version == Version::HTTP_2 {
+        return HeaderValue::from_maybe_shared(Bytes::from(bytes)).ok();
+    }
+    // Go replaces CR and LF independently and trims only spaces and tabs.
+    // trim_ascii would also hide a form feed. Omit values with any remaining
+    // invalid controls (including NUL and DEL) because the safe header type
+    // cannot represent them (Go 1.26.8 src/net/http/header.go:139,206-208
+    // and src/net/textproto/textproto.go:127-135,148-150).
+    for byte in &mut bytes {
+        if matches!(*byte, b'\r' | b'\n') {
+            *byte = b' ';
+        }
+    }
+    let mut value = bytes.as_slice();
+    while let [b' ' | b'\t', rest @ ..] = value {
+        value = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
+    }
+    HeaderValue::from_bytes(value).ok()
 }
 
 #[cfg(test)]
@@ -159,6 +191,7 @@ mod tests {
         namespace_cache::{InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace},
         nexus_http::{NexusHttpHandler, NexusHttpWaiterRegistry, PermissiveNexusHttpAuthorizer},
     };
+    use tokeira_proto::public::temporal::api::{common::v1::Payload, nexus::v1 as nexus};
     use tokeira_runtime::{
         NexusHttpTaskRequestVariant, NexusTaskBroker, NexusTaskRequest,
         nexus::InMemoryNexusEndpointStore,
@@ -206,6 +239,106 @@ mod tests {
     }
 
     const START: &str = "/namespaces/default/task-queues/queue/nexus-services/service/operation";
+
+    async fn sync_result(version: Version, fields: &[(&str, &[u8])]) -> http::HeaderMap {
+        let broker = NexusTaskBroker::default();
+        let handler = test_handler(broker.clone()).await;
+        let mut service = NexusHttpLayer::new(handler.clone()).layer(CountingService {
+            calls: Arc::default(),
+        });
+        let request = Request::builder()
+            .version(version)
+            .method("POST")
+            .uri(START)
+            .body(Body::default())
+            .unwrap();
+        let mut response = service.call(request);
+        let task = tokio::select! {
+            result = &mut response => panic!("unexpected response {result:?}"),
+            task = broker.poll(DEFAULT_NAMESPACE_ID, TaskQueueName("queue".into()), std::time::Duration::from_secs(5)) => task.unwrap(),
+        };
+        let mut payload = Payload {
+            metadata: [
+                ("encoding".into(), b"unknown/nexus-content".to_vec()),
+                ("language".into(), b"fr".to_vec()),
+                ("length".into(), b"700".to_vec()),
+                ("Length".into(), b"800".to_vec()),
+            ]
+            .into(),
+            data: b"data".to_vec(),
+            ..Default::default()
+        };
+        for &(name, value) in fields {
+            payload.metadata.insert(name.into(), value.to_vec());
+        }
+        let sync = nexus::start_operation_response::Sync {
+            payload: Some(payload),
+            links: Vec::new(),
+        };
+        let start = nexus::StartOperationResponse {
+            variant: Some(nexus::start_operation_response::Variant::SyncSuccess(sync)),
+        };
+        let reply = nexus::Response {
+            variant: Some(nexus::response::Variant::StartOperation(start)),
+        };
+        assert!(
+            handler
+                .complete_http_task_for_test(&task.token.task_id, reply)
+                .await
+        );
+        let (parts, body) = response.await.unwrap().into_parts();
+        assert_eq!(parts.status, 200);
+        assert_eq!(parts.version, version);
+        assert_eq!(body.collect().await.unwrap().to_bytes(), &b"data"[..]);
+        assert_eq!(parts.headers["content-language"], "fr");
+        assert_eq!(parts.headers.get_all("content-length").iter().count(), 1);
+        assert_eq!(parts.headers["content-length"], "4");
+        assert!(!parts.headers.contains_key("content-encoding"));
+        parts.headers
+    }
+
+    #[tokio::test]
+    async fn synchronous_results_keep_high_bytes_and_tabs_on_both_http_versions() {
+        let high: Vec<u8> = (0x80..=0xff).collect();
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            let fields = sync_result(version, &[("type", &high), ("custom", b"a\tb")]).await;
+            assert_eq!(fields["content-type"].as_bytes(), high);
+            assert_eq!(fields["content-custom"].as_bytes(), b"a\tb");
+        }
+    }
+
+    #[tokio::test]
+    async fn synchronous_results_handle_invalid_fields_by_request_version() {
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            let fields = sync_result(
+                version,
+                &[
+                    ("bad name", b"ignored"),
+                    ("nul", b"a\0b"),
+                    ("del", b"a\x7fb"),
+                    ("control", b"\x0ca"),
+                    ("lines", b"\r\t a\r\nb\rc\nd \t\n"),
+                    ("text", "été\nchaud".as_bytes()),
+                    ("spaces", b" \tx\t "),
+                ],
+            )
+            .await;
+            for name in ["content-nul", "content-del", "content-control"] {
+                assert!(!fields.contains_key(name));
+            }
+            if version == Version::HTTP_11 {
+                assert_eq!(fields.len(), 5);
+                assert_eq!(fields["content-lines"], "a  b c d");
+                assert_eq!(fields["content-text"].as_bytes(), "été chaud".as_bytes());
+                assert_eq!(fields["content-spaces"], "x");
+            } else {
+                assert_eq!(fields.len(), 3);
+                assert!(!fields.contains_key("content-lines"));
+                assert!(!fields.contains_key("content-text"));
+                assert_eq!(fields["content-spaces"].as_bytes(), b" \tx\t ");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn listener_preserves_the_first_raw_content_header_and_message_type_bytes() {

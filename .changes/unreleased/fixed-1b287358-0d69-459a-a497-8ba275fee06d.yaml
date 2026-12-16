@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus callback delivery honors the retry behavior of a complete handler error, including when it differs from the HTTP status or retry header.
+time: 2026-12-16T11:54:34+00:00
+custom:
+    Slice: 1b287358-0d69-459a-a497-8ba275fee06d

@@ -153,3 +153,32 @@ server reads the same payload.
    unreadable. THE SYSTEM SHALL decode RFC 2231 parameters and join consecutive parts starting
    at zero. For example, `application/x-protobuf; message-type*0*=utf-8'en'pkg%2E; message-type*1=Msg`
    and `application/x-protobuf; message-type*=us-ascii''pkg.Msg` both identify `pkg.Msg`.
+   - WHEN comparing the media type and a quoted extended parameter's charset, THE SYSTEM SHALL
+     apply Go's single-character lowercase mapping. For example, `applİcation/json` selects
+     `json/plain` and `message-type*="us-ascİİ''pkg.Msg"` identifies `pkg.Msg`. Parameter
+     names and unquoted values SHALL pass the ASCII token check before any case conversion
+     (Go 1.26.8 `src/mime/mediatype.go:142-146,239-269,279-285,321-328`,
+     `src/strings/strings.go:727-763` and `src/unicode/tables.go:8635,8870`).
+4. WHEN recording a POST error, THE SYSTEM SHALL preserve the target host's spelling, explicit
+   port and empty path and replace the password with `***`. For example, a callback to
+   `https://user:pass@Host:443` gives the prefix `Post "https://user:***@Host:443": `.
+   Start and cancel SHALL include the joined service and operation path and any query
+   (`common/nexus/nexusrpc/client.go:258-265`, `common/nexus/nexusrpc/handle.go:25-26` and
+   `common/nexus/nexusrpc/completion.go:56-66 @ v1.32.0`, Go 1.26.8
+   `src/net/http/client.go:622-638,1047-1053` and `src/net/url/url.go:40,816-863`).
+   - WHEN the callback is local, THE SYSTEM SHALL name the local frontend's callback URL,
+     including for in-process delivery. For example, the default embedded address gives
+     `http://127.0.0.1:7253/nexus/callback` (`components/callbacks/request.go:79-86,100-102`,
+     `common/rpc/rpc.go:398-423,441-451` and `common/nexus/routes.go:35 @ v1.32.0`).
+5. WHEN a callback error body exceeds 2 MiB, THE SYSTEM SHALL discard the body and classify
+   delivery from the HTTP status. For a mapped status, `Nexus-Request-Retryable` set to
+   `true` or `false` SHALL override the default regardless of case. An unmapped status SHALL
+   always retry. For example, HTTP 400 with a 3 MiB body ends delivery with
+   `handler error (BAD_REQUEST)` unless the header requests a retry
+   (`common/nexus/nexusrpc/completion.go:81-86`, `common/nexus/nexusrpc/client.go:98-134,425-462`
+   and `components/callbacks/nexus_invocation.go:105-111 @ v1.32.0`, Nexus SDK Go v0.6.0
+   `nexus/errors.go:255-291`).
+   - WHEN the body fits and contains a typed handler error, THE SYSTEM SHALL use its type,
+     message and retry behavior. For example, an `INTERNAL` error with HTTP 400 retries
+     by default even if the header says `false` (`common/nexus/nexusrpc/client.go:121-133`
+     and `common/nexus/nexusrpc/failure_converter.go:27-40,134-156 @ v1.32.0`).

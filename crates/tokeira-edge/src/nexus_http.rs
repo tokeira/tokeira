@@ -98,8 +98,9 @@ pub struct NexusHttpRequest {
 pub struct NexusHttpResponse {
     /// HTTP status code.
     pub status: u16,
-    /// Response headers.
-    pub headers: Vec<(String, String)>,
+    /// Content metadata can contain arbitrary bytes. The listener applies
+    /// the request protocol's field validation before sending these values.
+    pub headers: Vec<(String, Vec<u8>)>,
     /// Response body.
     pub body: Vec<u8>,
 }
@@ -490,6 +491,23 @@ impl NexusHttpHandler {
     pub fn with_completion_service(mut self, service: Arc<crate::WorkflowService>) -> Self {
         self.completion_service = Some(service);
         self
+    }
+
+    /// Deliver a polled task's reply in listener tests without a worker gRPC connection.
+    /// Returns false if the HTTP request has already gone away.
+    #[cfg(feature = "test-support")]
+    pub async fn complete_http_task_for_test(
+        &self,
+        task_id: &str,
+        response: nexus_v1::Response,
+    ) -> bool {
+        let Some(tokeira_runtime::NexusTaskCorrelation::Http { waiter_id, .. }) =
+            self.broker.consume(task_id).await
+        else {
+            return false;
+        };
+        self.waiters
+            .complete(&waiter_id, NexusHttpWorkerOutcome::Completed(response))
     }
 
     /// Whether `path` belongs to a caller-facing Nexus route rather than tonic.
@@ -1282,7 +1300,7 @@ fn validate_link_type(value: &str) -> Result<(), ()> {
     Ok(())
 }
 
-fn encode_links(links: &[nexus_v1::Link]) -> Result<Vec<(String, String)>, ()> {
+fn encode_links(links: &[nexus_v1::Link]) -> Result<Vec<(String, Vec<u8>)>, ()> {
     links
         .iter()
         .map(|link| {
@@ -1290,7 +1308,7 @@ fn encode_links(links: &[nexus_v1::Link]) -> Result<Vec<(String, String)>, ()> {
             validate_link_type(&link.r#type)?;
             Ok((
                 LINK_HEADER.to_owned(),
-                format!("<{}>; type=\"{}\"", link.url, link.r#type),
+                format!("<{}>; type=\"{}\"", link.url, link.r#type).into_bytes(),
             ))
         })
         .collect()
@@ -1380,7 +1398,7 @@ fn completed_outcome_to_http(
             } else {
                 success.operation_token
             };
-            let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+            let mut headers = vec![("Content-Type".to_owned(), b"application/json".to_vec())];
             headers.extend(links);
             (
                 NexusHttpResponse {
@@ -1486,15 +1504,21 @@ fn empty_worker_outcome(caller_failure_support: bool) -> (NexusHttpResponse, Str
 }
 
 fn payload_to_http(payload: Option<&common_proto::Payload>) -> NexusHttpResponse {
-    let mut headers = Vec::new();
     let (content_headers, body) = match payload {
         None => (BTreeMap::new(), Vec::new()),
         Some(payload) => serialize_payload_content(payload),
     };
+    // Only the actual body can set framing, even if the metadata spells
+    // length in another case (common/nexus/nexusrpc/server.go:73-83 @ v1.32.0).
+    let mut headers = vec![(
+        "Content-Length".to_owned(),
+        body.len().to_string().into_bytes(),
+    )];
     for (name, value) in content_headers {
-        headers.push((format!("Content-{name}"), value));
+        if !name.eq_ignore_ascii_case("length") {
+            headers.push((format!("Content-{name}"), value));
+        }
     }
-    headers.push(("Content-length".to_owned(), body.len().to_string()));
     NexusHttpResponse {
         status: 200,
         headers,
@@ -1502,9 +1526,7 @@ fn payload_to_http(payload: Option<&common_proto::Payload>) -> NexusHttpResponse
     }
 }
 
-fn serialize_payload_content(
-    payload: &common_proto::Payload,
-) -> (BTreeMap<String, String>, Vec<u8>) {
+fn serialize_payload_content(payload: &common_proto::Payload) -> (NexusContentHeaders, Vec<u8>) {
     if payload.metadata.is_empty() {
         return x_temporal_payload(payload);
     }
@@ -1524,22 +1546,14 @@ fn serialize_payload_content(
         .get("messageType")
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut header = BTreeMap::new();
+    let mut header = NexusContentHeaders::new();
     match encoding {
         b"unknown/nexus-content" => {
-            for (name, value) in &payload.metadata {
-                if name != "encoding" {
-                    // v1.32.0 writes each value's bytes into a header as they
-                    // are (`common/nexus/payload_serializer.go:125-130
-                    // @ v1.32.0`). Header values are text here, so a value
-                    // that isn't UTF-8 sends the payload proto-marshalled,
-                    // which keeps its bytes.
-                    let Ok(value) = std::str::from_utf8(value) else {
-                        return x_temporal_payload(payload);
-                    };
-                    header.insert(name.clone(), value.to_owned());
-                }
-            }
+            // A Go string carries arbitrary bytes. Decoding as UTF-8 here
+            // would change the body format for valid binary metadata
+            // (common/nexus/payload_serializer.go:120-130 @ v1.32.0).
+            header = payload.metadata.clone();
+            header.remove("encoding");
         }
         b"json/protobuf" if payload.metadata.len() == 2 && !message_type.is_empty() => {
             header.insert(
@@ -1547,7 +1561,8 @@ fn serialize_payload_content(
                 format!(
                     "application/json; format=protobuf; message-type={}",
                     go_quote_bytes(message_type)
-                ),
+                )
+                .into_bytes(),
             );
         }
         b"binary/protobuf" if payload.metadata.len() == 2 && !message_type.is_empty() => {
@@ -1556,7 +1571,8 @@ fn serialize_payload_content(
                 format!(
                     "application/x-protobuf; message-type={}",
                     go_quote_bytes(message_type)
-                ),
+                )
+                .into_bytes(),
             );
         }
         // Metadata besides the encoding has no place in an `application/json`
@@ -1564,22 +1580,22 @@ fn serialize_payload_content(
         // is new in v1.32.0 (`common/nexus/payload_serializer.go:141-145
         // @ v1.32.0`).
         b"json/plain" if payload.metadata.len() == 1 => {
-            header.insert("type".to_owned(), "application/json".to_owned());
+            header.insert("type".to_owned(), b"application/json".to_vec());
         }
         b"binary/null" if payload.metadata.len() == 1 => {}
         b"binary/plain" if payload.metadata.len() == 1 => {
-            header.insert("type".to_owned(), "application/octet-stream".to_owned());
+            header.insert("type".to_owned(), b"application/octet-stream".to_vec());
         }
         _ => return x_temporal_payload(payload),
     }
     (header, payload.data.clone())
 }
 
-fn x_temporal_payload(payload: &common_proto::Payload) -> (BTreeMap<String, String>, Vec<u8>) {
+fn x_temporal_payload(payload: &common_proto::Payload) -> (NexusContentHeaders, Vec<u8>) {
     (
         BTreeMap::from([(
             "type".to_owned(),
-            "application/x-temporal-payload".to_owned(),
+            b"application/x-temporal-payload".to_vec(),
         )]),
         payload.encode_to_vec(),
     )
@@ -1609,9 +1625,9 @@ fn operation_error_response(
     NexusHttpResponse {
         status: 424,
         headers: vec![
-            ("Content-Type".to_owned(), "application/json".to_owned()),
-            (OPERATION_STATE_HEADER.to_owned(), state),
-            (FAILURE_SOURCE_HEADER.to_owned(), "worker".to_owned()),
+            ("Content-Type".to_owned(), b"application/json".to_vec()),
+            (OPERATION_STATE_HEADER.to_owned(), state.into_bytes()),
+            (FAILURE_SOURCE_HEADER.to_owned(), b"worker".to_vec()),
         ],
         body: serde_json::to_vec(&failure).unwrap_or_default(),
     }
@@ -2146,12 +2162,15 @@ impl HandlerError {
         if !caller_failure_support && let Some(cause) = failure.cause.take() {
             failure = *cause;
         }
-        let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+        let mut headers = vec![("Content-Type".to_owned(), b"application/json".to_vec())];
         if let Some(retryable) = self.retryable_override {
-            headers.push((RETRYABLE_HEADER.to_owned(), retryable.to_string()));
+            headers.push((
+                RETRYABLE_HEADER.to_owned(),
+                retryable.to_string().into_bytes(),
+            ));
         }
         if self.worker_source {
-            headers.push((FAILURE_SOURCE_HEADER.to_owned(), "worker".to_owned()));
+            headers.push((FAILURE_SOURCE_HEADER.to_owned(), b"worker".to_vec()));
         }
         NexusHttpResponse {
             status,
@@ -2824,14 +2843,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_result_keeps_metadata_the_header_form_cannot_carry() {
-        let content_type = |response: &NexusHttpResponse| {
-            response
-                .headers
-                .iter()
-                .find(|(name, _)| name == "Content-type")
-                .map(|(_, value)| value.clone())
-        };
+    fn a_sync_result_wraps_unrecognized_encodings_and_extra_json_metadata() {
         let payload = |metadata: &[(&str, &[u8])]| common_proto::Payload {
             metadata: metadata
                 .iter()
@@ -2841,18 +2853,13 @@ mod tests {
             ..Default::default()
         };
         for sent in [
-            payload(&[
-                ("encoding", b"unknown/nexus-content"),
-                ("type", b"text/\xfe"),
-            ]),
             payload(&[("encoding", b"json/plain\xff")]),
             payload(&[("encoding", b"json/plain"), ("key-id", b"\xff\x00")]),
         ] {
             let response = payload_to_http(Some(&sent));
-            assert_eq!(
-                content_type(&response).as_deref(),
-                Some("application/x-temporal-payload")
-            );
+            assert!(response.headers.iter().any(|(name, value)| {
+                name == "Content-type" && value == b"application/x-temporal-payload"
+            }));
             assert_eq!(
                 common_proto::Payload::decode(response.body.as_slice()).expect("payload"),
                 sent
@@ -2897,8 +2904,8 @@ mod tests {
                     .headers
                     .iter()
                     .find(|(name, _)| name == "Content-type")
-                    .map(|(_, value)| value.as_str()),
-                Some(content_type)
+                    .map(|(_, value)| value.as_slice()),
+                Some(content_type.as_bytes())
             );
             assert_eq!(response.body, sent.data);
             let mut request = start_request(String::new(), response.body.clone());
@@ -2934,6 +2941,17 @@ mod tests {
     }
 
     #[test]
+    fn incoming_media_type_and_extended_charset_use_go_lowercase() {
+        let mut request = start_request(String::new(), b"{}".to_vec());
+        request.content_headers = nexus_content_type_header(Some(
+            "applİcation/json; format=protobuf; message-type*=\"us-ascİİ''pkg.Msg\"",
+        ));
+        let payload = http_body_to_payload(&request).unwrap();
+        assert_eq!(payload.metadata["encoding"], b"json/protobuf");
+        assert_eq!(payload.metadata["messageType"], b"pkg.Msg");
+    }
+
+    #[test]
     fn converted_payload_limit_counts_public_proto_metadata() {
         let request = start_request(String::new(), vec![b'a'; MAX_NEXUS_PAYLOAD_BYTES - 10]);
         let payload = http_body_to_payload(&request).expect("payload");
@@ -2957,7 +2975,7 @@ mod tests {
                 path: String::new(),
                 query: Some(format!("token={query_token}")),
                 content_headers: NexusContentHeaders::new(),
-            headers: vec![(OPERATION_TOKEN_HEADER.to_owned(), header_token.clone())],
+                headers: vec![(OPERATION_TOKEN_HEADER.to_owned(), header_token.clone())],
                 body: Vec::new(),
                 body_too_large: false,
                 body_read_failed: false,
@@ -3045,11 +3063,12 @@ mod tests {
     }
 
     // Feature: edge-nexus-http-dispatch, Property 5: every completed/failed
-    // worker outcome maps to the v1.31 HTTP status, headers, body, and outcome family.
+    // worker outcome preserves the status, body and metadata of its response.
     proptest! {
         #[test]
         fn property_worker_outcome_response_serialization(
             payload in proptest::collection::vec(any::<u8>(), 0..128),
+            metadata in proptest::collection::vec(any::<u8>(), 0..128),
             operation_token in "[a-z0-9_-]{1,24}",
             operation_state in "[a-z]{1,12}",
             error_type in prop_oneof![Just("BAD_REQUEST"), Just("UNAVAILABLE"), Just("INTERNAL")],
@@ -3077,8 +3096,19 @@ mod tests {
             let (sync_response, sync_outcome) =
                 completed_outcome_to_http(sync, &operation, false);
             prop_assert_eq!(sync_response.status, 200);
-            prop_assert_eq!(sync_response.body, payload);
+            prop_assert_eq!(&sync_response.body, &payload);
             prop_assert_eq!(sync_outcome, "sync_success");
+
+            let mut opaque = payload_with_encoding("unknown/nexus-content", payload);
+            opaque.metadata.insert("custom".into(), metadata.clone());
+            opaque.metadata.insert("length".into(), b"wrong".to_vec());
+            let response = payload_to_http(Some(&opaque));
+            prop_assert_eq!(response.status, 200);
+            prop_assert_eq!(response.body, opaque.data);
+            prop_assert_eq!(response.headers, vec![
+                ("Content-Length".to_owned(), sync_response.body.len().to_string().into_bytes()),
+                ("Content-custom".to_owned(), metadata),
+            ]);
 
             let asynchronous = nexus_v1::Response {
                 variant: Some(nexus_v1::response::Variant::StartOperation(
@@ -3125,7 +3155,7 @@ mod tests {
                 completed_outcome_to_http(operation_error, &operation, true);
             prop_assert_eq!(error_response.status, 424);
             let carries_operation_state = error_response.headers.iter().any(|(name, value)| {
-                name == OPERATION_STATE_HEADER && value == &operation_state
+                name == OPERATION_STATE_HEADER && value == operation_state.as_bytes()
             });
             prop_assert!(carries_operation_state);
             prop_assert_eq!(error_outcome, "operation_error");
@@ -3184,7 +3214,7 @@ mod tests {
             let (modern_response, modern_outcome) =
                 failed_outcome_to_http(None, Some(modern_failure), true);
             let modern_failure_source = modern_response.headers.iter().any(|(name, value)| {
-                name == FAILURE_SOURCE_HEADER && value == "worker"
+                name == FAILURE_SOURCE_HEADER && value == b"worker"
             });
             prop_assert!(modern_failure_source);
             prop_assert_eq!(modern_outcome, format!("handler_error:{error_type}"));
@@ -3200,7 +3230,7 @@ mod tests {
             );
             let deprecated_failure_source =
                 deprecated_response.headers.iter().any(|(name, value)| {
-                name == FAILURE_SOURCE_HEADER && value == "worker"
+                name == FAILURE_SOURCE_HEADER && value == b"worker"
             });
             prop_assert!(deprecated_failure_source);
             prop_assert_eq!(deprecated_outcome, format!("handler_error:{error_type}"));

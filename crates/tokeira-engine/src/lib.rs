@@ -2351,6 +2351,10 @@ const EMBEDDED_NEXUS_CALLBACK_BASE: &str = "http://tokeira-engine.invalid";
 /// Completion client that keeps `temporal://system` callbacks inside the engine
 /// while retaining the normal HTTP client for explicitly external callback URLs.
 struct InProcessNexusCompletionClient {
+    // The routing marker must stay distinct from external URLs. Errors name
+    // the local frontend that would receive the POST over HTTP
+    // (components/callbacks/request.go:79-86 and common/nexus/routes.go:35 @ v1.32.0).
+    local_callback_url: String,
     runtime: RwLock<Option<Weak<dyn WorkflowRuntimeApi>>>,
     http: HttpNexusCompletionClient,
 }
@@ -2363,18 +2367,11 @@ impl std::fmt::Debug for InProcessNexusCompletionClient {
 }
 
 impl InProcessNexusCompletionClient {
-    #[cfg(any(test, feature = "test-support"))]
-    fn for_manual_stack() -> Self {
+    fn new(local_base: &str, http: HttpNexusCompletionClient) -> Self {
         Self {
             runtime: RwLock::new(None),
-            http: HttpNexusCompletionClient::for_manual_stack(),
-        }
-    }
-
-    fn new() -> Self {
-        Self {
-            runtime: RwLock::new(None),
-            http: HttpNexusCompletionClient::new(),
+            local_callback_url: system_callback_post_url(local_base),
+            http,
         }
     }
 
@@ -2432,7 +2429,12 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
                 (body, nexus_content_type_header(Some("application/json")))
             }
         };
-        let content = match nexus_completion_headers(url, token, operation_token, &content) {
+        let content = match nexus_completion_headers(
+            &self.local_callback_url,
+            token,
+            operation_token,
+            &content,
+        ) {
             Ok(headers) => content_headers_after_http(nexus_content_headers(&headers)),
             Err(outcome) => return Ok(outcome),
         };
@@ -4129,18 +4131,11 @@ where
 
     let nexus_completion_cfg = effective_config.policy.nexus_completion.clone();
     let new_http_completion = HttpNexusCompletionClient::new;
-    let new_in_process_completion = InProcessNexusCompletionClient::new;
     #[cfg(any(test, feature = "test-support"))]
     let new_http_completion: fn() -> HttpNexusCompletionClient = if background {
         new_http_completion
     } else {
         HttpNexusCompletionClient::for_manual_stack
-    };
-    #[cfg(any(test, feature = "test-support"))]
-    let new_in_process_completion: fn() -> InProcessNexusCompletionClient = if background {
-        new_in_process_completion
-    } else {
-        InProcessNexusCompletionClient::for_manual_stack
     };
     let (
         nexus_callback_listener,
@@ -4189,7 +4184,10 @@ where
         StackTransport::Embedded | StackTransport::Provided { .. } => {
             // A weak runtime attachment closes the system-callback loop without a
             // socket and without creating a runtime→client→runtime ownership cycle.
-            let client = Arc::new(new_in_process_completion());
+            let client = Arc::new(InProcessNexusCompletionClient::new(
+                &nexus_completion_cfg.system_callback_url,
+                new_http_completion(),
+            ));
             (
                 None,
                 Some(client.clone()),
@@ -7438,25 +7436,31 @@ mod tests {
             data: vec![],
             external_payloads: vec![],
         };
-        let outcome = InProcessNexusCompletionClient::new()
-            .complete_operation(
-                &target,
-                "token",
-                "operation",
-                NexusCompletion::Succeeded(tokeira_types::Payloads(vec![payload])),
-                &[],
-            )
-            .await
-            .unwrap();
+        let outcome = InProcessNexusCompletionClient::new(
+            "http://127.0.0.1:7253",
+            HttpNexusCompletionClient::new(),
+        )
+        .complete_operation(
+            &target,
+            "token",
+            "operation",
+            NexusCompletion::Succeeded(tokeira_types::Payloads(vec![payload])),
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(outcome, CompletionDeliveryOutcome::RetryableError { detail }
-            if detail == format!(r#"Post "{target}": net/http: invalid header field name "Content-bad name""#))
+            if detail == r#"Post "http://127.0.0.1:7253/nexus/callback": net/http: invalid header field name "Content-bad name""#)
         );
     }
 
     #[tokio::test]
     async fn embedded_system_nexus_callback_never_falls_through_to_http() {
-        let client = InProcessNexusCompletionClient::new();
+        let client = InProcessNexusCompletionClient::new(
+            "http://127.0.0.1:7253",
+            HttpNexusCompletionClient::new(),
+        );
         let target = system_callback_post_url(EMBEDDED_NEXUS_CALLBACK_BASE);
         let outcome = client
             .complete_operation(

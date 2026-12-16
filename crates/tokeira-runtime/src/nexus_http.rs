@@ -15,16 +15,19 @@
 
 mod failure;
 mod media_type;
+mod post_url;
 pub use failure::{
     InvalidNexusCompletion, NexusWorkerFailureError, admit_nexus_completion_failure,
     nexus_completion_cause,
 };
 pub use media_type::parse_media_type;
+pub(crate) use post_url::post_error;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use opentelemetry::KeyValue;
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{percent_decode_str, utf8_percent_encode};
+use post_url::SEGMENT;
 use prost::Message as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
@@ -130,29 +133,14 @@ pub(crate) fn cancel_headers(headers: &mut BTreeMap<String, String>, token: &str
         .or_insert_with(|| token.into());
 }
 
-// Go's client includes the request URL, with the password masked, even
-// for errors before I/O (net/http/client.go:544-551,622-638,729-739,1047-1054
-// and net/url/url.go:40 in Go 1.26.8).
-pub(crate) fn post_error(mut url: Url, error: NexusTransportError) -> NexusTransportError {
-    if url.password().is_some() {
-        let _ = url.set_password(Some("***"));
-    }
-    let message = format!("Post {}: {error}", go_quote_bytes(url.as_str().as_bytes()));
-    match error {
-        NexusTransportError::Deadline(_) => NexusTransportError::Deadline(message),
-        NexusTransportError::Request(_) => NexusTransportError::Request(message),
-    }
-}
-
 fn with_timeouts(
     request: reqwest::RequestBuilder,
     options: NexusRequestOptions,
-    url: &Url,
 ) -> Result<reqwest::RequestBuilder, NexusTransportError> {
     // Header.Set replaces generated fields. Appending a second value would
     // hide a caller override from a handler that reads only the first value
     // (common/nexus/nexusrpc/api.go:122-126, client.go:276-284 and handle.go:30-33 @ v1.32.0).
-    let headers = http_headers(&options.headers).map_err(|error| post_error(url.clone(), error))?;
+    let headers = http_headers(&options.headers)?;
     Ok(request
         .timeout(options.request)
         .header(
@@ -165,18 +153,7 @@ fn with_timeouts(
 // Keep the URL out of the cause. reqwest may have extracted credentials
 // into Authorization, and only post_error may render the original URL.
 fn transport_error(url: &Url, error: reqwest::Error) -> NexusTransportError {
-    transport_failure(url, error.is_timeout(), &error.without_url())
-}
-
-// Go records url.Error for a failed POST. Start hides deadlines later,
-// while cancel retains the URL (components/nexusoperations/executors.go:558-565,861-865,1081-1088
-// @ v1.32.0 and net/url/url.go:40, context/context.go:175 in Go 1.26.8).
-fn transport_failure(
-    url: &Url,
-    timed_out: bool,
-    error: &(dyn std::error::Error + 'static),
-) -> NexusTransportError {
-    post_error(url.clone(), transport_failure_cause(url, timed_out, error))
+    transport_failure_cause(url, error.is_timeout(), &error.without_url())
 }
 
 // Once headers arrive the POST has returned. The client passes the body
@@ -382,10 +359,13 @@ impl HttpNexusClient {
         // cannot alter the route (common/nexus/nexusrpc/client.go:258 @ v1.32.0).
         let mut url =
             Url::parse(address).map_err(|e| anyhow!("invalid nexus endpoint url: {e}"))?;
+        let segments = [service, operation];
+        let failed =
+            |error| post_error(address, &segments, callback.map(|c| c.url.as_str()), error);
         url.path_segments_mut()
             .map_err(|_| anyhow!("nexus endpoint url cannot be a base"))?
             .pop_if_empty()
-            .extend([service, operation]);
+            .extend(segments);
 
         let mut request = with_start_callback(&self.http, &mut url, callback);
         let mut timeouts = timeouts;
@@ -395,22 +375,36 @@ impl HttpNexusClient {
             callback.map(|c| &c.link),
         );
         let (body, content) = nexus_payload_to_body(input);
-        let content_headers =
-            content_http_headers(&content).map_err(|error| post_error(url.clone(), error))?;
+        let content_headers = content_http_headers(&content).map_err(failed)?;
         request = request.headers(content_headers);
         for kv in trace_headers {
             request = request.header(kv.key.as_str(), kv.value.as_str().as_ref());
         }
-        request = with_timeouts(request, timeouts, &url)?;
+        request = with_timeouts(request, timeouts).map_err(failed)?;
         request = request.body(body);
 
-        let response = request.send().await.map_err(|e| transport_error(&url, e))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| failed(transport_error(&url, e)))?;
 
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = read_response_body_limited(response, &url).await?;
         start_response(status, &headers, &bytes)
     }
+}
+
+fn decode_percent_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    // percent_decode leaves a malformed escape in place. Go rejects the
+    // entire MIME piece or query pair (Go 1.26.8 src/mime/mediatype.go:345-377
+    // and src/net/url/url.go:106-121,959-988).
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'%' && !bytes.get(i + 1..i + 3)?.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+    }
+    Some(percent_encoding::percent_decode(bytes).collect())
 }
 
 fn response_json(headers: &HeaderMap) -> bool {
@@ -431,7 +425,7 @@ fn unexpected(message: String, headers: &HeaderMap, body: &[u8]) -> String {
     message
 }
 
-// Both methods first try a typed handler failure. Older handlers use
+// Start, cancel and completion first try a typed handler failure. Older handlers use
 // the status and optional retry header, with the body as the cause.
 // An unmapped status has no handler retry override
 // (common/nexus/nexusrpc/client.go:89-134,425-462 and
@@ -684,10 +678,12 @@ impl NexusHttpClient for HttpNexusClient {
         // (`common/nexus/nexusrpc/handle.go:25-30 @ v1.32.0`).
         let mut url =
             Url::parse(address).map_err(|e| anyhow!("invalid nexus endpoint url: {e}"))?;
+        let segments = [service, operation, "cancel"];
+        let failed = |error| post_error(address, &segments, None, error);
         url.path_segments_mut()
             .map_err(|_| anyhow!("nexus endpoint url cannot be a base"))?
             .pop_if_empty()
-            .extend([service, operation, "cancel"]);
+            .extend(segments);
 
         let mut timeouts = timeouts;
         cancel_headers(&mut timeouts.headers, operation_token);
@@ -695,9 +691,12 @@ impl NexusHttpClient for HttpNexusClient {
         for kv in trace_headers {
             request = request.header(kv.key.as_str(), kv.value.as_str().as_ref());
         }
-        request = with_timeouts(request, timeouts, &url)?;
+        request = with_timeouts(request, timeouts).map_err(failed)?;
 
-        let response = request.send().await.map_err(|e| transport_error(&url, e))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| failed(transport_error(&url, e)))?;
 
         let status = response.status();
         let headers = response.headers().clone();
@@ -774,51 +773,6 @@ fn handler_error_type_for_status(status: u16) -> &'static str {
     }
 }
 
-/// Render a completion-handler HTTP failure as the error text Temporal records in
-/// callback mutable state.
-///
-/// v1.31.0's completion client converts a JSON `nexus.Failure` back into an error before
-/// the callback state machine stores `err.Error()`. A typed `nexus.HandlerError` therefore
-/// becomes `handler error (<TYPE>): <message>`; persisting the raw status/body would leak a
-/// transport representation through `DescribeWorkflowExecution` instead
-/// (`common/nexus/nexusrpc/client.go:86-118` and
-/// `components/callbacks/statemachine.go:216-230 @ v1.31.0`).
-fn completion_error_detail(status: u16, content_type: Option<&[u8]>, body: &str) -> String {
-    let mapped_type = handler_error_type_for_status(status);
-    let is_json = content_type
-        .and_then(parse_media_type)
-        .is_some_and(|(media_type, _)| media_type == CONTENT_TYPE_JSON);
-
-    if mapped_handler_error_retryable(status).is_some() {
-        if is_json
-            && let Ok(failure) = NexusHttpFailureBody::from_http(body.as_bytes())
-            && failure.metadata_value("type") == Some("nexus.HandlerError")
-        {
-            let error_type = failure
-                .handler_fields()
-                .ok()
-                .map(|(kind, _)| kind)
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| mapped_type.to_owned());
-            let mut detail = format!("handler error ({error_type})");
-            if !failure.message.is_empty() {
-                detail.push_str(": ");
-                detail.push_str(&failure.message);
-            }
-            return detail;
-        }
-
-        // The Nexus client still returns a typed HandlerError when the response body
-        // is absent, malformed, or not itself a serialized HandlerError. Its public
-        // error text is status-derived and intentionally excludes the raw body.
-        return format!("handler error ({mapped_type})");
-    }
-
-    // An unmapped status is an UnexpectedResponseError rather than a HandlerError.
-    // Preserve the diagnostic body for that compatibility class.
-    format!("nexus completion status {status}: {body}")
-}
-
 /// Only a mapped handler error allows the response header to override
 /// retryability. Completion retries an unmapped response unconditionally
 /// (components/callbacks/nexus_invocation.go:105-110 and
@@ -892,66 +846,72 @@ impl NexusCompletionClient for HttpNexusCompletionClient {
 
         let response = match request.send().await {
             Ok(response) => response,
-            // No response: transport/connect/timeout error → retryable
-            // (`isRetryableCallError` non-HandlerError default, `nexus_invocation.go:110 @ v1.31.0`).
+            // No handler has answered. The sender retries a transport error
+            // (components/callbacks/nexus_invocation.go:105-111 @ v1.32.0).
             Err(error) => {
                 return Ok(CompletionDeliveryOutcome::RetryableError {
-                    detail: format!("nexus completion request failed: {}", error.without_url()),
+                    detail: match Url::parse(url) {
+                        Ok(target) => {
+                            post_error(url, &[], None, transport_error(&target, error)).to_string()
+                        }
+                        Err(_) => error.without_url().to_string(),
+                    },
                 });
             }
         };
 
-        let status = response.status();
-        let code = status.as_u16();
-        // The `nexus-request-retryable` header overrides the per-type default, but only
-        // for a status v1.31.0 maps to a `HandlerError` (`retryBehaviorFromHeader`,
-        // `nexusrpc/client.go:455 @ v1.31.0`, read only in `defaultErrorFromResponse`).
-        let retry_override = response
-            .headers()
-            .get(HEADER_RETRYABLE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| match value.to_ascii_lowercase().as_str() {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
-            });
+        Ok(completion_response(response).await)
+    }
+}
 
-        if (200..300).contains(&code) {
-            return Ok(CompletionDeliveryOutcome::Delivered);
+async fn completion_response(mut response: reqwest::Response) -> CompletionDeliveryOutcome {
+    let status = response.status();
+    if status.is_success() {
+        return CompletionDeliveryOutcome::Delivered;
+    }
+
+    let headers = std::mem::take(response.headers_mut());
+    let target = response.url().clone();
+    let body = match read_response_body_limited(response, &target).await {
+        Ok(body) => body,
+        // Keep the same peer memory bound as start and cancel. On overflow
+        // no prefix can establish a complete failure, so use the status and
+        // retry header as for an absent body. Actual read errors still retry
+        // (common/nexus/nexusrpc/completion.go:81-86 and
+        // common/nexus/nexusrpc/client.go:98-134,404-411,425-462 @ v1.32.0).
+        Err(error) if matches!(error.downcast_ref(), Some(NexusResponseError::TooLarge)) => {
+            Vec::new()
         }
-
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .cloned();
-        // Bound peer diagnostics by the same payload limit as start and
-        // cancel. A failed read is a retryable call error before classification
-        // (common/nexus/nexusrpc/completion.go:64-84 @ v1.32.0).
-        let target = response.url().clone();
-        let body = match read_response_body_limited(response, &target).await {
-            Ok(body) => body,
-            Err(error) => {
-                return Ok(CompletionDeliveryOutcome::RetryableError {
-                    detail: error.to_string(),
-                });
-            }
-        };
-        let detail = completion_error_detail(
-            code,
-            content_type.as_ref().map(HeaderValue::as_bytes),
-            &String::from_utf8_lossy(&body),
-        );
-        let retryable = match mapped_handler_error_retryable(code) {
-            // Mapped handler error: the header overrides the per-type default.
-            Some(default) => retry_override.unwrap_or(default),
-            // Unmapped status: always retryable; the header is not consulted.
-            None => true,
-        };
-        Ok(if retryable {
-            CompletionDeliveryOutcome::RetryableError { detail }
-        } else {
-            CompletionDeliveryOutcome::NonRetryableError { detail }
-        })
+        Err(error) => {
+            return CompletionDeliveryOutcome::RetryableError {
+                detail: error.to_string(),
+            };
+        }
+    };
+    // Only a typed HandlerError owns a message. A legacy failure is its
+    // cause and does not contribute to Error() (common/nexus/nexusrpc/client.go:98-109,121-133
+    // @ v1.32.0 and Nexus SDK Go v0.6.0 nexus/errors.go:282-291).
+    let (kind, failure, retryable) = match handler_response(status, &headers, &body) {
+        Ok(handler) => handler,
+        Err(error) => {
+            return CompletionDeliveryOutcome::RetryableError {
+                detail: error.to_string(),
+            };
+        }
+    };
+    let kind = if kind.is_empty() { "INTERNAL" } else { &kind };
+    let mut detail = format!("handler error ({kind})");
+    if let Some(failure) = failure
+        && failure.metadata_value("type") == Some("nexus.HandlerError")
+        && !failure.message.is_empty()
+    {
+        detail.push_str(": ");
+        detail.push_str(&failure.message);
+    }
+    if retryable {
+        CompletionDeliveryOutcome::RetryableError { detail }
+    } else {
+        CompletionDeliveryOutcome::NonRetryableError { detail }
     }
 }
 
@@ -1093,10 +1053,7 @@ pub fn nexus_completion_headers(
         Ok::<_, NexusTransportError>(headers)
     };
     build().map_err(|error| CompletionDeliveryOutcome::RetryableError {
-        detail: match Url::parse(url) {
-            Ok(url) => post_error(url, error).to_string(),
-            Err(_) => error.to_string(),
-        },
+        detail: post_error(url, &[], None, error).to_string(),
     })
 }
 
@@ -1402,17 +1359,6 @@ fn encode_nexus_link(link: &Link) -> Option<String> {
     } = link
         && *event_type == tokeira_proto::enums::EventType::NexusOperationScheduled as i32
     {
-        const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
-            .remove(b'-')
-            .remove(b'_')
-            .remove(b'.')
-            .remove(b'~')
-            .remove(b'$')
-            .remove(b'&')
-            .remove(b'+')
-            .remove(b':')
-            .remove(b'=')
-            .remove(b'@');
         let id = if *event_id > 0 {
             format!("eventID={event_id}&")
         } else {
@@ -1645,6 +1591,7 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    use tonic::codegen::http;
 
     // The exact `Nexus-Link` header value Temporal's
     // `ConvertLinkWorkflowEventToNexusLink` produces for the SyncCompletion test's
@@ -1717,7 +1664,6 @@ mod tests {
                     request: std::time::Duration::from_micros(1500999),
                     headers,
                 },
-                &Url::parse("https://example.test/operation").unwrap(),
             )
             .unwrap()
             .build()
@@ -1756,6 +1702,14 @@ mod tests {
     #[test]
     fn transport_failures_use_go_post_errors_and_mask_passwords() {
         let url = Url::parse("https://user:p%40ss@h/svc/op/cancel").unwrap();
+        let transport_failure = |url: &Url, timed_out, error: &std::io::Error| {
+            post_error(
+                url.as_str(),
+                &[],
+                None,
+                transport_failure_cause(url, timed_out, error),
+            )
+        };
         let deadline = transport_failure(
             &url,
             true,
@@ -1826,8 +1780,8 @@ mod tests {
                     request: std::time::Duration::from_secs(3),
                     headers: [("x-tenant".into(), "secret\nvalue".into())].into(),
                 },
-                &Url::parse(&url).unwrap(),
             )
+            .map_err(|error| post_error(&url, &[], None, error))
             .unwrap_err();
             assert_eq!(
                 err.to_string(),
@@ -1865,7 +1819,6 @@ mod tests {
                 request: std::time::Duration::from_secs(3),
                 headers,
             },
-            &start_url,
         )
         .unwrap()
         .build()
@@ -1899,7 +1852,6 @@ mod tests {
                 request: std::time::Duration::from_secs(2),
                 headers,
             },
-            &Url::parse(url).unwrap(),
         )
         .unwrap()
         .build()
@@ -2290,6 +2242,21 @@ mod tests {
             assert_eq!(result.0[0].metadata["encoding"], b"json/protobuf");
             assert_eq!(result.0[0].metadata["messageType"], b"a\xff");
         }
+    }
+
+    #[test]
+    fn mime_folds_single_unicode_scalars_only_where_go_accepts_them() {
+        assert_eq!(
+            parse_media_type("applİcation/K").unwrap().0,
+            "application/k"
+        );
+        let (_, params) =
+            parse_media_type("application/json; format=protobuf; message-type*=\"us-ascİİ''a%FF\"")
+                .unwrap();
+        assert_eq!(params["message-type"], b"a\xff");
+        assert!(parse_media_type("appli\u{307}cation/json").is_none());
+        assert!(parse_media_type("application/json; tİtle=a").is_none());
+        assert!(parse_media_type("application/json; x*=us-ascİİ''a").is_none());
     }
 
     #[test]
@@ -2844,6 +2811,59 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_callback_errors_use_status_and_retry_header() {
+        for (code, header, retryable, expected) in [
+            (400, None, false, "handler error (BAD_REQUEST)"),
+            (400, Some("True"), true, "handler error (BAD_REQUEST)"),
+            (503, Some("FALSE"), false, "handler error (UNAVAILABLE)"),
+            (503, Some("invalid"), true, "handler error (UNAVAILABLE)"),
+            (
+                502,
+                Some("false"),
+                true,
+                r#"unexpected response status: "502 Bad Gateway""#,
+            ),
+        ] {
+            let mut response = http::Response::builder()
+                .status(code)
+                .header("content-type", "application/json");
+            if let Some(value) = header {
+                response = response.header(HEADER_RETRYABLE, value);
+            }
+            let mut body = br#"{"metadata":{"type":"nexus.HandlerError"},"message":"discard","details":{"type":"INTERNAL"}}"#.to_vec();
+            body.resize(3 * 1024 * 1024, b' ');
+            let response = response.body(body).unwrap();
+            let detail = expected.to_owned();
+            assert_eq!(
+                completion_response(response.into()).await,
+                if retryable {
+                    CompletionDeliveryOutcome::RetryableError { detail }
+                } else {
+                    CompletionDeliveryOutcome::NonRetryableError { detail }
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_error_at_the_limit_keeps_the_handler_message() {
+        let mut body = br#"{"metadata":{"type":"nexus.HandlerError"},"message":"try later","details":{"type":"INTERNAL"}}"#.to_vec();
+        body.resize(NEXUS_PAYLOAD_SIZE_LIMIT, b' ');
+        let response = http::Response::builder()
+            .status(400)
+            .header(HEADER_RETRYABLE, "false")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        assert_eq!(
+            completion_response(response.into()).await,
+            CompletionDeliveryOutcome::RetryableError {
+                detail: "handler error (INTERNAL): try later".into(),
+            }
+        );
     }
 
     #[tokio::test]

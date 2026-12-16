@@ -1,15 +1,15 @@
 //! Dynamic protobuf success and `google.rpc.Status` HTTP rendering.
 
+use super::{
+    HttpApiDispatch, HttpApiError, JsonRepresentation, encode_json_message, json::encode_status,
+};
 use prost::Message as _;
 use prost_reflect::{DynamicMessage, MessageDescriptor};
-use serde_json::{Map, Value};
-
-use super::{HttpApiDispatch, HttpApiError, JsonRepresentation, encode_json_message};
 
 /// Fully rendered HTTP response payload returned to the app transport.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpApiRenderedResponse {
-    /// HTTP status selected by gRPC-Gateway's v1.31.0 mapping.
+    /// HTTP status selected by the gRPC-Gateway mapping in Temporal v1.32.0.
     pub status: u16,
     /// Temporal JSON media type selected for this request.
     pub content_type: &'static str,
@@ -53,13 +53,23 @@ pub fn render_error(
             details: Vec::new(),
         }
     };
-    let body = status_json(pool, &status)?;
-    let body = if representation.pretty {
-        serde_json::to_vec_pretty(&body)
-    } else {
-        serde_json::to_vec(&body)
-    }
-    .map_err(|error| HttpApiError::InvalidGrpcResponse(error.to_string()))?;
+    let Ok(body) = encode_status(
+        pool,
+        status.code,
+        &status.message,
+        &status.details,
+        representation,
+    ) else {
+        // An error encoding the status itself cannot go through the same
+        // marshaler again. This fallback also replaces the selected media
+        // type (service/frontend/http_api_server.go:303-313 @ v1.32.0).
+        return Ok(HttpApiRenderedResponse {
+            status: 500,
+            content_type: "application/json",
+            body: br#"{"code": 13, "message": "failed to marshal error message"}"#.to_vec(),
+            www_authenticate: None,
+        });
+    };
     Ok(HttpApiRenderedResponse {
         status: grpc_code_to_http(code),
         content_type: representation.content_type(),
@@ -76,46 +86,6 @@ struct RpcStatus {
     message: String,
     #[prost(message, repeated, tag = "3")]
     details: Vec<prost_types::Any>,
-}
-
-fn status_json(
-    pool: &prost_reflect::DescriptorPool,
-    status: &RpcStatus,
-) -> Result<Value, HttpApiError> {
-    let mut object = Map::new();
-    object.insert("code".to_owned(), Value::from(status.code));
-    object.insert("message".to_owned(), Value::String(status.message.clone()));
-    if !status.details.is_empty() {
-        let details = status
-            .details
-            .iter()
-            .map(|detail| any_json(pool, detail))
-            .collect::<Result<Vec<_>, _>>()?;
-        object.insert("details".to_owned(), Value::Array(details));
-    }
-    Ok(Value::Object(object))
-}
-
-fn any_json(
-    pool: &prost_reflect::DescriptorPool,
-    any: &prost_types::Any,
-) -> Result<Value, HttpApiError> {
-    let type_name = any.type_url.rsplit('/').next().unwrap_or_default();
-    let descriptor = pool.get_message_by_name(type_name).ok_or_else(|| {
-        HttpApiError::Descriptor(format!("unknown status detail type `{}`", any.type_url))
-    })?;
-    let message = DynamicMessage::decode(descriptor, any.value.as_slice())
-        .map_err(|error| HttpApiError::InvalidGrpcResponse(error.to_string()))?;
-    let mut value = serde_json::to_value(&message)
-        .map_err(|error| HttpApiError::InvalidGrpcResponse(error.to_string()))?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        HttpApiError::InvalidGrpcResponse("status detail did not encode as an object".to_owned())
-    })?;
-    // ProtoJSON renders Any by merging the unpacked message with its type URL.
-    // The response descriptor pool contains all Temporal error-detail messages,
-    // so no runtime registry or reflection service is required.
-    object.insert("@type".to_owned(), Value::String(any.type_url.clone()));
-    Ok(value)
 }
 
 fn grpc_code_to_http(code: i32) -> u16 {
@@ -139,6 +109,7 @@ fn grpc_code_to_http(code: i32) -> u16 {
 mod tests {
     use proptest::prelude::*;
     use prost_reflect::DescriptorPool;
+    use serde_json::Value;
 
     use super::*;
 
@@ -202,6 +173,114 @@ mod tests {
     }
 
     #[test]
+    fn typed_status_details_use_the_selected_payload_representation() {
+        let pool =
+            DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).expect("descriptor");
+        let descriptor = pool
+            .get_message_by_name("temporal.api.errordetails.v1.QueryFailedFailure")
+            .unwrap();
+        let render = |input: &[u8], payload_shorthand| {
+            let detail =
+                crate::http_api::decode_json_message(descriptor.clone(), input, false).unwrap();
+            let status = RpcStatus {
+                code: 3,
+                message: "failed".into(),
+                details: vec![prost_types::Any {
+                    type_url: format!("type.googleapis.com/{}", descriptor.full_name()),
+                    value: detail.encode_to_vec(),
+                }],
+            };
+            render_error(
+                &descriptor,
+                JsonRepresentation {
+                    payload_shorthand,
+                    pretty: false,
+                },
+                3,
+                "",
+                Some(&status.encode_to_vec()),
+            )
+            .unwrap()
+        };
+        let detail = br#"{"failure":{"message":"query","encodedAttributes":{"metadata":{"encoding":"anNvbi9wbGFpbg=="},"data":"W10="}}}"#;
+        assert_eq!(render(detail, true).body, br#"{"code":3,"message":"failed","details":[{"@type":"type.googleapis.com/temporal.api.errordetails.v1.QueryFailedFailure","failure":{"message":"query","encodedAttributes":null}}]}"#);
+        assert!(String::from_utf8(render(detail, false).body).unwrap().contains(r#""encodedAttributes":{"metadata":{"encoding":"anNvbi9wbGFpbg=="},"data":"W10="}"#));
+        let invalid = render(
+            br#"{"failure":{"encodedAttributes":{"metadata":{"encoding":"anNvbi9wbGFpbg=="}}}}"#,
+            true,
+        );
+        assert_eq!(invalid.status, 500);
+        assert_eq!(
+            invalid.body,
+            br#"{"code": 13, "message": "failed to marshal error message"}"#
+        );
+    }
+
+    #[test]
+    fn status_omits_proto3_defaults() {
+        let pool = DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).unwrap();
+        let source = pool
+            .get_message_by_name("temporal.api.common.v1.RetryPolicy")
+            .unwrap();
+        for (code, message, expected) in [
+            (3, "", r#"{"code":3}"#),
+            (0, "ok", r#"{"message":"ok"}"#),
+            (0, "", "{}"),
+        ] {
+            let rendered =
+                render_error(&source, JsonRepresentation::default(), code, message, None).unwrap();
+            assert_eq!(rendered.body, expected.as_bytes());
+        }
+        assert_eq!(
+            encode_status(
+                &pool,
+                0,
+                "",
+                &[prost_types::Any::default()],
+                JsonRepresentation::default()
+            )
+            .unwrap(),
+            br#"{"details":[{}]}"#
+        );
+    }
+
+    #[test]
+    fn unresolvable_or_undecodable_details_use_the_fixed_internal_error() {
+        let pool = DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).unwrap();
+        let source = pool
+            .get_message_by_name("temporal.api.common.v1.RetryPolicy")
+            .unwrap();
+        for (name, value) in [("no.such.Type", vec![]), (source.full_name(), vec![0xff])] {
+            let status = RpcStatus {
+                code: 16,
+                message: "denied".into(),
+                details: vec![prost_types::Any {
+                    type_url: format!("type.googleapis.com/{name}"),
+                    value,
+                }],
+            };
+            let rendered = render_error(
+                &source,
+                JsonRepresentation {
+                    pretty: true,
+                    payload_shorthand: false,
+                },
+                status.code,
+                &status.message,
+                Some(&status.encode_to_vec()),
+            )
+            .unwrap();
+            assert_eq!(rendered.status, 500);
+            assert_eq!(rendered.content_type, "application/json");
+            assert_eq!(rendered.www_authenticate, None);
+            assert_eq!(
+                rendered.body,
+                br#"{"code": 13, "message": "failed to marshal error message"}"#
+            );
+        }
+    }
+
+    #[test]
     fn pretty_error_uses_two_spaces_without_a_trailing_newline() {
         let pool =
             DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).expect("descriptor");
@@ -227,6 +306,7 @@ mod tests {
 
     proptest! {
         // Feature: edge-http-api-gateway, Property 9
+        // Populated status fields survive and default fields are absent.
         #[test]
         fn status_code_and_message_survive_http_mapping(
             code in 0_i32..=16,
@@ -245,8 +325,8 @@ mod tests {
                 None,
             ).expect("response");
             let body = serde_json::from_slice::<Value>(&rendered.body).expect("JSON");
-            prop_assert_eq!(body["code"].as_i64(), Some(i64::from(code)));
-            prop_assert_eq!(body["message"].as_str(), Some(message.as_str()));
+            prop_assert_eq!(body.get("code").cloned(), (code != 0).then(|| Value::from(code)));
+            prop_assert_eq!(body.get("message").cloned(), (!message.is_empty()).then(|| Value::from(message.as_str())));
             prop_assert_eq!(rendered.status, grpc_code_to_http(code));
             prop_assert_eq!(rendered.www_authenticate.is_some(), code == 16);
         }

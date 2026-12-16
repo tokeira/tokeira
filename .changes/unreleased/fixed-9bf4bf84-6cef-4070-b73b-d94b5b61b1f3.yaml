@@ -1,0 +1,5 @@
+kind: fixed
+body: HTTP payload shorthand writes empty arrays in payload data as null and keeps an empty payload list as an array.
+time: 2026-12-16T01:34:52+00:00
+custom:
+    Slice: 9bf4bf84-6cef-4070-b73b-d94b5b61b1f3

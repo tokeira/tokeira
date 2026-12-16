@@ -1,19 +1,18 @@
 //! Canonical protobuf JSON and Temporal payload-shorthand transforms.
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::sync::OnceLock;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use prost_reflect::{
-    DeserializeOptions, DynamicMessage, Kind, MapKey, MessageDescriptor, ReflectMessage,
-    Value as ProtoValue,
+    DeserializeOptions, DynamicMessage, Kind, MapKey, MessageDescriptor, Value as ProtoValue,
 };
 use serde_json::{Map, Value};
 
-use super::{
-    HttpApiError,
-    go_json::{self, Target},
-};
+use super::HttpApiError;
 
+mod writer;
+
+pub(super) use writer::encode_status;
 const PAYLOAD: &str = "temporal.api.common.v1.Payload";
 const PAYLOADS: &str = "temporal.api.common.v1.Payloads";
 const ENCODING: &str = "encoding";
@@ -269,17 +268,7 @@ pub fn encode_json_message(
     message: &DynamicMessage,
     representation: JsonRepresentation,
 ) -> Result<Vec<u8>, HttpApiError> {
-    let mut value = serde_json::to_value(message)
-        .map_err(|error| HttpApiError::InvalidGrpcResponse(error.to_string()))?;
-    if representation.payload_shorthand {
-        contract_message(&message.descriptor(), &mut value)?;
-    }
-    if representation.pretty {
-        serde_json::to_vec_pretty(&value)
-    } else {
-        serde_json::to_vec(&value)
-    }
-    .map_err(|error| HttpApiError::InvalidGrpcResponse(error.to_string()))
+    writer::encode(message, representation)
 }
 
 fn dynamic_from_value(
@@ -317,48 +306,16 @@ fn expand_message(descriptor: &MessageDescriptor, value: &mut Value) -> Result<(
         let Some(field_value) = object.get_mut(key) else {
             continue;
         };
-        transform_field(
-            field.kind(),
-            field.is_list(),
-            field.is_map(),
-            field_value,
-            true,
-        )?;
+        expand_field(field.kind(), field.is_list(), field.is_map(), field_value)?;
     }
     Ok(())
 }
 
-fn contract_message(descriptor: &MessageDescriptor, value: &mut Value) -> Result<(), HttpApiError> {
-    match descriptor.full_name() {
-        PAYLOAD => return contract_payload_in_place(value),
-        PAYLOADS => return contract_payloads(value),
-        _ => {}
-    }
-    let Some(object) = value.as_object_mut() else {
-        return Ok(());
-    };
-    for field in descriptor.fields() {
-        let key = field.json_name();
-        let Some(field_value) = object.get_mut(key) else {
-            continue;
-        };
-        transform_field(
-            field.kind(),
-            field.is_list(),
-            field.is_map(),
-            field_value,
-            false,
-        )?;
-    }
-    Ok(())
-}
-
-fn transform_field(
+fn expand_field(
     kind: Kind,
     is_list: bool,
     is_map: bool,
     value: &mut Value,
-    expanding: bool,
 ) -> Result<(), HttpApiError> {
     let Kind::Message(message) = kind else {
         return Ok(());
@@ -376,27 +333,17 @@ fn transform_field(
         };
         if let Some(values) = value.as_object_mut() {
             for value in values.values_mut() {
-                if expanding {
-                    expand_message(&message, value)?;
-                } else {
-                    contract_message(&message, value)?;
-                }
+                expand_message(&message, value)?;
             }
         }
     } else if is_list {
         if let Some(values) = value.as_array_mut() {
             for value in values {
-                if expanding {
-                    expand_message(&message, value)?;
-                } else {
-                    contract_message(&message, value)?;
-                }
+                expand_message(&message, value)?;
             }
         }
-    } else if expanding {
-        expand_message(&message, value)?;
     } else {
-        contract_message(&message, value)?;
+        expand_message(&message, value)?;
     }
     Ok(())
 }
@@ -508,50 +455,6 @@ fn is_canonical_payload(value: &Value) -> bool {
         })
 }
 
-fn contract_payloads(value: &mut Value) -> Result<(), HttpApiError> {
-    let Some(object) = value.as_object_mut() else {
-        return Ok(());
-    };
-    let Some(payloads) = object.get_mut("payloads").and_then(Value::as_array_mut) else {
-        *value = Value::Array(Vec::new());
-        return Ok(());
-    };
-    // v1.32.0 converts the members in order and stops at the first that has no
-    // shorthand or fails. A failure there fails the list; a member without a
-    // shorthand leaves the list in the canonical `{"payloads":[...]}` form, and
-    // each member is then written on its own, as shorthand where it has one
-    // (`Payloads.MaybeMarshalProtoJSON`,
-    // internal/temporalcommonv1/payload_json.go:240-262, and `marshalMessage`,
-    // internal/protojson/json_marshal.go:184-191, in go.temporal.io/api v1.63.5).
-    // So a `json/plain` `1` beside a `binary/plain` member is written as
-    // `{"payloads":[1,{...}]}`, and a member after that one that fails names
-    // `*common.Payload`, not `*common.Payloads`.
-    let mut shorthand = Vec::with_capacity(payloads.len());
-    for payload in payloads.iter() {
-        match payload_shorthand(payload)? {
-            Shorthand::Value(value) => shorthand.push(value),
-            Shorthand::Unhandled => {
-                for payload in payloads.iter_mut() {
-                    contract_payload_in_place(payload)?;
-                }
-                return Ok(());
-            }
-            Shorthand::Failed(error) => return Err(shorthand_failure("Payloads", &error)),
-        }
-    }
-    *value = Value::Array(shorthand);
-    Ok(())
-}
-
-fn contract_payload_in_place(value: &mut Value) -> Result<(), HttpApiError> {
-    match payload_shorthand(value)? {
-        Shorthand::Value(shorthand) => *value = shorthand,
-        Shorthand::Unhandled => {}
-        Shorthand::Failed(error) => return Err(shorthand_failure("Payload", &error)),
-    }
-    Ok(())
-}
-
 /// v1.32.0's message for a payload whose data can't be written as shorthand: the
 /// protojson encoder wraps the decoder's error with the Go type of the message
 /// that failed (`marshalMessage`, internal/protojson/json_marshal.go:185-187 in
@@ -564,45 +467,23 @@ fn shorthand_failure(message: &str, error: &str) -> HttpApiError {
     ))
 }
 
-/// What one payload becomes under the shorthand (`toJSONShorthand`,
-/// internal/temporalcommonv1/payload_json.go:350-385 in go.temporal.io/api
-/// v1.63.5).
+// Eligibility depends only on metadata. Check it before opening a Payloads
+// array, so the list can retain its wrapper without decoding data twice
+// (internal/temporalcommonv1/payload_json.go:244-262,351-385 @ v1.32.0).
 #[derive(Debug)]
 enum Shorthand {
-    /// The payload is written as this value.
-    Value(Value),
-    /// The payload has no shorthand and is written in the canonical form.
-    Unhandled,
-    /// The payload's data can't be decoded; the text is Go's error.
-    Failed(String),
+    BinaryNull,
+    Plain,
+    Protobuf(String),
 }
 
-fn payload_shorthand(value: &Value) -> Result<Shorthand, HttpApiError> {
-    let Some(object) = value.as_object() else {
-        return Ok(Shorthand::Unhandled);
-    };
-    let Some(metadata_object) = object.get("metadata").and_then(Value::as_object) else {
-        return Ok(Shorthand::Unhandled);
-    };
-    let metadata = decode_metadata(metadata_object)?;
-    let encoding = metadata
-        .get(ENCODING)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    match encoding {
-        // A `binary/null` payload, whatever else it holds, and `json/plain`
-        // data `null` both leave v1.32.0 a nil value, which it writes as the
-        // canonical `binary/null` payload, not as `null` (`marshal`,
-        // internal/temporalcommonv1/payload_json.go:204-220, 354-356).
-        b"binary/null" => Ok(Shorthand::Value(binary_null())),
-        b"json/plain" if metadata.len() == 1 => {
-            let data = decode_payload_data(object)?;
-            Ok(match serde_json::from_slice(&data) {
-                Ok(Value::Null) => Shorthand::Value(binary_null()),
-                Ok(decoded) => Shorthand::Value(decoded),
-                Err(error) => Shorthand::Failed(go_json_error(&data, Target::Any, &error)),
-            })
-        }
+fn payload_shorthand(value: &DynamicMessage) -> Option<Shorthand> {
+    let metadata = value.get_field_by_name("metadata")?;
+    let metadata = metadata.as_map()?;
+    let bytes = |key: &str| metadata.get(&MapKey::String(key.to_owned()))?.as_bytes();
+    match bytes(ENCODING)?.as_ref() {
+        b"binary/null" => Some(Shorthand::BinaryNull),
+        b"json/plain" if metadata.len() == 1 => Some(Shorthand::Plain),
         b"json/protobuf" if metadata.len() == 2 => {
             // The message type is written as a JSON string, so one that isn't
             // UTF-8 keeps the canonical form, whose base64 carries its bytes.
@@ -615,32 +496,10 @@ fn payload_shorthand(value: &Value) -> Result<Shorthand, HttpApiError> {
             // rest of the object follows, so the type `pkg.` `ff` `Name` comes
             // out as `"_protoMessageType":"pkg.,"value":1` (go.temporal.io/api
             // v1.63.5, the module v1.32.0 builds against).
-            let Some(message_type) = metadata
-                .get(MESSAGE_TYPE)
+            bytes(MESSAGE_TYPE)
                 .filter(|value| !value.is_empty())
                 .and_then(|value| std::str::from_utf8(value).ok())
-            else {
-                return Ok(Shorthand::Unhandled);
-            };
-            let data = decode_payload_data(object)?;
-            Ok(match serde_json::from_slice(&data) {
-                // Data `null` decodes to a nil map, which takes no message type
-                // and is written as `{}` (payload_json.go:366-381, 172-176).
-                Ok(Value::Null) => Shorthand::Value(Value::Object(Map::new())),
-                Ok(Value::Object(mut decoded)) => {
-                    decoded.insert(
-                        PROTO_TYPE_KEY.to_owned(),
-                        Value::String(message_type.to_owned()),
-                    );
-                    Shorthand::Value(Value::Object(decoded))
-                }
-                Ok(_) => Shorthand::Failed(
-                    go_json::unmarshal_error(&data, Target::Object).unwrap_or_else(|| {
-                        "json/protobuf payload data is not an object".to_owned()
-                    }),
-                ),
-                Err(error) => Shorthand::Failed(go_json_error(&data, Target::Object, &error)),
-            })
+                .map(|name| Shorthand::Protobuf(name.to_owned()))
         }
         // Any other encoding has no shorthand and keeps the canonical form, as
         // in v1.32.0: `toJSONShorthand` reports it unhandled, and an unhandled
@@ -648,55 +507,26 @@ fn payload_shorthand(value: &Value) -> Result<Shorthand, HttpApiError> {
         // (internal/temporalcommonv1/payload_json.go:248-250, 325-327, 382-383
         // and internal/protojson/json_marshal.go:184-191 in go.temporal.io/api
         // v1.63.5).
-        _ => Ok(Shorthand::Unhandled),
+        _ => None,
     }
-}
-
-/// Go's error for data Tokeira's decoder refused. Data Go reads, such as a
-/// string that isn't UTF-8 or nesting deeper than serde_json's bound, keeps
-/// serde_json's text, a difference `.kiro/specs/edge-http-api-gateway/` records.
-fn go_json_error(data: &[u8], target: Target, error: &serde_json::Error) -> String {
-    go_json::unmarshal_error(data, target).unwrap_or_else(|| error.to_string())
-}
-
-fn binary_null() -> Value {
-    serde_json::json!({
-        "metadata": { ENCODING: STANDARD.encode(b"binary/null") }
-    })
-}
-
-fn decode_metadata(object: &Map<String, Value>) -> Result<HashMap<String, Vec<u8>>, HttpApiError> {
-    object
-        .iter()
-        .map(|(key, value)| {
-            let encoded = value.as_str().ok_or_else(|| {
-                HttpApiError::InvalidGrpcResponse("payload metadata is not base64 text".to_owned())
-            })?;
-            STANDARD
-                .decode(encoded)
-                .map(|value| (key.clone(), value))
-                .map_err(|error| HttpApiError::InvalidGrpcResponse(error.to_string()))
-        })
-        .collect()
-}
-
-fn decode_payload_data(object: &Map<String, Value>) -> Result<Vec<u8>, HttpApiError> {
-    let encoded = object
-        .get("data")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    STANDARD
-        .decode(encoded)
-        .map_err(|error| HttpApiError::InvalidGrpcResponse(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
+    mod numbers;
+    mod shorthand;
+
     use proptest::prelude::*;
     use prost::Message as _;
     use prost_reflect::DescriptorPool;
 
     use super::*;
+
+    fn binary_null() -> Value {
+        serde_json::json!({
+            "metadata": { ENCODING: STANDARD.encode(b"binary/null") }
+        })
+    }
 
     fn pool() -> DescriptorPool {
         DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).expect("descriptor")

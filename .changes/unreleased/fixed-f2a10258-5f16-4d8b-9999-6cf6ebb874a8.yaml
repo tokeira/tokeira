@@ -1,0 +1,5 @@
+kind: fixed
+body: HTTP status JSON omits default fields and returns Temporal’s fixed HTTP 500 body with code 13 when an error detail cannot be written.
+time: 2026-12-16T02:03:54+00:00
+custom:
+    Slice: f2a10258-5f16-4d8b-9999-6cf6ebb874a8

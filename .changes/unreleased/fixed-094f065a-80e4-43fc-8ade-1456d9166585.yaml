@@ -1,0 +1,5 @@
+kind: fixed
+body: HTTP payload shorthand accepts 10,000 levels of JSON nesting and replaces invalid UTF-8 bytes and unpaired surrogates in strings with U+FFFD.
+time: 2026-12-16T01:34:52+00:00
+custom:
+    Slice: 094f065a-80e4-43fc-8ade-1456d9166585

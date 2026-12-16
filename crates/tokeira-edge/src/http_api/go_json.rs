@@ -1,25 +1,13 @@
-//! Go's `encoding/json` error text for payload data the shorthand can't write.
+//! Decode payload data for the HTTP shorthand. Temporal reads json/plain into
+//! an interface and json/protobuf into a string-keyed map before writing either
+//! (internal/temporalcommonv1/payload_json.go:351-385 @ v1.32.0, API v1.63.5).
 //!
-//! Under the payload shorthand, v1.32.0 decodes a `json/plain` payload's data
-//! into a Go `interface{}` and a `json/protobuf` payload's data into a
-//! `map[string]interface{}` with `encoding/json`'s `Unmarshal`, and an error
-//! from that call becomes the message of the failed response
-//! (`toJSONShorthand`, `internal/temporalcommonv1/payload_json.go:353-381` in
-//! `go.temporal.io/api` v1.63.5, the module v1.32.0 builds against). This module
-//! gives the text `Unmarshal` would give for the data a client can store:
-//!
-//! - a syntax error, found by walking the bytes as Go's scanner does, so the
-//!   context, such as `looking for beginning of object key string`, and the
-//!   offending byte match (`src/encoding/json/scanner.go:30-45, 159-612` in
-//!   Go 1.26.8, the toolchain v1.32.0 builds with, without the `jsonv2`
-//!   experiment);
-//! - an array, string, number or `true`/`false` where an object is expected,
-//!   and a number too large for a `float64` (`src/encoding/json/decode.go:135-140,
-//!   516, 838-847, 922, 944, 989` there).
-//!
-//! It returns `None` for data `Unmarshal` accepts; the caller then has data Go
-//! reads and Tokeira's decoder doesn't, which `.kiro/specs/edge-http-api-gateway/`
-//! records.
+//! Syntax errors take precedence over type errors, even a number overflow at
+//! the start of a malformed document (Go 1.26.8 encoding/json/decode.go:102-110).
+//! The scanner also proves the bounds of every token for the second pass.
+//! Both passes and destruction must be safe at Go's full nesting limit.
+
+use std::collections::BTreeMap;
 
 use tokeira_runtime::go_quote::go_quote;
 
@@ -32,16 +20,26 @@ pub(super) enum Target {
     Object,
 }
 
-/// Go's nesting bound, past which its scanner fails (`maxNestingDepth`,
-/// `src/encoding/json/scanner.go:96`).
+// The bound applies to open objects and arrays in one payload, regardless of
+// the depth of the enclosing response (Go 1.26.8 encoding/json/scanner.go:148,
+// 180-185, 224-227). Store links as indices so even drop needs no recursion.
 const MAX_NESTING_DEPTH: usize = 10_000;
 
-/// The text of the error Go's `json.Unmarshal(data, &target)` returns, or `None`
-/// when it returns none.
-pub(super) fn unmarshal_error(data: &[u8], target: Target) -> Option<String> {
-    if let Err(message) = check_valid(data) {
-        return Some(message);
-    }
+/// One value in a validated document. Children refer to positions in the same
+/// vector. Object keys compare by decoded UTF-8 bytes and the last duplicate wins.
+#[derive(Debug)]
+pub(super) enum Node {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Array(Vec<usize>),
+    Object(BTreeMap<String, usize>),
+}
+
+/// The first node is the root. Return Go's error text on syntax or type failure.
+pub(super) fn decode(data: &[u8], target: Target) -> Result<Vec<Node>, String> {
+    check_valid(data)?;
     // The data is valid JSON, so its first byte that isn't space names the kind
     // of its top-level value. Go skips a value of the wrong kind whole, so a
     // number inside it is never converted and the kind is the only error.
@@ -54,57 +52,139 @@ pub(super) fn unmarshal_error(data: &[u8], target: Target) -> Option<String> {
             _ => Some("number"),
         };
         if let Some(kind) = kind {
-            return Some(type_error(kind, "map[string]interface {}"));
+            return Err(type_error(kind, "map[string]interface {}"));
         }
     }
-    // Every number decoded into an `interface{}` goes through
-    // `strconv.ParseFloat`, which fails only when the value is out of range;
-    // Go keeps the first such error in document order.
-    first_overflowing_number(data)
-        .map(|literal| type_error(&format!("number {literal}"), "float64"))
+
+    let mut nodes = Vec::new();
+    let mut parents: Vec<usize> = Vec::new();
+    let mut key = None;
+    let mut pos = 0;
+    while pos < data.len() {
+        let byte = data[pos];
+        pos += 1;
+        let node = match byte {
+            b'{' => Node::Object(BTreeMap::new()),
+            b'[' => Node::Array(Vec::new()),
+            b'}' | b']' => {
+                parents.pop();
+                continue;
+            }
+            b'"' => {
+                let text = read_string(data, &mut pos);
+                if key.is_none()
+                    && parents
+                        .last()
+                        .is_some_and(|&i| matches!(nodes[i], Node::Object(_)))
+                {
+                    key = Some(text);
+                    continue;
+                }
+                Node::Text(text)
+            }
+            b'n' => {
+                pos += 3;
+                Node::Null
+            }
+            b't' | b'f' => {
+                pos += if byte == b't' { 3 } else { 4 };
+                Node::Bool(byte == b't')
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = pos - 1;
+                while pos < data.len()
+                    && matches!(data[pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
+                    pos += 1;
+                }
+                // Parse the original digits once. An intermediate JSON number
+                // can lose a rounding bit (Go encoding/json/decode.go:838-847).
+                let literal =
+                    std::str::from_utf8(&data[start..pos]).expect("validated ASCII number");
+                let number = literal.parse::<f64>().expect("validated JSON number");
+                if !number.is_finite() {
+                    return Err(type_error(&format!("number {literal}"), "float64"));
+                }
+                Node::Number(number)
+            }
+            _ => continue, // Separators and whitespace were checked in context.
+        };
+        let index = nodes.len();
+        if let Some(&parent) = parents.last() {
+            match &mut nodes[parent] {
+                Node::Object(fields) => {
+                    fields.insert(key.take().expect("validated object key"), index);
+                }
+                Node::Array(elements) => elements.push(index),
+                _ => unreachable!("only containers have children"),
+            }
+        }
+        if matches!(node, Node::Array(_) | Node::Object(_)) {
+            parents.push(index);
+        }
+        nodes.push(node);
+    }
+    Ok(nodes)
 }
 
 fn type_error(value: &str, go_type: &str) -> String {
     format!("json: cannot unmarshal {value} into Go value of type {go_type}")
 }
 
-fn first_overflowing_number(data: &[u8]) -> Option<String> {
-    let mut index = 0;
-    let mut in_string = false;
-    while index < data.len() {
-        let byte = data[index];
-        if in_string {
-            match byte {
-                b'\\' => index += 1,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            index += 1;
-            continue;
+// Only payload data uses encoding/json's replacement rules. A malformed
+// multibyte prefix consumes one byte per replacement, and a high surrogate
+// consumes the next escape only if they pair (Go 1.26.8 encoding/json/decode.go:
+// 1265-1297 and unicode/utf8/utf8.go:157-206).
+fn read_string(data: &[u8], pos: &mut usize) -> String {
+    let mut text = String::new();
+    loop {
+        let start = *pos;
+        while !matches!(data[*pos], b'"' | b'\\') {
+            *pos += 1;
         }
-        match byte {
-            b'"' => in_string = true,
-            b'-' | b'0'..=b'9' => {
-                let start = index;
-                while index < data.len()
-                    && matches!(data[index], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-                {
-                    index += 1;
-                }
-                // The scanner accepted the literal, so it is ASCII. Rust and Go
-                // both round to the nearest `f64`, so they agree on which
-                // literals overflow to infinity.
-                let literal = String::from_utf8_lossy(&data[start..index]);
-                if literal.parse::<f64>().is_ok_and(f64::is_infinite) {
-                    return Some(literal.into_owned());
-                }
-                continue;
-            }
-            _ => {}
+        for chunk in data[start..*pos].utf8_chunks() {
+            text.push_str(chunk.valid());
+            text.extend(std::iter::repeat_n(
+                char::REPLACEMENT_CHARACTER,
+                chunk.invalid().len(),
+            ));
         }
-        index += 1;
+        *pos += 1;
+        if data[*pos - 1] == b'"' {
+            return text;
+        }
+        let escape = data[*pos];
+        *pos += 1;
+        text.push(match escape {
+            b'u' => {
+                let first = hex_quad(&data[*pos..*pos + 4]);
+                *pos += 4;
+                if (0xd800..=0xdbff).contains(&first) && data[*pos..].starts_with(br"\u") {
+                    let second = hex_quad(&data[*pos + 2..*pos + 6]);
+                    if (0xdc00..=0xdfff).contains(&second) {
+                        *pos += 6;
+                        char::from_u32(0x10000 + ((first - 0xd800) << 10) + second - 0xdc00)
+                            .expect("paired surrogates encode a scalar")
+                    } else {
+                        char::REPLACEMENT_CHARACTER
+                    }
+                } else {
+                    char::from_u32(first).unwrap_or(char::REPLACEMENT_CHARACTER)
+                }
+            }
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            _ => char::from(escape),
+        });
     }
-    None
+}
+
+fn hex_quad(bytes: &[u8]) -> u32 {
+    u32::from_str_radix(std::str::from_utf8(bytes).expect("ASCII escape"), 16)
+        .expect("validated hexadecimal escape")
 }
 
 fn is_space(byte: u8) -> bool {
@@ -409,6 +489,10 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unmarshal_error(data: &[u8], target: Target) -> Option<String> {
+        decode(data, target).err()
+    }
 
     // Each expectation is the text Go 1.26.8's `json.Unmarshal` returns for the
     // input, read from `src/encoding/json/scanner.go` and `decode.go`.

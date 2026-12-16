@@ -1,0 +1,5 @@
+kind: fixed
+body: HTTP payload shorthand rounds numbers to float64 and uses Temporal’s decimal and exponent formats, including negative zero.
+time: 2026-12-16T01:34:52+00:00
+custom:
+    Slice: 262c1434-afe3-4fb2-842a-ab2636745fd0

@@ -7,8 +7,9 @@ The work is confined to the public proto assets, config, compatibility edge, `to
 wiring, observability/conformance seams, and the Temporal fork's Shape-2 harness. No task changes the
 kernel, runtime, storage, history, or projection planes.
 
-Every behavior task is grounded in `http_api_server.go`, `protojson_marshaler.go`,
-`openapi_http_handler.go`, generated API gateway handlers, and `tests/http_api_test.go @ v1.31.0`.
+JSON response behavior follows `service/frontend/http_api_server.go:118-127,303-317` and
+`service/frontend/protojson_marshaler.go:34-67 @ v1.32.0`. The other gateway contracts cite
+their reference versions in the requirements.
 The Rust shape remains Tokeira-native: one immutable descriptor catalog and one same-process Tonic
 dispatch, with no copied Temporal service architecture.
 
@@ -54,8 +55,8 @@ dispatch, with no copied Temporal service architecture.
     - _Requirements: 4.4, 4.6, 5.8, 9.3-9.4_
   - [x] 3.2 Implement descriptor-guided `Payload`/`Payloads` shorthand expansion and contraction,
     including `binary/null`, compact `json/plain`, `_protoMessageType`, canonical-input detection,
-    exact metadata eligibility, and all-or-nothing list fallback. Property-test eligible round trips
-    and ineligible fallback (Property 5, at least 100 cases).
+    exact metadata eligibility, and the canonical wrapper for mixed lists. Property-test shorthand
+    output and wire preservation (Property 5, at least 100 cases).
     - _Requirements: 6.1-6.9_
   - [x] 3.3 Implement the four inbound/outbound media modes plus `pretty` and
     `noPayloadShorthand` query overrides. Add goldens for compact no-newline and two-space pretty
@@ -193,6 +194,33 @@ dispatch, with no copied Temporal service architecture.
       pins that other maps are left alone.
     - _Requirements: 6.10_
 
+- [x] 14. Write HTTP payload shorthand as Temporal v1.32.0 does
+  - [x] 14.1 Decode eligible data with Go's string, number and nesting rules
+    - DONE. The scanner bounds an iterative decoder and writer. Tests cover replacement
+      characters, depth 10,000 and 10,001, empty arrays, rounding, negative zero and exponents.
+    - _Requirements: 6.11, 6.12_
+  - [x] 14.2 Write fields in declaration order and sort keys in maps and shorthand data
+    - DONE. Byte comparisons cover a nested memo, a typed status detail, a numeric map,
+      a payload list, compact output and pretty output.
+    - _Requirements: 6.5, 6.8, 6.10, 6.13_
+  - [x] 14.3 Verify the HTTP representation preserves the original payload (Property 5)
+    - DONE. `shorthand_preserves_float_bits_and_wire_data` checks generated numbers and the
+      original wire payload. `shorthand_leaves_recorded_data_and_grpc_history_unchanged`
+      checks storage and gRPC history for a signal.
+    - _Requirements: 6.11-6.13_
+  - [x] 14.4 Write protobuf floats and wrappers at their declared precision
+    - DONE. Go byte fixtures cover both widths, decimal ties, adjacent values at both
+      notation boundaries, signed zero, non-finite values and a wrapped status detail.
+    - _Requirements: 5.8, 5.10_
+  - [x] 14.5 Preserve populated status fields and apply the fixed error body on any marshal failure
+    - DONE. Tests cover omitted defaults, empty details, unknown types, undecodable bytes and
+      invalid shorthand. The generated status test checks default omission (Property 9).
+    - _Requirements: 9.4, 9.6, 9.10_
+  - [x] 14.6 Bound the complete JSON response while writing
+    - DONE. Small limits exercise exact fits, every shorter length, formatting across payloads
+      and HTTP 500 with code 2 before a later malformed payload is decoded.
+    - _Requirements: 5.11, 9.3, 9.10_
+
 ## Task Dependency Graph
 
 ```json
@@ -205,7 +233,10 @@ dispatch, with no copied Temporal service architecture.
     { "id": 4, "tasks": ["6.3", "6.4", "9.1"] },
     { "id": 5, "tasks": ["10.1", "10.2"] },
     { "id": 6, "tasks": ["10.3", "9.2", "10.4"] },
-    { "id": 7, "tasks": ["11.1", "12.1"] }
+    { "id": 7, "tasks": ["11.1", "12.1", "13.1"] },
+    { "id": 8, "tasks": ["14.1", "14.2"] },
+    { "id": 9, "tasks": ["14.3", "14.4", "14.5"] },
+    { "id": 10, "tasks": ["14.6"] }
   ]
 }
 ```
@@ -215,8 +246,8 @@ dispatch, with no copied Temporal service architecture.
 - **No kernel/runtime work belongs to this feature.** Any apparent need for workflow state,
   transition commands, history edits, queue semantics, or projection writes is an architecture
   stop-and-review condition.
-- The descriptor pool determines wire shape; Temporal v1.31.0 determines behavior. Neither implies
-  copying Temporal's listener or frontend implementation.
+- The descriptor pool determines wire shape. Temporal v1.32.0 determines JSON response behavior
+  subject to the eligibility and size decisions in the design.
 - `prost-reflect` is the single new Rust dependency and is pinned to the workspace's Prost line.
   Any additional dependency requires a separate justification before it is added.
 - OpenAPI bytes are upstream artifacts, not regenerated approximations. Advancing

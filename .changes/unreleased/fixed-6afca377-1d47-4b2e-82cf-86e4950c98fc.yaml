@@ -1,0 +1,5 @@
+kind: fixed
+body: HTTP JSON responses write message fields in declaration order and sort map and payload keys, including in typed error details.
+time: 2026-12-16T01:34:52+00:00
+custom:
+    Slice: 6afca377-1d47-4b2e-82cf-86e4950c98fc

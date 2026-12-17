@@ -1272,14 +1272,21 @@ impl BasicKernel {
             LoadedRun::Absent => return Err(Reject::MissingRun),
             LoadedRun::Existing(state) => state,
         };
-        // A cancel of a closed run or an already-cancel-requested run is a
-        // success NO-OP — no event, no WFT: "the request to cancel this
-        // workflow is a success even if the target workflow has already
-        // finished", and repeat requests short-circuit on `IsCancelRequested`
-        // (requestcancelworkflow/api.go:44-53,74-81 @ v1.31.0). This is also
-        // what turns a cancel-external against a finished target into the
-        // source's ExternalWorkflowExecutionCancelRequested SUCCESS event.
-        if !state.is_open() || state.cancel_requested {
+        // A cancel of a closed run is a success NO-OP — no event, no WFT:
+        // "the request to cancel this workflow is a success even if the
+        // target workflow has already finished". Only an open run checks the
+        // caller's first execution run ID, and only then does a repeat
+        // request short-circuit on `IsCancelRequested`, so a mismatch is
+        // refused even after an earlier cancel
+        // (service/history/api/requestcancelworkflow/api.go:44-81 @ v1.32.0).
+        // The closed no-op is also what turns a cancel-external against a
+        // finished target into the source's
+        // ExternalWorkflowExecutionCancelRequested SUCCESS event.
+        if !state.is_open() {
+            return TransitionBuilder::new(state, req.now, req.request.principal.clone()).finish();
+        }
+        reject_first_execution_run_mismatch(&state, req.first_execution_run_id.as_deref())?;
+        if state.cancel_requested {
             return TransitionBuilder::new(state, req.now, req.request.principal.clone()).finish();
         }
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
@@ -1339,7 +1346,10 @@ impl BasicKernel {
         loaded: LoadedRun,
         req: TerminateRequest,
     ) -> Result<Transition, Reject> {
+        // A closed run answers first, then the caller's first execution run
+        // ID (service/history/api/terminateworkflow/api.go:46-57 @ v1.32.0).
         let state = expect_open(loaded)?;
+        reject_first_execution_run_mismatch(&state, req.first_execution_run_id.as_deref())?;
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
         builder.request_dedupe_ops.push(RequestDedupeOp {
             request_id: req.request.request_id.clone(),
@@ -2717,6 +2727,7 @@ impl BasicKernel {
             &inline_identity,
             inline_worker_version.as_ref(),
         )?;
+        builder.record_refused_child_starts();
 
         // M.1: a speculative task that reached the materialize path (rather than
         // the rejection-only drop at the top) committed into history — count a
@@ -4166,11 +4177,19 @@ impl BasicKernel {
                         .children
                         .get(child_workflow_id)
                         .is_none_or(|child| child.started_event_id.is_some()),
+                    // v1.32.0 finds the pending child by its initiated event,
+                    // so a failed start of a duplicate ID never matches the
+                    // child that holds the ID.
                     HistoryEventKind::StartChildWorkflowExecutionFailed {
                         child_workflow_id,
+                        initiated_event_id,
                         ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionCompleted {
+                    } => builder
+                        .state
+                        .children
+                        .get(child_workflow_id)
+                        .is_none_or(|child| child.initiated_event_id != *initiated_event_id),
+                    HistoryEventKind::ChildWorkflowExecutionCompleted {
                         child_workflow_id, ..
                     }
                     | HistoryEventKind::ChildWorkflowExecutionFailed {
@@ -5273,9 +5292,12 @@ impl BasicKernel {
                 parent_close_policy,
                 ..
             } => {
-                state.children.insert(
-                    child_workflow_id.clone(),
-                    ChildWorkflowState {
+                // A start for a workflow ID a pending child holds never
+                // became a pending child (see `record_refused_child_starts`).
+                state
+                    .children
+                    .entry(child_workflow_id.clone())
+                    .or_insert_with(|| ChildWorkflowState {
                         child_workflow_id: child_workflow_id.clone(),
                         namespace_id: *namespace_id,
                         namespace: namespace.clone(),
@@ -5285,8 +5307,7 @@ impl BasicKernel {
                         initiated_event_id: event.event_id,
                         started_event_id: None,
                         parent_close_policy: *parent_close_policy,
-                    },
-                );
+                    });
             }
             HistoryEventKind::ChildWorkflowExecutionStarted {
                 child_workflow_id,
@@ -5298,10 +5319,22 @@ impl BasicKernel {
                     child.started_event_id = Some(event.event_id);
                 }
             }
+            // A failed start retires only the child it names, never a pending
+            // child that holds the same workflow ID.
             HistoryEventKind::StartChildWorkflowExecutionFailed {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
+            } => {
+                if state
+                    .children
+                    .get(child_workflow_id)
+                    .is_some_and(|child| child.initiated_event_id == *initiated_event_id)
+                {
+                    state.children.remove(child_workflow_id);
+                }
             }
-            | HistoryEventKind::ChildWorkflowExecutionCompleted {
+            HistoryEventKind::ChildWorkflowExecutionCompleted {
                 child_workflow_id, ..
             }
             | HistoryEventKind::ChildWorkflowExecutionFailed {
@@ -5800,6 +5833,26 @@ fn expect_open(loaded: LoadedRun) -> Result<WorkflowState, Reject> {
     }
 
     Ok(state)
+}
+
+/// Refuse a terminate or cancel whose `first_execution_run_id` names another
+/// chain. v1.32.0 compares the text as sent with the stored ID, which is in
+/// the standard form, so another form of the same UUID does not match. An
+/// empty ID is no constraint. A run stored without the ID began its own
+/// chain.
+fn reject_first_execution_run_mismatch(
+    state: &WorkflowState,
+    sent: Option<&str>,
+) -> Result<(), Reject> {
+    let Some(sent) = sent.filter(|sent| !sent.is_empty()) else {
+        return Ok(());
+    };
+    let first = state.first_execution_run_id.unwrap_or(state.run_id);
+    if first.0.to_string() == sent {
+        Ok(())
+    } else {
+        Err(Reject::FirstExecutionRunMismatch)
+    }
 }
 
 /// A workflow task start's effect on legacy build bookkeeping.
@@ -7414,24 +7467,15 @@ fn apply_workflow_command(
                 "StartChildWorkflowExecutionCommandAttributes. Input exceeds size limit.",
                 "StartChildWorkflowExecutionCommandAttributes.Memo exceeds size limit.",
             )?;
+            // A start refused below still counts until its failure is
+            // recorded, as v1.32.0's pending child does until its start task
+            // fails it (workflow_task_completed_handler.go:1243-1246 @ v1.32.0).
             reject_if_pending_limit_reached(
                 limits.pending_child_workflows,
-                builder.state.children.len(),
+                builder.state.children.len() + builder.refused_child_starts.len(),
                 WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
                 "child workflow executions",
             )?;
-            // Deliberate deviation. v1.32.0 keys pending children by
-            // initiated event and has no such check, so it records both
-            // initiated events. Tokeira's stored state keys a run's children
-            // by workflow ID and cannot hold two, and re-keying it would
-            // change the stored format. The duplicate is refused where
-            // v1.32.0 adds the initiated event, after the child limit; this
-            // reject does not fail the task, so the completion call answers
-            // INTERNAL, nothing commits and the task times out
-            // (workflow_task_completed_handler.go:1243-1262 @ v1.32.0).
-            if builder.state.children.contains_key(&child_workflow_id) {
-                return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
-            }
             reject_nul_search_values(&search_attributes.0, search_context)?;
             reject_nul_text(
                 WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
@@ -7495,6 +7539,31 @@ fn apply_workflow_command(
                     reuse_policy,
                     versioning_override,
                 });
+            // v1.32.0 records a start for a workflow ID a pending child holds
+            // like any other (workflow_task_completed_handler.go:1256-1262;
+            // mutable_state_impl.go:6351-6379 @ v1.32.0), and its start task
+            // then meets the running child and records the failure with
+            // WORKFLOW_ALREADY_EXISTS
+            // (transfer_queue_active_task_executor.go:1113-1141,1408-1431 @
+            // v1.32.0). Tokeira's stored state keys a run's pending children
+            // by workflow ID and cannot hold the second one, so its start
+            // never leaves the kernel: the failure is the start's outcome
+            // whenever the first child is still pending. The one window where
+            // v1.32.0 could start it instead, a first child already closed
+            // that the parent has not yet heard of, ends the same way here.
+            if builder.state.children.contains_key(&child_workflow_id) {
+                builder.refused_child_starts.push(
+                    HistoryEventKind::StartChildWorkflowExecutionFailed {
+                        child_workflow_id,
+                        initiated_event_id,
+                        namespace_id,
+                        namespace,
+                        workflow_type,
+                        cause: "WORKFLOW_ALREADY_EXISTS".into(),
+                    },
+                );
+                return Ok(false);
+            }
             builder.state.children.insert(
                 child_workflow_id.clone(),
                 ChildWorkflowState {
@@ -7659,11 +7728,20 @@ fn apply_workflow_command(
             // Children from earlier workflow tasks have initiated event ids
             // below this completion's event id, so the id comparison
             // discriminates batch-local children exactly.
+            // A refused start of the same ID was initiated in this batch too.
             if builder
                 .state
                 .children
                 .get(&target_workflow_id)
                 .is_some_and(|child| child.initiated_event_id > workflow_task_completed_event_id)
+                || builder.refused_child_starts.iter().any(|kind| {
+                    matches!(
+                        kind,
+                        HistoryEventKind::StartChildWorkflowExecutionFailed {
+                            child_workflow_id, ..
+                        } if *child_workflow_id == target_workflow_id
+                    )
+                })
             {
                 return Err(Reject::InvalidCommandAttributes {
                     cause:
@@ -8854,6 +8932,12 @@ struct TransitionBuilder {
     /// Attempts in matching whose offer must stay put if this transition
     /// moves the run's legacy build. Captured before any change.
     offers_in_matching: Option<OffersInMatching>,
+    /// Start failures owed to this completion's child starts whose workflow
+    /// ID a pending child already holds, in command order. Each start's
+    /// initiated event is recorded, but the start itself never leaves the
+    /// kernel; the completion records the failures once its own steps are
+    /// done (see `record_refused_child_starts`).
+    refused_child_starts: Vec<HistoryEventKind>,
 }
 
 /// The legacy build that offered attempts resolved to when a transition
@@ -8989,6 +9073,7 @@ impl TransitionBuilder {
             resurrection: UpdateSlots::default(),
             allocation_error: None,
             offers_in_matching,
+            refused_child_starts: Vec::new(),
         }
     }
 
@@ -9164,6 +9249,29 @@ impl TransitionBuilder {
         }
         self.finishing(Self::materialize_scheduled_speculative);
         self.emit_at(happened_at, kind)
+    }
+
+    /// Record the start failures of this completion's refused child starts.
+    ///
+    /// v1.32.0 records each from the start task that runs once the completion
+    /// has committed, so it follows everything the completion wrote, a task
+    /// the completion scheduled or started included; the failure then takes
+    /// the path of any external event, and schedules a workflow task unless
+    /// one is pending (transfer_queue_active_task_executor.go:1408-1431,
+    /// 1585-1610 @ v1.32.0). A run the completion closed records nothing: its
+    /// start task drops an unstarted child of a closed parent
+    /// (transfer_queue_active_task_executor.go:864-880 @ v1.32.0).
+    fn record_refused_child_starts(&mut self) {
+        let refused = std::mem::take(&mut self.refused_child_starts);
+        if refused.is_empty() || !self.state.is_open() {
+            return;
+        }
+        for kind in refused {
+            self.append_external(kind);
+        }
+        if self.state.pending_workflow_task.is_none() {
+            self.schedule_workflow_task();
+        }
     }
 
     /// Drain `buffered_events` into history in admission order, assigning
@@ -11074,6 +11182,12 @@ pub enum Reject {
     /// The run has already reached a terminal status.
     #[error("run closed: {0:?}")]
     RunClosed(ExecutionStatus),
+    /// A terminate or cancel named a first execution run ID that is not the
+    /// one this open run's chain started with. v1.32.0 answers that the
+    /// execution was not found and records nothing
+    /// (service/history/consts/const.go:55 @ v1.32.0).
+    #[error("first execution run ID does not match")]
+    FirstExecutionRunMismatch,
     /// A workflow task operation was attempted but no WFT is
     /// currently pending.
     #[error("no pending workflow task")]
@@ -11155,10 +11269,6 @@ pub enum Reject {
     /// the open set.
     #[error("unknown timer: {0}")]
     UnknownTimer(String),
-    /// A `StartChildWorkflow` command used a child workflow ID
-    /// that is already in the open set.
-    #[error("duplicate child workflow id: {0:?}")]
-    DuplicateChildWorkflowId(tokeira_types::WorkflowId),
     /// An operation referenced a child workflow that does not
     /// exist in the open set.
     #[error("unknown child: {0:?}")]

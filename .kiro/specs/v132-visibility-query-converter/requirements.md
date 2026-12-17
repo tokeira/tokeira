@@ -842,8 +842,7 @@ in development and in production, including the error that tells me how to fix i
     after every other check on it, including the pending limit, the size
     limits and a duplicate timer. A timer cancel naming an ID with NUL gets
     the missing-timer answer. A duplicate activity ID answers
-    after the activity's input size and pending limit, and a duplicate
-    child workflow ID after the child limit. Once the task matches, a
+    after the activity's input size and pending limit. Once the task matches, a
     close command that is not last gives `InvalidArgument` with
     `invalid command sequence` before any command is checked or any target
     is looked up, and leaves history unchanged. Each command is read by its
@@ -860,8 +859,9 @@ in development and in production, including the error that tells me how to fix i
     run ID on any call that names a run is accepted in each form
     google/uuid's `Validate` accepts and read in the standard form. Any
     other value gives `InvalidArgument`, with `Invalid RunId.` where the
-    frontend checks it, a batch's listed executions included, and with
+    frontend checks it, `DescribeMutableState` included, and with
     `RunId is not valid UUID.` where history checks it as it loads the run.
+    A batch refuses such an execution in its list with `InvalidArgument`.
     A standalone activity call also admits the forms google/uuid's `Parse`
     accepts, and history then refuses those `Validate` does not. An
     update's first execution run ID is compared as sent, so any text but
@@ -897,5 +897,24 @@ in development and in production, including the error that tells me how to fix i
     cancel of no pending Nexus operation gives
     `BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES`. A cancel of an activity
     or operation whose finish is buffered records the cancel request and
-    nothing else. A child workflow ID already in use is refused without
-    failing the task, as the design states.
+    nothing else. A child start whose workflow ID a pending child holds
+    does not fail the task: its initiated event is recorded, and after the
+    completion's other events its start fails with
+    `WORKFLOW_ALREADY_EXISTS` and a workflow task is scheduled unless one
+    is pending. A completion that closes the run records no failure, and
+    the pending child keeps its place.
+27. WHEN a terminate, cancel, pause or unpause names a run ID, THE server
+    SHALL act on that run, closed or not, and on the current run when the
+    ID is empty. WHEN a terminate or cancel carries a first execution run
+    ID, THE server SHALL act on the current run whatever the run ID says,
+    and SHALL answer `NotFound` with `workflow execution not found` when
+    the current run's chain did not start with the run that ID names,
+    compared as sent. A terminate, pause or unpause of a closed run gives
+    `NotFound` with `workflow execution already completed`, before that
+    comparison. A cancel of a closed run succeeds and changes nothing, and
+    a cancel of an open run is compared before an earlier cancel request
+    makes it change nothing. A run ID that names no run gives `NotFound`
+    with `workflow execution not found for workflow ID "<id>" and run ID
+    "<id>"`. For example, a terminate that names an older, closed run gives
+    `workflow execution already completed` and leaves the current run
+    running.

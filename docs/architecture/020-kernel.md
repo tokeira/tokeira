@@ -954,6 +954,7 @@ The kernel's `Reject` error type is a precise, enumerated set of rejection reaso
 - `RunAlreadyExists`: `Start` was called but the run already exists.
 - `MissingRun`: a command was issued for a run that does not exist.
 - `RunClosed(status)`: a command was issued for a run that has already reached a terminal state.
+- `FirstExecutionRunMismatch`: a terminate or cancel request named a first execution run ID that is not the one the run's chain started with.
 
 ### Sequence fencing
 
@@ -976,7 +977,6 @@ The kernel's `Reject` error type is a precise, enumerated set of rejection reaso
 
 ### Implemented additions (Features 2-11)
 
-- `DuplicateChildWorkflowId(WorkflowId)`: a `StartChildWorkflow` command references a child workflow ID already in the open set. (Feature 5)
 - `UnknownChild(WorkflowId)`: child resolution or confirmation for a child not in the open set. (Feature 5)
 - `StaleChildConfirmation { child_workflow_id, expected_initiated_event_id }`: child start confirmation with mismatched initiated_event_id. (Feature 5)
 - `UnknownExternalSignal(i64)`: external signal resolution for a signal not in the pending set. (Feature 6)

@@ -288,13 +288,30 @@ A child workflow ID already in use is the exception, stated next.
 
 **Decision on a child workflow ID already in use.** v1.32.0 keys a run's
 pending children by their initiated event, has no such check, and records
-both initiated events
-(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1243-1262 @ v1.32.0`).
-Tokeira's stored state keys a run's children by workflow ID and cannot
-hold two, and keying them otherwise would change the stored format. The
-kernel refuses the second child where v1.32.0 adds its initiated event,
-after the child limit. The refusal does not fail the task: the completion
-call answers `INTERNAL`, nothing is recorded, and the task times out.
+both initiated events. The second child's start task then meets the
+running child and records `StartChildWorkflowExecutionFailed` with
+`WORKFLOW_ALREADY_EXISTS`, and schedules a workflow task unless one is
+pending. A start task whose parent has closed and whose child has not
+started records nothing
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1243-1262 @ v1.32.0`,
+`service/history/workflow/mutable_state_impl.go:6351-6379 @ v1.32.0`,
+`service/history/transfer_queue_active_task_executor.go:864-880,1113-1141,1408-1431,1585-1610 @ v1.32.0`).
+Tokeira's stored state keys a run's pending children by workflow ID and
+cannot hold two, and keying them otherwise would change the stored
+format. So the kernel records the second initiated event and keeps the
+start out of the pending children, and the start never leaves the kernel.
+For the rest of the batch the start counts toward the child limit, and a
+cancel of the same workflow ID is refused as for any child the batch
+initiated. Once the completion has written everything else, including a
+task it scheduled or started, the kernel records the failure as any
+external event is recorded: buffered while a task is started, appended
+otherwise. It then schedules a workflow task unless one is pending. A
+completion that closes the run records no failure. Replay, and a reset
+that reapplies the failure, retire only the child whose initiated event
+the failure names, never the pending child that holds the ID. v1.32.0
+could instead start the second child in one window, when the first child
+has closed and the parent has not yet recorded it. Tokeira records the
+failure there too.
 
 A system Nexus signal-with-start checks search attributes and priority
 as v1.32.0 does (`chasm/lib/workflow/validator.go:210-219 @ v1.32.0`).
@@ -409,12 +426,18 @@ google/uuid v1.6.0 `Validate`).
 Every call that names a run reads its run ID with `Validate` before it
 loads the run, and an empty ID names the current run. A call whose
 frontend checks the execution refuses any other value with
-`Invalid RunId.`, and so does each execution a batch lists, because the
-batch sends it, as listed, through that item's frontend call. The calls the
+`Invalid RunId.`. `DescribeMutableState` is one: it checks that the
+execution is set, then its workflow ID, then its run ID, before any lookup
+(`service/frontend/admin_handler.go:440 @ v1.32.0`). The calls the
 frontend passes on unchecked are refused by history as it loads the run,
 with `RunId is not valid UUID.`: the workflow activity calls by ID, the
 activity pause, unpause, reset and options calls,
 `PollWorkflowExecutionUpdate` and `UpdateWorkflowExecutionOptions`. A
+batch sends each execution it lists, as listed, through that item's call,
+which refuses a bad run ID in the frontend or, for the activity unpause,
+reset and options batches and the workflow options batch, in history. The
+batch keeps only the item's outcome, so Tokeira refuses such an item with
+`InvalidArgument`. A
 standalone activity call is first read with google/uuid's `Parse`, which
 also takes a 38-character form between any two characters, not only
 braces. History then validates it as it loads the execution, so
@@ -450,6 +473,38 @@ issues. A run ID on any other call is read the same way: each form
 History returns that error before it answers queries, so the edge holds
 query answers until the transition shows whether the task was handled
 (`service/history/api/respondworkflowtaskcompleted/api.go:442-451,768 @ v1.32.0`).
+
+**Decision on the run a call acts on.** v1.32.0 loads the run a request
+names, closed or not, and the current run when the run ID is empty, a
+closed current run included. A terminate or cancel that carries a first
+execution run ID loads the current run whatever the run ID says, and the
+frontend never checks that ID. Under the run's lock, a terminate answers
+`NotFound` with `workflow execution already completed` for a closed run,
+then `workflow execution not found` when the run's chain did not start
+with the run the ID names, compared as sent, and only then checks the
+parent. A cancel succeeds and changes nothing for a closed run, then
+makes the same comparison, then checks the parent, and then succeeds and
+changes nothing if a cancel was already requested
+(`service/history/api/terminateworkflow/api.go:31-60 @ v1.32.0`,
+`service/history/api/requestcancelworkflow/api.go:29-81 @ v1.32.0`,
+`service/history/api/consistency_checker.go:186-198,229-268 @ v1.32.0`,
+`service/frontend/workflow_handler.go:2239-2269,2443-2481 @ v1.32.0`,
+`service/history/consts/const.go:51,55 @ v1.32.0`). The edge picks the run
+by the same rule and passes the first execution run ID as sent to the
+kernel, which compares it with the stored first run ID, in its standard
+form, in the transition that acts on the run, so the comparison and the
+act see the same run. A run stored without a first run ID began its own
+chain. Pause and unpause
+load the run the request names in the same way
+(`service/history/api/pauseworkflow/api.go:38-56 @ v1.32.0`,
+`service/history/api/unpauseworkflow/api.go:38-61 @ v1.32.0`). Signal,
+reset, delete, describe, query, update, update options and the activity
+calls by workflow also load the run the request names, or the current run
+for an empty ID. Signal-with-start names no run and acts on the current
+run. A run ID that names no run gives `NotFound` with
+`workflow execution not found for workflow ID "<id>" and run ID "<id>"`,
+with the run ID in its standard form
+(`common/persistence/execution_manager.go:474-481 @ v1.32.0`).
 
 | Incoming value | Where it reaches text |
 |---|---|

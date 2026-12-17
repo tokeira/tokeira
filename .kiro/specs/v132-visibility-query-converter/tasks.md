@@ -378,8 +378,9 @@ has a required property-based test task. Corpus checkpoints run the named suites
       target, the declared command type, an earlier command's failure before
       a missing target, a recorded deleted target, target run IDs and signal
       names, run IDs in each form `Validate` takes with the frontend's or
-      history's refusal, on standalone activity, operator, update poll and
-      batch calls, a first execution run ID compared as sent, a missing or
+      history's refusal, on standalone activity, operator, update poll,
+      batch and `DescribeMutableState` calls, a first execution run ID
+      compared as sent, a missing or
       closed run, an expired heartbeat, a query held under either token
       encoding, schedule aliases before stored text, command priorities, NUL
       after each command's last check, a NUL target or timer behind its
@@ -401,4 +402,28 @@ has a required property-based test task. Corpus checkpoints run the named suites
       the duplicate activity after its pending limit, and both Nexus
       cases. An edge test sends each command over the wire and checks the
       call's answer and the recorded failure.
+    - _Requirements: 13.24, 13.26_
+
+  - [x] 3.17 Act on the run a terminate, cancel, pause or unpause names.
+    - DONE. The edge picks the named run, closed or not, or the current run
+      when the ID is empty or a first execution run ID is sent, and passes
+      that ID as sent. The kernel compares it after the closed-run check
+      and, for a cancel, before the already-requested no-op. Kernel tests
+      cover a match and a mismatch on an open and a closed run for both
+      calls, an earlier cancel request and a run stored without a first
+      run ID. Wire tests name an older, closed run by run ID and by first
+      execution run ID, a run ID no run has, and the current chain's own
+      first run ID, and check the current run is untouched until it is
+      named. A wire test pauses and unpauses by run ID the same way.
+    - _Requirements: 13.27_
+
+  - [x] 3.18 Record a child start whose workflow ID a pending child holds.
+    - DONE. The kernel records the initiated event, keeps the start out of
+      the pending children, counts it toward the child limit and refuses a
+      cancel of the ID for the rest of the batch, and records the
+      `WORKFLOW_ALREADY_EXISTS` failure after the completion's other events.
+      Replay and a reset's reapply retire only the child the failure names.
+      Kernel tests cover two such starts in one completion, the limit, the
+      same-batch cancel, a completion that closes the run, replay of the
+      whole history and a reset that reapplies the failure.
     - _Requirements: 13.24, 13.26_

@@ -575,6 +575,7 @@ fn obsolete_leftover_operation_reconciles_source() {
                 .submit(
                     fixture.source.run_key,
                     Command::Terminate(tokeira_kernel::TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "close with deferred deletions".into(),
                         details: None,
                         identity: String::new(),
@@ -2173,6 +2174,7 @@ proptest! {
                             .submit(
                                 child.run_key,
                                 Command::Terminate(tokeira_kernel::TerminateRequest {
+                                    first_execution_run_id: None,
                                     reason: "settle canceled child".into(),
                                     details: None,
                                     identity: "test".into(),
@@ -2255,6 +2257,7 @@ proptest! {
             fixture.create_confirmed_child_with_owed_release(ParentClosePolicy::Abandon).await;
             let canceled = applied(fixture.lane.submit(fixture.target.run_key,
                 Command::Cancel(tokeira_kernel::CancelRequest {
+                    first_execution_run_id: None,
                     reason: "client cancels before parent close".into(), external_initiator: None,
                     external_initiated_event_id: 0, links: Vec::new(),
                     request: RequestContext::unattributed(fixture.target.now),
@@ -2335,6 +2338,7 @@ proptest! {
             let closed = tokeira_kernel::Kernel::apply(&BasicKernel,
                 fixture.repo.load_run(fixture.target.run_key).await.unwrap(),
                 Command::Terminate(tokeira_kernel::TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "settle future child result".into(), details: None,
                     identity: "fixture".into(), links: Vec::new(),
                     request: RequestContext::unattributed(fixture.target.now),

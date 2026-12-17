@@ -57,14 +57,30 @@ impl AdminServiceGrpcApi for AdminServiceGrpc {
             .admit_request(&headers, None, Action::DescribeMutableState, false)
             .await?;
         let req = request.into_inner();
+        // The frontend's `validateExecution`, before any lookup
+        // (service/frontend/admin_handler.go:440; validators.go:15-28;
+        // errors.go:10-15 @ v1.32.0).
         let execution = req
             .execution
-            .ok_or_else(|| Status::invalid_argument("DescribeMutableStateRequest.execution"))?;
-        let run_id = (!execution.run_id.is_empty()).then_some(execution.run_id.as_str());
+            .ok_or_else(|| Status::invalid_argument("Execution is not set on request."))?;
+        if execution.workflow_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "WorkflowId is not set on request.",
+            ));
+        }
+        let run_id = (!execution.run_id.is_empty())
+            .then(|| {
+                crate::workflow_service::validated_run_id(
+                    &execution.run_id,
+                    crate::workflow_service::FRONTEND_INVALID_RUN_ID,
+                )
+            })
+            .transpose()?
+            .map(|run_id| run_id.0.to_string());
 
         let summary = self
             .inner
-            .describe_mutable_state(&req.namespace, &execution.workflow_id, run_id)
+            .describe_mutable_state(&req.namespace, &execution.workflow_id, run_id.as_deref())
             .await?;
 
         let mutable_state = WorkflowMutableState {

@@ -1721,6 +1721,7 @@ proptest! {
         links in arb_signal_links(),
     ) {
         let edge = TerminateWorkflowExecutionRequest {
+            first_execution_run_id: None,
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
             run_id: None,
@@ -1758,6 +1759,7 @@ proptest! {
         links in arb_signal_links(),
     ) {
         let edge = RequestCancelWorkflowExecutionRequest {
+            first_execution_run_id: None,
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
             run_id: None,

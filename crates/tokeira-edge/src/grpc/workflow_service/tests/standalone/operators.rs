@@ -1,7 +1,9 @@
 //! Wire checks for activity operators with and without a standalone bridge.
 
 use super::*;
+use crate::grpc::admin_service::AdminServiceGrpc;
 use tokeira_proto::{
+    adminservice::{DescribeMutableStateRequest, admin_service_server::AdminService as _},
     common::{RetryPolicy, WorkflowExecution},
     public::temporal::api::update::v1 as update,
 };
@@ -703,6 +705,7 @@ async fn pause_ownership_and_closed_workflow_errors() -> Result<()> {
                 run_id: Some(run),
             },
             tokeira_kernel::TerminateRequest {
+                first_execution_run_id: None,
                 reason: "done".into(),
                 identity: "client".into(),
                 details: None,
@@ -833,5 +836,50 @@ async fn activity_operators_and_update_polls_take_every_form_history_validates()
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
     assert_eq!(refused.message(), "RunId is not valid UUID.");
+    Ok(())
+}
+
+// The admin call checks the execution as the frontend's `validateExecution`
+// does, before any lookup (service/frontend/admin_handler.go:440;
+// service/frontend/validators.go:15-28 @ v1.32.0).
+#[tokio::test]
+async fn describe_mutable_state_validates_the_execution_first() -> Result<()> {
+    let (service, _runtime, wf, run, _token) =
+        crate::workflow_service::started_heartbeat_activity().await?;
+    let admin = AdminServiceGrpc::new(service);
+    let describe = |execution: Option<WorkflowExecution>| {
+        Request::new(DescribeMutableStateRequest {
+            namespace: "default".into(),
+            execution,
+            ..Default::default()
+        })
+    };
+    let execution = |workflow_id: &str, run_id: String| {
+        Some(WorkflowExecution {
+            workflow_id: workflow_id.into(),
+            run_id,
+        })
+    };
+    for (request, message) in [
+        (describe(None), "Execution is not set on request."),
+        (
+            describe(execution("", "x".into())),
+            "WorkflowId is not set on request.",
+        ),
+        (
+            describe(execution(&wf.0, format!("x{}y", run.0))),
+            "Invalid RunId.",
+        ),
+    ] {
+        let status = admin.describe_mutable_state(request).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), message);
+    }
+    let upper_urn = format!("URN:UUID:{}", run.0.to_string().to_uppercase());
+    let found = admin
+        .describe_mutable_state(describe(execution(&wf.0, upper_urn)))
+        .await?
+        .into_inner();
+    assert!(found.database_mutable_state.is_some());
     Ok(())
 }

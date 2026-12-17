@@ -9644,6 +9644,9 @@ pub fn terminate_request_to_edge(
         details: req.details.as_ref().map(payloads_to_domain),
         identity: req.identity,
         links: links_to_edge(&req.links)?,
+        // Never validated: history compares it as sent
+        // (service/history/api/terminateworkflow/api.go:32-35,55-57 @ v1.32.0).
+        first_execution_run_id: non_empty(req.first_execution_run_id),
     })
 }
 
@@ -9704,6 +9707,9 @@ pub fn cancel_request_to_edge(
         reason: req.reason,
         identity: req.identity,
         links: links_to_edge(&req.links)?,
+        // Never validated: history compares it as sent
+        // (service/history/api/requestcancelworkflow/api.go:31-34,59-61 @ v1.32.0).
+        first_execution_run_id: non_empty(req.first_execution_run_id),
     })
 }
 

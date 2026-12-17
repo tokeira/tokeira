@@ -568,6 +568,7 @@ pub fn terminate_request(
         details: req.details,
         identity: req.identity,
         links: req.links.into_iter().map(link_to_kernel).collect(),
+        first_execution_run_id: req.first_execution_run_id,
         request: RequestContext {
             request_id: CoreRequestId(context.request_id.as_str().to_string()),
             caller_identity: None,
@@ -635,6 +636,7 @@ pub fn cancel_request(
         external_initiator: None,
         external_initiated_event_id: 0,
         links: req.links.into_iter().map(link_to_kernel).collect(),
+        first_execution_run_id: req.first_execution_run_id,
         request: RequestContext {
             request_id: CoreRequestId(context.request_id.as_str().to_string()),
             // The request identity lands on the WorkflowExecutionCancelRequested

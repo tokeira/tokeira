@@ -96,6 +96,7 @@ async fn grpc_normal_push_remote_start_and_renewal() {
             .submit(
                 key,
                 Command::Terminate(TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "fixture cleanup".into(),
                     details: None,
                     identity: "integration".into(),
@@ -1114,6 +1115,7 @@ async fn cleanup_run<R: RunRepository + 'static>(owner: &Node<R>, req: &StartReq
         .submit(
             req.run_key,
             Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "fixture cleanup".into(),
                 details: None,
                 identity: "integration".into(),

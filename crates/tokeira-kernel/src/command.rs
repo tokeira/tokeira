@@ -874,6 +874,14 @@ pub struct CancelRequest {
     /// `WorkflowExecutionCancelRequested` history event.
     #[serde(default)]
     pub links: Vec<Link>,
+    /// The caller's `first_execution_run_id`, exactly as sent. A closed run
+    /// still takes the cancel as a no-op. An open run whose chain did not
+    /// start with this run, compared as text with the standard form,
+    /// refuses it before the already-requested no-op, and nothing is
+    /// recorded. v1.32.0 never validates the ID; it compares it under the
+    /// run's lock (service/history/api/requestcancelworkflow/api.go:31-81 @ v1.32.0).
+    #[serde(default)]
+    pub first_execution_run_id: Option<String>,
     /// Caller-supplied request context for dedupe and tracing.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
@@ -894,6 +902,14 @@ pub struct TerminateRequest {
     /// `WorkflowExecutionTerminated` history event.
     #[serde(default)]
     pub links: Vec<Link>,
+    /// The caller's `first_execution_run_id`, exactly as sent. A closed run
+    /// answers that it already completed. An open run whose chain did not
+    /// start with this run, compared as text with the standard form,
+    /// refuses the terminate, and nothing is recorded. v1.32.0 never
+    /// validates the ID; it compares it under the run's lock
+    /// (service/history/api/terminateworkflow/api.go:32-56 @ v1.32.0).
+    #[serde(default)]
+    pub first_execution_run_id: Option<String>,
     /// Caller-supplied request context for dedupe and tracing.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.

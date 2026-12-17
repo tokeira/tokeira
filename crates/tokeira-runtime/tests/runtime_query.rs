@@ -112,6 +112,7 @@ async fn closed_run_query_with_explicit_run_id_still_dispatches() -> Result<()> 
                 run_id: Some(run_id),
             },
             TerminateRequest {
+                first_execution_run_id: None,
                 reason: "done".into(),
                 details: None,
                 identity: "tester".into(),

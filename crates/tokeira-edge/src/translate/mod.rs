@@ -1112,6 +1112,10 @@ pub struct TerminateWorkflowExecutionRequest {
     pub identity: String,
     /// Validated client correlations preserved on the terminated history event.
     pub links: Vec<Link>,
+    /// The caller's first execution run ID, exactly as sent. When present
+    /// the call acts on the current run, whatever `run_id` says, and the
+    /// kernel compares it with that run's chain.
+    pub first_execution_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1152,6 +1156,10 @@ pub struct RequestCancelWorkflowExecutionRequest {
     pub identity: String,
     /// Validated client correlations preserved on the cancel-requested history event.
     pub links: Vec<Link>,
+    /// The caller's first execution run ID, exactly as sent. When present
+    /// the call acts on the current run, whatever `run_id` says, and the
+    /// kernel compares it with that run's chain.
+    pub first_execution_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

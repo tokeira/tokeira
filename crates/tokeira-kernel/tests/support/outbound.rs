@@ -187,6 +187,7 @@ proptest! {
         }
         let timers = state.timers.clone();
         let cancel = CancelRequest {
+            first_execution_run_id: None,
             reason: "cancel gated child".into(), external_initiator: None,
             external_initiated_event_id: 0, links: Vec::new(),
             request: RequestContext::unattributed(now), now,

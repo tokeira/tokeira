@@ -773,6 +773,7 @@ async fn a_start_is_deduplicated_against_an_attached_request_id() {
                 run_id: None,
             },
             TerminateRequest {
+                first_execution_run_id: None,
                 reason: "closed".to_string(),
                 details: None,
                 identity: "test".to_string(),

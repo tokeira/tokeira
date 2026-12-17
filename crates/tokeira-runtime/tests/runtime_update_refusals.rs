@@ -1813,6 +1813,7 @@ async fn close_with_an_admitted_update(
         .terminate_workflow(
             execution(namespace_id),
             TerminateRequest {
+                first_execution_run_id: None,
                 reason: "closed before the update was accepted".to_string(),
                 details: None,
                 identity: "tester".to_string(),

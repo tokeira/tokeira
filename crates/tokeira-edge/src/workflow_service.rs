@@ -4223,6 +4223,7 @@ impl WorkflowService {
             .terminate_workflow(
                 run_key,
                 TerminateRequest {
+                    first_execution_run_id: None,
                     // The batch's own reason, as v1.32.0 passes
                     // `batchOperation.Request.Reason` to each termination
                     // (service/worker/batcher/activities.go:680-684 @ v1.32.0).
@@ -4257,6 +4258,7 @@ impl WorkflowService {
             .cancel_workflow(
                 run_key,
                 CancelRequest {
+                    first_execution_run_id: None,
                     // v1.32.0's batch cancel goes through the SDK's
                     // `CancelWorkflow`, whose request carries no reason
                     // (service/worker/batcher/activities.go:687 @ v1.32.0;
@@ -4878,6 +4880,7 @@ impl WorkflowService {
                         .cancel_workflow(
                             workflow.run_key,
                             CancelRequest {
+                                first_execution_run_id: None,
                                 reason: "schedule overlap policy".to_string(),
                                 external_initiator: None,
                                 external_initiated_event_id: 0,
@@ -4900,6 +4903,7 @@ impl WorkflowService {
                         .terminate_workflow(
                             workflow.run_key,
                             TerminateRequest {
+                                first_execution_run_id: None,
                                 reason: "schedule overlap policy".to_string(),
                                 details: Some(Payloads::default()),
                                 identity: "schedule-engine".to_string(),
@@ -9811,7 +9815,12 @@ impl WorkflowService {
                 )?;
 
                 let run_key = self
-                    .resolve_run_key(&req.namespace, &req.workflow_id)
+                    .resolve_target_run_key(
+                        &req.namespace,
+                        &req.workflow_id,
+                        req.run_id.as_deref(),
+                        req.first_execution_run_id.as_deref(),
+                    )
                     .await?;
 
                 let internal = to_internal::terminate_request(req, &ctx, self.clock().now());
@@ -9884,7 +9893,12 @@ impl WorkflowService {
                 )?;
 
                 let run_key = self
-                    .resolve_run_key(&req.namespace, &req.workflow_id)
+                    .resolve_target_run_key(
+                        &req.namespace,
+                        &req.workflow_id,
+                        req.run_id.as_deref(),
+                        None,
+                    )
                     .await?;
 
                 let internal = to_internal::pause_request(req, &ctx, self.clock().now());
@@ -9952,7 +9966,12 @@ impl WorkflowService {
                 )?;
 
                 let run_key = self
-                    .resolve_run_key(&req.namespace, &req.workflow_id)
+                    .resolve_target_run_key(
+                        &req.namespace,
+                        &req.workflow_id,
+                        req.run_id.as_deref(),
+                        None,
+                    )
                     .await?;
 
                 let internal = to_internal::unpause_request(req, &ctx, self.clock().now());
@@ -9999,7 +10018,12 @@ impl WorkflowService {
                 )?;
 
                 let run_key = self
-                    .resolve_run_key(&req.namespace, &req.workflow_id)
+                    .resolve_target_run_key(
+                        &req.namespace,
+                        &req.workflow_id,
+                        req.run_id.as_deref(),
+                        req.first_execution_run_id.as_deref(),
+                    )
                     .await?;
 
                 let internal = to_internal::cancel_request(req, &ctx, self.clock().now());
@@ -10166,11 +10190,14 @@ impl WorkflowService {
                     // the standard form. Any other text, another form of the
                     // same UUID included, finds no execution
                     // (service/history/api/updateworkflow/api.go:109-111;
-                    // service/history/consts/const.go:55 @ v1.32.0).
+                    // service/history/consts/const.go:55 @ v1.32.0). A run
+                    // stored without the ID began its own chain.
                     let stored = state
                         .first_execution_run_id
-                        .map(|run_id| run_id.0.to_string());
-                    if stored.as_deref() != Some(first_execution_run_id) {
+                        .unwrap_or(state.run_id)
+                        .0
+                        .to_string();
+                    if stored != first_execution_run_id {
                         return Err(EdgeError::NotFound(
                             "workflow execution not found".to_owned(),
                         ));
@@ -10805,6 +10832,35 @@ impl WorkflowService {
         Ok(encode_history_page_token(direction, run_id, event_id))
     }
 
+    /// The run a terminate, cancel, pause or unpause acts on, picked as
+    /// v1.32.0 picks it: the current run when the caller sends a first
+    /// execution run ID, whatever the run ID says; otherwise the run the run
+    /// ID names, closed or not; otherwise the current run, a closed one
+    /// included. The kernel then checks the first execution run ID in the
+    /// transition that acts on the run, so the check and the act see the
+    /// same run
+    /// (service/history/api/terminateworkflow/api.go:31-44;
+    /// service/history/api/requestcancelworkflow/api.go:29-43;
+    /// service/history/api/pauseworkflow/api.go:40-46;
+    /// service/history/api/consistency_checker.go:186-198,229-268 @ v1.32.0).
+    async fn resolve_target_run_key(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: Option<&str>,
+        first_execution_run_id: Option<&str>,
+    ) -> EdgeResult<RunKey> {
+        let run_id = run_id.filter(|run_id| !run_id.is_empty());
+        let first_sent = first_execution_run_id.is_some_and(|first| !first.is_empty());
+        match run_id {
+            Some(run_id) if !first_sent => {
+                self.resolve_execution_run_key(namespace, workflow_id, Some(run_id))
+                    .await
+            }
+            _ => self.resolve_run_key(namespace, workflow_id).await,
+        }
+    }
+
     async fn resolve_execution_run_key(
         &self,
         namespace: &str,
@@ -10840,12 +10896,23 @@ impl WorkflowService {
         // workflow-id, which serves closed runs (`workflow_handler.go:898 @ v1.31.0`). This
         // mirrors the fallback StoreExecutionResolver already applies to describe. An explicit
         // run_id is an exact lookup and never falls back.
-        if execution.run_id.is_none()
-            && let Some(run_key) = self
-                .repo
-                .find_latest_run(execution.namespace_id, &execution.workflow_id)
-                .await
-                .map_err(EdgeError::from)?
+        if let Some(run_id) = execution.run_id {
+            // History loads a named run by both IDs, and the execution
+            // manager names both when it is missing
+            // (service/history/api/consistency_checker.go:186-188,270-300;
+            // common/persistence/execution_manager.go:474-481 @ v1.32.0).
+            // Tokeira gives the run ID in its standard form.
+            return Err(EdgeError::NotFound(format!(
+                "workflow execution not found for workflow ID {} and run ID {}",
+                tokeira_runtime::go_quote::go_quote(workflow_id),
+                tokeira_runtime::go_quote::go_quote(&run_id.0.to_string())
+            )));
+        }
+        if let Some(run_key) = self
+            .repo
+            .find_latest_run(execution.namespace_id, &execution.workflow_id)
+            .await
+            .map_err(EdgeError::from)?
         {
             return Ok(run_key);
         }
@@ -17979,7 +18046,15 @@ mod tests {
             )
             .await
             .expect_err("valid but unknown run_id must not fall back to current");
-        assert!(matches!(error, EdgeError::WorkflowNotFound { .. }));
+        // History loads the named run and the execution manager names both
+        // IDs (common/persistence/execution_manager.go:474-481 @ v1.32.0).
+        assert!(matches!(
+            &error,
+            EdgeError::NotFound(message) if *message == format!(
+                "workflow execution not found for workflow ID \"{}\" and run ID \"{}\"",
+                workflow_id.0, missing_run.0
+            )
+        ));
         assert_eq!(error.status_code(), http::StatusCode::NOT_FOUND);
         Ok(())
     }
@@ -18865,6 +18940,7 @@ mod tests {
             .terminate_workflow(
                 execution.clone(),
                 tokeira_kernel::TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "done".to_string(),
                     details: None,
                     identity: "history-test".to_string(),

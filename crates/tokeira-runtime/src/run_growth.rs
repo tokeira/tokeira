@@ -139,6 +139,7 @@ pub(crate) fn terminate_command(
     let details =
         (breach.limit == RunLimit::TransactionSize).then(|| json_string_payloads(&breach.message));
     Command::Terminate(TerminateRequest {
+        first_execution_run_id: None,
         reason: breach.limit.termination_reason().to_owned(),
         details,
         identity: "history-service".to_owned(),

@@ -956,7 +956,8 @@ proptest! {
 // From the wire command on, a target ID with NUL past a pending limit gets
 // the limit's answer: v1.32.0 checks the limit after the attribute validator
 // and before anything stores the ID
-// (service/history/workflow_task_completed_handler.go:1006-1008,1294-1296 @ v1.32.0).
+// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1006-1008,1294-1296
+// @ v1.32.0).
 #[test]
 fn a_nul_target_past_a_pending_limit_answers_the_limit() {
     let signal = |workflow_id: &str| {

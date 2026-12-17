@@ -1,0 +1,5 @@
+kind: fixed
+body: Calls read run IDs as Temporal does, upper-case URNs included. A blank batch run ID is refused. Updates compare a first run ID as sent. DescribeMutableState checks its execution.
+time: 2026-12-17T21:57:00+00:00
+custom:
+    Slice: 3d62e3c5-cda9-4996-8efa-6d74ce949aca

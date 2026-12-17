@@ -1108,6 +1108,7 @@ mod tests {
                             run_id: Some(run_id),
                         },
                         TerminateRequest {
+                            first_execution_run_id: None,
                             reason: "test".into(),
                             details: None,
                             identity: "test".into(),

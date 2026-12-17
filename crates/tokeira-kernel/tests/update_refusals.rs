@@ -358,6 +358,7 @@ fn check_attachments(outcome: u8, arrivals: Vec<(u8, u8, u8)>) -> Result<(), Tes
             2 if outcome == 0 => run.complete(vec![rejected("u")]).unwrap(),
             2 if outcome == 1 => run
                 .apply(Command::Terminate(tokeira_kernel::TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "closed".into(),
                     details: None,
                     identity: "operator".into(),

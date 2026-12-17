@@ -42,6 +42,7 @@ fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRe
     ));
     terminate_context.caller_identity = Some("history-service".to_owned());
     TerminateRequest {
+        first_execution_run_id: None,
         reason: "Delete workflow execution".to_owned(),
         details: None,
         identity: "history-service".to_owned(),
@@ -2422,6 +2423,7 @@ pub(crate) fn replacement_termination(
         .metadata
         .insert("encoding".into(), "json/plain".into());
     TerminateRequest {
+        first_execution_run_id: None,
         reason: "TerminateIfRunning WorkflowIdReusePolicy".into(),
         details: Some(Payloads(vec![payload])),
         identity: "history-service".into(),
@@ -2774,6 +2776,7 @@ mod tests {
             .terminate_workflow(
                 execution,
                 TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "operator termination".to_string(),
                     details: None,
                     identity: "operator".to_string(),
@@ -2856,6 +2859,7 @@ mod tests {
             .terminate_workflow(
                 execution,
                 TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "closed for deletion".to_string(),
                     details: None,
                     identity: "operator".to_string(),

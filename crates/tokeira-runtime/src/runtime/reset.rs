@@ -427,6 +427,7 @@ fn reset_participant(
             .apply(
                 prior.clone(),
                 Command::Terminate(TerminateRequest {
+                    first_execution_run_id: None,
                     reason: request.reason.clone(),
                     details: None,
                     identity: "history-resetter".into(),

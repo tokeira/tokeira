@@ -341,7 +341,7 @@ proptest! {
                 0 => { assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Started(_))); },
                 1 => { fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { pause_request_id: String::new(), target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap(); },
                 2 => { fixture.runtime.pause_workflow(fixture.execution(), PauseWorkflowRequest { identity: "control".into(), reason: "pause".into(), request: request_context(now), now }).await.unwrap(); },
-                _ => { fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap(); },
+                _ => { fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { first_execution_run_id: None, identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap(); },
             }
             resume.send(()).unwrap();
             prop_assert!(pending.await.unwrap().unwrap().is_none());
@@ -479,7 +479,7 @@ proptest! {
                     prop_assert_eq!(started.run_key, successor.run_key); prop_assert_eq!(started.activity_id, "successor-activity");
                 },
                 _ => {
-                    fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap();
+                    fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { first_execution_run_id: None, identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap();
                     prop_assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Stale));
                     prop_assert!(fixture.state().await.activity_start_receipts.is_empty());
                 },

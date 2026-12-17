@@ -632,6 +632,7 @@ mod tests {
                     run_id: Some(run_id),
                 },
                 tokeira_kernel::TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "done".into(),
                     details: None,
                     identity: "test".into(),

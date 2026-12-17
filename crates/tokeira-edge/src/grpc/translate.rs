@@ -350,29 +350,13 @@ pub(crate) fn standalone_activity_options(
         .activity_type
         .as_ref()
         .map_or("", |value| value.name.as_str());
-    if request.activity_id.is_empty() {
-        return Err(invalid_argument("activityId is not set"));
-    }
-    if activity_type.is_empty() {
-        return Err(invalid_argument("activityType is not set"));
-    }
-    validate_activity_retry_policy(activity_retry_policy_with_defaults(
+    validate_activity_attributes(
+        &request.activity_id,
+        activity_type,
         request.retry_policy.as_ref(),
-    ))?;
-    for (field, value) in [
-        ("activityId", request.activity_id.as_str()),
-        ("activityType", activity_type),
-    ] {
-        if value.len() > max_id_length {
-            return Err(ProtoConversionError::InvalidArgument(format!(
-                "{field} exceeds length limit. Length={} Limit={max_id_length}",
-                value.len()
-            )));
-        }
-    }
-    priority_to_edge(request.priority.as_ref()).map_err(|error| {
-        ProtoConversionError::InvalidArgument(format!("invalid priorities: {error}"))
-    })?;
+        request.priority.as_ref(),
+        max_id_length,
+    )?;
     let durations = standalone_activity_durations(request)?;
     if durations[0] == 0 && durations[2] == 0 {
         return Err(ProtoConversionError::InvalidArgument(
@@ -386,6 +370,36 @@ pub(crate) fn standalone_activity_options(
         .map_err(ProtoConversionError::InvalidArgument)?;
     check_text("ActivityType", activity_type).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(durations)
+}
+
+// Embedded and standalone activities share the same order between queue
+// normalization and timeouts (chasm/lib/activity/validator.go:65-77,101-128 @ v1.32.0).
+fn validate_activity_attributes(
+    activity_id: &str,
+    activity_type: &str,
+    retry_policy: Option<&proto_common::RetryPolicy>,
+    priority: Option<&proto_common::Priority>,
+    max_id_length: usize,
+) -> Result<(), ProtoConversionError> {
+    if activity_id.is_empty() {
+        return Err(invalid_argument("activityId is not set"));
+    }
+    if activity_type.is_empty() {
+        return Err(invalid_argument("activityType is not set"));
+    }
+    validate_activity_retry_policy(activity_retry_policy_with_defaults(retry_policy))?;
+    for (field, value) in [("activityId", activity_id), ("activityType", activity_type)] {
+        if value.len() > max_id_length {
+            return Err(ProtoConversionError::InvalidArgument(format!(
+                "{field} exceeds length limit. Length={} Limit={max_id_length}",
+                value.len()
+            )));
+        }
+    }
+    priority_to_edge(priority).map_err(|error| {
+        ProtoConversionError::InvalidArgument(format!("invalid priorities: {error}"))
+    })?;
+    Ok(())
 }
 
 /// Validate standalone activity timeouts before folding away the wire signs.
@@ -1074,36 +1088,24 @@ pub(crate) fn priority_to_edge(
     let Some(priority) = priority else {
         return Ok(None);
     };
-    if priority.priority_key < 0 {
-        return Err(ProtoConversionError::InvalidArgument(
-            "priority key can't be negative".to_string(),
-        ));
-    }
-    if priority.fairness_key.len() > 64 {
-        return Err(ProtoConversionError::InvalidArgument(
-            "fairness key length exceeds limit".to_string(),
-        ));
-    }
-    if priority.fairness_weight < 0.0 {
-        return Err(ProtoConversionError::InvalidArgument(
-            "must be greater than zero".to_string(),
-        ));
-    }
+    let priority = priority_to_kernel(priority);
+    priority.validate().map_err(invalid_argument)?;
     Ok(Some(EdgePriority {
-        priority_key: priority.priority_key,
-        fairness_key: priority.fairness_key.clone(),
-        fairness_weight: priority.fairness_weight,
-    }))
-}
-
-fn priority_to_kernel(
-    priority: Option<&proto_common::Priority>,
-) -> Result<Option<KernelPriority>, ProtoConversionError> {
-    Ok(priority_to_edge(priority)?.map(|priority| KernelPriority {
         priority_key: priority.priority_key,
         fairness_key: priority.fairness_key,
         fairness_weight: priority.fairness_weight,
     }))
+}
+
+// Command priorities have different validation points. In particular a
+// child must reach the kernel's search-value check before its priority
+// can fail the task (service/history/api/command_attr_validator.go:529-545 @ v1.32.0).
+fn priority_to_kernel(priority: &proto_common::Priority) -> KernelPriority {
+    KernelPriority {
+        priority_key: priority.priority_key,
+        fairness_key: priority.fairness_key.clone(),
+        fairness_weight: priority.fairness_weight,
+    }
 }
 
 fn priority_from_kernel(priority: &KernelPriority) -> proto_common::Priority {
@@ -3993,7 +3995,7 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
 /// A negative page number alone is a complete reply. Command validation and
 /// translation must agree on which replies have effective commands
 /// (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
-pub(super) fn is_completion_page(
+pub(crate) fn is_completion_page(
     req: &workflowservice::RespondWorkflowTaskCompletedRequest,
 ) -> bool {
     req.intermediate_page || req.page_number > 0
@@ -6914,15 +6916,31 @@ fn invalid_command_attributes(
             let activity_type = a.activity_type.as_ref().map_or("", |t| t.name.as_str());
             (
                 WorkflowTaskFailedCause::BadScheduleActivityAttributes,
-                invalid_activity_duration(a)
+                check_text("TaskQueue", task_queue)
+                    .err()
+                    .or_else(|| invalid_activity_duration(a))
                     .or_else(|| check_text("ActivityId", &a.activity_id).err())
-                    .or_else(|| check_text("ActivityType", activity_type).err())
-                    .or_else(|| check_text("TaskQueue", task_queue).err()),
+                    .or_else(|| check_text("ActivityType", activity_type).err()),
             )
         }
         Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
-            if a.run_id.contains('\0') {
+            if a.workflow_id.is_empty() {
+                Some(format!(
+                    "WorkflowId is not set on RequestCancelExternalWorkflowExecutionCommand. \
+                     Namespace={} RunId={}",
+                    a.namespace, a.run_id
+                ))
+            } else if exceeds_id_length_limit(&a.workflow_id) {
+                Some(format!(
+                    "WorkflowId on RequestCancelExternalWorkflowExecutionCommand exceeds length limit. \
+                     WorkflowId={} Length={} Limit={MAX_ID_LENGTH_LIMIT} RunId={} Namespace={}",
+                    a.workflow_id,
+                    a.workflow_id.len(),
+                    a.run_id,
+                    a.namespace
+                ))
+            } else if a.run_id.contains('\0') {
                 Some(format!(
                     "Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand. \
                      WorkflowId={} RunId={} Namespace={}",
@@ -6933,10 +6951,34 @@ fn invalid_command_attributes(
             },
         ),
         Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
-            let execution = a.execution.as_ref()?;
+            let Some(execution) = &a.execution else {
+                return Some(WorkflowCommand::InvalidDuration {
+                    cause: WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+                    message: "Execution is not set on SignalExternalWorkflowExecutionCommand."
+                        .into(),
+                    workflow_type: String::new(),
+                    task_queue: String::new(),
+                });
+            };
             (
                 WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
-                if execution.run_id.contains('\0') {
+                if execution.workflow_id.is_empty() {
+                    Some(format!(
+                        "WorkflowId is not set on SignalExternalWorkflowExecutionCommand. \
+                         Namespace={} RunId={} SignalName={}",
+                        a.namespace, execution.run_id, a.signal_name
+                    ))
+                } else if exceeds_id_length_limit(&execution.workflow_id) {
+                    Some(format!(
+                        "WorkflowId on SignalExternalWorkflowExecutionCommand exceeds length limit. \
+                         WorkflowId={} Length={} Limit={MAX_ID_LENGTH_LIMIT} Namespace={} RunId={} SignalName={}",
+                        execution.workflow_id,
+                        execution.workflow_id.len(),
+                        a.namespace,
+                        execution.run_id,
+                        a.signal_name
+                    ))
+                } else if execution.run_id.contains('\0') {
                     Some(format!(
                         "Invalid RunId set on SignalExternalWorkflowExecutionCommand. \
                          WorkflowId={} Namespace={} RunId={} SignalName={}",
@@ -6949,13 +6991,11 @@ fn invalid_command_attributes(
         }
         Attributes::StartChildWorkflowExecutionCommandAttributes(a) => {
             let kind = a.workflow_type.as_ref().map_or("", |t| t.name.as_str());
-            let queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
             (
                 WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
                 invalid_child_workflow_attributes(a, namespace, kind)
                     .or_else(|| check_text("WorkflowId", &a.workflow_id).err())
-                    .or_else(|| check_text("WorkflowType", kind).err())
-                    .or_else(|| check_text("TaskQueue", queue).err()),
+                    .or_else(|| check_text("WorkflowType", kind).err()),
             )
         }
         Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(a) => {
@@ -6963,9 +7003,10 @@ fn invalid_command_attributes(
             task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
             (
                 WorkflowTaskFailedCause::BadContinueAsNewAttributes,
-                invalid_continue_as_new_duration(a)
-                    .or_else(|| check_text("WorkflowType", workflow_type).err())
-                    .or_else(|| check_text("TaskQueue", task_queue).err()),
+                check_text("WorkflowType", workflow_type)
+                    .err()
+                    .or_else(|| check_text("TaskQueue", task_queue).err())
+                    .or_else(|| invalid_continue_as_new_duration(a)),
             )
         }
         Attributes::ScheduleNexusOperationCommandAttributes(a) => (
@@ -7004,9 +7045,13 @@ fn invalid_timer_duration(attrs: &command::StartTimerCommandAttributes) -> Optio
 fn invalid_activity_duration(
     attrs: &command::ScheduleActivityTaskCommandAttributes,
 ) -> Option<String> {
-    validate_activity_retry_policy(activity_retry_policy_with_defaults(
+    validate_activity_attributes(
+        &attrs.activity_id,
+        attrs.activity_type.as_ref().map_or("", |kind| &kind.name),
         attrs.retry_policy.as_ref(),
-    ))
+        attrs.priority.as_ref(),
+        MAX_ID_LENGTH_LIMIT,
+    )
     .and_then(|_| {
         validate_activity_durations(
             attrs.schedule_to_close_timeout.as_ref(),
@@ -7217,7 +7262,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     attrs.start_to_close_timeout.as_ref(),
                 ),
                 heartbeat_timeout: activity_timeout_to_time(attrs.heartbeat_timeout.as_ref()),
-                priority: priority_to_kernel(attrs.priority.as_ref())?,
+                priority: attrs.priority.as_ref().map(priority_to_kernel),
             })
         }
         Some(Attributes::StartTimerCommandAttributes(attrs)) => {
@@ -7436,7 +7481,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 cron_schedule: non_empty(attrs.cron_schedule),
                 parent_close_policy: parent_close_policy_to_domain(attrs.parent_close_policy),
                 reuse_policy: extract_reuse_policy(attrs.workflow_id_reuse_policy),
-                priority: priority_to_kernel(attrs.priority.as_ref())?,
+                priority: attrs.priority.as_ref().map(priority_to_kernel),
             })
         }
         Some(Attributes::SignalExternalWorkflowExecutionCommandAttributes(attrs)) => {
@@ -15214,6 +15259,9 @@ mod eager_sdk_tests {
                     command::command::Attributes::ScheduleActivityTaskCommandAttributes(
                         command::ScheduleActivityTaskCommandAttributes {
                             activity_id: "a".into(),
+                            activity_type: Some(proto_common::ActivityType {
+                                name: "Activity".into(),
+                            }),
                             request_eager_execution: eager,
                             use_workflow_build_id: compatible,
                             ..Default::default()

@@ -891,14 +891,14 @@ fn nul_is_refused_in_decoded_search_strings_only() {
             validate("ns", &sent, &SearchAttributeLookup::Unavailable),
             Err(expected.clone())
         );
-        assert_eq!(check_text_fields(Some(&sent)), Err(expected));
+        assert_eq!(check_text_fields("ns", Some(&sent)), Err(expected));
     }
     for data in [r#""a\\u0000""#, r#""\u0001日本語\ufffd""#] {
         check_one(SearchAttrType::Text, json(data)).unwrap();
     }
     let bad = attributes(&[("Custom\0", nil())]);
     assert_eq!(
-        check_text_fields(Some(&bad)).unwrap_err(),
-        "SearchAttributeName must not contain the NUL character (U+0000)."
+        check_text_fields("ns", Some(&bad)).unwrap_err(),
+        "Namespace ns has no mapping defined for search attribute Custom\0"
     );
 }

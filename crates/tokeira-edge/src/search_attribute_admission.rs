@@ -79,13 +79,15 @@ pub(crate) fn missing_mapping(namespace: &str, key: &str) -> String {
     format!("Namespace {namespace} has no mapping defined for search attribute {key}")
 }
 
-// A schedule validates its stored action before it can start a workflow.
+// The scheduler checks aliases before decoding the action's search values
+// (service/frontend/workflow_handler.go:3971-3978 @ v1.32.0).
 pub(crate) fn check_text_fields(
+    namespace: &str,
     attributes: Option<&proto_common::SearchAttributes>,
 ) -> Result<(), String> {
     if let Some(attributes) = attributes {
         if let Some(name) = unmappable_name(attributes) {
-            check_text("SearchAttributeName", name)?;
+            return Err(missing_mapping(namespace, name));
         }
         for (name, value) in &attributes.indexed_fields {
             check_strings(name, value, None)?;

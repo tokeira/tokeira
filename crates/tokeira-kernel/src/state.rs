@@ -2184,6 +2184,24 @@ pub struct Priority {
     pub fairness_weight: f32,
 }
 
+impl Priority {
+    /// Validate the supplied fields before inheritance. Zero selects a
+    /// default, and the fairness key limit counts UTF-8 bytes
+    /// (common/priorities/priority_util.go:10-18,37-62 @ v1.32.0).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.priority_key < 0 {
+            return Err("priority key can't be negative");
+        }
+        if self.fairness_key.len() > 64 {
+            return Err("fairness key length exceeds limit");
+        }
+        if self.fairness_weight < 0.0 {
+            return Err("must be greater than zero");
+        }
+        Ok(())
+    }
+}
+
 /// Merge a raw task override with inherited workflow Priority field by field.
 ///
 /// Temporal treats zero/empty fields as unspecified during inheritance

@@ -38,7 +38,10 @@ use tokeira_kernel::{
 use tokeira_proto::{
     conversions::ProtoConversionError,
     enums::TaskQueueType,
-    public::temporal::api::rules::v1::{WorkflowRule, WorkflowRuleSpec},
+    public::temporal::api::{
+        command::v1::command::Attributes as WireAttributes,
+        rules::v1::{WorkflowRule, WorkflowRuleSpec},
+    },
 };
 use tokeira_runtime::{
     ActivityTokenResolutionError, AdmittedUpdateRequest, BatchActivityOptionsPatch, BatchError,
@@ -772,6 +775,15 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         _deployment: tokeira_runtime::CompletionDeployment,
     ) -> Result<WorkflowMutationOutcome> {
         self.complete_workflow_task(req).await
+    }
+
+    /// Check task ownership, pause and versioning before looking up external
+    /// targets. A runtime without this check cannot safely resolve targets.
+    async fn validate_workflow_task_completion(
+        &self,
+        _check: tokeira_runtime::WorkflowTaskCompletionCheck<'_>,
+    ) -> Result<()> {
+        anyhow::bail!("workflow task validation unavailable")
     }
 
     /// Check the page against the started task without consuming it. A
@@ -2694,6 +2706,7 @@ impl WorkflowService {
         namespace: &str,
     ) -> EdgeResult<tokeira_types::NamespaceId> {
         crate::interceptors::check_namespace_name_length(namespace)?;
+        crate::interceptors::check_namespace_lookup(namespace)?;
         let resolved = self
             .namespaces
             .get(namespace)
@@ -2717,9 +2730,7 @@ impl WorkflowService {
         // validation, without binding it or recording a failed task
         // (service/history/api/respondworkflowtaskcompleted/
         // workflow_task_completed_handler.go:986-993,1162-1172,1275-1282 @ v1.32.0).
-        if namespace.contains('\0') {
-            return Err(EdgeError::NamespaceNotFound(namespace.to_owned()));
-        }
+        crate::interceptors::check_namespace_lookup(namespace)?;
         match self
             .namespaces
             .get(namespace)
@@ -6085,6 +6096,114 @@ impl WorkflowService {
         Ok(decorations)
     }
 
+    /// A failed command can lose its namespace during translation. Resolve
+    /// the wire names first, retaining one binding per name for the entire
+    /// completion (service/history/api/respondworkflowtaskcompleted/
+    /// workflow_task_completed_handler.go:985-993,1161-1172,1274-1282 @ v1.32.0).
+    #[allow(deprecated)] // Target names and worker stamps remain on the wire.
+    pub(crate) async fn resolve_wire_command_targets(
+        &self,
+        reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
+        request: &tokeira_proto::workflowservice::RespondWorkflowTaskCompletedRequest,
+    ) -> EdgeResult<HashMap<String, tokeira_types::NamespaceId>> {
+        let targets = if crate::grpc::translate::is_completion_page(request) {
+            Vec::new()
+        } else {
+            distinct_command_targets(
+                &reply.namespace,
+                request.commands.iter().filter_map(|command| {
+                    match command.attributes.as_ref()? {
+                        WireAttributes::StartChildWorkflowExecutionCommandAttributes(a) => {
+                            Some((a.namespace.as_str(), Action::StartWorkflowExecution))
+                        }
+                        WireAttributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
+                            Some((a.namespace.as_str(), Action::SignalWorkflowExecution))
+                        }
+                        WireAttributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                            a,
+                        ) => Some((a.namespace.as_str(), Action::RequestCancelWorkflowExecution)),
+                        _ => None,
+                    }
+                }),
+            )
+        };
+        let stamp = request.worker_version_stamp.as_ref();
+        let deployment = if request.deployment_options.as_ref().is_some_and(|options| {
+            options.worker_versioning_mode
+                == tokeira_proto::enums::WorkerVersioningMode::Versioned as i32
+        }) {
+            tokeira_runtime::CompletionDeployment::VersionedOptions
+        } else if request.deployment.is_some() {
+            tokeira_runtime::CompletionDeployment::Legacy
+        } else {
+            tokeira_runtime::CompletionDeployment::None
+        };
+        self.resolve_completion_targets(
+            reply,
+            targets,
+            tokeira_runtime::WorkflowTaskCompletionCheck {
+                token: &reply.token,
+                force_new_workflow_task: request.force_create_new_workflow_task,
+                explicit_behavior: request.versioning_behavior != 0,
+                deployment,
+                build_id: stamp.map_or("", |stamp| stamp.build_id.as_str()),
+                use_versioning: stamp.is_some_and(|stamp| stamp.use_versioning),
+            },
+        )
+        .await
+    }
+
+    async fn resolve_completion_targets(
+        &self,
+        reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
+        targets: Vec<(String, Action)>,
+        check: tokeira_runtime::WorkflowTaskCompletionCheck<'_>,
+    ) -> EdgeResult<HashMap<String, tokeira_types::NamespaceId>> {
+        reply.require_action(Action::RespondWorkflowTaskCompleted)?;
+        self.validate_legacy_task_namespace(
+            &reply.context,
+            reply.token_namespace_id,
+            reply.token.run_key,
+        )
+        .await?;
+        if !scoped_worker_allows_completion_targets(&reply.context, &targets) {
+            // A scoped Worker may schedule work onto another queue in
+            // its current namespace, but its credential never grants
+            // authority to mutate another namespace. Reject the whole
+            // completion before query resolution or the authoritative
+            // Workflow Task transition.
+            edge_metrics::record_scoped_worker_authorization_denied(
+                Action::RespondWorkflowTaskCompleted.api_name(),
+                tokeira_auth::WorkerScopeDenyReason::Namespace.metric_label(),
+            );
+            return Err(scoped_worker_denied());
+        }
+        if cross_namespace_commands_enabled() {
+            for (target_namespace, action) in &targets {
+                self.interceptors
+                    .authorize_existing_context(&reply.context, *action, target_namespace)
+                    .await?;
+            }
+        }
+        let mut bindings = HashMap::new();
+        if !targets.is_empty() {
+            // Never disclose a target's existence on a stale or incompatible
+            // task (service/history/api/respondworkflowtaskcompleted/api.go:202-272 @ v1.32.0).
+            self.runtime
+                .validate_workflow_task_completion(check)
+                .await?;
+            for (name, _) in targets {
+                if let std::collections::hash_map::Entry::Vacant(entry) = bindings.entry(name) {
+                    let id = self
+                        .resolve_command_target_namespace_id(entry.key())
+                        .await?;
+                    entry.insert(id);
+                }
+            }
+        }
+        Ok(bindings)
+    }
+
     /// Process a WFT completion from the SDK.
     ///
     /// Three non-obvious things happen here:
@@ -6120,7 +6239,31 @@ impl WorkflowService {
                 Action::RespondWorkflowTaskCompleted,
             )
             .await?;
-        self.respond_workflow_task_completed_admitted(headers, reply, req)
+        let targets = if req.paginated {
+            Vec::new()
+        } else {
+            cross_namespace_authorization_targets(&reply.namespace, &req.commands)
+        };
+        let stamp = req
+            .worker_version
+            .as_ref()
+            .and_then(|worker| worker.stamp.as_ref());
+        let bindings = self
+            .resolve_completion_targets(
+                &reply,
+                targets,
+                tokeira_runtime::WorkflowTaskCompletionCheck {
+                    token: &reply.token,
+                    force_new_workflow_task: req.force_create_new_workflow_task,
+                    explicit_behavior: req.versioning_behavior
+                        != tokeira_kernel::VersioningBehavior::Unspecified,
+                    deployment: req.completion_deployment,
+                    build_id: stamp.map_or("", |stamp| stamp.build_id.as_str()),
+                    use_versioning: stamp.is_some_and(|stamp| stamp.use_versioning),
+                },
+            )
+            .await?;
+        self.respond_workflow_task_completed_admitted(headers, reply, req, bindings)
             .await
     }
 
@@ -6130,6 +6273,7 @@ impl WorkflowService {
         headers: &HeaderMap,
         reply: WorkerReply<tokeira_types::WorkflowTaskToken>,
         mut req: RespondWorkflowTaskCompletedRequest,
+        bindings: HashMap<String, tokeira_types::NamespaceId>,
     ) -> EdgeResult<RespondWorkflowTaskCompletedResponse> {
         self.observe_edge_call(
             headers,
@@ -6137,13 +6281,6 @@ impl WorkflowService {
             None,
             None,
             async move {
-                reply.require_action(Action::RespondWorkflowTaskCompleted)?;
-                self.validate_legacy_task_namespace(
-                    &reply.context,
-                    reply.token_namespace_id,
-                    reply.token.run_key,
-                )
-                .await?;
                 let WorkerReply {
                     token: task_token,
                     bytes,
@@ -6169,33 +6306,6 @@ impl WorkflowService {
                         }
                     },
                 };
-                let cross_namespace_targets =
-                    cross_namespace_authorization_targets(&req.namespace, &req.commands);
-                // Only fallible lookups can mask a worker refusal. Peeking
-                // at an admitted update is best effort, so a protocol message
-                // alone needs no extra run load before the lane check.
-                let resolves_command_inputs = !cross_namespace_targets.is_empty()
-                    || req.commands.iter().any(|command| matches!(command.semantic_command(),
-                        WorkflowCommand::UpsertSearchAttributesPatch(_)));
-                if !scoped_worker_allows_completion_targets(&context, &cross_namespace_targets) {
-                    // A scoped Worker may schedule work onto another queue in
-                    // its current namespace, but its credential never grants
-                    // authority to mutate another namespace. Reject the whole
-                    // completion before query resolution or the authoritative
-                    // Workflow Task transition.
-                    edge_metrics::record_scoped_worker_authorization_denied(
-                        Action::RespondWorkflowTaskCompleted.api_name(),
-                        tokeira_auth::WorkerScopeDenyReason::Namespace.metric_label(),
-                    );
-                    return Err(scoped_worker_denied());
-                }
-                if cross_namespace_commands_enabled() {
-                    for (target_namespace, action) in cross_namespace_targets {
-                        self.interceptors
-                            .authorize_existing_context(&context, action, &target_namespace)
-                            .await?;
-                    }
-                }
                 // A page cannot answer a query, even with a stale token.
                 // Check it before resolving command targets, taking waiters or
                 // consuming task provenance (service/history/api/respondworkflowtaskcompleted/api.go:278-284,768 @ v1.32.0).
@@ -6235,12 +6345,17 @@ impl WorkflowService {
                 let mut req = to_internal::workflow_task_completed_with_token(
                     req, task_token, &context, self.clock().now(),
                 ).map_err(EdgeError::from)?;
-                // Target namespace lookups belong to command handling, after
-                // the worker checks (service/history/api/respondworkflowtaskcompleted/api.go:202-283
-                // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:985-986,1161-1162,1274-1275 @ v1.32.0).
-                if resolves_command_inputs && !query_only {
+                // Command targets were bound after the same worker checks.
+                // A search-attribute registry read must not mask them either
+                // (service/history/api/respondworkflowtaskcompleted/api.go:202-283
+                // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
+                let reads_search_attributes = req.commands.iter().any(|command| matches!(command.semantic_command(),
+                    WorkflowCommand::UpsertSearchAttributesPatch(_)));
+                if reads_search_attributes && !query_only {
                     self.runtime.preflight_workflow_task_completion(&req, deployment).await.map_err(EdgeError::from)?;
                 }
+                // Reuse the admitted source and the exact targets already
+                // authorized and resolved, even if a name is recreated.
                 for command in &mut req.commands {
                     let (name, id) = match command {
                         WorkflowCommand::StartChildWorkflow {
@@ -6264,7 +6379,11 @@ impl WorkflowService {
                         *id = if name == namespace {
                             namespace_id
                         } else {
-                            self.resolve_command_target_namespace_id(name).await?
+                            *bindings.get(name).ok_or_else(|| {
+                                EdgeError::Internal(
+                                    "workflow command target was not admitted".into(),
+                                )
+                            })?
                         };
                     }
                 }
@@ -7027,6 +7146,12 @@ impl WorkflowService {
                     ));
                 }
                 let retention = validate_namespace_retention(req.retention, false)?;
+                // Registration alone stores the name. Reject unrepresentable
+                // text at the first persistence boundary, after the global
+                // and retention checks (service/frontend/namespace_handler.go:
+                // 102-123,189-196 @ v1.32.0).
+                crate::text_admission::check_text("Namespace", &req.namespace)
+                    .map_err(EdgeError::BadRequest)?;
 
                 if self
                     .namespaces
@@ -11769,10 +11894,9 @@ fn cross_namespace_authorization_targets(
     source_namespace: &str,
     commands: &[tokeira_kernel::WorkflowCommand],
 ) -> Vec<(String, Action)> {
-    let mut seen = HashSet::new();
-    let mut targets = Vec::new();
-    for command in commands {
-        let target = match command {
+    distinct_command_targets(
+        source_namespace,
+        commands.iter().filter_map(|command| match command {
             tokeira_kernel::WorkflowCommand::SignalExternalWorkflowExecution {
                 target_namespace,
                 ..
@@ -11789,10 +11913,17 @@ fn cross_namespace_authorization_targets(
                 .as_deref()
                 .map(|namespace| (namespace, Action::RequestCancelWorkflowExecution)),
             _ => None,
-        };
-        let Some((namespace, action)) = target else {
-            continue;
-        };
+        }),
+    )
+}
+
+fn distinct_command_targets<'a>(
+    source_namespace: &str,
+    commands: impl Iterator<Item = (&'a str, Action)>,
+) -> Vec<(String, Action)> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for (namespace, action) in commands {
         if namespace.is_empty() || namespace == source_namespace {
             continue;
         }
@@ -12929,7 +13060,7 @@ mod tests {
             )
             .await?
             .unwrap();
-        let token = crate::task_token::encode(task.token, namespace_id)?;
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
         let before = service.repo.read_history_to_end(task.run_key, 0).await?;
         let reply = |kind: CommandType, attributes| {
             tonic::Request::new(workflowservice::RespondWorkflowTaskCompletedRequest {
@@ -12944,44 +13075,84 @@ mod tests {
                 ..Default::default()
             })
         };
-        for (kind, attrs) in [
-            (
-                CommandType::StartChildWorkflowExecution,
-                Attributes::StartChildWorkflowExecutionCommandAttributes(
-                    wire_command::StartChildWorkflowExecutionCommandAttributes {
-                        namespace: "missing\0".into(),
-                        ..Default::default()
-                    },
+        for target in ["missing", "missing\0"] {
+            for (kind, attrs) in [
+                (
+                    CommandType::StartChildWorkflowExecution,
+                    Attributes::StartChildWorkflowExecutionCommandAttributes(
+                        wire_command::StartChildWorkflowExecutionCommandAttributes {
+                            namespace: target.into(),
+                            ..Default::default()
+                        },
+                    ),
                 ),
-            ),
-            (
-                CommandType::SignalExternalWorkflowExecution,
-                Attributes::SignalExternalWorkflowExecutionCommandAttributes(
-                    wire_command::SignalExternalWorkflowExecutionCommandAttributes {
-                        namespace: "missing\0".into(),
-                        ..Default::default()
-                    },
+                (
+                    CommandType::SignalExternalWorkflowExecution,
+                    Attributes::SignalExternalWorkflowExecutionCommandAttributes(
+                        wire_command::SignalExternalWorkflowExecutionCommandAttributes {
+                            namespace: target.into(),
+                            execution: Some(tokeira_proto::common::WorkflowExecution {
+                                workflow_id: "id".into(),
+                                run_id: "run\0".into(),
+                            }),
+                            ..Default::default()
+                        },
+                    ),
                 ),
-            ),
-            (
-                CommandType::RequestCancelExternalWorkflowExecution,
-                Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
-                    wire_command::RequestCancelExternalWorkflowExecutionCommandAttributes {
-                        namespace: "missing\0".into(),
-                        ..Default::default()
-                    },
+                (
+                    CommandType::RequestCancelExternalWorkflowExecution,
+                    Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                        wire_command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                            namespace: target.into(),
+                            workflow_id: "id".into(),
+                            run_id: "run\0".into(),
+                            ..Default::default()
+                        },
+                    ),
                 ),
-            ),
-        ] {
-            let status = grpc
-                .respond_workflow_task_completed(reply(kind, attrs))
-                .await
-                .unwrap_err();
-            assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
-            assert_eq!(
-                service.repo.read_history_to_end(task.run_key, 0).await?,
-                before
-            );
+            ] {
+                let mut request = reply(kind, attrs.clone());
+                let mut stale = task.token.clone();
+                stale.attempt += 1;
+                request.get_mut().task_token = crate::task_token::encode(stale, namespace_id)?;
+                request.get_mut().versioning_behavior =
+                    tokeira_proto::enums::VersioningBehavior::Pinned as i32;
+                let status = grpc
+                    .respond_workflow_task_completed(request)
+                    .await
+                    .unwrap_err();
+                assert_eq!(status.code(), tonic::Code::NotFound);
+                assert_eq!(status.message(), "Workflow task not found.");
+
+                let mut request = reply(kind, attrs.clone());
+                request.get_mut().versioning_behavior =
+                    tokeira_proto::enums::VersioningBehavior::Pinned as i32;
+                let status = grpc
+                    .respond_workflow_task_completed(request)
+                    .await
+                    .unwrap_err();
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                assert!(
+                    status
+                        .message()
+                        .starts_with("versioning behavior cannot be specified"),
+                    "{status}"
+                );
+
+                let status = grpc
+                    .respond_workflow_task_completed(reply(kind, attrs))
+                    .await
+                    .unwrap_err();
+                assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+                assert_eq!(
+                    status.message(),
+                    format!("Namespace {target} is not found.")
+                );
+                assert_eq!(
+                    service.repo.read_history_to_end(task.run_key, 0).await?,
+                    before
+                );
+            }
         }
         let timer =
             Attributes::StartTimerCommandAttributes(wire_command::StartTimerCommandAttributes {
@@ -13427,7 +13598,13 @@ mod tests {
         let history = service.repo.read_history_to_end(first.run_key, 0).await?;
         let mut request = scoped_workflow_completion(
             crate::task_token::encode(first.token, namespace_id)?,
-            Vec::new(),
+            vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                target_namespace_id: namespace_id,
+                target_namespace: Some("missing\0".into()),
+                target_workflow_id: WorkflowId("id".into()),
+                target_run_id: None,
+                control: String::new(),
+            }],
         );
         request.namespace = "default".into();
         request.force_create_new_workflow_task = true;

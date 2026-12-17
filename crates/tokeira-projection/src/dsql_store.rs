@@ -2729,6 +2729,7 @@ mod tests {
             "WorkflowId NOT STARTS_WITH 'x\0'",
             r"WorkflowId BETWEEN 'a\0' AND 'z\0'",
             r"WorkflowId >= 'a\0b'",
+            r"WorkflowId < 'a\0b'",
             r"Tags != '\0'",
             r"Tags IN ('keep', 'x\0')",
             r"WorkflowId NOT IN ('x\0', 'keep')",
@@ -2752,8 +2753,16 @@ mod tests {
             let expected = if query.contains("keep") {
                 vec!["keep"]
             } else if query.contains("BETWEEN") {
+                assert!(
+                    sql.contains("business_id > $") && sql.contains("business_id <= $"),
+                    "{sql}"
+                );
                 vec!["a", "z"]
             } else if query.contains(">=") {
+                assert!(sql.contains("business_id > $"), "{sql}");
+                vec!["a"]
+            } else if query.contains('<') {
+                assert!(sql.contains("business_id <= $"), "{sql}");
                 vec!["a"]
             } else {
                 vec![]

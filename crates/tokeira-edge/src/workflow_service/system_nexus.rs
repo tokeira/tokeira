@@ -207,41 +207,20 @@ impl WorkflowService {
         self
     }
 
-    #[allow(deprecated)] // The three cross-namespace commands use the wire name.
     pub(crate) async fn command_registry_refusal(
         &self,
         reply: &WorkerReply<WorkflowTaskToken>,
         commands: &[Command],
     ) -> EdgeResult<Option<(usize, NexusCommandRefusal)>> {
         for (index, command) in commands.iter().enumerate() {
-            // A malformed command can become a failure sentinel during
-            // translation and lose its target. An impossible namespace
-            // must win even then. Ordinary names are bound after admission.
-            let attrs = match &command.attributes {
-                Some(Attributes::ScheduleNexusOperationCommandAttributes(attrs)) => attrs,
-                Some(other) => {
-                    let target = match other {
-                        Attributes::StartChildWorkflowExecutionCommandAttributes(a) => &a.namespace,
-                        Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
-                            &a.namespace
-                        }
-                        Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => {
-                            &a.namespace
-                        }
-                        _ => continue,
-                    };
-                    if target.contains('\0') {
-                        self.resolve_command_target_namespace_id(target).await?;
-                    }
-                    continue;
-                }
-                None => continue,
+            let Some(Attributes::ScheduleNexusOperationCommandAttributes(attrs)) =
+                &command.attributes
+            else {
+                continue;
             };
             if attrs.endpoint == SYSTEM_NEXUS_ENDPOINT {
                 let result = async {
                     let request = system_request(attrs, &reply.namespace, enabled())?;
-                    translate::versioning_override_to_edge(request.versioning_override)
-                        .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
                     if request.search_attributes.is_some() {
                         crate::search_attribute_admission::admit(
                             self.visibility.as_ref(),
@@ -253,6 +232,11 @@ impl WorkflowService {
                     }
                     translate::priority_to_edge(request.priority.as_ref())
                         .map_err(|e| EdgeError::BadRequest(e.to_string()))?;
+                    // The override can reach dispatch text, but its storage
+                    // check must follow the command's search and priority
+                    // checks (chasm/lib/workflow/validator.go:210-220 @ v1.32.0).
+                    translate::versioning_override_to_edge(request.versioning_override)
+                        .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
                     Ok(())
                 }
                 .await;
@@ -1018,6 +1002,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(feature = "conformance")]
+    #[tokio::test]
+    async fn system_override_nul_follows_search_attributes_and_priority() {
+        crate::conformance::overrides::install_registry_reads();
+        let key = "history.enableSignalWithStartFromWorkflow";
+        let registry = tokeira_conformance::overrides();
+        registry
+            .set(key, tokeira_conformance::OverrideValue::Bool(true))
+            .unwrap();
+        let mut request = valid();
+        request.versioning_override = Some(tokeira_proto::workflow::VersioningOverride {
+            r#override: Some(tokeira_proto::workflow::versioning_override::Override::Pinned(
+                tokeira_proto::workflow::versioning_override::PinnedOverride {
+                    behavior: tokeira_proto::workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32,
+                    version: Some(tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentVersion {
+                        deployment_name: "deployment".into(),
+                        build_id: "build\0".into(),
+                    }),
+                }
+            )),
+            ..Default::default()
+        });
+        request.priority = Some(tokeira_proto::common::Priority {
+            priority_key: -1,
+            ..Default::default()
+        });
+        request.search_attributes = Some(tokeira_proto::common::SearchAttributes {
+            indexed_fields: [("tag\0".into(), Payload::default())].into(),
+        });
+        for expected in [
+            "Namespace default has no mapping defined for search attribute tag\0",
+            "priority key can't be negative",
+            "BuildId must not contain the NUL character",
+        ] {
+            let (status, _) = complete(schedule(&request)).await;
+            assert_eq!(status.code(), Code::InvalidArgument, "{status}");
+            assert!(status.message().contains(expected), "{status}");
+            if request.search_attributes.take().is_none() {
+                request.priority = None;
+            }
+        }
+        registry.clear(key);
     }
 
     #[cfg(feature = "conformance")]

@@ -309,6 +309,13 @@ where
             .await
     }
 
+    async fn validate_workflow_task_completion(
+        &self,
+        check: tokeira_runtime::WorkflowTaskCompletionCheck<'_>,
+    ) -> Result<()> {
+        self.runtime.validate_workflow_task_completion(check).await
+    }
+
     async fn reject_paginated_workflow_task(
         &self,
         req: WorkflowTaskCompletedRequest,

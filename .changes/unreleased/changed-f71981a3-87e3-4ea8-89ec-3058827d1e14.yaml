@@ -1,5 +1,5 @@
 kind: changed
-body: Tokeira refuses NUL in values destined for DSQL text columns. Queries with a NUL in a literal give the same results as if no stored value contained NUL.
+body: Tokeira refuses NUL in DSQL text. Queries assume no stored NUL. Namespace lookups with NUL give NamespaceNotFound. Search errors name the child ID or next workflow type and queue.
 time: 2026-12-17T11:16:17+00:00
 custom:
     Slice: f71981a3-87e3-4ea8-89ec-3058827d1e14

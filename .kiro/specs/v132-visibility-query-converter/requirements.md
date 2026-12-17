@@ -794,8 +794,8 @@ in development and in production, including the error that tells me how to fix i
     `common/persistence/visibility/visibility_manager_rate_limited.go:110-147 @ v1.32.0`,
     `common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0`).
 20. WHEN a Keyword or KeywordList literal contains a raw NUL or the
-    escape `\0`, THE query service SHALL answer as on a MySQL store
-    with no NUL in any stored value. For example, `Owner > 'a\0'`
+    escape `\0`, THE query service SHALL answer as on a store that orders
+    UTF-8 bytes and holds no value containing NUL. For example, `Owner > 'a\0'`
     includes `ab` and excludes `a`. THE service SHALL compare ordered
     bounds in byte order, discard impossible members of an `IN` list
     and preserve unknown results for missing attributes under negation.
@@ -821,7 +821,10 @@ in development and in production, including the error that tells me how to fix i
 23. WHEN a caller supplies U+0000 in a name, identifier or other value that
     would reach a DSQL text column, THE edge SHALL refuse the request with
     `INVALID_ARGUMENT` before committing it. Earlier validation and
-    lookup errors take precedence. For example, an ID containing
+    lookup errors take precedence. A request for a namespace containing
+    NUL gives `NamespaceNotFound` after authorization. Only registration
+    stores the name, so it checks for NUL after the global flag and
+    retention period. For example, an ID containing
     NUL gives `WorkflowId must not contain the NUL character (U+0000).`
     This includes a decoded Keyword, Text or KeywordList member, including
     in a scheduled action. A Keyword named Owner gives
@@ -832,8 +835,10 @@ in development and in production, including the error that tells me how to fix i
     An invalid search attribute on an upsert, child start or continue-as-new
     gives `BAD_SEARCH_ATTRIBUTES`. A missing child workflow type takes
     precedence and gives `BAD_START_CHILD_EXECUTION_ATTRIBUTES`. A target
-    namespace containing NUL gives `NamespaceNotFound` on the RPC and
-    leaves the task and history unchanged.
+    namespace that does not exist, including a name containing NUL, gives
+    `NamespaceNotFound` on the RPC and leaves the task and history unchanged.
+    Task, pause and versioning errors precede that lookup. A child start
+    checks search values before priority and priority before its queue.
 25. THE server SHALL preserve opaque bytes and replay accepted history
     unchanged. For example, a zero byte in workflow input survives a start
     and a Keyword with U+0000 in a recorded start survives replay.

@@ -240,20 +240,14 @@ fn command_limit(key: &str, default: usize) -> usize {
 // (service/history/api/respondworkflowtaskcompleted/api.go:221-243,261-272 @ v1.32.0).
 fn completion_version_error(
     state: &WorkflowState,
-    req: &WorkflowTaskCompletedRequest,
-    deployment: CompletionDeployment,
+    check: WorkflowTaskCompletionCheck<'_>,
 ) -> Option<crate::WorkflowTaskPageError> {
-    if deployment == CompletionDeployment::UnknownBehaviorWithoutDeployment
-        || (req.versioning_behavior != VersioningBehavior::Unspecified
-            && deployment == CompletionDeployment::None)
+    if check.deployment == CompletionDeployment::UnknownBehaviorWithoutDeployment
+        || (check.explicit_behavior && check.deployment == CompletionDeployment::None)
     {
         return Some(crate::WorkflowTaskPageError::MissingDeployment);
     }
-    let stamp = req
-        .worker_version
-        .as_ref()
-        .and_then(|worker| worker.stamp.as_ref());
-    let build = stamp.map_or("", |stamp| stamp.build_id.as_str());
+    let build = check.build_id;
     // Assignment enables the check. A redirect can put this attempt on
     // another build (service/history/workflow/workflow_task_state_machine.go:224-243
     // and service/history/api/respondworkflowtaskcompleted/api.go:231-242 @ v1.32.0).
@@ -280,8 +274,8 @@ fn completion_version_error(
         .and_then(|info| info.most_recent_worker_version_stamp.as_ref())
         .is_some_and(|stamp| stamp.use_versioning);
     (previously_versioned
-        && !stamp.is_some_and(|stamp| stamp.use_versioning)
-        && deployment != CompletionDeployment::VersionedOptions
+        && !check.use_versioning
+        && check.deployment != CompletionDeployment::VersionedOptions
         && state.effective_behavior() == VersioningBehavior::Unspecified)
         .then_some(crate::WorkflowTaskPageError::VersioningRequired)
 }
@@ -295,12 +289,32 @@ pub(crate) fn validate_completion_version(
     deployment: CompletionDeployment,
 ) -> Result<()> {
     if let LoadedRun::Existing(state) = loaded
-        && let Some(error) = completion_version_error(state, req, deployment)
+        && let Some(error) = completion_version_error(state, completion_check(req, deployment))
     {
         validate_completion_task(loaded.clone(), req.clone())?;
         return Err(error.into());
     }
     Ok(())
+}
+
+// A translated completion and a wire pre-check must reach the same version
+// verdict, so both read these fields through one check.
+fn completion_check(
+    req: &WorkflowTaskCompletedRequest,
+    deployment: CompletionDeployment,
+) -> WorkflowTaskCompletionCheck<'_> {
+    let stamp = req
+        .worker_version
+        .as_ref()
+        .and_then(|worker| worker.stamp.as_ref());
+    WorkflowTaskCompletionCheck {
+        token: &req.token,
+        force_new_workflow_task: req.force_new_workflow_task,
+        explicit_behavior: req.versioning_behavior != VersioningBehavior::Unspecified,
+        deployment,
+        build_id: stamp.map_or("", |stamp| stamp.build_id.as_str()),
+        use_versioning: stamp.is_some_and(|stamp| stamp.use_versioning),
+    }
 }
 
 /// Guard the reset on every attempt so a late refusal cannot clear a
@@ -326,7 +340,9 @@ fn validate_completion_task(
     tokeira_kernel::Kernel::apply(&BasicKernel, loaded, Command::WorkflowTaskCompleted(req))
         .map_err(|reject| {
             crate::KernelRejected(match reject {
-                tokeira_kernel::Reject::RunClosed(_) => {
+                // A closed or missing run has no task to match. Refuse a page
+                // as the target pre-check refuses a full reply.
+                tokeira_kernel::Reject::RunClosed(_) | tokeira_kernel::Reject::MissingRun => {
                     tokeira_kernel::Reject::NoPendingWorkflowTask
                 }
                 other => other,
@@ -1325,6 +1341,43 @@ where
         {
             tracing::warn!(?error, run_key = ?token.run_key, "failed to clear speculative task stickiness");
         }
+    }
+
+    /// Refuse a stale task, paused forced completion or incompatible worker
+    /// before resolving command targets from the wire. This read takes no
+    /// waiters and grants no right to commit; the lane checks again.
+    pub async fn validate_workflow_task_completion(
+        &self,
+        check: WorkflowTaskCompletionCheck<'_>,
+    ) -> Result<()> {
+        self.validate_workflow_task_token(check.token).await?;
+        // A refusal has no commit fence. Use one authoritative image so a
+        // cached task cannot mask a concurrent completion or timeout
+        // (service/history/api/respondworkflowtaskcompleted/api.go:202-283 @ v1.32.0).
+        let loaded = self.repo.load_run(check.token.run_key).await?;
+        let state = match &loaded {
+            LoadedRun::Existing(state) if state.is_open() => state,
+            _ => {
+                return Err(
+                    crate::KernelRejected(tokeira_kernel::Reject::NoPendingWorkflowTask).into(),
+                );
+            }
+        };
+        tokeira_kernel::validate_workflow_task_completion(
+            state,
+            check.token,
+            check.force_new_workflow_task,
+        )
+        .map_err(crate::KernelRejected)?;
+        if let Some(error) = completion_version_error(state, check) {
+            // The same verdict as the lane's version check, so it drops a
+            // speculative task's affinity just as that refusal does.
+            if speculative_sticky_matches(&loaded, check.token) {
+                self.clear_speculative_sticky(check.token).await;
+            }
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Validate a completion page against the stored started task. A valid page
@@ -4528,6 +4581,57 @@ pub(crate) mod tests {
             current_version_revision_number: 100,
             ramping_version_revision_number: 100,
         }
+    }
+
+    #[test]
+    fn completion_checks_deployment_before_the_assigned_build() {
+        let mut state = open_state("workflow".into(), None);
+        state.build_id = Some(RuntimeBuildId("assigned".into()));
+        state.pending_workflow_task = Some(tokeira_kernel::PendingWorkflowTask {
+            original_scheduled_at: None,
+            advice: Default::default(),
+            task_type: tokeira_kernel::WorkflowTaskType::Normal,
+            schedule_to_start_deadline: None,
+            target_worker_deployment_version_changed: false,
+            target_version_changed_enabled: false,
+            target_revision_number: 0,
+            target_deployment_version: Some(version_ref("deployment", "assigned")),
+            logical_seq: LogicalTaskSeq(1),
+            scheduled_event_id: 2,
+            scheduled_at: state.started_at,
+            started_event_id: Some(3),
+            started_at: Some(state.started_at),
+            attempt: 1,
+        });
+        let token = WorkflowTaskToken {
+            run_key: state.run_key,
+            logical_seq: LogicalTaskSeq(1),
+            started_event_id: 3,
+            attempt: 1,
+            shard_epoch: tokeira_types::ShardEpoch(1),
+        };
+        let mut check = WorkflowTaskCompletionCheck {
+            token: &token,
+            force_new_workflow_task: false,
+            explicit_behavior: true,
+            deployment: CompletionDeployment::None,
+            build_id: "other",
+            use_versioning: true,
+        };
+        assert_eq!(
+            completion_version_error(&state, check),
+            Some(crate::WorkflowTaskPageError::MissingDeployment)
+        );
+        check.explicit_behavior = false;
+        assert_eq!(
+            completion_version_error(&state, check),
+            Some(crate::WorkflowTaskPageError::WrongBuild {
+                expected: "assigned".into(),
+                actual: "other".into(),
+            })
+        );
+        check.build_id = "assigned";
+        assert_eq!(completion_version_error(&state, check), None);
     }
 
     pub(crate) fn open_state(

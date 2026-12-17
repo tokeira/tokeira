@@ -2222,6 +2222,24 @@ pub enum CompletionDeployment {
     VersionedOptions,
 }
 
+/// Completion fields checked against the started task before any command
+/// requires a registry lookup. Borrow the wire stamp without copying inputs.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkflowTaskCompletionCheck<'a> {
+    /// Fences the started attempt and its owning shard.
+    pub token: &'a WorkflowTaskToken,
+    /// A paused execution cannot grant a requested successor.
+    pub force_new_workflow_task: bool,
+    /// Any explicit behavior requires a deployment.
+    pub explicit_behavior: bool,
+    /// Preserves the distinction between versioned options and a legacy deployment.
+    pub deployment: CompletionDeployment,
+    /// An absent stamp supplies the empty build ID.
+    pub build_id: &'a str,
+    /// Legacy versioned executions require the worker to retain versioning.
+    pub use_versioning: bool,
+}
+
 /// A completion's durable result and its optional completion-owned successor.
 /// No task is returned for duplicates or rejected commits; callers must not
 /// reload and substitute a newer pending task for this committed incarnation.

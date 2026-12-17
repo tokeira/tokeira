@@ -2171,31 +2171,9 @@ impl BasicKernel {
         let state = expect_open(loaded)?;
         let inline_identity = req.identity.clone();
         let inline_worker_version = req.worker_version.clone();
-        let pending = state
-            .pending_workflow_task
-            .clone()
-            .ok_or(Reject::NoPendingWorkflowTask)?;
-        let started_event_id = pending
-            .started_event_id
-            .ok_or(Reject::WorkflowTaskNotStarted {
-                logical_seq: pending.logical_seq.0,
-            })?;
-
-        if pending.logical_seq != req.token.logical_seq {
-            return Err(Reject::WorkflowTaskSeqMismatch {
-                expected: pending.logical_seq.0,
-                got: req.token.logical_seq.0,
-            });
-        }
-        if pending.attempt != req.token.attempt || started_event_id != req.token.started_event_id {
-            return Err(Reject::WorkflowTaskTokenMismatch);
-        }
-
-        // Refuse after token validation, without mutating paused state
-        // (respondworkflowtaskcompleted/api.go:209-214 @ v1.31.0).
-        if state.status == ExecutionStatus::Paused && req.force_new_workflow_task {
-            return Err(Reject::ForcedWorkflowTaskWhilePaused);
-        }
+        let (pending, started_event_id) =
+            validate_workflow_task_completion(&state, &req.token, req.force_new_workflow_task)?;
+        let pending = pending.clone();
         let completion_deployment_version = req.deployment_version.clone();
         // Apply affinity only after materialization or timeout has used the old
         // queue. Even a discarded speculative completion can otherwise send
@@ -5763,6 +5741,41 @@ fn initial_worker_deployment_name(
         .map(|v| v.deployment_name.clone())
 }
 
+/// Match a completion against an open run before looking up any command
+/// targets. The transition checks again because the task can time out or
+/// finish between that read and the fenced commit
+/// (service/history/api/respondworkflowtaskcompleted/api.go:202-219 @ v1.32.0).
+pub fn validate_workflow_task_completion<'a>(
+    state: &'a WorkflowState,
+    token: &tokeira_types::WorkflowTaskToken,
+    force_new_workflow_task: bool,
+) -> Result<(&'a PendingWorkflowTask, i64), Reject> {
+    let pending = state
+        .pending_workflow_task
+        .as_ref()
+        .ok_or(Reject::NoPendingWorkflowTask)?;
+    let started_event_id = pending
+        .started_event_id
+        .ok_or(Reject::WorkflowTaskNotStarted {
+            logical_seq: pending.logical_seq.0,
+        })?;
+
+    if pending.logical_seq != token.logical_seq {
+        return Err(Reject::WorkflowTaskSeqMismatch {
+            expected: pending.logical_seq.0,
+            got: token.logical_seq.0,
+        });
+    }
+    if pending.attempt != token.attempt || started_event_id != token.started_event_id {
+        return Err(Reject::WorkflowTaskTokenMismatch);
+    }
+
+    if state.status == ExecutionStatus::Paused && force_new_workflow_task {
+        return Err(Reject::ForcedWorkflowTaskWhilePaused);
+    }
+    Ok((pending, started_event_id))
+}
+
 fn expect_open(loaded: LoadedRun) -> Result<WorkflowState, Reject> {
     let state = match loaded {
         LoadedRun::Absent => return Err(Reject::MissingRun),
@@ -7207,8 +7220,16 @@ fn apply_workflow_command(
                     )
                 },
             )?;
-            if builder.state.children.contains_key(&child_workflow_id) {
-                return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
+            // Both failures belong to the task. A priority fault precedes
+            // even an unrepresentable queue (service/history/api/
+            // command_attr_validator.go:529-546 @ v1.32.0).
+            if let Some(priority) = &priority
+                && let Err(message) = priority.validate()
+            {
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                    message: Some(message.to_owned()),
+                });
             }
             // Inherit parent's task queue when the child's is empty,
             // matching Temporal's NormalizeAndValidateUserDefined behavior.
@@ -7269,6 +7290,17 @@ fn apply_workflow_command(
                     cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
                     message: Some("StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue.".into()),
                 });
+            }
+            // The child's queue first reaches DSQL through derived dispatch.
+            // History must not accept a child that can never be dispatched.
+            if task_queue.0.contains('\0') {
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                    message: Some("TaskQueue must not contain the NUL character (U+0000).".into()),
+                });
+            }
+            if builder.state.children.contains_key(&child_workflow_id) {
+                return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
             }
             reject_if_start_payloads_too_large(
                 sizes,

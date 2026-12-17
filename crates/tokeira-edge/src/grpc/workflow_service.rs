@@ -1373,6 +1373,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .map_err(Self::forwarded_workflow_reply_error);
         }
         let mut request = request.into_inner();
+        let bindings = self
+            .inner
+            .resolve_wire_command_targets(&reply, &request)
+            .await?;
         // A Nexus registry error must not mask the runtime's task, pause,
         // versioning or pagination refusal. Only complete replies have commands
         // to process (service/history/api/respondworkflowtaskcompleted/api.go:202-291,833-840 @ v1.32.0).
@@ -1399,7 +1403,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         );
         let edge_resp = self
             .inner
-            .respond_workflow_task_completed_admitted(&headers, reply, edge_req)
+            .respond_workflow_task_completed_admitted(&headers, reply, edge_req, bindings)
             .await?;
         debug!("respond_workflow_task_completed success");
         Ok(Response::new(translate::completed_response_to_proto(
@@ -6382,6 +6386,54 @@ mod tests {
             .await
             .expect_err("a missing namespace cannot be deprecated");
         assert_eq!(error.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn nul_namespace_is_absent_and_only_registration_checks_storage_text() {
+        let grpc = describe_namespace_service(None, false).await;
+        for (global, seconds, message) in [
+            (true, 0, "Cannot register global namespace when not enabled"),
+            (false, 0, "A valid retention period is not set on request."),
+            (
+                false,
+                86_400,
+                "Namespace must not contain the NUL character (U+0000).",
+            ),
+        ] {
+            let error = grpc
+                .register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
+                    namespace: "ns\0".into(),
+                    is_global_namespace: global,
+                    workflow_execution_retention_period: Some(prost_types::Duration {
+                        seconds,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(error.message(), message);
+        }
+        let status = grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "ns\0".into(),
+                    execution: Some(tokeira_proto::common::WorkflowExecution {
+                        workflow_id: "id".into(),
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(status.message(), "Namespace ns\0 is not found.");
+        assert!(
+            crate::grpc::errors::status_details(&status)[0]
+                .0
+                .ends_with("NamespaceNotFoundFailure")
+        );
     }
 
     #[tokio::test]

@@ -189,13 +189,32 @@ cannot make NUL storable. Every other UTF-8 character can be stored.
 | `U&'a\0000b'` | `42601` | `invalid Unicode escape value` |
 
 Only incoming values destined for text columns need this check.
-A workflow start with an unregistered search attribute name receives
-the usual missing mapping error, even if the name contains NUL. No such
-name can be registered, so the edge answers without a database read
-(`common/namespace/namespace.go:365-373 @ v1.32.0`). The edge checks
+A workflow start or schedule with NUL in a search attribute name receives
+the usual missing mapping error. No such name can be registered, so the
+edge answers without a database read
+(`common/namespace/namespace.go:365-373 @ v1.32.0`,
+`service/frontend/workflow_handler.go:3641-3656,3971-3978,4649-4669 @ v1.32.0`). The edge checks
 string values after decoding, so the JSON string `"a\\u0000b"` retains
 its literal backslash. A direct refusal names the field.
 
+A namespace name containing NUL cannot be registered. For example, after
+authorization, `DescribeWorkflowExecution` for `ns\0` returns
+`NamespaceNotFound` without reading the store. The name length check
+precedes authorization. Only registration stores the name and checks for
+NUL after the global flag and retention period, before the first name lookup
+(`common/rpc/interceptor/namespace_validator.go:111-137,280-286 @ v1.32.0`,
+`service/frontend/fx.go:294-305 @ v1.32.0`,
+`service/frontend/namespace_handler.go:102-123,189-196,246 @ v1.32.0`).
+
+Nexus HTTP gives its own missing-namespace response. For example,
+`/namespaces/ns%00/` in an operation path gives HTTP 404 without a
+store read (`service/frontend/nexus_handler.go:369-380 @ v1.32.0`).
+
+The runtime checks the started task, pause state and worker version before
+the edge resolves explicit targets. A stale task gives `Workflow task not found.`
+even if its child names a missing namespace. The kernel checks the task
+again at commit because it can time out during lookup
+(`service/history/api/respondworkflowtaskcompleted/api.go:202-272 @ v1.32.0`).
 A command resolves its target namespace before attribute validation.
 A name containing NUL gives `NamespaceNotFound` without changing history
 (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:985-993,1161-1172,1274-1282 @ v1.32.0`).
@@ -208,6 +227,20 @@ message names its workflow ID, type and namespace. Continue-as-new names
 the effective type and queue. Upsert returns the value error directly
 (`service/history/api/command_attr_validator.go:355-366,402-452,489-546 @ v1.32.0`,
 `common/searchattribute/validator.go:79-91,155-170 @ v1.32.0`).
+
+A child start checks priority after search values and before normalizing
+its queue. For example, a negative priority key and a queue containing
+NUL give `BAD_START_CHILD_EXECUTION_ATTRIBUTES` with `priority key can't be negative`.
+An activity checks the queue first and priority before timeouts. A bad
+priority fails the task with `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES`. Continue-as-new
+checks its queue before timeouts and search values and has no priority field
+(`service/history/api/command_attr_validator.go:117-130,413-452,529-546 @ v1.32.0`,
+`chasm/lib/activity/validator.go:65-77,101-128 @ v1.32.0`,
+`common/priorities/priority_util.go:10-18,51-61 @ v1.32.0`,
+`proto/upstream/temporal/api/command/v1/message.proto:158-193`).
+A system Nexus signal-with-start checks search attributes and priority
+before checking a version override for text that dispatch cannot store
+(`chasm/lib/workflow/validator.go:210-220 @ v1.32.0`).
 
 | Incoming value | Where it reaches text |
 |---|---|
@@ -227,9 +260,8 @@ bytes. Replay and the projector do not run admission checks.
 
 **Queries assume no stored value contains NUL.** For example,
 `Tags IN ('a','b\0')` has the same matches as `Tags IN ('a')`.
-The converter follows MySQL's comparisons, range and membership tests
-(`common/persistence/visibility/store/sql/query_converter.go:162-213,228-249 @ v1.32.0`,
-`common/persistence/sql/sqlplugin/mysql/query_converter.go:77-110 @ v1.32.0`).
+The result is the one a store would give if it compared UTF-8 bytes
+in order and held no value containing NUL.
 Equality and prefix tests with such a literal match no value. The
 converter drops impossible list members after type checking.
 

@@ -556,8 +556,7 @@ impl NexusHttpHandler {
                     HandlerError::not_found(format!("namespace \"{}\" not found", id.0))
                 })?
         } else {
-            self.namespaces
-                .get(&decode_outer_segment(name)?)
+            self.namespace_by_name(&decode_outer_segment(name)?)
                 .await
                 .map_err(|_| HandlerError::internal("namespace lookup failed"))?
                 .ok_or_else(|| HandlerError::not_found("namespace not found"))?
@@ -656,7 +655,7 @@ impl NexusHttpHandler {
         let target = match preprocessed {
             PreprocessedTarget::Endpoint(target) => target,
             PreprocessedTarget::Namespace(target) => {
-                match self.namespaces.get(&target.namespace).await {
+                match self.namespace_by_name(&target.namespace).await {
                     // The registry resolves a namespace in any state; the state
                     // is checked after authorization
                     // (`nexus_handler.go:181-184, 333-379 @ v1.31.0`).
@@ -874,6 +873,16 @@ impl NexusHttpHandler {
             metric_started.elapsed(),
         );
         response
+    }
+
+    // Nexus HTTP bypasses gRPC admission. Preserve the handler's normal
+    // missing-namespace response without binding an impossible name as text
+    // (service/frontend/nexus_handler.go:369-380 @ v1.32.0).
+    async fn namespace_by_name(&self, name: &str) -> anyhow::Result<Option<ResolvedNamespace>> {
+        if name.contains('\0') {
+            return Ok(None);
+        }
+        self.namespaces.get(name).await
     }
 
     async fn preprocess(&self, path: &str) -> Result<PreprocessedTarget, HandlerError> {
@@ -2664,6 +2673,34 @@ mod tests {
                 other => panic!("unexpected request variant: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn nul_namespace_in_nexus_path_is_absent_without_a_cache_lookup() {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        namespaces
+            .insert(ResolvedNamespace::active("ns\0"))
+            .await
+            .unwrap();
+        let handler = NexusHttpHandler::new(
+            namespaces,
+            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusTaskBroker::default(),
+            NexusHttpWaiterRegistry::default(),
+            Arc::new(RecordingAuthorizer {
+                decision: NexusAuthorizationDecision::Deny { reason: None },
+                targets: Mutex::new(Vec::new()),
+            }),
+        );
+        let response = handler
+            .handle(start_request(
+                "/namespaces/ns%00/task-queues/queue/nexus-services/service/operation".into(),
+                Vec::new(),
+            ))
+            .await;
+        assert_eq!(response.status, 404);
+        let failure: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(failure["message"], r#"namespace not found: "ns\x00""#);
     }
 
     #[tokio::test]

@@ -168,6 +168,7 @@ fn validate_schedule_spec_durations(
 /// update make these checks. An absent action passes them. Validate
 /// decoded search text last, before the schedule can be stored.
 fn validate_start_workflow_args_for_schedule(
+    namespace: &str,
     start: Option<&workflow::NewWorkflowExecutionInfo>,
 ) -> Result<(), Status> {
     let Some(start) = start else {
@@ -214,8 +215,11 @@ fn validate_start_workflow_args_for_schedule(
     }
     check_text("WorkflowId", &start.workflow_id).map_err(Status::invalid_argument)?;
     check_text("WorkflowType", workflow_type).map_err(Status::invalid_argument)?;
-    crate::search_attribute_admission::check_text_fields(start.search_attributes.as_ref())
-        .map_err(Status::invalid_argument)?;
+    crate::search_attribute_admission::check_text_fields(
+        namespace,
+        start.search_attributes.as_ref(),
+    )
+    .map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -249,11 +253,14 @@ pub fn validate_create_schedule_request(
     validate_schedule_request_id_length(&request.request_id)?;
     let schedule = request.schedule.as_ref();
     validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
-    validate_start_workflow_args_for_schedule(start_workflow_action(schedule))?;
+    validate_start_workflow_args_for_schedule(&request.namespace, start_workflow_action(schedule))?;
     check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
     check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
-    crate::search_attribute_admission::check_text_fields(request.search_attributes.as_ref())
-        .map_err(Status::invalid_argument)?;
+    crate::search_attribute_admission::check_text_fields(
+        &request.namespace,
+        request.search_attributes.as_ref(),
+    )
+    .map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -274,8 +281,15 @@ pub fn validate_update_schedule_request(
     validate_schedule_request_id_length(&request.request_id)?;
     let schedule = request.schedule.as_ref();
     let start = start_workflow_action(schedule);
-    validate_start_workflow_args_for_schedule(start)?;
+    validate_start_workflow_args_for_schedule(&request.namespace, start)?;
     validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
+    // Schedule aliases precede the size and memo checks, even for
+    // workflow-backed schedules (service/frontend/workflow_handler.go:4664-4694 @ v1.32.0).
+    crate::search_attribute_admission::check_text_fields(
+        &request.namespace,
+        request.search_attributes.as_ref(),
+    )
+    .map_err(Status::invalid_argument)?;
     let Some(start) = start else {
         return Err(Status::invalid_argument(
             "Only StartWorkflow action is supported for schedules",
@@ -296,8 +310,6 @@ pub fn validate_update_schedule_request(
     }
     check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
     check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
-    crate::search_attribute_admission::check_text_fields(request.search_attributes.as_ref())
-        .map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -1573,6 +1585,32 @@ mod tests {
         };
         for action in [false, true] {
             let mut create = create_request("schedule");
+            create.namespace = "orders".into();
+            let mut bad_alias = attrs.clone();
+            bad_alias
+                .indexed_fields
+                .insert("tag\0".into(), Default::default());
+            if action {
+                start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap())
+                    .search_attributes = Some(bad_alias);
+            } else {
+                create.search_attributes = Some(bad_alias);
+            }
+            let update = workflowservice::UpdateScheduleRequest {
+                namespace: create.namespace.clone(),
+                schedule: create.schedule.clone(),
+                search_attributes: create.search_attributes.clone(),
+                ..update_request()
+            };
+            for result in [
+                validate_create_schedule_request(&create),
+                validate_update_schedule_request(&update),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().message(),
+                    "Namespace orders has no mapping defined for search attribute tag\0"
+                );
+            }
             if action {
                 start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap())
                     .search_attributes = Some(attrs.clone());

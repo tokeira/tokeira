@@ -2883,10 +2883,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         schedule::validate_create_schedule_request(&request)?;
         let attributes = self
             .inner
-            .admit_start_search_attributes(
+            .admit_search_attributes(
                 namespace_id,
                 &request.namespace,
-                schedule::take_action_attributes(request.schedule.as_mut()),
+                schedule::action_attributes(request.schedule.as_ref()),
+                None,
             )
             .await?;
         let schedule_attributes = self
@@ -2900,6 +2901,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             )
             .await?
             .expect("creation always includes the scheduler division");
+        schedule::validate_create_payload(&request)?;
+        schedule::retain_action_clears(request.schedule.as_mut());
         let store = self.inner.schedule_store();
         let (namespace_id, schedule_id, mut entry, initial_patch) =
             schedule::create_schedule_request_to_edge(
@@ -2953,7 +2956,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let mut entry = store
             .describe(namespace_id, &schedule_id)
             .map_err(schedule_error_status)?;
-        entry.info.future_action_times = entry.future_action_times(self.inner.clock().now(), 10);
+        entry.info.future_action_times =
+            schedule::describe_future_action_times(&entry, self.inner.clock().now()).await?;
         entry.info.running_workflows = self
             .inner
             .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
@@ -2981,10 +2985,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         schedule::validate_update_action(&request)?;
         let attributes = self
             .inner
-            .admit_start_search_attributes(
+            .admit_search_attributes(
                 namespace_id,
                 &request.namespace,
-                schedule::take_action_attributes(request.schedule.as_mut()),
+                schedule::action_attributes(request.schedule.as_ref()),
+                None,
             )
             .await?;
         schedule::validate_update_after_action(&request)?;
@@ -2993,18 +2998,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         // (service/frontend/workflow_handler.go:4664-4669,4734 @ v1.32.0).
         let schedule_attributes = self
             .inner
-            .admit_start_search_attributes(
+            .admit_search_attributes(
                 namespace_id,
                 &request.namespace,
-                request.search_attributes.take().map(|sent| {
-                    crate::translate::SearchAttributeAdmission {
-                        sent,
-                        later_refusal: None,
-                    }
-                }),
+                request.search_attributes.as_ref(),
+                None,
             )
             .await?;
         schedule::validate_update_payload(&request)?;
+        schedule::retain_action_clears(request.schedule.as_mut());
+        request.search_attributes = None;
         let (namespace_id, schedule_id, token, mut replacement) =
             schedule::update_schedule_request_to_edge(
                 request,
@@ -3112,8 +3115,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         if !query.is_empty() {
             self.inner.check_schedule_query(namespace_id, query).await?;
         }
-        let now = self.inner.clock().now();
-        let (mut entries, next_page_token) = self
+        let (entries, next_page_token) = self
             .inner
             .schedule_store()
             .list(
@@ -3121,12 +3123,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 page_size,
                 &req.next_page_token,
                 (!query.is_empty()).then_some(query),
-                now,
             )
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        for entry in &mut entries {
-            entry.info.future_action_times = schedule::list_future_action_times(entry, now);
-        }
+        let entries =
+            schedule::fill_list_future_action_times(entries, self.inner.clock().now()).await?;
         Ok(Response::new(schedule::list_schedules_response_to_proto(
             entries,
             next_page_token,
@@ -3424,11 +3424,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let count = self
             .inner
             .schedule_store()
-            .count_schedules(
-                &namespace_id,
-                (!query.is_empty()).then_some(query),
-                self.inner.clock().now(),
-            )
+            .count_schedules(&namespace_id, (!query.is_empty()).then_some(query))
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         Ok(Response::new(workflowservice::CountSchedulesResponse {
             count: count as i64,

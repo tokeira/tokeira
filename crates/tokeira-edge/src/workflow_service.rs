@@ -2823,17 +2823,35 @@ impl WorkflowService {
         else {
             return Ok(None);
         };
+        self.admit_search_attributes(namespace_id, namespace, Some(&sent), later_refusal)
+            .await
+    }
+
+    /// Schedules need the original map for the scheduler's payload limit
+    /// after admission. Borrowing it preserves both the encoding and the
+    /// distinction between an omitted map and an explicit empty update
+    /// (service/frontend/workflow_handler.go:4664-4669,4732-4747 @ v1.32.0).
+    pub(crate) async fn admit_search_attributes(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        namespace: &str,
+        sent: Option<&tokeira_proto::common::SearchAttributes>,
+        later_refusal: Option<ProtoConversionError>,
+    ) -> EdgeResult<Option<tokeira_types::SearchAttributes>> {
+        let Some(sent) = sent else {
+            return Ok(None);
+        };
         let lookup = crate::search_attribute_admission::admit(
             self.visibility.as_ref(),
             namespace_id,
             namespace,
-            Some(&sent),
+            Some(sent),
         )
         .await?;
         if let Some(error) = later_refusal {
             return Err(proto_conversion_error(error));
         }
-        crate::search_attribute_admission::to_stored(&sent, &lookup)
+        crate::search_attribute_admission::to_stored(sent, &lookup)
             .map(Some)
             .map_err(EdgeError::BadRequest)
     }
@@ -4710,21 +4728,17 @@ impl WorkflowService {
             .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
 
         // Only a pause or an unpause changes the schedule and moves its
-        // conflict token; a trigger or a backfill leaves the token a client
-        // read untouched (`processPatch`,
+        // conflict token, once each; a trigger or a backfill leaves the token
+        // a client read untouched (`processPatch`,
         // `service/worker/scheduler/workflow.go:465-518 @ v1.32.0`).
         if patch.pause.is_some() || patch.unpause.is_some() {
             self.schedule_store
-                .update(namespace_id, schedule_id, &[], |entry| {
-                    if let Some(note) = patch.pause.clone() {
-                        entry.state.paused = true;
-                        entry.state.notes = note;
-                    }
-                    if let Some(note) = patch.unpause.clone() {
-                        entry.state.paused = false;
-                        entry.state.notes = note;
-                    }
-                })
+                .pause_and_unpause(
+                    namespace_id,
+                    schedule_id,
+                    patch.pause.clone(),
+                    patch.unpause.clone(),
+                )
                 .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
         }
 
@@ -5090,59 +5104,40 @@ impl WorkflowService {
             .start_workflow_with_policy(request)
             .await
             .map_err(EdgeError::from)?;
-        let result = match outcome {
+        let workflow = match outcome {
+            // A retried start deduped to the running incumbent is an
+            // idempotent success.
             StartWorkflowResult::Started {
                 run_key, run_id, ..
-            } => ScheduleActionResult {
-                schedule_time: nominal_time,
-                actual_time,
-                start_workflow_result: Some(WorkflowExecution {
-                    namespace_id,
-                    workflow_id,
-                    run_id,
-                    run_key,
-                }),
-                start_workflow_status: WorkflowExecutionStatus::Running,
-            },
-            StartWorkflowResult::Deduped {
-                run_key, run_id, ..
-            } => ScheduleActionResult {
-                schedule_time: nominal_time,
-                actual_time,
-                start_workflow_result: Some(WorkflowExecution {
-                    namespace_id,
-                    workflow_id,
-                    run_id,
-                    run_key,
-                }),
-                start_workflow_status: WorkflowExecutionStatus::Running,
-            },
-            StartWorkflowResult::UsedExisting {
-                run_key, run_id, ..
             }
-            | StartWorkflowResult::Rejected {
+            | StartWorkflowResult::Deduped {
                 run_key, run_id, ..
-            } => ScheduleActionResult {
-                schedule_time: nominal_time,
-                actual_time,
-                start_workflow_result: Some(WorkflowExecution {
-                    namespace_id,
-                    workflow_id,
-                    run_id,
-                    run_key,
-                }),
-                start_workflow_status: WorkflowExecutionStatus::StartFailed,
+            } => WorkflowExecution {
+                namespace_id,
+                workflow_id,
+                run_id,
+                run_key,
             },
+            // An existing run under the ID refuses the start, and a start
+            // that fails records nothing: v1.32.0's scheduler logs the error
+            // and moves on (`processBuffer`,
+            // `service/worker/scheduler/workflow.go:1419-1430 @ v1.32.0`).
+            // These starts are manual, so they use none of the schedule's
+            // remaining actions either.
+            StartWorkflowResult::UsedExisting { .. } | StartWorkflowResult::Rejected { .. } => {
+                return Ok(());
+            }
         };
         self.schedule_store
             .record(namespace_id, schedule_id, |entry| {
-                if let Some(workflow) = result.start_workflow_result.clone()
-                    && result.start_workflow_status == WorkflowExecutionStatus::Running
-                {
-                    entry.info.running_workflows.push(workflow);
-                }
+                entry.info.running_workflows.push(workflow.clone());
                 entry.info.action_count += 1;
-                entry.info.recent_actions.push(result);
+                entry.info.recent_actions.push(ScheduleActionResult {
+                    schedule_time: nominal_time,
+                    actual_time,
+                    start_workflow_result: Some(workflow),
+                    start_workflow_status: WorkflowExecutionStatus::Running,
+                });
                 if entry.info.recent_actions.len() > 10 {
                     entry.info.recent_actions.remove(0);
                 }

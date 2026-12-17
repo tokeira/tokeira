@@ -561,5 +561,7 @@ pub(super) mod probe {
         pub(in super::super) static STEPS: Cell<u64> = const { Cell::new(0) };
         /// Searches for a schedule's next times that no held answer spared.
         pub(in super::super) static NEXT_TIME_SEARCHES: Cell<u64> = const { Cell::new(0) };
+        /// Bookkeeping writes through `ScheduleStore::record`.
+        pub(in super::super) static RECORDS: Cell<u64> = const { Cell::new(0) };
     }
 }

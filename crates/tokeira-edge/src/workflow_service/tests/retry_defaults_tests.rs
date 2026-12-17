@@ -890,4 +890,26 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
             .update(namespace_id, &id, &token, |_| {})
             .is_err()
     );
+
+    // A pause and an unpause in one patch move the token once each, and the
+    // unpause, applied last, decides the state
+    // (`service/worker/scheduler/workflow.go:508-517 @ v1.32.0`).
+    let paused = service.schedule_store.describe(namespace_id, &id).unwrap();
+    let both = SchedulePatch {
+        pause: Some("held".into()),
+        unpause: Some("released".into()),
+        ..patch(Some("held"))
+    };
+    service
+        .apply_schedule_patch(namespace_id, &id, both)
+        .await
+        .unwrap();
+    let released = service.schedule_store.describe(namespace_id, &id).unwrap();
+    let number = |token: &[u8]| u64::from_be_bytes(token.try_into().unwrap());
+    assert_eq!(
+        number(&released.conflict_token),
+        number(&paused.conflict_token) + 2
+    );
+    assert!(!released.state.paused);
+    assert_eq!(released.state.notes, "released");
 }

@@ -10,7 +10,6 @@ use std::sync::{
 use super::*;
 use bytes::Bytes;
 use http_body_util::Full;
-use time::OffsetDateTime;
 use tokeira_auth::{
     AuthPrincipal, Authorizer, AuthzDecision, AuthzError, CallTarget, ClaimMapper, Claims,
     DefaultAuthorizer, GrantRules, JwksKeyProvider, JwtAuthenticator, JwtIssuerProfile,
@@ -519,13 +518,7 @@ struct NamespaceState {
 async fn namespace_state(service: &WorkflowService, store: &InMemoryStore) -> NamespaceState {
     let (schedules, _) = service
         .schedule_store()
-        .list(
-            DEFAULT_NAMESPACE_ID,
-            1_000,
-            &[],
-            None,
-            OffsetDateTime::UNIX_EPOCH,
-        )
+        .list(DEFAULT_NAMESPACE_ID, 1_000, &[], None)
         .unwrap();
     let mut task_queue_configs = service
         .task_queue_config_store()

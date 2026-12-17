@@ -54,8 +54,7 @@ Codex slice.
   notes name the status and workflow ID
   (`chasm/lib/scheduler/scheduler.go:667-676 @ v1.32.0`).
   Where the two schedulers differ, Tokeira gives the default scheduler's
-  answer, except for two additions that change no answer the default
-  scheduler gives successfully:
+  answer:
   - *Catchup window: the default scheduler's answer.* The two schedulers
     answer the same request differently. The workflow-backed scheduler keeps
     365 days for an unset window and raises any set window under 10 seconds,
@@ -70,22 +69,43 @@ Codex slice.
     and `…/negative` (`tests/schedule_test.go:404-427, 454-503 @ v1.32.0`),
     are Registry_Skips with the reason "v1.32.0's default scheduler raises
     the window to 10 s".
-  - *State size and three query fields: kept (owner decision, 13 December
-    2026).* Temporal's CHASM scheduler reports approximate execution size and
-    exposes the next action time and running and buffered counts to query
-    validation (`chasm/lib/scheduler/scheduler.go:745,1001-1026` and
-    `service/frontend/workflow_handler.go:5150-5180 @ v1.32.0`). The
-    workflow-backed scheduler reports a size of zero and refuses
-    `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount` and
-    `ScheduleBufferedStartsCount` as unknown names. Tokeira measures the
-    stored schedule and accepts all three names. The fields add information
-    without changing any answer the default scheduler gives successfully: a
-    describe still returns every field it returns, and a query the default
-    scheduler accepts returns the same schedules. No client of the default
-    scheduler relies on a zero size or on those names being refused; a client
-    that never sends them sees no difference. The catchup window is not like
-    this, because there a request the default scheduler accepts would get a
-    different answer.
+  - *State size and three query fields: the default scheduler's answer
+    (owner decision, 17 December 2026).* Describe reports `state_size_bytes`
+    as 0. Only the CHASM scheduler fills the field
+    (`chasm/lib/scheduler/scheduler.go:745 @ v1.32.0`). Describe asks it
+    first, because `history.enableCHASMSchedulerRouting` defaults to on, finds
+    no schedule there, because `history.enableCHASMSchedulerCreation`
+    defaults to off, and answers from the workflow-backed scheduler, which
+    never sets the field (`service/frontend/workflow_handler.go:3895-3902,
+    4405-4426, 4564-4566`; `common/dynamicconfig/constants.go:3159-3164,
+    3174-3179`). The same routing sends ListSchedules and CountSchedules to
+    `listSchedulesChasm` and `countSchedulesChasm`, and their query
+    preparation supplies the scheduler archetype's mapper, so a query may
+    name `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount` and
+    `ScheduleBufferedStartsCount` (`workflow_handler.go:5087-5133, 5137-5246,
+    5290-5345`). The mapper reads them from the generic columns
+    `TemporalDatetime01`, `TemporalInt01` and `TemporalInt02`
+    (`chasm/lib/scheduler/scheduler.go:75-86`). The workflow-backed scheduler
+    writes only its custom search attributes and `TemporalSchedulePaused`
+    (`service/worker/scheduler/workflow.go:1223-1268, 1296-1308`), so those
+    columns are NULL for every schedule it runs: PostgreSQL generates them
+    from keys the row lacks, and MySQL reads them through a left join on
+    `chasm_search_attributes`
+    (`schema/postgresql/v12/visibility/schema.sql:95-100`,
+    `schema/mysql/v8/visibility/schema.sql:176, 185-202`,
+    `common/persistence/sql/sqlplugin/mysql/query_converter.go:182, 224`).
+    SQL visibility hands `NOT`, `AND`, `OR`, comparisons and `IS NULL` to the
+    database as written
+    (`common/persistence/visibility/store/sql/query_converter.go:86-160,
+    252-263`), and the database judges them with three-valued logic.
+    `ScheduleFilter` in `crates/tokeira-projection/src/filter.rs` judges them
+    the same way: each of the three reads as NULL, a comparison with NULL is
+    unknown, `NOT` of unknown is unknown, and a schedule matches only when the
+    whole query is true. For example, `NOT ScheduleRunningWorkflowCount = 0`
+    matches no schedule, and `ScheduleNextActionTime IS NULL` matches every
+    one. Elasticsearch visibility negates with `must_not` and can answer a
+    negated condition on a missing field differently; Tokeira follows the SQL
+    stores. No list or count searches a spec.
 - **Stable diagnostic spacing.** Temporal renders malformed schedule durations
   and undecodable search attributes with Go protobuf text
   (`service/frontend/workflow_handler.go:6908-6930` and
@@ -565,6 +585,28 @@ Create and update check the start action's workflow ID with
 and ID reuse policy. The payload sizes use the `limit.blobSize.*` accessors in
 `grpc/payload_limits.rs`.
 
+Create and update then check the size of what v1.32.0 hands its scheduler workflow
+against the same limit (Requirement 13.8): `start_schedule_args_size` measures the
+`StartScheduleArgs` input history checks as it starts that workflow, and
+`full_update_request_size` the `FullUpdateRequest` the frontend checks before it
+signals an update (`service/history/api/create_workflow_util.go:233-245, 310-318`;
+`service/frontend/workflow_handler.go:3666-3680, 4732-4758 @ v1.32.0`). Each is
+computed field by field from the protos' encoding, without building the message: the
+schedule with its spec in canonical form (the request's spec with each `calendar`,
+`exclude_calendar` and `cron_string` entry replaced by the structured calendar it
+parses to, `canonicalizeSpec`, `service/worker/scheduler/spec.go:143-214`), then for
+create the initial patch and a state of the namespace, its ID, the schedule ID and the
+first token, 1, and for update the token's number and the search attributes; the
+whole wrapped as one payload with `encoding` and `messageType` metadata in
+`Payloads`, as `PreferProtoDataConverter` writes it. The size is v1.32.0's
+`Payloads.Size()` except where the two encode differently: Tokeira's calendar and cron
+parser is not v1.32.0's, so a parsed entry can differ by a few bytes; Go encodes an
+empty value in a protobuf map, which prost leaves out, 2 bytes each; and the
+namespace ID is counted at a UUID's 36 bytes. A test checks the computation against
+the message encoded whole, at the limit and one byte over it. v1.32.0 also checks the
+create's memo, with the list information it adds, against `limit.memoSize.error`;
+Tokeira does not make that check.
+
 **C3. Filter (Req 14).** `compile_schedule_filter` in
 `crates/tokeira-projection/src/filter.rs` parses comparisons (`=`, `!=`, `>`, `>=`, `<`,
 `<=`), `IN`, `NOT IN`, `STARTS_WITH`, `NOT STARTS_WITH`, `BETWEEN`, `IS NULL` and
@@ -572,16 +614,20 @@ and ID reuse policy. The payload sizes use the `limit.blobSize.*` accessors in
 precedence (`OR` binds looser) and parentheses. `ScheduleId` compares the schedule's ID, which is never null, as v1.32.0's rewrite to a `WorkflowId`
 comparison implies; a custom search attribute named `ScheduleId` takes precedence
 (`service/worker/scheduler/schedule_id_query_rewriter.go:29-74, 98-150 @ v1.32.0`).
-`ScheduleNextActionTime` (RFC 3339 text or integer nanoseconds),
-`ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` (integers) are read
-from a `ScheduleFilterTarget` the runtime fills at list and count time: the first
-future action time describe would report (computed only when the query reads it, and
-absent when there is none), the running-workflow set's length and the buffer's length
-(`chasm/lib/scheduler/scheduler.go:75-86, 1001-1030 @ v1.32.0`). A field with no value
-satisfies only `IS NULL`. A literal a system attribute cannot hold, `STARTS_WITH` on a
-non-text system attribute, an empty `IN` list or an unknown operator fails
-`INVALID_ARGUMENT` `"unsupported schedule query"`. For example,
-`ScheduleRunningWorkflowCount >= 1` lists the schedules with a workflow running, and
+`NOT` negates any condition; it binds tighter than `AND` and looser than a
+comparison. `ScheduleNextActionTime` (RFC 3339 text or integer nanoseconds),
+`ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` (integers) have
+their literals checked as those types and then read as NULL for every schedule (see
+Architecture departures), so the `ScheduleFilterTarget` the runtime fills holds only
+the schedule ID, the pause flag and the search attributes, and no list or count
+searches a spec. A query is judged with SQL's three-valued logic: a comparison, `IN`,
+`BETWEEN` or `STARTS_WITH` on a NULL value is unknown, `NOT` leaves unknown unknown,
+`AND` is false when either side is false and `OR` true when either side is true, and
+a schedule matches only when the whole query is true; `IS NULL` and `IS NOT NULL` are
+never unknown. A literal a system attribute cannot hold, `STARTS_WITH` on a non-text
+system attribute, an empty `IN` list or an unknown operator fails `INVALID_ARGUMENT`
+`"unsupported schedule query"`. For example,
+`ScheduleRunningWorkflowCount >= 1 OR ScheduleId = 'a'` lists only schedule `a`, and
 `ScheduleRunningWorkflowCount = 'two'` is refused. The schedule's own fields are
 `ScheduleId`, `TemporalSchedulePaused` and `SchedulePaused` (which v1.32.0 resolves by
 adding the `Temporal` prefix) and the three scheduler attributes; every other name is
@@ -605,10 +651,10 @@ schedule-id rewrite runs. `NamespaceId`, `Memo`, `MemoEncoding` and
 `VisibilityTaskKey` are in no type map, so they are refused as unknown. Without a
 registry the edge refuses no name as unknown, and `compile_schedule_filter` still
 refuses reserved names, including those four. v1.32.0 supplies the three
-scheduler attributes to its query validator only when CHASM schedulers are enabled,
-and with the workflow-backed scheduler, its default, refuses them as unknown
-(`service/frontend/workflow_handler.go:5158-5177 @ v1.32.0`). Tokeira accepts them
-whatever the mode, as Requirement 14 asks.
+scheduler attributes to its query validator when schedule calls route to the CHASM
+scheduler, as they do by default (`service/frontend/workflow_handler.go:3895-3902,
+5158-5177`; `common/dynamicconfig/constants.go:3174-3179 @ v1.32.0`), so Tokeira
+accepts them.
 
 **C4. Describe fidelity (Req 15).**
 
@@ -639,13 +685,10 @@ whatever the mode, as Requirement 14 asks.
   (`chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`); see Architecture
   departures for why Tokeira does not follow it. A schedule stored before this rule
   holds an already-resolved window, which resolves to itself.
-- *State size.* `schedule_state_size_bytes` in `crates/tokeira-edge/src/translate/schedule.rs`
-  is the protobuf-encoded size of the stored schedule record: the schedule, its info
-  without the future action times describe computes from the clock, memo, search
-  attributes, conflict token, and carried completion result and failure. It is positive
-  and depends only on the stored state. v1.32.0's CHASM scheduler reports its
-  execution's approximate state size (`chasm/lib/scheduler/scheduler.go:745`); the
-  workflow-backed scheduler leaves the field zero.
+- *State size.* Describe reports `state_size_bytes` as 0, the default scheduler's
+  answer (see Architecture departures): `describe_schedule_response_to_proto` in
+  `crates/tokeira-edge/src/translate/schedule.rs` leaves the field at the 0
+  `schedule_info_to_proto` gives.
 - *Successors.* For each tracked run that has closed, reconciliation loads the
   workflow's latest run and takes its status when it belongs to the same chain: its
   `first_execution_run_id`, else its `original_execution_run_id`, else its own run ID,
@@ -655,13 +698,15 @@ whatever the mode, as Requirement 14 asks.
   completes with the chain's last run (`service/worker/scheduler/activities.go:116-147,
   workflow.go:1609, 1636 @ v1.32.0`).
 - *Idle retention.* Each engine tick, after the tick's actions,
-  `ScheduleStore::remove_expired` in `crates/tokeira-runtime/src/schedule.rs` removes
-  every unpaused schedule whose last event (`schedule_last_event`: the newest recent
+  `ScheduleStore::check_idle_schedules` in `crates/tokeira-runtime/src/schedule.rs`
+  removes every unpaused schedule whose last event (`schedule_last_event`: the newest recent
   action's actual time, the create time and the update time) is at least
   `SCHEDULE_RETENTION`, 7 days, old and that cannot fire again: it is out of remaining
   actions, or its spec has no time still to come. The removal is the map removal delete
-  makes, guarded by the conflict token and the last event the schedule was judged at,
-  so a request that changes the schedule, or an action taken, meanwhile keeps it. The expiration is derived from the stored
+  makes, guarded by the conflict token, the create time and the last event the
+  schedule was judged at (`remove_unchanged`), so a request that changes the
+  schedule, an action taken or a schedule recreated under the same ID meanwhile keeps
+  it, and a schedule judged twice is removed once. The expiration is derived from the stored
   create time, update time and recent actions, and is never stored itself. Whether the
   spec has a time still to come is the next-time search describe uses, run to the
   spec's end or the end of 2100 (see Searching to the last calendar year). Finding
@@ -672,7 +717,8 @@ whatever the mode, as Requirement 14 asks.
   last event, and one for 29 February on a Monday is kept for its 2044 time. The
   search's answer is held on the entry until the schedule changes or the first time
   found arrives (see Searching to the last calendar year), so an idle calendar
-  schedule is searched once rather than every tick.
+  schedule is searched once rather than every tick, and a schedule that only a search
+  can judge is judged on the blocking pool (see No waiting on a search).
 - *Update time.* `ScheduleInfo::update_time` in `crates/tokeira-runtime/src/schedule.rs`
   is `None` until an update applies, and only `UpdateSchedule` sets it. Neither action
   path, `trigger_schedule_action` nor the edge's `trigger_scheduled_workflow`, writes
@@ -760,9 +806,8 @@ any earlier pending wakeup
 
 Every search for a schedule's next times runs, with or without exclusions, until it
 has the times asked for or there are none: describe asks for ten
-(`ScheduleEntry::future_action_times`), a list entry for five, a list or count query
-on `ScheduleNextActionTime` for one, and the idle check
-(`ScheduleStore::may_fire_after`) for one. A schedule with limited actions asks for no
+(`ScheduleEntry::future_action_times`), a list entry for five, and the idle check
+(`retention_expired`) for one. A schedule with limited actions asks for no
 more times than it has actions left. v1.32.0's default scheduler searches the same
 way (`getFutureActionTimes`, `FutureActionCount`, `FutureActionCountForList`,
 `service/worker/scheduler/workflow.go:206-208, 1107-1150, 1127-1129, 1219 @ v1.32.0`).
@@ -817,10 +862,13 @@ steps to a time found or excluded. A search to the end of 2100 from 2026 therefo
 takes at most about 900 steps for the month starts, 150 for the offset changes in a
 zone with daylight saving, and a few for each time found or excluded, however many
 calendars the spec has; Requirement 27's limit bounds the excluded times. Each step
-reads every live calendar, so a search over C calendars costs O(C × steps). Neither
-v1.32.0 nor Tokeira limits C below the size of the request: tonic's default limit of
-4 MiB on a decoded request, which Tokeira does not raise, admits about 70,000
-one-value calendars. Specs in practice carry one calendar or a few. In a debug build,
+reads every range of every live calendar, so a search costs O(steps × the ranges of
+its live calendars). Neither v1.32.0 nor Tokeira limits the number of calendars as
+such, but both refuse a create or update whose scheduler input is over
+`limit.blobSize.error`, 2 MiB (`common/dynamicconfig/constants.go:387-391
+@ v1.32.0`; Requirement 13.8), which admits about 85,000 to 115,000 one-value
+calendars, by how their fields are filled. Specs in practice carry one calendar or a
+few. In a debug build,
 a search for ten times takes:
 
 | Spec | UTC | America/New_York | Australia/Lord_Howe |
@@ -830,12 +878,19 @@ a search for ten times takes:
 | Friday the 13th at 09:00 (ten times) | 134 steps, 0.2 ms | 147 steps, 0.6 ms | 147 steps, 0.6 ms |
 | Ten calendars for 29 February on a Monday, 2045–2071 (none) | 889 steps, 1.5 ms | 1,035 steps, 5.3 ms | 1,036 steps, 5.4 ms |
 
-*Searches per call.* Describe makes at most one search. A list page makes at most one
-for each schedule on it, so at most 1,000 (Requirement 13.1); a list or count query
-on `ScheduleNextActionTime` at most one for each schedule in the namespace; and each
-tick's idle check at most one for each schedule idle for 7 days. Those are the costs
-of the first call after a schedule changes or its next time arrives. Every later call
-reads the held answer.
+*Searches per call.* A list or count query searches nothing. Describe makes at most
+one search, for ten times; a list page at most one for each schedule on it, for five,
+so at most 1,000 (Requirement 13.1); and each tick's idle check at most one for each
+schedule idle for 7 days, for one, with no second search for a schedule while its
+first runs. A held answer serves a call only when it holds as many times as the call
+asks for or all the times there are, and each search's answer replaces the one held
+before. So a describe after a list searches again, unless the list found fewer than
+five times; a list after an idle check searches again, unless the check found none;
+and a call after a describe reads the held answer. Between a change to the schedule
+or the arrival of its next time and the next such event, a schedule is searched at
+most three times, once for each of the idle check's one, a list's five and
+describe's ten, and once when the largest count is asked first or the spec has fewer
+times than the smallest count asked.
 
 *Answers held.* The times a search found after `now` are held on the entry with the
 schedule's conflict token, `now` and the first nominal time found; copies of the
@@ -851,8 +906,8 @@ times (below), so an answer found from a copy read before such a change never sp
 for the schedule after it, and create detaches a new schedule from any entry it was
 copied from. The answer lives only in memory, and losing it on restart costs one
 search. So a spec that can never fire costs one search to 2100 per change to the
-schedule, and a rare calendar one search per time it fires, not one per describe,
-list or tick.
+schedule, and a calendar that fires rarely at most three per time it fires, one for
+each count asked, not one per describe, list or tick.
 
 *The conflict token.* v1.32.0 moves a schedule's conflict token on an update, on a
 patch's pause and on its unpause, on a pause after a failed or timed-out run, and
@@ -860,36 +915,64 @@ when a scheduled action uses one of the schedule's remaining actions (`incSeqNo`
 `service/worker/scheduler/workflow.go:511, 516, 765-769, 925-938, 1028 @ v1.32.0`).
 Nothing else moves it: a workflow that starts or finishes, a recent action, a
 buffered or skipped action and a missed catchup window leave it where it was.
-`ScheduleStore::update` moves it for an update, a pause and an unpause. The engine's
-bookkeeping goes through `ScheduleStore::record`, which checks no token and moves it
-only when the record changes the pause flag or the remaining actions. A patch that
-only triggers or backfills does not call `update`, and reconciliation writes nothing
-when no tracked run has finished. So a client that describes a schedule and then
-updates it with the token it read succeeds while the schedule's workflows start and
-run, and the held answer outlives the tick.
+`ScheduleStore::update` moves it for an update, and `ScheduleStore::pause_and_unpause`
+once for a patch's pause and once for its unpause, so a patch with both moves it
+twice, and describe shows the result (`workflow.go:508-517`;
+`service/frontend/workflow_handler.go:4553-4554`). The engine's bookkeeping goes
+through `ScheduleStore::record`, which checks no token and moves it only when the
+record changes the pause flag or the remaining actions; in a debug build it asserts
+that bookkeeping leaves the spec, the action and the policies as they were, since a
+held answer relies on only an update changing them. A scheduled start uses one of a
+limited schedule's remaining actions, and so moves the token, before it starts the
+workflow; a start that fails records nothing else, no recent action, no action count
+and no running workflow, as v1.32.0's `processBuffer` logs the error and moves on
+(`canTakeScheduledAction`, `workflow.go:751-773, 1413-1430`). A manual start uses no
+action. A patch that only triggers or backfills moves no token, and reconciliation
+writes nothing when no tracked run has finished. So a client that describes a
+schedule and then updates it with the token it read succeeds while the schedule's
+workflows start and run, and the held answer outlives the tick. `update` reads the
+token it is given as v1.32.0 does: the big-endian number in its first 8 bytes, 0 for
+a shorter token, and a token that reads as 0 passes without a check
+(`workflow_handler.go:4736-4738`; `checkConflict`, `workflow.go:1311-1316`).
 
-*Repeated and skipped local times: a decision.* Tokeira matches a calendar against
-each instant's local wall-clock time, so a repeated time fires at both occurrences
-and a skipped time does not fire. v1.32.0's walk builds each candidate with Go's
+*Repeated and skipped local times.* Tokeira matches a calendar against each
+instant's local wall-clock time, so a repeated time fires at both occurrences and a
+skipped time does not fire. v1.32.0's walk builds each candidate with Go's
 `time.Date` and then corrects it by the change in offset (`compiledCalendar.next`,
-`calendar.go:115-149, 202-209 @ v1.32.0`). `time.Date` picks the first occurrence of
-a repeated time west of UTC and the second east of it, and the correction assumes the
-first. In America/New_York the two agree. East of UTC they differ in the hour around
-each change. On 2026-10-25 in Europe/London a daily 01:30 fires once, at 01:30 GMT,
-and an hourly :30 fires at 01:30 BST but not at 01:30 GMT. In Australia/Lord_Howe,
-whose offset changes by half an hour, a daily 01:45 fires once on the day the clocks
-go back, an hourly :15 fires at local 01:45 that day, and a daily 02:15 fires at
-local 02:45 on the day the clocks go forward. These answers come from the
-arithmetic of that walk, not from a rule a client can state; matching them means
-rebuilding the walk around Go's `time.Date` normalisation rather than changing a
-step of Tokeira's. Tokeira keeps the wall-clock rule, which gives every zone the
-answer v1.32.0 gives in New York. This is a decision for the owner to confirm.
+`service/worker/scheduler/calendar.go:131-209 @ v1.32.0`). For a repeated local time
+`time.Date` picks the first occurrence in a zone whose offset after the change is
+west of UTC, and the second in one whose offset after the change is UTC or east of
+it, while the correction assumes the first. In a zone west of UTC the two agree,
+and Tokeira's answers are v1.32.0's: `TestCalendarNextDST` checks US/Pacific
+(`calendar_test.go:195-247`), and `FuzzCalendar`, whose zones include Europe/London,
+checks only that each answer is stable and later than the last (`:372-429`). In a
+zone whose offset after the autumn change is UTC or east of it, London, Dublin and
+Lisbon included, v1.32.0's answers differ from the wall-clock times on the day of
+that change, from the wall hour before the repeated hour to as much as an hour past
+its end, and in Australia/Lord_Howe also on the day of the spring change. For example, on 2026-10-25 in Europe/London v1.32.0 fires a daily
+00:30 at 00:30 BST and again at 01:30 BST, and a schedule for every minute at 01:00
+BST, then 01:01 GMT and 02:02 GMT, with no time between; on 2027-04-04 in
+Australia/Lord_Howe it fires a daily 01:15 at 01:15 +11:00 and again at 01:45
++10:30; and on 2026-10-04 there it fires a daily 02:15, a time the change skips, at
+02:45. Tokeira fires the daily schedules once a day at their wall-clock times, does
+not fire the skipped 02:15, and fires the minute schedule every minute.
 
-*No waiting on a search.* No search runs under a map lock. Describe and the idle
-check search a copy of the entry. A list or count whose query reads
-`ScheduleNextActionTime` copies the namespace's entries out of the map before it
-searches, so the tick's updates to schedules in the same map shard never wait on it;
-any other query reads only stored fields and filters in place.
+*No waiting on a search.* No search runs under a map lock, on an async worker or on
+the engine's tick. Describe and list read a held answer in place; a describe, or a
+list page with any schedule whose answer is not held, searches a copy of the
+entries on the blocking pool (`describe_future_action_times` and
+`fill_list_future_action_times` in `crates/tokeira-edge/src/translate/schedule.rs`),
+so a search toward 2100 occupies a blocking thread, not the async worker that serves
+other calls. A list or count query reads only stored fields and filters in place.
+The tick judges a schedule's retention in place when its pause, its last event, its
+remaining actions, a pending wakeup or a held answer decides it
+(`retention_without_search`), and hands each schedule that only a search can judge to
+the blocking pool (`ScheduleStore::check_idle_schedules`), one search at a time for a
+schedule. The verdict removes the schedule through `remove_unchanged`, so a slow
+search delays only that schedule's removal, never the tick or another schedule's
+action. Judging after the tick is still judging at the tick's instant: a schedule with
+no time after that instant has none after any later one, and anything that could keep
+it moves what `remove_unchanged` compares.
 
 ### Phase D — reset
 
@@ -1202,8 +1285,8 @@ request-id length, spec durations, start action's workflow ID.
 ### Property 17: Schedule-id filter algebra
 
 *For any* set of schedules and any query over `ScheduleId` with the eight operators
-combined by `AND`/`OR`, list and count return exactly the schedules satisfying the
-predicate.
+combined by `AND`/`OR` and negated by `NOT`, list and count return exactly the
+schedules satisfying the predicate.
 
 **Validates: Requirements 14.1, 14.2, 14.3**
 
@@ -1211,8 +1294,7 @@ predicate.
 
 *For any* schedule, the described catchup window is `resolve(w)` (365 days for unset,
 else `max(w, 10 s)`, so zero and negative windows give 10 s), `state_size_bytes` is
-positive and deterministic,
-and a closed scheduled run pauses the schedule iff `pause_on_failure` and the status is
+0, and a closed scheduled run pauses the schedule iff `pause_on_failure` and the status is
 `FAILED` or `TIMED_OUT`.
 
 **Validates: Requirements 15.1, 15.3, 15.4**

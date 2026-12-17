@@ -488,6 +488,26 @@ fn a_failed_lookahead_discards_only_the_query_prefix() {
     tokeira_conformance::overrides().clear(key);
 }
 
+// A search that stops before finding any time is not held: a later instant
+// starts part way through the run of excluded times and may get past it.
+#[cfg(feature = "conformance")]
+#[test]
+fn a_hard_stop_before_any_time_is_not_held() {
+    crate::conformance::install_registry_reads();
+    let key = "scheduler.specMaxIterations";
+    tokeira_conformance::overrides()
+        .set(key, tokeira_conformance::OverrideValue::Int(3))
+        .unwrap();
+    let mut entry = every_second();
+    entry.spec.exclude_calendars = vec![seconds(1, 3)];
+    assert!(entry.future_action_times(START, 1).is_empty());
+    assert_eq!(
+        entry.future_action_times(START + Duration::seconds(2), 1),
+        [START + Duration::seconds(4)]
+    );
+    tokeira_conformance::overrides().clear(key);
+}
+
 #[cfg(feature = "conformance")]
 #[test]
 fn live_override_changes_the_bound_and_clearing_restores_it() {

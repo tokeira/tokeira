@@ -67,26 +67,31 @@ pub async fn compile_filter<S: VisibilityStore + ?Sized>(
 }
 
 /// The values one schedule exposes to a `ListSchedules` or `CountSchedules`
-/// query.
+/// query: its ID, its pause flag and its search attributes.
 ///
-/// `next_action_time` and the two counts are the scheduler's Temporal-managed
-/// search attributes `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount`
-/// and `ScheduleBufferedStartsCount`
-/// (`chasm/lib/scheduler/scheduler.go:75-86, 1001-1030 @ v1.32.0`). Tokeira
-/// keeps schedules in memory and evaluates the query against them directly, so
-/// the caller reads these from the live schedule at query time; there is no
-/// indexed copy that could lag behind it.
+/// `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount` and
+/// `ScheduleBufferedStartsCount` have no value here, because v1.32.0's
+/// default scheduler publishes none of them. Its frontend routes list and
+/// count through the CHASM scheduler's query path by default
+/// (`chasmSchedulerEnabled`, `service/frontend/workflow_handler.go:3895-3902`;
+/// `history.enableCHASMSchedulerRouting`,
+/// `common/dynamicconfig/constants.go:3174-3179 @ v1.32.0`), which maps the
+/// three names to the generic columns `TemporalDatetime01`, `TemporalInt01`
+/// and `TemporalInt02` (`chasm/lib/scheduler/scheduler.go:75-86`;
+/// `prepareSchedulerQuery`, `workflow_handler.go:5137-5195 @ v1.32.0`). Only a
+/// CHASM schedule writes those columns; the workflow-backed scheduler that
+/// creates every schedule by default upserts only its custom attributes and
+/// `TemporalSchedulePaused` (`service/worker/scheduler/workflow.go:1223-1268,
+/// 1296-1308 @ v1.32.0`). For each of its schedules the columns are NULL in
+/// SQL visibility (`schema/postgresql/v12/visibility/schema.sql:95-100`;
+/// the `LEFT JOIN chasm_search_attributes` of
+/// `common/persistence/sql/sqlplugin/mysql/query_converter.go:182, 224
+/// @ v1.32.0`), so a condition on them is unknown, as SQL reads a NULL.
 #[derive(Clone, Copy, Debug)]
 pub struct ScheduleFilterTarget<'a> {
     pub schedule_id: &'a str,
     pub paused: bool,
     pub search_attributes: &'a SearchAttributes,
-    /// The schedule's next action time, or `None` when it has none. A query on
-    /// `ScheduleNextActionTime` then matches only `IS NULL`, as v1.32.0 omits
-    /// the attribute when there is no future action time.
-    pub next_action_time: Option<OffsetDateTime>,
-    pub running_workflow_count: i64,
-    pub buffered_starts_count: i64,
 }
 
 /// A compiled schedule query.
@@ -94,9 +99,22 @@ pub struct ScheduleFilterTarget<'a> {
 /// The grammar is the subset of v1.32.0's visibility query language that a
 /// schedule list uses: comparisons (`=`, `!=`, `>`, `>=`, `<`, `<=`), `IN`,
 /// `NOT IN`, `STARTS_WITH`, `NOT STARTS_WITH`, `BETWEEN`, `IS NULL` and
-/// `IS NOT NULL`, joined by `AND` and `OR` with SQL precedence and parentheses.
-/// A field with no value satisfies only `IS NULL`, as a missing column does in
-/// SQL.
+/// `IS NOT NULL`, negated by `NOT` and joined by `AND` and `OR`, with SQL
+/// precedence and parentheses.
+///
+/// A field with no value is NULL and the query is read with SQL's three
+/// values, as v1.32.0's SQL visibility store runs it: the store converter
+/// passes comparisons, `NOT`, `AND`, `OR` and `IS NULL` through to the
+/// database unchanged (`common/persistence/visibility/store/sql/query_converter.go:86-160,
+/// 252-263`; `common/persistence/visibility/store/query/converter.go:326-398,
+/// 467-483 @ v1.32.0`). A comparison with a NULL, `NOT` of an unknown and an
+/// `AND` or `OR` that the known side does not settle are all unknown, and a
+/// schedule matches only a query that is true for it. For example, with no
+/// running-workflow count, `ScheduleRunningWorkflowCount = 0`, its `NOT` and
+/// `ScheduleRunningWorkflowCount != 0` match no schedule,
+/// `ScheduleRunningWorkflowCount IS NULL` matches every schedule, and
+/// `ScheduleRunningWorkflowCount = 0 OR TemporalSchedulePaused = true` matches
+/// the paused ones.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleFilter {
     expr: ScheduleFilterExpr,
@@ -104,14 +122,7 @@ pub struct ScheduleFilter {
 
 impl ScheduleFilter {
     pub fn matches(&self, target: &ScheduleFilterTarget<'_>) -> bool {
-        self.expr.matches(target)
-    }
-
-    /// Whether the query reads `ScheduleNextActionTime`. Computing a next
-    /// action time walks the schedule's spec, so a caller fills
-    /// [`ScheduleFilterTarget::next_action_time`] only when this is true.
-    pub fn references_next_action_time(&self) -> bool {
-        self.expr.references(&ScheduleField::NextActionTime)
+        self.expr.truth(target) == Some(true)
     }
 }
 
@@ -142,6 +153,7 @@ impl ScheduleCompareOp {
 enum ScheduleFilterExpr {
     And(Box<ScheduleFilterExpr>, Box<ScheduleFilterExpr>),
     Or(Box<ScheduleFilterExpr>, Box<ScheduleFilterExpr>),
+    Not(Box<ScheduleFilterExpr>),
     Compare {
         field: ScheduleField,
         op: ScheduleCompareOp,
@@ -164,35 +176,48 @@ enum ScheduleFilterExpr {
 }
 
 impl ScheduleFilterExpr {
-    fn matches(&self, target: &ScheduleFilterTarget<'_>) -> bool {
+    /// The query's SQL truth value for one schedule: `Some(true)`,
+    /// `Some(false)`, or `None` for unknown. A predicate on a field with no
+    /// value is unknown, except `IS NULL` and `IS NOT NULL`; so is one whose
+    /// literal cannot be compared with the value, as a cast that fails yields
+    /// no row. `AND` and `OR` follow SQL's three-valued tables, so
+    /// `NOT (unknown AND false)` is true.
+    fn truth(&self, target: &ScheduleFilterTarget<'_>) -> Option<bool> {
         match self {
-            Self::And(left, right) => left.matches(target) && right.matches(target),
-            Self::Or(left, right) => left.matches(target) || right.matches(target),
-            Self::Compare { field, op, value } => field
-                .value(target)
-                .and_then(|actual| compare_schedule_values(&actual, value))
-                .is_some_and(|ordering| op.holds(ordering)),
+            Self::And(left, right) => sql_and(left.truth(target), right.truth(target)),
+            Self::Or(left, right) => sql_or(left.truth(target), right.truth(target)),
+            Self::Not(inner) => inner.truth(target).map(|truth| !truth),
+            Self::Compare { field, op, value } => {
+                let actual = field.value(target)?;
+                compare_schedule_values(&actual, value).map(|ordering| op.holds(ordering))
+            }
             Self::In {
                 field,
                 values,
                 negated,
-            } => field.value(target).is_some_and(|actual| {
-                let found = values
+            } => {
+                // `x IN (a, b)` is `x = a OR x = b`, and `NOT IN` its negation.
+                let actual = field.value(target)?;
+                values
                     .iter()
-                    .any(|value| compare_schedule_values(&actual, value) == Some(Ordering::Equal));
-                found != *negated
-            }),
+                    .map(|value| {
+                        compare_schedule_values(&actual, value)
+                            .map(|ordering| ordering == Ordering::Equal)
+                    })
+                    .fold(Some(false), sql_or)
+                    .map(|found| found != *negated)
+            }
             Self::StartsWith {
                 field,
                 prefix,
                 negated,
-            } => match field.value(target) {
-                Some(ScheduleFilterValue::String(actual)) => {
-                    actual.starts_with(prefix.as_str()) != *negated
+            } => match field.value(target)? {
+                ScheduleFilterValue::String(actual) => {
+                    Some(actual.starts_with(prefix.as_str()) != *negated)
                 }
-                _ => false,
+                _ => None,
             },
-            Self::IsNull { field, negated } => field.value(target).is_none() != *negated,
+            Self::IsNull { field, negated } => Some(field.value(target).is_none() != *negated),
         }
     }
 
@@ -204,6 +229,7 @@ impl ScheduleFilterExpr {
             Self::And(left, right) | Self::Or(left, right) => {
                 left.reserved_name().or_else(|| right.reserved_name())
             }
+            Self::Not(inner) => inner.reserved_name(),
             Self::Compare { field, .. }
             | Self::In { field, .. }
             | Self::StartsWith { field, .. }
@@ -224,6 +250,7 @@ impl ScheduleFilterExpr {
                 left.attribute_names(names);
                 right.attribute_names(names);
             }
+            Self::Not(inner) => inner.attribute_names(names),
             Self::Compare { field, .. }
             | Self::In { field, .. }
             | Self::StartsWith { field, .. }
@@ -234,17 +261,23 @@ impl ScheduleFilterExpr {
             }
         }
     }
+}
 
-    fn references(&self, wanted: &ScheduleField) -> bool {
-        match self {
-            Self::And(left, right) | Self::Or(left, right) => {
-                left.references(wanted) || right.references(wanted)
-            }
-            Self::Compare { field, .. }
-            | Self::In { field, .. }
-            | Self::StartsWith { field, .. }
-            | Self::IsNull { field, .. } => field == wanted,
-        }
+/// SQL's `AND` over three values: false wins, then unknown.
+fn sql_and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+/// SQL's `OR` over three values: true wins, then unknown.
+fn sql_or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
     }
 }
 
@@ -298,15 +331,8 @@ impl ScheduleField {
                     .or_else(|| Some(ScheduleFilterValue::String(target.schedule_id.to_string())))
             }
             Self::Paused => Some(ScheduleFilterValue::Bool(target.paused)),
-            Self::NextActionTime => target.next_action_time.map(ScheduleFilterValue::Datetime),
-            // Both counts are emitted even when zero, so that exact and range
-            // queries both work (`scheduler.go:1020-1026 @ v1.32.0`).
-            Self::RunningWorkflowCount => {
-                Some(ScheduleFilterValue::Int(target.running_workflow_count))
-            }
-            Self::BufferedStartsCount => {
-                Some(ScheduleFilterValue::Int(target.buffered_starts_count))
-            }
+            // NULL for every schedule: see `ScheduleFilterTarget`.
+            Self::NextActionTime | Self::RunningWorkflowCount | Self::BufferedStartsCount => None,
             Self::SearchAttribute(name) => target
                 .search_attributes
                 .0
@@ -537,6 +563,16 @@ fn compile_schedule_expr(input: &str) -> Result<ScheduleFilterExpr> {
             Box::new(compile_schedule_expr(left)?),
             Box::new(compile_schedule_expr(right)?),
         ));
+    }
+    // `NOT` binds tighter than `AND` and looser than a comparison, so once
+    // the connectives are split a leading `NOT` covers the rest:
+    // `NOT a = 1 AND b = 2` is `(NOT a = 1) AND b = 2`
+    // (`convertNotExpr`, `common/persistence/visibility/store/query/converter.go:366-373
+    // @ v1.32.0`).
+    if let Some(negated) = strip_words(input, &["NOT"]) {
+        return Ok(ScheduleFilterExpr::Not(Box::new(compile_schedule_expr(
+            negated,
+        )?)));
     }
     compile_schedule_predicate(input)
 }
@@ -876,25 +912,18 @@ mod tests {
             schedule_id: "schedule",
             paused,
             search_attributes: &attributes,
-            next_action_time: None,
-            running_workflow_count: 0,
-            buffered_starts_count: 0,
         };
         assert!(filter.matches(&target(false)));
         assert!(!filter.matches(&target(true)));
     }
 
     #[test]
-    fn schedule_filter_reads_live_schedule_attributes_and_refuses_unknown_operators() {
+    fn schedule_filter_reads_schedule_ids_and_refuses_unknown_operators() {
         let attributes = SearchAttributes::default();
-        let next = OffsetDateTime::from_unix_timestamp(1_000).expect("valid timestamp");
         let target = ScheduleFilterTarget {
             schedule_id: "nightly-report",
             paused: false,
             search_attributes: &attributes,
-            next_action_time: Some(next),
-            running_workflow_count: 2,
-            buffered_starts_count: 0,
         };
         for (query, expected) in [
             ("ScheduleId STARTS_WITH 'nightly'", true),
@@ -903,20 +932,14 @@ mod tests {
             ("ScheduleId != 'other'", true),
             ("`ScheduleId` IS NOT NULL", true),
             ("ScheduleId IS NULL", false),
-            ("ScheduleRunningWorkflowCount BETWEEN 1 AND 2", true),
-            ("ScheduleRunningWorkflowCount > 2", false),
-            ("ScheduleBufferedStartsCount <= 0", true),
-            ("ScheduleNextActionTime = '1970-01-01T00:16:40Z'", true),
-            ("ScheduleNextActionTime >= 1000000000001", false),
-            ("ScheduleNextActionTime IS NULL", false),
+            ("NOT ScheduleId = 'other'", true),
+            (
+                "NOT (ScheduleId = 'other' OR ScheduleId = 'nightly-report')",
+                false,
+            ),
         ] {
             let filter = compile_schedule_filter(query).expect(query);
             assert_eq!(filter.matches(&target), expected, "{query}");
-            assert_eq!(
-                filter.references_next_action_time(),
-                query.starts_with("ScheduleNextActionTime"),
-                "{query}"
-            );
         }
         for query in [
             "ScheduleId LIKE 'nightly%'",
@@ -927,8 +950,77 @@ mod tests {
             "ScheduleNextActionTime > 'tomorrow'",
             "ScheduleId IS NULL OR",
             "= 'x'",
+            "NOT",
         ] {
             assert!(compile_schedule_filter(query).is_err(), "{query}");
+        }
+    }
+
+    // The three scheduler attributes are NULL for every schedule, and the
+    // query is read with SQL's three values, as v1.32.0's SQL visibility
+    // reads the NULL generic columns of a workflow-backed schedule.
+    #[test]
+    fn schedule_attributes_are_null_and_read_with_sql_logic() {
+        let attributes = SearchAttributes::default();
+        let target = |paused| ScheduleFilterTarget {
+            schedule_id: "nightly-report",
+            paused,
+            search_attributes: &attributes,
+        };
+        for (query, unpaused, paused) in [
+            ("ScheduleRunningWorkflowCount = 0", false, false),
+            ("ScheduleRunningWorkflowCount != 0", false, false),
+            ("NOT ScheduleRunningWorkflowCount = 0", false, false),
+            ("ScheduleRunningWorkflowCount BETWEEN 0 AND 9", false, false),
+            ("ScheduleRunningWorkflowCount IN (0, 1)", false, false),
+            ("ScheduleRunningWorkflowCount NOT IN (0, 1)", false, false),
+            ("ScheduleBufferedStartsCount <= 0", false, false),
+            (
+                "ScheduleNextActionTime > '1970-01-01T00:00:00Z'",
+                false,
+                false,
+            ),
+            ("ScheduleNextActionTime < 4102444800000000000", false, false),
+            ("ScheduleRunningWorkflowCount IS NULL", true, true),
+            ("ScheduleBufferedStartsCount IS NULL", true, true),
+            ("ScheduleNextActionTime IS NULL", true, true),
+            ("ScheduleNextActionTime IS NOT NULL", false, false),
+            ("NOT ScheduleNextActionTime IS NULL", false, false),
+            (
+                "ScheduleRunningWorkflowCount = 0 OR TemporalSchedulePaused = true",
+                false,
+                true,
+            ),
+            (
+                "ScheduleRunningWorkflowCount = 0 AND TemporalSchedulePaused = true",
+                false,
+                false,
+            ),
+            // NOT (unknown AND false) is true; NOT (unknown AND true) is unknown.
+            (
+                "NOT (ScheduleRunningWorkflowCount = 0 AND TemporalSchedulePaused = true)",
+                true,
+                false,
+            ),
+            // NOT (unknown OR true) is false; NOT (unknown OR false) is unknown.
+            (
+                "NOT (ScheduleBufferedStartsCount > 0 OR TemporalSchedulePaused = true)",
+                false,
+                false,
+            ),
+            (
+                "NOT NOT ScheduleId = 'nightly-report' AND ScheduleNextActionTime IS NULL",
+                true,
+                true,
+            ),
+        ] {
+            let filter = compile_schedule_filter(query).expect(query);
+            assert_eq!(
+                filter.matches(&target(false)),
+                unpaused,
+                "{query}, unpaused"
+            );
+            assert_eq!(filter.matches(&target(true)), paused, "{query}, paused");
         }
     }
 
@@ -1264,9 +1356,6 @@ mod tests {
                                 schedule_id: text,
                                 paused: false,
                                 search_attributes: &attributes,
-                                next_action_time: None,
-                                running_workflow_count: 0,
-                                buffered_starts_count: 0,
                             }),
                             "{query}"
                         );

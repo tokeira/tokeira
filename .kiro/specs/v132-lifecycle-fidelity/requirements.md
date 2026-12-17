@@ -132,8 +132,9 @@ not the kernel), the design says so explicitly.
 - Schedules: Manual_Actions bypass pause, remaining-actions, and catchup; paused
   schedules keep reconciling; list entries are capped; `ScheduleId` supports the
   full operator set; the resolved Catchup_Window is described; pause-on-failure keys
-  on failure and timeout only; `state_size_bytes` is positive; the three schedule
-  search attributes are queryable; interval and phase durations are validated.
+  on failure and timeout only; `state_size_bytes` is `0` and the three schedule
+  search attributes read as NULL in a query, as the default scheduler answers;
+  interval and phase durations, time zones and request sizes are validated.
 - Reset surfaces `reset_run_id`, reapplies along the surviving chain, tolerates a
   deleted current run, and batch reset carries post-reset options.
 - Service error messages truncate at 4000 bytes.
@@ -209,8 +210,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
   starts (`:1107-1114`) and decrements `remaining_actions` for every start
   (`:1447-1449`); pause-on-failure fires on any completion (`:1252-1255`); the list
   memo copies `recent_actions` uncapped (`translate/schedule.rs:188-193`); the
-  catchup window is echoed raw (`:455-472`); `state_size_bytes` is `0`
-  (`:181, 499`); the schedule filter supports `=`, `IN`, `AND`, `OR` only
+  catchup window is echoed raw (`:455-472`); the schedule filter supports `=`, `IN`, `AND`, `OR` only
   (`crates/tokeira-projection/src/filter.rs:60-71, 183-226`); durations are not
   validated (`translate/schedule.rs:808-812`); memo updates are rejected before size
   validation (`workflow_service.rs:2103-2110`); no request-id length check.
@@ -253,7 +253,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `DescribeWorkflowExecutionResponse.workflow_execution_info.memo` / `.search_attributes` | always present, possibly empty (`describeworkflow/api.go:254-259`) | keep present; drop nil entries |
 | `ScheduleListEntry.info.recent_actions`, `.future_action_times` | last 5 / first 5 (`scheduler/workflow.go:207-209, 1218`) | cap |
 | `DescribeScheduleResponse.schedule.policies.catchup_window` | resolved Catchup_Window (`service/worker/scheduler/workflow.go:411-413, 1333-1342`) | resolve |
-| `DescribeScheduleResponse.info.state_size_bytes` | positive approximate size (`scheduler.go:745`) | populate |
+| `DescribeScheduleResponse.info.state_size_bytes` | `0` from the default, workflow-backed scheduler; only the CHASM scheduler fills it (`chasm/lib/scheduler/scheduler.go:745`; `service/frontend/workflow_handler.go:4405-4426, 4564-4566`) | keep `0` |
 | `DescribeWorkflowExecutionResponse.workflow_execution_info.search_attributes["TemporalPauseInfo"]` | `Workflow:<id>` and `Reason:<reason>` while the workflow is paused, `property:activityType=<type>` per paused activity (`mutable_state_impl.go:6955-6979`; built the same way at `:6431-6455 @ v1.31.0`) | no D6 change (Requirement 11): the workflow entries need a paused workflow, which production never has, and the paused path is fixed outside this campaign |
 
 ### Dynamic-config keys owned or consulted by D6
@@ -756,7 +756,15 @@ shaped as `1.32.0` does.
    `service/worker/scheduler/spec.go:199-270`; `workflow_handler.go:6935-6938
    @ v1.32.0`). For example, an hour range from 25 to 26 with a step of -1 fails
    `"Invalid schedule spec: invalid calendar spec: Hour Start is not in range [0-23],
-   Hour End is before Start or not in range [0-23], Hour has invalid Step"`.
+   Hour End is before Start or not in range [0-23], Hour has invalid Step"`. WHEN the
+   calendars and intervals pass and the spec carries no zone data, a time zone name
+   Go's `time.LoadLocation` cannot load SHALL fail `INVALID_ARGUMENT`
+   `"Invalid schedule spec: time: invalid location name"` when it holds `..` or
+   starts with `/` or `\`, and `"Invalid schedule spec: unknown time zone <name>"`
+   when no zone database holds it; an empty name, `UTC` and `Local` load
+   (`NewCompiledSpec`, `loadTimezone`, `service/worker/scheduler/spec.go:77-87,
+   272-286`; `cmd/server/main.go:10 @ v1.32.0`). For example, `Mars/Olympus` fails
+   `"Invalid schedule spec: unknown time zone Mars/Olympus"`.
 6. WHEN `CreateSchedule`'s scheduler workflow ID, `temporal-sys-scheduler:` followed by
    the `schedule_id`, is longer than 1000 bytes, THE request SHALL fail
    `INVALID_ARGUMENT` `"WorkflowId exceeds maximum allowed length (<length>/1000)"`,
@@ -783,13 +791,26 @@ shaped as `1.32.0` does.
    workflow type is reported.
 8. THE schedule requests SHALL make their checks in `1.32.0`'s order, after the
    namespace resolves. `CreateSchedule`: the scheduler workflow ID, the `request_id`,
-   the spec's durations and ranges, then the start action
-   (`workflow_handler.go:3812-3863`). `UpdateSchedule`: the `request_id`, the start
-   action, the spec's durations and ranges, the size
-   of the memo and the action's input together against `limit.blobSize.error`, then the
-   memo rejection; an update without a start action fails the size check with
-   `INVALID_ARGUMENT` `"Only StartWorkflow action is supported for schedules"`
-   (`:4629-4697, 6880-6892`). `PatchSchedule`: the patch, the `request_id`, the pause
+   the spec's durations, ranges and time zone, the start action
+   (`workflow_handler.go:3827-3861`), then the size of the scheduler workflow's
+   input against `limit.blobSize.error`, which history checks as it starts that
+   workflow: one `binary/protobuf` payload holding the schedule with its spec in
+   canonical form, the initial patch, and a state naming the namespace, its ID, the
+   schedule ID and the first conflict token (`:3666-3680`;
+   `service/history/api/create_workflow_util.go:233-245, 310-318`).
+   `UpdateSchedule`: the `request_id`, the start action, the spec's durations, ranges
+   and time zone, the size of the memo and the action's input together against
+   `limit.blobSize.error`, the memo rejection, then the size of the update the
+   scheduler workflow is signalled with against `limit.blobSize.error`: one
+   `binary/protobuf` payload holding the schedule with its spec in canonical form,
+   the conflict token read as a number, and the search attributes (`:4643-4698,
+   4732-4758, 6880-6892`). An update without a start action fails the first size
+   check with `INVALID_ARGUMENT` `"Only StartWorkflow action is supported for
+   schedules"`, and each size check fails `INVALID_ARGUMENT`
+   `"Blob data size exceeds limit."` (`common/util.go:120, 604-633`). No limit
+   applies to the number of calendars beyond these sizes. For example, a create
+   whose action input brings the scheduler's input one byte over 2 MiB is refused,
+   and one at 2 MiB is accepted. `PatchSchedule`: the patch, the `request_id`, the pause
    and unpause notes at most 1000 bytes each (`"Schedule notes exceeds limit."`), then
    the patch's size, encoded as one `binary/protobuf` payload and measured with a
    trigger's missing scheduled time set to now, against `limit.blobSize.error`
@@ -808,9 +829,30 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    evaluate it exactly (`service/worker/scheduler/schedule_id_query_rewriter.go:29-74,
    98-135, 146-150 @ v1.32.0`; `tests/schedule_test.go:2235-2364`).
 2. WHEN a schedule query references `ScheduleNextActionTime`,
-   `ScheduleRunningWorkflowCount`, or `ScheduleBufferedStartsCount`, THE filter SHALL
-   evaluate it against the schedule's live values (`chasm/lib/scheduler/scheduler.go:75-86,
-   1012`; `tests/schedule_test.go:5157-5236, 5460-5525`).
+   `ScheduleRunningWorkflowCount`, or `ScheduleBufferedStartsCount`, THE request SHALL
+   accept the name and THE filter SHALL read its value as NULL for every schedule,
+   without searching any spec. `1.32.0` routes list and count through the CHASM
+   scheduler's query path by default, which maps the three names to generic
+   columns, and its default, workflow-backed scheduler never writes those columns
+   (`service/frontend/workflow_handler.go:3895-3902, 5137-5246`;
+   `common/dynamicconfig/constants.go:3174-3179`;
+   `chasm/lib/scheduler/scheduler.go:75-86`;
+   `service/worker/scheduler/workflow.go:1223-1268, 1296-1308`;
+   `schema/postgresql/v12/visibility/schema.sql:95-100 @ v1.32.0`). THE filter SHALL
+   judge a query as SQL visibility does, with three-valued logic: a comparison,
+   `IN`, `BETWEEN` or `STARTS_WITH` on NULL is unknown, `NOT` of unknown is unknown,
+   `AND` and `OR` combine unknown as SQL does, `IS NULL` is true and `IS NOT NULL`
+   false, and a schedule matches only when the whole query is true
+   (`common/persistence/visibility/store/sql/query_converter.go:86-160, 252-263`).
+   `NOT` SHALL negate any condition. For example,
+   `ScheduleRunningWorkflowCount = 0`, `NOT ScheduleRunningWorkflowCount = 0` and
+   `ScheduleNextActionTime > '2026-01-01T00:00:00Z'` match no schedule,
+   `ScheduleNextActionTime IS NULL` matches every schedule, and
+   `ScheduleBufferedStartsCount > 0 OR TemporalSchedulePaused = true` matches the
+   paused ones. The CHASM leaves `TestScheduleNextActionTimeVisibility` and
+   `TestScheduleCountsVisibility` (`tests/schedule_test.go:5154-5234, 5453-5536`),
+   which create their schedules on the CHASM scheduler and expect live values, are
+   Registry_Skips: `1.32.0`'s default scheduler publishes none of the three.
 3. IF a query uses an unsupported field or operator, THEN THE request SHALL fail
    `INVALID_ARGUMENT` as today.
 4. IF a schedule query names a reserved field, THEN `ListSchedules` and
@@ -867,9 +909,13 @@ state size described as `1.32.0` describes them.
    1 hour as 1 hour. The CHASM leaves that expect 365 days for zero and negative
    windows (`tests/schedule_test.go:404-427, 454-503 @ v1.32.0`) are Registry_Skips:
    v1.32.0's default scheduler raises the window to 10 s.
-4. WHEN a schedule is described, THE `info.state_size_bytes` SHALL be a positive
-   deterministic approximation of the stored state (`scheduler.go:745`;
-   `tests/schedule_test.go:2861-2903`).
+4. WHEN a schedule is described, THE `info.state_size_bytes` SHALL be `0`, as the
+   default, workflow-backed scheduler describes it: only the CHASM scheduler fills
+   the field (`chasm/lib/scheduler/scheduler.go:745`;
+   `service/frontend/workflow_handler.go:4405-4426, 4564-4566 @ v1.32.0`). The CHASM
+   leaf `TestScheduleCHASM/TestStateSizeBytesReported`
+   (`tests/schedule_test.go:423, 2861-2903`), which expects a positive size, is a
+   Registry_Skip.
 5. WHEN a scheduled run continues-as-new or is reset, THE schedule SHALL track the
    successor run for overlap and completion. The V1 scheduler watches a started
    workflow by its id and first execution run id, so it follows the latest run of the
@@ -1474,8 +1520,8 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    third hits the limit produce two warnings and one exceeded count
    (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
    and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
-7. WHEN describe (ten times), a list entry (five), a list or count query on
-   `ScheduleNextActionTime` (one), or the idle check (one, Requirement 15.8) asks for
+7. WHEN describe (ten times), a list entry (five), or the idle check (one,
+   Requirement 15.8) asks for
    a schedule's next times, THE search SHALL run, whether or not the spec has
    exclusions, until it has them or reaches the spec's end or the end of 2100. A
    calendar time SHALL lie in 2100 or before both in the calendar's zone and in UTC,
@@ -1500,17 +1546,26 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    before it finds any time SHALL NOT be held. So a spec that can never fire costs
    one search per change to the schedule, and a rare calendar one per time it fires,
    not one per describe, list or tick. THE conflict token SHALL move on an update, a
-   pause, an unpause, a pause after a failed or timed-out run and the use of a
-   remaining action, and on nothing else the scheduler records
-   (`service/worker/scheduler/workflow.go:511, 516, 765-769, 925-938, 1028
-   @ v1.32.0`), so an update with the token a describe returned succeeds while the
-   schedule's workflows start and run. THE search SHALL leave out any calendar with
+   pause, an unpause (once each, so a patch with both moves it twice), a pause after
+   a failed or timed-out run and the use of a remaining action, and on nothing else
+   the scheduler records (`service/worker/scheduler/workflow.go:508-517, 765-769,
+   925-938, 1028 @ v1.32.0`), so an update with the token a describe returned
+   succeeds while the schedule's workflows start and run. A scheduled start SHALL use
+   one of a limited schedule's remaining actions, and so move the token, before it
+   starts the workflow, and a start that fails SHALL record nothing else: no recent
+   action, no action count and no running workflow (`canTakeScheduledAction`,
+   `processBuffer`, `workflow.go:751-773, 1413-1430`). An update's token SHALL be read
+   as the big-endian number in its first 8 bytes, a shorter token as 0, and a token
+   that reads as 0 SHALL pass without a check
+   (`service/frontend/workflow_handler.go:4736-4738`; `checkConflict`,
+   `workflow.go:1312-1316`). For example, an update carrying eight zero bytes or an
+   empty token succeeds whatever the schedule's token. THE search SHALL leave out any calendar with
    a field that matches no value in its range, with days of the month in none of its
    months, or with no year from the search's start to 2100. It SHALL take at most one
    step for each local month a calendar rules out or finds no day in, one to reach a
    matching day, one each for the hour, minute and second it matches there, and one
    for each change of UTC offset, so each step reads every live calendar and a
-   search over C calendars costs O(C × steps). For example, a calendar for
+   search costs O(steps × the ranges of its live calendars). For example, a calendar for
    30 February is never walked, and a calendar for 29 February on a Monday is
    searched once between 2026 and 2044-02-29 12:00, however often it is described,
    listed or checked for idleness.

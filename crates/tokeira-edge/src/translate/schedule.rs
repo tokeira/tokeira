@@ -53,6 +53,10 @@ const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
 /// 1218-1219 @ v1.32.0`). Describe keeps ten of each.
 pub(crate) const SCHEDULE_LIST_ACTION_COUNT: usize = 5;
 
+/// Describe shows ten future action times (`FutureActionCount`,
+/// `service/worker/scheduler/workflow.go:206, 1155 @ v1.32.0`).
+const SCHEDULE_DESCRIBE_ACTION_COUNT: usize = 10;
+
 /// The most schedules one ListSchedules page holds (the default of
 /// `frontend.visibilityMaxPageSize`, `common/dynamicconfig/constants.go:709-713
 /// @ v1.32.0`). Tokeira keeps it as a constant rather than a setting.
@@ -81,6 +85,62 @@ pub(crate) fn list_future_action_times(
     entry.future_action_times(now, SCHEDULE_LIST_ACTION_COUNT)
 }
 
+/// Fill each listed schedule's future action times at `now`.
+///
+/// A search for a calendar that fires rarely walks toward 2100 and can take
+/// long enough to stall the async worker it runs on, and with it every call
+/// that worker serves. So when any schedule on the page has no held answer
+/// ([`domain::ScheduleEntry::held_future_action_times`]), the page's times
+/// are found on the blocking pool; a page whose answers are all held is
+/// filled in place.
+pub(crate) async fn fill_list_future_action_times(
+    mut entries: Vec<domain::ScheduleEntry>,
+    now: OffsetDateTime,
+) -> Result<Vec<domain::ScheduleEntry>, Status> {
+    let mut cold = false;
+    for entry in &mut entries {
+        match entry.held_future_action_times(now, SCHEDULE_LIST_ACTION_COUNT) {
+            Some(times) => entry.info.future_action_times = times,
+            None => cold = true,
+        }
+    }
+    if !cold {
+        return Ok(entries);
+    }
+    tokio::task::spawn_blocking(move || {
+        for entry in &mut entries {
+            entry.info.future_action_times = list_future_action_times(entry, now);
+        }
+        entries
+    })
+    .await
+    .map_err(search_failed)
+}
+
+/// The future action times describe shows at `now`, found on the blocking
+/// pool unless the answer is held, for the reason
+/// [`fill_list_future_action_times`] gives.
+pub(crate) async fn describe_future_action_times(
+    entry: &domain::ScheduleEntry,
+    now: OffsetDateTime,
+) -> Result<Vec<OffsetDateTime>, Status> {
+    if let Some(times) = entry.held_future_action_times(now, SCHEDULE_DESCRIBE_ACTION_COUNT) {
+        return Ok(times);
+    }
+    let entry = entry.clone();
+    tokio::task::spawn_blocking(move || {
+        entry.future_action_times(now, SCHEDULE_DESCRIBE_ACTION_COUNT)
+    })
+    .await
+    .map_err(search_failed)
+}
+
+fn search_failed(error: tokio::task::JoinError) -> Status {
+    Status::internal(format!(
+        "searching for the schedule's next action times failed: {error}"
+    ))
+}
+
 /// The prefix of a V1 schedule's scheduler workflow ID
 /// (`service/worker/scheduler/workflow.go:73 @ v1.32.0`). Tokeira runs no
 /// scheduler workflow, but v1.32.0 checks every schedule ID with this prefix
@@ -102,6 +162,21 @@ const SCHEDULE_NOTES_SIZE_LIMIT: usize = 1000;
 /// @ v1.32.0`; `converter/payload_converter.go:37-48` of the Go SDK v1.44.0
 /// that v1.32.0 builds with).
 const SCHEDULE_PATCH_MESSAGE_TYPE: &str = "temporal.api.schedule.v1.SchedulePatch";
+
+/// The scheduler workflow's input on create and the update it is signalled
+/// with, as the same converter names them
+/// (`proto/internal/temporal/server/api/schedule/v1/message.proto:88-99
+/// @ v1.32.0`).
+const START_SCHEDULE_ARGS_MESSAGE_TYPE: &str = "temporal.server.api.schedule.v1.StartScheduleArgs";
+const FULL_UPDATE_REQUEST_MESSAGE_TYPE: &str = "temporal.server.api.schedule.v1.FullUpdateRequest";
+
+/// A v1.32.0 namespace ID as it is written into a scheduler's state: a UUID
+/// in its 36-character text form.
+const NAMESPACE_ID_TEXT_LEN: usize = 36;
+
+/// The conflict token a v1.32.0 scheduler starts with
+/// (`InitialConflictToken`, `service/worker/scheduler/workflow.go:90 @ v1.32.0`).
+const INITIAL_CONFLICT_TOKEN: i64 = 1;
 
 fn conversion_status(error: tokeira_proto::conversions::ProtoConversionError) -> Status {
     Status::invalid_argument(error.to_string())
@@ -186,11 +261,10 @@ fn validate_schedule_spec(spec: Option<&proto_schedule::ScheduleSpec>) -> Result
     // Check ranges before conversion so a missing interval gets the scheduler's
     // "interval is too small" error (service/worker/scheduler/spec.go:255-267 @ v1.32.0).
     validate_schedule_spec_ranges(spec)?;
-    schedule_spec_to_domain(spec.clone())
-        .map(|_| ())
-        .map_err(|err| {
-            Status::invalid_argument(format!("Invalid schedule spec: {}", err.message()))
-        })
+    schedule_spec_to_domain(spec.clone()).map_err(|err| {
+        Status::invalid_argument(format!("Invalid schedule spec: {}", err.message()))
+    })?;
+    validate_schedule_time_zone(spec)
 }
 
 /// The refusals v1.32.0 makes when it compiles a spec whose durations are
@@ -394,33 +468,29 @@ pub(crate) fn start_workflow_action_mut(
     Some(start)
 }
 
-/// The action uses the namespace's types even if the payload has no
-/// metadata. Take the map out before generic schedule conversion can
-/// infer a different type (service/frontend/workflow_handler.go:3971-3978
-/// and chasm/lib/workflow/validator.go:141-146 @ v1.32.0).
-pub(crate) fn take_action_attributes(
-    schedule: Option<&mut proto_schedule::Schedule>,
-) -> Option<super::SearchAttributeAdmission> {
-    let start = start_workflow_action_mut(schedule)?;
-    let sent = start.search_attributes.take()?;
-    // Describe returns the authored action before start filtering. Only clears
-    // need a separate copy, since admission has no typed value for them
-    // (service/frontend/workflow_handler.go:4564-4586 @ v1.32.0).
-    let clears = sent
-        .indexed_fields
-        .iter()
-        .filter(|(_, value)| is_temporal_nil_payload(value))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    if !clears.is_empty() {
-        start.search_attributes = Some(common::SearchAttributes {
-            indexed_fields: clears,
-        });
+/// Borrow the authored map for namespace admission. The scheduler input
+/// still needs its wire size, including clears and any client metadata
+/// (service/frontend/workflow_handler.go:3666-3680,3971-3978,4732-4747 @ v1.32.0).
+pub(crate) fn action_attributes(
+    schedule: Option<&proto_schedule::Schedule>,
+) -> Option<&common::SearchAttributes> {
+    start_workflow_action(schedule)?.search_attributes.as_ref()
+}
+
+/// After sizing, leave only the clears for generic conversion. The handler
+/// supplies the namespace-typed values separately, but Describe also returns
+/// authored clears that have no stored value (service/frontend/workflow_handler.go:4564-4586 @ v1.32.0).
+pub(crate) fn retain_action_clears(schedule: Option<&mut proto_schedule::Schedule>) {
+    if let Some(start) = start_workflow_action_mut(schedule)
+        && let Some(attributes) = &mut start.search_attributes
+    {
+        attributes
+            .indexed_fields
+            .retain(|_, value| is_temporal_nil_payload(value));
+        if attributes.indexed_fields.is_empty() {
+            start.search_attributes = None;
+        }
     }
-    Some(super::SearchAttributeAdmission {
-        sent,
-        later_refusal: None,
-    })
 }
 
 /// Workflow-backed creation overwrites any supplied division before mapping.
@@ -461,10 +531,10 @@ pub(crate) fn public_attributes(mut attributes: SearchAttributes) -> SearchAttri
     attributes
 }
 
-/// CreateSchedule's checks, made after the namespace resolves and before the
-/// request is translated, in v1.32.0's order: the scheduler workflow ID the
+/// CreateSchedule's checks before attribute admission, in v1.32.0's order:
+/// the scheduler workflow ID the
 /// schedule ID makes, a request ID that is set and within the ID limit, the
-/// spec's durations, ranges and compilation, then the start action
+/// spec's durations, ranges, compilation and time zone, then the start action
 /// (`service/frontend/workflow_handler.go:3812-3863 @ v1.32.0`).
 ///
 /// For example a 978-byte schedule ID is refused with
@@ -484,6 +554,18 @@ pub fn validate_create_schedule_request(
     let schedule = request.schedule.as_ref();
     validate_schedule_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
     validate_start_workflow_args_for_schedule(start_workflow_action(schedule))
+}
+
+/// History checks the scheduler input after both attribute maps have passed
+/// admission (service/frontend/workflow_handler.go:3649-3680,3854-3871 and
+/// service/history/api/create_workflow_util.go:233-245,310-318 @ v1.32.0).
+pub(crate) fn validate_create_payload(
+    request: &workflowservice::CreateScheduleRequest,
+) -> Result<(), Status> {
+    if blob_exceeds_limit(start_schedule_args_size(request)?, "CreateSchedule") {
+        return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
+    }
+    Ok(())
 }
 
 /// Attribute validation follows the action's other checks and precedes
@@ -520,14 +602,181 @@ pub(crate) fn validate_update_payload(
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
     // Workflow-backed schedules reject every memo update, an explicitly empty
-    // memo included (`service/frontend/workflow_handler.go:4691-4694
+    // memo included (`service/frontend/workflow_handler.go:4693-4696
     // @ v1.32.0`).
     if request.memo.is_some() {
         return Err(Status::failed_precondition(
             "memo updates are not supported on workflow-backed schedules",
         ));
     }
+    if blob_exceeds_limit(full_update_request_size(request)?, "UpdateSchedule") {
+        return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
+    }
     check_schedule_text(&request.schedule_id, &request.request_id, Some(start))
+}
+
+/// Refuse a time zone v1.32.0 cannot load, with its text, as it compiles
+/// the spec after the ranges and intervals pass
+/// ([`domain::check_schedule_time_zone`]). A spec that carries its own zone
+/// data is read from that data, so its name is not looked up
+/// (`service/worker/scheduler/spec.go:272-275 @ v1.32.0`).
+///
+/// For example a spec in `Mars/Olympus` is refused with `INVALID_ARGUMENT`
+/// `"Invalid schedule spec: unknown time zone Mars/Olympus"`.
+fn validate_schedule_time_zone(spec: &proto_schedule::ScheduleSpec) -> Result<(), Status> {
+    if !spec.timezone_data.is_empty() {
+        return Ok(());
+    }
+    domain::check_schedule_time_zone(&spec.timezone_name)
+        .map_err(|error| Status::invalid_argument(format!("Invalid schedule spec: {error}")))
+}
+
+/// The size v1.32.0 checks against the blob size limit as history starts a
+/// new schedule's scheduler workflow: its input, one payload holding
+/// `StartScheduleArgs` (`createScheduleWorkflow`,
+/// `service/frontend/workflow_handler.go:3666-3680`; `ValidateStart`,
+/// `service/history/api/create_workflow_util.go:233-245, 310-318 @ v1.32.0`).
+/// The arguments hold the schedule with its spec in canonical form, the
+/// initial patch, and a state naming the namespace, its ID, the schedule ID
+/// and the first conflict token.
+///
+/// The size is computed from the protos' encoding, field by field, without
+/// building the arguments. It is exact but for what v1.32.0 and Tokeira
+/// encode differently: Tokeira's parse of a `CalendarSpec` or a cron string
+/// into a structured calendar, an empty value in a map, which v1.32.0
+/// encodes and prost leaves out, and the namespace ID, counted at a UUID's
+/// length.
+fn start_schedule_args_size(
+    request: &workflowservice::CreateScheduleRequest,
+) -> Result<usize, Status> {
+    let schedule = canonical_schedule_size(request.schedule.as_ref())?;
+    let state = string_field_size(1, request.namespace.len())
+        + string_field_size(2, NAMESPACE_ID_TEXT_LEN)
+        + string_field_size(8, request.schedule_id.len())
+        + prost::encoding::int64::encoded_len(7, &INITIAL_CONFLICT_TOKEN);
+    let arguments = length_delimited_size(1, schedule)
+        + request
+            .initial_patch
+            .as_ref()
+            .map_or(0, |patch| prost::encoding::message::encoded_len(3, patch))
+        + length_delimited_size(4, state);
+    Ok(proto_payloads_size(
+        START_SCHEDULE_ARGS_MESSAGE_TYPE,
+        arguments,
+    ))
+}
+
+/// The size v1.32.0 checks against the blob size limit before it signals a
+/// schedule's scheduler workflow with an update: one payload holding
+/// `FullUpdateRequest`, with the schedule's spec in canonical form, the
+/// conflict token read as a number, and the search attributes
+/// (`updateScheduleWorkflow`,
+/// `service/frontend/workflow_handler.go:4732-4758 @ v1.32.0`). It is
+/// computed as [`start_schedule_args_size`] is, and exact but for the same
+/// differences.
+fn full_update_request_size(
+    request: &workflowservice::UpdateScheduleRequest,
+) -> Result<usize, Status> {
+    // v1.32.0 reads the first 8 bytes of a token as a big-endian number,
+    // and sends none for a shorter token (`:4736-4738`).
+    let conflict_token = request
+        .conflict_token
+        .get(..8)
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map_or(0, i64::from_be_bytes);
+    let update = length_delimited_size(1, canonical_schedule_size(request.schedule.as_ref())?)
+        + if conflict_token == 0 {
+            0
+        } else {
+            prost::encoding::int64::encoded_len(2, &conflict_token)
+        }
+        + request.search_attributes.as_ref().map_or(0, |attributes| {
+            prost::encoding::message::encoded_len(3, attributes)
+        });
+    Ok(proto_payloads_size(
+        FULL_UPDATE_REQUEST_MESSAGE_TYPE,
+        update,
+    ))
+}
+
+/// The encoded length of a schedule after v1.32.0 puts its spec in canonical
+/// form: an absent schedule or spec as an empty one, and each `CalendarSpec`,
+/// excluded `CalendarSpec` and cron string as the structured calendar it
+/// parses to (`canonicalizeScheduleSpec`,
+/// `service/frontend/workflow_handler.go:6924-6943`; `canonicalizeSpec`,
+/// `service/worker/scheduler/spec.go:143-214 @ v1.32.0`). The structured
+/// fields stay as the request gave them.
+fn canonical_schedule_size(schedule: Option<&proto_schedule::Schedule>) -> Result<usize, Status> {
+    let mut spec = schedule
+        .and_then(|schedule| schedule.spec.clone())
+        .unwrap_or_default();
+    #[allow(deprecated)]
+    let parsed = std::mem::take(&mut spec.calendar);
+    for calendar in parsed {
+        let parsed = compile_calendar_spec(calendar)?;
+        spec.structured_calendar
+            .push(structured_calendar_to_proto(&parsed));
+    }
+    #[allow(deprecated)]
+    let parsed = std::mem::take(&mut spec.exclude_calendar);
+    for calendar in parsed {
+        let parsed = compile_calendar_spec(calendar)?;
+        spec.exclude_structured_calendar
+            .push(structured_calendar_to_proto(&parsed));
+    }
+    for cron in std::mem::take(&mut spec.cron_string) {
+        let parsed = compile_cron_string(&cron)?;
+        spec.structured_calendar
+            .push(structured_calendar_to_proto(&parsed));
+    }
+    let other_fields = schedule.map_or(0, |schedule| {
+        schedule
+            .action
+            .as_ref()
+            .map_or(0, |action| prost::encoding::message::encoded_len(2, action))
+            + schedule.policies.as_ref().map_or(0, |policies| {
+                prost::encoding::message::encoded_len(3, policies)
+            })
+            + schedule
+                .state
+                .as_ref()
+                .map_or(0, |state| prost::encoding::message::encoded_len(4, state))
+    });
+    Ok(prost::encoding::message::encoded_len(1, &spec) + other_fields)
+}
+
+/// The encoded length of a length-delimited field of `len` bytes.
+fn length_delimited_size(tag: u32, len: usize) -> usize {
+    prost::encoding::key_len(tag) + prost::encoding::encoded_len_varint(len as u64) + len
+}
+
+/// The encoded length of a string or bytes field of `len` bytes, which
+/// proto3 leaves out when it is empty.
+fn string_field_size(tag: u32, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        length_delimited_size(tag, len)
+    }
+}
+
+/// The encoded length of `Payloads` holding the one payload
+/// `PreferProtoDataConverter` makes from a message of `message_len` bytes
+/// named `message_type`: what `Payloads.Size()` gives v1.32.0's size checks.
+fn proto_payloads_size(message_type: &str, message_len: usize) -> usize {
+    let metadata = common::Payload {
+        metadata: [
+            ("encoding".to_owned(), b"binary/protobuf".to_vec()),
+            ("messageType".to_owned(), message_type.as_bytes().to_vec()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    length_delimited_size(
+        1,
+        prost::Message::encoded_len(&metadata) + string_field_size(2, message_len),
+    )
 }
 
 /// PatchSchedule's checks, in v1.32.0's order: a patch is present, the request
@@ -555,22 +804,11 @@ pub fn validate_patch_schedule_request(
             .scheduled_time
             .get_or_insert_with(|| to_proto_timestamp(now));
     }
-    let encoded = common::Payloads {
-        payloads: vec![common::Payload {
-            metadata: [
-                ("encoding".to_owned(), b"binary/protobuf".to_vec()),
-                (
-                    "messageType".to_owned(),
-                    SCHEDULE_PATCH_MESSAGE_TYPE.as_bytes().to_vec(),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-            data: prost::Message::encode_to_vec(&measured),
-            ..Default::default()
-        }],
-    };
-    if blob_exceeds_limit(prost::Message::encoded_len(&encoded), "PatchSchedule") {
+    let measured = proto_payloads_size(
+        SCHEDULE_PATCH_MESSAGE_TYPE,
+        prost::Message::encoded_len(&measured),
+    );
+    if blob_exceeds_limit(measured, "PatchSchedule") {
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
     check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
@@ -726,55 +964,22 @@ fn schedule_memo(memo: &Memo) -> common::Memo {
 /// Workflow-backed describe uses both cleaners' return values, so each
 /// message is absent when it has no public fields. The start action retains
 /// its own values (service/frontend/workflow_handler.go:4417-4426,4556-4569 @ v1.32.0).
+/// Only the CHASM scheduler sets the state size. Keep the workflow-backed
+/// query's zero (chasm/lib/scheduler/scheduler.go:745 and
+/// service/frontend/workflow_handler.go:4564-4569 @ v1.32.0).
 pub fn describe_schedule_response_to_proto(
     entry: &domain::ScheduleEntry,
 ) -> workflowservice::DescribeScheduleResponse {
-    let mut info = schedule_info_to_proto(&entry.info);
-    info.state_size_bytes = schedule_state_size_bytes(entry);
     let memo = schedule_memo(&entry.memo);
     workflowservice::DescribeScheduleResponse {
         schedule: Some(schedule_to_proto(entry)),
-        info: Some(info),
+        info: Some(schedule_info_to_proto(&entry.info)),
         memo: (!memo.fields.is_empty()).then_some(memo),
         search_attributes: schedule_attributes(search_attributes_without_nil_from_domain(
             &entry.search_attributes,
         )),
         conflict_token: entry.conflict_token.clone(),
     }
-}
-
-/// The approximate size of a schedule's stored state, which describe reports
-/// as `info.state_size_bytes`.
-///
-/// v1.32.0's CHASM scheduler reports the execution's approximate state size
-/// (`chasm/lib/scheduler/scheduler.go:745 @ v1.32.0`). Tokeira's schedule
-/// record is the `ScheduleEntry`, so its approximation is the encoded size of
-/// that record in its wire form: the schedule, its info, memo, search
-/// attributes, conflict token and carried completion payloads. Future action
-/// times are left out because describe computes them from the current time
-/// rather than storing them; with them out, the same stored state always
-/// reports the same size. A schedule always has a spec, an action and
-/// policies to encode, so the size is positive.
-pub fn schedule_state_size_bytes(entry: &domain::ScheduleEntry) -> i64 {
-    let mut info = schedule_info_to_proto(&entry.info);
-    info.future_action_times.clear();
-    let record = workflowservice::DescribeScheduleResponse {
-        schedule: Some(schedule_to_proto(entry)),
-        info: Some(info),
-        memo: Some(memo_from_domain(&entry.memo)),
-        search_attributes: Some(search_attributes_without_nil_from_domain(
-            &entry.search_attributes,
-        )),
-        conflict_token: entry.conflict_token.clone(),
-    };
-    let carried = entry.last_completion_result.as_ref().map_or(0, |result| {
-        prost::Message::encoded_len(&payloads_from_domain(result))
-    }) + entry.continued_failure.as_ref().map_or(0, |failure| {
-        prost::Message::encoded_len(&payload_from_domain(failure))
-    });
-    i64::try_from(prost::Message::encoded_len(&record) + carried)
-        .unwrap_or(i64::MAX)
-        .max(1)
 }
 
 /// Each entry keeps its memo even when empty and omits empty search attributes.
@@ -1833,30 +2038,22 @@ mod tests {
         }
     }
 
-    // Describe reports a positive state size that depends only on the stored
-    // schedule, not on the future action times computed for the response
-    // (`chasm/lib/scheduler/scheduler.go:745`;
-    // `tests/schedule_test.go:2861-2903 @ v1.32.0`).
+    // The default scheduler never fills the state size, so describe reports
+    // 0 however large the schedule (`describeScheduleWorkflow`,
+    // `service/frontend/workflow_handler.go:4564-4566 @ v1.32.0`).
     #[test]
-    fn describe_reports_a_positive_deterministic_state_size() {
+    fn describe_reports_a_state_size_of_zero() {
         let (_, _, mut entry, _) = create_schedule_request_to_edge(
             create_request("sized"),
             tokeira_types::DEFAULT_NAMESPACE_ID,
             OffsetDateTime::UNIX_EPOCH,
         )
         .expect("valid schedule");
-        let size = |entry: &domain::ScheduleEntry| {
-            describe_schedule_response_to_proto(entry)
-                .info
-                .expect("info")
-                .state_size_bytes
-        };
-        let base = size(&entry);
-        assert!(base > 0);
-        entry.info.future_action_times = vec![OffsetDateTime::UNIX_EPOCH + Duration::days(9)];
-        assert_eq!(size(&entry), base);
-        entry.state.notes = "a longer stored note".to_string();
-        assert!(size(&entry) > base);
+        entry.state.notes = "a long stored note".repeat(100);
+        let info = describe_schedule_response_to_proto(&entry)
+            .info
+            .expect("info");
+        assert_eq!(info.state_size_bytes, 0);
     }
 
     fn update_request() -> workflowservice::UpdateScheduleRequest {
@@ -1869,16 +2066,24 @@ mod tests {
         }
     }
 
+    fn validate_update_schedule_request(
+        request: &workflowservice::UpdateScheduleRequest,
+    ) -> Result<(), Status> {
+        validate_update_action(request)?;
+        validate_update_after_action(request)?;
+        validate_update_payload(request)
+    }
+
     async fn check_action_attributes(
         namespace: &str,
-        schedule: Option<&mut proto_schedule::Schedule>,
+        schedule: Option<&proto_schedule::Schedule>,
     ) -> Result<(), Status> {
-        if let Some(attributes) = take_action_attributes(schedule) {
+        if let Some(attributes) = action_attributes(schedule) {
             crate::search_attribute_admission::admit(
                 &crate::EmptyVisibilityApi,
                 tokeira_types::DEFAULT_NAMESPACE_ID,
                 namespace,
-                Some(&attributes.sent),
+                Some(attributes),
             )
             .await?;
         }
@@ -1888,7 +2093,7 @@ mod tests {
     async fn schedule_text_checks(
         create: &workflowservice::CreateScheduleRequest,
     ) -> [Result<(), Status>; 2] {
-        let mut update = workflowservice::UpdateScheduleRequest {
+        let update = workflowservice::UpdateScheduleRequest {
             namespace: create.namespace.clone(),
             schedule_id: create.schedule_id.clone(),
             schedule: create.schedule.clone(),
@@ -1898,7 +2103,9 @@ mod tests {
         let mut create = create.clone();
         let on_create = async {
             validate_create_schedule_request(&create)?;
-            check_action_attributes(&create.namespace, create.schedule.as_mut()).await?;
+            check_action_attributes(&create.namespace, create.schedule.as_ref()).await?;
+            validate_create_payload(&create)?;
+            retain_action_clears(create.schedule.as_mut());
             create_schedule_request_to_edge(
                 create,
                 tokeira_types::DEFAULT_NAMESPACE_ID,
@@ -1909,7 +2116,7 @@ mod tests {
         .await;
         let on_update = async {
             validate_update_action(&update)?;
-            check_action_attributes(&update.namespace, update.schedule.as_mut()).await?;
+            check_action_attributes(&update.namespace, update.schedule.as_ref()).await?;
             validate_update_after_action(&update)?;
             crate::search_attribute_admission::admit(
                 &crate::EmptyVisibilityApi,
@@ -2721,5 +2928,293 @@ mod tests {
                 }
             }
         }
+    }
+
+    // A zone v1.32.0 cannot load is refused with its text, after the spec's
+    // ranges and intervals and, on create, before the start action
+    // (`service/frontend/workflow_handler.go:3851-3861, 4649-4662`;
+    // `service/worker/scheduler/spec.go:77-87, 272-286 @ v1.32.0`).
+    #[test]
+    fn a_zone_v1_32_0_cannot_load_is_refused_after_the_ranges() {
+        let in_zone = |name: &str, data: &[u8], schedule: &mut proto_schedule::Schedule| {
+            let spec = schedule.spec.as_mut().expect("a spec");
+            spec.timezone_name = name.to_string();
+            spec.timezone_data = data.to_vec();
+        };
+        let unknown = "Invalid schedule spec: unknown time zone Mars/Olympus";
+        let invalid = tonic::Code::InvalidArgument;
+
+        let mut create = create_request("zoned");
+        in_zone(
+            "Mars/Olympus",
+            b"",
+            create.schedule.as_mut().expect("a schedule"),
+        );
+        assert_eq!(
+            refusal(validate_create_schedule_request(&create)),
+            (invalid, unknown.to_owned())
+        );
+        start_of(
+            create
+                .schedule
+                .as_mut()
+                .and_then(|schedule| schedule.action.as_mut())
+                .expect("an action"),
+        )
+        .workflow_type = None;
+        assert_eq!(
+            refusal(validate_create_schedule_request(&create)),
+            (invalid, unknown.to_owned())
+        );
+        create
+            .schedule
+            .as_mut()
+            .and_then(|schedule| schedule.spec.as_mut())
+            .expect("a spec")
+            .interval[0]
+            .interval = Some(invalid_interval());
+        assert!(
+            refusal(validate_create_schedule_request(&create))
+                .1
+                .starts_with("Invalid schedule spec: interval")
+        );
+
+        let mut create = create_request("dotted");
+        in_zone(
+            "../zone",
+            b"",
+            create.schedule.as_mut().expect("a schedule"),
+        );
+        assert_eq!(
+            refusal(validate_create_schedule_request(&create)),
+            (
+                invalid,
+                "Invalid schedule spec: time: invalid location name".to_owned()
+            )
+        );
+        in_zone(
+            "Mars/Olympus",
+            b"zone data",
+            create.schedule.as_mut().expect("a schedule"),
+        );
+        validate_create_schedule_request(&create).expect("the zone data decides");
+        in_zone(
+            "Europe/London",
+            b"",
+            create.schedule.as_mut().expect("a schedule"),
+        );
+        validate_create_schedule_request(&create).expect("a known zone");
+
+        let mut update = update_request();
+        in_zone(
+            "Mars/Olympus",
+            b"",
+            update.schedule.as_mut().expect("a schedule"),
+        );
+        assert_eq!(
+            refusal(validate_update_schedule_request(&update)),
+            (invalid, unknown.to_owned())
+        );
+        start_of(
+            update
+                .schedule
+                .as_mut()
+                .and_then(|schedule| schedule.action.as_mut())
+                .expect("an action"),
+        )
+        .workflow_type = None;
+        assert_eq!(
+            refusal(validate_update_schedule_request(&update)).1,
+            "WorkflowType is not set on request."
+        );
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct InternalState {
+        #[prost(string, tag = "1")]
+        namespace: String,
+        #[prost(string, tag = "2")]
+        namespace_id: String,
+        #[prost(int64, tag = "7")]
+        conflict_token: i64,
+        #[prost(string, tag = "8")]
+        schedule_id: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct StartScheduleArgs {
+        #[prost(message, optional, tag = "1")]
+        schedule: Option<proto_schedule::Schedule>,
+        #[prost(message, optional, tag = "3")]
+        initial_patch: Option<proto_schedule::SchedulePatch>,
+        #[prost(message, optional, tag = "4")]
+        state: Option<InternalState>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct FullUpdateRequest {
+        #[prost(message, optional, tag = "1")]
+        schedule: Option<proto_schedule::Schedule>,
+        #[prost(int64, tag = "2")]
+        conflict_token: i64,
+        #[prost(message, optional, tag = "3")]
+        search_attributes: Option<common::SearchAttributes>,
+    }
+
+    /// The size of `Payloads` holding `message` as v1.32.0's proto data
+    /// converter encodes it, built and encoded whole.
+    fn encoded_payloads_size(message_type: &str, message: &impl prost::Message) -> usize {
+        prost::Message::encoded_len(&common::Payloads {
+            payloads: vec![common::Payload {
+                metadata: [
+                    ("encoding".to_owned(), b"binary/protobuf".to_vec()),
+                    ("messageType".to_owned(), message_type.as_bytes().to_vec()),
+                ]
+                .into_iter()
+                .collect(),
+                data: message.encode_to_vec(),
+                ..Default::default()
+            }],
+        })
+    }
+
+    fn with_input_of(schedule: &mut Option<proto_schedule::Schedule>, len: usize) {
+        start_of(
+            schedule
+                .as_mut()
+                .and_then(|schedule| schedule.action.as_mut())
+                .expect("an action"),
+        )
+        .input = Some(common::Payloads {
+            payloads: vec![common::Payload {
+                data: vec![7; len],
+                ..Default::default()
+            }],
+        });
+    }
+
+    /// The largest action input whose request `size` admits, found against
+    /// the limit; the next byte is over it.
+    fn largest_admitted_input(size: impl Fn(usize) -> usize) -> usize {
+        let limit = crate::grpc::payload_limits::blob_size_limit_error();
+        let mut len = limit - size(0);
+        while size(len) > limit {
+            len -= 1;
+        }
+        while size(len + 1) <= limit {
+            len += 1;
+        }
+        len
+    }
+
+    // v1.32.0 refuses a create whose scheduler workflow input, the schedule
+    // with its state and initial patch, is over the blob size limit
+    // (`service/frontend/workflow_handler.go:3666-3680`;
+    // `service/history/api/create_workflow_util.go:233-245, 310-318`;
+    // `common/util.go:120, 604-633 @ v1.32.0`).
+    #[test]
+    fn create_refuses_a_scheduler_input_over_the_blob_limit() {
+        let mut request = create_request("sized");
+        start_workflow_action_mut(request.schedule.as_mut())
+            .expect("an action")
+            .search_attributes = Some(common::SearchAttributes {
+            indexed_fields: [(
+                "Owner".into(),
+                common::Payload {
+                    data: br#""orders""#.to_vec(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        });
+        request.initial_patch = Some(proto_schedule::SchedulePatch {
+            pause: "held".to_string(),
+            ..Default::default()
+        });
+        let request_with = |len| {
+            let mut request = request.clone();
+            with_input_of(&mut request.schedule, len);
+            request
+        };
+        let modelled = |len| {
+            let request = request_with(len);
+            encoded_payloads_size(
+                START_SCHEDULE_ARGS_MESSAGE_TYPE,
+                &StartScheduleArgs {
+                    schedule: request.schedule,
+                    initial_patch: request.initial_patch,
+                    state: Some(InternalState {
+                        namespace: request.namespace,
+                        namespace_id: "00000000-0000-0000-0000-000000000000".to_owned(),
+                        conflict_token: 1,
+                        schedule_id: request.schedule_id,
+                    }),
+                },
+            )
+        };
+        let len = largest_admitted_input(modelled);
+
+        validate_create_payload(&request_with(len)).expect("at the limit");
+        assert_eq!(
+            refusal(validate_create_payload(&request_with(len + 1))),
+            (
+                tonic::Code::InvalidArgument,
+                "Blob data size exceeds limit.".to_owned()
+            )
+        );
+    }
+
+    // v1.32.0 refuses an update whose signal to the scheduler workflow, the
+    // schedule with the token read as a number and the search attributes,
+    // is over the blob size limit, after the memo and input check and the
+    // memo refusal (`service/frontend/workflow_handler.go:4676-4698,
+    // 4732-4758 @ v1.32.0`).
+    #[test]
+    fn update_refuses_a_scheduler_signal_over_the_blob_limit() {
+        let mut request = update_request();
+        request.conflict_token = 5_u64.to_be_bytes().to_vec();
+        request.search_attributes = Some(common::SearchAttributes {
+            indexed_fields: [(
+                "CustomKeywordField".to_owned(),
+                common::Payload {
+                    data: b"\"value\"".to_vec(),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        });
+        let request_with = |len| {
+            let mut request = request.clone();
+            with_input_of(&mut request.schedule, len);
+            request
+        };
+        let modelled = |len| {
+            let request = request_with(len);
+            encoded_payloads_size(
+                FULL_UPDATE_REQUEST_MESSAGE_TYPE,
+                &FullUpdateRequest {
+                    schedule: request.schedule,
+                    conflict_token: 5,
+                    search_attributes: request.search_attributes,
+                },
+            )
+        };
+        let len = largest_admitted_input(modelled);
+
+        validate_update_schedule_request(&request_with(len)).expect("at the limit");
+        assert_eq!(
+            refusal(validate_update_schedule_request(&request_with(len + 1))),
+            (
+                tonic::Code::InvalidArgument,
+                "Blob data size exceeds limit.".to_owned()
+            )
+        );
+        let mut with_memo = request_with(len + 1);
+        with_memo.memo = Some(common::Memo::default());
+        assert_eq!(
+            refusal(validate_update_schedule_request(&with_memo)).0,
+            tonic::Code::FailedPrecondition
+        );
     }
 }

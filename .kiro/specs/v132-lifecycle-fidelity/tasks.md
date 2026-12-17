@@ -254,8 +254,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       successor tracking for continue-as-new and reset runs.
     - DONE 2026-12-12. `pause_on_failure_note`, `load_chain_latest_run` and
       `resolve_catchup_window` in `crates/tokeira-runtime/src/schedule.rs`;
-      `schedule_state_size_bytes` in `crates/tokeira-edge/src/translate/schedule.rs`.
-      The CHASM leaves assert only the pause, so the V1 note stands. A released
+      `schedule_state_size_bytes` in `crates/tokeira-edge/src/translate/schedule.rs`,
+      since replaced by a size of 0 (13.1). The CHASM leaves assert only the pause, so the V1 note stands. A released
       buffered action is no longer measured against the catchup window
       (Requirement 12.6).
       `a_continued_as_new_chain_is_tracked_to_its_last_run`,
@@ -601,7 +601,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - DONE 2026-12-17. `compute_next_times` and `ScheduleEntry::future_action_times`
       search to `CALENDAR_END` with or without exclusions, for describe, list, the
       `ScheduleNextActionTime` query and the idle check; `ScheduleStore::may_fire_after`
-      treats no time before then as exhausted.
+      treats no time before then as exhausted. (13.1 and 13.4 take out the query's
+      search and replace `may_fire_after` with `retention_expired`.)
       `a_calendar_that_never_matches_expires_seven_days_after_its_last_event` and
       `a_leap_day_monday_calendar_shows_its_next_times_and_stays` pin it.
     - _Requirements: 15.8, 27.7_
@@ -611,7 +612,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `live_calendars` leaves out calendars that cannot match; `calendar_wait` skips a
       ruled-out month whole; `next_nominal` lands on each change of UTC offset;
       `ScheduleStore::list` and `count_schedules` copy the namespace out of the map
-      before a query that reads the next action time.
+      before a query that reads the next action time (no query searches since 13.1).
       `a_held_answer_speaks_for_its_version_only`,
       `a_held_answer_speaks_only_for_later_instants`,
       `a_calendar_that_can_match_nothing_is_never_walked` and
@@ -625,10 +626,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       two calendars in UTC, New York, London and Lord Howe over 400 days, against a
       check of every half hour.
     - _Requirements: 27.8_
-  - [x] 11.5 Record why the state size and the three query fields stay
-    - DONE 2026-12-17. Architecture departures in `design.md` state the owner's
-      decision of 13 December and why it differs from the catchup window. No code
-      change.
+  - [x] 11.5 Record the answer for the state size and the three query fields
+    - DONE 2026-12-17. Architecture departures in `design.md` record it; 13.1 brings
+      it to the default scheduler's answer. No code change.
     - _Requirements: 14.2, 15.4_
   - [x] 11.6 Checkpoint
     - DONE 2026-12-17. Scoped to `tokeira-runtime` and `tokeira-edge`: rustfmt,
@@ -697,11 +697,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_spec_at_the_edges_of_its_ranges_passes` and
       `the_range_checks_follow_the_duration_checks` pin the texts and the order.
     - _Requirements: 13.5, 13.8_
-  - [x] 12.7 Record the search's cost and the decision on repeated and skipped local
-    times
-    - DONE 2026-12-17. `design.md` states the cost as O(C × steps) with measured
-      times, the searches each call can make, the token rule, and why the wall-clock
-      rule stays for zones east of UTC. No code change.
+  - [x] 12.7 Record the search's cost and how repeated and skipped local times are
+    matched
+    - DONE 2026-12-17. `design.md` states the cost of a search with measured times,
+      the searches each call can make, the token rule, and the wall-clock rule with
+      where v1.32.0's walk gives other times (corrected in 13.6). No code change.
     - _Requirements: 27.8_
   - [x] 12.8 Checkpoint
     - DONE 2026-12-17. Scoped to `tokeira-runtime` and `tokeira-edge`: rustfmt,
@@ -709,6 +709,79 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       nextest suites, doctests and rustdoc with `-D warnings`, then
       `cargo check --workspace --all-targets`.
     - _Requirements: 13.1, 13.5, 13.8, 15.7, 27.7, 27.8_
+
+- [x] 13. Give the default scheduler's answers for size, queries, limits, zones and
+  tokens, and search off the async workers and the tick
+  - [x] 13.1 Report a state size of 0 and read the three query fields as NULL
+    - DONE 2026-12-17. `describe_schedule_response_to_proto` in
+      `crates/tokeira-edge/src/translate/schedule.rs` leaves `state_size_bytes` at 0.
+      `ScheduleFilter` in `crates/tokeira-projection/src/filter.rs` reads
+      `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount` and
+      `ScheduleBufferedStartsCount` as NULL, judges a query with three-valued logic
+      and accepts `NOT`; `ScheduleStore::list` and `count_schedules` take no instant
+      and search no spec. `describe_reports_a_state_size_of_zero`,
+      `schedule_attributes_are_null_and_read_with_sql_logic`,
+      `schedule_attributes_are_null_for_every_schedule` and
+      `prop_schedule_id_filter_algebra`, now with `NOT`, pin it.
+      `TestScheduleCHASM/TestStateSizeBytesReported`,
+      `TestScheduleNextActionTimeVisibility` and `TestScheduleCountsVisibility` are
+      Registry_Skips with the reason "v1.32.0's default scheduler does not publish
+      it".
+    - _Requirements: 14.2, 15.4_
+  - [x] 13.2 Refuse a create or update whose scheduler input is over the blob limit
+    - DONE 2026-12-17. `start_schedule_args_size` and `full_update_request_size` in
+      `crates/tokeira-edge/src/translate/schedule.rs` measure what v1.32.0 hands its
+      scheduler workflow, checked last on create and after the memo refusal on
+      update. `create_refuses_a_scheduler_input_over_the_blob_limit` and
+      `update_refuses_a_scheduler_signal_over_the_blob_limit` check the measure
+      against the message encoded whole, at the limit and one byte over.
+    - _Requirements: 13.8_
+  - [x] 13.3 Refuse a time zone v1.32.0 cannot load
+    - DONE 2026-12-17. `check_schedule_time_zone` in
+      `crates/tokeira-runtime/src/schedule.rs` gives Go's `time.LoadLocation` texts;
+      `validate_schedule_time_zone` in `crates/tokeira-edge/src/translate/schedule.rs`
+      runs it after the range checks unless the spec carries zone data.
+      `a_time_zone_is_checked_as_v1_32_0_loads_it` and
+      `a_zone_v1_32_0_cannot_load_is_refused_after_the_ranges` pin the texts and the
+      order.
+    - _Requirements: 13.5, 13.8_
+  - [x] 13.4 Search on the blocking pool, never on an async worker or the tick
+    - DONE 2026-12-17. `describe_future_action_times` and
+      `fill_list_future_action_times` search on the blocking pool when no answer is
+      held. `ScheduleStore::check_idle_schedules` judges retention in place where
+      `retention_without_search` can, and otherwise hands the schedule's search to
+      the blocking pool, one at a time for a schedule; `remove_unchanged` removes
+      only a schedule whose token, create time and last event are those judged.
+      `a_slow_idle_check_holds_up_no_other_schedule` holds one schedule's search
+      while the next tick fires another's action, and
+      `a_removal_judged_before_a_change_leaves_the_schedule` pins each guard.
+    - _Requirements: 15.8, 27.8_
+  - [x] 13.5 Read tokens, use actions and move the token as the default scheduler
+    does
+    - DONE 2026-12-17. `ScheduleStore::update` reads a token's first 8 bytes and
+      checks none that reads as 0; `ScheduleStore::pause_and_unpause` moves the token
+      once for a pause and once for an unpause; `trigger_schedule_action` uses a
+      scheduled start's action before it starts and records nothing for a start
+      that fails, as the edge's manual start does; `record` asserts in a debug build
+      that bookkeeping leaves the definition alone.
+      `a_token_that_reads_as_zero_is_not_checked`,
+      `only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token`,
+      `a_failed_scheduled_start_uses_an_action_and_records_nothing`,
+      `reconciling_running_workflows_writes_nothing_while_they_run` and, in the
+      conformance build, `a_hard_stop_before_any_time_is_not_held` pin them.
+    - _Requirements: 27.8_
+  - [x] 13.6 Correct the design's cost, search counts and repeated-time account
+    - DONE 2026-12-17. `design.md` states the cost as O(steps × ranges), the 2 MiB
+      limit on a schedule, the searches each call makes, and where v1.32.0's walk
+      gives other times around a change of offset. No code change.
+    - _Requirements: 27.7, 27.8_
+  - [x] 13.7 Checkpoint
+    - DONE 2026-12-17. Scoped to `tokeira-projection`, `tokeira-runtime` and
+      `tokeira-edge`: rustfmt, `cargo clippy -D warnings` with all targets, the
+      three whole nextest suites, the runtime's schedule tests with the
+      `conformance` feature, doctests and rustdoc with `-D warnings`, then
+      `cargo check --workspace --all-targets`.
+    - _Requirements: 13.5, 13.8, 14.2, 15.4, 15.8, 27.7, 27.8_
 
 ## Task Dependency Graph
 
@@ -736,7 +809,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "11.6": ["11.1", "11.2", "11.3", "11.4", "11.5"],
   "12.1": ["11.6"], "12.2": ["12.1"], "12.3": ["11.6"], "12.4": ["12.2"], "12.5": ["11.6"],
   "12.6": [], "12.7": ["12.2", "12.5"],
-  "12.8": ["12.1", "12.2", "12.3", "12.4", "12.5", "12.6", "12.7"]
+  "12.8": ["12.1", "12.2", "12.3", "12.4", "12.5", "12.6", "12.7"],
+  "13.1": ["12.8"], "13.2": ["12.6"], "13.3": ["12.6"], "13.4": ["12.2"],
+  "13.5": ["12.1"], "13.6": ["12.7", "13.1", "13.4"],
+  "13.7": ["13.1", "13.2", "13.3", "13.4", "13.5", "13.6"]
 }
 ```
 

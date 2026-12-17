@@ -1790,6 +1790,90 @@ async fn terminate_and_cancel_act_on_the_run_they_name() {
     );
 }
 
+/// Describe and query load a named run by both IDs, so a run ID that names
+/// no run gets the execution manager's answer; an empty run ID looks up the
+/// current run (service/history/api/describeworkflow/api.go:77-87;
+/// service/history/api/queryworkflow/api.go:50-75;
+/// common/persistence/execution_manager.go:474-481 @ v1.32.0).
+#[tokio::test]
+async fn describe_and_query_answer_an_unknown_run() {
+    let store = Arc::new(InMemoryStore::default());
+    let grpc = build_grpc(store.clone()).await;
+    let execution = |workflow_id: &str, run_id: &str| {
+        Some(tokeira_proto::common::WorkflowExecution {
+            workflow_id: workflow_id.to_string(),
+            run_id: run_id.to_string(),
+        })
+    };
+    let describe = |workflow_id: &str, run_id: &str| {
+        Request::new(workflowservice::DescribeWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            execution: execution(workflow_id, run_id),
+        })
+    };
+    let query = |workflow_id: &str, run_id: &str| {
+        Request::new(workflowservice::QueryWorkflowRequest {
+            namespace: "default".to_string(),
+            execution: execution(workflow_id, run_id),
+            query: Some(
+                tokeira_proto::public::temporal::api::query::v1::WorkflowQuery {
+                    query_type: "state".to_string(),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        })
+    };
+    grpc.start_workflow_execution(Request::new(
+        workflowservice::StartWorkflowExecutionRequest {
+            namespace: "default".to_string(),
+            workflow_id: "known-wf".to_string(),
+            workflow_type: Some(tokeira_proto::common::WorkflowType {
+                name: "test".to_string(),
+            }),
+            task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                name: "q".to_string(),
+                ..Default::default()
+            }),
+            request_id: "known".to_string(),
+            ..Default::default()
+        },
+    ))
+    .await
+    .expect("start");
+
+    let unknown = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+    for workflow_id in ["known-wf", "unknown-wf"] {
+        let expected = format!(
+            "workflow execution not found for workflow ID \"{workflow_id}\" and run ID \"{unknown}\""
+        );
+        let status = grpc
+            .describe_workflow_execution(describe(workflow_id, unknown))
+            .await
+            .expect_err("no such run");
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), expected);
+        let status = grpc
+            .query_workflow(query(workflow_id, unknown))
+            .await
+            .expect_err("no such run");
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), expected);
+    }
+    let status = grpc
+        .describe_workflow_execution(describe("unknown-wf", ""))
+        .await
+        .expect_err("no such workflow");
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "workflow not found for ID: unknown-wf");
+    let status = grpc
+        .query_workflow(query("unknown-wf", ""))
+        .await
+        .expect_err("no such workflow");
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "workflow not found for ID: unknown-wf");
+}
+
 /// Pause and unpause act on the run the run ID names, as v1.32.0 loads it
 /// (service/history/api/pauseworkflow/api.go:38-56;
 /// service/history/api/unpauseworkflow/api.go:38-61 @ v1.32.0).

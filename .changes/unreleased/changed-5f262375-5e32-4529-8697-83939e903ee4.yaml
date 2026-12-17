@@ -1,5 +1,5 @@
 kind: changed
-body: Bad priorities, run IDs, signal names, cancels and reused timer or activity IDs fail the task. Activities need a queue. Close commands go last. Gone or closed runs are not found.
+body: Bad priorities, run IDs, signal names, bad cancels and reused timer or activity IDs fail tasks. Activities need a queue. Close commands go last. Gone or closed runs are not found.
 time: 2026-12-17T16:00:00+00:00
 custom:
     Slice: 5f262375-5e32-4529-8697-83939e903ee4

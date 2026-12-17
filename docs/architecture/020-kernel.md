@@ -772,6 +772,8 @@ pub struct ChildWorkflowState {
 
 The runtime then issues `ChildStartConfirmed` (see above) to record the start or failure.
 
+The open children map is keyed by workflow ID, so a start whose workflow ID a pending child already holds takes a different path after step 1. The start stays out of the map and is never dispatched. It counts toward the child limit for the rest of the batch, and a cancel of that workflow ID in the same batch is refused. After the completion's other events, including a workflow task it scheduled or started, the kernel records `StartChildWorkflowExecutionFailed` with `WORKFLOW_ALREADY_EXISTS` through the append rule, whatever the start's reuse policy, and schedules a WFT unless one is pending. A completion that closes the run records no failure. Replay and a reset match child events by initiated event ID, so the failure never retires the pending child.
+
 **Resolution (this command):**
 
 When the child run reaches a terminal state, the runtime issues `ChildResolved`.

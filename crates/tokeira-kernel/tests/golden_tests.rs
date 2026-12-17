@@ -8284,10 +8284,59 @@ fn a_start_for_a_pending_childs_workflow_id_fails_after_the_completion() {
     assert_eq!(replayed.children, state.children);
 }
 
-// A reset reapplies a failed start only to the pending child its initiated
-// event names (`reapplyChildEvents`, ndc/workflow_resetter.go @ v1.32.0).
+fn reset_reapplying(state: &WorkflowState, reset_reapply: Vec<HistoryEventKind>) -> Transition {
+    let pending = state.pending_workflow_task.clone().unwrap();
+    kernel()
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                logical_seq: pending.logical_seq,
+                started_event_id: pending.started_event_id.unwrap(),
+                failure_cause: WorkflowTaskFailedCause::ResetWorkflow,
+                failure_details: None,
+                worker_identity: WorkerIdentity("worker".into()),
+                request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+                now: now(),
+                reset_reapply,
+                terminate_reason: None,
+            }),
+        )
+        .unwrap()
+}
+
+fn failed_start(state: &WorkflowState, initiated_event_id: i64) -> HistoryEventKind {
+    HistoryEventKind::StartChildWorkflowExecutionFailed {
+        child_workflow_id: WorkflowId("child-a".into()),
+        initiated_event_id,
+        namespace_id: state.namespace_id,
+        namespace: None,
+        workflow_type: WorkflowType("child-workflow".into()),
+        cause: "WORKFLOW_ALREADY_EXISTS".into(),
+    }
+}
+
+fn reapplied(transition: &Transition, initiated: i64) -> bool {
+    transition.history_events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            HistoryEventKind::StartChildWorkflowExecutionFailed { initiated_event_id, .. }
+                | HistoryEventKind::ChildWorkflowExecutionStarted { initiated_event_id, .. }
+                | HistoryEventKind::ChildWorkflowExecutionCompleted { initiated_event_id, .. }
+                if *initiated_event_id == initiated
+        )
+    })
+}
+
+// A reset reapplies a child's events to the pending child their initiated
+// event names, as v1.32.0 finds it, and records a failed start whose
+// initiated event lies in the copied prefix but never became a pending child
+// (`reapplyChildEvents`, service/history/ndc/workflow_resetter.go:1252-1346 @
+// v1.32.0).
 #[test]
-fn reset_reapplies_a_failed_start_only_to_its_own_child() {
+fn reset_reapplies_a_childs_events_only_to_the_child_they_name() {
     let state = with_child(
         make_open_state_with_started_wft(),
         "child-a",
@@ -8295,47 +8344,302 @@ fn reset_reapplies_a_failed_start_only_to_its_own_child() {
         ParentClosePolicy::Terminate,
         false,
     );
-    let reset = |initiated_event_id: i64| {
-        kernel()
-            .apply(
-                LoadedRun::Existing(state.clone()),
-                Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
-                    worker_version: None,
+    let child_a = WorkflowId("child-a".into());
+    let started = |initiated_event_id| HistoryEventKind::ChildWorkflowExecutionStarted {
+        child_workflow_id: child_a.clone(),
+        child_run_id: RunId::new(),
+        workflow_type: WorkflowType("child-workflow".into()),
+        initiated_event_id,
+        namespace_id: None,
+        namespace: None,
+        header: None,
+    };
+    let completed = |initiated_event_id| HistoryEventKind::ChildWorkflowExecutionCompleted {
+        child_workflow_id: child_a.clone(),
+        namespace_id: state.namespace_id,
+        namespace: None,
+        child_run_id: None,
+        workflow_type: WorkflowType("child-workflow".into()),
+        result: Payloads::default(),
+        initiated_event_id,
+        started_event_id: 0,
+    };
+
+    // A refused start initiated in the prefix keeps its outcome.
+    let refused = reset_reapplying(&state, vec![failed_start(&state, 7)]);
+    assert!(reapplied(&refused, 7));
+    assert_eq!(refused.next_state.children[&child_a].initiated_event_id, 5);
+    // A start initiated on the discarded tail has no event to answer.
+    let tail = reset_reapplying(&state, vec![failed_start(&state, 12)]);
+    assert!(!reapplied(&tail, 12));
+    assert_eq!(tail.next_state.children[&child_a].initiated_event_id, 5);
+    // Another child's Started and outcome leave the pending child alone.
+    let other = reset_reapplying(&state, vec![started(7), completed(7)]);
+    assert!(!reapplied(&other, 7));
+    assert_eq!(other.next_state.children[&child_a].started_event_id, None);
+    // The pending child's own events apply to it.
+    let own = reset_reapplying(&state, vec![started(5)]);
+    assert!(own.next_state.children[&child_a].started_event_id.is_some());
+    let own = reset_reapplying(&state, vec![failed_start(&state, 5)]);
+    assert!(reapplied(&own, 5));
+    assert!(own.next_state.children.is_empty());
+    let own = reset_reapplying(&state, vec![completed(5)]);
+    assert!(own.next_state.children.is_empty());
+}
+
+fn absorb(history: &mut Vec<HistoryEvent>, transition: Transition) -> WorkflowState {
+    history.extend(transition.history_events.iter().cloned());
+    transition.next_state
+}
+
+/// A run whose child `child-a` is pending, with a workflow task scheduled.
+fn run_with_pending_child() -> (StartRequest, Vec<HistoryEvent>, WorkflowState) {
+    let start = make_start_request();
+    let started = kernel()
+        .apply(LoadedRun::Absent, Command::Start(start.clone()))
+        .unwrap();
+    let mut history = started.history_events.to_vec();
+    let state = absorb(&mut history, start_pending_wft(started.next_state));
+    let state = absorb(
+        &mut history,
+        complete_started_wft(&state, vec![start_child("child-a")], None, true).unwrap(),
+    );
+    (start, history, state)
+}
+
+fn complete_started_wft_inline(
+    state: &WorkflowState,
+    commands: Vec<WorkflowCommand>,
+) -> Transition {
+    let pending = state.pending_workflow_task.clone().unwrap();
+    kernel()
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
+                client_discards_speculative_with_events: false,
+                token: WorkflowTaskToken {
+                    run_key: state.run_key,
+                    logical_seq: pending.logical_seq,
+                    started_event_id: pending.started_event_id.unwrap(),
+                    attempt: pending.attempt,
+                    shard_epoch: ShardEpoch::ZERO,
+                },
+                identity: WorkerIdentity("worker".into()),
+                sdk_metadata: None,
+                metering_metadata: None,
+                worker_version: None,
+                versioning_behavior: VersioningBehavior::Unspecified,
+                deployment_version: None,
+                worker_deployment_name: None,
+                sticky: None,
+                commands,
+                eager_activities: Default::default(),
+                inline_workflow_task: Some(tokeira_kernel::CompletionWorkflowTaskStart {
+                    scope: None,
                     history_size_bytes: 0,
                     advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
-                    logical_seq: LogicalTaskSeq(3),
-                    started_event_id: 9,
-                    failure_cause: WorkflowTaskFailedCause::ResetWorkflow,
-                    failure_details: None,
-                    worker_identity: WorkerIdentity("worker".into()),
-                    request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
-                    now: now(),
-                    reset_reapply: vec![HistoryEventKind::StartChildWorkflowExecutionFailed {
-                        child_workflow_id: WorkflowId("child-a".into()),
-                        initiated_event_id,
-                        namespace_id: state.namespace_id,
-                        namespace: None,
-                        workflow_type: WorkflowType("child-workflow".into()),
-                        cause: "WORKFLOW_ALREADY_EXISTS".into(),
-                    }],
-                    terminate_reason: None,
                 }),
-            )
-            .unwrap()
-    };
-    let other = reset(7);
-    assert!(
-        other
-            .next_state
-            .children
-            .contains_key(&WorkflowId("child-a".into()))
-    );
-    assert!(!other.history_events.iter().any(|event| matches!(
+                heartbeat: Default::default(),
+                force_new_workflow_task: true,
+                limits: Default::default(),
+                delivered_update_ids: Vec::new(),
+                request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+                now: now(),
+                command_annotations: Default::default(),
+                command_sizes: Vec::new(),
+            }),
+        )
+        .unwrap()
+}
+
+fn is_failed_start(event: &HistoryEvent) -> bool {
+    matches!(
         event.kind,
         HistoryEventKind::StartChildWorkflowExecutionFailed { .. }
+    )
+}
+
+fn initiated_ids(transition: &Transition) -> Vec<i64> {
+    transition
+        .history_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. }
+            )
+        })
+        .map(|event| event.event_id)
+        .collect()
+}
+
+// Tokeira fails a start whose workflow ID a pending child holds whatever the
+// start's reuse policy. Under TERMINATE_IF_RUNNING v1.32.0's start task
+// instead terminates the pending child and starts this one
+// (transfer_queue_active_task_executor.go:1674-1711;
+// startworkflow/api.go:122-124; workflow_id_dedup.go:260-272 @ v1.32.0).
+#[test]
+fn terminate_if_running_still_fails_a_start_for_a_pending_childs_workflow_id() {
+    let (_, mut history, state) = run_with_pending_child();
+    let first = state.children[&WorkflowId("child-a".into())].initiated_event_id;
+    let state = absorb(&mut history, start_pending_wft(state));
+    let mut command = start_child("child-a");
+    if let WorkflowCommand::StartChildWorkflow { reuse_policy, .. } = &mut command {
+        *reuse_policy = tokeira_kernel::WorkflowIdReusePolicy::TerminateIfRunning;
+    }
+    let transition = complete_started_wft(&state, vec![command], None, false).unwrap();
+    assert!(!transition.dispatch_ops.iter().any(|op| matches!(
+        op,
+        DispatchOp::StartChildWorkflow { .. } | DispatchOp::TerminateChild { .. }
     )));
-    let own = reset(5);
-    assert!(own.next_state.children.is_empty());
+    let second = initiated_ids(&transition);
+    let failure = transition
+        .history_events
+        .iter()
+        .find(|event| is_failed_start(event))
+        .expect("the start fails");
+    let HistoryEventKind::StartChildWorkflowExecutionFailed {
+        initiated_event_id,
+        cause,
+        ..
+    } = &failure.kind
+    else {
+        unreachable!()
+    };
+    assert_eq!(vec![*initiated_event_id], second);
+    assert_eq!(cause, "WORKFLOW_ALREADY_EXISTS");
+    let children = &transition.next_state.children;
+    assert_eq!(children.len(), 1);
+    assert_eq!(
+        children[&WorkflowId("child-a".into())].initiated_event_id,
+        first
+    );
+}
+
+// When the completion starts the next task inline, the refused start's
+// failure waits in the buffer and is written when that task closes; a reset
+// to that task still gives the start its outcome
+// (service/history/ndc/workflow_resetter.go:1252-1271 @ v1.32.0).
+#[test]
+fn a_refused_start_beside_an_inline_task_fails_when_the_task_closes() {
+    let (start, mut history, state) = run_with_pending_child();
+    let first = state.children[&WorkflowId("child-a".into())].initiated_event_id;
+    let state = absorb(&mut history, start_pending_wft(state));
+    let transition = complete_started_wft_inline(&state, vec![start_child("child-a")]);
+    let refused = initiated_ids(&transition)[0];
+    assert!(!transition.history_events.iter().any(is_failed_start));
+    assert!(matches!(
+        transition.history_events.last().map(|event| &event.kind),
+        Some(HistoryEventKind::WorkflowTaskStarted { .. })
+    ));
+    assert_eq!(transition.next_state.buffered_events.len(), 1);
+    let state = absorb(&mut history, transition);
+    let prefix = history.clone();
+
+    let transition = complete_started_wft(&state, Vec::new(), None, false).unwrap();
+    let kinds: Vec<_> = transition
+        .history_events
+        .iter()
+        .map(|event| &event.kind)
+        .collect();
+    assert!(matches!(
+        kinds[0],
+        HistoryEventKind::WorkflowTaskCompleted { .. }
+    ));
+    let failure = transition.history_events[1].kind.clone();
+    assert!(matches!(
+        &failure,
+        HistoryEventKind::StartChildWorkflowExecutionFailed { initiated_event_id, .. }
+            if *initiated_event_id == refused
+    ));
+    assert!(matches!(
+        kinds[2],
+        HistoryEventKind::WorkflowTaskScheduled { .. }
+    ));
+    let state = absorb(&mut history, transition);
+    assert_eq!(
+        state.children[&WorkflowId("child-a".into())].initiated_event_id,
+        first
+    );
+    let replayed = kernel()
+        .replay_history_prefix(replay_context_from_start(&start), &history)
+        .unwrap();
+    assert_eq!(replayed.children, state.children);
+
+    // A reset to the inline task copies the refused start into the prefix
+    // and leaves its failure in the tail.
+    let prefix_state = kernel()
+        .replay_history_prefix(replay_context_from_start(&start), &prefix)
+        .unwrap();
+    let reset = reset_reapplying(&prefix_state, vec![failure]);
+    assert!(reapplied(&reset, refused));
+    assert_eq!(
+        reset.next_state.children[&WorkflowId("child-a".into())].initiated_event_id,
+        first
+    );
+}
+
+// A child's outcome that arrives while a task runs is buffered, and the child
+// leaves the run at once, so the task may start its workflow ID again; the
+// outcome is then written after that start. Replay keeps the new child
+// pending, as the run does.
+#[test]
+fn replay_keeps_a_child_started_again_beside_its_holders_buffered_outcome() {
+    let (start, mut history, state) = run_with_pending_child();
+    let child_a = WorkflowId("child-a".into());
+    let first = state.children[&child_a].initiated_event_id;
+    let state = absorb(
+        &mut history,
+        kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+                    child_workflow_id: child_a.clone(),
+                    initiated_event_id: first,
+                    result: ChildStartResult::Started {
+                        child_run_id: RunId::new(),
+                        workflow_type: WorkflowType("child-wf".into()),
+                    },
+                    now: now(),
+                }),
+            )
+            .unwrap(),
+    );
+    let state = absorb(&mut history, start_pending_wft(state));
+    let state = absorb(
+        &mut history,
+        kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::ChildResolved(ChildResolvedRequest {
+                    resolved_run_id: None,
+                    child_workflow_id: child_a.clone(),
+                    resolution: ChildResolution::Completed {
+                        result: payloads("done"),
+                    },
+                    now: now(),
+                }),
+            )
+            .unwrap(),
+    );
+    assert!(state.children.is_empty());
+    assert_eq!(state.buffered_events.len(), 1);
+
+    let transition = complete_started_wft(
+        &state,
+        vec![start_child("child-a"), start_child("child-a")],
+        None,
+        false,
+    )
+    .unwrap();
+    let initiated = initiated_ids(&transition);
+    let state = absorb(&mut history, transition);
+    assert_eq!(state.children.len(), 1);
+    assert_eq!(state.children[&child_a].initiated_event_id, initiated[0]);
+    let replayed = kernel()
+        .replay_history_prefix(replay_context_from_start(&start), &history)
+        .unwrap();
+    assert_eq!(replayed.children, state.children);
 }
 
 #[test]

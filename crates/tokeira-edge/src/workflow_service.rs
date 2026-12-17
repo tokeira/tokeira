@@ -6903,22 +6903,26 @@ impl WorkflowService {
                         .await?,
                 )?;
 
+                // The gRPC frontend has refused a bad ID already; this keeps
+                // its text for any other caller.
+                let run_id = req
+                    .run_id
+                    .as_deref()
+                    .map(|value| validated_run_id(value, FRONTEND_INVALID_RUN_ID))
+                    .transpose()?;
+                // A named run that is missing gets the execution manager's
+                // answer, as history loads it by both IDs
+                // (service/history/api/describeworkflow/api.go:77-87 @ v1.32.0).
                 self.resolver
-                    .describe_execution(
-                        &req.namespace,
-                        &req.workflow_id,
-                        // The gRPC frontend has refused a bad ID already;
-                        // this keeps its text for any other caller.
-                        req.run_id
-                            .as_deref()
-                            .map(|value| validated_run_id(value, FRONTEND_INVALID_RUN_ID))
-                            .transpose()?,
-                    )
+                    .describe_execution(&req.namespace, &req.workflow_id, run_id)
                     .await
                     .map_err(EdgeError::from)?
-                    .ok_or(EdgeError::WorkflowNotFound {
-                        namespace: req.namespace,
-                        workflow_id: req.workflow_id,
+                    .ok_or_else(|| match run_id {
+                        Some(run_id) => unknown_run(&req.workflow_id, run_id),
+                        None => EdgeError::WorkflowNotFound {
+                            namespace: req.namespace,
+                            workflow_id: req.workflow_id,
+                        },
                     })
             },
         )
@@ -10073,26 +10077,38 @@ impl WorkflowService {
                         .await?,
                 )?;
 
-                let _run_key = self
-                    .resolve_run_key(&req.namespace, &req.workflow_id)
-                    .await?;
+                // A malformed run id is rejected up front, as the frontend's
+                // validateExecution does (workflow_handler.go:3134 @ v1.31.0).
+                let run_id = req
+                    .run_id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(|value| validated_run_id(value, FRONTEND_INVALID_RUN_ID))
+                    .transpose()?;
+                // A run-id-pinned query targets exactly that run, and only an
+                // empty run id looks up the current run; a missing run gets
+                // the answer of whichever lookup misses
+                // (service/history/api/queryworkflow/api.go:50-75 @ v1.32.0).
+                match run_id {
+                    Some(run_id) => {
+                        self.resolve_parsed_execution_run_key(
+                            &req.namespace,
+                            &req.workflow_id,
+                            Some(run_id),
+                        )
+                        .await?;
+                    }
+                    None => {
+                        self.resolve_run_key(&req.namespace, &req.workflow_id)
+                            .await?;
+                    }
+                }
 
                 let workflow_id = req.workflow_id.clone();
                 let execution = ExecutionRef {
                     namespace_id: ctx.namespace_id()?,
                     workflow_id: tokeira_types::WorkflowId(workflow_id),
-                    // A run-id-pinned query targets exactly that run
-                    // (queryworkflow/api.go:53-62 resolves the current run
-                    // only when the request's run id is empty). A malformed
-                    // run id is rejected up front, as the frontend's
-                    // validateExecution does (workflow_handler.go:3134
-                    // @ v1.31.0).
-                    run_id: req
-                        .run_id
-                        .as_deref()
-                        .filter(|value| !value.is_empty())
-                        .map(|value| validated_run_id(value, FRONTEND_INVALID_RUN_ID))
-                        .transpose()?,
+                    run_id,
                 };
 
                 let result = self
@@ -10832,17 +10848,23 @@ impl WorkflowService {
         Ok(encode_history_page_token(direction, run_id, event_id))
     }
 
-    /// The run a terminate, cancel, pause or unpause acts on, picked as
-    /// v1.32.0 picks it: the current run when the caller sends a first
-    /// execution run ID, whatever the run ID says; otherwise the run the run
-    /// ID names, closed or not; otherwise the current run, a closed one
-    /// included. The kernel then checks the first execution run ID in the
-    /// transition that acts on the run, so the check and the act see the
-    /// same run
+    /// The run a terminate, cancel, pause or unpause acts on. As in v1.32.0,
+    /// a first execution run ID picks the current run whatever the run ID
+    /// says, and otherwise a run ID picks the run it names, closed or not
     /// (service/history/api/terminateworkflow/api.go:31-44;
     /// service/history/api/requestcancelworkflow/api.go:29-43;
     /// service/history/api/pauseworkflow/api.go:40-46;
-    /// service/history/api/consistency_checker.go:186-198,229-268 @ v1.32.0).
+    /// service/history/api/consistency_checker.go:186-198 @ v1.32.0).
+    ///
+    /// The current run is the resolver's: the open run, else the latest
+    /// run, closed or not, read once before the transition. v1.32.0 loads
+    /// the current run, and when it has closed reads the current run again
+    /// under the lock and answers `Unavailable` for a retry if another run
+    /// has become current (consistency_checker.go:229-272 @ v1.32.0).
+    /// Tokeira does not read it again, so a call that races a new run acts
+    /// on the run it read first, and a closed one answers as closed. The
+    /// kernel checks the first execution run ID in the transition that acts
+    /// on the run, so the check and the act see the same run.
     async fn resolve_target_run_key(
         &self,
         namespace: &str,
@@ -10897,16 +10919,7 @@ impl WorkflowService {
         // mirrors the fallback StoreExecutionResolver already applies to describe. An explicit
         // run_id is an exact lookup and never falls back.
         if let Some(run_id) = execution.run_id {
-            // History loads a named run by both IDs, and the execution
-            // manager names both when it is missing
-            // (service/history/api/consistency_checker.go:186-188,270-300;
-            // common/persistence/execution_manager.go:474-481 @ v1.32.0).
-            // Tokeira gives the run ID in its standard form.
-            return Err(EdgeError::NotFound(format!(
-                "workflow execution not found for workflow ID {} and run ID {}",
-                tokeira_runtime::go_quote::go_quote(workflow_id),
-                tokeira_runtime::go_quote::go_quote(&run_id.0.to_string())
-            )));
+            return Err(unknown_run(workflow_id, run_id));
         }
         if let Some(run_key) = self
             .repo
@@ -12177,6 +12190,19 @@ fn proto_conversion_error(error: ProtoConversionError) -> EdgeError {
         ProtoConversionError::Internal(message) => EdgeError::Internal(message),
         other => EdgeError::BadRequest(other.to_string()),
     }
+}
+
+/// v1.32.0's answer for a run ID that names no run: history loads the named
+/// run by both IDs, and the execution manager names both when it is missing
+/// (service/history/api/consistency_checker.go:186-188,270-300;
+/// common/persistence/execution_manager.go:474-481 @ v1.32.0). Tokeira gives
+/// the run ID in its standard form, where v1.32.0 gives the text as sent.
+fn unknown_run(workflow_id: &str, run_id: RunId) -> EdgeError {
+    EdgeError::NotFound(format!(
+        "workflow execution not found for workflow ID {} and run ID {}",
+        tokeira_runtime::go_quote::go_quote(workflow_id),
+        tokeira_runtime::go_quote::go_quote(&run_id.0.to_string())
+    ))
 }
 
 /// A completion's answer from history.

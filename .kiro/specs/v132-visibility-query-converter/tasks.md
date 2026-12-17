@@ -415,15 +415,23 @@ has a required property-based test task. Corpus checkpoints run the named suites
       execution run ID, a run ID no run has, and the current chain's own
       first run ID, and check the current run is untouched until it is
       named. A wire test pauses and unpauses by run ID the same way.
+      Describe and query of a run ID no run has give the same `NotFound`
+      text as the other calls, and a wire test covers both.
     - _Requirements: 13.27_
 
   - [x] 3.18 Record a child start whose workflow ID a pending child holds.
     - DONE. The kernel records the initiated event, keeps the start out of
       the pending children, counts it toward the child limit and refuses a
       cancel of the ID for the rest of the batch, and records the
-      `WORKFLOW_ALREADY_EXISTS` failure after the completion's other events.
-      Replay and a reset's reapply retire only the child the failure names.
+      `WORKFLOW_ALREADY_EXISTS` failure after the completion's other events,
+      whatever the start's reuse policy. Replay and a reset's reapply match
+      a child's events by its initiated event; replay holds a start whose
+      workflow ID a pending child holds until that child's outcome, and a
+      reset reapplies a failure whose start lies in the copied prefix.
       Kernel tests cover two such starts in one completion, the limit, the
-      same-batch cancel, a completion that closes the run, replay of the
-      whole history and a reset that reapplies the failure.
+      same-batch cancel, a completion that closes the run, a
+      `TERMINATE_IF_RUNNING` start, a failure buffered beside an inline
+      task and a reset to that task, replay of a child started again
+      beside its holder's buffered outcome, and a reset's reapply of each
+      child event kind by initiated event.
     - _Requirements: 13.24, 13.26_

@@ -661,12 +661,16 @@ impl BasicKernel {
             state.timers.insert(timer.timer_id.clone(), timer);
         }
 
+        // Children initiated while a pending child held their workflow ID,
+        // by initiated event (see `apply_replayed_event`). Replay alone needs
+        // them: the hot state never holds such a child.
+        let mut waiting_children = BTreeMap::new();
         for event in events {
             state.last_event_id = event.event_id;
             let (count, size) = crate::event::external_payload_stats_for_event(event);
             state.external_payload_count += count;
             state.external_payload_size_bytes += size;
-            self.apply_replayed_event(&mut state, event);
+            self.apply_replayed_event(&mut state, &mut waiting_children, event);
         }
         // A later event in the prefix may have accepted, rejected or
         // completed a history-admitted update.
@@ -3933,6 +3937,8 @@ impl BasicKernel {
         server_failure: bool,
     ) -> Result<Transition, Reject> {
         let state = expect_open(loaded)?;
+        // On a reset, the state is the copied prefix, which ends here.
+        let prefix_last_event_id = state.last_event_id;
         let pending = state
             .pending_workflow_task
             .clone()
@@ -4162,58 +4168,35 @@ impl BasicKernel {
         if is_reset {
             for (index, kind) in req.reset_reapply.into_iter().enumerate() {
                 // A child event reapplies only while the successor still holds
-                // the matching pending child — its Initiated event lies inside
-                // the copied prefix. A missing entry means the child was
-                // initiated on the discarded tail or already resolved in the
-                // prefix; v1.31.0 drops those silently (`reapplyChildEvents`'
-                // GetChildExecutionInfo guard, workflow_resetter.go:1044), and
-                // an already-started child skips a duplicate Started
-                // (workflow_resetter.go:1059).
+                // the pending child it names, by initiated event as v1.32.0
+                // finds it: one initiated on the discarded tail, or already
+                // resolved in the prefix, is dropped, and an already-started
+                // child skips a duplicate Started. A refused start's failure
+                // is the exception. Its initiated event lies in the prefix,
+                // but the start never became a pending child, which v1.32.0's
+                // prefix holds it as, so the failure is recorded without
+                // touching the children; otherwise the start would be left
+                // with no outcome (`reapplyChildEvents`,
+                // service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
                 let skip_child_event = match &kind {
                     HistoryEventKind::ChildWorkflowExecutionStarted {
-                        child_workflow_id, ..
-                    } => builder
-                        .state
-                        .children
-                        .get(child_workflow_id)
+                        child_workflow_id,
+                        initiated_event_id,
+                        ..
+                    } => pending_child(&builder.state, child_workflow_id, *initiated_event_id)
                         .is_none_or(|child| child.started_event_id.is_some()),
-                    // v1.32.0 finds the pending child by its initiated event,
-                    // so a failed start of a duplicate ID never matches the
-                    // child that holds the ID.
                     HistoryEventKind::StartChildWorkflowExecutionFailed {
                         child_workflow_id,
                         initiated_event_id,
                         ..
-                    } => builder
-                        .state
-                        .children
-                        .get(child_workflow_id)
-                        .is_none_or(|child| child.initiated_event_id != *initiated_event_id),
-                    HistoryEventKind::ChildWorkflowExecutionCompleted {
-                        child_workflow_id, ..
+                    } => {
+                        pending_child(&builder.state, child_workflow_id, *initiated_event_id)
+                            .is_none()
+                            && *initiated_event_id > prefix_last_event_id
                     }
-                    | HistoryEventKind::ChildWorkflowExecutionFailed {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionCanceled {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTerminated {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTimedOut {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
-                        child_workflow_id,
-                        ..
-                    } => !builder.state.children.contains_key(child_workflow_id),
-                    _ => false,
+                    kind => child_outcome(kind).is_some_and(|(child_workflow_id, initiated)| {
+                        pending_child(&builder.state, child_workflow_id, initiated).is_none()
+                    }),
                 };
                 if skip_child_event {
                     continue;
@@ -4223,38 +4206,14 @@ impl BasicKernel {
                 // update re-enters the successor as ADMITTED (awaiting
                 // re-acceptance), a reapplied options-update re-registers
                 // its attached request id and versioning override, and a
-                // reapplied child resolution retires the pending child.
+                // reapplied child resolution retires the pending child it
+                // names, and a refused start's failure retires none.
+                if let Some((child_workflow_id, initiated)) = child_outcome(&kind)
+                    && pending_child(&builder.state, child_workflow_id, initiated).is_some()
+                {
+                    builder.state.children.remove(child_workflow_id);
+                }
                 match &kind {
-                    HistoryEventKind::StartChildWorkflowExecutionFailed {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionCompleted {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionFailed {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionCanceled {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTerminated {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
-                        child_workflow_id,
-                        ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTimedOut {
-                        child_workflow_id, ..
-                    }
-                    | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
-                        child_workflow_id,
-                        ..
-                    } => {
-                        builder.state.children.remove(child_workflow_id);
-                    }
                     HistoryEventKind::WorkflowExecutionUpdateAdmitted { update_id, .. }
                     | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
                         request: AdmittedUpdateRequest { update_id, .. },
@@ -4864,7 +4823,12 @@ impl BasicKernel {
         builder.finish()
     }
 
-    fn apply_replayed_event(&self, state: &mut WorkflowState, event: &HistoryEvent) {
+    fn apply_replayed_event(
+        &self,
+        state: &mut WorkflowState,
+        waiting_children: &mut BTreeMap<i64, ChildWorkflowState>,
+        event: &HistoryEvent,
+    ) {
         match &event.kind {
             HistoryEventKind::WorkflowExecutionStarted { .. }
             | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => {}
@@ -5292,70 +5256,103 @@ impl BasicKernel {
                 parent_close_policy,
                 ..
             } => {
-                // A start for a workflow ID a pending child holds never
-                // became a pending child (see `record_refused_child_starts`).
-                state
-                    .children
-                    .entry(child_workflow_id.clone())
-                    .or_insert_with(|| ChildWorkflowState {
-                        child_workflow_id: child_workflow_id.clone(),
-                        namespace_id: *namespace_id,
-                        namespace: namespace.clone(),
-                        workflow_type: workflow_type.clone(),
-                        header: header.clone(),
-                        child_run_id: None,
-                        initiated_event_id: event.event_id,
-                        started_event_id: None,
-                        parent_close_policy: *parent_close_policy,
-                    });
+                let child = ChildWorkflowState {
+                    child_workflow_id: child_workflow_id.clone(),
+                    namespace_id: *namespace_id,
+                    namespace: namespace.clone(),
+                    workflow_type: workflow_type.clone(),
+                    header: header.clone(),
+                    child_run_id: None,
+                    initiated_event_id: event.event_id,
+                    started_event_id: None,
+                    parent_close_policy: *parent_close_policy,
+                };
+                // A start whose workflow ID a pending child still holds in
+                // the history waits beside it. It is either a refused start,
+                // whose failure follows, or a start the run accepted because
+                // the holder's outcome had already arrived, buffered while the
+                // task ran, and is written after the commands (see
+                // `record_refused_child_starts` and `flush_buffered`).
+                if state.children.contains_key(child_workflow_id) {
+                    waiting_children.insert(event.event_id, child);
+                } else {
+                    state.children.insert(child_workflow_id.clone(), child);
+                }
             }
             HistoryEventKind::ChildWorkflowExecutionStarted {
                 child_workflow_id,
                 child_run_id,
+                initiated_event_id,
                 ..
             } => {
-                if let Some(child) = state.children.get_mut(child_workflow_id) {
+                if let Some(child) = state
+                    .children
+                    .get_mut(child_workflow_id)
+                    .filter(|child| child.initiated_event_id == *initiated_event_id)
+                {
                     child.child_run_id = Some(*child_run_id);
                     child.started_event_id = Some(event.event_id);
                 }
             }
-            // A failed start retires only the child it names, never a pending
-            // child that holds the same workflow ID.
             HistoryEventKind::StartChildWorkflowExecutionFailed {
                 child_workflow_id,
                 initiated_event_id,
                 ..
-            } => {
-                if state
-                    .children
-                    .get(child_workflow_id)
-                    .is_some_and(|child| child.initiated_event_id == *initiated_event_id)
-                {
-                    state.children.remove(child_workflow_id);
-                }
             }
-            HistoryEventKind::ChildWorkflowExecutionCompleted {
-                child_workflow_id, ..
+            | HistoryEventKind::ChildWorkflowExecutionCompleted {
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionFailed {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionCanceled {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTerminated {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             } => {
-                state.children.remove(child_workflow_id);
+                let initiated_event_id = *initiated_event_id;
+                // An outcome retires only the child it names. When that is
+                // the holder, the earliest start waiting on its ID is the one
+                // the run accepted, so it becomes pending; a refused start's
+                // failure always precedes the holder's outcome and has
+                // already dropped it. Any other outcome is a refused start's
+                // failure.
+                if pending_child(state, child_workflow_id, initiated_event_id).is_some() {
+                    state.children.remove(child_workflow_id);
+                    let next = waiting_children
+                        .iter()
+                        .find(|(_, child)| child.child_workflow_id == *child_workflow_id)
+                        .map(|(initiated, _)| *initiated);
+                    if let Some(child) = next.and_then(|next| waiting_children.remove(&next)) {
+                        state.children.insert(child_workflow_id.clone(), child);
+                    }
+                } else {
+                    waiting_children.remove(&initiated_event_id);
+                }
             }
             HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
                 target_workflow_id,
@@ -5977,6 +5974,68 @@ impl ActivityState {
             }
         }
     }
+}
+
+/// The child and initiated event a child's start failure or outcome names.
+fn child_outcome(kind: &HistoryEventKind) -> Option<(&WorkflowId, i64)> {
+    match kind {
+        HistoryEventKind::StartChildWorkflowExecutionFailed {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionCompleted {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionFailed {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionCanceled {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionTerminated {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionTimedOut {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        }
+        | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
+            child_workflow_id,
+            initiated_event_id,
+            ..
+        } => Some((child_workflow_id, *initiated_event_id)),
+        _ => None,
+    }
+}
+
+/// The pending child an event names: the one holding its workflow ID that
+/// was initiated at its initiated event. v1.32.0 finds a pending child by its
+/// initiated event alone (`GetChildExecutionInfo`); Tokeira keys pending
+/// children by workflow ID, so both must match.
+fn pending_child<'a>(
+    state: &'a WorkflowState,
+    child_workflow_id: &WorkflowId,
+    initiated_event_id: i64,
+) -> Option<&'a ChildWorkflowState> {
+    state
+        .children
+        .get(child_workflow_id)
+        .filter(|child| child.initiated_event_id == initiated_event_id)
 }
 
 /// Resolve an activity-control selector against one deterministic state image.
@@ -7541,16 +7600,22 @@ fn apply_workflow_command(
                 });
             // v1.32.0 records a start for a workflow ID a pending child holds
             // like any other (workflow_task_completed_handler.go:1256-1262;
-            // mutable_state_impl.go:6351-6379 @ v1.32.0), and its start task
-            // then meets the running child and records the failure with
-            // WORKFLOW_ALREADY_EXISTS
+            // mutable_state_impl.go:6351-6379 @ v1.32.0). Its start task then
+            // starts the ID with the command's reuse policy. Under most
+            // policies that meets the running child and records the failure
+            // with WORKFLOW_ALREADY_EXISTS
             // (transfer_queue_active_task_executor.go:1113-1141,1408-1431 @
+            // v1.32.0). Under TERMINATE_IF_RUNNING it terminates the pending
+            // child and starts this one
+            // (transfer_queue_active_task_executor.go:1674-1711;
+            // startworkflow/api.go:122-124; workflow_id_dedup.go:260-272 @
             // v1.32.0). Tokeira's stored state keys a run's pending children
             // by workflow ID and cannot hold the second one, so its start
-            // never leaves the kernel: the failure is the start's outcome
-            // whenever the first child is still pending. The one window where
-            // v1.32.0 could start it instead, a first child already closed
-            // that the parent has not yet heard of, ends the same way here.
+            // never leaves the kernel. Tokeira records the failure with
+            // WORKFLOW_ALREADY_EXISTS whatever the reuse policy, and the
+            // pending child keeps running. It records the same failure when
+            // the pending child has closed and the parent has not yet
+            // recorded its outcome, where v1.32.0 could start the second.
             if builder.state.children.contains_key(&child_workflow_id) {
                 builder.refused_child_starts.push(
                     HistoryEventKind::StartChildWorkflowExecutionFailed {
@@ -9260,7 +9325,7 @@ impl TransitionBuilder {
     /// one is pending (transfer_queue_active_task_executor.go:1408-1431,
     /// 1585-1610 @ v1.32.0). A run the completion closed records nothing: its
     /// start task drops an unstarted child of a closed parent
-    /// (transfer_queue_active_task_executor.go:864-880 @ v1.32.0).
+    /// (transfer_queue_active_task_executor.go:864-886 @ v1.32.0).
     fn record_refused_child_starts(&mut self) {
         let refused = std::mem::take(&mut self.refused_child_starts);
         if refused.is_empty() || !self.state.is_open() {

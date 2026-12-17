@@ -311,10 +311,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_schedule_that_can_still_fire_or_is_paused_never_expires`,
       `an_update_before_the_expiration_moves_it`,
       `a_backfilled_action_is_a_fresh_last_event`,
-      `a_passed_calendar_date_expires_seven_days_later`,
-      `a_calendar_without_a_year_bound_is_not_proven_exhausted` and
+      `a_passed_calendar_date_expires_seven_days_later` and
       `the_engine_removes_a_loaded_schedule_on_its_first_tick_past_the_expiration` pin
-      the rule.
+      the rule. Task 11.2 pins a spec with no time before 2100.
     - _Requirements: 15.8_
   - [x] 3.13 Set a schedule's update time only on an update
     - DONE 2026-12-12. `ScheduleInfo::update_time` is `Option<OffsetDateTime>`, `None`
@@ -582,6 +581,62 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       starts check history, deadline tracking and the unchanged action.
     - _Requirements: 28.7–28.10_
 
+- [x] 11. Resolve the catchup window and search schedule times to 2100 as the
+  default scheduler does
+  - [x] 11.1 Raise a set catchup window under 10 s to 10 s
+    - DONE 2026-12-17. `resolve_catchup_window` in
+      `crates/tokeira-runtime/src/schedule.rs` gives `None` 365 days and `Some(w)`
+      `max(w, 10 s)`; create and update resolve it through
+      `schedule_policies_to_domain` in `crates/tokeira-edge/src/translate/schedule.rs`,
+      and a patch leaves the policies alone.
+      `a_set_catchup_window_under_ten_seconds_rises_to_ten_seconds` (unset, zero,
+      negative, 5 s, 10 s and 1 hour), `describe_reports_the_resolved_catchup_window`
+      (create and update) and `prop_schedule_describe_resolution` pin the rule.
+      `TestScheduleCHASM/TestDescribeCatchupWindowAfterCreateAndUpdate/zero` and
+      `TestScheduleCHASM/TestDescribeCatchupWindowAfterCreateAndUpdate/negative`
+      are Registry_Skips with the reason "v1.32.0's default scheduler raises the
+      window to 10 s".
+    - _Requirements: 15.3_
+  - [x] 11.2 Search a schedule's next times to the end of 2100
+    - DONE 2026-12-17. `compute_next_times` and `ScheduleEntry::future_action_times`
+      search to `CALENDAR_END` with or without exclusions, for describe, list, the
+      `ScheduleNextActionTime` query and the idle check; `ScheduleStore::may_fire_after`
+      treats no time before then as exhausted.
+      `a_calendar_that_never_matches_expires_seven_days_after_its_last_event` and
+      `a_leap_day_monday_calendar_shows_its_next_times_and_stays` pin it.
+    - _Requirements: 15.8, 27.7_
+  - [x] 11.3 Hold the never-fires answer and bound the walk
+    - DONE 2026-12-17. `SearchState::never_after` in
+      `crates/tokeira-runtime/src/schedule/search.rs` holds a complete empty search per
+      conflict token; `live_calendars` leaves out calendars that cannot match;
+      `calendar_wait` skips a ruled-out month whole; `next_nominal` lands on each
+      change of UTC offset; `ScheduleStore::list` and `count_schedules` copy the
+      namespace out of the map before a query that reads the next action time.
+      `a_never_fires_answer_holds_for_its_version_only`,
+      `a_never_fires_answer_speaks_only_for_later_instants`,
+      `a_calendar_whose_field_matches_nothing_never_fires` and
+      `a_month_skip_keeps_both_occurrences_of_a_repeated_hour` pin the answers and the
+      walk.
+    - _Requirements: 27.8_
+  - [x] 11.4 Property test: Property 29 — the calendar walk finds every matching time
+    - Tag: `… Property 29`
+    - DONE 2026-12-17. `prop_the_calendar_walk_finds_every_matching_time` in
+      `crates/tokeira-runtime/src/schedule/tests/rare_calendars.rs`, 32 cases of one or
+      two calendars in UTC, New York, London and Lord Howe over 400 days, against a
+      check of every half hour.
+    - _Requirements: 27.8_
+  - [x] 11.5 Record why the state size and the three query fields stay
+    - DONE 2026-12-17. Architecture departures in `design.md` state the owner's
+      decision of 13 December and why it differs from the catchup window. No code
+      change.
+    - _Requirements: 14.2, 15.4_
+  - [x] 11.6 Checkpoint
+    - DONE 2026-12-17. Scoped to `tokeira-runtime` and `tokeira-edge`: rustfmt,
+      `cargo check` and `cargo clippy -D warnings` with all targets, both whole
+      nextest suites, doctests and rustdoc with `-D warnings`, then
+      `cargo check --workspace --all-targets`.
+    - _Requirements: 15.3, 15.8, 27.7, 27.8_
+
 ## Task Dependency Graph
 
 ```json
@@ -603,7 +658,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "7.1": [], "7.2": ["7.1"],
   "8.1": [], "8.2": ["8.1"], "8.3": ["8.2"],
   "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"],
-  "10.1": ["9.3"], "10.2": ["10.1"]
+  "10.1": ["9.3"], "10.2": ["10.1"],
+  "11.1": [], "11.2": [], "11.3": ["11.2"], "11.4": ["11.3"], "11.5": [],
+  "11.6": ["11.1", "11.2", "11.3", "11.4", "11.5"]
 }
 ```
 

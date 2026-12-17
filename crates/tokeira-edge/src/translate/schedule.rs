@@ -1633,10 +1633,12 @@ mod tests {
         }
     }
 
-    // Describe reports the catchup window in force: unset, zero or negative
-    // windows take 365 days and short ones rise to 10 s
-    // (`chasm/lib/scheduler/spec_processor.go:242-249`;
-    // `tests/schedule_test.go:454-503 @ v1.32.0`).
+    // Describe reports the catchup window in force after a create or an
+    // update: an unset window takes 365 days and any set window under 10 s,
+    // zero and negative ones included, rises to 10 s, as v1.32.0's default
+    // scheduler resolves it on start and update
+    // (`service/worker/scheduler/workflow.go:260, 411-413, 1009, 1333-1342
+    // @ v1.32.0`).
     #[test]
     fn describe_reports_the_resolved_catchup_window() {
         let year = ProtoDuration {
@@ -1644,36 +1646,51 @@ mod tests {
             nanos: 0,
         };
         let seconds = |seconds| ProtoDuration { seconds, nanos: 0 };
+        let described = |entry: &domain::ScheduleEntry| {
+            describe_schedule_response_to_proto(entry)
+                .schedule
+                .and_then(|schedule| schedule.policies)
+                .and_then(|policies| policies.catchup_window)
+        };
         for (requested, expected) in [
             (None, year),
-            (Some(seconds(0)), year),
-            (Some(seconds(-1)), year),
+            (Some(seconds(0)), seconds(10)),
+            (Some(seconds(-1)), seconds(10)),
             (Some(seconds(1)), seconds(10)),
+            (Some(seconds(5)), seconds(10)),
+            (Some(seconds(10)), seconds(10)),
             (Some(seconds(30)), seconds(30)),
         ] {
-            let mut request = create_request("catchup");
+            let mut schedule = minimal_schedule();
             if let Some(window) = requested {
-                request.schedule.as_mut().expect("schedule").policies =
-                    Some(proto_schedule::SchedulePolicies {
-                        catchup_window: Some(window),
-                        ..Default::default()
-                    });
+                schedule.policies = Some(proto_schedule::SchedulePolicies {
+                    catchup_window: Some(window),
+                    ..Default::default()
+                });
             }
-            let (_, _, entry, _) = create_schedule_request_to_edge(
+            let mut request = create_request("catchup");
+            request.schedule = Some(schedule.clone());
+            let (_, _, created, _) = create_schedule_request_to_edge(
                 request,
                 tokeira_types::DEFAULT_NAMESPACE_ID,
                 OffsetDateTime::UNIX_EPOCH,
             )
             .expect("valid schedule");
-            let described = describe_schedule_response_to_proto(&entry);
-            assert_eq!(
-                described
-                    .schedule
-                    .and_then(|schedule| schedule.policies)
-                    .and_then(|policies| policies.catchup_window),
-                Some(expected),
-                "{requested:?}"
-            );
+            assert_eq!(described(&created), Some(expected), "create {requested:?}");
+
+            let (_, _, _, updated) = update_schedule_request_to_edge(
+                workflowservice::UpdateScheduleRequest {
+                    namespace: "default".to_string(),
+                    schedule_id: "catchup".to_string(),
+                    schedule: Some(schedule),
+                    request_id: "update".to_string(),
+                    ..Default::default()
+                },
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .expect("valid update");
+            assert_eq!(described(&updated), Some(expected), "update {requested:?}");
         }
     }
 

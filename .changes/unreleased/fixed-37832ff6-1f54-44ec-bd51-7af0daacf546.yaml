@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedules search calendar times up to 2100, so a calendar that fires less than once a year shows its next times and one that never fires is removed after 7 idle days.
+time: 2026-12-17T19:03:05+00:00
+custom:
+    Slice: 37832ff6-1f54-44ec-bd51-7af0daacf546

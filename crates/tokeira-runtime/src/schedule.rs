@@ -66,13 +66,37 @@ pub struct ScheduleEntry {
 }
 
 impl ScheduleEntry {
+    /// Up to `count` times after `now` at which the spec fires, searched to
+    /// the last calendar year as v1.32.0's default scheduler searches them
+    /// (`getFutureActionTimes`, `service/worker/scheduler/workflow.go:1107-1150`;
+    /// `maxCalendarYear`, `calendar.go:35`; `spec.go:301-303 @ v1.32.0`), so a
+    /// calendar that fires less than once a year still shows its times.
+    ///
     /// Describe and visibility share the generator's terminal result. Moving
     /// the preview start forward must not expose times past a hard stop.
+    /// A complete search that finds nothing is remembered for this version
+    /// of the schedule, so a spec that can never fire costs one search to
+    /// 2100 per version rather than one per describe, list or tick.
     pub fn future_action_times(&self, now: OffsetDateTime, count: usize) -> Vec<OffsetDateTime> {
-        if self.info.search.wakeup == Wakeup::Stopped {
+        if count == 0
+            || self.info.search.wakeup == Wakeup::Stopped
+            || self
+                .info
+                .search
+                .never_fires_after(&self.conflict_token, now)
+        {
             return Vec::new();
         }
-        compute_next_times(&self.spec, now, count, &self.schedule_id)
+        let matches = next_times(&self.spec, now, count, &self.schedule_id);
+        // A hard stop found nothing only because it gave up, and a later
+        // `now` may start past the excluded run, so only a search that ran
+        // to the spec's end or the last calendar year proves anything.
+        if matches.times.is_empty() && !matches.exceeded {
+            self.info
+                .search
+                .remember_never_fires_after(&self.conflict_token, now);
+        }
+        matches.times
     }
 }
 
@@ -159,12 +183,12 @@ impl Default for SchedulePolicies {
     }
 }
 
-/// The catchup window of a schedule that sets none
-/// (`chasm/lib/scheduler/config.go:88 @ v1.32.0`).
+/// The catchup window of a schedule that sets none (`DefaultCatchupWindow`,
+/// `service/worker/scheduler/workflow.go:201 @ v1.32.0`).
 pub const DEFAULT_CATCHUP_WINDOW: Duration = Duration::days(365);
 
-/// The shortest catchup window a schedule may have
-/// (`chasm/lib/scheduler/config.go:89 @ v1.32.0`).
+/// The shortest catchup window a schedule may have (`MinCatchupWindow`,
+/// `service/worker/scheduler/workflow.go:202 @ v1.32.0`).
 pub const MIN_CATCHUP_WINDOW: Duration = Duration::seconds(10);
 
 /// How long a schedule with nothing left to do outlives its last event before
@@ -174,11 +198,6 @@ pub const MIN_CATCHUP_WINDOW: Duration = Duration::seconds(10);
 /// `RetentionTime` is 7 days (`service/worker/scheduler/workflow.go:148, 203
 /// @ v1.32.0`). Tokeira keeps it as a constant rather than a setting.
 pub const SCHEDULE_RETENTION: Duration = Duration::days(7);
-
-/// Without exclusions the idle check and describe share a preview horizon.
-/// Exclusions need the full next-time search to distinguish a hard stop
-/// from a sparse calendar.
-const NEXT_TIME_HORIZON: Duration = Duration::days(366);
 
 /// The time of the last event that happened to a schedule: its creation, its
 /// last update, or its newest recent action
@@ -197,59 +216,28 @@ pub fn schedule_last_event(info: &ScheduleInfo) -> OffsetDateTime {
         .max(info.update_time.unwrap_or(info.create_time))
 }
 
-/// Whether no time of `spec` can fall after `horizon_end`, so that a search
-/// up to `horizon_end` that found none proves the spec exhausted.
-///
-/// This is deliberately conservative: removing a schedule cannot be undone, so
-/// a spec is treated as exhausted only when its end time or the years its
-/// calendars allow rule out every later time. An interval repeats until the
-/// end time, and a calendar without a year bound repeats every year (a 29
-/// February calendar can go more than a year between matches), so either
-/// keeps the schedule.
-fn spec_ends_by(spec: &ScheduleSpec, horizon_end: OffsetDateTime) -> bool {
-    if spec.end_time.is_some_and(|end| end <= horizon_end) {
-        return true;
-    }
-    if spec
-        .intervals
-        .iter()
-        .any(|interval| interval.interval > Duration::ZERO)
-    {
-        return false;
-    }
-    spec.structured_calendars.iter().all(|calendar| {
-        let Some(last_year) = calendar
-            .year
-            .iter()
-            .map(|range| range.start.max(range.end))
-            .max()
-        else {
-            return false;
-        };
-        // A calendar matches in the schedule's local time, which runs at most a
-        // day ahead of UTC, so its last possible time falls before 2 January
-        // of the following year in UTC.
-        last_year
-            .checked_add(1)
-            .and_then(|year| time::Date::from_calendar_date(year, Month::January, 2).ok())
-            .is_some_and(|date| date.midnight().assume_utc() <= horizon_end)
-    })
-}
-
 /// Resolve a requested catchup window to the one the schedule uses and
 /// describe reports.
 ///
-/// An unset, zero or negative window takes the default; a positive one shorter
-/// than the minimum is raised to it (`catchupWindow`,
-/// `chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`). For example, a
-/// window of 1 s resolves to 10 s and a window of 0 to 365 days. Resolving at
-/// create and update, rather than at each use, is what lets describe report
-/// the window in force, as v1.32.0 does.
+/// An unset window takes the default of 365 days; any set window shorter than
+/// 10 s, zero and negative ones included, is raised to 10 s. This is the rule
+/// of v1.32.0's default, workflow-backed scheduler (`getCatchupWindow`,
+/// `service/worker/scheduler/workflow.go:1333-1342 @ v1.32.0`), which creates
+/// every schedule while `history.enableCHASMSchedulerCreation` is off, its
+/// default. The CHASM scheduler would give a zero or negative window the
+/// default instead (`chasm/lib/scheduler/spec_processor.go:242-249`); the two
+/// answer the same request differently, so Tokeira gives the default
+/// scheduler's answer. For example, a window of 0 or of 5 s resolves to 10 s.
+///
+/// The window is resolved when create or update stores the policies, never at
+/// each use, because v1.32.0 writes the resolved window back into the policies
+/// it keeps so describe shows it (`ensureFields`, `workflow.go:411-413`,
+/// called on start and on update at `:260, 1009`). A patch leaves the policies
+/// alone, as `processPatch` does (`:465-518`).
 pub fn resolve_catchup_window(requested: Option<Duration>) -> Duration {
-    match requested {
-        Some(window) if window.is_positive() => window.max(MIN_CATCHUP_WINDOW),
-        _ => DEFAULT_CATCHUP_WINDOW,
-    }
+    requested.map_or(DEFAULT_CATCHUP_WINDOW, |window| {
+        window.max(MIN_CATCHUP_WINDOW)
+    })
 }
 
 /// How a schedule reacts when a new action comes due while a prior run from the
@@ -459,7 +447,7 @@ impl ScheduleStore {
                 // A recreated schedule starts at the same token as the one it
                 // replaces, so a memo left from that one must not answer for it.
                 self.next_time_holds.remove(slot.key());
-                entry.info.search.reset_warnings();
+                entry.info.search.reset_shared();
                 let token = entry.conflict_token.clone();
                 slot.insert(entry);
                 Ok(token)
@@ -586,9 +574,17 @@ impl ScheduleStore {
         !(can_take_scheduled_action && self.may_fire_after(entry, now))
     }
 
-    /// A missing wakeup after a complete search is terminal. A preview
-    /// limited to [`NEXT_TIME_HORIZON`] proves exhaustion only when
-    /// [`spec_ends_by`] rules out every later time.
+    /// Whether the spec has a time still to come. A missing wakeup after a
+    /// complete search is terminal. Otherwise the answer is the next-time
+    /// search to the last calendar year that describe uses, so a spec that
+    /// matches no time before 2100 has no next time and is idle, as v1.32.0's
+    /// `compiledCalendar.next` gives the zero time past `maxCalendarYear`
+    /// (`service/worker/scheduler/calendar.go:30-35, 115-161`) and its idle
+    /// check then counts retention from the last event
+    /// (`workflow.go:1679-1691 @ v1.32.0`). Both answers are remembered: a
+    /// time found holds until it arrives (`next_time_holds`), and no time at
+    /// all holds on the entry for this version of the schedule, so neither
+    /// is searched again every tick.
     fn may_fire_after(&self, entry: &ScheduleEntry, now: OffsetDateTime) -> bool {
         if !entry.spec.exclude_calendars.is_empty() {
             // An exhausted or over-excluded search has no next wakeup even
@@ -606,17 +602,12 @@ impl ScheduleStore {
         {
             return true;
         }
-        let horizon_end = deadline_after(now, NEXT_TIME_HORIZON);
-        let hold_until = match compute_next_times(&entry.spec, now, 1, &entry.schedule_id).first() {
-            Some(next) => *next,
-            None if spec_ends_by(&entry.spec, horizon_end) => {
-                self.next_time_holds.remove(&key);
-                return false;
-            }
-            None => horizon_end,
+        let Some(next) = entry.future_action_times(now, 1).first().copied() else {
+            self.next_time_holds.remove(&key);
+            return false;
         };
         self.next_time_holds
-            .insert(key, (entry.conflict_token.clone(), hold_until));
+            .insert(key, (entry.conflict_token.clone(), next));
         true
     }
 
@@ -633,13 +624,7 @@ impl ScheduleStore {
         now: OffsetDateTime,
     ) -> Result<(Vec<ScheduleEntry>, Option<Vec<u8>>), ScheduleCountError> {
         let filter = compile_optional_schedule_filter(query)?;
-        let mut entries: Vec<_> = self
-            .schedules
-            .iter()
-            .filter(|entry| entry.key().0 == namespace_id)
-            .filter(|entry| schedule_matches(filter.as_ref(), entry.value(), now))
-            .map(|entry| entry.value().clone())
-            .collect();
+        let mut entries = self.matching_schedules(&namespace_id, filter.as_ref(), now);
         entries.sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
         let start = (decode_page_token(page_token).unwrap_or(0) as usize).min(entries.len());
         let limit = page_size.max(1);
@@ -664,13 +649,52 @@ impl ScheduleStore {
         now: OffsetDateTime,
     ) -> Result<u64, ScheduleCountError> {
         let filter = compile_optional_schedule_filter(query)?;
-        let count = self
+        let count = if filter
+            .as_ref()
+            .is_some_and(ScheduleFilter::references_next_action_time)
+        {
+            self.matching_schedules(namespace_id, filter.as_ref(), now)
+                .len()
+        } else {
+            self.schedules
+                .iter()
+                .filter(|entry| entry.key().0 == *namespace_id)
+                .filter(|entry| schedule_matches(filter.as_ref(), entry.value(), now))
+                .count()
+        };
+        Ok(count as u64)
+    }
+
+    /// The namespace's schedules that satisfy `filter`.
+    ///
+    /// A filter on the next action time searches each schedule's spec, up to
+    /// the last calendar year for one that fires rarely. For such a filter
+    /// the namespace is copied out of the map first, so no map shard stays
+    /// locked through a search: the engine's tick updates schedules in the
+    /// same shards and must not wait on a list or count. Any other filter
+    /// reads only stored fields and is applied in place.
+    fn matching_schedules(
+        &self,
+        namespace_id: &NamespaceId,
+        filter: Option<&ScheduleFilter>,
+        now: OffsetDateTime,
+    ) -> Vec<ScheduleEntry> {
+        let in_namespace = self
             .schedules
             .iter()
-            .filter(|entry| entry.key().0 == *namespace_id)
-            .filter(|entry| schedule_matches(filter.as_ref(), entry.value(), now))
-            .count();
-        Ok(count as u64)
+            .filter(|entry| entry.key().0 == *namespace_id);
+        if filter.is_some_and(ScheduleFilter::references_next_action_time) {
+            let snapshot: Vec<ScheduleEntry> =
+                in_namespace.map(|entry| entry.value().clone()).collect();
+            return snapshot
+                .into_iter()
+                .filter(|entry| schedule_matches(filter, entry, now))
+                .collect();
+        }
+        in_namespace
+            .filter(|entry| schedule_matches(filter, entry.value(), now))
+            .map(|entry| entry.value().clone())
+            .collect()
     }
 
     /// Every schedule, paused or not. A paused schedule still tracks its
@@ -854,8 +878,10 @@ pub fn scheduled_workflow_search_attributes(
     attributes
 }
 
-/// Preview up to `count` next firing times. An over-excluded spec returns
-/// its resolved prefix, as for a schedule that ends there
+/// Preview up to `count` next firing times, searching to the last calendar
+/// year whether or not the spec has exclusions
+/// (`service/worker/scheduler/spec.go:301-303 @ v1.32.0`). An over-excluded
+/// spec returns its resolved prefix, as for a schedule that ends there
 /// (chasm/lib/scheduler/generator.go:98-114 @ v1.32.0).
 pub fn compute_next_times(
     spec: &ScheduleSpec,
@@ -863,15 +889,26 @@ pub fn compute_next_times(
     count: usize,
     schedule_id: &ScheduleId,
 ) -> Vec<OffsetDateTime> {
-    let end = if spec.exclude_calendars.is_empty() {
-        deadline_after(now, NEXT_TIME_HORIZON)
-    } else {
-        search::CALENDAR_END
-    };
+    next_times(spec, now, count, schedule_id).times
+}
+
+fn next_times(
+    spec: &ScheduleSpec,
+    now: OffsetDateTime,
+    count: usize,
+    schedule_id: &ScheduleId,
+) -> search::Matches {
     let Some(start) = now.checked_add(Duration::nanoseconds(1)) else {
-        return Vec::new();
+        return search::Matches::default();
     };
-    search(spec, start, end, schedule_id, count, Limits::current()).times
+    search(
+        spec,
+        start,
+        search::CALENDAR_END,
+        schedule_id,
+        count,
+        Limits::current(),
+    )
 }
 
 /// Compute the first-WFT delay for a client-authored cron start.
@@ -1993,6 +2030,7 @@ fn decode_page_token(token: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    mod rare_calendars;
     mod search_limit;
 
     use super::*;
@@ -2197,6 +2235,23 @@ mod tests {
             .expect("custom query");
         assert_eq!(custom_matches[0].schedule_id.0, "different-system-id");
         assert!(next_page_token.is_none());
+    }
+
+    // v1.32.0's default scheduler raises every set window under 10 s, zero
+    // and negative ones included, and gives only an unset one the default
+    // (service/worker/scheduler/workflow.go:1333-1342 @ v1.32.0).
+    #[test]
+    fn a_set_catchup_window_under_ten_seconds_rises_to_ten_seconds() {
+        for (requested, expected) in [
+            (None, Duration::days(365)),
+            (Some(Duration::ZERO), Duration::seconds(10)),
+            (Some(Duration::seconds(-1)), Duration::seconds(10)),
+            (Some(Duration::seconds(5)), Duration::seconds(10)),
+            (Some(Duration::seconds(10)), Duration::seconds(10)),
+            (Some(Duration::hours(1)), Duration::hours(1)),
+        ] {
+            assert_eq!(resolve_catchup_window(requested), expected, "{requested:?}");
+        }
     }
 
     #[test]
@@ -2900,45 +2955,6 @@ mod tests {
             store.remove_expired(at(Month::May, 8, 10)),
             vec![(namespace_id, schedule_id)]
         );
-    }
-
-    #[test]
-    fn a_calendar_without_a_year_bound_is_not_proven_exhausted() {
-        let calendar = |year: Vec<Range>| ScheduleSpec {
-            structured_calendars: vec![StructuredCalendarSpec {
-                second: Vec::new(),
-                minute: Vec::new(),
-                hour: Vec::new(),
-                day_of_month: vec![Range {
-                    start: 29,
-                    end: 29,
-                    step: 1,
-                }],
-                month: vec![Range {
-                    start: 2,
-                    end: 2,
-                    step: 1,
-                }],
-                year,
-                day_of_week: Vec::new(),
-                comment: String::new(),
-            }],
-            ..Default::default()
-        };
-        let horizon_end = time::Date::from_calendar_date(2029, Month::March, 1)
-            .expect("date")
-            .midnight()
-            .assume_utc();
-        assert!(!spec_ends_by(&calendar(Vec::new()), horizon_end));
-        let bounded = |year: i32| {
-            calendar(vec![Range {
-                start: year,
-                end: year,
-                step: 1,
-            }])
-        };
-        assert!(spec_ends_by(&bounded(2028), horizon_end));
-        assert!(!spec_ends_by(&bounded(2029), horizon_end));
     }
 
     #[tokio::test]
@@ -3765,8 +3781,8 @@ mod tests {
             let requested = window_ms.map(Duration::milliseconds);
             let resolved = resolve_catchup_window(requested);
             let expected = match requested {
-                Some(window) if window > Duration::ZERO => window.max(Duration::seconds(10)),
-                _ => Duration::days(365),
+                Some(window) => window.max(Duration::seconds(10)),
+                None => Duration::days(365),
             };
             prop_assert_eq!(resolved, expected);
 

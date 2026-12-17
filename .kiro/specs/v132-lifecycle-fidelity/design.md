@@ -53,18 +53,39 @@ Codex slice.
   (`service/worker/scheduler/workflow.go:923-938 @ v1.32.0`). Temporal's CHASM
   notes name the status and workflow ID
   (`chasm/lib/scheduler/scheduler.go:667-676 @ v1.32.0`).
-  - Tokeira uses the CHASM catchup rule so unset and nonpositive windows
-    both select the default of 365 days. The workflow-backed scheduler clamps
-    nonpositive windows to 10 seconds
-    (`chasm/lib/scheduler/config.go:88-89`, `chasm/lib/scheduler/spec_processor.go:242-249`
-    and `service/worker/scheduler/workflow.go:201-202,1333-1342 @ v1.32.0`).
-  - Temporal's CHASM scheduler reports approximate execution size and exposes
-    the next action time and running and buffered counts to query validation
-    (`chasm/lib/scheduler/scheduler.go:745,1001-1026` and
-    `service/frontend/workflow_handler.go:5158-5177 @ v1.32.0`). The workflow
-    scheduler leaves size unset and has no mapper for those fields. Tokeira
-    measures the stored schedule and exposes all three fields because the same
-    record supplies them for every schedule.
+  Where the two schedulers differ, Tokeira gives the default scheduler's
+  answer, except for two additions that change no answer the default
+  scheduler gives successfully:
+  - *Catchup window: the default scheduler's answer.* The two schedulers
+    answer the same request differently. The workflow-backed scheduler keeps
+    365 days for an unset window and raises any set window under 10 seconds,
+    zero and negative included, to 10 seconds; the CHASM scheduler gives a
+    zero or negative window 365 days
+    (`service/worker/scheduler/workflow.go:201-202, 1333-1342` and
+    `chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`). A client of a
+    stock server that sends a zero window gets 10 seconds back and has its
+    actions measured against 10 seconds, so Tokeira does the same. The two
+    CHASM leaves that expect 365 days,
+    `TestScheduleCHASM/TestDescribeCatchupWindowAfterCreateAndUpdate/zero`
+    and `…/negative` (`tests/schedule_test.go:404-427, 454-503 @ v1.32.0`),
+    are Registry_Skips with the reason "v1.32.0's default scheduler raises
+    the window to 10 s".
+  - *State size and three query fields: kept (owner decision, 13 December
+    2026).* Temporal's CHASM scheduler reports approximate execution size and
+    exposes the next action time and running and buffered counts to query
+    validation (`chasm/lib/scheduler/scheduler.go:745,1001-1026` and
+    `service/frontend/workflow_handler.go:5150-5180 @ v1.32.0`). The
+    workflow-backed scheduler reports a size of zero and refuses
+    `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount` and
+    `ScheduleBufferedStartsCount` as unknown names. Tokeira measures the
+    stored schedule and accepts all three names. The fields add information
+    without changing any answer the default scheduler gives successfully: a
+    describe still returns every field it returns, and a query the default
+    scheduler accepts returns the same schedules. No client of the default
+    scheduler relies on a zero size or on those names being refused; a client
+    that never sends them sees no difference. The catchup window is not like
+    this, because there a request the default scheduler accepts would get a
+    different answer.
 - **Stable diagnostic spacing.** Temporal renders malformed schedule durations
   and undecodable search attributes with Go protobuf text
   (`service/frontend/workflow_handler.go:6908-6930` and
@@ -581,13 +602,21 @@ whatever the mode, as Requirement 14 asks.
   only the pause, never the note (`tests/schedule_test.go:314-402 @ v1.32.0`), so
   Tokeira writes the workflow-backed scheduler's note, as for the memo rejection.
 - *Catchup window.* `resolve_catchup_window` in `crates/tokeira-runtime/src/schedule.rs`
-  resolves the requested window when create or update translates the policies, and
-  describe reports the stored value. The rule is the CHASM scheduler's
-  (`chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`), which its describe leaf
-  pins (`tests/schedule_test.go:454-503`). The workflow-backed scheduler raises a zero
-  or negative window to 10 s rather than defaulting it
-  (`service/worker/scheduler/workflow.go:413, 1333-1342 @ v1.32.0`); the two agree for
-  every unset or positive window.
+  resolves the requested window when create or update translates the policies
+  (`schedule_policies_to_domain` in `crates/tokeira-edge/src/translate/schedule.rs`),
+  the tick measures spec actions against the stored value, and describe reports it.
+  A patch leaves the policies alone. The rule is the default, workflow-backed
+  scheduler's: `None` gives 365 days and `Some(w)` gives `max(w, 10 s)`, so a zero or
+  negative window becomes 10 s (`getCatchupWindow`,
+  `service/worker/scheduler/workflow.go:1333-1342 @ v1.32.0`, unchanged from
+  `workflow.go:1280-1289 @ v1.31.0`). That scheduler writes the resolved window back
+  into the policies it keeps so describe shows it (`ensureFields`, `workflow.go:411-413`,
+  called on start and update at `:260, 1009`); `processPatch` does not call it
+  (`:465-518`). Resolving at create and update is the same point. The CHASM scheduler
+  answers a zero or negative window with 365 days
+  (`chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`); see Architecture
+  departures for why Tokeira does not follow it. A schedule stored before this rule
+  holds an already-resolved window, which resolves to itself.
 - *State size.* `schedule_state_size_bytes` in `crates/tokeira-edge/src/translate/schedule.rs`
   is the protobuf-encoded size of the stored schedule record: the schedule, its info
   without the future action times describe computes from the clock, memo, search
@@ -611,13 +640,17 @@ whatever the mode, as Requirement 14 asks.
   actions, or its spec has no time still to come. The removal is the map removal delete
   makes, guarded by the conflict token the schedule was judged at, so a request that
   changes the schedule meanwhile keeps it. The expiration is derived from the stored
-  create time, update time and recent actions, and is never stored itself. The next-time
-  search without exclusions covers the 366 days that describe previews.
-  Finding none proves the spec exhausted only when its end time or its
-  calendars' year bounds rule out
-  every later time, so a spec without a year bound, such as 29 February, is kept.
-  The answer is remembered per conflict token until the time found arrives, so an idle
-  calendar schedule is searched once rather than every tick.
+  create time, update time and recent actions, and is never stored itself. Whether the
+  spec has a time still to come is the next-time search describe uses, run to the
+  spec's end or the end of 2100 (see Searching to the last calendar year). Finding
+  none proves the spec exhausted, as v1.32.0's `compiledCalendar.next` returns no
+  time past `maxCalendarYear` and its idle check then counts from the last event
+  (`service/worker/scheduler/calendar.go:30-35, 115-161`, `workflow.go:1679-1691
+  @ v1.32.0`). For example, a calendar for 30 February is removed 7 days after its
+  last event, and one for 29 February on a Monday is kept for its 2044 time. Both
+  answers are remembered per conflict token: a time found holds until it arrives
+  (`next_time_holds`), and no time at all holds on the entry, so an idle calendar
+  schedule is searched once rather than every tick.
 - *Update time.* `ScheduleInfo::update_time` in `crates/tokeira-runtime/src/schedule.rs`
   is `None` until an update applies, and only `UpdateSchedule` sets it. Neither action
   path, `trigger_schedule_action` nor the edge's `trigger_scheduled_workflow`, writes
@@ -641,8 +674,8 @@ later candidate can fire first (`service/worker/scheduler/spec.go:333-375,403-40
 @ v1.32.0`). The search can stop without building a whole day of matches.
 Only a spec with exclusions needs to look
 beyond a requested range for a hard stop. For such a spec the next-time
-search continues across the 366-day preview horizon up to the spec end or
-the last calendar year, 2100. A time outside the request ends the list only
+search continues past the range up to the spec end or the last calendar
+year, 2100. A time outside the request ends the list only
 after it survives exclusion. The spec end is checked before exclusion. Thus
 a one-hour query can fail even with a limit of two weeks of one-second
 candidates (`service/worker/scheduler/calendar.go:35`,
@@ -700,6 +733,60 @@ changes, the store discards both the saved wakeup and the record of warnings.
 The next automatic search skips actions before the update time, including
 any earlier pending wakeup
 (`service/worker/scheduler/workflow.go:711-719,1027 @ v1.32.0`).
+
+#### Searching to the last calendar year
+
+Every search for a schedule's next times runs to the spec's end or to
+2100-12-31 23:59:59 UTC, with or without exclusions: describe and list
+(`ScheduleEntry::future_action_times`, ten times), a list or count query on
+`ScheduleNextActionTime` (one time) and the idle check
+(`ScheduleStore::may_fire_after`, one time). v1.32.0's default scheduler
+searches the same way: a calendar's next time stops past `maxCalendarYear`,
+any next time stops past that year, and describe asks for times until it has
+ten or there are none (`service/worker/scheduler/calendar.go:30-35, 115-161`,
+`spec.go:295-303` and `workflow.go:1107-1150 @ v1.32.0`). For example, a
+calendar for noon UTC on 29 February when it is a Monday describes
+2044-02-29 12:00 and 2072-02-29 12:00, and one for 30 February has no next
+time, so idle retention removes it. The tick's own search for the due actions
+of a spec without exclusions still ends at the tick's `now`.
+
+*Cost of a search.* `live_calendars` in
+`crates/tokeira-runtime/src/schedule/search.rs` leaves out a calendar whose
+second, minute, hour, day of month, month or day of week matches no value in
+its range: it can never match, and walking it would take a step for every
+second, minute or hour to 2100. The walk (`next_nominal` and `calendar_wait`)
+then takes at most one step for each local month that a calendar's year or
+month rules out, as v1.32.0 skips a year or month at a time
+(`calendar.go:159-181 @ v1.32.0`), one for each local day that its day of
+month or day of week rules out, and one for each hour and minute of a
+matching day before the time it matches. A step that would cross a change of
+UTC offset lands on the change's first second instead, found by bisection in
+about 22 offset look-ups, so neither occurrence of a repeated hour is
+skipped; a step spans at most one local month, which holds at most one such
+change. From 2026 to the end of 2100 a search that finds nothing therefore
+takes at most about 900 month steps, 27,000 day steps and, in a zone with
+daylight saving, 150 offset changes. Each time found or excluded adds at most
+84 hour and minute steps, and Requirement 27's limit bounds the excluded
+candidates. In a debug build a search for 30 February to 2100 takes about
+1 ms in UTC and 9 ms in America/New_York.
+
+*Answers held.* A search that hits no hard limit and finds no time after
+`now` is remembered on the entry (`SearchState::never_after`) with the
+schedule's conflict token and `now`; copies of the entry share it, as they
+share the record of warnings. A later read at the same token and a later
+instant returns no times without searching. Every change to a schedule moves
+its token, so an answer found from a copy read before an update never speaks
+for the schedule after it, and create detaches a new schedule from any entry
+it was copied from. A time the idle check finds holds until it arrives
+(`next_time_holds`). Both live only in memory, and losing them on restart
+costs one search. So a spec that can never fire costs one search to 2100 per
+change to the schedule, not one per describe, list or tick.
+
+*No waiting on a search.* No search runs under a map lock. Describe and the
+idle check search a copy of the entry. A list or count whose query reads
+`ScheduleNextActionTime` copies the namespace's entries out of the map before
+it searches, so the tick's updates to schedules in the same map shard never
+wait on it; any other query reads only stored fields and filters in place.
 
 ### Phase D — reset
 
@@ -831,7 +918,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | `MultiOperationError` (runtime) | `+ StartDeduped` | `StartOutcome` `StartDeduped` (`startworkflow/api.go:887-900`) |
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
-| Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe | `spec_processor.go:242-249`, `scheduler.go:745` |
+| Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe; the never-fires answer held in memory per conflict token, not stored | `service/worker/scheduler/workflow.go:411-413, 1333-1342`, `chasm/lib/scheduler/scheduler.go:745` |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
 | Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclude_signal: bool`, `+ reapply_exclude_update: bool` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
@@ -1019,8 +1106,9 @@ predicate.
 
 ### Property 18: Schedule describe resolution
 
-*For any* schedule, the described catchup window is `resolve(w)` (365 days for unset or
-non-positive, else `max(w, 10 s)`), `state_size_bytes` is positive and deterministic,
+*For any* schedule, the described catchup window is `resolve(w)` (365 days for unset,
+else `max(w, 10 s)`, so zero and negative windows give 10 s), `state_size_bytes` is
+positive and deterministic,
 and a closed scheduled run pauses the schedule iff `pause_on_failure` and the status is
 `FAILED` or `TIMED_OUT`.
 
@@ -1153,8 +1241,12 @@ threshold without hitting the hard limit produces one warning. The first
 run reaching the hard limit ends the walk with one hard stop, preserving
 all earlier accepted times and warnings.
 Duplicate inclusions, duplicate exclusions and gaps leave the outcome unchanged.
+*For any* calendars and time zone, the walk that skips the months, days,
+hours and minutes a calendar rules out and lands on each change of UTC offset
+finds exactly the times a check of every candidate in the window finds,
+including both occurrences of a repeated hour.
 
-**Validates: Requirements 27.1, 27.2, 27.3, 27.5, 27.6**
+**Validates: Requirements 27.1, 27.2, 27.3, 27.5, 27.6, 27.8**
 
 ### Property 30: Continue-as-new timeout selection
 

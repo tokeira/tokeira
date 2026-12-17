@@ -92,10 +92,15 @@ not the kernel), the design says so explicitly.
 - **Manual_Action**: a schedule action produced by a backfill or an immediate trigger,
   as opposed to a spec-driven action (`service/worker/scheduler/workflow.go:750-753,
   727 @ v1.32.0`).
-- **Catchup_Window**: the resolved value Temporal describes: default 365 days when
-  unset or non-positive, at least 10 seconds otherwise
-  (`chasm/lib/scheduler/spec_processor.go:243-249`, `config.go:87-95 @ v1.32.0`;
-  V1 `workflow.go:1333-1342`).
+- **Catchup_Window**: the resolved value Temporal's default, workflow-backed
+  scheduler stores and describes: 365 days when unset, and otherwise the window set
+  but at least 10 seconds, so a zero or negative window becomes 10 seconds
+  (`getCatchupWindow`, `service/worker/scheduler/workflow.go:201-202, 1333-1342`;
+  resolved on start and update by `ensureFields`, `:260, 411-413, 1009 @ v1.32.0`).
+  The CHASM scheduler gives a zero or negative window 365 days instead
+  (`chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`); it is not the default
+  (`history.enableCHASMSchedulerCreation` is off,
+  `common/dynamicconfig/constants.go:3159-3164 @ v1.32.0`).
 - **Override_Bridge**: the conformance dynamic-config bridge
   (`crates/tokeira-conformance`, `.kiro/specs/conformance-config-override/`); a key is
   `Wired` when the bridge delivers it to a typed consult site.
@@ -247,7 +252,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `WorkflowExecutionStartedEventAttributes.memo` / `.search_attributes`, and the same fields on the continue-as-new and child-start events | absent when every value is nil (`historybuilder/event_factory.go:73-74, 498-499, 872-873`; `common/payload/payload.go:97-131`) | omit |
 | `DescribeWorkflowExecutionResponse.workflow_execution_info.memo` / `.search_attributes` | always present, possibly empty (`describeworkflow/api.go:254-259`) | keep present; drop nil entries |
 | `ScheduleListEntry.info.recent_actions`, `.future_action_times` | last 5 / first 5 (`scheduler/workflow.go:207-209, 1218`) | cap |
-| `DescribeScheduleResponse.schedule.policies.catchup_window` | resolved Catchup_Window (`scheduler.go:718-720`) | resolve |
+| `DescribeScheduleResponse.schedule.policies.catchup_window` | resolved Catchup_Window (`service/worker/scheduler/workflow.go:411-413, 1333-1342`) | resolve |
 | `DescribeScheduleResponse.info.state_size_bytes` | positive approximate size (`scheduler.go:745`) | populate |
 | `DescribeWorkflowExecutionResponse.workflow_execution_info.search_attributes["TemporalPauseInfo"]` | `Workflow:<id>` and `Reason:<reason>` while the workflow is paused, `property:activityType=<type>` per paused activity (`mutable_state_impl.go:6955-6979`; built the same way at `:6431-6455 @ v1.31.0`) | no D6 change (Requirement 11): the workflow entries need a paused workflow, which production never has, and the paused path is fixed outside this campaign |
 
@@ -831,8 +836,15 @@ state size described as `1.32.0` describes them.
    Tokeira writes the workflow-backed scheduler's note. For example, run `wf-1` failing
    with the message `boom` pauses the schedule with the note
    `"paused due to workflow failure: wf-1: boom"`.
-3. WHEN a schedule is described, THE `policies.catchup_window` SHALL be the resolved
-   Catchup_Window (`spec_processor.go:243-249`; `tests/schedule_test.go:454-503`).
+3. WHEN a schedule is created or updated, THE scheduler SHALL store the resolved
+   Catchup_Window, measure spec actions against it, and describe it; a patch SHALL
+   leave it unchanged. An unset window SHALL resolve to 365 days and any set window
+   under 10 seconds, zero and negative included, to 10 seconds
+   (`service/worker/scheduler/workflow.go:260, 411-413, 465-518, 1009, 1333-1342
+   @ v1.32.0`). For example, windows of 0, −1 s and 5 s each describe as 10 s, and
+   1 hour as 1 hour. The CHASM leaves that expect 365 days for zero and negative
+   windows (`tests/schedule_test.go:404-427, 454-503 @ v1.32.0`) are Registry_Skips:
+   v1.32.0's default scheduler raises the window to 10 s.
 4. WHEN a schedule is described, THE `info.state_size_bytes` SHALL be a positive
    deterministic approximation of the stored state (`scheduler.go:745`;
    `tests/schedule_test.go:2861-2903`).
@@ -860,7 +872,8 @@ state size described as `1.32.0` describes them.
    removed: describe answers `NOT_FOUND` `schedule not found`, list and count leave it
    out, and its ID is free for a new schedule. A schedule is idle unless it is paused,
    or it may still take a scheduled action (it is not out of remaining actions) and its
-   spec has a time still to come. Its last event is the latest of its newest recent
+   spec has a time still to come before the end of 2100 (Requirement 27.7). Its last
+   event is the latest of its newest recent
    action's actual time, its create time and its update time; an update moves it, a
    trigger or a backfill moves it through the action it takes, and a pause or unpause
    on its own does not. A buffered action or a running workflow does not keep it, and
@@ -1434,6 +1447,29 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    third hits the limit produce two warnings and one exceeded count
    (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
    and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
+7. WHEN describe, list, a list or count query on `ScheduleNextActionTime`, or the
+   idle check (Requirement 15.8) asks for a schedule's next times, THE search SHALL
+   run to the spec's end or the last second of 2100, whether or not the spec has
+   exclusions. A calendar that fires less than once a year SHALL show its times, and
+   a spec with no time before then SHALL have no next time, so the schedule is idle
+   and is removed 7 days after its last event
+   (`maxCalendarYear`, `service/worker/scheduler/calendar.go:30-35, 115-161`;
+   `spec.go:295-303`; `workflow.go:1107-1150, 1679-1705 @ v1.32.0`; the same at
+   `calendar.go:30-35, 159 @ v1.31.0`). For example, a calendar for noon UTC on
+   29 February when it is a Monday describes 2044-02-29 and 2072-02-29, and a
+   calendar for 30 February created at 09:00 on 17 December 2026 is removed at
+   09:00 on 24 December.
+8. WHEN a search for a schedule's next times that hits no hard limit finds none
+   after an instant, THE scheduler SHALL remember that answer for the schedule's
+   conflict token and SHALL NOT search again for that token at any later instant,
+   so a spec that can never fire costs one search per change to the schedule, not
+   one per describe, list or tick. THE search SHALL leave out any calendar with a
+   field that matches no value in its range, and SHALL take at most one step for
+   each local month that a calendar's year or month rules out, one for each local
+   day that its day of month or day of week rules out, and one for each hour and
+   each minute of a matching day before the time it matches. For example, a search
+   for 30 February from 2026 to 2100 steps over each month but February whole and
+   each day of February once.
 
 ### Requirement 28: Timeouts when a workflow continues as new
 

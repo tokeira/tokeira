@@ -271,6 +271,10 @@ gone gives `NotFound` with
 A Tokeira run is keyed by its run key, so the edge writes the workflow and
 run IDs into the task token it issues and reads them back for this answer.
 A token issued before carries neither ID and gives the words before them.
+A query held for a task is keyed by the task its token names, not by the
+token's bytes. A forwarded start binds the query on the owner while the
+polling node encodes the bytes the worker returns, and a node of the
+earlier release writes no IDs, so either encoding answers the query.
 A closed run, or a task that no longer matches, gives
 `Workflow task not found.`. The pause, version and page checks follow
 (`service/history/api/respondworkflowtaskcompleted/api.go:201-291 @ v1.32.0`).
@@ -297,14 +301,16 @@ invalid attributes gives `UNHANDLED_COMMAND`, as v1.32.0 checks buffered
 events first
 (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:801-803,856-858,952-954,1047-1049 @ v1.32.0`).
 
-**Decision on a child start without attributes.** v1.32.0 writes the parent
-namespace into the missing attributes before validating them, so the call
-fails with an internal error and the task stays
-(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1161-1169 @ v1.32.0`).
-Tokeira fails the task with `BAD_START_CHILD_EXECUTION_ATTRIBUTES` and
-`StartChildWorkflowExecutionCommandAttributes is not set on
-StartChildWorkflowExecutionCommand.`, as for every other type. An internal
-error would leave the worker retrying the same reply.
+**Decision on a child start without attributes.** v1.32.0 sets the parent
+namespace on the missing attributes before validating them, which
+dereferences nil
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1168-1169 @ v1.32.0`).
+The panic is recovered as an `Internal` error
+(`common/rpc/interceptor/service_error_interceptor.go:71 @ v1.32.0`), so that
+answer is an artefact of the panic, not a rule. Tokeira gives the cause and
+text it gives every other declared type: `BAD_START_CHILD_EXECUTION_ATTRIBUTES`
+and `StartChildWorkflowExecutionCommandAttributes is not set on
+StartChildWorkflowExecutionCommand.`.
 
 **Decision to refuse a completion's own NUL text after the command order.**
 v1.32.0 stores a completion's binary checksum, build ID, deployment version,
@@ -317,24 +323,41 @@ order. The edge finds both answers on receipt and passes the first to the
 kernel as data. The kernel raises it after the task match and the pause
 check, so a stale retry carrying `binary_checksum="a\u0000"` gives
 `Workflow task not found.`, and nothing is committed. A heartbeat reply past
-its limit with such a value is refused too, rather than timed out: v1.32.0
-would store its sticky queue with the timeout
-(`service/history/api/respondworkflowtaskcompleted/api.go:304-365 @ v1.32.0`),
-and the task still times out on its own. A reply to a query-only task
-stores nothing, so it carries no such refusal.
+its limit records no completed event. v1.32.0 times the task out, stores only
+the request's sticky queue, and answers `NotFound` with
+`workflow task heartbeat timeout`
+(`service/history/api/respondworkflowtaskcompleted/api.go:304-365,768-774 @ v1.32.0`).
+Tokeira binds the worker's identity to that queue. So on that path it refuses
+only a NUL in the sticky queue or in the identity, and only when the timeout
+would record them. A NUL checksum, build ID or deployment version is not
+stored there, so the timeout answers. A reply to a query-only task stores
+nothing, so it carries no such refusal.
 
 A target namespace lookup is a read before the commit. The edge looks up
-each target in command order and stops at the first miss, which replaces
-that command. A deleted namespace is still a namespace: v1.32.0's registry
-keeps deleted entries and records the command, and its transfer task then
-finds the target gone
-(`common/namespace/nsregistry/registry.go:558-570 @ v1.32.0`,
-`service/history/transfer_queue_active_task_executor.go:2000-2031 @ v1.32.0`).
-Tokeira likewise records it. Authorization, the scoped worker check and
-the legacy namespace check cover every target before any history check, so
-they answer even beside an invalid command order or a stale task. The kernel refuses when it reaches it, so an earlier
-command's failure decides first and nothing is committed otherwise
+each target in command order and stops at the first miss. The miss takes
+that command's place, and the kernel refuses it only when it reaches that
+place. So an earlier command's failure answers first, and otherwise nothing
+is committed
 (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185,985-990,1161-1167,1274-1279 @ v1.32.0`).
+A deleted namespace is still a namespace. v1.32.0's registry keeps deleted
+entries, so history records the command
+(`common/namespace/nsregistry/registry.go:558-570 @ v1.32.0`). Its transfer
+task then proceeds as for any namespace; only a namespace the registry no
+longer holds gives `NAMESPACE_NOT_FOUND`
+(`service/history/transfer_queue_active_task_executor.go:692-709,2001-2032 @ v1.32.0`).
+Tokeira likewise records the command. Authorization, the scoped worker
+check and the legacy namespace check cover every target before any history
+check, so they answer even beside an invalid command order or a stale task.
+
+A request to cancel or signal another run checks its run ID after the
+workflow ID and before the signal name, with google/uuid's rule: 36
+characters with hyphens, the same in braces or after a `urn:uuid:` prefix
+in any case, or 32 hex digits. Any other value fails the task with that
+command's cause, for example `BAD_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_ATTRIBUTES`
+with `Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand.
+WorkflowId=target RunId=abc Namespace=`
+(`service/history/api/command_attr_validator.go:285-293,334-345 @ v1.32.0`,
+google/uuid v1.6.0 `Validate`).
 History returns that error before it answers queries, so the edge holds
 query answers until the transition shows whether the task was handled
 (`service/history/api/respondworkflowtaskcompleted/api.go:442-451,768 @ v1.32.0`).

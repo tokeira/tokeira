@@ -3597,7 +3597,7 @@ fn receipt_refusal(request: &workflowservice::RespondWorkflowTaskCompletedReques
     let translated = respond_completed_request_to_edge(request.clone())
         .expect("a refusal on receipt is carried, not returned");
     match translated.commands.as_slice() {
-        [WorkflowCommand::RefusedOnReceipt { message }] => message.clone(),
+        [WorkflowCommand::RefusedOnReceipt { message, .. }] => message.clone(),
         other => panic!("expected only a refusal on receipt, got {other:?}"),
     }
 }

@@ -6745,6 +6745,7 @@ fn a_refusal_on_receipt_follows_the_task_match_and_the_pause_check() {
     let refused = || {
         vec![WorkflowCommand::RefusedOnReceipt {
             message: "invalid command sequence".into(),
+            on_timeout: None,
         }]
     };
     let state = make_open_state_with_started_wft();
@@ -6790,24 +6791,86 @@ fn a_refusal_on_receipt_follows_the_task_match_and_the_pause_check() {
         ),
         Err(Reject::ForcedWorkflowTaskWhilePaused)
     );
+}
 
-    // An expired heartbeat would record the worker's sticky queue, so the
-    // refusal answers first.
-    let mut heartbeat = completion_with(&state, refused());
-    heartbeat.force_new_workflow_task = true;
-    heartbeat.heartbeat.wire_empty = true;
-    heartbeat.heartbeat.timeout = Duration::ZERO;
-    heartbeat.now = now() + Duration::days(1);
+// An expired heartbeat records no completed event: it times the task out and
+// stores only the request's sticky queue, with the identity Tokeira binds to
+// it. So only a refusal of that text answers, and only when the timeout takes
+// the affinity (service/history/api/respondworkflowtaskcompleted/api.go:304-365,768-774 @ v1.32.0).
+#[test]
+fn an_expired_heartbeat_refuses_only_the_text_its_timeout_stores() {
+    let state = make_open_state_with_started_wft();
     let mut original = state.clone();
     if let Some(task) = original.pending_workflow_task.as_mut() {
         task.original_scheduled_at = Some(now());
     }
+    let heartbeat = |on_timeout: Option<&str>, sticky: bool| {
+        let mut request = completion_with(
+            &original,
+            vec![WorkflowCommand::RefusedOnReceipt {
+                message: "BinaryChecksum must not contain the NUL character (U+0000).".into(),
+                on_timeout: on_timeout.map(str::to_owned),
+            }],
+        );
+        request.force_new_workflow_task = true;
+        request.heartbeat.wire_empty = true;
+        request.heartbeat.timeout = Duration::ZERO;
+        request.now = now() + Duration::days(1);
+        if sticky {
+            request.sticky = Some(tokeira_kernel::StickySpec {
+                legacy_deployment: false,
+                queue: TaskQueueName("sticky\0".into()),
+                schedule_to_start_timeout: Duration::seconds(5),
+            });
+        }
+        kernel().apply(
+            LoadedRun::Existing(original.clone()),
+            Command::WorkflowTaskCompleted(request),
+        )
+    };
+
+    // A NUL checksum is never stored on this path, so the task times out.
+    for (on_timeout, sticky) in [(None, false), (Some("TaskQueue"), false)] {
+        let transition = heartbeat(on_timeout, sticky).expect("the heartbeat times out");
+        assert!(transition.workflow_task_heartbeat_timed_out);
+        assert!(
+            transition
+                .history_events
+                .iter()
+                .any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskTimedOut { .. }))
+        );
+    }
+    // The sticky queue would be stored, so its refusal answers instead.
+    assert_eq!(
+        heartbeat(
+            Some("TaskQueue must not contain the NUL character (U+0000)."),
+            true
+        ),
+        Err(Reject::RefusedOnReceipt(
+            "TaskQueue must not contain the NUL character (U+0000).".into()
+        ))
+    );
+
+    // Within the window the completed event would store the checksum.
+    let mut live = completion_with(
+        &original,
+        vec![WorkflowCommand::RefusedOnReceipt {
+            message: "BinaryChecksum must not contain the NUL character (U+0000).".into(),
+            on_timeout: None,
+        }],
+    );
+    live.force_new_workflow_task = true;
+    live.heartbeat.wire_empty = true;
+    live.heartbeat.timeout = Duration::days(2);
+    live.now = now() + Duration::days(1);
     assert_eq!(
         kernel().apply(
-            LoadedRun::Existing(original),
-            Command::WorkflowTaskCompleted(heartbeat)
+            LoadedRun::Existing(original.clone()),
+            Command::WorkflowTaskCompleted(live)
         ),
-        Err(Reject::RefusedOnReceipt("invalid command sequence".into()))
+        Err(Reject::RefusedOnReceipt(
+            "BinaryChecksum must not contain the NUL character (U+0000).".into()
+        ))
     );
 }
 

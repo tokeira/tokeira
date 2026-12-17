@@ -1372,8 +1372,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             })?;
         // Routing can load the run. Identity and versioning errors must win
         // first, even on a page (service/frontend/workflow_handler.go:1218-1244
-        // @ v1.32.0). Count local refusals in the observed call below and
-        // leave forwarded replies to the owner of the queries and updates.
+        // @ v1.32.0). Count local refusals in the observed call below. The
+        // owner of the queries and updates counts each forwarded reply it
+        // answers; a forward that gets no answer is counted here.
         let versioned_options = translate::completion_deployment_options(req);
         if versioned_options.is_ok()
             && let Some(mut client) = self
@@ -1392,7 +1393,23 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .respond_workflow_task_completed(Self::forwarded_workflow_reply(request))
                 .await
                 .map(Self::forwarded_workflow_reply_response)
-                .map_err(Self::forwarded_workflow_reply_error);
+                .map_err(|status| {
+                    // The owner counts every call it answers. A status the
+                    // client built from a transport error carries that error
+                    // as its source and means no answer arrived, so this node
+                    // counts the call. If the owner did handle it and only its
+                    // answer was lost, both count it: the two cannot be told
+                    // apart here, and a call nobody counts would hide the
+                    // failure from operators.
+                    if std::error::Error::source(&status).is_some() {
+                        crate::workflow_service::record_unobserved_edge_error(
+                            METHOD,
+                            started,
+                            crate::workflow_service::status_error_code(status.code()),
+                        );
+                    }
+                    Self::forwarded_workflow_reply_error(status)
+                });
         }
         let request = request.into_inner();
         debug!(

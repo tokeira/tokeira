@@ -850,7 +850,11 @@ in development and in production, including the error that tells me how to fix i
     own attributes fails the task with that type's cause and
     `<Type>CommandAttributes is not set on <Type>Command.`. A target
     namespace is looked up when the task reaches that command, and a
-    deleted namespace is recorded as v1.32.0 records it. If an earlier command
+    deleted namespace is recorded as v1.32.0 records it. A target run ID
+    that google/uuid does not accept fails the task with that command's
+    cause and `Invalid RunId set on <Type>Command.`. A heartbeat reply past
+    its limit is timed out unless the sticky queue or identity it would
+    store contains NUL. If an earlier command
     fails, the task fails with that command's cause. Otherwise a target
     that does not exist, including a name containing NUL, gives
     `NamespaceNotFound` on the RPC and leaves the task and history

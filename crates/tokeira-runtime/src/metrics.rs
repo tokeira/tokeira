@@ -108,7 +108,8 @@ pub const WORKFLOW_TASK_STARTED_TOTAL: &str = "tokeira_runtime_workflow_task_sta
 /// version or page check, an invalid command, a heartbeat timeout; a failed or
 /// timed-out task may be recorded in its place); `failure` when storage failed
 /// or the commit lost a conflict. Refusals the edge makes before the runtime
-/// sees the call are counted by the edge's request metrics instead.
+/// sees the call, and a forwarded call that got no answer from its owner, are
+/// counted by the edge's request metrics instead.
 pub const WORKFLOW_TASK_COMPLETED_TOTAL: &str = "tokeira_runtime_workflow_task_completed_total";
 pub const WORKFLOW_TASK_TIMED_OUT_TOTAL: &str = "tokeira_runtime_workflow_task_timed_out_total";
 /// Workflow-task starts whose recorded Advice suggested continue-as-new, one

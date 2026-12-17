@@ -1206,6 +1206,7 @@ mod tests {
         );
         let queue_service = crate::grpc::workflow_service::WorkflowServiceGrpc::new(queue_service);
         let completion = owner_completion(token, query_id, started.token.started_event_id - 1);
+        let unanswered = completion.clone();
         let error = queue_service
             .respond_workflow_task_completed(Request::new(completion.clone()))
             .await
@@ -1375,15 +1376,42 @@ mod tests {
             runtime.buffered_queries().has_buffered(large_key),
             "a dropped start reply must not consume the query"
         );
+        stop.cancel();
+        server.await.unwrap();
+        accept.await.unwrap();
+        // With the owner gone no node answers the forward, so the forwarding
+        // node counts it once.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let guard = metrics::set_default_local_recorder(&recorder);
+        let lost = queue_service
+            .respond_workflow_task_completed(authorized_reply(unanswered))
+            .await
+            .unwrap_err();
+        drop(guard);
+        assert!(std::error::Error::source(&lost).is_some(), "{lost:?}");
+        for name in [
+            crate::metrics::GRPC_REQUEST_TOTAL,
+            crate::metrics::GRPC_ERROR_TOTAL,
+        ] {
+            let counted: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == name)
+                .map(|(.., value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(count) => count,
+                    other => panic!("{name} is not a counter: {other:?}"),
+                })
+                .sum();
+            assert_eq!(counted, 1, "{name}");
+        }
         queue_runtime.shutdown_handle().begin_shutdown();
         queue_runtime
             .shutdown_handle()
             .wait(std::time::Instant::now() + Duration::from_secs(10))
             .await
             .unwrap();
-        stop.cancel();
-        server.await.unwrap();
-        accept.await.unwrap();
         runtime.shutdown_handle().begin_shutdown();
         runtime
             .shutdown_handle()

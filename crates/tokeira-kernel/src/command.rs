@@ -2762,7 +2762,16 @@ pub enum WorkflowCommand {
     /// is committed
     /// (service/history/api/respondworkflowtaskcompleted/api.go:132-243,
     /// workflow_task_completed_handler.go:168-175 @ v1.32.0).
-    RefusedOnReceipt { message: String },
+    ///
+    /// A heartbeat reply whose heartbeat has expired is timed out instead,
+    /// and that path stores only the sticky queue and the identity bound to
+    /// it (api.go:304-365 @ v1.32.0). `on_timeout` is the refusal for that
+    /// text alone. The kernel raises it only if the timeout records the
+    /// request's sticky affinity; otherwise the timeout answers.
+    RefusedOnReceipt {
+        message: String,
+        on_timeout: Option<String>,
+    },
 }
 
 /// The registry's answer for a command target the edge could not bind. The
@@ -2771,9 +2780,10 @@ pub enum WorkflowCommand {
 ///
 /// A deleted namespace is not a refusal. v1.32.0's registry keeps deleted
 /// entries, so history binds the target and records the command, and its
-/// effect then meets the deleted namespace like any other
+/// transfer task proceeds as for any namespace; only one the registry no
+/// longer holds gives `NAMESPACE_NOT_FOUND`
 /// (common/namespace/nsregistry/registry.go:558-570,
-/// service/history/transfer_queue_active_task_executor.go:2000-2031 @ v1.32.0).
+/// service/history/transfer_queue_active_task_executor.go:692-709,2001-2032 @ v1.32.0).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetNamespaceRefusal {
     /// No namespace has this name. A name no store can hold is never looked

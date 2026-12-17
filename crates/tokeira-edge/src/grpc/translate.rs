@@ -1319,6 +1319,44 @@ fn parse_run_id(value: &str) -> Result<RunId, ProtoConversionError> {
     Ok(RunId(Uuid::parse_str(value)?))
 }
 
+fn invalid_run_id(run_id: &str) -> ProtoConversionError {
+    ProtoConversionError::InvalidArgument(format!("Invalid RunId {run_id}."))
+}
+
+/// A command's target run ID as v1.32.0 accepts it: google/uuid v1.6.0's
+/// `Validate`, which `command_attr_validator.go:291,340 @ v1.32.0` calls.
+/// It takes 36 characters with hyphens, the same in braces, the same after a
+/// `urn:uuid:` prefix in any case, or 32 hex digits. The `uuid` crate refuses
+/// an uppercase prefix, so it cannot decide this.
+fn command_run_id(value: &str) -> Option<RunId> {
+    const PAIRS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+    fn pair(text: &[u8], at: usize) -> Option<u8> {
+        let digit = |byte: u8| char::from(byte).to_digit(16);
+        u8::try_from(digit(text[at])? << 4 | digit(text[at + 1])?).ok()
+    }
+    let bytes = value.as_bytes();
+    let mut out = [0u8; 16];
+    let text = match bytes.len() {
+        32 => {
+            for (index, byte) in out.iter_mut().enumerate() {
+                *byte = pair(bytes, 2 * index)?;
+            }
+            return Some(RunId(Uuid::from_bytes(out)));
+        }
+        36 => bytes,
+        38 if bytes[0] == b'{' && bytes[37] == b'}' => &bytes[1..37],
+        45 if bytes[..9].eq_ignore_ascii_case(b"urn:uuid:") => &bytes[9..],
+        _ => return None,
+    };
+    if [8, 13, 18, 23].into_iter().any(|at| text[at] != b'-') {
+        return None;
+    }
+    for (byte, at) in out.iter_mut().zip(PAIRS) {
+        *byte = pair(text, at)?;
+    }
+    Some(RunId(Uuid::from_bytes(out)))
+}
+
 fn extract_conflict_policy(value: i32) -> tokeira_kernel::WorkflowIdConflictPolicy {
     match enums::WorkflowIdConflictPolicy::try_from(value).ok() {
         Some(enums::WorkflowIdConflictPolicy::UseExisting) => {
@@ -4039,6 +4077,11 @@ pub(crate) struct CompletionRequestFields {
     /// run, a stale token, a closed run, a pause or a version fault answers
     /// first. A page stores nothing and has none.
     pub(crate) receipt_refusal: Option<String>,
+    /// The part of `receipt_refusal` that still applies when the reply is a
+    /// heartbeat whose heartbeat has expired. That path records no completed
+    /// event, only the sticky queue and the identity Tokeira binds to it
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:304-365 @ v1.32.0).
+    pub(crate) timeout_refusal: Option<String>,
 }
 
 /// Use the options validated by [`completion_deployment_options`] before
@@ -4087,12 +4130,16 @@ pub(crate) fn completion_request_fields(
         command_sequence_error(req.commands.iter().map(declared_command_type))
             .or_else(|| completion_text_error(req, options_version.as_ref(), sticky.as_ref()).err())
     };
+    let timeout_refusal = receipt_refusal
+        .as_ref()
+        .and_then(|_| sticky_text_error(req, sticky.as_ref()).err());
     Ok(CompletionRequestFields {
         completion_deployment,
         deployment_version,
         worker_deployment_name,
         sticky,
         receipt_refusal,
+        timeout_refusal,
     })
 }
 
@@ -4116,9 +4163,18 @@ fn completion_text_error(
     if let Some(deployment) = &req.deployment {
         check_version(&deployment.series_name, &deployment.build_id)?;
     }
-    if sticky.is_some() {
-        // Sticky dispatch binds the worker's identity as text. The identity
-        // in a task response alone is part of the encoded event.
+    sticky_text_error(req, sticky)
+}
+
+/// The text a sticky affinity stores: its queue and the worker identity
+/// Tokeira binds to it. The identity in a task response alone is part of the
+/// encoded event, not text.
+fn sticky_text_error(
+    req: &workflowservice::RespondWorkflowTaskCompletedRequest,
+    sticky: Option<&tokeira_kernel::StickySpec>,
+) -> Result<(), String> {
+    if let Some(sticky) = sticky {
+        check_text("TaskQueue", &sticky.queue.0)?;
         check_text("Identity", &req.identity)?;
     }
     Ok(())
@@ -4394,6 +4450,7 @@ pub(crate) fn translate_checked_completion(
     // A refusal on receipt stops history before the first command, so no
     // command or message is decoded.
     let receipt_refusal = fields.receipt_refusal.take();
+    let timeout_refusal = fields.timeout_refusal.take();
     if paginated || receipt_refusal.is_some() {
         req.commands.clear();
         req.messages.clear();
@@ -4525,7 +4582,10 @@ pub(crate) fn translate_checked_completion(
     // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-207 @ v1.32.0).
     if let Some(message) = receipt_refusal {
         commands.push((
-            WorkflowCommand::RefusedOnReceipt { message },
+            WorkflowCommand::RefusedOnReceipt {
+                message,
+                on_timeout: timeout_refusal,
+            },
             CommandPayloadSizes::default(),
             None,
         ));
@@ -4581,6 +4641,7 @@ pub(crate) fn translate_checked_completion(
         worker_deployment_name,
         sticky,
         receipt_refusal: _,
+        timeout_refusal: _,
     } = fields;
 
     Ok(RespondWorkflowTaskCompletedRequest {
@@ -7296,7 +7357,7 @@ fn invalid_command_attributes(
                     a.run_id,
                     a.namespace
                 ))
-            } else if a.run_id.contains('\0') {
+            } else if !a.run_id.is_empty() && command_run_id(&a.run_id).is_none() {
                 Some(format!(
                     "Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand. \
                      WorkflowId={} RunId={} Namespace={}",
@@ -7334,7 +7395,9 @@ fn invalid_command_attributes(
                         execution.run_id,
                         a.signal_name
                     ))
-                } else if execution.run_id.contains('\0') {
+                } else if !execution.run_id.is_empty()
+                    && command_run_id(&execution.run_id).is_none()
+                {
                     Some(format!(
                         "Invalid RunId set on SignalExternalWorkflowExecutionCommand. \
                          WorkflowId={} Namespace={} RunId={} SignalName={}",
@@ -7709,8 +7772,10 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
                 target_workflow_id: WorkflowId(attrs.workflow_id),
+                // `invalid_command_attributes` has failed the task for a run
+                // ID v1.32.0 refuses.
                 target_run_id: non_empty(attrs.run_id)
-                    .map(|run_id| parse_run_id(&run_id))
+                    .map(|run_id| command_run_id(&run_id).ok_or_else(|| invalid_run_id(&run_id)))
                     .transpose()?,
                 control: attrs.control,
             })
@@ -7875,7 +7940,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 target_namespace: non_empty(attrs.namespace),
                 target_workflow_id: WorkflowId(execution.workflow_id.clone()),
                 target_run_id: non_empty(execution.run_id.clone())
-                    .map(|run_id| parse_run_id(&run_id))
+                    .map(|run_id| command_run_id(&run_id).ok_or_else(|| invalid_run_id(&run_id)))
                     .transpose()?,
                 signal_name: attrs.signal_name,
                 input: attrs
@@ -10485,6 +10550,41 @@ mod tests {
         public::temporal::api::{filter::v1 as filter, taskqueue::v1 as taskqueue},
     };
     use tokeira_types::RunKey;
+
+    // google/uuid v1.6.0 `Validate`, which v1.32.0 applies to a command's
+    // target run ID, decides which forms are run IDs.
+    #[test]
+    fn command_run_ids_follow_go_uuid_validation() {
+        let canonical = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+        let expected = Uuid::parse_str(canonical).unwrap();
+        for accepted in [
+            canonical.to_owned(),
+            canonical.to_uppercase(),
+            format!("{{{canonical}}}"),
+            format!("urn:uuid:{canonical}"),
+            format!("URN:UUID:{canonical}"),
+            canonical.replace('-', ""),
+        ] {
+            assert_eq!(
+                command_run_id(&accepted),
+                Some(RunId(expected)),
+                "{accepted}"
+            );
+        }
+        for refused in [
+            "abc".to_owned(),
+            format!("[{canonical}]"),
+            format!("urn:uuix:{canonical}"),
+            canonical.replace('-', "_"),
+            format!("{}g", &canonical.replace('-', "")[..31]),
+            format!("{}\u{0}", &canonical[..35]),
+            "\u{e9}".repeat(18),
+            format!("\u{e9}{}", &canonical[..34]),
+            format!("{{{}}}", "\u{e9}".repeat(18)),
+        ] {
+            assert_eq!(command_run_id(&refused), None, "{refused:?}");
+        }
+    }
 
     #[test]
     #[allow(deprecated)] // Both version representations are part of the setter responses.

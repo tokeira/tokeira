@@ -2196,15 +2196,32 @@ impl BasicKernel {
         if state.status == ExecutionStatus::Paused && req.force_new_workflow_task {
             return Err(Reject::ForcedWorkflowTaskWhilePaused);
         }
+        // Only the original wire request decides progress: translation can drop
+        // messages. Equality is still inside the heartbeat window
+        // (respondworkflowtaskcompleted/api.go:304-343 @ v1.32.0).
+        let heartbeat = req.force_new_workflow_task && req.heartbeat.wire_empty;
+        let expired = heartbeat
+            && pending.original_scheduled_at.is_some_and(|original| {
+                original > OffsetDateTime::UNIX_EPOCH
+                    && original
+                        .checked_add(req.heartbeat.timeout)
+                        .is_some_and(|deadline| req.now > deadline)
+            });
         // The runtime made the version checks before this transition. A
-        // refusal found on receipt answers now, before a heartbeat timeout, a
-        // dropped speculative task or the completed event can record a field
-        // the refusal protects, and before any command
+        // refusal found on receipt answers now, before a dropped speculative
+        // task or the completed event can record a field the refusal
+        // protects, and before any command
         // (service/history/api/respondworkflowtaskcompleted/api.go:221-283,
-        // workflow_task_completed_handler.go:168-175 @ v1.32.0).
-        if let Some(WorkflowCommand::RefusedOnReceipt { message }) = req.commands.first() {
-            return Err(Reject::RefusedOnReceipt(message.clone()));
-        }
+        // workflow_task_completed_handler.go:168-175 @ v1.32.0). An expired
+        // heartbeat records no completed event, so only its own part of the
+        // refusal can apply, once the timeout below shows what it records.
+        let timeout_refusal = match req.commands.first() {
+            Some(WorkflowCommand::RefusedOnReceipt { message, .. }) if !expired => {
+                return Err(Reject::RefusedOnReceipt(message.clone()));
+            }
+            Some(WorkflowCommand::RefusedOnReceipt { on_timeout, .. }) => on_timeout.clone(),
+            _ => None,
+        };
         let completion_deployment_version = req.deployment_version.clone();
         // Apply affinity only after materialization or timeout has used the old
         // queue. Even a discarded speculative completion can otherwise send
@@ -2243,21 +2260,21 @@ impl BasicKernel {
             }
         };
 
-        // Only the original wire request decides progress: translation can drop
-        // messages. Equality is still inside the heartbeat window
-        // (respondworkflowtaskcompleted/api.go:288-299 @ v1.31.0).
-        let heartbeat = req.force_new_workflow_task && req.heartbeat.wire_empty;
-        let expired = heartbeat
-            && pending.original_scheduled_at.is_some_and(|original| {
-                original > OffsetDateTime::UNIX_EPOCH
-                    && original
-                        .checked_add(req.heartbeat.timeout)
-                        .is_some_and(|deadline| req.now > deadline)
-            });
         if expired {
             let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
             builder.timeout_started_workflow_task(&pending, started_event_id, false);
+            let before = builder.state.sticky.clone();
             apply_sticky(&mut builder.state);
+            // v1.32.0 stores the request's sticky queue even as it times the
+            // task out (api.go:347-365 @ v1.32.0), and Tokeira binds the
+            // worker's identity to it. When that text is refused, nothing is
+            // recorded; when the affinity is not taken, the timeout answers.
+            if let Some(message) = timeout_refusal
+                && builder.state.sticky.is_some()
+                && builder.state.sticky != before
+            {
+                return Err(Reject::RefusedOnReceipt(message));
+            }
             builder.schedule_workflow_task();
             builder.start_completion_workflow_task(
                 req.inline_workflow_task.as_ref(),
@@ -6726,7 +6743,7 @@ fn apply_workflow_command(
         }
         // The transition refuses this before any command; a list that carries
         // it later is refused at the same point.
-        WorkflowCommand::RefusedOnReceipt { message } => Err(Reject::RefusedOnReceipt(message)),
+        WorkflowCommand::RefusedOnReceipt { message, .. } => Err(Reject::RefusedOnReceipt(message)),
         WorkflowCommand::InvalidNexusOperation { refusal } => {
             let message = match refusal {
                 crate::NexusCommandRefusal::Disabled(message) => {

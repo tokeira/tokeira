@@ -6274,7 +6274,12 @@ impl WorkflowService {
                     .await?;
                 if let Some(message) = sequence {
                     // The kernel refuses this once the task matches.
-                    req.commands = vec![WorkflowCommand::RefusedOnReceipt { message }];
+                    // A heartbeat reply has no commands, so it carries no
+                    // sequence error to keep past a timeout.
+                    req.commands = vec![WorkflowCommand::RefusedOnReceipt {
+                        message,
+                        on_timeout: None,
+                    }];
                     req.command_sizes = vec![Default::default()];
                     req.command_annotations.clear();
                 } else if let Some((index, refusal)) = refusal {
@@ -6304,6 +6309,7 @@ impl WorkflowService {
                     && request.messages.is_empty()
                 {
                     fields.receipt_refusal = None;
+                    fields.timeout_refusal = None;
                 }
                 let page = crate::grpc::translate::is_completion_page(&request);
                 if !page {
@@ -14195,6 +14201,216 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
         assert_eq!(status.message(), "Workflow task not found.");
+        Ok(())
+    }
+
+    // A heartbeat past its limit is timed out with no completed event, so
+    // v1.32.0 stores only its sticky queue, which Tokeira binds to the
+    // identity. Only that text is refused; a NUL checksum lets the timeout
+    // answer (service/history/api/respondworkflowtaskcompleted/api.go:304-365,768-774 @ v1.32.0).
+    #[tokio::test]
+    #[allow(deprecated)] // The binary checksum is deprecated on the wire.
+    async fn an_expired_heartbeat_refuses_only_the_sticky_text() -> Result<()> {
+        for sticky in [false, true] {
+            let (mut service, runtime, namespace_id, _, _) = update_test_service().await?;
+            let task = poll_default_task(&runtime, namespace_id).await?;
+            let mut adapter = RuntimeAdapter::new(runtime.clone());
+            adapter.completion_now = Some(task.scheduled_time + Duration::minutes(31));
+            service.runtime = Arc::new(adapter);
+            let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+            let before = service.repo.read_history_to_end(task.run_key, 0).await?;
+            let mut request = wire_reply(
+                &crate::task_token::encode(task.token.clone(), namespace_id)?,
+                Vec::new(),
+            );
+            request.get_mut().force_create_new_workflow_task = true;
+            request.get_mut().return_new_workflow_task = true;
+            request.get_mut().binary_checksum = "a\u{0000}".into();
+            if sticky {
+                request.get_mut().sticky_attributes =
+                    Some(tokeira_proto::taskqueue::StickyExecutionAttributes {
+                        worker_task_queue: Some(TaskQueue {
+                            name: "sticky\u{0000}".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+            }
+            let status = grpc
+                .respond_workflow_task_completed(request)
+                .await
+                .unwrap_err();
+            let history = service.repo.read_history_to_end(task.run_key, 0).await?;
+            if sticky {
+                assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+                assert_eq!(
+                    status.message(),
+                    "TaskQueue must not contain the NUL character (U+0000)."
+                );
+                assert_eq!(history, before);
+            } else {
+                assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+                assert_eq!(status.message(), "workflow task heartbeat timeout");
+                let tail = &history[before.len()..];
+                assert!(tail.iter().any(|event| matches!(
+                    event.kind,
+                    tokeira_kernel::HistoryEventKind::WorkflowTaskTimedOut { .. }
+                )));
+                assert!(!tail.iter().any(|event| matches!(
+                    event.kind,
+                    tokeira_kernel::HistoryEventKind::WorkflowTaskCompleted { .. }
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // The worker returns the bytes its poll node encoded, while the owner
+    // held the query under its own. Nodes of two releases encode one task
+    // with and without its IDs; either reply answers the query.
+    #[tokio::test]
+    async fn a_reply_answers_a_query_held_under_either_encoding() -> Result<()> {
+        for ids_on_hold in [true, false] {
+            let (service, runtime, namespace_id, workflow_id, run_id) =
+                update_test_service().await?;
+            let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+            let task = poll_default_task(&runtime, namespace_id).await?;
+            let with_ids = crate::task_token::encode_workflow(
+                task.token.clone(),
+                namespace_id,
+                &workflow_id.0,
+                &run_id.0.to_string(),
+            )?;
+            let without_ids = crate::task_token::encode(task.token.clone(), namespace_id)?;
+            let (held, replied) = if ids_on_hold {
+                (with_ids, without_ids)
+            } else {
+                (without_ids, with_ids)
+            };
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            service.pending_queries.insert(&held, "q".into(), tx).await;
+            let mut request = wire_reply(&replied, vec![wire_timer()]);
+            request
+                .get_mut()
+                .query_results
+                .insert("q".into(), Default::default());
+            grpc.respond_workflow_task_completed(request).await?;
+            assert!(rx.try_recv().is_ok(), "held with IDs: {ids_on_hold}");
+        }
+        Ok(())
+    }
+
+    // v1.32.0 fails the task for a target run ID that google/uuid refuses, at
+    // that check's place in the command's validator: after the task match and
+    // the target's namespace, before the later attribute checks
+    // (service/history/api/command_attr_validator.go:285-293,334-342 @ v1.32.0).
+    #[tokio::test]
+    async fn a_target_run_id_google_uuid_refuses_fails_the_task() -> Result<()> {
+        let cancel = |run_id: &str| wire_command::Command {
+            command_type: CommandType::RequestCancelExternalWorkflowExecution as i32,
+            attributes: Some(
+                Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                    wire_command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                        workflow_id: "target".into(),
+                        run_id: run_id.into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let signal = |run_id: &str, signal_name: &str| wire_command::Command {
+            command_type: CommandType::SignalExternalWorkflowExecution as i32,
+            attributes: Some(
+                Attributes::SignalExternalWorkflowExecutionCommandAttributes(
+                    wire_command::SignalExternalWorkflowExecutionCommandAttributes {
+                        execution: Some(tokeira_proto::common::WorkflowExecution {
+                            workflow_id: "target".into(),
+                            run_id: run_id.into(),
+                        }),
+                        signal_name: signal_name.into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                cancel("abc"),
+                tokeira_kernel::WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+                "BadRequestCancelExternalWorkflowExecutionAttributes: Invalid RunId set on \
+                 RequestCancelExternalWorkflowExecutionCommand. WorkflowId=target RunId=abc \
+                 Namespace=",
+            ),
+            // The run ID answers before the missing signal name.
+            (
+                signal("abc", ""),
+                tokeira_kernel::WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+                "BadSignalWorkflowExecutionAttributes: Invalid RunId set on \
+                 SignalExternalWorkflowExecutionCommand. WorkflowId=target Namespace= RunId=abc \
+                 SignalName=",
+            ),
+        ];
+        for (command, cause, message) in cases {
+            let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+            let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+            let task = poll_default_task(&runtime, namespace_id).await?;
+            let mut stale = task.token.clone();
+            stale.attempt += 1;
+            let stale = crate::task_token::encode(stale, namespace_id)?;
+            let status = grpc
+                .respond_workflow_task_completed(wire_reply(&stale, vec![command.clone()]))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+            assert_eq!(status.message(), "Workflow task not found.");
+
+            let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+            let status = grpc
+                .respond_workflow_task_completed(wire_reply(&token, vec![wire_timer(), command]))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+            assert_eq!(status.message(), message);
+            assert!(
+                service
+                    .repo
+                    .read_history_to_end(task.run_key, 0)
+                    .await?
+                    .iter()
+                    .any(|event| matches!(
+                        &event.kind,
+                        tokeira_kernel::HistoryEventKind::WorkflowTaskFailed { failure_cause, .. }
+                            if *failure_cause == cause
+                    ))
+            );
+        }
+
+        // google/uuid takes a `urn:uuid:` prefix in any case.
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+        grpc.respond_workflow_task_completed(wire_reply(
+            &token,
+            vec![signal(
+                "URN:UUID:0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9",
+                "go",
+            )],
+        ))
+        .await?;
+        assert!(
+            service
+                .repo
+                .read_history_to_end(task.run_key, 0)
+                .await?
+                .iter()
+                .any(|event| matches!(
+                    event.kind,
+                    tokeira_kernel::HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+                ))
+        );
         Ok(())
     }
 

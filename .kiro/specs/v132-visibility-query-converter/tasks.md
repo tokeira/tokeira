@@ -376,11 +376,12 @@ has a required property-based test task. Corpus checkpoints run the named suites
       the task match before the command order and a completion's own NUL
       text, the command order before any target, the declared command type,
       an earlier command's failure before a missing target, a recorded
-      deleted target, a missing or closed run, schedule aliases before
-      stored text, command priorities, NUL after each command's last check,
-      size and limit checks before a NUL search value or a duplicate ID,
-      queue text in errors, activity queues, one count per answer, one
-      completion outcome per call, task failure and delivery of the
-      replacement. An ignored live test checks the DSQL text
+      deleted target, target run IDs, a missing or closed run, an expired
+      heartbeat, a query held under either token encoding, schedule
+      aliases before stored text, command priorities, NUL after each
+      command's last check, size and limit checks before a NUL search value
+      or a duplicate ID, queue text in errors, activity queues, one count
+      per answer, one completion outcome per call, a forward with no
+      answer, task failure and delivery of the replacement. An ignored live test checks the DSQL text
       restriction.
     - _Requirements: 13.20, 13.23–13.25_

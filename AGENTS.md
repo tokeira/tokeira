@@ -16,7 +16,7 @@ This is a product-from-scratch. The architecture is informed by Temporal but the
 
 ## How to read this file
 
-- The numbered rules **§1–§12** are binding. Cite them as `AGENTS.md §8` (or `root §8`
+- The numbered rules **§1–§13** are binding. Cite them as `AGENTS.md §8` (or `root §8`
   from a crate). Numbers are **stable**: new rules append; existing rules are never
   renumbered — code comments, crate docs, and out-of-repo agent configs cite them.
 - **Precedence:** crate-local `AGENTS.md` (strictest; table under *Doing the work*) →
@@ -40,6 +40,9 @@ This is a product-from-scratch. The architecture is informed by Temporal but the
 
 DSQL is the design centre, not a pluggable afterthought. Never trade DSQL-layer
 correctness or elegance for speed of conformance progress.
+
+Immediacy and constant responsiveness are essentials, not tiebreaks: a correct,
+performant Tokeira is a responsive one (§13).
 
 In tiebreak order: 1. **Correctness over speed** — a slow transition that commits
 correctly beats a fast one that corrupts state. 2. **Explicitness over magic** — every
@@ -448,6 +451,20 @@ What differs per harness. Everything in §10 applies to all three agents.
 - Permissions are user-level (`~/.kiro/settings/permissions.yaml`), deliberately outside
   the repo; push and worktree removal are ask-gated there.
 
+### §13. Immediacy and constant responsiveness
+
+Tokeira keeps answering. A design that leaves the service silent is wrong, however
+correct its result.
+
+- Nothing at start, shard takeover or lease renewal may hold serving for a time that
+  grows with stored data.
+- Converting or repairing stored data is an operator-run migration — plan, confirm,
+  apply (§4) — never work inside server start. A migration runs while the service
+  keeps answering; no upgrade stops it. Start checks a marker and, if the migration
+  hasn't run, refuses with the command to run.
+- Every design, spec and recommendation states its availability effect in plain
+  words: what stops answering, for how long, and whether that grows with data.
+
 ## Doing the work
 
 ### Decision process
@@ -529,27 +546,8 @@ Campaign order and per-tier ledger:
 
 ### Workspace map
 
-The workspace `Cargo.toml` member list is the authority; this is orientation
-(`tokeira-` prefixes elided):
-
-```
-apps/       tokeirad (server) · tkr (operator CLI) · controller · autoscaler · bench
-crates/     engine   types · proto · kernel · chasm{,-derive,-activity} · storage ·
-                     runtime · projection · edge · observability · auth · clock
-            compat   build-info · compatibility{,-proto,-service} ·
-                     conformance{,-proto,-control}
-            deploy   state · iac · deploy-engine · config · orchestrator ·
-                     platform-definition · k8s · aws · compose · build ·
-                     deployment · tkp · autoscaler ·
-                     controller · dagger-client
-platforms/  local · compose · ecs · eks
-tools/      tkw (fleet worktrees) · proto-sync · simulation (excluded)
-proto/      upstream/ — vendored Temporal protos (authoritative wire shape, §8)
-.kiro/specs/  feature specs        spec/  TLA+/refinement stack
-scenarios/  e2e samples (excluded)
-docs/       agents · adr · architecture · conformance · operations · platforms ·
-            readiness · testing · crates · diagrams
-```
+The workspace `Cargo.toml` member list is the authority; the
+[architecture overview](docs/architecture/000-overview.md#crate-map) maps it.
 
 ### Working agreements
 

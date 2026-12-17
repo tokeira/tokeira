@@ -310,7 +310,10 @@ fn forwarded_start_error(error: anyhow::Error) -> Status {
             | tokeira_kernel::Reject::NoPendingWorkflowTask
             | tokeira_kernel::Reject::WorkflowPaused
             | tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
-            | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. } => {
+            | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. }
+            // The forwarding matcher drops it like any superseded offer
+            // (service/matching/matching_engine.go:809-819 @ v1.32.0).
+            | tokeira_kernel::Reject::ObsoleteDispatchBuildId => {
                 return stale_offer_status();
             }
             // service/history/workflow/mutable_state_impl.go:9756-9759 @ v1.32.0

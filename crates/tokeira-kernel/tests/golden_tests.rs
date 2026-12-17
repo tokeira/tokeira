@@ -14,11 +14,11 @@ use tokeira_kernel::{
     NexusCancellationAttemptOutcome, NexusCancellationAttemptedRequest,
     NexusCancellationRetryRequest, NexusCompletionOutcome, NexusOperationCancellationState,
     NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
-    OperationIncarnation, OperationKey, OperationKind, ParentClosePolicy, PauseActivityRequest,
-    PauseInfo, PauseWorkflowRequest, PendingExternalCancel, PendingExternalSignal,
-    PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Reject, ReplayContext,
-    ResetActivityRequest, ResetRequest, RetryState, SearchAttributesPatch, SignalRequest,
-    SignalWithStartRequest, StartDeploymentTransitionRequest, StartRequest,
+    OfferedBuild, OperationIncarnation, OperationKey, OperationKind, ParentClosePolicy,
+    PauseActivityRequest, PauseInfo, PauseWorkflowRequest, PendingExternalCancel,
+    PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Reject,
+    ReplayContext, ResetActivityRequest, ResetRequest, RetryState, SearchAttributesPatch,
+    SignalRequest, SignalWithStartRequest, StartDeploymentTransitionRequest, StartRequest,
     StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
     TimerDueRequest, TimerState, Transition, UnpauseActivityRequest, UnpauseWorkflowRequest,
     UpdateActivityOptionsRequest, UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest,
@@ -3054,6 +3054,265 @@ fn update_activity_options_validates_an_empty_policy_without_schedule_defaults()
         Reject::InvalidActivityRetryPolicy(
             "BackoffCoefficient cannot be less than 1 on retry policy.".into()
         )
+    );
+}
+
+fn compatible_run(
+    offered_stamp: &str,
+    assignment: tokeira_kernel::ActivityBuildAssignment,
+) -> WorkflowState {
+    let mut state = make_open_state_with_activity("activity-1");
+    state.pending_workflow_task = make_open_state_with_started_wft().pending_workflow_task;
+    state
+        .versioning_info
+        .get_or_insert_default()
+        .most_recent_worker_version_stamp = Some(WorkerVersionStamp {
+        build_id: offered_stamp.into(),
+        use_versioning: true,
+    });
+    let activity = state.activities.get_mut("activity-1").unwrap();
+    activity.build_id = Some(tokeira_types::BuildId(String::new()));
+    activity.worker_versioning.assignment = match assignment {
+        tokeira_kernel::ActivityBuildAssignment::Workflow => {
+            state.build_id = Some(tokeira_types::BuildId(offered_stamp.into()));
+            Some(assignment)
+        }
+        tokeira_kernel::ActivityBuildAssignment::Independent(_) => None,
+    };
+    state
+}
+
+fn completion_with_stamp(state: &WorkflowState, build: &str) -> WorkflowTaskCompletedRequest {
+    let mut request = speculative_completion_request(state, Vec::new());
+    request.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(WorkerVersionStamp {
+            build_id: build.into(),
+            use_versioning: true,
+        }),
+    });
+    request
+}
+
+// A task already in matching stays in its backlog when the opted-in stamp
+// moves. An attempt still in backoff resolves afresh when its timer fires
+// (service/matching/task_queue_partition_manager.go:889-950 and
+// service/history/timer_queue_active_task_executor.go:591-610 @ v1.32.0).
+#[test]
+fn moving_the_stamp_keeps_only_offers_already_in_matching() {
+    let build = |id: &str| tokeira_types::BuildId(id.into());
+    let independent = tokeira_kernel::ActivityBuildAssignment::Independent(build("unused"));
+    for (due_in, recorded) in [
+        (None, Some(build("b"))),
+        (Some(Duration::seconds(-1)), Some(build("b"))),
+        (Some(Duration::seconds(1)), None),
+    ] {
+        let offered = recorded.clone().map(OfferedBuild::Build);
+        let mut state = compatible_run("b", independent.clone());
+        state
+            .activities
+            .get_mut("activity-1")
+            .unwrap()
+            .current_attempt_scheduled_at = due_in.map(|offset| now() + offset);
+        let request = completion_with_stamp(&state, "c");
+        let next = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap()
+            .next_state;
+        let activity = &next.activities["activity-1"];
+        assert_eq!(activity.worker_versioning.offered_build, offered);
+        let queue = next.activity_dispatch_queue(activity);
+        assert_eq!(queue.build_id, Some(recorded.unwrap_or_else(|| build("c"))));
+    }
+}
+
+// The record rides only on a move. A completion that keeps the build, a
+// run that stays unversioned and a fencing control edit record nothing,
+// and the edit's replacement resolves from the run as it stands.
+#[test]
+fn offers_are_recorded_only_when_a_legacy_build_moves() {
+    let independent =
+        tokeira_kernel::ActivityBuildAssignment::Independent(tokeira_types::BuildId("x".into()));
+    let state = compatible_run("b", independent.clone());
+    let same = completion_with_stamp(&state, "b");
+    let next = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(same),
+        )
+        .unwrap()
+        .next_state;
+    assert_eq!(
+        next.activities["activity-1"].worker_versioning,
+        Default::default()
+    );
+
+    let mut unversioned = compatible_run("b", independent.clone());
+    unversioned.versioning_info = None;
+    let mut stays = completion_with_stamp(&unversioned, "c");
+    stays
+        .worker_version
+        .as_mut()
+        .unwrap()
+        .stamp
+        .as_mut()
+        .unwrap()
+        .use_versioning = false;
+    let next = kernel()
+        .apply(
+            LoadedRun::Existing(unversioned),
+            Command::WorkflowTaskCompleted(stays),
+        )
+        .unwrap()
+        .next_state;
+    assert_eq!(
+        next.activities["activity-1"].worker_versioning,
+        Default::default()
+    );
+
+    let mut offered = compatible_run("c", independent);
+    offered
+        .activities
+        .get_mut("activity-1")
+        .unwrap()
+        .worker_versioning
+        .offered_build = Some(OfferedBuild::Build(tokeira_types::BuildId("b".into())));
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(offered),
+            Command::UpdateActivityOptions(make_update_activity_options_request("activity-1")),
+        )
+        .unwrap();
+    assert!(matches!(
+        &transition.dispatch_ops[..],
+        [DispatchOp::EnqueueActivityTask { queue, .. }]
+            if queue.build_id == Some(tokeira_types::BuildId("c".into()))
+    ));
+    assert_eq!(
+        transition.next_state.activities["activity-1"]
+            .worker_versioning
+            .offered_build,
+        None
+    );
+}
+
+// A completion on an unassigned run records whatever stamp the worker
+// reports (service/history/api/respondworkflowtaskcompleted/api.go:231-243 @ v1.32.0).
+// A task already in matching stays in the backlog it was offered on: the
+// unversioned one when the run had no build, by its nil directive
+// (service/history/worker_versioning_util.go:227-236 @ v1.32.0).
+#[test]
+fn moves_to_and_from_unversioned_workers_keep_offers_in_matching() {
+    let independent =
+        tokeira_kernel::ActivityBuildAssignment::Independent(tokeira_types::BuildId("x".into()));
+    let mut unversioned = compatible_run("b", independent.clone());
+    unversioned.versioning_info = None;
+    let gains = completion_with_stamp(&unversioned, "c");
+    let next = kernel()
+        .apply(
+            LoadedRun::Existing(unversioned),
+            Command::WorkflowTaskCompleted(gains),
+        )
+        .unwrap()
+        .next_state;
+    let activity = &next.activities["activity-1"];
+    assert_eq!(
+        activity.worker_versioning.offered_build,
+        Some(OfferedBuild::Unversioned)
+    );
+    assert_eq!(next.activity_dispatch_queue(activity).build_id, None);
+
+    let versioned = compatible_run("b", independent);
+    let mut loses = completion_with_stamp(&versioned, "c");
+    loses
+        .worker_version
+        .as_mut()
+        .unwrap()
+        .stamp
+        .as_mut()
+        .unwrap()
+        .use_versioning = false;
+    let next = kernel()
+        .apply(
+            LoadedRun::Existing(versioned),
+            Command::WorkflowTaskCompleted(loses),
+        )
+        .unwrap()
+        .next_state;
+    let activity = &next.activities["activity-1"];
+    let b = tokeira_types::BuildId("b".into());
+    assert_eq!(
+        activity.worker_versioning.offered_build,
+        Some(OfferedBuild::Build(b.clone()))
+    );
+    assert_eq!(next.activity_dispatch_queue(activity).build_id, Some(b));
+}
+
+fn start_on(state: WorkflowState, build: &str) -> Result<Transition, Reject> {
+    let polled_task_queue = state.task_queue.clone();
+    kernel().apply(
+        LoadedRun::Existing(state),
+        Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+            worker_version: Some(WorkerVersionStamp {
+                build_id: build.into(),
+                use_versioning: true,
+            }),
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            logical_seq: LogicalTaskSeq(3),
+            worker_identity: WorkerIdentity("worker-a".into()),
+            request_id: "start-wft".into(),
+            history_size_bytes: 0,
+            deployment_transition: None,
+            deployment_transition_revision_number: None,
+            target_version_changed_enabled: false,
+            target_revision_number: 0,
+            target_deployment_version: None,
+            polled_task_queue,
+            now: now(),
+        }),
+    )
+}
+
+// Once a workflow task has completed, a start on any build but the
+// assignment is a task left on an old queue. v1.32.0 refuses it, with or
+// without an assignment, unless a redirect rule supplied redirect info,
+// and Tokeira refuses those rules
+// (service/history/workflow/mutable_state_impl.go:3658-3669 @ v1.32.0).
+// Before the first completion the start still assigns the run
+// (service/history/workflow/workflow_task_state_machine.go:224-241 @ v1.32.0).
+#[test]
+fn a_start_on_another_build_after_a_completion_is_refused() {
+    let b = tokeira_types::BuildId("b".into());
+    let mut assigned = compatible_run("b", tokeira_kernel::ActivityBuildAssignment::Workflow);
+    assigned.pending_workflow_task = make_open_state_with_pending_wft().pending_workflow_task;
+    assigned.previous_started_event_id = 5;
+    assert_eq!(
+        start_on(assigned.clone(), "c").unwrap_err(),
+        Reject::ObsoleteDispatchBuildId
+    );
+    let started = start_on(assigned, "b").unwrap().next_state;
+    assert_eq!(started.assigned_build_id(), Some(&b));
+
+    let mut unassigned = compatible_run(
+        "b",
+        tokeira_kernel::ActivityBuildAssignment::Independent(b.clone()),
+    );
+    unassigned.pending_workflow_task = make_open_state_with_pending_wft().pending_workflow_task;
+    unassigned.previous_started_event_id = 5;
+    assert_eq!(
+        start_on(unassigned, "b").unwrap_err(),
+        Reject::ObsoleteDispatchBuildId
+    );
+
+    let mut first = make_open_state_with_pending_wft();
+    first.build_id = Some(b);
+    let started = start_on(first, "c").unwrap().next_state;
+    assert_eq!(
+        started.assigned_build_id(),
+        Some(&tokeira_types::BuildId("c".into()))
     );
 }
 

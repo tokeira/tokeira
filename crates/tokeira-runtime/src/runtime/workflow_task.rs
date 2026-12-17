@@ -2504,6 +2504,9 @@ fn is_stale_workflow_task_start(error: &anyhow::Error) -> bool {
                         | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. }
                         | tokeira_kernel::Reject::NoPendingWorkflowTask
                         | tokeira_kernel::Reject::WorkflowPaused
+                        // Matching drops a task on an obsolete build and keeps
+                        // polling (service/matching/matching_engine.go:809-819 @ v1.32.0).
+                        | tokeira_kernel::Reject::ObsoleteDispatchBuildId
                 )
             })
 }

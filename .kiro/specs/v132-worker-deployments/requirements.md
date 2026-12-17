@@ -1150,12 +1150,13 @@ workflow and its pending activities used so I can identify the workers involved.
    (`service/history/workflow/mutable_state_impl.go:4061-4066,9665-9676 @ v1.32.0`).
 10. IF the pending activity observations in a run's state extension are
     invalid, THEN storage SHALL discard them together, warn with the run ID,
-    count the discard and load the run with its inheritance, routing and
-    fences intact. For example, a mismatched schedule leaves the pending
-    worker fields empty in Describe. A run that inherits b still reports b
+    count the discard and preserve inheritance, history stamps, assignments,
+    routing and fences. For example, a mismatched schedule can hide the
+    deployment version in Describe. A run that inherits b still reports b
     and sends its first workflow task, any retry and a buffered query to b.
     If only a failed first poll assigned b, the retry follows assignment
-    rules. A compatible activity still follows the workflow
+    rules. An activity scheduled without a workflow assignment keeps
+    where its pending attempt was offered
     (`common/worker_versioning/worker_versioning.go:286-295`,
     `service/history/api/queryworkflow/api.go:154-178,338-348` and
     `service/history/worker_versioning_util.go:200-236 @ v1.32.0`).
@@ -1179,8 +1180,10 @@ pending activity's build after a workflow reset.
    `service/history/historybuilder/event_factory.go:136-149,264-275 @ v1.32.0`).
 3. WHEN an activity start is transient, THE service SHALL materialize it
    with the terminal completion or failure stamp if present, otherwise with
-   the last versioned build if known. For example, a timeout on an unversioned
-   worker has no stamp
+   the last versioned build recorded for the activity. For example, after
+   a worker on b starts a retryable activity, a timeout or cancellation
+   records b and true even if the deployment observations are unreadable.
+   An activity without a versioned build has no fallback stamp
    (`service/history/workflow/mutable_state_impl.go:4303-4343,4495,4544,4598,4809 @ v1.32.0`).
 4. WHEN a workflow task completes, THE service SHALL record the response
    stamp independently of the stamp on the start. For example, an empty
@@ -1239,8 +1242,28 @@ pending activity's build after a workflow reset.
     either build follows its queue's routing. For example, a
     workflow with no assignment and an opted-in stamp for b sends a
     compatible activity to b and an independent activity to the queue's
-    current version. If the workflow acquires assignment c, the compatible
-    activity retries on c
+    current version. WHEN a transition moves the build that a pending
+    attempt of an activity scheduled without a workflow assignment
+    resolves to, and that attempt was due by the time the transition's
+    request was received, THE service SHALL keep offering the attempt
+    where it resolved before, a build or unversioned workers, including
+    after a restart or any other broker rebuild, until it starts or is
+    replaced. For example, if a completion moves the opted-in stamp from
+    b to c, the pending attempt stays on b without a redirect, and a
+    retry due after the change uses c. An attempt that falls due after
+    the request was received may be offered on either build, as in
+    Temporal, where the retry timer and the completion race for the run
     (`service/history/workflow/mutable_state_impl.go:4262-4272`,
-    `service/history/worker_versioning_util.go:213-236` and
-    `service/matching/task_queue_partition_manager.go:2214-2241,2278-2305,2338-2349 @ v1.32.0`).
+    `service/history/api/respondworkflowtaskcompleted/api.go:231-243`,
+    `service/history/worker_versioning_util.go:213-236`,
+    `service/history/timer_queue_active_task_executor.go:591-610` and
+    `service/matching/task_queue_partition_manager.go:889-950,952-973,2214-2241,2278-2305,2338-2349 @ v1.32.0`).
+    IF a workflow task start names a build other than the workflow's
+    assignment after any workflow task has completed, THEN THE service
+    SHALL refuse it with "dispatch build ID is not the workflow's current
+    build ID", drop the offer and keep the poll waiting, whether or not
+    the workflow has an assignment. A start before the first completion
+    assigns its build
+    (`service/history/workflow/mutable_state_impl.go:3658-3669`,
+    `service/history/workflow/workflow_task_state_machine.go:224-241` and
+    `service/matching/matching_engine.go:809-819 @ v1.32.0`).

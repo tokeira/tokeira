@@ -212,61 +212,78 @@ async fn update_only_inline_is_virtual_and_rejection_discards_it() {
     stop(&runtime).await;
 }
 
+// A completion on a run without an assignment records whatever stamp the
+// worker reports, so the run's next task goes to that stamp's build. Once a
+// task has completed, Temporal refuses a start there without redirect info,
+// and matching drops the task. The run keeps no assignment and no new
+// history (service/history/api/respondworkflowtaskcompleted/api.go:231-243,
+// common/worker_versioning/worker_versioning.go:286-288,
+// service/history/workflow/mutable_state_impl.go:3658-3669 and
+// service/matching/matching_engine.go:809-819 @ v1.32.0).
 #[tokio::test]
-async fn legacy_build_speculative_drop_keeps_the_polls_assignment_out_of_history() {
+async fn legacy_build_start_after_a_completion_is_refused_without_assigning() {
     let (store, runtime, first, mut queue) = fixture().await;
     let build = BuildId("b".into());
-    let worker = tokeira_kernel::WorkflowTaskWorkerVersion {
+    let mut reply = completion(&first, false);
+    reply.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
         binary_checksum: String::new(),
         stamp: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
-    };
-    let mut reply = completion(&first, false);
-    reply.worker_version = Some(worker.clone());
+    });
     runtime.complete_workflow_task(reply).await.unwrap();
+    admit(&runtime, &first, "new").await;
     let history = store.history_snapshot().await;
     let LoadedRun::Existing(before) = store.load_run(first.run_key).await.unwrap() else {
         panic!("missing run")
     };
     assert!(before.assigned_build_id().is_none());
+    let pending = before.pending_workflow_task.clone().unwrap();
+    assert_eq!(pending.task_type, WorkflowTaskType::Speculative);
 
-    admit(&runtime, &first, "new").await;
-    queue.build_id = Some(build.clone());
-    let task = runtime
+    let error = runtime
+        .submit_for_owned_shard(
+            first.run_key,
+            Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
+                logical_seq: pending.logical_seq,
+                worker_identity: WorkerIdentity("worker".into()),
+                request_id: "start-on-b".into(),
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                deployment_transition: None,
+                deployment_transition_revision_number: None,
+                polled_task_queue: queue.task_queue.clone(),
+                now: first.started_time,
+                target_version_changed_enabled: false,
+                target_revision_number: 0,
+                target_deployment_version: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::ObsoleteDispatchBuildId
+        ))
+    ));
+
+    // The poll drops the refused offer and answers empty, as matching does.
+    queue.build_id = Some(build);
+    let polled = runtime
         .poll_workflow_task(
             queue,
             WorkerIdentity("worker".into()),
-            std::time::Duration::from_secs(1),
+            std::time::Duration::ZERO,
         )
         .await
-        .unwrap()
-        .expect("versioned speculative poll");
-    let LoadedRun::Existing(started) = store.load_run(first.run_key).await.unwrap() else {
-        panic!("missing run")
-    };
-    assert_eq!(
-        started.pending_workflow_task.unwrap().task_type,
-        WorkflowTaskType::Speculative
-    );
-    assert_eq!(started.build_id.as_ref(), Some(&build));
-    let mut reject = completion(&task, false);
-    reject.worker_version = Some(worker);
-    reject.commands.push(WorkflowCommand::ProtocolMessage {
-        message_id: "reject".into(),
-        body: UpdateProtocolBody::Rejected {
-            update_id: "new".into(),
-            failure: Payload::new(Vec::new()),
-        },
-    });
-    runtime.complete_workflow_task(reject).await.unwrap();
+        .unwrap();
+    assert!(polled.is_none());
     let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else {
         panic!("missing run")
     };
-    // The speculative start applies the assignment even when dropping the
-    // task skips all three events. Temporal retains it in mutable state
-    // (service/history/workflow/workflow_task_state_machine.go:224-243,590-622,742-779
-    // and service/history/api/respondworkflowtaskcompleted/api.go:665-670 @ v1.32.0).
-    assert_eq!(after.assigned_build_id(), Some(&build));
-    assert!(after.pending_workflow_task.is_none());
+    assert!(after.assigned_build_id().is_none());
+    assert_eq!(after.pending_workflow_task, before.pending_workflow_task);
+    assert_eq!(after.transition_seq, before.transition_seq);
     assert_eq!(store.history_snapshot().await, history);
     stop(&runtime).await;
 }

@@ -41,7 +41,7 @@
 //! ```text
 //! varint WORKFLOW_STATE_ENVELOPE_VERSION    the envelope
 //! WorkflowState (postcard)                  shared run fields
-//! [ bool, Option<BuildId> ]                 TKW5 only, required Nexus data and inherited build
+//! [ bool, Option<BuildId>, ActivityBuilds ] TKW5 only: Nexus flag, inherited build, activity builds
 //! [ varint WORKFLOW_STATE_EXTENSION_MAGIC   absent when no section has data
 //!   Vec<ExtensionSection { tag, payload }> ] each tag once, in ascending order
 //! ```
@@ -63,9 +63,14 @@
 //!
 //! # The envelope versions
 //!
-//! TKW5 protects the inherited build and requires section 11 when its flag
-//! indicates Nexus start completion times or stopped deliveries. Runs with
-//! neither use TKW4. Both protect
+//! TKW5 protects an inherited build, activity builds and Nexus attempt
+//! data. A run with none of them uses TKW4. The flag requires section 11
+//! exactly when Nexus start completion times or stopped deliveries are
+//! present. Activity builds hold, for each activity that has any of them,
+//! its assignment arm, whether a deployment worker started it and the build
+//! its current attempt was offered on before the run's build moved, in
+//! activity ID order and keyed by schedule event. An unversioned run has
+//! none and keeps TKW4. Both envelopes protect
 //! required activity-start receipts from older writers that would drop them. It also reads TKW3, TKWS and TKW2;
 //! each released envelope version freezes its positional layout. TKW3 and TKW4 both interpret
 //! an absent outbound section as empty prepared metadata. TKWS/TKW2 still mean
@@ -82,18 +87,27 @@
 //! Section 13 ([`TARGET_REVISIONS_SECTION`]) keeps a notification and a decline
 //! ordered across restarts, along with the operand needed if a pending
 //! start materializes later. A missing section means three zeros.
-//! Section 14 ([`WORKER_OBSERVATIONS_SECTION`]) holds pending activity workers
-//! in activity ID order. Losing it can omit a deferred start stamp and clears
-//! the corresponding Describe fields until a later start records a worker.
-//! A versioned legacy start can then report an independent build. The empty
-//! positional activity build ID requests compatibility both with and without
-//! an assignment at schedule time, so it cannot recover Describe's workflow
-//! arm (service/history/workflow/mutable_state_impl.go:4262-4272,4455-4472
-//! and service/history/workflow/activity.go:106-112 @ v1.32.0).
-//! Workflow tasks, queries and activities use positional routing data even
-//! when the section is discarded. Without a deployment, a present empty
-//! activity build follows the current assignment or opted-in stamp, while
-//! an absent ID leaves selection to the activity queue.
+//! Section 14 ([`WORKER_OBSERVATIONS_SECTION`]) serves Describe only. It
+//! holds an entry only for an activity a deployment worker has started, and
+//! the reader applies just that last deployment version. It checks each
+//! entry against the positional deployment flag and the copy of the
+//! assignment against the activity builds, and discards the section on any
+//! disagreement. Losing the section hides the last
+//! deployment name and build in Describe until the next deployment start.
+//! Nothing else reads it: history stamps of deferred starts, workflow task,
+//! query and activity routing, completion authorization and fencing all
+//! use the positional state, the activity builds and the start receipts.
+//! A timeout or cancellation of a transient start therefore records the
+//! same stamp with or without it, as v1.32.0 does from durable activity info
+//! (service/history/workflow/mutable_state_impl.go:4303-4338,4455-4472 @ v1.32.0).
+//! An activity's empty positional build requests compatibility. When the
+//! run's build moves while an attempt of an activity scheduled without a
+//! workflow assignment is in matching, its offered build keeps a
+//! redelivered attempt on that build, or on unversioned workers when the run
+//! had none, as a spooled task stays in its backlog
+//! (service/matching/task_queue_partition_manager.go:889-950,952-973 @ v1.32.0).
+//! Unversioned is an explicit variant, never an empty build. Both stores
+//! check offers before a commit as well as on read.
 //! Section [`ACTIVITY_HEARTBEAT_SECTION`] holds each activity's last heartbeat time, and
 //! section [`SIGNAL_COUNT_SECTION`] the run's signal count (signal-update-limits,
 //! criterion 2.8). A reader without the count treats the run as having recorded no
@@ -147,7 +161,11 @@ mod outbound_tests;
 
 use activity_receipts::validate_activity_receipts;
 
-/// A TKW4 reader cannot distinguish inherited assignments from poll assignments.
+/// Envelope (`"TKW5"`) for a run with required Nexus attempt data, an
+/// inherited build or activity builds. A TKW4 reader must refuse it: on
+/// rewrite it would drop the section 11 requirement and resume a stopped
+/// Nexus delivery, lose which assignment was inherited, and lose the builds
+/// that transient history stamps and redelivered offers depend on.
 const WORKFLOW_STATE_V5: u32 = 0x544B_5735;
 
 /// Default envelope (`"TKW4"`). Older writers must not drop required activity-start receipts.
@@ -231,8 +249,10 @@ pub const UNVERSIONED_TRANSITION_SECTION: u32 = 12;
 /// rewrite. The dispatch revision is stored independently.
 pub const TARGET_REVISIONS_SECTION: u32 = 13;
 
-/// Pending activity workers for Describe and delayed start stamps. A
-/// discarded observation cannot change a task or query destination.
+/// Pending activities' deployment observations, for Describe only. Each
+/// entry names an activity a deployment worker started, and the reader
+/// applies just its last deployment version. The positional deployment
+/// flag and assignment in the TKW5 activity builds stay authoritative.
 pub const WORKER_OBSERVATIONS_SECTION: u32 = 14;
 
 pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
@@ -257,6 +277,128 @@ pub(crate) fn target_revisions(state: &WorkflowState) -> Option<(i64, i64, i64)>
     (revisions != (0, 0, 0)).then_some(revisions)
 }
 
+/// The envelope version a `workflow_hot.state_data` blob begins with, so
+/// tests can show which layout a run selected.
+///
+/// # Panics
+///
+/// Panics if `bytes` does not begin with an envelope version.
+#[cfg(any(test, feature = "test-support"))]
+pub fn workflow_state_envelope(bytes: &[u8]) -> u32 {
+    postcard::take_from_bytes::<u32>(bytes)
+        .expect("workflow state envelope")
+        .0
+}
+
+/// Retained sources are already encoded. Inspect just the envelope so a
+/// snapshot cannot advertise compatibility to a reader that rejects them.
+pub(crate) fn is_tkw5(bytes: &[u8]) -> bool {
+    matches!(
+        postcard::take_from_bytes::<u32>(bytes),
+        Ok((WORKFLOW_STATE_V5, _))
+    )
+}
+
+fn has_activity_build(activity: &tokeira_kernel::ActivityState) -> bool {
+    let worker = &activity.worker_versioning;
+    worker.assignment.is_some() || worker.deployment_seen || worker.offered_build.is_some()
+}
+
+// The kernel records an offer only for an unstarted attempt of an activity
+// scheduled without a workflow assignment, and a start or a fencing edit
+// clears it in the same transition. Such an attempt is never on a
+// workflow-arm activity: that assignment cannot move once a workflow task
+// has completed (service/history/workflow/mutable_state_impl.go:3663-3669 @ v1.32.0).
+// An empty build is refused because unversioned has its own marker.
+fn validate_offer(
+    activity: &tokeira_kernel::ActivityState,
+) -> std::result::Result<(), &'static str> {
+    let worker = &activity.worker_versioning;
+    let Some(offered) = &worker.offered_build else {
+        return Ok(());
+    };
+    if matches!(offered, tokeira_kernel::OfferedBuild::Build(build) if build.0.is_empty())
+        || activity.started_at.is_some()
+        || activity.started_event_id.is_some()
+        || !activity.build_id.as_ref().is_some_and(|id| id.0.is_empty())
+        || worker.assignment == Some(tokeira_kernel::ActivityBuildAssignment::Workflow)
+    {
+        return Err("offered build without a pending compatible attempt");
+    }
+    Ok(())
+}
+
+/// The same positional data selects TKW5 and snapshot version 9.
+pub(crate) fn has_activity_builds(state: &WorkflowState) -> bool {
+    state.activities.values().any(has_activity_build)
+}
+
+// One activity's history- and routing-relevant versioning. The layout is
+// positional and frozen with TKW5 and snapshot version 9.
+#[derive(Serialize, Deserialize)]
+struct ActivityBuild {
+    id: String,
+    schedule: i64,
+    assignment: Option<tokeira_kernel::ActivityBuildAssignment>,
+    deployment_seen: bool,
+    offered: Option<tokeira_kernel::OfferedBuild>,
+}
+
+/// Activity builds stored beside the positional run state in TKW5 and
+/// snapshot version 9. Only activities with data appear, sorted by ID. The
+/// schedule event distinguishes reuse of an ID, so an entry for an earlier
+/// activity cannot stamp another activity's history or move its offer.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ActivityBuilds(Vec<ActivityBuild>);
+
+impl ActivityBuilds {
+    /// Capture only nondefault records in the run's deterministic map order.
+    pub(crate) fn capture(state: &WorkflowState) -> Self {
+        Self(
+            state
+                .activities
+                .iter()
+                .filter(|(_, activity)| has_activity_build(activity))
+                .map(|(id, activity)| {
+                    let worker = &activity.worker_versioning;
+                    ActivityBuild {
+                        id: id.clone(),
+                        schedule: activity.schedule_event_id,
+                        assignment: worker.assignment.clone(),
+                        deployment_seen: worker.deployment_seen,
+                        offered: worker.offered_build.clone(),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Restore the builds before section 14 is checked against them. An
+    /// error refuses the whole run: history stamps and routing depend on
+    /// these fields, so they cannot be dropped like Describe observations.
+    pub(crate) fn apply(self, state: &mut WorkflowState) -> std::result::Result<(), &'static str> {
+        if !self.0.windows(2).all(|pair| pair[0].id < pair[1].id) {
+            return Err("activity builds out of order or listed twice");
+        }
+        for entry in self.0 {
+            let activity = state
+                .activities
+                .get_mut(&entry.id)
+                .filter(|a| a.schedule_event_id == entry.schedule)
+                .ok_or("activity build without its pending schedule")?;
+            let worker = &mut activity.worker_versioning;
+            worker.assignment = entry.assignment;
+            worker.deployment_seen = entry.deployment_seen;
+            worker.offered_build = entry.offered;
+            if !has_activity_build(activity) {
+                return Err("empty positional activity build");
+            }
+            validate_offer(activity)?;
+        }
+        Ok(())
+    }
+}
+
 // Keep measurement and writing on the same positional layout. A run can
 // need TKW5 just for inheritance, so the version alone no longer tells us
 // whether losing section 11 would silently resume a stopped delivery.
@@ -266,8 +408,15 @@ impl Serialize for HotState<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let state = self.0;
         let nexus = has_nexus_attempt_extension(state);
-        if nexus || state.inherited_build_id.is_some() {
-            (WORKFLOW_STATE_V5, state, nexus, &state.inherited_build_id).serialize(serializer)
+        if nexus || state.inherited_build_id.is_some() || has_activity_builds(state) {
+            (
+                WORKFLOW_STATE_V5,
+                state,
+                nexus,
+                &state.inherited_build_id,
+                ActivityBuilds::capture(state),
+            )
+                .serialize(serializer)
         } else {
             (WORKFLOW_STATE_ENVELOPE_VERSION, state).serialize(serializer)
         }
@@ -454,10 +603,13 @@ pub struct StateExtensionError {
 const WORKFLOW_STATE_KIND: &str = "workflow_hot.state_data";
 
 /// Serialize the current materialized workflow state for `workflow_hot`: the
-/// envelope, the state, then its state extension when one has data.
+/// envelope, the shared run state, under TKW5 the flag requiring section 11,
+/// the optional inherited build and the activity builds, then the state
+/// extension when any section has data.
 ///
-/// Empty metadata adds no extension bytes; the current envelope still prevents
-/// an older writer from accepting the new required contract.
+/// A run without Nexus attempt data, an inherited build or activity builds
+/// keeps TKW4. Readers that predate TKW5 refuse it rather than drop those
+/// fields on rewrite.
 pub fn encode_workflow_state(state: &WorkflowState) -> Result<Vec<u8>> {
     validate_outbound_state(state)?;
     validate_state_extension(state).map_err(|defect| StateExtensionError {
@@ -534,9 +686,22 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
     let (mut state, extension) = postcard::take_from_bytes::<WorkflowState>(payload)?;
     let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
     let (requires_nexus, extension) = if version == WORKFLOW_STATE_V5 {
-        let ((nexus, inherited), tail) =
-            postcard::take_from_bytes::<(bool, Option<tokeira_types::BuildId>)>(extension)?;
-        if (!nexus && inherited.is_none()) || inherited.as_ref().is_some_and(|id| id.0.is_empty()) {
+        let ((nexus, inherited, builds), tail) =
+            postcard::take_from_bytes::<(bool, Option<tokeira_types::BuildId>, ActivityBuilds)>(
+                extension,
+            )?;
+        builds
+            .apply(&mut state)
+            .map_err(|defect| StateExtensionError {
+                kind: WORKFLOW_STATE_KIND,
+                run_key,
+                defect,
+            })?;
+        // A writer selects TKW5 only for one of these, so a TKW5 run with
+        // none of them, or with an empty inherited ID, is not one it wrote.
+        if (!nexus && inherited.is_none() && !has_activity_builds(&state))
+            || inherited.as_ref().is_some_and(|id| id.0.is_empty())
+        {
             return Err(StateExtensionError {
                 kind: WORKFLOW_STATE_KIND,
                 run_key,
@@ -620,6 +785,11 @@ pub(crate) fn validate_state_extension(
         return Err("empty inherited build in run state");
     }
     validate_activity_receipts(state)?;
+    // A commit that would leave an offer the decoder refuses must fail
+    // here, or a durable store could write a run it can no longer read.
+    for activity in state.activities.values() {
+        validate_offer(activity)?;
+    }
     for (id, requests) in &state.held_update_callbacks {
         if !state.admitted_updates.contains(id) {
             return Err("held callbacks without an admitted update");
@@ -778,12 +948,16 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&revisions)?,
         });
     }
-    // An activity ID can be reused. Tie each observation to its schedule so
-    // restoration cannot attach a former worker to the new activity.
+    // Only a deployment start leaves anything for Describe here. The
+    // activity builds carry everything else, so an activity without a
+    // deployment writes no entry. An activity ID can be reused. Tie each
+    // observation to its schedule so restoration cannot attach a former
+    // worker to the new activity. The assignment copy keeps the entry's
+    // frozen layout and lets the reader detect an entry from another image.
     let workers: Vec<_> = state
         .activities
         .iter()
-        .filter(|(_, activity)| activity.worker_versioning != Default::default())
+        .filter(|(_, activity)| activity.worker_versioning.last_deployment.is_some())
         .map(|(id, activity)| (id, activity.schedule_event_id, &activity.worker_versioning))
         .collect();
     if !workers.is_empty() {
@@ -798,8 +972,7 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
 /// Apply a state extension to the state decoded from the same blob or run.
 ///
 /// On error the caller must discard `state`. A defect confined to the
-/// worker observations leaves all routing and fencing intact. A
-/// deferred start may lose its fallback stamp.
+/// worker observations affects only the deployment shown by Describe.
 pub(crate) fn apply_state_extension(
     state: &mut WorkflowState,
     bytes: &[u8],
@@ -974,8 +1147,7 @@ pub(crate) fn apply_state_extension(
                         run_key = %state.run_key.0,
                         run_id = %state.run_id.0,
                         defect,
-                        "discarded activity observations for Describe and deferred starts. \
-                         Inherited builds and task and query routing remain intact"
+                        "discarded activity deployment observations for Describe. History and routing remain intact"
                     );
                 }
             }
@@ -996,22 +1168,32 @@ fn apply_worker_observations(
     if !workers.windows(2).all(|pair| pair[0].0 < pair[1].0) {
         return Err("activity workers out of order or listed twice");
     }
-    // A reused activity ID can match by name while referring to a later schedule.
-    for (id, schedule, _) in &workers {
-        if state
+    // A reused activity ID can match by name while referring to a later
+    // schedule. An entry without a deployment, a deployment the positional
+    // flag never saw or a disagreeing assignment means the section belongs
+    // to another image of the run.
+    for (id, schedule, observation) in &workers {
+        let activity = state
             .activities
             .get(id)
-            .is_none_or(|activity| activity.schedule_event_id != *schedule)
+            .filter(|activity| activity.schedule_event_id == *schedule)
+            .ok_or("activity worker without its pending schedule")?;
+        if observation.last_deployment.is_none()
+            || !activity.worker_versioning.deployment_seen
+            || activity.worker_versioning.assignment != observation.assignment
         {
-            return Err("activity worker without its pending schedule");
+            return Err("activity observation disagrees with positional build data");
         }
     }
+    // Only Describe reads the deployment. The assignment is already
+    // restored from the activity builds.
     for (id, _, versioning) in workers {
         state
             .activities
             .get_mut(&id)
             .expect("validated pending schedule")
-            .worker_versioning = versioning;
+            .worker_versioning
+            .last_deployment = versioning.last_deployment;
     }
     Ok(())
 }
@@ -1444,7 +1626,7 @@ mod tests {
             .get_mut("op")
             .unwrap()
             .scheduled_event_id += 1;
-        let extension_start = old.len() + 2; // Nexus flag and absent inherited ID
+        let extension_start = old.len() + 3; // Nexus flag, absent inheritance and empty activity builds
         assert!(apply_state_extension(&mut wrong_schedule, &new[extension_start..]).is_err());
         const POSITIONAL: &str = concat!(
             "aeada2051000000000000000000000000000000007100000000000000000000000000000000b08776f726b666c6f",
@@ -1463,7 +1645,7 @@ mod tests {
         );
         let frozen_old = unhex(&format!("b4{POSITIONAL}"));
         let frozen_new = unhex(&format!(
-            "b5{POSITIONAL}0100d8aeada205010b1001026f700ece1fbe02160d1400000000"
+            "b5{POSITIONAL}010000d8aeada205010b1001026f700ece1fbe02160d1400000000"
         ));
         assert_eq!(old, frozen_old);
         assert_eq!(new, frozen_new);
@@ -1487,7 +1669,7 @@ mod tests {
             .get_mut("op")
             .unwrap()
             .delivery_stopped = true;
-        let stopped = unhex(&format!("b5{POSITIONAL}0100d8aeada205010b060001026f700e"));
+        let stopped = unhex(&format!("b5{POSITIONAL}010000d8aeada205010b060001026f700e"));
         assert_eq!(encode_workflow_state(&state).unwrap(), stopped);
         assert_eq!(workflow_state_encoded_len(&state).unwrap(), stopped.len());
         assert_eq!(decode_workflow_state(run_key(), &stopped).unwrap(), state);
@@ -1501,7 +1683,7 @@ mod tests {
             .unwrap()
             .last_attempt_complete_time = Some(at(0));
         let both = unhex(&format!(
-            "b5{POSITIONAL}0100d8aeada205010b1501026f700ece1fbe02160d140000000001026f700e"
+            "b5{POSITIONAL}010000d8aeada205010b1501026f700ece1fbe02160d140000000001026f700e"
         ));
         assert_eq!(encode_workflow_state(&state).unwrap(), both);
         assert_eq!(decode_workflow_state(run_key(), &both).unwrap(), state);
@@ -1514,6 +1696,20 @@ mod tests {
         );
         let missing_nexus = encode(&HotState(&inherited)).unwrap();
         assert!(decode_workflow_state(run_key(), &missing_nexus).is_err());
+        let mut unexpected_nexus = encode(&(
+            WORKFLOW_STATE_V5,
+            &inherited,
+            false,
+            &inherited.inherited_build_id,
+            0u8,
+        ))
+        .unwrap();
+        unexpected_nexus.extend(encode_state_extension(&inherited).unwrap());
+        let error = decode_workflow_state(run_key(), &unexpected_nexus).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<StateExtensionError>().unwrap().defect,
+            "Nexus attempt extension and TKW5 flag disagree"
+        );
         let mut held = state.clone();
         held.admitted_updates.insert("u".into());
         held.held_update_callbacks.insert(
@@ -1541,7 +1737,8 @@ mod tests {
                 });
             }
             let mut frozen =
-                postcard::to_allocvec(&(WORKFLOW_STATE_V5, &held, true, None::<BuildId>)).unwrap();
+                postcard::to_allocvec(&(WORKFLOW_STATE_V5, &held, true, None::<BuildId>, 0u8))
+                    .unwrap();
             held.pending_workflow_task
                 .as_mut()
                 .unwrap()
@@ -2205,12 +2402,249 @@ mod tests {
     }
 
     #[test]
+    fn tkw5_requires_nexus_inheritance_or_activity_builds() {
+        let run = layout_state();
+        let bytes = encode(&(WORKFLOW_STATE_V5, &run, false, None::<BuildId>, 0u8)).unwrap();
+        let error = decode_workflow_state(run_key(), &bytes).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<StateExtensionError>().unwrap().defect,
+            "invalid TKW5 routing or Nexus data"
+        );
+    }
+
+    fn pending_offer(offered: tokeira_kernel::OfferedBuild) -> tokeira_kernel::ActivityState {
+        let mut pending = activity("a");
+        pending.deployment = None;
+        pending.build_id = Some(BuildId(String::new()));
+        pending.started_at = None;
+        pending.started_event_id = None;
+        pending.worker_versioning.offered_build = Some(offered);
+        pending
+    }
+
+    fn run_with(activities: Vec<tokeira_kernel::ActivityState>) -> WorkflowState {
+        let mut run = layout_state();
+        run.activities.clear();
+        for activity in activities {
+            run.activities
+                .insert(activity.activity_id.clone(), activity);
+        }
+        run
+    }
+
+    fn defect(error: anyhow::Error) -> &'static str {
+        error.downcast_ref::<StateExtensionError>().unwrap().defect
+    }
+
+    #[test]
+    fn offered_builds_are_positional_and_only_for_pending_compatible_attempts() {
+        use tokeira_kernel::OfferedBuild;
+        let build = OfferedBuild::Build(BuildId("b".into()));
+        for (offered, frozen) in [
+            (build.clone(), "0101610a000001010162"),
+            (OfferedBuild::Unversioned, "0101610a00000100"),
+        ] {
+            let run = run_with(vec![pending_offer(offered)]);
+            assert_eq!(
+                encode(&ActivityBuilds::capture(&run)).unwrap(),
+                unhex(frozen)
+            );
+            let bytes = encode_workflow_state(&run).unwrap();
+            assert!(is_tkw5(&bytes));
+            assert_eq!(decode_workflow_state(run.run_key, &bytes).unwrap(), run);
+        }
+
+        // A start, the workflow arm or an empty build never carries an
+        // offer. The commit refuses such a state before it is written, and
+        // the reader refuses its bytes.
+        let mut started = pending_offer(build.clone());
+        started.started_at = Some(at(1));
+        let mut recorded_start = pending_offer(build.clone());
+        recorded_start.started_event_id = Some(9);
+        let mut workflow_arm = pending_offer(build.clone());
+        workflow_arm.worker_versioning.assignment =
+            Some(tokeira_kernel::ActivityBuildAssignment::Workflow);
+        let mut independent = pending_offer(build);
+        independent.build_id = Some(BuildId("other".into()));
+        let empty = pending_offer(OfferedBuild::Build(BuildId(String::new())));
+        for activity in [started, recorded_start, workflow_arm, independent, empty] {
+            let run = run_with(vec![activity]);
+            let expected = "offered build without a pending compatible attempt";
+            assert_eq!(validate_state_extension(&run), Err(expected));
+            assert_eq!(defect(encode_workflow_state(&run).unwrap_err()), expected);
+            assert_eq!(
+                defect(workflow_state_encoded_len(&run).unwrap_err()),
+                expected
+            );
+            let bytes = encode(&HotState(&run)).unwrap();
+            assert_eq!(
+                defect(decode_workflow_state(run_key(), &bytes).unwrap_err()),
+                expected
+            );
+        }
+    }
+
+    // Each refusal names the positional record that cannot belong to the
+    // run it was read with.
+    #[test]
+    fn activity_builds_refuse_records_that_do_not_fit_the_run() {
+        let entry = |id: &str, schedule: i64| ActivityBuild {
+            id: id.into(),
+            schedule,
+            assignment: Some(tokeira_kernel::ActivityBuildAssignment::Workflow),
+            deployment_seen: false,
+            offered: None,
+        };
+        let mut first = activity("a");
+        first.schedule_event_id = 5;
+        let mut second = activity("b");
+        second.schedule_event_id = 6;
+        let run = run_with(vec![first, second]);
+        let empty = ActivityBuild {
+            assignment: None,
+            ..entry("a", 5)
+        };
+        for (builds, expected) in [
+            (
+                vec![entry("b", 6), entry("a", 5)],
+                "activity builds out of order or listed twice",
+            ),
+            (
+                vec![entry("a", 5), entry("a", 5)],
+                "activity builds out of order or listed twice",
+            ),
+            (
+                vec![entry("c", 5)],
+                "activity build without its pending schedule",
+            ),
+            (
+                vec![entry("a", 6)],
+                "activity build without its pending schedule",
+            ),
+            (vec![empty], "empty positional activity build"),
+        ] {
+            let mut target = run.clone();
+            assert_eq!(ActivityBuilds(builds).apply(&mut target), Err(expected));
+        }
+        let mut target = run.clone();
+        ActivityBuilds(vec![entry("a", 5), entry("b", 6)])
+            .apply(&mut target)
+            .unwrap();
+        assert!(
+            target
+                .activities
+                .values()
+                .all(|activity| activity.worker_versioning.assignment
+                    == Some(tokeira_kernel::ActivityBuildAssignment::Workflow))
+        );
+    }
+
+    // Section 14 belongs to the image of the run it was written with. An
+    // entry that disagrees with the positional data is dropped for Describe,
+    // and the run still loads with its positional data intact.
+    #[test]
+    fn worker_observations_disagreeing_with_positional_data_are_discarded() {
+        let independent =
+            tokeira_kernel::ActivityBuildAssignment::Independent(BuildId("other".into()));
+        let mut seen = activity("a");
+        seen.schedule_event_id = 5;
+        seen.worker_versioning.deployment_seen = true;
+        seen.worker_versioning.assignment = Some(independent.clone());
+        let run = run_with(vec![seen]);
+        let observation =
+            |deployment: bool, assignment| tokeira_kernel::state::ActivityVersioning {
+                last_deployment: deployment.then(|| version("v1")),
+                assignment,
+                ..Default::default()
+            };
+        let mut unseen = run.clone();
+        unseen
+            .activities
+            .get_mut("a")
+            .unwrap()
+            .worker_versioning
+            .deployment_seen = false;
+        unseen
+            .activities
+            .get_mut("a")
+            .unwrap()
+            .worker_versioning
+            .assignment = None;
+        for (target, entry) in [
+            (&run, observation(false, Some(independent.clone()))),
+            (&unseen, observation(true, None)),
+            (
+                &run,
+                observation(
+                    true,
+                    Some(tokeira_kernel::ActivityBuildAssignment::Workflow),
+                ),
+            ),
+        ] {
+            let payload = encode(&vec![("a".to_owned(), 5i64, entry)]).unwrap();
+            let mut applied = target.clone();
+            assert_eq!(
+                apply_worker_observations(&mut applied, &payload),
+                Err("activity observation disagrees with positional build data")
+            );
+            let mut bytes = encode(&HotState(target)).unwrap();
+            bytes.extend(
+                encode_extension(
+                    WORKFLOW_STATE_EXTENSION_MAGIC,
+                    &[ExtensionSection {
+                        tag: WORKER_OBSERVATIONS_SECTION,
+                        payload,
+                    }],
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                &decode_workflow_state(target.run_key, &bytes).unwrap(),
+                target
+            );
+        }
+        let agreeing = encode(&vec![(
+            "a".to_owned(),
+            5i64,
+            observation(true, Some(independent)),
+        )])
+        .unwrap();
+        let mut applied = run.clone();
+        apply_worker_observations(&mut applied, &agreeing).unwrap();
+        assert_eq!(
+            applied.activities["a"].worker_versioning.last_deployment,
+            Some(version("v1"))
+        );
+    }
+
+    // Go SDK workers ask activities to follow the workflow's build by
+    // default. Without a versioned worker such a run has nothing to keep
+    // beside its positional state.
+    #[test]
+    fn unversioned_compatible_activity_keeps_tkw4() {
+        let mut compatible = activity("a");
+        compatible.deployment = None;
+        compatible.build_id = Some(BuildId(String::new()));
+        compatible.started_at = None;
+        compatible.started_event_id = None;
+        let mut run = layout_state();
+        run.activities.clear();
+        run.activities.insert("a".into(), compatible);
+        let bytes = encode_workflow_state(&run).unwrap();
+        assert_eq!(
+            workflow_state_envelope(&bytes),
+            WORKFLOW_STATE_ENVELOPE_VERSION
+        );
+        assert_eq!(decode_workflow_state(run.run_key, &bytes).unwrap(), run);
+    }
+
+    #[test]
     fn inherited_build_is_positional_even_without_worker_observations() {
         let mut run = layout_state();
         run.build_id = Some(BuildId("current".into()));
         run.inherited_build_id = Some(BuildId("parent".into()));
         let mut frozen = encode(&(WORKFLOW_STATE_V5, &run)).unwrap();
-        frozen.extend(unhex("000106706172656e74"));
+        frozen.extend(unhex("000106706172656e7400"));
         assert_eq!(encode_workflow_state(&run).unwrap(), frozen);
         assert_eq!(workflow_state_encoded_len(&run).unwrap(), frozen.len());
         assert_eq!(decode_workflow_state(run.run_key, &frozen).unwrap(), run);
@@ -2241,6 +2675,7 @@ mod tests {
         state.activities.insert("a".into(), independent);
         let mut restored = state.clone();
         let worker = &mut state.activities.get_mut("a").unwrap().worker_versioning;
+        worker.deployment_seen = true;
         worker.last_deployment = Some(version("v1"));
         worker.assignment = Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
             BuildId("other".into()),
@@ -2255,11 +2690,16 @@ mod tests {
         // Freeze both enum discriminants as well as the order of the fields
         // and the schedule IDs. A round trip alone permits a coordinated reorder.
         let frozen = unhex(concat!(
-            "d8aeada205010e1802",
+            "d8aeada205010e1201",
             "01610a0101640276310101056f74686572",
-            "01620c000100",
         ));
         assert_eq!(encode_state_extension(&state).unwrap(), frozen);
+        let builds = ActivityBuilds::capture(&state);
+        assert_eq!(
+            encode(&builds).unwrap(),
+            unhex("0201610a0101056f74686572010001620c01000000")
+        );
+        builds.apply(&mut restored).unwrap();
         apply_state_extension(&mut restored, &frozen).unwrap();
         assert_eq!(restored, state);
     }
@@ -2271,6 +2711,7 @@ mod tests {
         assert!(state.versioning_info.is_none());
         let old = state.clone();
         let worker = &mut state.activities.get_mut("a").unwrap().worker_versioning;
+        worker.deployment_seen = true;
         worker.last_deployment = Some(version("v1"));
         worker.assignment = Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
             BuildId("other".into()),
@@ -2286,6 +2727,9 @@ mod tests {
         run.activities.insert("a".into(), activity("a"));
         run.activities.insert("b".into(), activity("b"));
         run.inherited_build_id = Some(BuildId("parent".into()));
+        for activity in run.activities.values_mut() {
+            activity.worker_versioning.deployment_seen = true;
+        }
         let mut observed = run.clone();
         for activity in observed.activities.values_mut() {
             activity.worker_versioning.last_deployment = Some(version("v1"));
@@ -2307,8 +2751,7 @@ mod tests {
         assert_eq!(*value, DebugValue::Counter(1));
     }
 
-    #[test]
-    fn discarded_worker_observations_preserve_activity_dispatch() {
+    fn scheduled_builds() -> WorkflowState {
         let mut run = layout_state();
         run.activities.clear();
         run.build_id = Some(BuildId("b".into()));
@@ -2323,7 +2766,7 @@ mod tests {
                     header: None,
                     request_eager_execution: false,
                     use_workflow_build_id: linked,
-                    retry_policy: None,
+                    retry_policy: activity(id).retry_policy,
                     deployment: None,
                     build_id: None,
                     schedule_to_close_timeout: None,
@@ -2335,31 +2778,45 @@ mod tests {
             )
             .collect();
         let request = completion(&run, None, VersioningBehavior::Unspecified, schedules);
-        let state = BasicKernel
+        BasicKernel
             .apply(
                 LoadedRun::Existing(run),
                 Command::WorkflowTaskCompleted(request),
             )
             .unwrap()
-            .next_state;
-        let home = tokeira_types::ShardId(0);
-        let rows = crate::derive_activity_dispatch(&state, home).unwrap();
+            .next_state
+    }
+
+    // Replace any observations with an unreadable section. A legacy run
+    // without a deployment start writes none, so this also covers a reader
+    // that finds the section where none was written.
+    fn discard_observations(state: &WorkflowState) -> WorkflowState {
         let mut sections = decode_extension(
             WORKFLOW_STATE_EXTENSION_MAGIC,
-            &encode_state_extension(&state).unwrap(),
+            &encode_state_extension(state).unwrap(),
         )
         .unwrap();
-        sections
-            .iter_mut()
-            .find(|section| section.tag == WORKER_OBSERVATIONS_SECTION)
-            .unwrap()
-            .payload = vec![0xff];
+        sections.retain(|section| section.tag != WORKER_OBSERVATIONS_SECTION);
+        sections.push(ExtensionSection {
+            tag: WORKER_OBSERVATIONS_SECTION,
+            payload: vec![0xff],
+        });
+        sections.sort_by_key(|section| section.tag);
         let extension = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections).unwrap();
-        let bytes = with_extension(&state, &extension);
-        let restored = decode_workflow_state(state.run_key, &bytes).unwrap();
+        let mut bytes = encode(&HotState(state)).unwrap();
+        bytes.extend(extension);
+        decode_workflow_state(state.run_key, &bytes).unwrap()
+    }
+
+    #[test]
+    fn discarded_worker_observations_preserve_activity_dispatch() {
+        let state = scheduled_builds();
+        let home = tokeira_types::ShardId(0);
+        let rows = crate::derive_activity_dispatch(&state, home).unwrap();
+        let restored = discard_observations(&state);
         assert_eq!(
             restored.activities["linked"].worker_versioning.assignment,
-            None
+            Some(tokeira_kernel::ActivityBuildAssignment::Workflow)
         );
         assert_eq!(
             restored
@@ -2377,6 +2834,77 @@ mod tests {
             crate::derive_activity_dispatch(&restored, home).unwrap(),
             rows
         );
+    }
+
+    #[test]
+    fn discarded_worker_observations_preserve_transient_timeout_cancel_and_next_start() {
+        let stamp = tokeira_kernel::WorkerVersionStamp::versioned(&BuildId("b".into()));
+        let state = discard_observations(&scheduled_builds());
+        let activity = &state.activities["linked"];
+        let receipt = tokeira_kernel::ActivityStartReceipt {
+            request_id: Uuid::from_u128(42),
+            schedule_event_id: activity.schedule_event_id,
+            attempt: activity.attempt,
+            offered_stamp: activity.stamp,
+            worker_identity: WorkerIdentity("worker".into()),
+            selected_queue: state.activity_dispatch_queue(activity),
+            dispatch_revision: 0,
+        };
+        let now = activity.scheduled_at;
+        let start = BasicKernel
+            .apply_activity_started(
+                LoadedRun::Existing(state),
+                tokeira_kernel::ActivityStartRequest {
+                    request_id: Some(receipt.request_id),
+                    activity_id: "linked".into(),
+                    identity: receipt.worker_identity.clone(),
+                    principal: None,
+                    deployment: None,
+                    worker_version: Some(stamp.clone()),
+                    mode: tokeira_kernel::ActivityStartMode::Poll,
+                    now,
+                },
+            )
+            .unwrap();
+        assert!(start.history_events.is_empty());
+        let mut started = start.next_state;
+        assert_eq!(
+            started.activities["linked"].worker_versioning.assignment,
+            Some(tokeira_kernel::ActivityBuildAssignment::Workflow)
+        );
+        started
+            .activity_start_receipts
+            .insert("linked".into(), receipt);
+        let restored = discard_observations(&started);
+        for resolution in [
+            tokeira_kernel::ActivityResolution::TimedOut {
+                timeout_type: "START_TO_CLOSE".into(),
+                retry_state: tokeira_kernel::RetryState::Timeout,
+                failure: None,
+            },
+            tokeira_kernel::ActivityResolution::Canceled { details: None },
+        ] {
+            let mut run = restored.clone();
+            run.activities.get_mut("linked").unwrap().cancel_requested = matches!(
+                resolution,
+                tokeira_kernel::ActivityResolution::Canceled { .. }
+            );
+            let closed = BasicKernel
+                .apply(
+                    LoadedRun::Existing(run),
+                    Command::ActivityResolved(tokeira_kernel::ActivityResolvedRequest {
+                        activity_id: "linked".into(),
+                        worker_version: None,
+                        worker_identity: None,
+                        resolution,
+                        request: RequestContext::unattributed(now),
+                        now,
+                    }),
+                )
+                .unwrap();
+            assert!(matches!(&closed.history_events[0].kind,
+                HistoryEventKind::ActivityTaskStartedWithVersion { worker_version, .. } if worker_version == &stamp));
+        }
     }
 
     #[test]

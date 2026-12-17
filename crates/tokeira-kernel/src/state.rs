@@ -769,11 +769,58 @@ impl WorkflowState {
         use_workflow_build_id.then(|| BuildId(String::new()))
     }
 
-    /// Resolve the activity's queue before applying deployment routing.
-    /// On initial dispatch, discovery and retry, a compatible activity follows
-    /// the current assignment or, if absent, the latest opted-in stamp. Either
-    /// can change after scheduling. Independent activities use their own queue
-    /// (service/history/worker_versioning_util.go:213-236 @ v1.32.0).
+    /// The legacy build a compatible attempt resolves to without a recorded
+    /// offer: the assignment, or else the latest opted-in stamp. `None` means
+    /// unversioned workers, which is every run that never opts in.
+    pub(crate) fn compatible_legacy_build(&self) -> Option<BuildId> {
+        self.assigned_build_id().cloned().or_else(|| {
+            self.versioning_info
+                .as_ref()?
+                .most_recent_worker_version_stamp
+                .as_ref()?
+                .assigned_build()
+        })
+    }
+
+    /// Whether moving the run's legacy build must leave this attempt's
+    /// offer where it is.
+    ///
+    /// Only a pending attempt of an activity scheduled without a workflow
+    /// assignment qualifies. v1.32.0 routes it by the old compatible-version
+    /// directive, and nothing reschedules it when the run's stamp moves, so
+    /// matching keeps it in its backlog
+    /// (service/history/worker_versioning_util.go:213-236 and
+    /// service/history/api/respondworkflowtaskcompleted/api.go:231-243 @ v1.32.0).
+    /// An attempt that follows the workflow's assignment never sees a move:
+    /// once a workflow task has completed, a start on another build is
+    /// refused (service/history/workflow/mutable_state_impl.go:3663-3669 @ v1.32.0).
+    /// A paused run or activity has no offer in matching.
+    pub(crate) fn keeps_offer_on_move(&self, activity: &ActivityState) -> bool {
+        self.status == ExecutionStatus::Running
+            && self.deployment.is_none()
+            && self.effective_behavior() == VersioningBehavior::Unspecified
+            && activity.deployment.is_none()
+            && activity.build_id.as_ref().is_some_and(|id| id.0.is_empty())
+            && activity.worker_versioning.assignment != Some(ActivityBuildAssignment::Workflow)
+            && activity.worker_versioning.offered_build.is_none()
+            && activity.started_at.is_none()
+            && activity.started_event_id.is_none()
+            && activity.pause_info.is_none()
+    }
+
+    /// Resolve the queue before applying matching rules.
+    ///
+    /// A compatible attempt uses the current assignment or, if absent, the
+    /// latest opted-in stamp, unless it holds an offer recorded when the
+    /// run's build moved after the attempt was offered. v1.32.0 re-resolves
+    /// such a spooled task from its backlog, through redirect rules that
+    /// are disabled by default, and gives each new attempt a fresh
+    /// directive (service/history/worker_versioning_util.go:213-236,
+    /// service/matching/task_queue_partition_manager.go:889-950,952-973 and
+    /// common/dynamicconfig/constants.go:1169-1173 @ v1.32.0). An attempt
+    /// that follows the workflow's assignment never holds an offer: the
+    /// assignment cannot move once a workflow task has completed
+    /// (service/history/workflow/mutable_state_impl.go:3663-3669 @ v1.32.0).
     pub fn activity_dispatch_queue(&self, activity: &ActivityState) -> QueueKey {
         let deployment = activity
             .deployment
@@ -784,13 +831,11 @@ impl WorkflowState {
         } else if self.effective_behavior() != VersioningBehavior::Unspecified {
             None
         } else if activity.build_id.as_ref().is_some_and(|id| id.0.is_empty()) {
-            self.assigned_build_id().cloned().or_else(|| {
-                self.versioning_info
-                    .as_ref()?
-                    .most_recent_worker_version_stamp
-                    .as_ref()?
-                    .assigned_build()
-            })
+            match &activity.worker_versioning.offered_build {
+                Some(OfferedBuild::Unversioned) => None,
+                Some(OfferedBuild::Build(build)) => Some(build.clone()),
+                None => self.compatible_legacy_build(),
+            }
         } else {
             activity.build_id.clone()
         };
@@ -1177,14 +1222,49 @@ pub enum ActivityBuildAssignment {
     Independent(BuildId),
 }
 
-/// Observations for Describe and delayed start stamps. Routing can change
-/// before a retry starts, so a prospective version cannot stand in for them.
+/// Where matching still holds an attempt after the run's legacy build moved.
+///
+/// v1.32.0 leaves a spooled task in the backlog it was offered on and
+/// re-resolves it from there: a build directive from that build's backlog,
+/// a nil directive from the unversioned backlog
+/// (service/history/worker_versioning_util.go:227-236 and
+/// service/matching/task_queue_partition_manager.go:889-950,952-973 @ v1.32.0).
+/// Unversioned is an explicit variant because an empty build is not a
+/// build: it would read as the compatible flag of a positional build.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OfferedBuild {
+    /// The attempt was offered to unversioned workers, before the run had
+    /// any legacy build.
+    Unversioned,
+    /// The attempt was offered on this legacy build.
+    Build(BuildId),
+}
+
+/// A pending activity's build assignment, worker history and offered build.
+///
+/// Storage keeps `assignment`, `deployment_seen` and `offered_build`
+/// beside the run's positional state because history and routing depend on
+/// them. `last_deployment` only feeds Describe and may be discarded. The
+/// assignment survives retries. The offered build belongs to one attempt.
+/// A run that never opts in leaves all four empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityVersioning {
     /// A start without a deployment retains the last named version.
     pub last_deployment: Option<WorkerDeploymentVersionRef>,
     /// Absent for deployment-only workers without a prior legacy assignment.
     pub assignment: Option<ActivityBuildAssignment>,
+    /// Whether `last_deployment` was ever set. A deployment start leaves a
+    /// transient start without a fallback stamp even when the deployment
+    /// name and build for Describe are no longer available.
+    #[serde(skip)]
+    pub deployment_seen: bool,
+    /// Where the current attempt was offered, recorded only when the run's
+    /// legacy build moved while the attempt was in matching. `None` means
+    /// the attempt resolves from the run as it stands. Only an activity
+    /// scheduled without a workflow assignment records one, and a start, a
+    /// retry or a fencing control edit clears it.
+    #[serde(skip)]
+    pub offered_build: Option<OfferedBuild>,
 }
 
 impl ActivityVersioning {
@@ -1195,7 +1275,7 @@ impl ActivityVersioning {
         Self {
             assignment: (use_workflow_build_id && assigned)
                 .then_some(ActivityBuildAssignment::Workflow),
-            last_deployment: None,
+            ..Self::default()
         }
     }
 
@@ -1208,7 +1288,12 @@ impl ActivityVersioning {
         // leave earlier attempts' observations intact, even on transient starts
         // (common/worker_versioning/worker_versioning.go:546-561 and
         // service/history/workflow/mutable_state_impl.go:4379-4382,4403-4406,4455-4472 @ v1.32.0).
+        // The receipt now holds the accepted queue. A retry is a new attempt
+        // whose directive is resolved when it becomes due
+        // (service/history/timer_queue_active_task_executor.go:591-610 @ v1.32.0).
+        self.offered_build = None;
         if let Some(version) = deployment {
+            self.deployment_seen = true;
             self.last_deployment = Some(version);
         } else if self.assignment != Some(ActivityBuildAssignment::Workflow)
             && let Some(build) = build.filter(|id| !id.0.is_empty())
@@ -1295,7 +1380,8 @@ pub struct ActivityState {
     /// failing attempt's `started_identity`.
     #[serde(default)]
     pub retry_last_worker_identity: Option<WorkerIdentity>,
-    /// Kept in the run extension to preserve the positional activity layout.
+    /// Stored beside the run to preserve the shared activity layout.
+    /// Only the deployment identity for Describe can be discarded.
     #[serde(skip)]
     pub worker_versioning: ActivityVersioning,
     /// Latest worker heartbeat progress for this activity.

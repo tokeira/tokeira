@@ -3154,7 +3154,10 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
         let mut next_state = state.clone();
         next_state.transition_seq = state.transition_seq.next();
         let mut next_activity = current;
+        // The pause fences the offer. Its unpause resolves the build afresh
+        // (service/history/transfer_queue_active_task_executor.go:276 @ v1.32.0).
         next_activity.stamp += 1;
+        next_activity.worker_versioning.offered_build = None;
         next_activity.current_attempt_scheduled_at = None;
         next_activity.pause_info = Some(pause_info_for_rule(rule, now));
         next_state

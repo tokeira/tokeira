@@ -3725,12 +3725,10 @@ async fn restore_without_worker_observations(
     key: tokeira_types::RunKey,
 ) -> Arc<InMemoryStore> {
     let mut bytes = store.snapshot().await.unwrap();
-    let magic = codec::encode(&SNAPSHOT_EXTENSION_MAGIC).unwrap();
-    let offset = bytes
-        .windows(magic.len())
-        .rposition(|part| part == magic)
-        .unwrap();
-    let (_, mut sections): (u32, Vec<(u32, Vec<u8>)>) = codec::decode(&bytes[offset..]).unwrap();
+    let trailer = tokeira_storage::memory::snapshot_trailer(&bytes);
+    let offset = bytes.len() - trailer.len();
+    let (magic, mut sections): (u32, Vec<(u32, Vec<u8>)>) = codec::decode(trailer).unwrap();
+    assert_eq!(magic, SNAPSHOT_EXTENSION_MAGIC);
     let (_, runs) = sections
         .iter_mut()
         .find(|(tag, _)| *tag == RUN_STATE_EXTENSION_SECTION)

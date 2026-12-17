@@ -1423,7 +1423,7 @@ impl BasicKernel {
         let activity_ids: Vec<_> = builder.state.activities.keys().cloned().collect();
         for activity_id in activity_ids {
             if let Some(activity) = builder.state.activities.get_mut(&activity_id) {
-                activity.stamp += 1;
+                activity.invalidate_offer();
                 builder
                     .activity_ops
                     .push(ActivityOp::Upsert(activity.clone()));
@@ -1475,7 +1475,7 @@ impl BasicKernel {
                 if activity.started_event_id.is_some() || activity.pause_info.is_some() {
                     continue;
                 }
-                activity.stamp += 1;
+                activity.invalidate_offer();
                 activity.clone()
             };
             builder
@@ -1611,7 +1611,7 @@ impl BasicKernel {
                     internal_per_ns_task_queue_refusal(&activity.task_queue.0, &run_task_queue.0),
                 ));
             }
-            activity.stamp += 1;
+            activity.invalidate_offer();
             if activity.started_at.is_none()
                 && let Some(reschedule_at) = req.reschedule_at.get(&activity_id)
             {
@@ -1669,7 +1669,7 @@ impl BasicKernel {
             pause_id.clone_into(&mut activity.pause_request_id);
             // A running worker must still be able to complete.
             if activity.started_event_id.is_none() {
-                activity.stamp += 1;
+                activity.invalidate_offer();
             }
             activity.pause_info = Some(ActivityPauseInfo {
                 pause_time: req.now,
@@ -1716,7 +1716,7 @@ impl BasicKernel {
                 activity.pause_request_id.clear();
                 // Fence the old delivery even for running attempts
                 // (service/history/workflow/activity.go:380-389 @ v1.32.0).
-                activity.stamp += 1;
+                activity.invalidate_offer();
                 if req.reset_attempts {
                     activity.attempt = 1;
                 }
@@ -1796,7 +1796,7 @@ impl BasicKernel {
                     // Restoring options invalidates their timers separately
                     // from any scheduled-reset regeneration
                     // (`ResetActivity`, activity.go:326-343 @ v1.31.0).
-                    activity.stamp += 1;
+                    activity.invalidate_offer();
                 }
 
                 // Clear the pause even when an attempt owns the activity.
@@ -1806,11 +1806,11 @@ impl BasicKernel {
                 if was_paused && !req.keep_paused {
                     activity.pause_info = None;
                     activity.pause_request_id.clear();
-                    activity.stamp += 1;
+                    activity.invalidate_offer();
                 }
                 if !was_started && activity.pause_info.is_none() {
                     if !was_paused {
-                        activity.stamp += 1;
+                        activity.invalidate_offer();
                     }
                     if req.reset_heartbeat {
                         // No worker owns a scheduled activity, so there is no
@@ -2085,6 +2085,21 @@ impl BasicKernel {
         let mut builder = TransitionBuilder::new(state, req.now, None);
         builder.start_workflow_task(req)?;
         if let Some(build) = build {
+            // Once a workflow task has completed, only redirect info from a
+            // redirect rule lets a start move the assignment, and Tokeira
+            // refuses those rules. A start on any other build is a task left
+            // on an old queue, refused whether or not the run has an
+            // assignment; matching drops it and keeps polling
+            // (service/history/workflow/mutable_state_impl.go:3658-3669,9077-9079
+            // and service/matching/matching_engine.go:809-819 @ v1.32.0).
+            // Before the first completion the run has no activities, so a
+            // reassignment moves nothing else
+            // (service/history/workflow/workflow_task_state_machine.go:224-241 @ v1.32.0).
+            if builder.state.previous_started_event_id != 0
+                && builder.state.assigned_build_id() != Some(&build)
+            {
+                return Err(Reject::ObsoleteDispatchBuildId);
+            }
             builder.state.assign_build(&build);
         }
 
@@ -5726,10 +5741,22 @@ fn expect_open(loaded: LoadedRun) -> Result<WorkflowState, Reject> {
 // (common/dynamicconfig/constants.go:1169-1173, service/frontend/workflow_handler.go:5604-5606
 // and service/history/workflow/mutable_state_impl.go:3658-3679,4363-4377 @ v1.32.0).
 impl ActivityState {
+    // Control edits fence the old delivery. Its backlog build must not
+    // leak into the replacement, even if the attempt number is unchanged:
+    // v1.32.0's regenerated task reads a fresh directive
+    // (service/history/transfer_queue_active_task_executor.go:276 @ v1.32.0).
+    fn invalidate_offer(&mut self) {
+        self.stamp += 1;
+        self.worker_versioning.offered_build = None;
+    }
+
     // A missing terminal stamp falls back to the last versioned build, never
     // to an opted-out poll or a deployment. The receipt fixes the actual
-    // attempt, even when the pending queue has since changed
-    // (service/history/workflow/mutable_state_impl.go:4312-4338,4455-4472 @ v1.32.0).
+    // attempt, even when the pending queue has since changed. v1.32.0 reads
+    // this from durable activity info on a timeout or cancellation, so every
+    // input here is positional run state or the required receipt section,
+    // never the discardable Describe observations
+    // (service/history/workflow/mutable_state_impl.go:4303-4338,4455-4472,4598,4809 @ v1.32.0).
     fn transient_stamp(&self, state: &WorkflowState) -> Option<WorkerVersionStamp> {
         let build = match self.worker_versioning.assignment.as_ref()? {
             crate::ActivityBuildAssignment::Independent(build) => build,
@@ -5743,7 +5770,7 @@ impl ActivityState {
                     // start on that same queue instead reports the workflow
                     // build and no deployment (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:591-611
                     // and common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
-                    if self.worker_versioning.last_deployment.is_some() {
+                    if self.worker_versioning.deployment_seen {
                         return None;
                     }
                     state.assigned_build_id()?
@@ -5901,7 +5928,7 @@ fn refresh_pending_activities(state: &mut WorkflowState, elapsed: Duration) {
         .values_mut()
         .filter(|a| a.started_at.is_none())
     {
-        activity.stamp += 1;
+        activity.invalidate_offer();
         if let Some(scheduled) = &mut activity.current_attempt_scheduled_at {
             *scheduled = deadline_after(*scheduled, elapsed);
         }
@@ -8401,6 +8428,48 @@ struct TransitionBuilder {
     /// Scheduling also occurs in infallible finishing callbacks. Preserve the
     /// allocation failure until finish, which must never expose a partial copy.
     allocation_error: Option<Reject>,
+    /// Attempts in matching whose offer must stay put if this transition
+    /// moves the run's legacy build. Captured before any change.
+    offers_in_matching: Option<OffersInMatching>,
+}
+
+/// The legacy build that offered attempts resolved to when a transition
+/// began, and the incarnations that were already due then.
+#[derive(Debug)]
+struct OffersInMatching {
+    /// `None` is the unversioned queue.
+    build: Option<BuildId>,
+    /// Schedule event, attempt and stamp of each due attempt. A schedule
+    /// event names one activity of the run, so no ID is copied.
+    attempts: SmallVec<[(i64, u32, u64); 4]>,
+}
+
+impl OffersInMatching {
+    // An attempt due at or before the transition's time is in matching or
+    // is about to be, as v1.32.0's transfer or retry timer task would have
+    // pushed it with the directive it read then. An attempt still in
+    // backoff records nothing and resolves afresh when its timer fires
+    // (service/history/timer_queue_active_task_executor.go:591-610 @ v1.32.0).
+    // An unversioned run captures too, because a completion that records an
+    // opted-in stamp moves its attempts' resolution from unversioned workers
+    // to a build. The build is read only when an attempt is due.
+    fn capture(state: &WorkflowState, now: OffsetDateTime) -> Option<Self> {
+        let attempts: SmallVec<[(i64, u32, u64); 4]> = state
+            .activities
+            .values()
+            .filter(|activity| {
+                state.keeps_offer_on_move(activity)
+                    && activity
+                        .current_attempt_scheduled_at
+                        .is_none_or(|due| due <= now)
+            })
+            .map(|activity| (activity.schedule_event_id, activity.attempt, activity.stamp))
+            .collect();
+        (!attempts.is_empty()).then(|| Self {
+            build: state.compatible_legacy_build(),
+            attempts,
+        })
+    }
 }
 
 /// Forget the run's lost updates before the kernel applies its next command:
@@ -8479,6 +8548,7 @@ impl TransitionBuilder {
         // a half-empty authenticated identity remains attributable
         // (`common/headers/headers.go:148-162 @ v1.31.0`).
         let principal = principal.filter(|principal| !principal.is_empty());
+        let offers_in_matching = OffersInMatching::capture(&state, now);
         Self {
             state,
             now,
@@ -8495,6 +8565,7 @@ impl TransitionBuilder {
             finishing_step: false,
             resurrection: UpdateSlots::default(),
             allocation_error: None,
+            offers_in_matching,
         }
     }
 
@@ -10196,6 +10267,48 @@ impl TransitionBuilder {
         }
     }
 
+    // When this transition moves the run's legacy build, an attempt of an
+    // activity scheduled without a workflow assignment that was already in
+    // matching stays where it was offered. v1.32.0 leaves that task in its
+    // backlog and re-resolves it from there: a build's backlog by its build
+    // directive, the unversioned backlog by a nil directive
+    // (service/history/worker_versioning_util.go:227-236 and
+    // service/matching/task_queue_partition_manager.go:889-950,952-973 @ v1.32.0).
+    // While such attempts exist, only a completion on an unassigned run moves
+    // the build, since it records whatever stamp the worker reports
+    // (service/history/api/respondworkflowtaskcompleted/api.go:231-243 @ v1.32.0).
+    // The record rides on the transition that moves the build, so neither
+    // delivery nor recovery needs a write of its own. A fencing edit in the
+    // same transition changes the incarnation, and its replacement resolves
+    // afresh.
+    fn record_moved_offers(&mut self) {
+        let Some(OffersInMatching { build, attempts }) = self.offers_in_matching.take() else {
+            return;
+        };
+        if self.state.compatible_legacy_build() == build {
+            return;
+        }
+        let offered = build.map_or(crate::OfferedBuild::Unversioned, crate::OfferedBuild::Build);
+        let ids: Vec<_> = self
+            .state
+            .activities
+            .values()
+            .filter(|activity| {
+                attempts.contains(&(activity.schedule_event_id, activity.attempt, activity.stamp))
+                    && self.state.keeps_offer_on_move(activity)
+            })
+            .map(|activity| activity.activity_id.clone())
+            .collect();
+        for id in ids {
+            self.state
+                .activities
+                .get_mut(&id)
+                .expect("checked pending activity")
+                .worker_versioning
+                .offered_build = Some(offered.clone());
+        }
+    }
+
     /// Consume the builder and produce the final
     /// [`Transition`]. Increments `transition_seq` exactly
     /// once.
@@ -10217,6 +10330,7 @@ impl TransitionBuilder {
         // at many sites; this one step keeps the history-admitted set with it.
         keep_history_admitted_within_admitted(&mut self.state);
         self.state.retain_activity_start_receipts();
+        self.record_moved_offers();
         self.state.transition_seq = self.state.transition_seq.next();
         debug_assert_eq!(self.history_events.len(), self.event_principals.len());
         let events_numbered_at_close = self
@@ -10475,6 +10589,14 @@ pub enum Reject {
         "cannot attach more than {limit} callbacks to a workflow ({existing} callbacks already attached)"
     )]
     CompletionCallbackLimitExceeded { limit: usize, existing: usize },
+    /// A start reached the run on a build other than its assignment after a
+    /// workflow task had completed. Without redirect rules this is a task
+    /// left on an old queue; the poll path drops it and keeps polling, as
+    /// matching does with v1.32.0's `ObsoleteDispatchBuildId`
+    /// (service/history/workflow/mutable_state_impl.go:3663-3669 and
+    /// service/matching/matching_engine.go:809-819 @ v1.32.0).
+    #[error("dispatch build ID is not the workflow's current build ID")]
+    ObsoleteDispatchBuildId,
     /// A `WorkflowTaskStarted` was issued but the pending WFT
     /// has already been started.
     #[error("workflow task already started: logical_seq={logical_seq}")]

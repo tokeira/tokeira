@@ -1,5 +1,5 @@
 kind: fixed
-body: Runs and resets keep inherited builds and worker stamps. Compatible activities follow the workflow's current assignment, or else the latest opted-in worker stamp, on every attempt.
+body: Inherited builds and stamps survive runs and resets, a pending activity keeps its offered build when the stamp moves, and after a completion tasks start only on the run's build.
 time: 2026-12-17T10:36:05+00:00
 custom:
     Slice: 8a741406-e00e-40bc-95cd-76430e88ba61

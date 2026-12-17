@@ -2763,3 +2763,98 @@ async fn standalone_rebuild_offers_pending_attempt_at_its_deadline() {
         );
     }
 }
+
+// The activity validators parse a run ID; history then validates it as it
+// loads the execution, so a form only the parse takes is refused before any
+// call touches the run, and an upper-case URN names the same run
+// (service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
+#[tokio::test]
+async fn a_run_id_history_cannot_validate_leaves_the_activity_untouched() {
+    let h = Harness::new();
+    let run = "00000000-0000-4000-8000-0000000000b1";
+    let mut trace = Trace::default();
+    h.start("strict", run, &mut trace).await;
+    let unbraced = format!("x{run}y");
+    let assert_refused = |error: Status| {
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "RunId is not valid UUID.");
+    };
+    assert_refused(
+        h.grpc
+            .describe_activity_execution(Request::new(
+                workflowservice::DescribeActivityExecutionRequest {
+                    namespace: "default".into(),
+                    activity_id: "strict".into(),
+                    run_id: unbraced.clone(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err(),
+    );
+    assert_refused(
+        h.grpc
+            .terminate_activity_execution(Request::new(
+                workflowservice::TerminateActivityExecutionRequest {
+                    namespace: "default".into(),
+                    activity_id: "strict".into(),
+                    run_id: unbraced.clone(),
+                    request_id: "terminate".into(),
+                    identity: "client".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err(),
+    );
+    assert_refused(
+        h.grpc
+            .delete_activity_execution(Request::new(
+                workflowservice::DeleteActivityExecutionRequest {
+                    namespace: "default".into(),
+                    activity_id: "strict".into(),
+                    run_id: unbraced.clone(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err(),
+    );
+    assert_refused(
+        h.grpc
+            .respond_activity_task_completed_by_id(Request::new(
+                workflowservice::RespondActivityTaskCompletedByIdRequest {
+                    namespace: "default".into(),
+                    activity_id: "strict".into(),
+                    run_id: unbraced,
+                    identity: "worker".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        h.bridge
+            .describe(ExecutionKey::new(&h.namespace, "strict", run))
+            .await
+            .unwrap()
+            .status,
+        ActivityStatus::Scheduled
+    );
+    let upper_urn = format!("URN:UUID:{}", run.to_uppercase());
+    let described = h
+        .grpc
+        .describe_activity_execution(Request::new(
+            workflowservice::DescribeActivityExecutionRequest {
+                namespace: "default".into(),
+                activity_id: "strict".into(),
+                run_id: upper_urn,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(described.info.unwrap().run_id, run);
+}

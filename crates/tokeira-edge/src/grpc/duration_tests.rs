@@ -953,6 +953,83 @@ proptest! {
     }
 }
 
+// From the wire command on, a target ID with NUL past a pending limit gets
+// the limit's answer: v1.32.0 checks the limit after the attribute validator
+// and before anything stores the ID
+// (service/history/workflow_task_completed_handler.go:1006-1008,1294-1296 @ v1.32.0).
+#[test]
+fn a_nul_target_past_a_pending_limit_answers_the_limit() {
+    let signal = |workflow_id: &str| {
+        Attributes::SignalExternalWorkflowExecutionCommandAttributes(
+            command::SignalExternalWorkflowExecutionCommandAttributes {
+                execution: Some(proto_common::WorkflowExecution {
+                    workflow_id: workflow_id.into(),
+                    ..Default::default()
+                }),
+                signal_name: "go".into(),
+                ..Default::default()
+            },
+        )
+    };
+    let cancel = |workflow_id: &str| {
+        Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+            command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                workflow_id: workflow_id.into(),
+                ..Default::default()
+            },
+        )
+    };
+    for (attributes, limits, expected, message) in [
+        (
+            [signal("first"), signal("w\0")],
+            tokeira_kernel::WorkflowTaskCompletionLimits {
+                pending_signals: Some(1),
+                ..Default::default()
+            },
+            Cause::PendingSignalsLimitExceeded,
+            "the number of pending signals to external workflows, 1, has reached the \
+             per-workflow limit of 1",
+        ),
+        (
+            [cancel("first"), cancel("w\0")],
+            tokeira_kernel::WorkflowTaskCompletionLimits {
+                pending_cancel_requests: Some(1),
+                ..Default::default()
+            },
+            Cause::PendingRequestCancelLimitExceeded,
+            "the number of pending requests to cancel external workflows, 1, has reached \
+             the per-workflow limit of 1",
+        ),
+    ] {
+        let commands: Vec<_> = attributes
+            .into_iter()
+            .map(|attributes| {
+                proto_command_to_workflow_command(
+                    command::Command {
+                        attributes: Some(attributes),
+                        ..Default::default()
+                    },
+                    "default",
+                )
+                .unwrap()
+            })
+            .collect();
+        let (state, mut request) = completion(commands[0].clone());
+        request.commands = commands;
+        request.limits = limits;
+        assert_eq!(
+            BasicKernel.apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            ),
+            Err(Reject::InvalidCommandAttributes {
+                cause: expected,
+                message: Some(message.into()),
+            })
+        );
+    }
+}
+
 #[test]
 fn nul_commands_reach_task_failure_with_their_attribute_cause() {
     let sa = Some(proto_common::SearchAttributes {

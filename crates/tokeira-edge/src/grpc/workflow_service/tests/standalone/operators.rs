@@ -1,7 +1,10 @@
 //! Wire checks for activity operators with and without a standalone bridge.
 
 use super::*;
-use tokeira_proto::common::{RetryPolicy, WorkflowExecution};
+use tokeira_proto::{
+    common::{RetryPolicy, WorkflowExecution},
+    public::temporal::api::update::v1 as update,
+};
 use workflowservice::{
     PauseActivityExecutionRequest, PauseActivityRequest, ResetActivityExecutionRequest,
     ResetActivityRequest, UnpauseActivityExecutionRequest, UnpauseActivityRequest,
@@ -748,5 +751,87 @@ async fn pause_ownership_and_closed_workflow_errors() -> Result<()> {
         assert_eq!(error.code(), tonic::Code::NotFound);
         assert_eq!(error.message(), "workflow execution already completed");
     }
+    Ok(())
+}
+
+// These calls leave a run ID's form to the workflow's history, which takes
+// any form google/uuid validates, an upper-case URN prefix included, and
+// refuses the rest as it loads the run
+// (service/history/api/pauseactivity/api.go:26-33;
+// service/history/api/pollupdate/api.go:29-36;
+// service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
+#[tokio::test]
+async fn activity_operators_and_update_polls_take_every_form_history_validates() -> Result<()> {
+    let (service, runtime, wf, run, token) =
+        crate::workflow_service::started_heartbeat_activity().await?;
+    let grpc = WorkflowServiceGrpc::new(service);
+    let upper_urn = format!("URN:UUID:{}", run.0.to_string().to_uppercase());
+    let unbraced = format!("x{}y", run.0);
+    grpc.pause_activity_execution(Request::new(PauseActivityExecutionRequest {
+        namespace: "default".into(),
+        workflow_id: wf.0.clone(),
+        run_id: upper_urn.clone(),
+        activity_id: token.activity_id.clone(),
+        identity: "client".into(),
+        ..Default::default()
+    }))
+    .await?;
+    grpc.unpause_activity(Request::new(UnpauseActivityRequest {
+        namespace: "default".into(),
+        execution: Some(WorkflowExecution {
+            workflow_id: wf.0.clone(),
+            run_id: upper_urn.clone(),
+        }),
+        activity: Some(unpause_activity_request::Activity::Id(
+            token.activity_id.clone(),
+        )),
+        ..Default::default()
+    }))
+    .await?;
+    let LoadedRun::Existing(state) = runtime.repo().load_run(token.run_key).await? else {
+        panic!("missing run")
+    };
+    assert!(state.activities[&token.activity_id].pause_info.is_none());
+    let refused = grpc
+        .pause_activity(Request::new(PauseActivityRequest {
+            namespace: "default".into(),
+            execution: Some(WorkflowExecution {
+                workflow_id: wf.0.clone(),
+                run_id: unbraced.clone(),
+            }),
+            activity: Some(pause_activity_request::Activity::Id(
+                token.activity_id.clone(),
+            )),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert_eq!(refused.message(), "RunId is not valid UUID.");
+
+    let poll = |run_id: &str| {
+        Request::new(workflowservice::PollWorkflowExecutionUpdateRequest {
+            namespace: "default".into(),
+            update_ref: Some(update::UpdateRef {
+                workflow_execution: Some(WorkflowExecution {
+                    workflow_id: wf.0.clone(),
+                    run_id: run_id.into(),
+                }),
+                update_id: "no-such-update".into(),
+            }),
+            ..Default::default()
+        })
+    };
+    let unknown = grpc
+        .poll_workflow_execution_update(poll(&upper_urn))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code(), tonic::Code::NotFound, "{unknown:?}");
+    let refused = grpc
+        .poll_workflow_execution_update(poll(&unbraced))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert_eq!(refused.message(), "RunId is not valid UUID.");
     Ok(())
 }

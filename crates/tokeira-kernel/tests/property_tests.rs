@@ -344,7 +344,14 @@ fn a_duplicate_id_answers_after_the_pending_limit() {
             (
                 WorkflowTaskFailedCause::PendingActivitiesLimitExceeded,
                 "activities",
-                Reject::DuplicateActivityId("activity-0".into()),
+                Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(22),
+                    message: Some(
+                        "invalid history builder state for action: \
+                         add-activitytask-scheduled-event, ActivityID: activity-0"
+                            .into(),
+                    ),
+                },
             )
         };
         assert_eq!(

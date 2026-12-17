@@ -565,11 +565,9 @@ impl WorkflowServiceGrpc {
                 }
             }
         } else {
-            // The run id was parsed on admission. v1.32.0's store reads any form
-            // google/uuid parses as the same 16 bytes, so the key takes the
-            // standard form a stored run carries (common/primitives/uuid.go:19-25 @ v1.32.0).
-            translate::go_uuid(&run_id, translate::GoUuid::Parse)
-                .map_or(run_id, |run_id| run_id.to_string())
+            // The activity validators parsed the ID on admission; history
+            // validates it more strictly as it loads the execution.
+            crate::chasm_activity::standalone_run_id(&run_id)?
         };
         Ok(tokeira_chasm::ExecutionKey::new(
             namespace_id.0.to_string(),
@@ -983,7 +981,9 @@ fn validate_sa_run_id(run_id: &str) -> Result<(), Status> {
 /// (chasm/lib/activity/handler.go:377-398, service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
 fn validate_workflow_activity_run_id(run_id: &str) -> Result<(), Status> {
     if !run_id.is_empty() && translate::go_uuid(run_id, translate::GoUuid::Validate).is_none() {
-        return Err(Status::invalid_argument("RunId is not valid UUID."));
+        return Err(Status::invalid_argument(
+            crate::workflow_service::HISTORY_INVALID_RUN_ID,
+        ));
     }
     Ok(())
 }

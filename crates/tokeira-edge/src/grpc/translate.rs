@@ -7294,7 +7294,7 @@ fn protocol_message_sizes(body: Option<&prost_types::Any>) -> CommandPayloadSize
 // A wire fault must go through completion so the failed task and its
 // replacement commit together. Keep the supplied names for diagnostics
 // when the kernel fills omitted continue-as-new fields from the run.
-// service/history/api/command_attr_validator.go:81-127,145-162,183-194,
+// service/history/api/command_attr_validator.go:81-127,141-195,
 // 263-298,308-348,397-452,467-546 @ v1.32.0.
 #[allow(deprecated)] // The target namespace still travels by name on the wire.
 fn invalid_command_attributes(
@@ -7335,12 +7335,20 @@ fn invalid_command_attributes(
         // answer is the missing timer's.
         Attributes::StartTimerCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadStartTimerAttributes,
-            timer_id_length_error("StartTimerCommand", &a.timer_id)
-                .or_else(|| invalid_timer_duration(a)),
+            timer_id_error("StartTimerCommand", &a.timer_id).or_else(|| invalid_timer_duration(a)),
         ),
         Attributes::CancelTimerCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadCancelTimerAttributes,
-            timer_id_length_error("CancelTimerCommand", &a.timer_id),
+            timer_id_error("CancelTimerCommand", &a.timer_id),
+        ),
+        // The validator's only check; an unknown or already cancelled
+        // activity is the kernel's to find
+        // (service/history/api/command_attr_validator.go:165-177 @ v1.32.0).
+        Attributes::RequestCancelActivityTaskCommandAttributes(a) => (
+            WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
+            (a.scheduled_event_id <= 0).then(|| {
+                "ScheduledEventId is not set on RequestCancelActivityTaskCommand.".to_owned()
+            }),
         ),
         Attributes::ScheduleActivityTaskCommandAttributes(a) => {
             let queue_error = activity_task_queue_error(a.task_queue.as_ref());
@@ -7490,7 +7498,12 @@ fn activity_task_queue_error(task_queue: Option<&taskqueue_proto::TaskQueue>) ->
     .then(|| "taskQueue length exceeds limit".to_owned())
 }
 
-fn timer_id_length_error(command: &str, id: &str) -> Option<String> {
+// An empty ID, then its length, as both timer validators check them
+// (service/history/api/command_attr_validator.go:153-158,190-195 @ v1.32.0).
+fn timer_id_error(command: &str, id: &str) -> Option<String> {
+    if id.is_empty() {
+        return Some(format!("TimerId is not set on {command}."));
+    }
     exceeds_id_length_limit(id).then(|| format!(
         "TimerId on {command} exceeds length limit. TimerId={id} Length={} Limit={MAX_ID_LENGTH_LIMIT}",
         id.len()

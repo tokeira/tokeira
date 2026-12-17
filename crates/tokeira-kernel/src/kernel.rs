@@ -6400,11 +6400,19 @@ fn apply_start_timer(
     fire_at: OffsetDateTime,
     workflow_task_completed_event_id: i64,
 ) -> Result<bool, Reject> {
+    // A running timer's ID fails the task with the mutable state's caller
+    // error. It is the last check v1.32.0 makes on the command
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:778-794;
+    // service/history/workflow/mutable_state_impl.go:85-86,5388-5405 @ v1.32.0).
     if builder.state.timers.contains_key(&timer_id) {
-        return Err(Reject::DuplicateTimerId(timer_id));
+        return Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(START_TIMER_DUPLICATE_ID),
+            message: Some(invalid_history_action(
+                "add-timer-started-event",
+                &format!("TimerID: {timer_id}"),
+            )),
+        });
     }
-    // The duplicate check is the last v1.32.0 makes on the command
-    // (service/history/workflow/mutable_state_impl.go:5388-5405 @ v1.32.0).
     reject_nul_text(
         WorkflowTaskFailedCause::BadStartTimerAttributes,
         [("TimerId", timer_id.as_str())],
@@ -6422,6 +6430,40 @@ fn apply_start_timer(
     builder.state.timers.insert(timer_id, timer.clone());
     builder.timer_ops.push(TimerOp::Upsert(timer));
     Ok(false)
+}
+
+/// `WORKFLOW_TASK_FAILED_CAUSE_START_TIMER_DUPLICATE_ID`, which has no named
+/// variant (proto/upstream/temporal/api/enums/v1/failed_cause.proto:30).
+const START_TIMER_DUPLICATE_ID: i32 = 12;
+
+/// `WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID`, which has no
+/// named variant (proto/upstream/temporal/api/enums/v1/failed_cause.proto:42).
+const SCHEDULE_ACTIVITY_DUPLICATE_ID: i32 = 22;
+
+/// `WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES`,
+/// which has no named variant (proto/upstream/temporal/api/enums/v1/failed_cause.proto:77).
+const BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES: i32 = 34;
+
+/// The mutable state's caller error: the action's log tag, then the detail
+/// naming what it could not act on
+/// (`createCallerError`, service/history/workflow/mutable_state_impl.go:85-86;
+/// common/log/tag/values.go:41,47,52,54 @ v1.32.0).
+fn invalid_history_action(action: &str, detail: &str) -> String {
+    format!("invalid history builder state for action: {action}, {detail}")
+}
+
+/// A cancel request for an activity that is neither pending nor finished in
+/// this task's buffered events, or whose cancel is already requested
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:689-697;
+/// service/history/workflow/mutable_state_impl.go:4623-4656 @ v1.32.0).
+fn reject_activity_cancel_request(scheduled_event_id: i64) -> Reject {
+    Reject::InvalidCommandAttributes {
+        cause: WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
+        message: Some(invalid_history_action(
+            "add-activitytask-cancel-requested-event",
+            &format!("ScheduledEventID: {scheduled_event_id}"),
+        )),
+    }
 }
 
 /// The causes of the four close commands. Complete and cancel have no named
@@ -6514,10 +6556,18 @@ fn apply_workflow_command(
                 "activities",
             )?;
             // v1.32.0 finds a duplicate ID only when it adds the scheduled
-            // event, after the input size and the pending limit
-            // (workflow_task_completed_handler.go:513-558 @ v1.32.0).
+            // event, after the input size and the pending limit, and fails
+            // the task with the mutable state's caller error
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:513-559;
+            // service/history/workflow/mutable_state_impl.go:85-86,4195-4211 @ v1.32.0).
             if builder.state.activities.contains_key(&activity_id) {
-                return Err(Reject::DuplicateActivityId(activity_id));
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(SCHEDULE_ACTIVITY_DUPLICATE_ID),
+                    message: Some(invalid_history_action(
+                        "add-activitytask-scheduled-event",
+                        &format!("ActivityID: {activity_id}"),
+                    )),
+                });
             }
             // Adding the event is the last check v1.32.0 makes on the command.
             reject_nul_text(
@@ -7140,18 +7190,12 @@ fn apply_workflow_command(
                     });
                     return Ok(false);
                 }
-                return Err(Reject::InvalidCommandAttributes {
-                    cause: WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
-                    message: Some(format!("ScheduledEventID: {scheduled_event_id}")),
-                });
+                return Err(reject_activity_cancel_request(scheduled_event_id));
             };
             // Duplicate cancellation is a caller error too
-            // (mutable_state_impl.go:4379-4388 @ v1.31.0).
+            // (service/history/workflow/mutable_state_impl.go:4646-4655 @ v1.32.0).
             if activity.cancel_requested {
-                return Err(Reject::InvalidCommandAttributes {
-                    cause: WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
-                    message: Some(format!("ScheduledEventID: {scheduled_event_id}")),
-                });
+                return Err(reject_activity_cancel_request(scheduled_event_id));
             }
             builder.emit(HistoryEventKind::ActivityTaskCancelRequested {
                 workflow_task_completed_event_id,
@@ -7243,9 +7287,9 @@ fn apply_workflow_command(
             // service/history/workflow/mutable_state_impl.go:85-86,5477-5501 @ v1.32.0).
             Err(Reject::InvalidCommandAttributes {
                 cause: WorkflowTaskFailedCause::BadCancelTimerAttributes,
-                message: Some(format!(
-                    "invalid history builder state for action: add-timer-canceled-event, \
-                     TimerID: {timer_id}"
+                message: Some(invalid_history_action(
+                    "add-timer-canceled-event",
+                    &format!("TimerID: {timer_id}"),
                 )),
             })
         }
@@ -7376,9 +7420,14 @@ fn apply_workflow_command(
                 WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
                 "child workflow executions",
             )?;
-            // Children are keyed by workflow ID here. v1.32.0 keys them by
-            // initiated event and has no such check, so a duplicate is refused
-            // where v1.32.0 adds the initiated event, after the child limit
+            // Deliberate deviation. v1.32.0 keys pending children by
+            // initiated event and has no such check, so it records both
+            // initiated events. Tokeira's stored state keys a run's children
+            // by workflow ID and cannot hold two, and re-keying it would
+            // change the stored format. The duplicate is refused where
+            // v1.32.0 adds the initiated event, after the child limit; this
+            // reject does not fail the task, so the completion call answers
+            // INTERNAL, nothing commits and the task times out
             // (workflow_task_completed_handler.go:1243-1262 @ v1.32.0).
             if builder.state.children.contains_key(&child_workflow_id) {
                 return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
@@ -7810,21 +7859,51 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::CancelNexusOperation { scheduled_event_id } => {
-            let pending = builder
+            // v1.32.0 fails the task for an operation that is not pending or
+            // whose cancel is already requested. An operation that finished
+            // while this task ran has its terminal event buffered; the cancel
+            // request is still recorded, so the workflow's replay matches, and
+            // nothing else happens. Tokeira drops a finished operation from
+            // the pending set when its terminal event arrives, so an operation
+            // that is not pending is either buffered or unknown
+            // (components/nexusoperations/workflow/commands.go:243-323;
+            // components/nexusoperations/events.go:175,211,242,272 @ v1.32.0).
+            let Some(pending) = builder
                 .state
                 .pending_nexus_operations
                 .values()
                 .find(|pending| pending.scheduled_event_id == scheduled_event_id)
                 .cloned()
-                .ok_or_else(|| {
-                    Reject::UnknownNexusOperation(format!(
-                        "scheduled_event_id={scheduled_event_id}"
-                    ))
-                })?;
+            else {
+                if builder.state.buffered_events.iter().any(|buffered| {
+                    nexus_terminal_scheduled_event_id(&buffered.kind) == Some(scheduled_event_id)
+                }) {
+                    builder.emit(HistoryEventKind::NexusOperationCancelRequested {
+                        scheduled_event_id,
+                        workflow_task_completed_event_id,
+                    });
+                    return Ok(false);
+                }
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(
+                        BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES,
+                    ),
+                    message: Some(format!(
+                        "requested cancelation for a non-existing or already completed \
+                         operation with scheduled event ID of {scheduled_event_id}"
+                    )),
+                });
+            };
             if pending.cancellation.is_some() {
-                return Err(Reject::NexusCancellationAlreadyRequested(
-                    pending.operation_id,
-                ));
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(
+                        BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES,
+                    ),
+                    message: Some(format!(
+                        "cancelation was already requested for an operation with scheduled \
+                         event ID {scheduled_event_id}"
+                    )),
+                });
             }
             let requested_event_id =
                 builder.emit(HistoryEventKind::NexusOperationCancelRequested {
@@ -10877,6 +10956,31 @@ fn activity_finish_scheduled_event_id(kind: &HistoryEventKind) -> Option<i64> {
     }
 }
 
+/// The scheduled event a buffered Nexus terminal event resolves, as v1.32.0's
+/// filter matches it: completed, failed, canceled or timed out
+/// (`makeNexusOperationTerminalEventFilter`,
+/// components/nexusoperations/workflow/commands.go:343-358 @ v1.32.0).
+fn nexus_terminal_scheduled_event_id(kind: &HistoryEventKind) -> Option<i64> {
+    match kind {
+        HistoryEventKind::NexusOperationCompleted {
+            scheduled_event_id, ..
+        }
+        | HistoryEventKind::NexusOperationFailed {
+            scheduled_event_id, ..
+        }
+        | HistoryEventKind::NexusOperationCanceled {
+            scheduled_event_id, ..
+        }
+        | HistoryEventKind::NexusOperationCanceledWithFailure {
+            scheduled_event_id, ..
+        }
+        | HistoryEventKind::NexusOperationTimedOut {
+            scheduled_event_id, ..
+        } => Some(*scheduled_event_id),
+        _ => None,
+    }
+}
+
 /// The canonical details payload for an immediately-cancelled unstarted
 /// activity: `payloads.EncodeString("ACTIVITY_ID_NOT_STARTED")` — a single
 /// json/plain payload (`activityCancellationMsgActivityNotStarted`,
@@ -11025,14 +11129,6 @@ pub enum Reject {
     /// has not been started yet.
     #[error("workflow task not started: logical_seq={logical_seq}")]
     WorkflowTaskNotStarted { logical_seq: u64 },
-    /// A `ScheduleActivity` command used an activity ID that
-    /// is already in the open set.
-    #[error("duplicate activity id: {0}")]
-    DuplicateActivityId(String),
-    /// A `StartTimer` command used a timer ID that is already
-    /// in the open set.
-    #[error("duplicate timer id: {0}")]
-    DuplicateTimerId(String),
     /// An operation referenced an activity that does not exist
     /// in the open set.
     #[error("unknown activity: {0}")]
@@ -11151,10 +11247,6 @@ pub enum Reject {
     /// fence that prevents a double re-dispatch.
     #[error("nexus operation not backing off: {0}")]
     NexusOperationNotBackingOff(String),
-    /// A workflow attempted to request cancellation more than once for the same
-    /// pending Nexus operation.
-    #[error("nexus cancellation already requested: {0}")]
-    NexusCancellationAlreadyRequested(String),
     /// An attempt outcome or retry referenced an operation without a cancellation
     /// child.
     #[error("unknown nexus cancellation: {0}")]

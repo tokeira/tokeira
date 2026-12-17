@@ -6903,16 +6903,12 @@ impl WorkflowService {
                     .describe_execution(
                         &req.namespace,
                         &req.workflow_id,
+                        // The gRPC frontend has refused a bad ID already;
+                        // this keeps its text for any other caller.
                         req.run_id
                             .as_deref()
-                            .map(|value| Uuid::parse_str(value).map(RunId))
-                            .transpose()
-                            .map_err(|err| {
-                                EdgeError::BadRequest(format!(
-                                    "invalid run_id `{}`: {err}",
-                                    req.run_id.as_deref().unwrap_or_default()
-                                ))
-                            })?,
+                            .map(|value| validated_run_id(value, FRONTEND_INVALID_RUN_ID))
+                            .transpose()?,
                     )
                     .await
                     .map_err(EdgeError::from)?
@@ -7763,23 +7759,13 @@ impl WorkflowService {
                     .await?;
 
                 // The frontend leaves the run ID's form to history, which
-                // refuses one google/uuid does not validate as it loads the run
-                // (service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
-                let run_id = req
-                    .run_id
-                    .as_deref()
-                    .map(|run_id| {
-                        crate::grpc::translate::go_uuid(
-                            run_id,
-                            crate::grpc::translate::GoUuid::Validate,
-                        )
-                        .map(|run_id| run_id.to_string())
-                        .ok_or_else(|| EdgeError::BadRequest("RunId is not valid UUID.".to_owned()))
-                    })
-                    .transpose()?;
-
+                // refuses one google/uuid does not validate as it loads the run.
                 let run_key = self
-                    .resolve_execution_run_key(&req.namespace, &req.workflow_id, run_id.as_deref())
+                    .resolve_execution_run_key(
+                        &req.namespace,
+                        &req.workflow_id,
+                        req.run_id.as_deref(),
+                    )
                     .await?;
 
                 let state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
@@ -10068,23 +10054,22 @@ impl WorkflowService {
                     .await?;
 
                 let workflow_id = req.workflow_id.clone();
-                let execution =
-                    ExecutionRef {
-                        namespace_id: ctx.namespace_id()?,
-                        workflow_id: tokeira_types::WorkflowId(workflow_id),
-                        // A run-id-pinned query targets exactly that run
-                        // (queryworkflow/api.go:53-62 resolves the current run
-                        // only when the request's run id is empty). A malformed
-                        // run id is rejected up front, as the frontend's
-                        // validateExecution does (workflow_handler.go:3134
-                        // @ v1.31.0).
-                        run_id: match req.run_id.as_deref().filter(|value| !value.is_empty()) {
-                            Some(value) => Some(RunId(Uuid::parse_str(value).map_err(|_| {
-                                EdgeError::BadRequest("Invalid RunId.".to_string())
-                            })?)),
-                            None => None,
-                        },
-                    };
+                let execution = ExecutionRef {
+                    namespace_id: ctx.namespace_id()?,
+                    workflow_id: tokeira_types::WorkflowId(workflow_id),
+                    // A run-id-pinned query targets exactly that run
+                    // (queryworkflow/api.go:53-62 resolves the current run
+                    // only when the request's run id is empty). A malformed
+                    // run id is rejected up front, as the frontend's
+                    // validateExecution does (workflow_handler.go:3134
+                    // @ v1.31.0).
+                    run_id: req
+                        .run_id
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .map(|value| validated_run_id(value, FRONTEND_INVALID_RUN_ID))
+                        .transpose()?,
+                };
 
                 let result = self
                     .runtime
@@ -10176,18 +10161,19 @@ impl WorkflowService {
                     .as_deref()
                     .filter(|value| !value.is_empty())
                 {
-                    let first_execution_run_id = Uuid::parse_str(first_execution_run_id)
-                        .map(RunId)
-                        .map_err(|err| {
-                            EdgeError::BadRequest(format!(
-                                "invalid first_execution_run_id `{first_execution_run_id}`: {err}"
-                            ))
-                        })?;
-                    if state.first_execution_run_id != Some(first_execution_run_id) {
-                        return Err(EdgeError::WorkflowNotFound {
-                            namespace: req.namespace.clone(),
-                            workflow_id: req.workflow_id.clone(),
-                        });
+                    // v1.32.0 never validates this ID: it compares it, as
+                    // sent, with the stored chain's first run ID, which is in
+                    // the standard form. Any other text, another form of the
+                    // same UUID included, finds no execution
+                    // (service/history/api/updateworkflow/api.go:109-111;
+                    // service/history/consts/const.go:55 @ v1.32.0).
+                    let stored = state
+                        .first_execution_run_id
+                        .map(|run_id| run_id.0.to_string());
+                    if stored.as_deref() != Some(first_execution_run_id) {
+                        return Err(EdgeError::NotFound(
+                            "workflow execution not found".to_owned(),
+                        ));
                     }
                 }
 
@@ -10908,13 +10894,16 @@ impl WorkflowService {
         Ok(ExecutionRef {
             namespace_id: ctx.namespace_id,
             workflow_id: WorkflowId(workflow_ref.workflow_id.clone()),
+            // v1.32.0's batcher sends each listed ID, unchecked, through the
+            // frontend call for the item, which validates it as any request's
+            // (service/worker/batcher/activities.go:255-300 @ v1.32.0). The
+            // batch keeps only the item's outcome, and every refusing layer
+            // answers INVALID_ARGUMENT, so one text serves.
             run_id: workflow_ref
                 .run_id
                 .as_deref()
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|err| EdgeError::BadRequest(err.to_string()))?
-                .map(RunId),
+                .map(|run_id| validated_run_id(run_id, FRONTEND_INVALID_RUN_ID))
+                .transpose()?,
         })
     }
 
@@ -11887,15 +11876,34 @@ fn map_update_lifecycle_error(
     }
 }
 
-/// A request's run ID: absent when empty, and a UUID otherwise.
+/// The frontend's answer to a run ID google/uuid's `Validate` refuses
+/// (`validateExecution`, service/frontend/validators.go:15-28 @ v1.32.0).
+pub(crate) const FRONTEND_INVALID_RUN_ID: &str = "Invalid RunId.";
+
+/// History's answer to a run ID google/uuid's `Validate` refuses, given as it
+/// loads the run for any call the frontend passes on unchecked
+/// (service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
+pub(crate) const HISTORY_INVALID_RUN_ID: &str = "RunId is not valid UUID.";
+
+/// A run ID as v1.32.0 reads one before it loads the run: google/uuid's
+/// `Validate`, which takes a `urn:uuid:` prefix in any case and a
+/// 38-character form only inside braces. The store then reads the ID as its
+/// 16 bytes (common/primitives/uuid.go:19-25 @ v1.32.0), so every form
+/// `Validate` takes names the same run; Tokeira keeps the parsed UUID.
+/// `refusal` is the text of the layer that refuses it, as `INVALID_ARGUMENT`.
+pub(crate) fn validated_run_id(value: &str, refusal: &str) -> EdgeResult<RunId> {
+    crate::grpc::translate::go_uuid(value, crate::grpc::translate::GoUuid::Validate)
+        .map(RunId)
+        .ok_or_else(|| EdgeError::BadRequest(refusal.to_owned()))
+}
+
+/// A request's run ID: absent when empty, and otherwise validated as history
+/// validates it on load. Calls whose frontend checks the ID first have
+/// already refused a bad one with the frontend's own text.
 fn parse_request_run_id(run_id: Option<&str>) -> EdgeResult<Option<RunId>> {
     run_id
         .filter(|value| !value.is_empty())
-        .map(|value| {
-            Uuid::parse_str(value)
-                .map(RunId)
-                .map_err(|err| EdgeError::BadRequest(format!("invalid run_id `{value}`: {err}")))
-        })
+        .map(|value| validated_run_id(value, HISTORY_INVALID_RUN_ID))
         .transpose()
 }
 
@@ -13251,6 +13259,67 @@ mod tests {
         Ok((service, runtime, namespace_id, workflow_id, run_id))
     }
 
+    // A batch sends each listed run ID, as listed, through the item's
+    // frontend call, which takes any form google/uuid validates and refuses
+    // the rest; only an empty ID names the current run
+    // (service/worker/batcher/activities.go:255-300;
+    // service/frontend/validators.go:15-28 @ v1.32.0).
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn batch_items_read_run_ids_as_the_frontend_validates_them() -> Result<()> {
+        let (service, _runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let ctx = super::BatchDispatchContext {
+            namespace_id,
+            namespace_name: "default".into(),
+            identity: "batch".into(),
+            edge_context: test_edge_context(),
+        };
+        let upper_urn = format!("URN:UUID:{}", run_id.0.to_string().to_uppercase());
+        let listed = crate::translate::batch::start_batch_request_to_edge(
+            tokeira_proto::workflowservice::StartBatchOperationRequest {
+                namespace: "default".into(),
+                job_id: "job".into(),
+                reason: "reason".into(),
+                executions: [upper_urn.as_str(), " "]
+                    .map(|run| tokeira_proto::common::WorkflowExecution {
+                        workflow_id: workflow_id.0.clone(),
+                        run_id: run.into(),
+                    })
+                    .into(),
+                operation: Some(
+                    tokeira_proto::workflowservice::start_batch_operation_request::Operation::TerminationOperation(
+                        Default::default(),
+                    ),
+                ),
+                ..Default::default()
+            },
+        )?
+        .executions
+        .expect("listed executions");
+        let exact = service
+            .resolve_batch_run_key(
+                &ctx,
+                &tokeira_runtime::WorkflowExecutionRef {
+                    workflow_id: workflow_id.0.clone(),
+                    run_id: Some(run_id.0.to_string()),
+                },
+            )
+            .await?;
+        assert_eq!(
+            service.resolve_batch_run_key(&ctx, &listed[0]).await?,
+            exact
+        );
+        let blank = service
+            .resolve_batch_run_key(&ctx, &listed[1])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&blank, EdgeError::BadRequest(message) if message == "Invalid RunId."),
+            "{blank:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn batch_implied_pin_is_checked_per_workflow_before_merge() -> Result<()> {
         let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
@@ -14442,6 +14511,147 @@ mod tests {
                     tokeira_kernel::HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
                 ))
         );
+        Ok(())
+    }
+
+    // Each of these fails the task, and the completion call answers
+    // INVALID_ARGUMENT with the cause and its error, as v1.32.0's handler does
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:551-559,689-697,778-794;
+    // components/nexusoperations/workflow/commands.go:262-270;
+    // service/history/api/command_attr_validator.go:153-158,165-177,190-195;
+    // service/history/api/respondworkflowtaskcompleted/api.go:487-515,776-780 @ v1.32.0).
+    #[tokio::test]
+    async fn refused_timer_activity_and_nexus_commands_fail_the_task() -> Result<()> {
+        let command = |command_type: CommandType, attributes| wire_command::Command {
+            command_type: command_type as i32,
+            attributes: Some(attributes),
+            ..Default::default()
+        };
+        let timer = |timer_id: &str| {
+            command(
+                CommandType::StartTimer,
+                Attributes::StartTimerCommandAttributes(
+                    wire_command::StartTimerCommandAttributes {
+                        timer_id: timer_id.into(),
+                        start_to_fire_timeout: Some(prost_types::Duration {
+                            seconds: 1,
+                            nanos: 0,
+                        }),
+                    },
+                ),
+            )
+        };
+        let activity = |activity_id: &str| {
+            command(
+                CommandType::ScheduleActivityTask,
+                Attributes::ScheduleActivityTaskCommandAttributes(
+                    wire_command::ScheduleActivityTaskCommandAttributes {
+                        activity_id: activity_id.into(),
+                        activity_type: Some(tokeira_proto::common::ActivityType {
+                            name: "Activity".into(),
+                        }),
+                        task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                            name: "activities".into(),
+                            ..Default::default()
+                        }),
+                        start_to_close_timeout: Some(prost_types::Duration {
+                            seconds: 10,
+                            nanos: 0,
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            )
+        };
+        let cancel_activity = |scheduled_event_id| {
+            command(
+                CommandType::RequestCancelActivityTask,
+                Attributes::RequestCancelActivityTaskCommandAttributes(
+                    wire_command::RequestCancelActivityTaskCommandAttributes { scheduled_event_id },
+                ),
+            )
+        };
+        let cases = [
+            (
+                vec![timer("t"), timer("t")],
+                tokeira_kernel::WorkflowTaskFailedCause::Reported(12),
+                "StartTimerDuplicateId: invalid history builder state for action: \
+                 add-timer-started-event, TimerID: t",
+            ),
+            (
+                vec![activity("a"), activity("a")],
+                tokeira_kernel::WorkflowTaskFailedCause::Reported(22),
+                "ScheduleActivityDuplicateId: invalid history builder state for action: \
+                 add-activitytask-scheduled-event, ActivityID: a",
+            ),
+            (
+                vec![command(
+                    CommandType::RequestCancelNexusOperation,
+                    Attributes::RequestCancelNexusOperationCommandAttributes(
+                        wire_command::RequestCancelNexusOperationCommandAttributes {
+                            scheduled_event_id: 99,
+                        },
+                    ),
+                )],
+                tokeira_kernel::WorkflowTaskFailedCause::Reported(34),
+                "BadRequestCancelNexusOperationAttributes: requested cancelation for a \
+                 non-existing or already completed operation with scheduled event ID of 99",
+            ),
+            (
+                vec![timer("")],
+                tokeira_kernel::WorkflowTaskFailedCause::BadStartTimerAttributes,
+                "BadStartTimerAttributes: TimerId is not set on StartTimerCommand.",
+            ),
+            (
+                vec![command(
+                    CommandType::CancelTimer,
+                    Attributes::CancelTimerCommandAttributes(
+                        wire_command::CancelTimerCommandAttributes {
+                            timer_id: String::new(),
+                        },
+                    ),
+                )],
+                tokeira_kernel::WorkflowTaskFailedCause::BadCancelTimerAttributes,
+                "BadCancelTimerAttributes: TimerId is not set on CancelTimerCommand.",
+            ),
+            (
+                vec![cancel_activity(99)],
+                tokeira_kernel::WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
+                "BadRequestCancelActivityAttributes: invalid history builder state for action: \
+                 add-activitytask-cancel-requested-event, ScheduledEventID: 99",
+            ),
+            (
+                vec![cancel_activity(0)],
+                tokeira_kernel::WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
+                "BadRequestCancelActivityAttributes: ScheduledEventId is not set on \
+                 RequestCancelActivityTaskCommand.",
+            ),
+        ];
+        for (commands, cause, message) in cases {
+            let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+            let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+            let task = poll_default_task(&runtime, namespace_id).await?;
+            let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+            let status = grpc
+                .respond_workflow_task_completed(wire_reply(&token, commands))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+            assert_eq!(status.message(), message);
+            assert!(
+                service
+                    .repo
+                    .read_history_to_end(task.run_key, 0)
+                    .await?
+                    .iter()
+                    .any(|event| matches!(
+                        &event.kind,
+                        tokeira_kernel::HistoryEventKind::WorkflowTaskFailed { failure_cause, .. }
+                            if *failure_cause == cause
+                    )),
+                "{message}"
+            );
+        }
         Ok(())
     }
 
@@ -17906,6 +18116,39 @@ mod tests {
             crate::translate::UpdateLifecycleStageDto::Admitted
         );
         assert!(response.outcome.is_none());
+        Ok(())
+    }
+
+    // The first-execution run ID is compared, as sent, with the stored one and
+    // never validated, so another form of the right UUID and text that is no
+    // UUID both find no execution
+    // (service/history/api/updateworkflow/api.go:109-111 @ v1.32.0).
+    #[tokio::test]
+    async fn update_compares_the_first_execution_run_id_as_sent() -> Result<()> {
+        let (service, _runtime, _namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let request = |first: &str| {
+            let mut request = update_request(
+                &workflow_id,
+                None,
+                UpdateWaitPolicyDto::Unspecified,
+                "update-first",
+            );
+            request.first_execution_run_id = Some(first.to_owned());
+            request
+        };
+        for first in [run_id.0.to_string().to_uppercase(), "not-a-uuid".to_owned()] {
+            let error = service
+                .update_workflow_execution(&HeaderMap::new(), request(&first))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, EdgeError::NotFound(message) if message == "workflow execution not found"),
+                "{first}: {error:?}"
+            );
+        }
+        service
+            .update_workflow_execution(&HeaderMap::new(), request(&run_id.0.to_string()))
+            .await?;
         Ok(())
     }
 

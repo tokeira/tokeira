@@ -5891,7 +5891,14 @@ fn reject_duplicate_activity_id() {
                 command_sizes: Vec::new(),
             })
         ),
-        Err(Reject::DuplicateActivityId("dup".into()))
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(22),
+            message: Some(
+                "invalid history builder state for action: add-activitytask-scheduled-event, \
+                 ActivityID: dup"
+                    .into()
+            ),
+        })
     );
 }
 
@@ -5945,7 +5952,13 @@ fn reject_duplicate_timer_id() {
                 command_sizes: Vec::new(),
             })
         ),
-        Err(Reject::DuplicateTimerId("dup".into()))
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(12),
+            message: Some(
+                "invalid history builder state for action: add-timer-started-event, TimerID: dup"
+                    .into()
+            ),
+        })
     );
 }
 
@@ -6564,7 +6577,11 @@ fn request_cancel_activity_unknown() {
         transition,
         Err(Reject::InvalidCommandAttributes {
             cause: tokeira_kernel::WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
-            message: Some("ScheduledEventID: 999".to_string()),
+            message: Some(
+                "invalid history builder state for action: \
+                 add-activitytask-cancel-requested-event, ScheduledEventID: 999"
+                    .to_string()
+            ),
         })
     );
 }
@@ -10471,8 +10488,94 @@ fn cancel_nexus_operation_unknown() {
 
     assert_eq!(
         reject,
-        Reject::UnknownNexusOperation("scheduled_event_id=12".into())
+        Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(34),
+            message: Some(
+                "requested cancelation for a non-existing or already completed operation \
+                 with scheduled event ID of 12"
+                    .into()
+            ),
+        }
     );
+}
+
+// A second cancel request fails the task, and a cancel for an operation that
+// finished while the task ran, its terminal event buffered, records the
+// request and nothing else
+// (components/nexusoperations/workflow/commands.go:255-323 @ v1.32.0).
+#[test]
+fn cancel_nexus_operation_twice_or_after_a_buffered_finish() {
+    let mut requested = with_pending_nexus_operation(make_open_state_with_started_wft(), "op-1");
+    requested
+        .pending_nexus_operations
+        .get_mut("op-1")
+        .unwrap()
+        .cancellation = Some(tokeira_kernel::NexusOperationCancellation {
+        requested_event_id: 5,
+        requested_time: None,
+        state: NexusOperationCancellationState::Unspecified,
+        attempt: 0,
+        last_attempt_complete_time: None,
+        last_attempt_failure: None,
+        next_attempt_at: None,
+    });
+    let cancel = vec![WorkflowCommand::CancelNexusOperation {
+        scheduled_event_id: 12,
+    }];
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(requested.clone()),
+            Command::WorkflowTaskCompleted(completion_with(&requested, cancel.clone())),
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(34),
+            message: Some(
+                "cancelation was already requested for an operation with scheduled event ID 12"
+                    .into()
+            ),
+        })
+    );
+
+    let mut finished = make_open_state_with_started_wft();
+    finished
+        .buffered_events
+        .push(tokeira_kernel::state::BufferedEvent {
+            admitted_at: now(),
+            kind: HistoryEventKind::NexusOperationCompleted {
+                operation_id: "op-1".into(),
+                scheduled_event_id: 12,
+                result: payloads("done"),
+                links: Vec::new(),
+            },
+            principal: None,
+        });
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(finished.clone()),
+            Command::WorkflowTaskCompleted(completion_with(&finished, cancel)),
+        )
+        .unwrap();
+    let cancel_requested: Vec<_> = transition
+        .history_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::NexusOperationCancelRequested {
+                    scheduled_event_id: 12,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(cancel_requested.len(), 1);
+    assert!(
+        transition
+            .dispatch_ops
+            .iter()
+            .all(|op| !matches!(op, DispatchOp::CancelNexusOperation { .. }))
+    );
+    assert!(transition.next_state.pending_nexus_operations.is_empty());
 }
 
 #[test]

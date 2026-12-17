@@ -367,24 +367,38 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - _Requirements: 2.4, 2.9–2.10, 13.4, 13.16_
 
   - [x] 3.15 Refuse NUL in incoming DSQL text and preserve query semantics.
-    - DONE. The edge checks direct calls and nested starts, and each
-      command is checked after the last check v1.32.0 makes on it. The
-      history codec and replay test preserve accepted strings. Query tests
-      cover absence, negation, mixed lists, batch selectors and DSQL
-      parameters. Ordered comparisons and both range bounds preserve byte
-      order. Tests check each SQL operator with its bound value,
-      authorization before lookup, request checks before target lookup,
-      the task match before the command order and a completion's own NUL
-      text, the command order before any target, the declared command type,
-      an earlier command's failure before a missing target, a recorded
-      deleted target, target run IDs and signal names, run IDs in each
-      google/uuid form, a missing or closed run, an expired heartbeat, a
-      query held under either token encoding, schedule aliases before
-      stored text, command priorities, NUL after each command's last check,
-      a NUL target or timer behind its limit or duplicate check, size and
-      limit checks before a NUL search value or a duplicate ID, queue text
-      in errors, activity queues, one count per answer, one completion
-      outcome per call, a forward with no answer, task failure and delivery
-      of the replacement. An ignored live test checks the DSQL text
-      restriction.
+    - DONE. The edge checks direct calls and nested starts, and each command
+      is checked after the last check v1.32.0 makes on it. The history codec
+      and replay test preserve accepted strings. Query tests cover absence,
+      negation, mixed lists, batch selectors and DSQL parameters. Ordered
+      comparisons and both range bounds preserve byte order. Tests check
+      each SQL operator with its bound value, authorization before lookup,
+      request checks before target lookup, the task match before the command
+      order and a completion's own NUL text, the command order before any
+      target, the declared command type, an earlier command's failure before
+      a missing target, a recorded deleted target, target run IDs and signal
+      names, run IDs in each form `Validate` takes with the frontend's or
+      history's refusal, on standalone activity, operator, update poll and
+      batch calls, a first execution run ID compared as sent, a missing or
+      closed run, an expired heartbeat, a query held under either token
+      encoding, schedule aliases before stored text, command priorities, NUL
+      after each command's last check, a NUL target or timer behind its
+      limit or duplicate check, from the wire command through the kernel,
+      size and limit checks before a NUL search value or a duplicate ID,
+      queue text in errors, activity queues, one count per answer, one
+      completion outcome per call, a forward with no answer, task failure
+      and delivery of the replacement. An ignored live test checks the DSQL
+      text restriction.
     - _Requirements: 13.20, 13.23–13.25_
+
+  - [x] 3.16 Fail the workflow task for commands the run's state refuses.
+    - DONE. A reused timer or activity ID, an empty timer ID, an activity
+      cancel with no scheduled event ID or no pending activity, and a Nexus
+      cancel of no pending operation or a second cancel fail the task with
+      v1.32.0's cause and text, and the completion call answers
+      `InvalidArgument`. A cancel of an operation whose finish is buffered
+      records the request only. Kernel tests check each cause and text,
+      the duplicate activity after its pending limit, and both Nexus
+      cases. An edge test sends each command over the wire and checks the
+      call's answer and the recorded failure.
+    - _Requirements: 13.24, 13.26_

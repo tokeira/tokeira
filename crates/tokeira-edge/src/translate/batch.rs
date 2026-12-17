@@ -748,10 +748,13 @@ pub fn batch_operation_state_to_proto(value: BatchOperationState) -> enums::Batc
     }
 }
 
+// Only an empty run ID means the current run. Any other text reaches the
+// item's call as sent, which refuses one that is not a UUID
+// (service/worker/batcher/activities.go:255-300 @ v1.32.0).
 fn workflow_execution_to_ref(value: &proto_common::WorkflowExecution) -> WorkflowExecutionRef {
     WorkflowExecutionRef {
         workflow_id: value.workflow_id.clone(),
-        run_id: (!value.run_id.trim().is_empty()).then(|| value.run_id.clone()),
+        run_id: (!value.run_id.is_empty()).then(|| value.run_id.clone()),
     }
 }
 

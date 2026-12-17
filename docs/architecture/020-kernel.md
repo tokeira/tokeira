@@ -565,8 +565,8 @@ This command is issued by the runtime when a started workflow task exceeds its s
 
 | Workflow command | Behavior | Closes run? |
 |---|---|---|
-| `ScheduleActivity` | Emit `ActivityTaskScheduled`, create `ActivityState`, push `ActivityOp::Upsert` and `DispatchOp::EnqueueActivityTask`. Carries schedule-to-close, schedule-to-start, start-to-close, and heartbeat timeouts as pass-through fields in the event and dispatch op. Reject with `DuplicateActivityId` if already open. | No |
-| `StartTimer` | Emit `TimerStarted`, create `TimerState`, push `TimerOp::Upsert`. Reject with `DuplicateTimerId` if already open. | No |
+| `ScheduleActivity` | Emit `ActivityTaskScheduled`, create `ActivityState`, push `ActivityOp::Upsert` and `DispatchOp::EnqueueActivityTask`. Carries schedule-to-close, schedule-to-start, start-to-close, and heartbeat timeouts as pass-through fields in the event and dispatch op. An activity ID already open fails the workflow task with `ScheduleActivityDuplicateId`. | No |
+| `StartTimer` | Emit `TimerStarted`, create `TimerState`, push `TimerOp::Upsert`. A timer ID already open fails the workflow task with `StartTimerDuplicateId`. | No |
 | `UpsertMemo` | Update memo on authoritative state; storage snapshots the full image on commit. | No |
 | `UpsertSearchAttributes` | Update search attributes on authoritative state; storage snapshots the full image on commit. | No |
 | `CompleteWorkflow` | Emit `WorkflowExecutionCompleted`, close run with `Completed`. | Yes |
@@ -894,7 +894,10 @@ Requests cancellation of a pending Nexus operation.
 1. Emit `NexusOperationCancelRequested` event.
 2. Push `DispatchOp::CancelNexusOperation`.
 
-The operation remains pending until it resolves.
+The operation remains pending until it resolves. A cancel for an operation that
+is not pending, or whose cancel is already requested, fails the workflow task
+with `BadRequestCancelNexusOperationAttributes`, unless the operation's terminal
+event is buffered in this task: then only the event is recorded.
 
 ### `ProtocolMessage` (workflow command)
 
@@ -961,11 +964,6 @@ The kernel's `Reject` error type is a precise, enumerated set of rejection reaso
 ### Token validation
 
 - `WorkflowTaskTokenMismatch`: the completion token's `attempt` or `started_event_id` does not match the pending WFT.
-
-### Uniqueness constraints
-
-- `DuplicateActivityId(id)`: a `ScheduleActivity` command references an activity ID that is already open.
-- `DuplicateTimerId(id)`: a `StartTimer` command references a timer ID that is already open.
 
 ### Entity resolution
 

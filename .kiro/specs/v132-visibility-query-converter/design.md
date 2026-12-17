@@ -258,6 +258,44 @@ A timer cancel stores nothing, and no stored timer holds NUL, so it gets
 v1.32.0's missing-timer answer, for example
 `invalid history builder state for action: add-timer-canceled-event, TimerID: t`
 (`service/history/workflow/mutable_state_impl.go:85-86,5477-5501 @ v1.32.0`).
+A command the run's state refuses fails the workflow task, as in
+v1.32.0, and the completion call answers `InvalidArgument` with the cause
+and its text. A timer ID already in use gives `START_TIMER_DUPLICATE_ID`
+with `invalid history builder state for action: add-timer-started-event,
+TimerID: t`. An activity ID already in use gives
+`SCHEDULE_ACTIVITY_DUPLICATE_ID` with `invalid history builder state for
+action: add-activitytask-scheduled-event, ActivityID: a`, after the
+activity's input size and pending limit. An empty timer ID gives
+`TimerId is not set on StartTimerCommand.` or
+`TimerId is not set on CancelTimerCommand.`. An activity cancel needs a
+positive scheduled event ID, or it gives
+`ScheduledEventId is not set on RequestCancelActivityTaskCommand.`. One
+that names no pending activity, or one already cancel requested, gives
+`BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES` with `invalid history builder
+state for action: add-activitytask-cancel-requested-event,
+ScheduledEventID: 7`. A Nexus cancel that names no pending operation gives
+`BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES` with `requested
+cancelation for a non-existing or already completed operation with
+scheduled event ID of 7`, and a second cancel gives `cancelation was
+already requested for an operation with scheduled event ID 7`. An activity
+or operation whose finish is buffered while the task runs still takes the
+cancel: history records the cancel request and nothing else
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:513-559,677-697,778-794,922-946 @ v1.32.0`,
+`service/history/api/command_attr_validator.go:153-158,165-177,190-195 @ v1.32.0`,
+`service/history/workflow/mutable_state_impl.go:85-86,4195-4211,4623-4656,5388-5405 @ v1.32.0`,
+`components/nexusoperations/workflow/commands.go:255-323 @ v1.32.0`).
+A child workflow ID already in use is the exception, stated next.
+
+**Decision on a child workflow ID already in use.** v1.32.0 keys a run's
+pending children by their initiated event, has no such check, and records
+both initiated events
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1243-1262 @ v1.32.0`).
+Tokeira's stored state keys a run's children by workflow ID and cannot
+hold two, and keying them otherwise would change the stored format. The
+kernel refuses the second child where v1.32.0 adds its initiated event,
+after the child limit. The refusal does not fail the task: the completion
+call answers `INTERNAL`, nothing is recorded, and the task times out.
+
 A system Nexus signal-with-start checks search attributes and priority
 as v1.32.0 does (`chasm/lib/workflow/validator.go:210-219 @ v1.32.0`).
 That validator checks search attributes, priority and links, never the
@@ -366,13 +404,33 @@ WorkflowId=target RunId=abc Namespace=`. A signal then needs a name, or it
 fails with `SignalName is not set on SignalExternalWorkflowExecutionCommand.
 WorkflowId=target Namespace= RunId=`
 (`service/history/api/command_attr_validator.go:285-293,334-345 @ v1.32.0`,
-google/uuid v1.6.0 `Validate`). Other calls check a run ID by the same
-rule, in the frontend and when history loads a workflow. A standalone
-activity call uses google/uuid's `Parse`, which also takes a 38-character
-form between any two characters, not only braces
-(`service/frontend/validators.go:22-26 @ v1.32.0`,
-`service/history/workflow/cache/cache.go:435-437 @ v1.32.0`,
-`chasm/lib/activity/validator.go:339-342 @ v1.32.0`).
+google/uuid v1.6.0 `Validate`).
+
+Every call that names a run reads its run ID with `Validate` before it
+loads the run, and an empty ID names the current run. A call whose
+frontend checks the execution refuses any other value with
+`Invalid RunId.`, and so does each execution a batch lists, because the
+batch sends it, as listed, through that item's frontend call. The calls the
+frontend passes on unchecked are refused by history as it loads the run,
+with `RunId is not valid UUID.`: the workflow activity calls by ID, the
+activity pause, unpause, reset and options calls,
+`PollWorkflowExecutionUpdate` and `UpdateWorkflowExecutionOptions`. A
+standalone activity call is first read with google/uuid's `Parse`, which
+also takes a 38-character form between any two characters, not only
+braces. History then validates it as it loads the execution, so
+`x<uuid>y` gets `RunId is not valid UUID.` and changes nothing. The one
+run ID no call validates is an update's `first_execution_run_id`: history
+compares it, as sent, with the first run ID it stores, so anything other
+than that ID's standard form gives `NotFound` with
+`workflow execution not found`
+(`service/frontend/validators.go:15-28 @ v1.32.0`,
+`service/worker/batcher/activities.go:255-300 @ v1.32.0`,
+`service/history/workflow/cache/cache.go:224-235,435-437 @ v1.32.0`,
+`service/history/chasm_engine.go:1179-1230 @ v1.32.0`,
+`service/history/handler.go:277,404,455,506 @ v1.32.0`,
+`chasm/lib/activity/validator.go:339-342 @ v1.32.0`,
+`service/history/api/updateworkflow/api.go:109-111 @ v1.32.0`,
+`service/history/consts/const.go:55 @ v1.32.0`).
 
 **Decision on a target run ID in another form.** v1.32.0 accepts a target
 run ID in any form google/uuid accepts: upper case, in braces, after
@@ -387,7 +445,8 @@ error text give the ID in the standard form:
 `{0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9}` reads back as
 `0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9`. Keeping the text as sent would mean
 storing a second copy of every target run ID, for forms the server never
-issues. A run ID on any other call is read the same way.
+issues. A run ID on any other call is read the same way: each form
+`Validate` takes names the same run, and Tokeira keeps the parsed UUID.
 History returns that error before it answers queries, so the edge holds
 query answers until the transition shows whether the task was handled
 (`service/history/api/respondworkflowtaskcompleted/api.go:442-451,768 @ v1.32.0`).

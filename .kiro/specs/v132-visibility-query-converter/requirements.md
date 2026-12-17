@@ -857,8 +857,15 @@ in development and in production, including the error that tells me how to fix i
     cause and `Invalid RunId set on <Type>Command.`, and a signal with no
     name then fails it with
     `SignalName is not set on SignalExternalWorkflowExecutionCommand.`. A
-    run ID on any call is accepted in each form google/uuid accepts and
-    read in the standard form. A heartbeat reply past
+    run ID on any call that names a run is accepted in each form
+    google/uuid's `Validate` accepts and read in the standard form. Any
+    other value gives `InvalidArgument`, with `Invalid RunId.` where the
+    frontend checks it, a batch's listed executions included, and with
+    `RunId is not valid UUID.` where history checks it as it loads the run.
+    A standalone activity call also admits the forms google/uuid's `Parse`
+    accepts, and history then refuses those `Validate` does not. An
+    update's first execution run ID is compared as sent, so any text but
+    the standard form of that ID gives `NotFound`. A heartbeat reply past
     its limit is timed out unless the sticky queue or identity it would
     store contains NUL. If an earlier command
     fails, the task fails with that command's cause. Otherwise a target
@@ -876,3 +883,19 @@ in development and in production, including the error that tells me how to fix i
 25. THE server SHALL preserve opaque bytes and replay accepted history
     unchanged. For example, a zero byte in workflow input survives a start
     and a Keyword with U+0000 in a recorded start survives replay.
+26. WHEN a workflow command reuses a timer or activity ID, names an empty
+    timer ID, or cancels an activity or Nexus operation that the run cannot
+    cancel, THE server SHALL fail the workflow task with v1.32.0's cause
+    and text, and the completion call SHALL answer `InvalidArgument` with
+    them. For example, a second timer `t` gives `START_TIMER_DUPLICATE_ID`
+    with `invalid history builder state for action: add-timer-started-event,
+    TimerID: t`, a second activity `a` gives
+    `SCHEDULE_ACTIVITY_DUPLICATE_ID`, a cancel of no pending activity gives
+    `BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES` with
+    `invalid history builder state for action:
+    add-activitytask-cancel-requested-event, ScheduledEventID: 7`, and a
+    cancel of no pending Nexus operation gives
+    `BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES`. A cancel of an activity
+    or operation whose finish is buffered records the cancel request and
+    nothing else. A child workflow ID already in use is refused without
+    failing the task, as the design states.

@@ -302,6 +302,7 @@ fn heartbeat_failure_retry_is_fresh_but_history_only_transient_has_no_origin() {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: pending.logical_seq,
@@ -394,6 +395,7 @@ fn start_at(state: WorkflowState, at: OffsetDateTime) -> WorkflowState {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 logical_seq: pending.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
                 request_id: "resume-start".into(),
@@ -420,6 +422,7 @@ fn fail_during_pause(
     let pending = state.pending_workflow_task.as_ref().unwrap();
     let command = match path {
         PausedTaskProblem::Failure => Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+            worker_version: None,
             logical_seq: pending.logical_seq,
             started_event_id: pending.started_event_id.unwrap(),
             failure_cause: WorkflowTaskFailedCause::NonDeterminismError,

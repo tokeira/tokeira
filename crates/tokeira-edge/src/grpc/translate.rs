@@ -2390,9 +2390,30 @@ pub(crate) fn poll_versioning_metadata(
     }
 }
 
+// An opted-out build cannot be recovered from the unversioned queue.
+// Named deployment workers omit the stamp altogether
+// (common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
+pub(super) fn unversioned_poll_stamp(
+    caps: Option<&proto_common::WorkerVersionCapabilities>,
+    scoped_versioned: bool,
+) -> Option<WorkerVersionStamp> {
+    caps.filter(|caps| !scoped_versioned && !caps.use_versioning && !caps.build_id.is_empty())
+        .map(|caps| WorkerVersionStamp {
+            build_id: caps.build_id.clone(),
+            use_versioning: false,
+        })
+}
+
+pub(super) fn worker_stamp(stamp: proto_common::WorkerVersionStamp) -> WorkerVersionStamp {
+    WorkerVersionStamp {
+        build_id: stamp.build_id,
+        use_versioning: stamp.use_versioning,
+    }
+}
+
 // Legacy stamps and capabilities have a separate limit.workerBuildIdSize
 // budget (common/dynamicconfig/constants.go:500-506 @ v1.32.0).
-const WORKER_BUILD_ID_SIZE_LIMIT: usize = 255;
+pub(super) const WORKER_BUILD_ID_SIZE_LIMIT: usize = 255;
 
 /// The first fault wins even when options supersede the legacy route.
 /// Pass the pair only for VERSIONED options, retaining empty fields
@@ -2403,8 +2424,9 @@ pub(crate) fn validate_versioning_info(
     sticky_without_normal_name: bool,
     versioned_pair: Option<(&str, &str)>,
 ) -> Result<(), ProtoConversionError> {
-    // Tokeira has no switch to disable frontend.workerVersioningWorkflowAPIs,
-    // which defaults to true (common/dynamicconfig/constants.go:1164-1168 @ v1.32.0).
+    // Omit the first check, errWorkerVersioningWorkflowAPIsNotAllowed.
+    // It cannot fire with the fixed default of true for frontend.workerVersioningWorkflowAPIs
+    // (service/frontend/workflow_handler.go:6602-6604 and common/dynamicconfig/constants.go:1164-1168 @ v1.32.0).
     if sticky_without_normal_name && (metadata.use_versioning || metadata.options_present) {
         return Err(invalid_argument(
             "NormalName must be set on sticky queue when UseVersioning is true or DeploymentOptions are set.",
@@ -4109,10 +4131,7 @@ pub(crate) fn translate_completion(
             .metering_metadata
             .map(|metadata| metadata.encode_to_vec()),
         worker_version: {
-            let stamp = req.worker_version_stamp.map(|stamp| WorkerVersionStamp {
-                build_id: stamp.build_id,
-                use_versioning: stamp.use_versioning,
-            });
+            let stamp = req.worker_version_stamp.map(worker_stamp);
             if stamp.is_some() || !req.binary_checksum.is_empty() {
                 Some(WorkflowTaskWorkerVersion {
                     binary_checksum: req.binary_checksum,
@@ -9740,8 +9759,11 @@ mod tests {
         translate::NamespaceDescription,
     };
     use proptest::prelude::*;
-    use tokeira_kernel::state::WorkflowVersioningInfo;
-    use tokeira_proto::public::temporal::api::{filter::v1 as filter, taskqueue::v1 as taskqueue};
+    use tokeira_kernel::{BasicKernel, Command, Kernel, LoadedRun, state::WorkflowVersioningInfo};
+    use tokeira_proto::{
+        history::history_event::Attributes as EventAttributes,
+        public::temporal::api::{filter::v1 as filter, taskqueue::v1 as taskqueue},
+    };
     use tokeira_types::RunKey;
 
     #[test]
@@ -13753,6 +13775,183 @@ mod tests {
             })
             .expect("failure translates");
         assert_eq!(edge.last_heartbeat_details, Some(details));
+    }
+
+    #[test]
+    fn worker_history_and_describe_rebuild_two_distinct_activity_assignments() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let context = crate::interceptors::EdgeContext {
+            request_id: crate::request_id::RequestId::new("request"),
+            claims: None,
+            auth_principal: None,
+            namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
+            received_at: now,
+            is_long_poll: false,
+        };
+        let mut start = crate::translate::to_internal::start_request(
+            start_request_to_edge(minimal_start_proto()).unwrap(),
+            &context,
+            now,
+        )
+        .unwrap();
+        let stamp = WorkerVersionStamp {
+            build_id: "workflow".into(),
+            use_versioning: true,
+        };
+        start.build_id = stamp.assigned_build();
+        start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
+            identity: tokeira_types::WorkerIdentity("poller".into()),
+            worker_version: Some(stamp.clone()),
+        });
+        let replay = tokeira_kernel::ReplayContext {
+            run_key: start.run_key,
+            namespace_id: start.namespace_id,
+            workflow_id: start.workflow_id.clone(),
+            run_id: start.run_id,
+            deployment: None,
+            build_id: None,
+            parent_run_key: None,
+            parent_workflow_id: None,
+            first_run_started_at: None,
+        };
+        let started = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(start))
+            .unwrap();
+        let mut history = started.history_events.to_vec();
+        let worker = proto_common::WorkerVersionStamp {
+            build_id: "workflow".into(),
+            use_versioning: true,
+        };
+        let response = respond_completed_request_to_edge(
+            workflowservice::RespondWorkflowTaskCompletedRequest {
+                worker_version_stamp: Some(worker.clone()),
+                identity: "poller".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut completion = crate::translate::to_internal::workflow_task_completed_with_token(
+            response,
+            tokeira_types::WorkflowTaskToken {
+                run_key: replay.run_key,
+                logical_seq: tokeira_types::LogicalTaskSeq::ONE,
+                started_event_id: 3,
+                attempt: 1,
+                shard_epoch: tokeira_types::ShardEpoch::ZERO,
+            },
+            &context,
+            now,
+        )
+        .unwrap();
+        completion.commands = [("linked", true), ("separate", false)]
+            .into_iter()
+            .map(|(id, flag)| WorkflowCommand::ScheduleActivity {
+                activity_id: id.into(),
+                activity_type: "test".into(),
+                task_queue: TaskQueueName("activities".into()),
+                input: Payloads::default(),
+                header: None,
+                retry_policy: None,
+                request_eager_execution: false,
+                use_workflow_build_id: flag,
+                deployment: None,
+                build_id: None,
+                schedule_to_close_timeout: Some(time::Duration::MINUTE),
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: Some(time::Duration::SECOND),
+                heartbeat_timeout: None,
+                priority: None,
+            })
+            .collect();
+        let scheduled = BasicKernel
+            .apply(
+                LoadedRun::Existing(started.next_state),
+                Command::WorkflowTaskCompleted(completion),
+            )
+            .unwrap();
+        history.extend(scheduled.history_events);
+        let mut state = scheduled.next_state;
+        for (id, build) in [("linked", "workflow"), ("separate", "other")] {
+            let transition = BasicKernel
+                .apply_activity_started(
+                    LoadedRun::Existing(state),
+                    tokeira_kernel::ActivityStartRequest {
+                        activity_id: id.into(),
+                        request_id: None,
+                        identity: tokeira_types::WorkerIdentity("activity".into()),
+                        principal: None,
+                        deployment: None,
+                        worker_version: Some(WorkerVersionStamp {
+                            build_id: build.into(),
+                            use_versioning: true,
+                        }),
+                        mode: tokeira_kernel::ActivityStartMode::Poll,
+                        now,
+                    },
+                )
+                .unwrap();
+            state = transition.next_state;
+            history.extend(transition.history_events);
+        }
+        let bytes = tokeira_storage::codec::encode_history_events(&history).unwrap();
+        let history =
+            tokeira_storage::codec::decode_history_events(replay.run_key, &bytes).unwrap();
+        let rebuilt = BasicKernel.replay_history_prefix(replay, &history).unwrap();
+        let mut description = description_with_versioning(&VersioningProjectionCase {
+            versioning_info: None,
+            worker_deployment_name: None,
+        });
+        for id in ["linked", "separate"] {
+            let mut act = pending_description(false, true, false);
+            act.worker_versioning = rebuilt.activities[id].worker_versioning.clone();
+            assert_eq!(
+                act.worker_versioning,
+                state.activities[id].worker_versioning
+            );
+            description.pending_activities.push(act);
+        }
+        let activities = describe_response_to_proto(description).pending_activities;
+        assert_eq!(
+            activities[0].assigned_build_id,
+            Some(AssignedBuildId::UseWorkflowBuildId(()))
+        );
+        assert_eq!(
+            activities[1].assigned_build_id,
+            Some(AssignedBuildId::LastIndependentlyAssignedBuildId(
+                "other".into()
+            ))
+        );
+
+        let wire = get_history_response_to_proto(
+            crate::translate::GetWorkflowExecutionHistoryResponse {
+                history_principals: vec![None; history.len()],
+                history,
+                next_page_token: Vec::new(),
+            },
+            0,
+            true,
+        )
+        .history
+        .unwrap()
+        .events;
+        assert!(
+            matches!(&wire[2].attributes, Some(EventAttributes::WorkflowTaskStartedEventAttributes(a))
+            if a.worker_version.as_ref() == Some(&worker) && a.build_id_redirect_counter == 0)
+        );
+        assert!(
+            matches!(&wire[3].attributes, Some(EventAttributes::WorkflowTaskCompletedEventAttributes(a))
+            if a.worker_version.as_ref() == Some(&worker))
+        );
+        for (index, flag, build) in [(4, true, "workflow"), (5, false, "other")] {
+            assert!(
+                matches!(&wire[index].attributes, Some(EventAttributes::ActivityTaskScheduledEventAttributes(a))
+                if a.use_workflow_build_id == flag)
+            );
+            assert!(
+                matches!(&wire[index + 2].attributes, Some(EventAttributes::ActivityTaskStartedEventAttributes(a))
+                if a.worker_version.as_ref().is_some_and(|s| s.use_versioning && s.build_id == build) && a.build_id_redirect_counter == 0)
+            );
+        }
     }
 
     #[test]

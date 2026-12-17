@@ -165,6 +165,7 @@ fn real_sticky() -> StickyAffinity {
 
 fn fail_request(started_event_id: i64) -> WorkflowTaskFailedRequest {
     WorkflowTaskFailedRequest {
+        worker_version: None,
         history_size_bytes: 0,
         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
         logical_seq: LogicalTaskSeq(3),
@@ -514,6 +515,7 @@ fn sticky_queue_start_preserves_real_sticky_affinity() {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
                 worker_identity: WorkerIdentity("worker".into()),

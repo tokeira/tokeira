@@ -117,7 +117,8 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         HistoryEventKind::WorkflowExecutionSignaled { input, header, .. } => {
             payloads_encoded_len(input) + header.as_ref().map_or(0, headers_encoded_len)
         }
-        HistoryEventKind::ActivityTaskStarted { last_failure, .. } => {
+        HistoryEventKind::ActivityTaskStarted { last_failure, .. }
+        | HistoryEventKind::ActivityTaskStartedWithVersion { last_failure, .. } => {
             last_failure.as_ref().map_or(0, failure_len)
         }
         HistoryEventKind::ActivityTaskCompleted { result, .. }

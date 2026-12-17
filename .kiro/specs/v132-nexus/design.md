@@ -98,8 +98,10 @@ flowchart LR
   TKH3 cannot read a run's history once a batch holds a Nexus cancellation
   with a handler failure. It rejects the batch with `BlobFormatError`.
   A reader without the cancellation discriminant also rejects a run with
-  that event still buffered in its state. These limits apply
-  both during a rolling upgrade and after going back.
+  that event still buffered in its state. The shared history rules in
+  `.kiro/specs/temporal-v1.32-compatibility/design.md` also apply. For
+  example, a workflow task start with a worker stamp selects TKH3 even
+  if the run has no Nexus operation.
 
 ## Components and Interfaces
 
@@ -1232,7 +1234,8 @@ first start alone has an empty time vector and one stop. A mismatched
 schedule, duplicate id, missing section or empty stop vector fails decoding.
 Both stores select TKW5 for a run with either a time or a stop. Other
 runs use TKW4. Memory snapshots use version 9 for a time or stop, a routing
-revision, a TKH3 event in history or the transition audit, or a successor
+revision, a TKH3 event in history or the transition audit, a buffered
+activity start with a worker stamp, or a successor
 recipe. Other snapshots use version 8. Version 9 requires the extension
 frame even when empty, so losing the trailer cannot silently resume a
 stopped delivery. The previous release cannot read a TKW5 run or a version 9

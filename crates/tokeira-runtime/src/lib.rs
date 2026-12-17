@@ -147,6 +147,9 @@ mod projection_accumulator_tests;
 
 mod legacy_workflow_backlog;
 
+mod worker_stamp;
+pub use worker_stamp::{scope_worker_stamp, worker_stamp};
+
 mod workflow_task_start;
 pub use workflow_task_start::{
     RetryableWorkflowTaskStart, WorkflowOfferRejected, WorkflowTaskStarter,

@@ -54,6 +54,7 @@ async fn force_close_history(kind: TaskKindUnderTest) {
         }
         TaskKindUnderTest::Transient => {
             f.apply(Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: first.token.logical_seq,
                 started_event_id: first.token.started_event_id,
                 failure_cause: WorkflowTaskFailedCause::NonDeterminismError,

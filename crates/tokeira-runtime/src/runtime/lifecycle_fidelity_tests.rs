@@ -55,6 +55,7 @@ async fn commit_command(
 async fn start_task(repo: &InMemoryStore, state: WorkflowState, backlinks: bool) -> WorkflowState {
     let pending = state.pending_workflow_task.as_ref().unwrap();
     let request = StartWorkflowTaskRequest {
+        worker_version: None,
         logical_seq: pending.logical_seq,
         worker_identity: WorkerIdentity("worker".into()),
         request_id: format!("start-task-{}", pending.logical_seq.0),
@@ -426,7 +427,7 @@ proptest! {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let repo = InMemoryStore::default();
             let mut start = deletion_start_request();
-            start.reserved_poller_identity = Some(WorkerIdentity("worker".into()));
+            start.reserved_poller_identity = Some(WorkerIdentity("worker".into()).into());
             let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start.clone()), enabled).await;
             for index in 0..count {
                 let id = format!("signal-{index}");
@@ -458,6 +459,7 @@ proptest! {
             replayed.transition_seq = state.transition_seq;
             let pending = replayed.pending_workflow_task.as_ref().unwrap();
             let reset = WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: pending.logical_seq, started_event_id: pending.started_event_id.unwrap_or(0),
                 failure_cause: WorkflowTaskFailedCause::ResetWorkflow, failure_details: None,
                 worker_identity: WorkerIdentity("history-service".into()), request: RequestContext::unattributed(start.now), now: start.now,

@@ -146,6 +146,8 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
                 attempt: 1,
             },
             HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 logical_seq,
                 scheduled_event_id: scheduled,
                 attempt: 1,

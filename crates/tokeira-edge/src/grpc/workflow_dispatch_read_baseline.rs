@@ -384,17 +384,33 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         scoped_versioned: false,
         decorations: Arc::new(Mutex::new(None)),
     };
-    let started = FORWARDED_POLL
-        .scope(
+    let stamp = tokeira_kernel::WorkerVersionStamp {
+        build_id: "b".into(),
+        use_versioning: false,
+    };
+    let started = tokeira_runtime::scope_worker_stamp(
+        Some(stamp.clone()),
+        FORWARDED_POLL.scope(
             forwarded,
             queue_runtime.poll_workflow_task(selected, worker, Duration::from_secs(5)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(started.run_key, key);
     let report = probe.report();
     drop(probe);
+    let event = repo
+        .read_history_event(key, started.token.started_event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        event.kind,
+        tokeira_kernel::HistoryEventKind::WorkflowTaskStarted { worker_version: Some(build), .. }
+        if build == stamp
+    ));
     let now = time::OffsetDateTime::now_utc();
     owner
         .submit(

@@ -168,7 +168,8 @@ under its name (§ "Request-check differences for the delta specs").
 |-------|-------------|
 | `VersioningOverride.one_time` on every override-bearing request and response | 1, 2 |
 | `VersioningOverride.pinned.behavior` and `version` | 3, 4 |
-| Completion behavior, deployment, deployment options and worker stamp | 8, 15, 19 |
+| Completion behavior, deployment, deployment options and worker stamp | 8, 15, 19, 20 |
+| Activity schedule build flag and workflow and activity start stamps and redirect counters | 20 |
 | Start `eager_worker_deployment_options` and Describe workflow and pending activity build and deployment fields | 19 |
 | `StartChildWorkflowExecutionCommandAttributes.versioning_override` (19) | 5 |
 | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | 5 |
@@ -1152,3 +1153,39 @@ workflow and its pending activities used so I can identify the workers involved.
     count the discard and continue loading the run. For example, an activity
     ID that refers to a different schedule leaves both the inherited build
     and the pending activities' worker fields empty in Describe.
+
+### Requirement 20: Worker versions in workflow history
+
+**User Story** As an operator, I want history and Describe to agree about a
+pending activity's build after a workflow reset.
+
+#### Acceptance Criteria
+
+1. WHEN a worker schedules an activity, THE service SHALL copy the command's
+   `use_workflow_build_id` into the scheduled event. For example, two commands
+   in one completion can record true and false respectively
+   (`service/history/historybuilder/event_factory.go:230-250 @ v1.32.0`).
+2. WHEN a task starts through Matching, THE service SHALL record the poll
+   stamp and legacy redirect counter on its start event. For example, a
+   worker reporting build b without opting in records b and false, while a
+   deployment worker supplies no stamp
+   (`common/worker_versioning/worker_versioning.go:546-561` and
+   `service/history/historybuilder/event_factory.go:136-149,264-275 @ v1.32.0`).
+3. WHEN an activity start is transient, THE service SHALL materialize it
+   with the terminal completion or failure stamp if present, otherwise with
+   the last versioned build if known. For example, a timeout on an unversioned
+   worker has no stamp
+   (`service/history/workflow/mutable_state_impl.go:4303-4343,4495,4544,4598,4809 @ v1.32.0`).
+4. WHEN a workflow task completes, THE service SHALL record the response
+   stamp independently of the stamp on the start. For example, an empty
+   stamp on completion remains present even after an unstamped start
+   (`service/history/workflow/workflow_task_state_machine.go:789-805,829-838 @ v1.32.0`).
+5. WHEN rebuilding a history prefix, THE service SHALL restore each pending
+   activity's assignment from its own schedule and start. For example, after
+   reset a pending activity that selected an assigned workflow build still
+   reports that choice in Describe
+   (`service/history/workflow/mutable_state_rebuilder.go:311-330` and
+   `service/history/workflow/mutable_state_impl.go:4262-4272,4451-4472 @ v1.32.0`).
+6. WHEN a stored event lacks these fields, THE reader SHALL use false for
+   the flag, no stamp and zero for the redirect count. For example, a
+   scheduled activity in TKH2 has no workflow build assignment on replay.

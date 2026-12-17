@@ -260,8 +260,10 @@ fn activity_control_target(target: ActivityTarget) -> tokeira_kernel::ActivityCo
     }
 }
 
-// Keep the check at each call site because the order relative to queue
-// validation differs by poll (service/frontend/workflow_handler.go:1079-1096,1350-1355,6293-6304 @ v1.32.0).
+/// Reject oversized identities on worker polls and task responses. Each
+/// caller orders this check relative to queue, token and failure validation
+/// (service/frontend/workflow_handler.go:1079-1096,1281-1283,1350-1355,1656-1658,
+/// 1851-1857,2072-2074,6293-6304 @ v1.32.0).
 fn check_worker_identity(identity: &str) -> EdgeResult<()> {
     crate::grpc::translate::validate_identity_length(identity)
         .map_err(|error| EdgeError::BadRequest(error.to_string()))
@@ -11078,6 +11080,8 @@ async fn append_transient_suffix(
             event_id: started_event_id,
             happened_at: started_at,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
+                worker_version: pending.transient_worker_version(),
+                build_id_redirect_counter: 0,
                 logical_seq: pending.logical_seq,
                 scheduled_event_id: pending.scheduled_event_id,
                 attempt: pending.attempt,

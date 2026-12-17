@@ -477,6 +477,15 @@ built with `--features conformance`.
   - [x] 6.9 Project the worker deployment name independently of inheritance and tolerate mismatched worker observations.
     - DONE. Visibility tests compare unversioned runs with and without inheritance. A reused activity ID discards the entire observation section and increments the counter once.
     - _Requirements: 19.6, 19.9, 19.10_
+  - [x] 6.10 Preserve the worker's build flag, start stamp and redirect count through storage, replay and history responses.
+    - DONE. TKH3 stores the additional values. Tests pin stored and buffered
+      bytes, snapshot selection, older defaults, public and forwarded polls,
+      sticky starts, delayed starts, by-ID completion and the workflow
+      completion stamp. The release notes explain the rollback limit.
+    - _Requirements: 20.1–20.4, 20.6_
+  - [x] 6.11 Verify paired schedules through replay and reset, including Property 16.
+    - DONE. The generated reset test checks both choices and their delivery queues. The response test checks both assignments in Describe and both start types in history.
+    - _Requirements: 19.3, 20.1, 20.2, 20.5_
 
 ## Task Dependency Graph
 
@@ -501,7 +510,8 @@ built with `--features conformance`.
   "5.9": ["4.7", "5.7", "5.8"],
   "6.1": [], "6.2": ["6.1"], "6.3": [], "6.4": ["1.1"],
   "6.5": ["6.2", "6.3", "6.4", "6.7", "6.8", "6.9"],
-  "6.6": ["6.4"], "6.7": ["6.6"], "6.8": ["6.1"], "6.9": ["6.4", "6.8"]
+  "6.6": ["6.4"], "6.7": ["6.6"], "6.8": ["6.1"], "6.9": ["6.4", "6.8"],
+  "6.10": ["6.6", "6.8"], "6.11": ["6.10"]
 }
 ```
 
@@ -511,7 +521,7 @@ built with `--features conformance`.
   completion transitions. It uses the existing activity stamp. The two override
   forms, the optional child override, the two lineage revisions and the start
   request field follow the design. No transition kind is added.
-- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. Section 14 keeps the inherited build and activity worker information for Describe. TKH3 carries child overrides and routing revisions. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
+- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. Section 14 keeps the inherited build and activity worker information for Describe. TKH3 carries child overrides, routing revisions, activity build flags, task start stamps and redirect counters. Snapshot version 9 covers TKH3 events, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
 - The release note states the runs a rollback can no longer read (design § Data models).
 - Group 5 touches no kernel code and no history: the provider check result is advisory
   controller state (design § Compute status).

@@ -822,7 +822,8 @@ impl InMemoryStore {
     ///
     /// Version 8 embeds three-field events in history and the transition
     /// audit. Version 9 is required for a TKH3 event in either copy, a
-    /// successor recipe, a routing revision or Nexus attempt data. Its
+    /// buffered stamped activity start, a successor recipe, a routing
+    /// revision or Nexus attempt data. Its
     /// extension frame is mandatory so losing the entire trailer cannot
     /// make a stopped Nexus delivery eligible for dispatch.
     /// Test-only conflict injection and policy are omitted.
@@ -928,7 +929,7 @@ impl InMemoryStore {
         }
         // A released version 8 successor upgrades in memory, so comparing
         // its re-encoded version with the input stamp would reject valid
-        // snapshots. Only the new run sections are forbidden in version 8.
+        // snapshots. Check only run data a version 8 writer cannot emit.
         if (found == SNAPSHOT_V8 && state.runs.values().any(requires_v9_state))
             || (found == SNAPSHOT_FORMAT_VERSION
                 && (trailing.is_empty() || snapshot_version(&state) != found))
@@ -1009,7 +1010,13 @@ impl InMemoryStore {
 const SNAPSHOT_V8: u32 = 8;
 
 fn requires_v9_state(run: &WorkflowState) -> bool {
-    crate::codec::has_nexus_attempt_extension(run) || crate::codec::target_revisions(run).is_some()
+    crate::codec::has_nexus_attempt_extension(run)
+        || crate::codec::target_revisions(run).is_some()
+        // Before flush neither history nor the audit contains this start.
+        // Refuse the snapshot by version before an older reader sees the tag.
+        || run.buffered_events.iter().any(|event| {
+            matches!(event.kind, tokeira_kernel::HistoryEventKind::ActivityTaskStartedWithVersion { .. })
+        })
 }
 
 // History and audit can be retained independently. A single event needing
@@ -5333,6 +5340,7 @@ mod tests {
 
     #[test]
     fn unversioned_options_name_is_visible_with_or_without_an_inherited_build() {
+        // Pin the projection rule directly on state, without the completion's unversioned marker.
         let mut state = sample_state(RunKey::new());
         state.apply_wft_versioning(
             tokeira_kernel::VersioningBehavior::Unspecified,
@@ -7392,6 +7400,8 @@ mod tests {
                 3,
                 fixed_now(),
                 HistoryEventKind::WorkflowTaskStarted {
+                    worker_version: None,
+                    build_id_redirect_counter: 0,
                     suggest_continue_as_new_reasons: Vec::new(),
                     logical_seq: LogicalTaskSeq::ONE,
                     scheduled_event_id: 2,
@@ -7426,6 +7436,7 @@ mod tests {
                 5,
                 fixed_now(),
                 HistoryEventKind::ActivityTaskScheduled {
+                    use_workflow_build_id: false,
                     activity_id: "a1".into(),
                     activity_type: "activity".into(),
                     task_queue: TaskQueueName("activity-q".into()),
@@ -9618,6 +9629,35 @@ mod tests {
         store.inner.lock().await.runs.insert(key, run.clone());
         let bytes = store.snapshot().await.unwrap();
         assert_eq!(u32::from(bytes[0]), SNAPSHOT_V8);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(restored.inner.lock().await.runs[&key], run);
+    }
+
+    #[tokio::test]
+    async fn buffered_worker_stamp_alone_selects_snapshot_9() {
+        let key = RunKey(uuid::Uuid::nil());
+        let store = InMemoryStore::default();
+        let mut run = sample_state(key);
+        run.buffered_events.push(tokeira_kernel::BufferedEvent {
+            admitted_at: run.started_at,
+            kind: HistoryEventKind::ActivityTaskStartedWithVersion {
+                activity_id: "a".into(),
+                scheduled_event_id: 5,
+                attempt: 1,
+                identity: tokeira_types::WorkerIdentity("worker".into()),
+                request_id: "start".into(),
+                last_failure: None,
+                worker_version: tokeira_kernel::WorkerVersionStamp {
+                    build_id: "b".into(),
+                    use_versioning: false,
+                },
+                build_id_redirect_counter: 0,
+            },
+            principal: None,
+        });
+        store.inner.lock().await.runs.insert(key, run.clone());
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(bytes[0], 9);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
         assert_eq!(restored.inner.lock().await.runs[&key], run);
     }

@@ -199,6 +199,12 @@ enum Kind {
         target_revision_number: i64,
         #[serde(default)]
         target_deployment_version: Option<WorkerDeploymentVersionRef>,
+        /// Poll or materialization stamp, independent of the deployment target.
+        #[serde(skip)]
+        worker_version: Option<tokeira_kernel::WorkerVersionStamp>,
+        /// Legacy redirect count, independent of the deployment revision.
+        #[serde(skip)]
+        build_id_redirect_counter: i64,
     },
     WorkflowTaskCompleted {
         logical_seq: LogicalTaskSeq,
@@ -246,6 +252,9 @@ enum Kind {
         schedule_to_start_timeout: Option<Duration>,
         start_to_close_timeout: Option<Duration>,
         heartbeat_timeout: Option<Duration>,
+        /// The original command flag survives even when the workflow has no assignment.
+        #[serde(skip)]
+        use_workflow_build_id: bool,
         #[serde(default)]
         priority: Option<Priority>,
     },
@@ -735,5 +744,16 @@ enum Kind {
         operation_id: String,
         scheduled_event_id: i64,
         failure: Payload,
+    },
+    #[serde(skip)]
+    ActivityTaskStartedWithVersion {
+        activity_id: String,
+        scheduled_event_id: i64,
+        attempt: u32,
+        identity: WorkerIdentity,
+        request_id: String,
+        last_failure: Option<Payload>,
+        worker_version: tokeira_kernel::WorkerVersionStamp,
+        build_id_redirect_counter: i64,
     },
 }

@@ -687,6 +687,7 @@ type HandOff = Result<Option<(StartedWorkflowTask, Instant, i32, bool)>>;
 
 #[derive(Debug)]
 struct WorkflowWaiter {
+    worker_version: Option<tokeira_kernel::WorkerVersionStamp>,
     id: u64,
     worker: WorkerIdentity,
     sticky: bool,
@@ -711,6 +712,12 @@ pub struct ReservedPoller {
 }
 
 impl ReservedPoller {
+    // Reservation hands the poll to a different task, outside the poll's
+    // RPC scope. The start caller's identity cannot recover its build.
+    pub(crate) fn worker_version(&self) -> Option<&tokeira_kernel::WorkerVersionStamp> {
+        self.waiter.worker_version.as_ref()
+    }
+
     pub fn worker_identity(&self) -> &WorkerIdentity {
         &self.waiter.worker
     }
@@ -2750,6 +2757,7 @@ impl InMemoryBroker {
             .entry(queue.clone())
             .or_default()
             .push_back(WorkflowWaiter {
+                worker_version: crate::worker_stamp::poll_stamp(queue),
                 id,
                 worker,
                 sticky,
@@ -5121,6 +5129,7 @@ mod tests {
                     .entry(queue.clone())
                     .or_default()
                     .push_back(WorkflowWaiter {
+                        worker_version: None,
                         id: 1,
                         worker: worker.clone(),
                         sticky: true,

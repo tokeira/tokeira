@@ -156,6 +156,7 @@ async fn start_task_on(
         .submit_for_owned_shard(
             request.run_key,
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 logical_seq: pending.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
                 request_id: format!("start-task:{}:{}", request.run_id.0, pending.logical_seq.0),

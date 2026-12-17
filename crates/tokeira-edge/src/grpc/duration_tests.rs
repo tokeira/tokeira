@@ -252,6 +252,7 @@ fn completion(command: WorkflowCommand) -> (WorkflowState, WorkflowTaskCompleted
         .unwrap();
     let pending = started.next_state.pending_workflow_task.as_ref().unwrap();
     let task = StartWorkflowTaskRequest {
+        worker_version: None,
         logical_seq: pending.logical_seq,
         worker_identity: WorkerIdentity("worker".into()),
         request_id: "task".into(),

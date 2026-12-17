@@ -433,6 +433,20 @@ pub struct RequestIdInfo {
 }
 
 impl WorkflowState {
+    // A response stamp can materialize a transient start or start an inline
+    // task. A version-set worker must not create an assignment on either path
+    // (service/history/workflow/workflow_task_state_machine.go:789-805,
+    // service/history/api/respondworkflowtaskcompleted/api.go:744-757 and
+    // service/history/api/respondworkflowtaskfailed/api.go:103-116 @ v1.32.0).
+    pub(crate) fn response_start_stamp(
+        &self,
+        stamp: Option<&WorkerVersionStamp>,
+    ) -> Option<WorkerVersionStamp> {
+        stamp
+            .filter(|s| !s.use_versioning || self.assigned_build_id().is_some())
+            .cloned()
+    }
+
     /// Queue named in workflow-task history: the current sticky queue while
     /// affinity is set, otherwise the execution's normal queue. Virtual events
     /// and their later materialization must use the same routing rule
@@ -963,6 +977,18 @@ pub struct PendingWorkflowTask {
 }
 
 impl PendingWorkflowTask {
+    /// A synthesized start exposes only the versioned legacy build that
+    /// took the task (service/history/workflow/workflow_task_state_machine.go:1254-1277 @ v1.32.0).
+    pub fn transient_worker_version(&self) -> Option<WorkerVersionStamp> {
+        let version = self.target_deployment_version.as_ref()?;
+        (version.deployment_name.is_empty() && !version.build_id.is_empty()).then(|| {
+            WorkerVersionStamp {
+                build_id: version.build_id.clone(),
+                use_versioning: true,
+            }
+        })
+    }
+
     /// A retained schedule can outlive its start. A new attempt must never
     /// materialize the failed worker's build or routing decision.
     pub(crate) fn clear_start_target(&mut self) {
@@ -1067,8 +1093,8 @@ pub enum ActivityBuildAssignment {
     Independent(BuildId),
 }
 
-/// Observations for Describe. Routing can change before a retry starts, so
-/// the queue's prospective version cannot stand in for these values.
+/// Observations for Describe and delayed start stamps. Routing can change
+/// before a retry starts, so a prospective version cannot stand in for them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityVersioning {
     /// A start without a deployment retains the last named version.
@@ -1078,12 +1104,12 @@ pub struct ActivityVersioning {
 }
 
 impl ActivityVersioning {
-    pub(crate) fn scheduled(use_workflow_build_id: bool, state: &WorkflowState) -> Self {
+    pub(crate) fn scheduled(use_workflow_build_id: bool, assigned: bool) -> Self {
         // Without an assignment the flag requests old compatible-version
         // routing, which exposes no workflow arm in Describe
         // (service/history/workflow/mutable_state_impl.go:4262-4272 @ v1.32.0).
         Self {
-            assignment: (use_workflow_build_id && state.assigned_build_id().is_some())
+            assignment: (use_workflow_build_id && assigned)
                 .then_some(ActivityBuildAssignment::Workflow),
             last_deployment: None,
         }
@@ -2188,11 +2214,11 @@ pub(crate) mod tests {
         state.record_inherited_build(Some(state.run_id));
         state.build_id = Some(BuildId("redirect".into()));
         assert_eq!(state.inherited_build_id, Some(BuildId("parent".into())));
-        let mut linked = ActivityVersioning::scheduled(true, &state);
+        let mut linked = ActivityVersioning::scheduled(true, state.assigned_build_id().is_some());
         linked.started(None, state.build_id.clone());
         assert_eq!(linked.assignment, Some(ActivityBuildAssignment::Workflow));
         state.deployment = Some(DeploymentId("orders".into()));
-        let mut separate = ActivityVersioning::scheduled(true, &state);
+        let mut separate = ActivityVersioning::scheduled(true, state.assigned_build_id().is_some());
         assert_eq!(separate.assignment, None);
         separate.started(None, Some(BuildId("independent".into())));
         separate.started(Some(version("orders", "v2")), None);

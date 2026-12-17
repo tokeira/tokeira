@@ -429,7 +429,7 @@ impl WorkflowServiceGrpc {
         &self,
         reply: WorkerReply<ActivityReplyToken<'_>>,
         headers: &http::HeaderMap,
-        req: workflowservice::RespondActivityTaskFailedRequest,
+        mut req: workflowservice::RespondActivityTaskFailedRequest,
         non_application_failure: bool,
     ) -> Result<(), Status> {
         if let Some((bridge, token, namespace_id)) = reply.standalone()? {
@@ -466,13 +466,19 @@ impl WorkflowServiceGrpc {
             self.inner.finish_standalone_reply(reply).await;
             return Ok(());
         }
+        // Deferred starts use the terminal request's stamp, including an
+        // explicitly empty message (service/history/workflow/mutable_state_impl.go:4312-4338,4495,4544 @ v1.32.0).
+        #[allow(deprecated)]
+        let stamp = req.worker_version.take().map(translate::worker_stamp);
         let mut edge_req =
             translate::respond_activity_failed_to_edge(req).map_err(proto_conversion_status)?;
         edge_req.non_application_failure = non_application_failure;
-        let _edge_resp = self
-            .inner
-            .respond_activity_task_failed_admitted(headers, reply, edge_req)
-            .await?;
+        let _edge_resp = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner
+                .respond_activity_task_failed_admitted(headers, reply, edge_req),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1306,14 +1312,24 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::PollWorkflowTaskQueueResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let caller_deadline = parse_grpc_deadline(request.metadata());
-        let mut edge_req = translate::poll_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let req = request.into_inner();
+        // An opted-out poll can still report a build for start history.
+        #[allow(deprecated)]
+        let stamp = translate::unversioned_poll_stamp(
+            req.worker_version_capabilities.as_ref(),
+            req.deployment_options.as_ref().is_some_and(|opts| {
+                opts.worker_versioning_mode
+                    == tokeira_proto::enums::WorkerVersioningMode::Versioned as i32
+            }),
+        );
+        let mut edge_req = translate::poll_request_to_edge(req).map_err(proto_conversion_status)?;
         edge_req.caller_deadline = caller_deadline;
         debug!(task_queue = %edge_req.task_queue, "poll_workflow_task_queue");
-        let edge_resp = self
-            .inner
-            .poll_workflow_task_queue(&headers, edge_req)
-            .await?;
+        let edge_resp = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner.poll_workflow_task_queue(&headers, edge_req),
+        )
+        .await?;
 
         let has_task = edge_resp.is_some();
         let num_queries = edge_resp.as_ref().map(|r| r.queries.len()).unwrap_or(0);
@@ -1483,9 +1499,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             ));
         };
         let task_queue = edge_req.task_queue.clone();
-        let edge_resp = self
-            .inner
-            .poll_activity_task_queue_admitted(
+        // Activity and workflow starts take the same capability stamp.
+        #[allow(deprecated)]
+        let stamp = translate::unversioned_poll_stamp(
+            req.worker_version_capabilities.as_ref(),
+            edge_req.scoped_versioned,
+        );
+        let edge_resp = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner.poll_activity_task_queue_admitted(
                 &headers,
                 edge_req,
                 context.clone(),
@@ -1493,8 +1515,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     .as_deref()
                     .filter(|bridge| bridge.is_enabled()),
                 poll_deadline,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let edge_resp = match edge_resp {
             crate::workflow_service::ActivityPollResult::Workflow(response) => response,
             crate::workflow_service::ActivityPollResult::Standalone(task) => {
@@ -1614,13 +1637,19 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 translate::respond_activity_completed_to_proto(),
             ));
         }
+        // Deferred starts use the terminal request's stamp, including an
+        // explicitly empty message (service/history/workflow/mutable_state_impl.go:4312-4338,4495,4544 @ v1.32.0).
+        #[allow(deprecated)]
+        let stamp = req.worker_version.take().map(translate::worker_stamp);
         let edge_req =
             translate::respond_activity_completed_to_edge(req).map_err(proto_conversion_status)?;
         debug!("respond_activity_task_completed");
-        let _edge_resp = self
-            .inner
-            .respond_activity_task_completed_admitted(&headers, reply, edge_req)
-            .await?;
+        let _edge_resp = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner
+                .respond_activity_task_completed_admitted(&headers, reply, edge_req),
+        )
+        .await?;
         debug!("respond_activity_task_completed success");
         Ok(Response::new(
             translate::respond_activity_completed_to_proto(),
@@ -2061,15 +2090,21 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .as_ref()
             .map(tokeira_proto::conversions::common::failure_to_payload);
         debug!(cause = req.cause, "respond_workflow_task_failed");
-        self.inner
-            .respond_workflow_task_failed_admitted(
+        // A speculative failure can materialize a start from this report
+        // (service/history/api/respondworkflowtaskfailed/api.go:103-118 @ v1.32.0).
+        #[allow(deprecated)]
+        let stamp = req.worker_version.map(translate::worker_stamp);
+        tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner.respond_workflow_task_failed_admitted(
                 &headers,
                 reply,
                 failure_cause,
                 failure_details,
                 req.identity,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         Ok(Response::new(
             workflowservice::RespondWorkflowTaskFailedResponse {},
         ))

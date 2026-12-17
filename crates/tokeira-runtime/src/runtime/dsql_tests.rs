@@ -945,6 +945,7 @@ async fn child_release_fixture_complete(
         repo,
         start.run_key,
         Command::WorkflowTaskStarted(tokeira_kernel::StartWorkflowTaskRequest {
+            worker_version: None,
             logical_seq: task.logical_seq,
             worker_identity: WorkerIdentity("release-fixture".into()),
             request_id: format!("parent-task:{}", task.logical_seq.0),

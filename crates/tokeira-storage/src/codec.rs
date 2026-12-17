@@ -13,9 +13,18 @@
 //! # History batches
 //!
 //! TKHB and TKH2 use the frozen three-field event in `history_v2`. TKH3
-//! carries command annotations, Nexus cancellation failures, child overrides
-//! and routing revisions. A single event that needs TKH3 selects it for the
-//! whole batch. Other batches keep their TKH2 bytes and History Size.
+//! carries a true activity `use_workflow_build_id`, a worker stamp or nonzero
+//! redirect counter on either task start, nonzero routing revisions, command
+//! annotations, Nexus cancellation failures and child overrides. One such
+//! event selects TKH3 for the whole batch. Other batches keep their TKH2
+//! bytes and History Size.
+//!
+//! Expect TKH3 on most runs. The Go SDK defaults the flag on for same-queue
+//! activities and reports a build even when versioning is off
+//! (`internal/worker_version_sets.go:365-377` and
+//! `internal/internal_task_pollers.go:1150-1154,1407-1411` in Go SDK v1.44.0).
+//! There is no write gate. A previous release rejects the first TKH3 batch
+//! it reads with [`BlobFormatError`], even on an unversioned workflow.
 //!
 //! Append event variants to both kind definitions in the same order. New
 //! discriminants are self-identifying. Add positional fields to TKH3 until
@@ -72,7 +81,8 @@
 //! start materializes later. A missing section means three zeros.
 //! Section 14 ([`WORKER_OBSERVATIONS_SECTION`]) holds the inherited build
 //! and a sorted list of pending activity workers. Missing observations leave
-//! Describe fields empty. They never feed a routing decision.
+//! Describe fields empty and can omit a deferred start stamp. They never
+//! feed a routing decision.
 //! Section [`ACTIVITY_HEARTBEAT_SECTION`] holds each activity's last heartbeat time, and
 //! section [`SIGNAL_COUNT_SECTION`] the run's signal count (signal-update-limits,
 //! criterion 2.8). A reader without the count treats the run as having recorded no
@@ -141,8 +151,8 @@ pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 /// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// Shared envelope for command annotations, Nexus cancellation failures,
-/// child overrides and routing revisions (`"TKH3"`).
+/// Shared envelope for worker versioning, command annotations, Nexus
+/// cancellation failures and child overrides (`"TKH3"`).
 pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
 
 /// Default envelope for batches that fit the frozen event layout (`"TKH2"`).
@@ -210,7 +220,7 @@ pub const UNVERSIONED_TRANSITION_SECTION: u32 = 12;
 /// rewrite. The dispatch revision is stored independently.
 pub const TARGET_REVISIONS_SECTION: u32 = 13;
 
-/// Optional inherited build and pending activity observations for Describe.
+/// Inherited build and pending workers for Describe and delayed start stamps.
 /// A reader unaware of the section can drop it without changing delivery.
 pub const WORKER_OBSERVATIONS_SECTION: u32 = 14;
 
@@ -749,7 +759,8 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
 /// Apply a state extension to the state decoded from the same blob or run.
 ///
 /// On error the caller must discard `state`. A defect confined to the
-/// worker observations is recoverable because only Describe uses them.
+/// worker observations is recoverable because they cannot change delivery
+/// or fencing. A deferred start may lose its fallback stamp.
 pub(crate) fn apply_state_extension(
     state: &mut WorkflowState,
     bytes: &[u8],
@@ -1081,10 +1092,21 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
         )
         || event.kind.child_versioning_override().is_some()
         || match &event.kind {
+            tokeira_kernel::HistoryEventKind::ActivityTaskStartedWithVersion { .. } => true,
+            tokeira_kernel::HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id,
+                ..
+            } => *use_workflow_build_id,
             tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
                 target_revision_number,
+                worker_version,
+                build_id_redirect_counter,
                 ..
-            } => *target_revision_number != 0,
+            } => {
+                *target_revision_number != 0
+                    || worker_version.is_some()
+                    || *build_id_redirect_counter != 0
+            }
             tokeira_kernel::HistoryEventKind::WorkflowExecutionStarted {
                 versioning_info, ..
             }
@@ -1769,6 +1791,7 @@ mod tests {
         revision: i64,
     ) -> Transition {
         let request = StartWorkflowTaskRequest {
+            worker_version: None,
             logical_seq: state.pending_workflow_task.as_ref().unwrap().logical_seq,
             worker_identity: WorkerIdentity("w".into()),
             request_id: "r".into(),
@@ -1935,6 +1958,7 @@ mod tests {
             );
             let pending = state.pending_workflow_task.as_ref().unwrap();
             let failure = WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: pending.logical_seq,
                 started_event_id: pending.started_event_id.unwrap(),
                 failure_cause: WorkflowTaskFailedCause::NonDeterminismError,
@@ -2028,6 +2052,104 @@ mod tests {
         *nonempty.last_mut().unwrap() = 1;
         nonempty.push(0);
         assert!(decode_workflow_state(run_key(), &nonempty).is_err());
+    }
+
+    #[test]
+    fn worker_history_has_frozen_bytes_and_defaults_in_both_older_layouts() {
+        let old = unhex(concat!(
+            "b290ada20503",
+            "06e41e0100000000000000080104010000000000000000",
+            "0ae41e01000000000000000c080161017401710000000000000000",
+            "0ce41e01000000000000000d01610a010177017200",
+        ));
+        let mut batch = decode_history_events(run_key(), &old).unwrap();
+        assert_eq!(encode_history_events(&batch).unwrap(), old);
+        let mut first = old.clone();
+        first[0] = 0xc2;
+        assert_eq!(decode_history_events(run_key(), &first).unwrap(), batch);
+        let HistoryEventKind::WorkflowTaskStarted {
+            worker_version,
+            build_id_redirect_counter,
+            ..
+        } = &mut batch[0].kind
+        else {
+            unreachable!()
+        };
+        assert!(worker_version.is_none());
+        assert_eq!(*build_id_redirect_counter, 0);
+        *build_id_redirect_counter = 5;
+        assert!(requires_v3(&batch[0]));
+        let HistoryEventKind::WorkflowTaskStarted { worker_version, .. } = &mut batch[0].kind
+        else {
+            unreachable!()
+        };
+        *worker_version = Some(tokeira_kernel::WorkerVersionStamp::versioned(&BuildId(
+            "b".into(),
+        )));
+        let HistoryEventKind::ActivityTaskScheduled {
+            use_workflow_build_id,
+            ..
+        } = &mut batch[1].kind
+        else {
+            unreachable!()
+        };
+        assert!(!*use_workflow_build_id);
+        *use_workflow_build_id = true;
+        let HistoryEventKind::ActivityTaskStarted {
+            activity_id,
+            scheduled_event_id,
+            attempt,
+            identity,
+            request_id,
+            last_failure,
+        } = batch[2].kind.clone()
+        else {
+            unreachable!()
+        };
+        batch[2].kind = HistoryEventKind::ActivityTaskStartedWithVersion {
+            activity_id,
+            scheduled_event_id,
+            attempt,
+            identity,
+            request_id,
+            last_failure,
+            worker_version: tokeira_kernel::WorkerVersionStamp {
+                build_id: "c".into(),
+                use_versioning: false,
+            },
+            build_id_redirect_counter: 0,
+        };
+        assert!(batch.iter().all(requires_v3));
+        // Keep the nonzero counter distinct from the deployment revision.
+        // The last tag is also the one stored before a running task flushes.
+        let frozen = unhex(concat!(
+            "b390ada20503",
+            "06e41e010000000000000008010401000000000000000000010162010a0000",
+            "0ae41e01000000000000000c080161017401710000000000000001000000",
+            "0ce41e01000000000000004601610a010177017200016300000000",
+        ));
+        assert_eq!(encode_history_events(&batch).unwrap(), frozen);
+        assert_eq!(decode_history_events(run_key(), &frozen).unwrap(), batch);
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            frozen.len() as i64
+        );
+        let mut state = layout_state();
+        let empty = positional_encoding(&state);
+        state.buffered_events.push(tokeira_kernel::BufferedEvent {
+            kind: batch[2].kind.clone(),
+            admitted_at: batch[2].happened_at,
+            principal: None,
+        });
+        let bytes = encode_workflow_state(&state).unwrap();
+        // The frozen state ends with two empty vectors. The buffer embeds
+        // the event kind directly, without a history envelope or event ID.
+        let mut expected = empty.strip_suffix(&[0, 0]).unwrap().to_vec();
+        expected.extend(unhex(
+            "01e41e01000000000000004601610a010177017200016300000000",
+        ));
+        assert_eq!(bytes, expected);
+        assert_eq!(decode_workflow_state(run_key(), &bytes).unwrap(), state);
     }
 
     #[test]
@@ -2174,7 +2296,7 @@ mod tests {
         let bytes = unhex(concat!(
             "b390ada20503",
             "02e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e00000000",
-            "04e41e0100000000000000080102010000000000010112000100010000",
+            "04e41e01000000000000000801020100000000000101120000000100010000",
             "06e41e010000000000000045026f700e0301020300000000",
         ));
         let batch = decode_history_events(run_key(), &bytes).unwrap();
@@ -2211,7 +2333,7 @@ mod tests {
         );
         // The revision fixture uses the shared TKH3 magic (b3).
         let revised = unhex(
-            "b390ada2050202e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e0000000004e41e0100000000000000080102010000000000010112000000",
+            "b390ada2050202e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e0000000004e41e01000000000000000801020100000000000101120000000000",
         );
         let mut batch = decode_history_events(run_key(), &old).unwrap();
         assert_eq!(encode_history_events(&batch).unwrap(), old);

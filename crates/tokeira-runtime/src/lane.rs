@@ -3353,7 +3353,10 @@ where
         queue.build_id = Some(tokeira_types::BuildId(target.build_id.clone()));
     }
     let reserved = publisher.reserve_start_poller(&queue).await?;
-    request.reserved_poller_identity = Some(reserved.worker_identity().clone());
+    request.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
+        identity: reserved.worker_identity().clone(),
+        worker_version: reserved.worker_version().cloned(),
+    });
     Some(reserved)
 }
 
@@ -3438,7 +3441,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::WorkflowTaskFailed { .. } => "WorkflowTaskFailed",
         HistoryEventKind::WorkflowTaskTimedOut { .. } => "WorkflowTaskTimedOut",
         HistoryEventKind::ActivityTaskScheduled { .. } => "ActivityTaskScheduled",
-        HistoryEventKind::ActivityTaskStarted { .. } => "ActivityTaskStarted",
+        HistoryEventKind::ActivityTaskStarted { .. }
+        | HistoryEventKind::ActivityTaskStartedWithVersion { .. } => "ActivityTaskStarted",
         HistoryEventKind::ActivityTaskCompleted { .. } => "ActivityTaskCompleted",
         HistoryEventKind::ActivityTaskFailed { .. } => "ActivityTaskFailed",
         HistoryEventKind::ActivityTaskTimedOut { .. } => "ActivityTaskTimedOut",
@@ -5365,6 +5369,7 @@ mod tests {
         );
         let kernel = MockKernel::new(SmallVec::new());
         let command = Command::WorkflowTaskStarted(tokeira_kernel::StartWorkflowTaskRequest {
+            worker_version: None,
             logical_seq: LogicalTaskSeq(17),
             worker_identity: WorkerIdentity("worker".into()),
             request_id: "one-submission".into(),
@@ -7234,6 +7239,7 @@ mod tests {
             0,
             run_key,
             Command::ActivityResolved(tokeira_kernel::ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: activity.activity_id.clone(),
                 resolution: tokeira_kernel::ActivityResolution::Completed {
                     result: Payloads::default(),

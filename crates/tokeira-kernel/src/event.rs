@@ -294,6 +294,12 @@ pub enum HistoryEventKind {
         /// replay. `None` represents the unversioned target.
         #[serde(default)]
         target_deployment_version: Option<WorkerDeploymentVersionRef>,
+        /// Poll or materialization stamp, independent of the deployment target.
+        #[serde(default)]
+        worker_version: Option<crate::WorkerVersionStamp>,
+        /// Legacy redirect count, independent of the deployment revision.
+        #[serde(default)]
+        build_id_redirect_counter: i64,
     },
     /// The worker successfully completed the workflow task
     /// and returned a batch of workflow commands.
@@ -348,6 +354,9 @@ pub enum HistoryEventKind {
         schedule_to_start_timeout: Option<Duration>,
         start_to_close_timeout: Option<Duration>,
         heartbeat_timeout: Option<Duration>,
+        /// The original command flag survives even when the workflow has no assignment.
+        #[serde(default)]
+        use_workflow_build_id: bool,
         /// Raw activity-level Priority override.
         #[serde(default)]
         priority: Option<Priority>,
@@ -1101,6 +1110,19 @@ pub enum HistoryEventKind {
         scheduled_event_id: i64,
         /// Wrapped failure from the handler, including its nested causes.
         failure: Payload,
+    },
+    /// A distinct tag keeps the positional layout of starts already buffered
+    /// in workflow state. Both forms expose ActivityTaskStarted on the wire
+    /// (service/history/historybuilder/event_factory.go:255-275 @ v1.32.0).
+    ActivityTaskStartedWithVersion {
+        activity_id: String,
+        scheduled_event_id: i64,
+        attempt: u32,
+        identity: WorkerIdentity,
+        request_id: String,
+        last_failure: Option<Payload>,
+        worker_version: crate::WorkerVersionStamp,
+        build_id_redirect_counter: i64,
     },
 }
 

@@ -229,6 +229,7 @@ async fn dsql_previous_release_dispatch_rows_and_backlog_entries() -> Result<()>
         following(&state),
         first,
         vec![HistoryEventKind::ActivityTaskScheduled {
+            use_workflow_build_id: false,
             workflow_task_completed_event_id: first - 1,
             activity_id: activity.activity_id.clone(),
             activity_type: activity.activity_type.clone(),

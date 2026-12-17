@@ -279,25 +279,22 @@ This spec follows the umbrella's shared rule for stored history (`.kiro/specs/te
 
 | Change | Where | Stored-format effect |
 |---|---|---|
-| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | A batch with any marker, command metadata, Nexus cancellation failure, child override or routing revision uses TKH3. Every other batch uses TKH2 with unchanged bytes and History Size. The frozen decoder for TKHB and TKH2 supplies empty markers and absent metadata. In TKH3 each unannotated event uses two bytes for the empty list and absent option. Reset measures both layouts because the last event can select TKH3 for the entire batch. |
+| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | Any marker or command metadata selects TKH3 for the batch. Other fields can also select TKH3 under the shared rules in `.kiro/specs/temporal-v1.32-compatibility/design.md`. Otherwise the batch keeps its TKH2 bytes and History Size. The frozen decoder for TKHB and TKH2 supplies empty markers and absent metadata. In TKH3 each unannotated event uses two bytes for the empty list and absent option. Reset measures both layouts because the last event can select TKH3 for the entire batch. |
 | `WorkflowTaskCompletedRequest.command_annotations` | kernel command | None: commands are not persisted |
 | `WorkflowTaskFailedCause::Reported(i32)` | kernel enum, appended as the last variant | Older blobs decode unchanged, because postcard writes a variant's index; no envelope moves. The cause is stored in two places: the `WorkflowTaskFailed` event in a history batch, and `WorkflowTaskProblem::Failed` in the run's hot state (`crates/tokeira-kernel/src/state.rs:26`). The hot-state envelope does not move for it |
 
 There is no DSQL schema change and no migration. The kernel gains only data
 (AGENTS.md §2).
 
-**Rollback.** After a rollback to the previous release:
+**Rollback.** The previous release rejects every TKH3 batch with
+`BlobFormatError`. For example, a worker stamp on a task start is enough
+even when the batch has no markers or command metadata. This affects most
+runs that execute a workflow or activity task after the upgrade.
 
-- a run with a history batch that holds a marker or command metadata cannot be read:
-  the previous release refuses that batch with `BlobFormatError`;
-- a run that recorded a workflow-task failure with a cause the previous release does not
-  name cannot be read: the previous release fails on that event, and on the run's hot
-  state while that failure is its latest problem, with a postcard decode error rather
-  than `BlobFormatError`;
-- every other run reads as before.
-
-Both failures are loud; neither misreads. The same holds for a node still on the
-previous release during a rolling upgrade. The release note states both cases.
+An unknown workflow-task failure cause also prevents rollback. The previous
+release reports a postcard decode error on that event in TKH2 and on the
+run's hot state while that failure is its latest problem. Neither error
+silently misreads the run.
 
 ## Wire notes
 
@@ -368,8 +365,9 @@ them byte for byte.
 ### Property 6: Each batch is written in the oldest layout that holds it, and every layout reads
 
 *For any* generated batch of events, the writer uses TKH3 if and only if some event
-holds a marker, command metadata, a Nexus cancellation failure, a child override or a
-nonzero routing revision. Otherwise the batch keeps its exact TKH2 bytes.
+holds a marker, command metadata, a Nexus cancellation failure, a child override,
+a nonzero routing revision, a true activity build flag, a task start stamp or a
+nonzero redirect counter. Otherwise the batch keeps its exact TKH2 bytes.
 *For any* batch encoded in either layout, and *for any* frozen fixture the current
 release wrote, decoding returns the encoded events, with empty markers and no
 metadata for the previous layout.

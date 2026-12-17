@@ -259,7 +259,7 @@ fn start_activity(state: WorkflowState, index: usize) -> Transition {
                 identity: WorkerIdentity("worker".into()),
                 principal: None,
                 deployment: None,
-                legacy_build: None,
+                worker_version: None,
                 mode: ActivityStartMode::Poll,
                 now: now(),
             },
@@ -272,6 +272,7 @@ fn complete_activity(state: WorkflowState, index: usize, result: Payloads) -> Tr
         .apply(
             LoadedRun::Existing(state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: format!("activity-{index}"),
                 resolution: ActivityResolution::Completed { result },
                 worker_identity: Some(WorkerIdentity("worker".into())),
@@ -288,6 +289,7 @@ fn start_workflow_task(state: WorkflowState) -> Transition {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),

@@ -259,6 +259,7 @@ impl Fixture {
                 .submit(
                     start.run_key,
                     Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                        worker_version: None,
                         logical_seq: pending.logical_seq,
                         worker_identity: WorkerIdentity("exploration".into()),
                         request_id: format!("wft:{}:{}", start.run_id.0, pending.logical_seq.0),

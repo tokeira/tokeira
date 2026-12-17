@@ -14,7 +14,7 @@ pub const COMMIT_TRANSITION_DURATION_SECONDS: &str =
     "tokeira_storage_commit_transition_duration_seconds";
 /// Count discarded Describe observations once per affected run load.
 /// Run identifiers belong on the accompanying warning to bound cardinality.
-pub(crate) const WORKER_OBSERVATIONS_DROPPED_TOTAL: &str =
+pub const WORKER_OBSERVATIONS_DROPPED_TOTAL: &str =
     "tokeira_storage_worker_observations_dropped_total";
 pub const LOAD_RUN_DURATION_SECONDS: &str = "tokeira_storage_load_run_duration_seconds";
 pub const READ_HISTORY_DURATION_SECONDS: &str = "tokeira_storage_read_history_duration_seconds";

@@ -154,6 +154,34 @@ impl PeerChannels {
     }
 }
 
+// Forwarded starts carry routing coordinates but no poll capabilities.
+// This forwarder replaces the caller's header. An older forwarder can pass
+// it through, and a worker authorized to call StartWorkflowTask directly
+// on the public listener can supply it without going through the offer gate.
+// Like poll capabilities, it can only report an opted-out build (up to 255
+// bytes) for history. It grants no authority and cannot change routing.
+const POLL_BUILD: &str = "tokeira-poll-build-bin";
+
+pub(super) fn poll_stamp(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<Option<tokeira_kernel::WorkerVersionStamp>, tonic::Status> {
+    let Some(value) = metadata.get_bin(POLL_BUILD) else {
+        return Ok(None);
+    };
+    let invalid = || tonic::Status::invalid_argument("invalid forwarded poll build");
+    let bytes = value.to_bytes().map_err(|_| invalid())?;
+    // Forwarding must preserve the public capability check's byte limit.
+    if bytes.is_empty() || bytes.len() > super::translate::WORKER_BUILD_ID_SIZE_LIMIT {
+        return Err(invalid());
+    }
+    Ok(Some(tokeira_kernel::WorkerVersionStamp {
+        build_id: std::str::from_utf8(&bytes)
+            .map_err(|_| invalid())?
+            .to_owned(),
+        use_versioning: false,
+    }))
+}
+
 pub(crate) fn start_metadata(mut headers: HeaderMap) -> tonic::metadata::MetadataMap {
     // Authenticators may consume custom headers. Retain those application
     // headers, but never copy gRPC/HTTP transport negotiation to another hop.
@@ -179,7 +207,17 @@ pub(crate) fn start_metadata(mut headers: HeaderMap) -> tonic::metadata::Metadat
     for name in remove {
         headers.remove(name);
     }
-    tonic::metadata::MetadataMap::from_headers(headers)
+    headers.remove(POLL_BUILD);
+    let mut metadata = tonic::metadata::MetadataMap::from_headers(headers);
+    if let Some(stamp) = tokeira_runtime::worker_stamp()
+        .filter(|stamp| !stamp.use_versioning && !stamp.build_id.is_empty())
+    {
+        metadata.insert_bin(
+            POLL_BUILD,
+            tonic::metadata::MetadataValue::from_bytes(stamp.build_id.as_bytes()),
+        );
+    }
+    metadata
 }
 
 #[cfg(test)]
@@ -312,6 +350,27 @@ mod tests {
             std::io::ErrorKind::ConnectionReset,
             "connection closed",
         )));
+    }
+
+    #[tokio::test]
+    async fn worker_history_forwarding_preserves_only_the_admitted_build() {
+        let mut headers = HeaderMap::new();
+        headers.insert(POLL_BUILD, "c3Bvb2Y=".parse().unwrap());
+        assert!(
+            poll_stamp(&start_metadata(headers.clone()))
+                .unwrap()
+                .is_none()
+        );
+        let stamp = tokeira_kernel::WorkerVersionStamp {
+            build_id: "ø".into(),
+            use_versioning: false,
+        };
+        let metadata = tokeira_runtime::scope_worker_stamp(Some(stamp.clone()), async {
+            start_metadata(headers)
+        })
+        .await;
+        assert_eq!(poll_stamp(&metadata).unwrap(), Some(stamp));
+        assert!(tokeira_runtime::worker_stamp().is_none());
     }
 
     #[test]

@@ -429,6 +429,7 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         request: Request<StartWorkflowTaskRequest>,
     ) -> std::result::Result<Response<StartWorkflowTaskResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
+        let stamp = super::peer_transport::poll_stamp(request.metadata())?;
         let request = request.into_inner();
         let context = self
             .interceptors
@@ -568,11 +569,13 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
             priority: None,
             order: None,
         };
-        let started = self
-            .runtime
-            .start_prepared_workflow_task(prepared, task, worker)
-            .await
-            .map_err(forwarded_start_error)?;
+        let started = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.runtime
+                .start_prepared_workflow_task(prepared, task, worker),
+        )
+        .await
+        .map_err(forwarded_start_error)?;
         let task_token = crate::task_token::encode(started.token.clone(), namespace_id)
             .map_err(|_| Status::internal("failed to encode workflow token"))?;
         // Match the immutable poll-history boundary, including a transient or

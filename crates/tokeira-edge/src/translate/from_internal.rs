@@ -153,6 +153,12 @@ fn poll_history(
             event_id: started.token.started_event_id,
             happened_at: started.started_time,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
+                // Only an assigned legacy build appears on the virtual suffix
+                // (service/history/workflow/workflow_task_state_machine.go:1254-1277 @ v1.32.0).
+                worker_version: (started.origin.deployment.0.is_empty()
+                    && !started.origin.build_id.0.is_empty())
+                .then(|| tokeira_kernel::WorkerVersionStamp::versioned(&started.origin.build_id)),
+                build_id_redirect_counter: 0,
                 logical_seq: started.token.logical_seq,
                 scheduled_event_id,
                 attempt: started.token.attempt,

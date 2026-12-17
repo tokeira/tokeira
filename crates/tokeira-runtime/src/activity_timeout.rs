@@ -1128,6 +1128,7 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
             .submit_activity_timeout(
                 entry.run_key,
                 ActivityResolvedRequest {
+                    worker_version: None,
                     activity_id: entry.activity_id.clone(),
                     resolution: ActivityResolution::TimedOut {
                         timeout_type,

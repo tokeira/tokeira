@@ -770,6 +770,7 @@ where
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: crate::worker_stamp(),
                     activity_id,
                     resolution: ActivityResolution::Completed { result },
                     worker_identity,
@@ -980,6 +981,7 @@ where
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: crate::worker_stamp(),
                     activity_id,
                     resolution: ActivityResolution::Failed {
                         failure,
@@ -1044,6 +1046,7 @@ where
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: None,
                     activity_id,
                     resolution: ActivityResolution::Canceled { details },
                     worker_identity,
@@ -1654,7 +1657,7 @@ where
                         identity: identity.clone(),
                         principal: request.principal.clone(),
                         deployment: None,
-                        legacy_build: None,
+                        worker_version: None,
                         mode: ActivityStartMode::CompletedById,
                         now: self.clock.now(),
                     },
@@ -2258,11 +2261,7 @@ where
                         // (service/history/api/recordactivitytaskstarted/api.go:187-193,260-264
                         // and common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
                         deployment: poller_deployment_version(&task.queue),
-                        legacy_build: task
-                            .queue
-                            .build_id
-                            .clone()
-                            .filter(|_| task.queue.deployment.is_none()),
+                        worker_version: crate::worker_stamp::poll_stamp(&task.queue),
                         mode: ActivityStartMode::Poll,
                         now,
                     },
@@ -3505,6 +3504,7 @@ mod tests {
             event_id: activity.schedule_event_id,
             happened_at: activity.scheduled_at,
             kind: HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: activity.schedule_event_id - 1,
                 activity_id: activity.activity_id.clone(),
                 activity_type: activity.activity_type.clone(),
@@ -6651,6 +6651,7 @@ mod tests {
                     &token,
                     home,
                     ActivityResolvedRequest {
+                        worker_version: None,
                         activity_id: token.activity_id.clone(),
                         resolution: match resolution {
                             "completed" => ActivityResolution::Completed {

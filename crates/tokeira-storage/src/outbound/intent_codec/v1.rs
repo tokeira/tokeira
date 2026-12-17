@@ -354,7 +354,7 @@ impl From<StartV1> for StartRequest {
             client_cron_schedule: old.client_cron_schedule,
             cron_schedule: old.cron_schedule,
             eager_execution_accepted: old.eager_execution_accepted,
-            reserved_poller_identity: old.reserved_poller_identity,
+            reserved_poller_identity: old.reserved_poller_identity.map(Into::into),
             inherited_versioning_info: old.inherited_versioning_info.map(Into::into),
         }
     }

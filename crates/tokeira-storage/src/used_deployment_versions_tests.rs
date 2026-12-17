@@ -98,6 +98,8 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
             event_id: scheduled_event_id + 1,
             happened_at: state.started_at,
             kind: HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 logical_seq,
                 scheduled_event_id,
                 attempt: 1,

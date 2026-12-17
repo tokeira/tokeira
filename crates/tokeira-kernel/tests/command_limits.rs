@@ -1208,6 +1208,7 @@ fn a_terminating_failure_records_the_failure_the_buffer_and_the_termination() {
         .apply(
             LoadedRun::Existing(buffered),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: LogicalTaskSeq(30),
                 started_event_id: 14,
                 failure_cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,

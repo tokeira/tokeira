@@ -498,6 +498,7 @@ pub(crate) fn scheduled_activity_events(count: usize) -> Vec<tokeira_kernel::His
     (0..count)
         .map(
             |index| tokeira_kernel::HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: 4,
                 activity_id: format!("staged-{index}"),
                 activity_type: "activity".into(),
@@ -1322,6 +1323,7 @@ pub(crate) fn eager_completion_cases(backend: &impl Backend, runtime: &tokio::ru
                         LoadedRun::Existing(state.clone()),
                         tokeira_kernel::Command::WorkflowTaskStarted(
                             tokeira_kernel::StartWorkflowTaskRequest {
+                                worker_version: None,
                                 logical_seq: state
                                     .pending_workflow_task
                                     .as_ref()

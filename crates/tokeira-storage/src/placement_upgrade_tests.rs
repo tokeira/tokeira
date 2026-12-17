@@ -44,6 +44,8 @@ pub(crate) async fn reset_successor(repo: &dyn RunRepository) -> Result<Workflow
             attempt: 1,
         },
         HistoryEventKind::WorkflowTaskStarted {
+            worker_version: None,
+            build_id_redirect_counter: 0,
             logical_seq: LogicalTaskSeq(2),
             scheduled_event_id: 6,
             attempt: 1,

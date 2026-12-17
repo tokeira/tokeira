@@ -75,6 +75,7 @@ pub(super) fn fixture(queue: &QueueKey, priorities: &[i32], future: bool) -> Tra
             event_id: activity.schedule_event_id,
             happened_at: at,
             kind: HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: 2,
                 activity_id: activity.activity_id.clone(),
                 activity_type: activity.activity_type.clone(),

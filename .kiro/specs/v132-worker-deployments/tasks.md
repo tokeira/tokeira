@@ -498,6 +498,11 @@ built with `--features conformance`.
       preserves the same activity dispatch rows. A rejected speculative
       update leaves the assignment in run state and adds no history.
     - _Requirements: 20.6–20.12_
+  - [x] 6.13 Preserve workflow task and query routing when activity observations are lost.
+    - DONE. TKW5 and snapshot version 9 retain the inherited build.
+      Tests discard unreadable observations and distinguish an inherited
+      assignment from one made by a failed first poll.
+    - _Requirements: 19.1, 19.10, 20.11_
 
 ## Task Dependency Graph
 
@@ -523,7 +528,8 @@ built with `--features conformance`.
   "6.1": [], "6.2": ["6.1"], "6.3": [], "6.4": ["1.1"],
   "6.5": ["6.2", "6.3", "6.4", "6.7", "6.8", "6.9"],
   "6.6": ["6.4"], "6.7": ["6.6"], "6.8": ["6.1"], "6.9": ["6.4", "6.8"],
-  "6.10": ["6.6", "6.8"], "6.11": ["6.10"], "6.12": ["6.10", "6.11"]
+  "6.10": ["6.6", "6.8"], "6.11": ["6.10"], "6.12": ["6.10", "6.11"],
+  "6.13": ["6.9", "6.12"]
 }
 ```
 
@@ -533,7 +539,7 @@ built with `--features conformance`.
   completion transitions. It uses the existing activity stamp. The two override
   forms, the optional child override, the two lineage revisions and the start
   request field follow the design. No transition kind is added.
-- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. Section 14 keeps the inherited build and activity worker information for Describe. TKH3 carries legacy build inheritance, child overrides, routing revisions, activity build flags, task start stamps and redirect counters. Snapshot version 9 covers TKH3 events, buffered stamped activity starts, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
+- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. Section 14 keeps pending activity workers for Describe and deferred starts. TKW5 and snapshot version 9 keep the inherited build in positional state. TKH3 carries legacy build inheritance, child overrides, routing revisions, activity build flags, task start stamps and redirect counters. Snapshot version 9 covers TKH3 events, buffered stamped activity starts, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
 - The release note states the runs a rollback can no longer read (design § Data models).
 - Group 5 touches no kernel code and no history: the provider check result is advisory
   controller state (design § Compute status).

@@ -27,6 +27,7 @@ use tokeira_proto::{
         },
         deployment::v1 as deployment,
         errordetails::v1::ResourceExhaustedFailure,
+        query::v1::{WorkflowQuery, WorkflowQueryResult},
         workflow::v1::{
             PostResetOperation, VersioningOverride as RouteOverride, WorkflowExecutionOptions,
             post_reset_operation, versioning_override::Override as Route,
@@ -37,6 +38,8 @@ use tokeira_proto::{
 use tokeira_storage::{
     BuildId, ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DrainageInfo,
     StoredWorkerDeployment, VersionDrainageStatus, VersionTaskQueue, WorkerDeploymentVersionStatus,
+    codec,
+    memory::{RUN_STATE_EXTENSION_SECTION, SNAPSHOT_EXTENSION_MAGIC},
 };
 use tokio::sync::Notify;
 use tower::{Layer, ServiceExt};
@@ -3697,6 +3700,151 @@ async fn legacy_build_cross_queue_refusals_record_the_command_cause() {
     }
 }
 
+async fn poll_legacy_successor(
+    grpc: &WorkflowServiceGrpc,
+    inherited: bool,
+) -> workflowservice::PollWorkflowTaskQueueResponse {
+    // An unversioned first poll leaves only a source stamp. The
+    // second continuation inherits the build assigned by the next poll.
+    let polls: &[bool] = if inherited { &[false, true] } else { &[false] };
+    for &versioned in polls {
+        let task = legacy_poll(grpc, versioned).await;
+        grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+            task.task_token,
+            true,
+            vec![continue_with_build(None)],
+        )))
+        .await
+        .unwrap();
+    }
+    legacy_poll(grpc, true).await
+}
+
+async fn restore_without_worker_observations(
+    store: &InMemoryStore,
+    key: tokeira_types::RunKey,
+) -> Arc<InMemoryStore> {
+    let mut bytes = store.snapshot().await.unwrap();
+    let magic = codec::encode(&SNAPSHOT_EXTENSION_MAGIC).unwrap();
+    let offset = bytes
+        .windows(magic.len())
+        .rposition(|part| part == magic)
+        .unwrap();
+    let (_, mut sections): (u32, Vec<(u32, Vec<u8>)>) = codec::decode(&bytes[offset..]).unwrap();
+    let (_, runs) = sections
+        .iter_mut()
+        .find(|(tag, _)| *tag == RUN_STATE_EXTENSION_SECTION)
+        .unwrap();
+    let mut entries: Vec<(tokeira_types::RunKey, Vec<u8>)> = codec::decode(runs).unwrap();
+    let (_, extension) = entries.iter_mut().find(|(run, _)| *run == key).unwrap();
+    let (header, mut fields): (u32, Vec<(u32, Vec<u8>)>) = codec::decode(extension).unwrap();
+    fields.retain(|(tag, _)| *tag != codec::WORKER_OBSERVATIONS_SECTION);
+    fields.push((codec::WORKER_OBSERVATIONS_SECTION, vec![0xff]));
+    *extension = codec::encode(&(header, fields)).unwrap();
+    *runs = codec::encode(&entries).unwrap();
+    bytes.truncate(offset);
+    bytes.extend(codec::encode(&(SNAPSHOT_EXTENSION_MAGIC, sections)).unwrap());
+    let restored = Arc::new(InMemoryStore::from_snapshot(&bytes).unwrap());
+    tokeira_storage::prepare_execution_placement(restored.as_ref())
+        .await
+        .unwrap();
+    restored
+}
+
+#[tokio::test]
+async fn legacy_build_retry_and_buffered_query_survive_discarded_observations() {
+    for inherited in [true, false] {
+        let store = Arc::new(InMemoryStore::default());
+        let grpc = build_grpc(store.clone()).await;
+        grpc.start_workflow_execution(Request::new(start_request("parent")))
+            .await
+            .unwrap();
+        let first = poll_legacy_successor(&grpc, inherited).await;
+        let execution = first.workflow_execution.unwrap();
+        grpc.respond_workflow_task_failed(Request::new(
+            workflowservice::RespondWorkflowTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: first.task_token,
+                identity: "worker".into(),
+                cause: enums::WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure as i32,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let key = store
+            .resolve_execution(&ExecutionRef {
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+                workflow_id: WorkflowId("parent".into()),
+                run_id: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let restored = restore_without_worker_observations(&store, key).await;
+        let LoadedRun::Existing(run) = restored.load_run(key).await.unwrap() else {
+            panic!("missing successor")
+        };
+        assert_eq!(run.previous_started_event_id, 0);
+        assert_eq!(run.assigned_build_id().unwrap().0, "b");
+        assert_eq!(
+            run.inherited_build_id.as_ref().map(|id| id.0.as_str()),
+            inherited.then_some("b")
+        );
+        let grpc = build_grpc(restored.clone()).await;
+        let retry = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            legacy_poll(&grpc, inherited),
+        );
+        if !inherited {
+            // The source stamp sent the first poll to b, but that poll's
+            // assignment alone leaves the retry on assignment rules
+            // (common/worker_versioning/worker_versioning.go:286-295 @ v1.32.0).
+            let retry = retry.await.expect("retry on the unversioned queue");
+            assert_eq!(retry.workflow_execution, Some(execution));
+            assert_eq!(retry.attempt, 2);
+            continue;
+        }
+        let query = grpc.query_workflow(Request::new(workflowservice::QueryWorkflowRequest {
+            namespace: "default".into(),
+            execution: Some(execution.clone()),
+            query: Some(WorkflowQuery {
+                query_type: "read".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        // Before a first completion the query rides the retry, so admit it
+        // before polling (service/history/api/queryworkflow/api.go:154-178 @ v1.32.0).
+        let worker = async {
+            let retry = retry.await.expect("retry on inherited build b");
+            assert_eq!(retry.workflow_execution, Some(execution));
+            assert_eq!(retry.attempt, 2);
+            assert_eq!(retry.queries.len(), 1);
+            let (id, query) = retry.queries.into_iter().next().unwrap();
+            assert_eq!(query.query_type, "read");
+            let mut reply = legacy_reply(retry.task_token, true, vec![]);
+            reply.query_results.insert(
+                id,
+                WorkflowQueryResult {
+                    result_type: enums::QueryResultType::Answered as i32,
+                    answer: Some(Default::default()),
+                    ..Default::default()
+                },
+            );
+            grpc.respond_workflow_task_completed(Request::new(reply))
+                .await
+                .unwrap();
+        };
+        let (answer, ()) = tokio::join!(biased; query, worker);
+        assert!(answer.unwrap().into_inner().query_result.is_some());
+        let LoadedRun::Existing(run) = restored.load_run(key).await.unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(run.inherited_build_id.unwrap().0, "b");
+    }
+}
+
 #[tokio::test]
 async fn legacy_build_reset_replays_the_start_and_the_versioned_poll() {
     for inherited in [false, true] {
@@ -3704,20 +3852,7 @@ async fn legacy_build_reset_replays_the_start_and_the_versioned_poll() {
         grpc.start_workflow_execution(Request::new(start_request("parent")))
             .await
             .unwrap();
-        // An unversioned first poll leaves only a source stamp. The
-        // second continuation inherits the build assigned by the next poll.
-        let polls: &[bool] = if inherited { &[false, true] } else { &[false] };
-        for &versioned in polls {
-            let task = legacy_poll(&grpc, versioned).await;
-            grpc.respond_workflow_task_completed(Request::new(legacy_reply(
-                task.task_token,
-                true,
-                vec![continue_with_build(None)],
-            )))
-            .await
-            .unwrap();
-        }
-        let task = legacy_poll(&grpc, true).await;
+        let task = poll_legacy_successor(&grpc, inherited).await;
         let base = task.workflow_execution.unwrap();
         grpc.respond_workflow_task_completed(Request::new(legacy_reply(
             task.task_token,

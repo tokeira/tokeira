@@ -377,11 +377,12 @@ async fn build_service_with_repository(
     let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
     let router = Arc::new(LocalOnlyRouter);
     let workflow_broker = runtime.broker();
+    let buffered_queries = runtime.buffered_queries();
     let runtime_adapter = Arc::new(RuntimeAdapter::new(runtime));
     let resolver = Arc::new(StoreExecutionResolver::new(store.clone(), ns_id));
     let long_polls = LongPollGate::new(None);
 
-    WorkflowService::new(
+    WorkflowService::new_with_buffered_queries(
         runtime_adapter.clone(),
         resolver,
         visibility,
@@ -391,6 +392,7 @@ async fn build_service_with_repository(
         interceptors,
         PollerRegistry::default(),
         PendingQueryStore::default(),
+        buffered_queries,
         workflow_broker,
         long_polls,
         router,

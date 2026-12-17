@@ -54,8 +54,9 @@ pub struct WorkflowState {
     pub deployment: Option<DeploymentId>,
     /// Optional build identifier for versioned task routing.
     pub build_id: Option<BuildId>,
-    /// Original assignment from the start event. Section 14 keeps it apart
-    /// from later assignments so the first task can bypass assignment rules
+    /// Original assignment from the start event. Storage keeps it beside
+    /// the shared positional fields because only an inherited assignment
+    /// bypasses assignment rules on a retry of the first workflow task
     /// (common/worker_versioning/worker_versioning.go:286-295 @ v1.32.0).
     #[serde(skip)]
     pub inherited_build_id: Option<BuildId>,

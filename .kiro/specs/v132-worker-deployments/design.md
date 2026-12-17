@@ -1753,7 +1753,11 @@ and `service/history/workflow/workflow_task_state_machine.go:224-243,1323-1326 @
 
 Deployment behavior takes precedence. Otherwise workflow tasks and queries
 use an opted-in stamp when unassigned. The first task without an inherited
-ID then follows assignment rules. Other tasks use the assignment if present.
+ID and its retries then follow assignment rules. Other tasks use the
+assignment if present. For example, if the first attempt fails on b, the
+retry and its buffered query go to b when the run inherited b. If only
+the poll assigned b, the retry goes back to assignment rules
+(`service/history/api/queryworkflow/api.go:154-178,190-198 @ v1.32.0`).
 A build directive bypasses deployment routing and keeps dispatch revision
 zero. An opt-out without versioned deployment options fails the prior
 version check, after the attempt and wrong-build checks. For example, b
@@ -1790,6 +1794,17 @@ reconstruction from pending activities
 `service/history/transfer_queue_active_task_executor.go:276`,
 `service/history/timer_queue_active_task_executor.go:603` and
 `service/matching/task_queue_partition_manager.go:2139,2214-2241,2278-2305,2338-2349 @ v1.32.0`).
+
+When delivery must be rebuilt, Tokeira resolves a compatible activity
+against the current run. For example, if the assignment or opted-in stamp
+moves from b to c after publication, a restart or rediscovery can offer
+the same pending attempt on c. The broker suppresses a second offer while
+it retains that attempt, keyed by run, activity, schedule, attempt and
+stamp. Temporal uses the spooled task's directive or the build of its
+backlog queue (`service/matching/task_queue_partition_manager.go:568-579,895-910,958-973 @ v1.32.0`).
+Tokeira makes this choice because a delivery can be lost. Rebuilding it
+from the run lets recovery and live publication agree without making the
+broker the authority for a past queue choice.
 
 The positional activity build field preserves the choice even if storage
 discards section 14. Without a deployment, an absent build means the
@@ -1835,12 +1850,13 @@ build only when the activity has no workflow assignment
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | No old blob holds them. | Rejects a run that holds either variant. |
 | `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
 | `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2 before publication. |
-| Embedded snapshot | Version 9 covers TKH3 events in history or the audit, buffered stamped activity starts, successor recipes, routing revisions and Nexus attempt data. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch` even before a stamped activity start flushes. |
+| Embedded snapshot | Version 9 covers inherited builds, TKH3 events in history or the audit, buffered stamped activity starts, successor recipes, routing revisions and Nexus attempt data. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch` even before a stamped activity start flushes. |
 | Execution starts, continue-as-new closes and child initiations | A source stamp, a present inherited ID or either true inheritance flag selects TKH3. | TKHB and TKH2 supply no stamp, an empty ID and false flags. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | Child seed and successor request | The existing worker stamp carries the selected source. A bare build uses the seed's empty deployment name or the request's build without a deployment. | Absent values give no legacy inheritance. | An older reader can decode a child seed but the initiation requires TKH3. It rejects a version 2 successor request. |
 | Activity schedules and task starts | A true build flag, a worker stamp or a nonzero redirect counter selects TKH3 for the batch. The Go SDK defaults make this common even without versioning. | TKHB and TKH2 supply false, no stamp and zero. | A release without TKH3 rejects the batch with `BlobFormatError`. |
 | Buffered activity start | A stamped start uses an appended discriminant in workflow state until it flushes. | Unstamped starts retain their bytes. | A previous release rejects the unknown discriminant with a postcard decode error. |
-| Worker information for Describe | Section 14 holds an optional inherited build and activity observations in activity ID order. Each entry names its schedule event. | Missing observations leave the corresponding response fields empty. | Older readers skip section 14 and drop it on rewrite. This section alone permits snapshot version 8. |
+| Inherited build | TKW5 and snapshot version 9 store the original build beside the positional run state. | Hot state through TKW4 and snapshots through version 8 have no inherited build. | A reader limited to TKW4 or snapshot version 8 rejects the newer version. |
+| Pending activity workers | Section 14 holds activity observations in activity ID order. Each entry names its schedule event. | Missing observations leave the corresponding fields empty until a later start supplies new information. | Older readers skip section 14 and drop it on rewrite. This section alone permits snapshot version 8. |
 | Notification revisions | Section 13 holds the last notification, decline and pending start revisions. | A missing section means zero for each revision. Sections 10 and 11 hold update callbacks and Nexus attempts respectively. | Ignores section 13 and drops it on rewrite. |
 | Workflow task start, execution start and continue-as-new close | TKH3 carries the replay revision on a task start and lineage revisions with execution versioning information. | TKHB and TKH2 supply zero. A recorded notification at zero survives replay even after a different decline at zero. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in TKH3 | TKHB and TKH2 supply no override. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
@@ -1864,11 +1880,22 @@ close includes two revisions. Each V2 child
 initiation includes an option tag for the override. For example, a task start
 at revision 9 and a Nexus cancellation failure share a single TKH3 batch.
 
-A memory snapshot uses version 9 when any run needs section 11 or 13,
-an activity start with a stamp is buffered, either history or the
-transition audit needs a TKH3 event, or an intent holds a
-successor recipe. Otherwise it uses version 8. Both event collections use
-the same layout. For example, a plain task start in a version 8 snapshot
+A run keeps its inherited build separately from its current assignment.
+A poll can change the assignment without changing what the start event
+recorded (`service/history/workflow/mutable_state_impl.go:3176-3180` and
+`service/history/workflow/workflow_task_state_machine.go:224-243 @ v1.32.0`).
+An inherited build or Nexus attempt data selects TKW5. The shared run
+fields are followed by a flag that says whether section 11 is required
+and then the optional inherited build. For example,
+a run that inherits b and has a stopped Nexus delivery still requires
+section 11. Each run in snapshot version 9 carries the optional inherited
+build after its shared fields. Recovering inheritance needs no history read.
+
+A memory snapshot uses version 9 if any run has an inherited build,
+needs section 11 or 13 or buffers an activity start with a stamp. A TKH3
+event in either history or the transition audit also selects version 9,
+as does a successor recipe in an intent. Other snapshots use version 8.
+Both event collections use the same layout. For example, a plain task start in a version 8 snapshot
 has no annotation or revision fields. With a pending successor, the same
 start uses the TKH3 layout in version 9. The successor embeds its notification
 setting and inherited revisions without a separate version tag. Version 9
@@ -1879,14 +1906,13 @@ Reactivation adds no stored data (§ Reactivation). The provider check result is
 controller state, not run state or history, so the umbrella's rule for stored history
 does not apply to it.
 
-Storage checks all of section 14 before applying any observation. Describe
-uses these fields, and a transient activity can use its last versioned
-build to reconstruct a missing terminal stamp. Losing these observations
-does not change activity routing or fencing.
-A defect confined to this section leaves the run available. For example, if
-one activity ID refers to a different schedule, storage discards the entire
-section, including the inherited build. It logs the run key, run ID and
-reason and increments `tokeira_storage_worker_observations_dropped_total`
+Storage checks all of section 14 before applying any activity observation.
+Describe uses these observations, and a transient activity can use its last
+versioned build to reconstruct a missing terminal stamp. Losing them leaves
+workflow task, query and activity routing and fencing intact. For example,
+if one activity ID refers to a different schedule, storage discards the
+entire section and loads the run with its inherited build. It logs the
+run key, run ID and reason and increments `tokeira_storage_worker_observations_dropped_total`
 once per affected load. Run identifiers stay in the warning to keep metric
 cardinality bounded. Invalid extension framing still fails the load because
 the reader cannot safely isolate the other sections.
@@ -1903,15 +1929,19 @@ already selects TKH3. The previous release refuses the batch with
 gate because the visibility upgrade on a nonempty database already
 requires all writers to stop before the new release starts.
 
-An older node that rewrites a run without section 14 loses
-`inherited_build_id` from the summary. Replaying the recorded start restores
-it when the event carries the ID. A pending activity loses
-`last_deployment_version` and its dotted string until its next start on
-a deployment. A missing workflow build assignment can appear as an
-independent build on the next legacy versioned start. A transient activity
-can also lose its fallback stamp. For example, an
-activity that followed the workflow may then report
-`last_independently_assigned_build_id` instead of `use_workflow_build_id`.
+A pending activity without its observations loses its last deployment
+version and dotted string until its next deployment start. A transient
+activity can also lose its fallback stamp. The empty positional build ID
+records compatibility. Temporal distinguishes two cases at schedule time.
+With a workflow assignment the activity follows that assignment. Without
+one it uses the older compatible version mechanism
+(`service/history/workflow/mutable_state_impl.go:4262-4272,4455-4472`
+and `service/history/workflow/activity.go:106-112 @ v1.32.0`).
+After observation loss a versioned legacy start on b can therefore report
+`last_independently_assigned_build_id` b in Describe even for an activity
+that followed the workflow. Tokeira records the observed worker because
+a later workflow assignment cannot establish which case held at schedule
+time. Routing still follows the positional flag.
 
 TKH3 also covers routine inline and synthetic reset starts on a pinned
 run when zero would notify

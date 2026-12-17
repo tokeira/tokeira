@@ -822,8 +822,8 @@ impl InMemoryStore {
     ///
     /// Version 8 embeds three-field events in history and the transition
     /// audit. Version 9 is required for a TKH3 event in either copy, a
-    /// buffered stamped activity start, a successor recipe, a routing
-    /// revision or Nexus attempt data. Its
+    /// buffered stamped activity start, an inherited build, a successor
+    /// recipe, a routing revision or Nexus attempt data. Its
     /// extension frame is mandatory so losing the entire trailer cannot
     /// make a stopped Nexus delivery eligible for dispatch.
     /// Test-only conflict injection and policy are omitted.
@@ -956,6 +956,15 @@ impl InMemoryStore {
         // Every supported writer records legacy runs explicitly. An omitted
         // outbound extension on any other run means empty prepared metadata.
         for run in state.runs.values_mut() {
+            if run
+                .inherited_build_id
+                .as_ref()
+                .is_some_and(|id| id.0.is_empty())
+            {
+                return Err(SnapshotError::Extension(
+                    "empty inherited build in run state".into(),
+                ));
+            }
             if legacy_runs.contains(&run.run_key) && run.outbound.is_some() {
                 return Err(SnapshotError::Extension(
                     "legacy run has current outbound metadata".into(),
@@ -1010,7 +1019,8 @@ impl InMemoryStore {
 const SNAPSHOT_V8: u32 = 8;
 
 fn requires_v9_state(run: &WorkflowState) -> bool {
-    crate::codec::has_nexus_attempt_extension(run)
+    run.inherited_build_id.is_some()
+        || crate::codec::has_nexus_attempt_extension(run)
         || crate::codec::target_revisions(run).is_some()
         // Before flush neither history nor the audit contains this start.
         // Refuse the snapshot by version before an older reader sees the tag.
@@ -1069,7 +1079,7 @@ fn snapshot_version(store: &StoreState) -> u32 {
 // v7: retained deleted sources and intent target lineage pins.
 // v8: complete activity row coordinates and required start-request receipts.
 // Old readers must not discard the receipt extension and start a request twice.
-// v9: TKH3 events, buffered stamped activity starts, expanded successor
+// v9: inherited builds, TKH3 events, buffered stamped activity starts, successor
 // recipes, routing revisions and Nexus attempt times or stops share one
 // layout with a required trailer.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 9;
@@ -1144,13 +1154,34 @@ pub enum SnapshotError {
     Encode(postcard::Error),
 }
 
-type SnapshotDoc = SnapshotLayout<tokeira_kernel::HistoryEvent, TransitionAuditRecord>;
+// The shared WorkflowState layout is frozen at version 8. Keep the original
+// build next to that run even if history and the audit are no longer retained.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SnapshotRunV9(WorkflowState, Option<tokeira_types::BuildId>);
+
+impl From<WorkflowState> for SnapshotRunV9 {
+    fn from(mut run: WorkflowState) -> Self {
+        let inherited = run.inherited_build_id.take();
+        Self(run, inherited)
+    }
+}
+
+impl From<SnapshotRunV9> for WorkflowState {
+    fn from(SnapshotRunV9(mut run, inherited): SnapshotRunV9) -> Self {
+        run.inherited_build_id = inherited;
+        run
+    }
+}
+
+type SnapshotDoc =
+    SnapshotLayout<tokeira_kernel::HistoryEvent, TransitionAuditRecord, SnapshotRunV9>;
 
 // History appears twice in a snapshot. Both copies must consume the same
 // legacy event layout or an audit entry can shift the whole document.
 type SnapshotDocV8 = SnapshotLayout<
     crate::codec::SnapshotEventV8,
     LegacyAuditRecord,
+    WorkflowState,
     crate::outbound::intent_codec::SnapshotIntent,
 >;
 // The writer can use live intents because snapshot_version excludes every
@@ -1203,7 +1234,7 @@ impl From<LegacyAuditRecord> for TransitionAuditRecord {
 /// `StoreState` fields (`conflict_injections`, `conflict_policy`) have no
 /// counterpart here and are reset to defaults on restore.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SnapshotLayout<Event, Audit, Intent = crate::IntentRow> {
+struct SnapshotLayout<Event, Audit, Run = WorkflowState, Intent = crate::IntentRow> {
     legacy_runs: Vec<RunKey>,
     outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
     successor_reservations: Vec<(
@@ -1215,7 +1246,7 @@ struct SnapshotLayout<Event, Audit, Intent = crate::IntentRow> {
     current_open: Vec<((NamespaceId, String), RunKey)>,
     current_execution: Vec<((NamespaceId, String), RunKey)>,
     execution_index: Vec<((NamespaceId, String, RunId), RunKey)>,
-    runs: Vec<(RunKey, WorkflowState)>,
+    runs: Vec<(RunKey, Run)>,
     retained_runs: Vec<(RunKey, Vec<u8>)>,
     history_size: Vec<(RunKey, i64)>,
     worker_deployments: Vec<(DeploymentKey, StoredWorkerDeployment)>,
@@ -1460,8 +1491,9 @@ fn sorted_pairs<K: Ord + Clone, V: Clone>(map: &HashMap<K, V>) -> Vec<(K, V)> {
     pairs
 }
 
-impl<Event, Audit> SnapshotLayout<Event, Audit>
+impl<Event, Audit, Run> SnapshotLayout<Event, Audit, Run>
 where
+    Run: From<WorkflowState>,
     Event: From<tokeira_kernel::HistoryEvent>,
     Audit: From<TransitionAuditRecord>,
 {
@@ -1546,7 +1578,10 @@ where
             current_open: sorted_pairs(current_open),
             current_execution: sorted_pairs(current_execution),
             execution_index: sorted_pairs(execution_index),
-            runs: sorted_pairs(runs),
+            runs: sorted_pairs(runs)
+                .into_iter()
+                .map(|(key, run)| (key, run.into()))
+                .collect(),
             retained_runs: sorted_pairs(retained_runs),
             history_size: sorted_pairs(history_size),
             worker_deployments: sorted_pairs(worker_deployments),
@@ -1600,8 +1635,9 @@ where
     }
 }
 
-impl<Event, Audit, Intent> SnapshotLayout<Event, Audit, Intent>
+impl<Event, Audit, Run, Intent> SnapshotLayout<Event, Audit, Run, Intent>
 where
+    Run: Into<WorkflowState>,
     Event: Into<tokeira_kernel::HistoryEvent>,
     Audit: Into<TransitionAuditRecord>,
     Intent: Into<crate::IntentRow>,
@@ -1620,7 +1656,11 @@ where
             current_open: self.current_open.into_iter().collect(),
             current_execution: self.current_execution.into_iter().collect(),
             execution_index: self.execution_index.into_iter().collect(),
-            runs: self.runs.into_iter().collect(),
+            runs: self
+                .runs
+                .into_iter()
+                .map(|(key, run)| (key, run.into()))
+                .collect(),
             retained_runs: self.retained_runs.into_iter().collect(),
             workflow_dispatch: HashMap::new(),
             outbound_operations: BTreeMap::new(),
@@ -9392,6 +9432,25 @@ mod tests {
         assert_eq!(restored.snapshot().await.unwrap(), snapshot);
     }
 
+    // Changing the stamp alone can fail in the positional decoder because
+    // each version 9 run has an inherited build slot. Use the target layout
+    // too, so the extension check itself must reject the mismatched data.
+    async fn assert_snapshot_version_disagreement(store: &InMemoryStore, mut bytes: Vec<u8>) {
+        let state = store.inner.lock().await;
+        let mut mismatch = if u32::from(bytes[0]) == SNAPSHOT_V8 {
+            postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, SnapshotDoc::capture(&state))).unwrap()
+        } else {
+            postcard::to_allocvec(&(SNAPSHOT_V8, SnapshotDocV8Write::capture(&state))).unwrap()
+        };
+        mismatch.extend_from_slice(snapshot_trailer(&bytes));
+        assert!(matches!(
+            InMemoryStore::from_snapshot(&mismatch),
+            Err(SnapshotError::Extension(_))
+        ));
+        bytes[0] = mismatch[0];
+        assert!(InMemoryStore::from_snapshot(&bytes).is_err());
+    }
+
     #[tokio::test]
     async fn nexus_attempt_snapshot_protects_the_required_extension() {
         let store = InMemoryStore::default();
@@ -9434,12 +9493,7 @@ mod tests {
         store.inner.lock().await.runs.insert(key, run);
         let old = store.snapshot().await.unwrap();
         assert_eq!(old[0], 8);
-        let mut missing = old.clone();
-        missing[0] = 9;
-        assert!(matches!(
-            InMemoryStore::from_snapshot(&missing),
-            Err(SnapshotError::Extension(_))
-        ));
+        assert_snapshot_version_disagreement(&store, old.clone()).await;
         assert!(
             InMemoryStore::from_snapshot(&old)
                 .unwrap()
@@ -9466,7 +9520,7 @@ mod tests {
                 op.started_at = (!stopped).then_some(now);
                 op.delivery_stopped = stopped;
             }
-            let mut snapshot = store.snapshot().await.unwrap();
+            let snapshot = store.snapshot().await.unwrap();
             assert_eq!(snapshot[0], 9);
             let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
             {
@@ -9483,11 +9537,7 @@ mod tests {
                 InMemoryStore::from_snapshot(positional),
                 Err(SnapshotError::Extension(_))
             ));
-            snapshot[0] = 8;
-            assert!(matches!(
-                InMemoryStore::from_snapshot(&snapshot),
-                Err(SnapshotError::Extension(_))
-            ));
+            assert_snapshot_version_disagreement(&store, snapshot).await;
         }
 
         // A second reason to choose 9 must not mask a lost delivery stop.
@@ -9621,7 +9671,6 @@ mod tests {
         let store = InMemoryStore::default();
         let key = RunKey(uuid::Uuid::nil());
         let mut run = sample_state(key);
-        run.inherited_build_id = Some(tokeira_types::BuildId("parent".into()));
         let mut activity = activity_state("worker");
         activity.worker_versioning.assignment =
             Some(tokeira_kernel::state::ActivityBuildAssignment::Workflow);
@@ -9632,6 +9681,41 @@ mod tests {
         assert_eq!(u32::from(bytes[0]), SNAPSHOT_V8);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
         assert_eq!(restored.inner.lock().await.runs[&key], run);
+    }
+
+    #[tokio::test]
+    async fn inherited_build_alone_selects_snapshot_9_and_survives_observation_loss() {
+        let store = InMemoryStore::default();
+        let key = RunKey(uuid::Uuid::nil());
+        let mut run = sample_state(key);
+        run.build_id = Some(BuildId("current".into()));
+        run.inherited_build_id = Some(BuildId("original".into()));
+        store.inner.lock().await.runs.insert(key, run.clone());
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(bytes[0], 9);
+        let (doc, _) = postcard::take_from_bytes::<SnapshotDoc>(&bytes[1..]).unwrap();
+        let mut broken = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, doc)).unwrap();
+        let bad = encode_extension(
+            crate::codec::WORKFLOW_STATE_EXTENSION_MAGIC,
+            &[ExtensionSection {
+                tag: crate::codec::WORKER_OBSERVATIONS_SECTION,
+                payload: vec![0xff],
+            }],
+        )
+        .unwrap();
+        broken.extend(framed_snapshot_extension(
+            SNAPSHOT_EXTENSION_MAGIC,
+            &[run_state_section(&[(key, bad)])],
+        ));
+        let restored = InMemoryStore::from_snapshot(&broken).unwrap();
+        assert_eq!(
+            restored.inner.lock().await.runs[&key].inherited_build_id,
+            run.inherited_build_id
+        );
+        assert_eq!(
+            restored.inner.lock().await.runs[&key].build_id,
+            run.build_id
+        );
     }
 
     #[tokio::test]
@@ -9698,15 +9782,11 @@ mod tests {
             ..Default::default()
         });
         store.inner.lock().await.runs.insert(key, run);
-        let mut bytes = store.snapshot().await.unwrap();
+        let bytes = store.snapshot().await.unwrap();
         assert_eq!(bytes[0], 9);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
         assert_eq!(restored.snapshot().await.unwrap(), bytes);
-        bytes[0] = 8;
-        assert!(matches!(
-            InMemoryStore::from_snapshot(&bytes),
-            Err(SnapshotError::Extension(_))
-        ));
+        assert_snapshot_version_disagreement(&store, bytes).await;
     }
 
     #[test]

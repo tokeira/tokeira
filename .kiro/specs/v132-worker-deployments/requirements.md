@@ -1148,13 +1148,17 @@ workflow and its pending activities used so I can identify the workers involved.
    unversioned worker that reports the name orders makes the run searchable
    by orders with or without an inherited build
    (`service/history/workflow/mutable_state_impl.go:4061-4066,9665-9676 @ v1.32.0`).
-10. IF the worker observations in a run's state extension are invalid, THEN
-    storage SHALL discard those observations together, warn with the run ID,
-    count the discard and continue loading the run without changing activity
-    routing. For example, an activity
-    ID that refers to a different schedule leaves both the inherited build
-    and the pending activities' worker fields empty in Describe. A compatible
-    activity on a workflow assigned b still retries on b.
+10. IF the pending activity observations in a run's state extension are
+    invalid, THEN storage SHALL discard them together, warn with the run ID,
+    count the discard and load the run with its inheritance, routing and
+    fences intact. For example, a mismatched schedule leaves the pending
+    worker fields empty in Describe. A run that inherits b still reports b
+    and sends its first workflow task, any retry and a buffered query to b.
+    If only a failed first poll assigned b, the retry follows assignment
+    rules. A compatible activity still follows the workflow
+    (`common/worker_versioning/worker_versioning.go:286-295`,
+    `service/history/api/queryworkflow/api.go:154-178,338-348` and
+    `service/history/worker_versioning_util.go:200-236 @ v1.32.0`).
 
 ### Requirement 20: Worker versions in workflow history
 

@@ -11,8 +11,8 @@ use time::{Duration, OffsetDateTime, macros::datetime};
 
 use super::{
     Range, ScheduleEntry, ScheduleError, ScheduleId, ScheduleSpec, StructuredCalendarSpec, Wakeup,
-    apply_jitter, calendar_matches, month_number, ranges_match, to_schedule_local_time,
-    weekday_number,
+    apply_jitter, calendar_matches, field_matches, local_time_in, month_number, schedule_zone,
+    weekday_number, year_matches,
 };
 
 // The installed getters use these defaults even with no dynamic configuration
@@ -22,8 +22,19 @@ const WARN_ITERATIONS: usize = 24 * 60 * 60;
 const MAX_ITERATIONS: usize = 2 * 7 * WARN_ITERATIONS;
 
 // The last year bounds sparse and exhausted calendars independently of the
-// exclusion count (service/worker/scheduler/calendar.go:35, spec.go:301-303 @ v1.32.0).
+// exclusion count. v1.32.0 bounds it twice: a calendar's own walk gives up
+// past its local year 2100 (`maxCalendarYear`, `calendar.go:35, 159-161`),
+// and any next time, calendar or interval, ends once its nominal time's UTC
+// year passes 2100 (`pastEndTime`, `spec.go:301-303, 328 @ v1.32.0`).
+// CALENDAR_END is the second bound; `calendar_wait` keeps the first.
 pub(super) const CALENDAR_END: OffsetDateTime = datetime!(2100-12-31 23:59:59 UTC);
+const MAX_CALENDAR_YEAR: i32 = 2100;
+
+/// A window end no search reaches, for a search bounded only by the spec's
+/// end and the last calendar year. v1.32.0 tests those against the nominal
+/// time, so jitter may carry the last time past them (`spec.go:328, 333-338
+/// @ v1.32.0`); a finite window end would test the jittered time instead.
+pub(super) const NO_WINDOW_END: OffsetDateTime = datetime!(9999-12-31 23:59:59.999_999_999 UTC);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
@@ -62,15 +73,35 @@ pub(super) struct SearchState {
     // before CALENDAR_END, so even a dense spec contributes at most one
     // entry per day of candidates. This never gates an action.
     warned: Arc<Mutex<BTreeSet<OffsetDateTime>>>,
-    // A complete search to CALENDAR_END that found no time after an instant
-    // proves that this version of the schedule can never fire after it, so
-    // describe, list and the idle check need not repeat the search on every
-    // call or tick. Snapshots share the answer, keyed by the conflict token
-    // it was found at: every change to the schedule moves the token, so an
-    // answer found for an older version never speaks for a newer one, even
-    // from a snapshot taken before the change. Losing it on restart costs
-    // one more search.
-    never_after: Arc<Mutex<Option<(Vec<u8>, OffsetDateTime)>>>,
+    // The last answer to "which times follow this instant", so describe,
+    // list and the idle check do not repeat a search that may run to the
+    // last calendar year on every call or tick. Snapshots share it.
+    held: Arc<Mutex<Option<HeldTimes>>>,
+}
+
+/// The times a search found after `since` for one version of a schedule.
+///
+/// They answer for any later instant before the first of them: no nominal
+/// time lies between `since` and that instant, so a search from there walks
+/// the same candidates, finds the same times and draws the same jitter. The
+/// answer is keyed by the conflict token it was found at. v1.32.0 moves the
+/// token on every change that can alter a schedule's next times (an update,
+/// a pause or unpause, a pause on failure and the use of a remaining action,
+/// `service/worker/scheduler/workflow.go:511, 516, 768, 938, 1028 @ v1.32.0`),
+/// and Tokeira moves it at the same points, so an answer found for one
+/// version never speaks for another, even from a snapshot read before the
+/// change. A stopped search is checked before the held answer is read.
+/// Losing the answer on restart costs one more search.
+#[derive(Debug)]
+struct HeldTimes {
+    token: Vec<u8>,
+    since: OffsetDateTime,
+    /// The first nominal time found, or `None` when there is none.
+    until: Option<OffsetDateTime>,
+    times: Vec<OffsetDateTime>,
+    /// The search ended before it found as many times as were asked for, so
+    /// these are all the times there are.
+    all: bool,
 }
 
 impl PartialEq for SearchState {
@@ -85,27 +116,50 @@ impl SearchState {
     pub(super) fn reset_shared(&mut self) {
         // A caller may create a schedule from a clone of another entry.
         // Its snapshots must not suppress each other's warnings, and an
-        // answer remembered for the other entry must not speak for it.
+        // answer held for the other entry must not speak for it.
         self.warned = Arc::default();
-        self.never_after = Arc::default();
+        self.held = Arc::default();
     }
 
-    /// Whether a complete search of the version at `token` found no time
-    /// after an instant no later than `now`. No time after `now` exists
-    /// then either.
-    pub(super) fn never_fires_after(&self, token: &[u8], now: OffsetDateTime) -> bool {
-        self.never_after
-            .lock()
-            .expect("never-fires lock is not poisoned")
-            .as_ref()
-            .is_some_and(|(at, since)| at == token && *since <= now)
+    /// The first `count` times after `now` of the version at `token`, if an
+    /// earlier search already answers them.
+    pub(super) fn held_times(
+        &self,
+        token: &[u8],
+        now: OffsetDateTime,
+        count: usize,
+    ) -> Option<Vec<OffsetDateTime>> {
+        let held = self.held.lock().expect("held times lock is not poisoned");
+        let held = held.as_ref()?;
+        (held.token == token
+            && held.since <= now
+            && held.until.is_none_or(|until| now < until)
+            && (held.all || held.times.len() >= count))
+            .then(|| held.times.iter().take(count).copied().collect())
     }
 
-    pub(super) fn remember_never_fires_after(&self, token: &[u8], since: OffsetDateTime) {
-        *self
-            .never_after
-            .lock()
-            .expect("never-fires lock is not poisoned") = Some((token.to_vec(), since));
+    /// Keep the answer a search for `count` times after `since` gave.
+    pub(super) fn hold_times(
+        &self,
+        token: &[u8],
+        since: OffsetDateTime,
+        count: usize,
+        matches: &Matches,
+    ) {
+        // A hard stop before any time depends on where the search began: a
+        // later start enters the run of excluded candidates part way through
+        // and may get past it. A stop after a time was found does not, since
+        // every start the answer covers precedes that time.
+        if matches.exceeded && matches.times.is_empty() {
+            return;
+        }
+        *self.held.lock().expect("held times lock is not poisoned") = Some(HeldTimes {
+            token: token.to_vec(),
+            since,
+            until: matches.first_nominal,
+            times: matches.times.clone(),
+            all: matches.times.len() < count,
+        });
     }
 
     fn first_warning(&self, time: OffsetDateTime) -> bool {
@@ -121,6 +175,8 @@ impl SearchState {
 #[derive(Debug, Default)]
 pub(super) struct Matches {
     pub(super) times: Vec<OffsetDateTime>,
+    /// The nominal time of the first of `times`, before any jitter.
+    pub(super) first_nominal: Option<OffsetDateTime>,
     pub(super) next: Option<OffsetDateTime>,
     // A search that exhausts the calendar can still warn, even though it
     // resolves to no time.
@@ -236,18 +292,19 @@ pub(super) fn search(
     // With no exclusions the next candidate beyond the window cannot
     // produce an error. Otherwise the same search can span many windows.
     let ceiling = if spec.exclude_calendars.is_empty() {
-        end
+        end.min(CALENDAR_END)
     } else {
         CALENDAR_END
     };
     let through = spec.end_time.map_or(ceiling, |t| t.min(ceiling));
-    let calendars = live_calendars(spec);
+    let zone = schedule_zone(&spec.timezone_name);
+    let calendars = live_calendars(spec, start);
     let mut excluded = 0;
     while cursor <= through && result.times.len() < count {
-        let Some(nominal) = next_nominal(spec, &calendars, cursor, through) else {
+        let Some(nominal) = next_nominal(spec, &calendars, zone, cursor, through) else {
             break;
         };
-        let local = to_schedule_local_time(nominal, &spec.timezone_name);
+        let local = local_time_in(nominal, zone);
         if spec
             .exclude_calendars
             .iter()
@@ -265,6 +322,9 @@ pub(super) fn search(
             // A later nominal time cannot fire before this one. This makes
             // it safe to stop at the first action beyond the requested end
             // (service/worker/scheduler/spec.go:333-340,403-406 @ v1.32.0).
+            // The following nominal time that caps the jitter is looked for
+            // past the spec's end and the last calendar year, as v1.32.0's
+            // `rawNextTime` does (`spec.go:335-337`).
             let jitter = spec.jitter.map(|amount| {
                 if amount < Duration::seconds(1) {
                     return amount;
@@ -273,7 +333,7 @@ pub(super) fn search(
                     return amount;
                 };
                 let through = nominal.saturating_add(amount);
-                next_nominal(spec, &calendars, first, through)
+                next_nominal(spec, &calendars, zone, first, through)
                     .map_or(amount, |next| next - nominal - Duration::nanoseconds(1))
             });
             let actual = apply_jitter(nominal, jitter, id);
@@ -285,6 +345,7 @@ pub(super) fn search(
                 result.next = Some(actual);
                 break;
             }
+            result.first_nominal.get_or_insert(nominal);
             result.times.push(actual);
         }
         let Some(next) = nominal.checked_add(Duration::seconds(1)) else {
@@ -302,28 +363,57 @@ pub(super) fn search(
     result
 }
 
-// The calendars that can produce a time at all. A calendar whose second,
-// minute, hour, day of month, month or day of week matches no value in that
-// field's range never matches, so it is left out rather than walked to the
-// last calendar year a second, minute or hour at a time. Every calendar kept
-// matches at least one time on each day whose date fields it matches, which
-// is what bounds the walk below to one step per local day or month without
-// a match.
-fn live_calendars(spec: &ScheduleSpec) -> Vec<&StructuredCalendarSpec> {
-    let some = |ranges: &[Range], values: std::ops::RangeInclusive<i32>| {
-        values.into_iter().any(|value| ranges_match(ranges, value))
-    };
+// The calendars that can produce a time at or after `start`. A calendar is
+// left out, rather than walked to the last calendar year, when one of its
+// fields matches no value in that field's range, when none of its days of
+// the month falls in any of its months (30 February, 31 April), or when its
+// years all lie before `start`'s year or after 2100. Each test reads the
+// ranges directly, so leaving calendars out costs a few comparisons per
+// range, less than one step of the walk. Every calendar kept matches some
+// second of each hour and some minute of each day it matches, which is what
+// lets the walk below skip whole hours, days and months.
+fn live_calendars(spec: &ScheduleSpec, start: OffsetDateTime) -> Vec<&StructuredCalendarSpec> {
+    // The year a calendar reads may be a day behind UTC's.
+    let first_year = start.year() - 1;
     spec.structured_calendars
         .iter()
         .filter(|cal| {
-            some(&cal.second, 0..=59)
-                && some(&cal.minute, 0..=59)
-                && some(&cal.hour, 0..=23)
-                && some(&cal.day_of_month, 1..=31)
-                && some(&cal.month, 1..=12)
-                && some(&cal.day_of_week, 0..=6)
+            matches_in(&cal.second, 0, 59)
+                && matches_in(&cal.minute, 0, 59)
+                && matches_in(&cal.hour, 0, 23)
+                && matches_in(&cal.day_of_week, 0, 6)
+                && (1..=12).any(|month| {
+                    field_matches(&cal.month, month)
+                        && matches_in(&cal.day_of_month, 1, longest_month(month))
+                })
+                && (cal.year.is_empty() || matches_in(&cal.year, first_year, MAX_CALENDAR_YEAR))
         })
         .collect()
+}
+
+/// Whether some value from `low` to `high` matches `ranges`, found from each
+/// range's bounds and step rather than by trying every value.
+fn matches_in(ranges: &[Range], low: i32, high: i32) -> bool {
+    ranges.iter().any(|range| {
+        let (start, step) = (i64::from(range.start), i64::from(range.step.max(1)));
+        let end = i64::from(range.end.max(range.start)).min(i64::from(high));
+        let low = i64::from(low);
+        let first = if start >= low {
+            start
+        } else {
+            // Both differences are positive here.
+            start + (low - start + step - 1) / step * step
+        };
+        first <= end
+    })
+}
+
+fn longest_month(month: i32) -> i32 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 // Advancing past the minimum of all inclusions coalesces ties before
@@ -332,6 +422,7 @@ fn live_calendars(spec: &ScheduleSpec) -> Vec<&StructuredCalendarSpec> {
 fn next_nominal(
     spec: &ScheduleSpec,
     calendars: &[&StructuredCalendarSpec],
+    zone: Option<chrono_tz::Tz>,
     start: OffsetDateTime,
     end: OffsetDateTime,
 ) -> Option<OffsetDateTime> {
@@ -356,15 +447,20 @@ fn next_nominal(
     if calendars.is_empty() {
         return interval;
     }
-    let offset_at =
-        |time: OffsetDateTime| to_schedule_local_time(time, &spec.timezone_name).offset();
+    let offset_at = |time: OffsetDateTime| local_time_in(time, zone).offset();
     let mut at = OffsetDateTime::from_unix_timestamp(second).ok()?;
     while at <= interval.unwrap_or(end) {
-        let local = to_schedule_local_time(at, &spec.timezone_name);
-        let wait = calendars
+        #[cfg(test)]
+        probe::STEPS.set(probe::STEPS.get() + 1);
+        let local = local_time_in(at, zone);
+        // A calendar past its local year 2100 has nothing more to give.
+        let Some(wait) = calendars
             .iter()
-            .map(|cal| calendar_wait(cal, local))
-            .min()?;
+            .filter_map(|cal| calendar_wait(cal, local))
+            .min()
+        else {
+            return interval;
+        };
         if wait == 0 {
             return Some(at);
         }
@@ -393,36 +489,77 @@ fn next_nominal(
     interval
 }
 
-// Skip only the remainder of a field that already rules out this calendar.
-// In particular, a gap between inclusions costs zero exclusion iterations.
-// A year or month that rules it out skips to the first of the next month,
-// so a calendar that matches rarely or never costs one step per local month
-// outside its months and one per day inside them, up to the last calendar
-// year (service/worker/scheduler/calendar.go:159-181 @ v1.32.0 skips the
-// same way, a year or month at a time).
-fn calendar_wait(cal: &StructuredCalendarSpec, local: OffsetDateTime) -> i64 {
+// How many seconds from `local` to the first wall-clock time the calendar
+// might match, assuming the offset holds that long (`next_nominal` lands on
+// any transition first), or `None` once the calendar's local year passes
+// 2100 (service/worker/scheduler/calendar.go:159-161 @ v1.32.0). The wait
+// goes to the first day this month whose day of month and weekday both
+// match, else to the 1st of the next month; on a matching day, to its first
+// matching hour, minute and second. v1.32.0 skips by the same fields, a
+// year, month, day, hour or minute at a time (`calendar.go:162-200`). So a
+// calendar costs at most one step for each local month it rules out or
+// finds no day in, and on a day it matches, one each for the hour, the
+// minute and the second.
+fn calendar_wait(cal: &StructuredCalendarSpec, local: OffsetDateTime) -> Option<i64> {
+    const DAY: i64 = 24 * 60 * 60;
+    if local.year() > MAX_CALENDAR_YEAR {
+        return None;
+    }
     let second = i64::from(local.second());
     let minute = i64::from(local.minute());
     let hour = i64::from(local.hour());
-    if !ranges_match(&cal.year, local.year())
-        || !ranges_match(&cal.month, month_number(local.month()))
+    let day = local.day();
+    let month_days = local.month().length(local.year());
+    let to_midnight = ((24 - hour) * 60 - minute) * 60 - second;
+    let to_next_month = i64::from(month_days - day) * DAY + to_midnight;
+    if !year_matches(&cal.year, local.year())
+        || !field_matches(&cal.month, month_number(local.month()))
     {
-        let later_days = i64::from(local.month().length(local.year()) - local.day());
-        return ((later_days * 24 + 24 - hour) * 60 - minute) * 60 - second;
+        return Some(to_next_month);
     }
-    if !ranges_match(&cal.day_of_month, i32::from(local.day()))
-        || !ranges_match(&cal.day_of_week, weekday_number(local.weekday()))
-    {
-        return ((24 - hour) * 60 - minute) * 60 - second;
+    let weekday = weekday_number(local.weekday());
+    let matching_day = (day..=month_days).find(|&later| {
+        let ahead = i32::from(later - day);
+        field_matches(&cal.day_of_month, i32::from(later))
+            && field_matches(&cal.day_of_week, (weekday + ahead) % 7)
+    });
+    match matching_day {
+        None => return Some(to_next_month),
+        Some(later) if later > day => {
+            return Some(i64::from(later - day - 1) * DAY + to_midnight);
+        }
+        Some(_) => {}
     }
-    if !ranges_match(&cal.hour, i32::from(local.hour())) {
-        return (60 - minute) * 60 - second;
+    match (local.hour()..24).find(|&h| field_matches(&cal.hour, i32::from(h))) {
+        None => return Some(to_midnight),
+        Some(h) if h > local.hour() => {
+            return Some(((i64::from(h) - hour) * 60 - minute) * 60 - second);
+        }
+        Some(_) => {}
     }
-    if !ranges_match(&cal.minute, i32::from(local.minute())) {
-        return 60 - second;
+    match (local.minute()..60).find(|&m| field_matches(&cal.minute, i32::from(m))) {
+        None => return Some((60 - minute) * 60 - second),
+        Some(m) if m > local.minute() => return Some((i64::from(m) - minute) * 60 - second),
+        Some(_) => {}
     }
-    (second..60)
-        .find(|&s| ranges_match(&cal.second, s as i32))
-        .unwrap_or(60)
-        - second
+    Some(
+        (local.second()..60)
+            .find(|&s| field_matches(&cal.second, i32::from(s)))
+            .map_or(60, i64::from)
+            - second,
+    )
+}
+
+/// Counters a test reads to bound the work a search does. Each test runs on
+/// its own thread, so the counts are its own.
+#[cfg(test)]
+pub(super) mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Steps of the calendar walk.
+        pub(in super::super) static STEPS: Cell<u64> = const { Cell::new(0) };
+        /// Searches for a schedule's next times that no held answer spared.
+        pub(in super::super) static NEXT_TIME_SEARCHES: Cell<u64> = const { Cell::new(0) };
+    }
 }

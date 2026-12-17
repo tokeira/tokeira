@@ -606,15 +606,15 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_leap_day_monday_calendar_shows_its_next_times_and_stays` pin it.
     - _Requirements: 15.8, 27.7_
   - [x] 11.3 Hold the never-fires answer and bound the walk
-    - DONE 2026-12-17. `SearchState::never_after` in
-      `crates/tokeira-runtime/src/schedule/search.rs` holds a complete empty search per
-      conflict token; `live_calendars` leaves out calendars that cannot match;
-      `calendar_wait` skips a ruled-out month whole; `next_nominal` lands on each
-      change of UTC offset; `ScheduleStore::list` and `count_schedules` copy the
-      namespace out of the map before a query that reads the next action time.
-      `a_never_fires_answer_holds_for_its_version_only`,
-      `a_never_fires_answer_speaks_only_for_later_instants`,
-      `a_calendar_whose_field_matches_nothing_never_fires` and
+    - DONE 2026-12-17. `SearchState` in `crates/tokeira-runtime/src/schedule/search.rs`
+      holds a search's answer per conflict token (widened to every answer in 12.2);
+      `live_calendars` leaves out calendars that cannot match; `calendar_wait` skips a
+      ruled-out month whole; `next_nominal` lands on each change of UTC offset;
+      `ScheduleStore::list` and `count_schedules` copy the namespace out of the map
+      before a query that reads the next action time.
+      `a_held_answer_speaks_for_its_version_only`,
+      `a_held_answer_speaks_only_for_later_instants`,
+      `a_calendar_that_can_match_nothing_is_never_walked` and
       `a_month_skip_keeps_both_occurrences_of_a_repeated_hour` pin the answers and the
       walk.
     - _Requirements: 27.8_
@@ -636,6 +636,79 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       nextest suites, doctests and rustdoc with `-D warnings`, then
       `cargo check --workspace --all-targets`.
     - _Requirements: 15.3, 15.8, 27.7, 27.8_
+
+- [x] 12. Hold every next-time answer, move the conflict token only where the
+  default scheduler does, and validate and match calendars as it does
+  - [x] 12.1 Move the conflict token only on an update, a pause, an unpause, a pause
+    on failure and a used action
+    - DONE 2026-12-17. `ScheduleStore::record` in `crates/tokeira-runtime/src/schedule.rs`
+      applies the engine's bookkeeping without a token check and moves the token only
+      when the pause flag or the remaining actions change; the runtime's due actions,
+      triggers and reconciliation and the edge's due actions and triggers use it.
+      `reconcile_running_workflows` writes nothing when no tracked run finished and
+      removes only the runs it saw finish. `apply_schedule_patch` in
+      `crates/tokeira-edge/src/workflow_service.rs` calls `update` only for a pause or
+      an unpause. `remove_expired` also compares the last event it judged.
+      `a_running_workflow_leaves_the_token_and_the_held_times_alone`,
+      `bookkeeping_moves_the_token_only_for_a_pause_or_a_used_action` and
+      `only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token` pin it.
+    - _Requirements: 27.8_
+  - [x] 12.2 Hold the times every next-time search finds
+    - DONE 2026-12-17. `SearchState::held_times` and `hold_times` in
+      `crates/tokeira-runtime/src/schedule/search.rs` hold the times found with the
+      token, the instant searched from and the first nominal time, replacing the
+      never-fires answer and the store's `next_time_holds`;
+      `ScheduleEntry::future_action_times` reads them first.
+      `describe_list_and_the_idle_check_search_once_per_next_time` counts the searches.
+    - _Requirements: 27.8_
+  - [x] 12.3 End calendar times at the local year 2100 and test the end before jitter
+    - DONE 2026-12-17. `calendar_wait` gives up past the local year 2100; a next-time
+      search's window has no end of its own (`NO_WINDOW_END`), so only the nominal
+      time meets `CALENDAR_END`.
+      `the_last_calendar_times_are_those_of_local_and_utc_year_2100` and
+      `jitter_may_carry_the_last_time_past_2100` pin it.
+    - _Requirements: 27.7_
+  - [x] 12.4 Show no more future times than remaining actions, and five on a list
+    entry
+    - DONE 2026-12-17. `future_action_times` caps its count by the remaining actions
+      of a limited schedule; `list_future_action_times` in
+      `crates/tokeira-edge/src/translate/schedule.rs` asks for five, and
+      `schedule_list_page_size` caps a page at 1,000.
+      `a_limited_schedule_shows_no_more_times_than_actions_left`,
+      `a_list_entry_asks_for_five_future_times` and
+      `a_list_page_size_outside_one_to_a_thousand_is_a_thousand` pin them.
+    - _Requirements: 13.1, 27.7_
+  - [x] 12.5 Match nothing on an empty calendar field and rule calendars out cheaply
+    - DONE 2026-12-17. `field_matches` and `year_matches` in
+      `crates/tokeira-runtime/src/schedule.rs` replace `ranges_match`;
+      `live_calendars` tests each field's ranges by their bounds and steps, the days of
+      the month against the months, and the years against the search's start and
+      2100; `calendar_wait` goes straight to the next matching day of the month, hour
+      and minute; a search reads its zone once.
+      `an_empty_calendar_field_matches_nothing_but_an_empty_year_matches_all` and
+      `a_calendar_that_can_match_nothing_is_never_walked` pin them, and
+      `a_month_skip_keeps_both_occurrences_of_a_repeated_hour` bounds the walk's steps
+      (34; stepping toward a change of offset by halving takes 70).
+    - _Requirements: 15.7, 27.8_
+  - [x] 12.6 Refuse calendar ranges and intervals as the spec compiler does
+    - DONE 2026-12-17. `validate_schedule_spec_ranges` in
+      `crates/tokeira-edge/src/translate/schedule.rs` runs after the duration check on
+      create and update. `a_spec_out_of_range_is_refused_as_v1_32_0_refuses_it`,
+      `a_spec_at_the_edges_of_its_ranges_passes` and
+      `the_range_checks_follow_the_duration_checks` pin the texts and the order.
+    - _Requirements: 13.5, 13.8_
+  - [x] 12.7 Record the search's cost and the decision on repeated and skipped local
+    times
+    - DONE 2026-12-17. `design.md` states the cost as O(C × steps) with measured
+      times, the searches each call can make, the token rule, and why the wall-clock
+      rule stays for zones east of UTC. No code change.
+    - _Requirements: 27.8_
+  - [x] 12.8 Checkpoint
+    - DONE 2026-12-17. Scoped to `tokeira-runtime` and `tokeira-edge`: rustfmt,
+      `cargo check` and `cargo clippy -D warnings` with all targets, both whole
+      nextest suites, doctests and rustdoc with `-D warnings`, then
+      `cargo check --workspace --all-targets`.
+    - _Requirements: 13.1, 13.5, 13.8, 15.7, 27.7, 27.8_
 
 ## Task Dependency Graph
 
@@ -660,7 +733,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "9.1": [], "9.2": ["9.1"], "9.3": ["9.2"],
   "10.1": ["9.3"], "10.2": ["10.1"],
   "11.1": [], "11.2": [], "11.3": ["11.2"], "11.4": ["11.3"], "11.5": [],
-  "11.6": ["11.1", "11.2", "11.3", "11.4", "11.5"]
+  "11.6": ["11.1", "11.2", "11.3", "11.4", "11.5"],
+  "12.1": ["11.6"], "12.2": ["12.1"], "12.3": ["11.6"], "12.4": ["12.2"], "12.5": ["11.6"],
+  "12.6": [], "12.7": ["12.2", "12.5"],
+  "12.8": ["12.1", "12.2", "12.3", "12.4", "12.5", "12.6", "12.7"]
 }
 ```
 

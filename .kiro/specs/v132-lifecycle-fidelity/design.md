@@ -531,7 +531,29 @@ however long it waited (`service/worker/scheduler/workflow.go:727, 1376-1414
 run that lasts longer than the window still starts when that run closes.
 
 **C2. Validation and caps (Req 13).** `translate/schedule.rs` `list_schedules_response_to_proto`
-tails `recent_actions` to 5 and heads `future_action_times` to 5.
+tails `recent_actions` to 5 and heads `future_action_times` to 5, and
+`list_future_action_times` asks the search for those 5 only. `schedule_list_page_size`
+gives a page size that is unset, below one or over 1,000 the maximum of 1,000, with no
+error (`service/frontend/workflow_handler.go:5101-5104`, the default of
+`frontend.visibilityMaxPageSize` at `common/dynamicconfig/constants.go:709-713
+@ v1.32.0`). Tokeira keeps the maximum as a constant.
+
+On create and update, `validate_schedule_spec` checks the durations, calls
+`validate_schedule_spec_ranges` and compiles the spec before the handler proceeds.
+Range errors return `INVALID_ARGUMENT` with `"Invalid schedule spec: <reason>"`
+(`service/worker/scheduler/spec.go:199-270` and
+`service/frontend/workflow_handler.go:6924-6938 @ v1.32.0`). The range check
+examines each structured calendar in turn and lists every fault of the first faulty one,
+joined with `", "` after `"invalid calendar spec: "`, field by field from the second
+to the day of week: a start outside the field's range, an end that is set and before
+the start or past the range, and a negative step; then a comment over 200 bytes. The
+ranges are 0–59, 0–59, 0–23, 1–31, 1–12, 2000–2100 and 0–6. A calendar parsed from a
+`calendar` or `cron_string` entry is checked after the request's own and can fail only
+on its comment, as the parser keeps every value in range; exclusion calendars are
+not checked. Then each interval: under a second, `"interval is too small"`; a
+negative phase, `"phase is negative"`; a phase not under the interval,
+`"phase cannot be greater than Interval"`.
+
 The gRPC handlers call `validate_create_schedule_request` and
 `validate_patch_schedule_request` after namespace resolution. On update,
 `validate_update_action` and `validate_update_after_action` surround action
@@ -638,8 +660,8 @@ whatever the mode, as Requirement 14 asks.
   action's actual time, the create time and the update time) is at least
   `SCHEDULE_RETENTION`, 7 days, old and that cannot fire again: it is out of remaining
   actions, or its spec has no time still to come. The removal is the map removal delete
-  makes, guarded by the conflict token the schedule was judged at, so a request that
-  changes the schedule meanwhile keeps it. The expiration is derived from the stored
+  makes, guarded by the conflict token and the last event the schedule was judged at,
+  so a request that changes the schedule, or an action taken, meanwhile keeps it. The expiration is derived from the stored
   create time, update time and recent actions, and is never stored itself. Whether the
   spec has a time still to come is the next-time search describe uses, run to the
   spec's end or the end of 2100 (see Searching to the last calendar year). Finding
@@ -647,9 +669,9 @@ whatever the mode, as Requirement 14 asks.
   time past `maxCalendarYear` and its idle check then counts from the last event
   (`service/worker/scheduler/calendar.go:30-35, 115-161`, `workflow.go:1679-1691
   @ v1.32.0`). For example, a calendar for 30 February is removed 7 days after its
-  last event, and one for 29 February on a Monday is kept for its 2044 time. Both
-  answers are remembered per conflict token: a time found holds until it arrives
-  (`next_time_holds`), and no time at all holds on the entry, so an idle calendar
+  last event, and one for 29 February on a Monday is kept for its 2044 time. The
+  search's answer is held on the entry until the schedule changes or the first time
+  found arrives (see Searching to the last calendar year), so an idle calendar
   schedule is searched once rather than every tick.
 - *Update time.* `ScheduleInfo::update_time` in `crates/tokeira-runtime/src/schedule.rs`
   is `None` until an update applies, and only `UpdateSchedule` sets it. Neither action
@@ -736,57 +758,138 @@ any earlier pending wakeup
 
 #### Searching to the last calendar year
 
-Every search for a schedule's next times runs to the spec's end or to
-2100-12-31 23:59:59 UTC, with or without exclusions: describe and list
-(`ScheduleEntry::future_action_times`, ten times), a list or count query on
-`ScheduleNextActionTime` (one time) and the idle check
-(`ScheduleStore::may_fire_after`, one time). v1.32.0's default scheduler
-searches the same way: a calendar's next time stops past `maxCalendarYear`,
-any next time stops past that year, and describe asks for times until it has
-ten or there are none (`service/worker/scheduler/calendar.go:30-35, 115-161`,
-`spec.go:295-303` and `workflow.go:1107-1150 @ v1.32.0`). For example, a
-calendar for noon UTC on 29 February when it is a Monday describes
-2044-02-29 12:00 and 2072-02-29 12:00, and one for 30 February has no next
-time, so idle retention removes it. The tick's own search for the due actions
-of a spec without exclusions still ends at the tick's `now`.
+Every search for a schedule's next times runs, with or without exclusions, until it
+has the times asked for or there are none: describe asks for ten
+(`ScheduleEntry::future_action_times`), a list entry for five, a list or count query
+on `ScheduleNextActionTime` for one, and the idle check
+(`ScheduleStore::may_fire_after`) for one. A schedule with limited actions asks for no
+more times than it has actions left. v1.32.0's default scheduler searches the same
+way (`getFutureActionTimes`, `FutureActionCount`, `FutureActionCountForList`,
+`service/worker/scheduler/workflow.go:206-208, 1107-1150, 1127-1129, 1219 @ v1.32.0`).
+For example, a calendar for noon UTC on 29 February when it is a Monday describes
+2044-02-29 12:00 and 2072-02-29 12:00, and one for 30 February has no next time, so
+idle retention removes it. The tick's own search for the due actions of a spec
+without exclusions still ends at the tick's `now`.
 
-*Cost of a search.* `live_calendars` in
-`crates/tokeira-runtime/src/schedule/search.rs` leaves out a calendar whose
-second, minute, hour, day of month, month or day of week matches no value in
-its range: it can never match, and walking it would take a step for every
-second, minute or hour to 2100. The walk (`next_nominal` and `calendar_wait`)
-then takes at most one step for each local month that a calendar's year or
-month rules out, as v1.32.0 skips a year or month at a time
-(`calendar.go:159-181 @ v1.32.0`), one for each local day that its day of
-month or day of week rules out, and one for each hour and minute of a
-matching day before the time it matches. A step that would cross a change of
-UTC offset lands on the change's first second instead, found by bisection in
-about 22 offset look-ups, so neither occurrence of a repeated hour is
-skipped; a step spans at most one local month, which holds at most one such
-change. From 2026 to the end of 2100 a search that finds nothing therefore
-takes at most about 900 month steps, 27,000 day steps and, in a zone with
-daylight saving, 150 offset changes. Each time found or excluded adds at most
-84 hour and minute steps, and Requirement 27's limit bounds the excluded
-candidates. In a debug build a search for 30 February to 2100 takes about
-1 ms in UTC and 9 ms in America/New_York.
+*The end of 2100.* v1.32.0 ends a search in two ways. A calendar's own walk gives up
+once its local year passes 2100 (`maxCalendarYear`,
+`service/worker/scheduler/calendar.go:35, 159-161`), and any next time, from a
+calendar or an interval, ends the spec once its nominal time's UTC year passes 2100
+(`pastEndTime`, `spec.go:301-303, 328 @ v1.32.0`). In
+`crates/tokeira-runtime/src/schedule/search.rs`, `calendar_wait` gives up past the
+local year 2100 and the search stops at `CALENDAR_END`, 2100-12-31 23:59:59 UTC, so a
+calendar time must fall in 2100 or before both in its zone and in UTC. Both tests
+read the nominal time: jitter is added after them and may carry the last time into
+2101 (`spec.go:333-338`), so the window a next-time search uses has no end of its
+own (`NO_WINDOW_END`). For example, a daily 03:00 in Asia/Tokyo last fires at local
+2100-12-31 03:00, 2100-12-30 18:00 UTC; a daily 22:00 in America/New_York last fires
+at local 2100-12-30 22:00, because its 31 December 22:00 is in 2101 in UTC.
 
-*Answers held.* A search that hits no hard limit and finds no time after
-`now` is remembered on the entry (`SearchState::never_after`) with the
-schedule's conflict token and `now`; copies of the entry share it, as they
-share the record of warnings. A later read at the same token and a later
-instant returns no times without searching. Every change to a schedule moves
-its token, so an answer found from a copy read before an update never speaks
-for the schedule after it, and create detaches a new schedule from any entry
-it was copied from. A time the idle check finds holds until it arrives
-(`next_time_holds`). Both live only in memory, and losing them on restart
-costs one search. So a spec that can never fire costs one search to 2100 per
-change to the schedule, not one per describe, list or tick.
+*Calendar fields.* A calendar field other than the year that lists no range matches
+no value, so its calendar never fires; an empty year matches every year
+(`makeBitMatcher`, `makeYearMatcher`, `calendar.go:82-93, 344-368 @ v1.32.0`). A
+range whose end is before its start stands for its start, and a step below one for a
+step of one (`iterateRanges`, `:370-383`). The SDKs fill every field but the year
+before they send a calendar, so only a client that builds the request itself meets
+an empty field.
 
-*No waiting on a search.* No search runs under a map lock. Describe and the
-idle check search a copy of the entry. A list or count whose query reads
-`ScheduleNextActionTime` copies the namespace's entries out of the map before
-it searches, so the tick's updates to schedules in the same map shard never
-wait on it; any other query reads only stored fields and filters in place.
+*Cost of a search.* Before the walk begins, `live_calendars` leaves out a calendar
+that can produce no time at or after the search's start: one with a field that
+matches no value in its range (a minute of 60), one whose days of the month fall in
+none of its months (30 February, 31 April), and one whose years all lie before the
+start's year or after 2100. Each test reads the bounds and steps of the ranges, a few
+comparisons a range, so leaving a calendar out costs less than one step of the walk,
+and the test runs on every search rather than being kept per version of the spec.
+The walk (`next_nominal` and `calendar_wait`) moves from candidate to candidate. At
+each step it asks every live calendar how far away the first time it could match is,
+and goes to the nearest. A calendar answers with the 1st of the next local month when
+its year or month rules out this one or none of its days is left in it; with the
+first day left in the month whose day of month and day of week both match; and on a
+matching day with its first matching hour, then minute, then second. v1.32.0 skips by
+the same fields (`calendar.go:162-200`). A step that would cross a change of UTC
+offset lands on the change's first second instead, found by bisection in about 22
+offset look-ups, so neither occurrence of a repeated hour is skipped; a step spans at
+most one local month, which holds at most one such change.
+
+Every live calendar has a matching time on each day it matches, so a step either
+reaches a local month start, reaches a change of offset, or leads within three more
+steps to a time found or excluded. A search to the end of 2100 from 2026 therefore
+takes at most about 900 steps for the month starts, 150 for the offset changes in a
+zone with daylight saving, and a few for each time found or excluded, however many
+calendars the spec has; Requirement 27's limit bounds the excluded times. Each step
+reads every live calendar, so a search over C calendars costs O(C × steps). Neither
+v1.32.0 nor Tokeira limits C below the size of the request: tonic's default limit of
+4 MiB on a decoded request, which Tokeira does not raise, admits about 70,000
+one-value calendars. Specs in practice carry one calendar or a few. In a debug build,
+a search for ten times takes:
+
+| Spec | UTC | America/New_York | Australia/Lord_Howe |
+|---|---|---|---|
+| 30 February (left out) | 0 steps, 2 µs | 0 steps, 1 µs | 0 steps, 1 µs |
+| 29 February on a Monday (two times) | 899 steps, 0.7 ms | 1,045 steps, 4.0 ms | 1,046 steps, 4.1 ms |
+| Friday the 13th at 09:00 (ten times) | 134 steps, 0.2 ms | 147 steps, 0.6 ms | 147 steps, 0.6 ms |
+| Ten calendars for 29 February on a Monday, 2045–2071 (none) | 889 steps, 1.5 ms | 1,035 steps, 5.3 ms | 1,036 steps, 5.4 ms |
+
+*Searches per call.* Describe makes at most one search. A list page makes at most one
+for each schedule on it, so at most 1,000 (Requirement 13.1); a list or count query
+on `ScheduleNextActionTime` at most one for each schedule in the namespace; and each
+tick's idle check at most one for each schedule idle for 7 days. Those are the costs
+of the first call after a schedule changes or its next time arrives. Every later call
+reads the held answer.
+
+*Answers held.* The times a search found after `now` are held on the entry with the
+schedule's conflict token, `now` and the first nominal time found; copies of the
+entry share them, as they share the record of warnings. A later read at the same
+token, at an instant from `now` up to but not including that first time, returns the
+held times without searching, provided they number at least the count asked for or
+are all the times there are. No nominal time lies between `now` and the first time
+found, so a search from any such instant walks the same candidates, draws the same
+jitter and finds the same times. A search that stops at the hard limit before it
+finds any time is not held: a later start enters the run of excluded candidates part
+way through and may get past it. The token moves on every change that can alter the
+times (below), so an answer found from a copy read before such a change never speaks
+for the schedule after it, and create detaches a new schedule from any entry it was
+copied from. The answer lives only in memory, and losing it on restart costs one
+search. So a spec that can never fire costs one search to 2100 per change to the
+schedule, and a rare calendar one search per time it fires, not one per describe,
+list or tick.
+
+*The conflict token.* v1.32.0 moves a schedule's conflict token on an update, on a
+patch's pause and on its unpause, on a pause after a failed or timed-out run, and
+when a scheduled action uses one of the schedule's remaining actions (`incSeqNo`,
+`service/worker/scheduler/workflow.go:511, 516, 765-769, 925-938, 1028 @ v1.32.0`).
+Nothing else moves it: a workflow that starts or finishes, a recent action, a
+buffered or skipped action and a missed catchup window leave it where it was.
+`ScheduleStore::update` moves it for an update, a pause and an unpause. The engine's
+bookkeeping goes through `ScheduleStore::record`, which checks no token and moves it
+only when the record changes the pause flag or the remaining actions. A patch that
+only triggers or backfills does not call `update`, and reconciliation writes nothing
+when no tracked run has finished. So a client that describes a schedule and then
+updates it with the token it read succeeds while the schedule's workflows start and
+run, and the held answer outlives the tick.
+
+*Repeated and skipped local times: a decision.* Tokeira matches a calendar against
+each instant's local wall-clock time, so a repeated time fires at both occurrences
+and a skipped time does not fire. v1.32.0's walk builds each candidate with Go's
+`time.Date` and then corrects it by the change in offset (`compiledCalendar.next`,
+`calendar.go:115-149, 202-209 @ v1.32.0`). `time.Date` picks the first occurrence of
+a repeated time west of UTC and the second east of it, and the correction assumes the
+first. In America/New_York the two agree. East of UTC they differ in the hour around
+each change. On 2026-10-25 in Europe/London a daily 01:30 fires once, at 01:30 GMT,
+and an hourly :30 fires at 01:30 BST but not at 01:30 GMT. In Australia/Lord_Howe,
+whose offset changes by half an hour, a daily 01:45 fires once on the day the clocks
+go back, an hourly :15 fires at local 01:45 that day, and a daily 02:15 fires at
+local 02:45 on the day the clocks go forward. These answers come from the
+arithmetic of that walk, not from a rule a client can state; matching them means
+rebuilding the walk around Go's `time.Date` normalisation rather than changing a
+step of Tokeira's. Tokeira keeps the wall-clock rule, which gives every zone the
+answer v1.32.0 gives in New York. This is a decision for the owner to confirm.
+
+*No waiting on a search.* No search runs under a map lock. Describe and the idle
+check search a copy of the entry. A list or count whose query reads
+`ScheduleNextActionTime` copies the namespace's entries out of the map before it
+searches, so the tick's updates to schedules in the same map shard never wait on it;
+any other query reads only stored fields and filters in place.
 
 ### Phase D — reset
 
@@ -1280,6 +1383,8 @@ any resulting run limit.
 | Schedule patch missing, or notes too long | same | `INVALID_ARGUMENT` `"Patch is not set on request."` / `"Schedule notes exceeds limit."` |
 | Schedule payload over blob limit | same | `INVALID_ARGUMENT` per `CheckEventBlobSizeLimit` |
 | Invalid schedule duration | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is not a valid duration: …"` / `"… phase …"` |
+| Schedule calendar range, step or comment out of bounds | same | `INVALID_ARGUMENT` `"Invalid schedule spec: invalid calendar spec: <faults>"` |
+| Schedule interval under a second, or its phase negative or not under it | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is too small"` / `"… phase is negative"` / `"… phase cannot be greater than Interval"` |
 | Matching-times query reaches the exclusion bound | `ScheduleError::InvalidArgument` | `INVALID_ARGUMENT` `"the schedule calendar specification has too many exclusions. Please modify the specification."` |
 | Unsupported schedule query | existing | `INVALID_ARGUMENT` `"unsupported schedule query"` |
 | Status message over 4000 bytes | — | same code, truncated message |

@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule calendar's last time is in 2100 in its own zone and in UTC, and jitter may carry that last time into 2101.
+time: 2026-12-17T20:34:31+00:00
+custom:
+    Slice: 78eb34fb-9465-42b5-b666-88d595a71a77

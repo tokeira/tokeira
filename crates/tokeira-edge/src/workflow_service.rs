@@ -4709,18 +4709,24 @@ impl WorkflowService {
             .describe(namespace_id, schedule_id)
             .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
 
-        self.schedule_store
-            .update(namespace_id, schedule_id, &[], |entry| {
-                if let Some(note) = patch.pause.clone() {
-                    entry.state.paused = true;
-                    entry.state.notes = note;
-                }
-                if let Some(note) = patch.unpause.clone() {
-                    entry.state.paused = false;
-                    entry.state.notes = note;
-                }
-            })
-            .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
+        // Only a pause or an unpause changes the schedule and moves its
+        // conflict token; a trigger or a backfill leaves the token a client
+        // read untouched (`processPatch`,
+        // `service/worker/scheduler/workflow.go:465-518 @ v1.32.0`).
+        if patch.pause.is_some() || patch.unpause.is_some() {
+            self.schedule_store
+                .update(namespace_id, schedule_id, &[], |entry| {
+                    if let Some(note) = patch.pause.clone() {
+                        entry.state.paused = true;
+                        entry.state.notes = note;
+                    }
+                    if let Some(note) = patch.unpause.clone() {
+                        entry.state.paused = false;
+                        entry.state.notes = note;
+                    }
+                })
+                .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
+        }
 
         if let Some(trigger) = patch.trigger_immediately {
             self.handle_schedule_due_action(
@@ -4899,7 +4905,7 @@ impl WorkflowService {
             }
             OverlapDecision::Skip => {
                 self.schedule_store
-                    .update(namespace_id, schedule_id, &[], |entry| {
+                    .record(namespace_id, schedule_id, |entry| {
                         entry.info.overlap_skipped += 1;
                     })
                     .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
@@ -4907,7 +4913,7 @@ impl WorkflowService {
             }
             OverlapDecision::Buffer => {
                 self.schedule_store
-                    .update(namespace_id, schedule_id, &[], |entry| {
+                    .record(namespace_id, schedule_id, |entry| {
                         if policy == OverlapPolicy::BufferOne
                             && !entry.info.buffered_actions.is_empty()
                         {
@@ -4973,7 +4979,7 @@ impl WorkflowService {
                         .map_err(EdgeError::from)?;
                 }
                 self.schedule_store
-                    .update(namespace_id, schedule_id, &[], |entry| {
+                    .record(namespace_id, schedule_id, |entry| {
                         entry.info.running_workflows.clear();
                     })
                     .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
@@ -5129,7 +5135,7 @@ impl WorkflowService {
             },
         };
         self.schedule_store
-            .update(namespace_id, schedule_id, &[], |entry| {
+            .record(namespace_id, schedule_id, |entry| {
                 if let Some(workflow) = result.start_workflow_result.clone()
                     && result.start_workflow_status == WorkflowExecutionStatus::Running
                 {

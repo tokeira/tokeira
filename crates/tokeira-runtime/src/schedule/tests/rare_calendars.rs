@@ -4,13 +4,18 @@
 use time::macros::datetime;
 
 use super::*;
+use crate::schedule::search::probe;
 
 const NOW: OffsetDateTime = datetime!(2026-12-17 09:00 UTC);
 
 fn only(value: i32) -> Vec<Range> {
+    every(value, value)
+}
+
+fn every(start: i32, end: i32) -> Vec<Range> {
     vec![Range {
-        start: value,
-        end: value,
+        start,
+        end,
         step: 1,
     }]
 }
@@ -32,8 +37,18 @@ fn noon(
     }
 }
 
+fn daily_at(hour: i32) -> StructuredCalendarSpec {
+    let mut calendar = noon(every(1, 31), every(1, 12), every(0, 6));
+    calendar.hour = only(hour);
+    calendar
+}
+
 fn thirtieth_of_february() -> StructuredCalendarSpec {
-    noon(only(30), only(2), Vec::new())
+    noon(only(30), only(2), every(0, 6))
+}
+
+fn leap_day_monday() -> StructuredCalendarSpec {
+    noon(only(29), only(2), only(1))
 }
 
 fn calendar_entry(id: &str, calendar: StructuredCalendarSpec) -> ScheduleEntry {
@@ -78,7 +93,7 @@ fn a_calendar_that_never_matches_expires_seven_days_after_its_last_event() {
 #[test]
 fn a_leap_day_monday_calendar_shows_its_next_times_and_stays() {
     let store = ScheduleStore::new();
-    let entry = calendar_entry("leap-day-monday", noon(only(29), only(2), only(1)));
+    let entry = calendar_entry("leap-day-monday", leap_day_monday());
     let (namespace_id, schedule_id) = keys(&entry);
     assert_eq!(
         entry.future_action_times(NOW, 10),
@@ -103,13 +118,12 @@ fn a_leap_day_monday_calendar_shows_its_next_times_and_stays() {
     assert!(store.describe(namespace_id, &schedule_id).is_ok());
 }
 
-// The answer that a version of the schedule can never fire is remembered on
-// the entry, but only for that version: an update moves the conflict token,
-// and a snapshot read before it cannot answer for the schedule after it,
-// even when the update leaves the update time, and with it the shared search
-// state, unchanged.
+// The times a search found are held on the entry, but only for that
+// version: an update moves the conflict token, and a snapshot read before
+// it cannot answer for the schedule after it, even when the update leaves
+// the update time, and with it the shared search state, unchanged.
 #[test]
-fn a_never_fires_answer_holds_for_its_version_only() {
+fn a_held_answer_speaks_for_its_version_only() {
     let store = ScheduleStore::new();
     let entry = calendar_entry("never-then-daily", thirtieth_of_february());
     let (namespace_id, schedule_id) = keys(&entry);
@@ -119,14 +133,18 @@ fn a_never_fires_answer_holds_for_its_version_only() {
         .expect("describe");
     let updated = store
         .update(namespace_id, &schedule_id, &token, |entry| {
-            entry.spec.structured_calendars = vec![noon(Vec::new(), Vec::new(), Vec::new())];
+            entry.spec.structured_calendars = vec![daily_at(12)];
         })
         .expect("update");
 
     assert!(before.future_action_times(NOW, 10).is_empty());
     let search = &before.info.search;
-    assert!(search.never_fires_after(&before.conflict_token, NOW + Duration::days(1)));
-    assert!(!search.never_fires_after(&updated.conflict_token, NOW + Duration::days(1)));
+    let later = NOW + Duration::days(1);
+    assert_eq!(
+        search.held_times(&before.conflict_token, later, 10),
+        Some(Vec::new())
+    );
+    assert_eq!(search.held_times(&updated.conflict_token, later, 10), None);
     assert_eq!(
         updated.future_action_times(NOW, 1),
         [datetime!(2026-12-17 12:00 UTC)]
@@ -142,7 +160,7 @@ fn a_never_fires_answer_holds_for_its_version_only() {
 
 // No time after an instant says nothing about the times before it.
 #[test]
-fn a_never_fires_answer_speaks_only_for_later_instants() {
+fn a_held_answer_speaks_only_for_later_instants() {
     let mut entry = sample_entry("ended");
     entry.spec.end_time = Some(day(5));
 
@@ -154,19 +172,102 @@ fn a_never_fires_answer_speaks_only_for_later_instants() {
     );
 }
 
-// A field that matches no value in its range rules its calendar out, which
-// the walk then skips entirely; the spec's other calendars still fire.
+// Describe, list and the idle check of a rare calendar search once between
+// its next times, not once per call: the times found answer for every later
+// instant until the first of them arrives, and for any count they cover.
 #[test]
-fn a_calendar_whose_field_matches_nothing_never_fires() {
-    let mut never = noon(only(1), only(1), Vec::new());
-    never.second = only(60);
-    let entry = calendar_entry("dead-calendar", never.clone());
-    assert!(entry.future_action_times(NOW, 1).is_empty());
+fn describe_list_and_the_idle_check_search_once_per_next_time() {
+    let entry = calendar_entry("leap-day-monday", leap_day_monday());
+    let searches = || probe::NEXT_TIME_SEARCHES.get();
+    let first = datetime!(2044-02-29 12:00 UTC);
+    let second = datetime!(2072-02-29 12:00 UTC);
 
-    let mut both = calendar_entry("dead-and-live", never);
+    assert_eq!(entry.future_action_times(NOW, 10), [first, second]);
+    assert_eq!(
+        entry.future_action_times(NOW + Duration::hours(1), 5),
+        [first, second]
+    );
+    assert_eq!(
+        entry.future_action_times(NOW + Duration::days(8), 1),
+        [first]
+    );
+    assert_eq!(
+        entry.future_action_times(first - Duration::nanoseconds(1), 10),
+        [first, second]
+    );
+    assert_eq!(searches(), 1);
+    assert_eq!(entry.future_action_times(first, 10), [second]);
+    assert_eq!(searches(), 2);
+
+    // A held answer that stopped at its count cannot answer for more.
+    let interval = sample_entry("every-minute");
+    assert_eq!(interval.future_action_times(day(1), 5).len(), 5);
+    assert_eq!(interval.future_action_times(day(1), 10).len(), 10);
+    assert_eq!(interval.future_action_times(day(1), 3).len(), 3);
+    assert_eq!(searches(), 4);
+}
+
+// A schedule with limited actions shows no more future times than it has
+// actions left (`getFutureActionTimes`,
+// `service/worker/scheduler/workflow.go:1127-1129 @ v1.32.0`).
+#[test]
+fn a_limited_schedule_shows_no_more_times_than_actions_left() {
+    let mut entry = sample_entry("limited");
+    entry.state.limited_actions = true;
+    entry.state.remaining_actions = 2;
+    assert_eq!(
+        entry.future_action_times(day(1), 10),
+        [day(1) + Duration::minutes(1), day(1) + Duration::minutes(2)]
+    );
+    entry.state.remaining_actions = 0;
+    assert!(entry.future_action_times(day(1), 10).is_empty());
+    entry.state.limited_actions = false;
+    assert_eq!(entry.future_action_times(day(1), 10).len(), 10);
+}
+
+// v1.32.0 compiles each calendar field but the year into the set of values
+// its ranges list, so an empty one matches nothing, while an empty year
+// means every year (`makeBitMatcher`, `makeYearMatcher`,
+// `service/worker/scheduler/calendar.go:82-93, 344-368 @ v1.32.0`).
+#[test]
+fn an_empty_calendar_field_matches_nothing_but_an_empty_year_matches_all() {
+    let entry = calendar_entry("no-weekday", noon(only(1), only(1), Vec::new()));
+    assert!(entry.future_action_times(NOW, 1).is_empty());
+    let mut no_second = daily_at(12);
+    no_second.second = Vec::new();
+    assert!(
+        calendar_entry("no-second", no_second)
+            .future_action_times(NOW, 1)
+            .is_empty()
+    );
+
+    let entry = calendar_entry("any-year", noon(only(1), only(1), every(0, 6)));
+    assert_eq!(
+        entry.future_action_times(NOW, 1),
+        [datetime!(2027-01-01 12:00 UTC)]
+    );
+}
+
+// A field that matches no value in its range, or days of the month that
+// fall in none of the calendar's months, rule the calendar out before the
+// walk begins, so it costs no step of the walk however often it is asked
+// about; the spec's other calendars still fire.
+#[test]
+fn a_calendar_that_can_match_nothing_is_never_walked() {
+    let mut minute_sixty = daily_at(0);
+    minute_sixty.hour = every(0, 23);
+    minute_sixty.minute = only(60);
+    probe::STEPS.set(0);
+    for calendar in [minute_sixty.clone(), thirtieth_of_february()] {
+        let entry = calendar_entry("never", calendar);
+        assert!(entry.future_action_times(NOW, 1).is_empty());
+    }
+    assert_eq!(probe::STEPS.get(), 0);
+
+    let mut both = calendar_entry("dead-and-live", minute_sixty);
     both.spec
         .structured_calendars
-        .push(noon(only(1), only(1), Vec::new()));
+        .push(noon(only(1), only(1), every(0, 6)));
     assert_eq!(
         both.future_action_times(NOW, 2),
         [
@@ -176,12 +277,14 @@ fn a_calendar_whose_field_matches_nothing_never_fires() {
     );
 }
 
-// A month the calendar rules out is skipped whole, landing at local
-// midnight on the 1st; the transition that follows that night still yields
-// both occurrences of the repeated hour (2026-11-01 in New York).
+// A month skip lands at local midnight on the 1st; the jump past the
+// matching hour that follows crosses the 2026-11-01 transition in New York,
+// so it lands on the transition and both occurrences of the repeated hour
+// fire. The walk finds each transition by bisection, at the cost of one
+// step of the walk.
 #[test]
 fn a_month_skip_keeps_both_occurrences_of_a_repeated_hour() {
-    let mut calendar = noon(only(1), only(11), Vec::new());
+    let mut calendar = noon(only(1), only(11), every(0, 6));
     calendar.hour = only(1);
     calendar.minute = only(30);
     let spec = ScheduleSpec {
@@ -189,6 +292,7 @@ fn a_month_skip_keeps_both_occurrences_of_a_repeated_hour() {
         timezone_name: "America/New_York".to_string(),
         ..Default::default()
     };
+    probe::STEPS.set(0);
     let times = compute_matching_times(
         &spec,
         datetime!(2026-09-15 00:00 UTC),
@@ -203,11 +307,129 @@ fn a_month_skip_keeps_both_occurrences_of_a_repeated_hour() {
             datetime!(2027-11-01 05:30 UTC),
         ]
     );
+    assert!(probe::STEPS.get() <= STEP_BOUND, "{}", probe::STEPS.get());
+}
+
+// v1.32.0's calendar walk gives up past its local year 2100, and any time
+// whose UTC year is past 2100 ends the spec (`calendar.go:159-161`,
+// `spec.go:301-303 @ v1.32.0`). Tokyo's last 03:00 is on local 31 December
+// 2100, though 1 January 2101 03:00 there is still 2100 in UTC; New York's
+// last 22:00 is on 30 December, as its 31 December 22:00 is 2101 in UTC.
+#[test]
+fn the_last_calendar_times_are_those_of_local_and_utc_year_2100() {
+    let from = datetime!(2100-12-29 00:00 UTC);
+    let mut tokyo = calendar_entry("tokyo", daily_at(3));
+    tokyo.spec.timezone_name = "Asia/Tokyo".to_string();
+    assert_eq!(
+        tokyo.future_action_times(from, 10),
+        [
+            datetime!(2100-12-29 18:00 UTC),
+            datetime!(2100-12-30 18:00 UTC)
+        ]
+    );
+    let mut new_york = calendar_entry("new-york", daily_at(22));
+    new_york.spec.timezone_name = "America/New_York".to_string();
+    assert_eq!(
+        new_york.future_action_times(from, 10),
+        [
+            datetime!(2100-12-29 03:00 UTC),
+            datetime!(2100-12-30 03:00 UTC),
+            datetime!(2100-12-31 03:00 UTC)
+        ]
+    );
+}
+
+// The end of 2100 is tested against a time's nominal value, before jitter,
+// so jitter may carry the last time into 2101 (`spec.go:328, 333-338 @
+// v1.32.0`); the last time is shown, not lost.
+#[test]
+fn jitter_may_carry_the_last_time_past_2100() {
+    let mut last_second = daily_at(23);
+    last_second.minute = only(59);
+    last_second.second = only(59);
+    let mut entry = calendar_entry("jittered", last_second);
+    entry.spec.jitter = Some(Duration::hours(1));
+    let nominal = datetime!(2100-12-31 23:59:59 UTC);
+    let jittered = apply_jitter(nominal, entry.spec.jitter, &entry.schedule_id);
+    assert!(jittered > nominal);
+    assert_eq!(
+        entry.future_action_times(datetime!(2100-12-31 00:00 UTC), 10),
+        [jittered]
+    );
+}
+
+// Bookkeeping the engine does as a schedule's workflow starts and runs
+// leaves the conflict token where describe read it, as v1.32.0 moves it
+// only on an update, a pause or unpause, a pause on failure and the use of
+// a remaining action (`service/worker/scheduler/workflow.go:511, 516, 768,
+// 938, 1028 @ v1.32.0`). So an update with that token succeeds, and the idle
+// check of a rare calendar searches once, not once per tick.
+#[tokio::test]
+async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
+    let store = ScheduleStore::new();
+    let entry = calendar_entry("leap-day-monday-running", leap_day_monday());
+    let (namespace_id, schedule_id) = keys(&entry);
+    store.create(entry).expect("create");
+    let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+    let described = store
+        .describe(namespace_id, &schedule_id)
+        .expect("describe");
+    trigger_schedule_action(&store, &runtime, namespace_id, &schedule_id, NOW, NOW, true)
+        .await
+        .expect("trigger");
+
+    let searches = probe::NEXT_TIME_SEARCHES.get();
+    let idle = NOW + Duration::days(8);
+    for tick in 1..=3 {
+        let now = idle + Duration::seconds(tick);
+        evaluate_all_schedules(&store, &runtime, now - Duration::seconds(1), now).await;
+    }
+    let stored = store
+        .describe(namespace_id, &schedule_id)
+        .expect("describe");
+    assert_eq!(stored.info.running_workflows.len(), 1);
+    assert_eq!(stored.conflict_token, described.conflict_token);
+    assert_eq!(probe::NEXT_TIME_SEARCHES.get() - searches, 1);
+    store
+        .update(
+            namespace_id,
+            &schedule_id,
+            &described.conflict_token,
+            |entry| entry.state.notes = "edited".into(),
+        )
+        .expect("an update with the token describe gave");
+    shutdown(&mut runtime).await;
+}
+
+#[test]
+fn bookkeeping_moves_the_token_only_for_a_pause_or_a_used_action() {
+    let store = ScheduleStore::new();
+    let mut entry = sample_entry("bookkeeping");
+    entry.state.limited_actions = true;
+    entry.state.remaining_actions = 2;
+    let (namespace_id, schedule_id) = keys(&entry);
+    let token = store.create(entry).expect("create");
+    let record = |change: fn(&mut ScheduleEntry)| {
+        store
+            .record(namespace_id, &schedule_id, change)
+            .expect("record")
+            .conflict_token
+    };
+
+    let counted = record(|entry| {
+        entry.info.action_count += 1;
+        entry.info.running_workflows.clear();
+    });
+    assert_eq!(counted, token);
+    let used = record(|entry| entry.state.remaining_actions -= 1);
+    assert_ne!(used, counted);
+    let paused = record(|entry| entry.state.paused = true);
+    assert_ne!(paused, used);
 }
 
 fn arb_field(low: i32, high: i32) -> impl Strategy<Value = Vec<Range>> {
     prop_oneof![
-        Just(Vec::new()),
+        Just(every(low, high)),
         prop::collection::vec((low..=high + 1, 0..=(high - low), 1..=5), 1..=2).prop_map(
             move |ranges| {
                 ranges
@@ -222,6 +444,11 @@ fn arb_field(low: i32, high: i32) -> impl Strategy<Value = Vec<Range>> {
         ),
     ]
 }
+
+// The walk in `a_month_skip_keeps_both_occurrences_of_a_repeated_hour`
+// takes 34 steps: one a month, one a transition and a few an occurrence.
+// Stepping toward each transition by halving the jump takes 70.
+const STEP_BOUND: u64 = 40;
 
 // Every minute value is 0 or 30 and every offset is a whole half hour, so
 // every time any of these calendars can match lies on a half-hour grid in UTC.
@@ -283,7 +510,7 @@ proptest! {
         let mut expected = Vec::new();
         let mut at = start;
         while at <= end {
-            let local = to_schedule_local_time(at, zone);
+            let local = local_time_in(at, schedule_zone(zone));
             if spec.structured_calendars.iter().any(|cal| calendar_matches(cal, local)) {
                 expected.push(at);
             }

@@ -3107,11 +3107,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::ListSchedules)
             .await?;
-        let page_size = if req.maximum_page_size <= 0 {
-            100
-        } else {
-            req.maximum_page_size as usize
-        };
+        let page_size = schedule::schedule_list_page_size(req.maximum_page_size);
         let query = req.query.trim();
         if !query.is_empty() {
             self.inner.check_schedule_query(namespace_id, query).await?;
@@ -3129,10 +3125,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             )
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         for entry in &mut entries {
-            entry.info.future_action_times = entry.future_action_times(now, 10);
+            entry.info.future_action_times = schedule::list_future_action_times(entry, now);
         }
-        // The list entry keeps the first five of these
-        // (`schedule::SCHEDULE_LIST_ACTION_COUNT`).
         Ok(Response::new(schedule::list_schedules_response_to_proto(
             entries,
             next_page_token,

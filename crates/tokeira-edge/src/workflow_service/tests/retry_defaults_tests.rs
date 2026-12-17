@@ -17,7 +17,8 @@ use tokeira_proto::{
 };
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, NexusCompletionDeps, NexusEndpointRegistry,
-    NexusTimeoutScannerConfig, NoopNexusHttpClient, StartedWorkflowTask,
+    NexusTimeoutScannerConfig, NoopNexusHttpClient, OverlapPolicy, SchedulePatch,
+    StartedWorkflowTask, TriggerImmediately,
 };
 use tokeira_types::QueueKey;
 use tonic::Request;
@@ -839,4 +840,54 @@ async fn updated_schedule_retry_defaults_apply_when_fired() {
 async fn schedule_engine_retry_defaults_apply_when_fired() {
     scheduled_retry_defaults(false, true).await;
     scheduled_retry_defaults(true, true).await;
+}
+
+// A trigger is a schedule action, not a change to the schedule: v1.32.0
+// moves the conflict token for a patch's pause and unpause only
+// (`processPatch`, `service/worker/scheduler/workflow.go:465-518 @ v1.32.0`),
+// so an update with the token read before a trigger still succeeds, and
+// one with the token read before a pause does not.
+#[tokio::test(start_paused = true)]
+async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
+    let (service, _runtime, clock) = fixture().await;
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+    let (_, id, entry, _) = schedule_translate::create_schedule_request_to_edge(
+        workflowservice::CreateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "schedule".into(),
+            schedule: Some(schedule(None)),
+            ..Default::default()
+        },
+        namespace_id,
+        clock.now(),
+    )
+    .unwrap();
+    let token = service.schedule_store.create(entry).unwrap();
+    let patch = |pause: Option<&str>| SchedulePatch {
+        trigger_immediately: pause.is_none().then_some(TriggerImmediately {
+            overlap_policy: OverlapPolicy::AllowAll,
+        }),
+        backfill_request: Vec::new(),
+        pause: pause.map(str::to_owned),
+        unpause: None,
+    };
+
+    service
+        .apply_schedule_patch(namespace_id, &id, patch(None))
+        .await
+        .unwrap();
+    let triggered = service.schedule_store.describe(namespace_id, &id).unwrap();
+    assert_eq!(triggered.info.action_count, 1);
+    assert_eq!(triggered.conflict_token, token);
+
+    service
+        .apply_schedule_patch(namespace_id, &id, patch(Some("held")))
+        .await
+        .unwrap();
+    assert!(
+        service
+            .schedule_store
+            .update(namespace_id, &id, &token, |_| {})
+            .is_err()
+    );
 }

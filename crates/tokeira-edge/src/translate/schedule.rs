@@ -53,6 +53,34 @@ const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
 /// 1218-1219 @ v1.32.0`). Describe keeps ten of each.
 pub(crate) const SCHEDULE_LIST_ACTION_COUNT: usize = 5;
 
+/// The most schedules one ListSchedules page holds (the default of
+/// `frontend.visibilityMaxPageSize`, `common/dynamicconfig/constants.go:709-713
+/// @ v1.32.0`). Tokeira keeps it as a constant rather than a setting.
+pub(crate) const SCHEDULE_LIST_MAX_PAGE_SIZE: usize = 1000;
+
+/// The page size a ListSchedules request gets. A size that is unset, below
+/// one or over [`SCHEDULE_LIST_MAX_PAGE_SIZE`] becomes that maximum, with no
+/// error (`service/frontend/workflow_handler.go:5101-5104 @ v1.32.0`). The cap
+/// also bounds the next-time searches one page can make: one per schedule on
+/// it, each held for the schedule's version until its first time arrives.
+pub(crate) fn schedule_list_page_size(requested: i32) -> usize {
+    match usize::try_from(requested) {
+        Ok(size) if (1..=SCHEDULE_LIST_MAX_PAGE_SIZE).contains(&size) => size,
+        _ => SCHEDULE_LIST_MAX_PAGE_SIZE,
+    }
+}
+
+/// The future action times a ListSchedules entry shows: five, not
+/// describe's ten (`FutureActionCountForList`,
+/// `service/worker/scheduler/workflow.go:208, 1219 @ v1.32.0`). It asks the
+/// search for no more than it shows.
+pub(crate) fn list_future_action_times(
+    entry: &domain::ScheduleEntry,
+    now: OffsetDateTime,
+) -> Vec<OffsetDateTime> {
+    entry.future_action_times(now, SCHEDULE_LIST_ACTION_COUNT)
+}
+
 /// The prefix of a V1 schedule's scheduler workflow ID
 /// (`service/worker/scheduler/workflow.go:73 @ v1.32.0`). Tokeira runs no
 /// scheduler workflow, but v1.32.0 checks every schedule ID with this prefix
@@ -155,11 +183,122 @@ fn validate_schedule_spec(spec: Option<&proto_schedule::ScheduleSpec>) -> Result
             }
         }
     }
+    // Check ranges before conversion so a missing interval gets the scheduler's
+    // "interval is too small" error (service/worker/scheduler/spec.go:255-267 @ v1.32.0).
+    validate_schedule_spec_ranges(spec)?;
     schedule_spec_to_domain(spec.clone())
         .map(|_| ())
         .map_err(|err| {
             Status::invalid_argument(format!("Invalid schedule spec: {}", err.message()))
         })
+}
+
+/// The refusals v1.32.0 makes when it compiles a spec whose durations are
+/// valid, in its order: each structured calendar's ranges and comment, then
+/// each interval (`canonicalizeSpec`, `validateStructuredCalendar`,
+/// `validateInterval`, `service/worker/scheduler/spec.go:199-270`; refused as
+/// `INVALID_ARGUMENT` `Invalid schedule spec: ...` by
+/// `canonicalizeScheduleSpec`, `service/frontend/workflow_handler.go:6935-6938
+/// @ v1.32.0`).
+///
+/// The structured calendars it checks are the request's own, then those it
+/// parses from `calendar` and from `cron_string` entries, in that order. A
+/// parsed calendar's ranges always lie in their fields' ranges, so only its
+/// comment can fail. Exclusion calendars are not checked. For example, an
+/// hour range of 25 to 26 with a step of -1 is refused with
+/// `Invalid schedule spec: invalid calendar spec: Hour Start is not in range
+/// [0-23], Hour End is before Start or not in range [0-23], Hour has invalid
+/// Step`, and an interval of half a second with `Invalid schedule spec:
+/// interval is too small`.
+fn validate_schedule_spec_ranges(spec: &proto_schedule::ScheduleSpec) -> Result<(), Status> {
+    const MAX_COMMENT_LEN: usize = 200;
+    let refuse = |message: String| {
+        Err(Status::invalid_argument(format!(
+            "Invalid schedule spec: {message}"
+        )))
+    };
+    let comment_fault =
+        |comment: &str| (comment.len() > MAX_COMMENT_LEN).then(|| "comment is too long".to_owned());
+    for calendar in &spec.structured_calendar {
+        let mut faults = Vec::new();
+        for (ranges, field, min, max) in [
+            (&calendar.second, "Second", 0, 59),
+            (&calendar.minute, "Minute", 0, 59),
+            (&calendar.hour, "Hour", 0, 23),
+            (&calendar.day_of_month, "DayOfMonth", 1, 31),
+            (&calendar.month, "Month", 1, 12),
+            (&calendar.year, "Year", 2000, 2100),
+            (&calendar.day_of_week, "DayOfWeek", 0, 6),
+        ] {
+            for range in ranges {
+                if range.start < min || range.start > max {
+                    faults.push(format!("{field} Start is not in range [{min}-{max}]"));
+                }
+                if range.end != 0 && (range.end < range.start || range.end > max) {
+                    faults.push(format!(
+                        "{field} End is before Start or not in range [{min}-{max}]"
+                    ));
+                }
+                if range.step < 0 {
+                    faults.push(format!("{field} has invalid Step"));
+                }
+            }
+        }
+        faults.extend(comment_fault(&calendar.comment));
+        if !faults.is_empty() {
+            return refuse(format!("invalid calendar spec: {}", faults.join(", ")));
+        }
+    }
+    let parsed_comments = spec
+        .calendar
+        .iter()
+        .map(|calendar| calendar.comment.as_str())
+        .chain(
+            spec.cron_string
+                .iter()
+                .filter_map(|cron| cron_comment(cron)),
+        );
+    for comment in parsed_comments {
+        if let Some(fault) = comment_fault(comment) {
+            return refuse(format!("invalid calendar spec: {fault}"));
+        }
+    }
+    for interval in &spec.interval {
+        // Go reads each duration as int64 nanoseconds, which saturates.
+        let nanos = |value: Option<&ProtoDuration>| {
+            value.map_or(0, |value| {
+                (i128::from(value.seconds) * 1_000_000_000 + i128::from(value.nanos))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+            })
+        };
+        let (every, phase) = (
+            nanos(interval.interval.as_ref()),
+            nanos(interval.phase.as_ref()),
+        );
+        if every < 1_000_000_000 {
+            return refuse("interval is too small".to_owned());
+        }
+        if phase < 0 {
+            return refuse("phase is negative".to_owned());
+        }
+        if phase >= every {
+            return refuse("phase cannot be greater than Interval".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// The comment v1.32.0 keeps on the calendar it parses from a cron string:
+/// the trimmed text after the first `#`, once a leading `TZ=` or `CRON_TZ=`
+/// zone is cut off. An `@every` string makes an interval, which has none
+/// (`parseCronString`, `service/worker/scheduler/calendar.go:241-266 @ v1.32.0`).
+fn cron_comment(cron: &str) -> Option<&str> {
+    let mut cron = cron.trim();
+    if cron.starts_with("TZ=") || cron.starts_with("CRON_TZ=") {
+        cron = cron.split_once(' ')?.1;
+    }
+    let (body, comment) = cron.split_once('#').unwrap_or((cron, ""));
+    (!body.trim().starts_with("@every")).then(|| comment.trim())
 }
 
 /// The checks v1.32.0 makes on a schedule's start-workflow action, in its
@@ -325,7 +464,7 @@ pub(crate) fn public_attributes(mut attributes: SearchAttributes) -> SearchAttri
 /// CreateSchedule's checks, made after the namespace resolves and before the
 /// request is translated, in v1.32.0's order: the scheduler workflow ID the
 /// schedule ID makes, a request ID that is set and within the ID limit, the
-/// spec's durations and compilation, then the start action
+/// spec's durations, ranges and compilation, then the start action
 /// (`service/frontend/workflow_handler.go:3812-3863 @ v1.32.0`).
 ///
 /// For example a 978-byte schedule ID is refused with
@@ -2048,6 +2187,265 @@ mod tests {
                  (nanos:1000000000) has out-of-range nanos"
                     .to_owned()
             )
+        );
+    }
+
+    fn ranges(start: i32, end: i32, step: i32) -> Vec<proto_schedule::Range> {
+        vec![proto_schedule::Range { start, end, step }]
+    }
+
+    fn spec_refusal(spec: proto_schedule::ScheduleSpec) -> [Result<(), (tonic::Code, String)>; 2] {
+        let mut create = create_request("s");
+        let mut update = update_request();
+        for schedule in [create.schedule.as_mut(), update.schedule.as_mut()] {
+            schedule.expect("a schedule").spec = Some(spec.clone());
+        }
+        let outcome = |result: Result<(), Status>| {
+            result.map_err(|status| (status.code(), status.message().to_owned()))
+        };
+        [
+            outcome(validate_create_schedule_request(&create)),
+            outcome(
+                validate_update_action(&update)
+                    .and_then(|()| validate_update_after_action(&update))
+                    .and_then(|()| validate_update_payload(&update)),
+            ),
+        ]
+    }
+
+    // v1.32.0 compiles the spec on create and update and refuses a calendar
+    // range outside its field, an end before its start, a negative step and a
+    // comment over 200 bytes, listing every fault of the first faulty calendar
+    // in field order; then an interval under a second, a negative phase and a
+    // phase not under its interval (`validateStructuredCalendar`,
+    // `validateInterval`, `service/worker/scheduler/spec.go:199-270`;
+    // `service/frontend/workflow_handler.go:6935-6938 @ v1.32.0`).
+    #[test]
+    fn a_spec_out_of_range_is_refused_as_v1_32_0_refuses_it() {
+        let calendar = |hour, year| proto_schedule::StructuredCalendarSpec {
+            hour,
+            year,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                proto_schedule::ScheduleSpec {
+                    structured_calendar: vec![
+                        calendar(ranges(1, 2, 1), Vec::new()),
+                        calendar(ranges(25, 26, -1), ranges(1999, 0, 0)),
+                        calendar(ranges(24, 0, 0), Vec::new()),
+                    ],
+                    ..Default::default()
+                },
+                "Invalid schedule spec: invalid calendar spec: Hour Start is not in range \
+                 [0-23], Hour End is before Start or not in range [0-23], Hour has invalid \
+                 Step, Year Start is not in range [2000-2100]",
+            ),
+            (
+                proto_schedule::ScheduleSpec {
+                    structured_calendar: vec![calendar(ranges(5, 3, 0), Vec::new())],
+                    ..Default::default()
+                },
+                "Invalid schedule spec: invalid calendar spec: Hour End is before Start or not \
+                 in range [0-23]",
+            ),
+            (
+                proto_schedule::ScheduleSpec {
+                    calendar: vec![proto_schedule::CalendarSpec {
+                        hour: "1".to_owned(),
+                        comment: "c".repeat(201),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                "Invalid schedule spec: invalid calendar spec: comment is too long",
+            ),
+            (
+                proto_schedule::ScheduleSpec {
+                    cron_string: vec![format!("TZ=UTC 0 * * * * # {}", "c".repeat(201))],
+                    ..Default::default()
+                },
+                "Invalid schedule spec: invalid calendar spec: comment is too long",
+            ),
+            (
+                proto_schedule::ScheduleSpec {
+                    interval: vec![proto_schedule::IntervalSpec {
+                        interval: Some(ProtoDuration {
+                            seconds: 0,
+                            nanos: 999_999_999,
+                        }),
+                        phase: None,
+                    }],
+                    ..Default::default()
+                },
+                "Invalid schedule spec: interval is too small",
+            ),
+            (
+                proto_schedule::ScheduleSpec {
+                    interval: vec![proto_schedule::IntervalSpec {
+                        interval: Some(ProtoDuration {
+                            seconds: 60,
+                            nanos: 0,
+                        }),
+                        phase: Some(ProtoDuration {
+                            seconds: -1,
+                            nanos: 0,
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                "Invalid schedule spec: phase is negative",
+            ),
+            (
+                proto_schedule::ScheduleSpec {
+                    interval: vec![proto_schedule::IntervalSpec {
+                        interval: Some(ProtoDuration {
+                            seconds: 60,
+                            nanos: 0,
+                        }),
+                        phase: Some(ProtoDuration {
+                            seconds: 60,
+                            nanos: 0,
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                "Invalid schedule spec: phase cannot be greater than Interval",
+            ),
+            (
+                proto_schedule::ScheduleSpec {
+                    structured_calendar: vec![calendar(ranges(1, 0, 0), Vec::new())],
+                    interval: vec![proto_schedule::IntervalSpec {
+                        interval: None,
+                        phase: None,
+                    }],
+                    ..Default::default()
+                },
+                "Invalid schedule spec: interval is too small",
+            ),
+        ];
+        for (spec, message) in cases {
+            for outcome in spec_refusal(spec) {
+                assert_eq!(
+                    outcome,
+                    Err((tonic::Code::InvalidArgument, message.to_owned()))
+                );
+            }
+        }
+    }
+
+    // A comment of 200 bytes, an end of zero, the edges of each field and
+    // exclusion calendars, which v1.32.0 does not check, all pass; a cron
+    // `@every` string makes an interval and has no comment to check.
+    #[test]
+    fn a_spec_at_the_edges_of_its_ranges_passes() {
+        let spec = proto_schedule::ScheduleSpec {
+            structured_calendar: vec![proto_schedule::StructuredCalendarSpec {
+                second: ranges(0, 59, 0),
+                minute: ranges(59, 0, 1),
+                hour: ranges(0, 23, 23),
+                day_of_month: ranges(1, 31, 1),
+                month: ranges(12, 0, 0),
+                year: ranges(2000, 2100, 1),
+                day_of_week: ranges(0, 6, 1),
+                comment: "c".repeat(200),
+            }],
+            exclude_structured_calendar: vec![proto_schedule::StructuredCalendarSpec {
+                hour: ranges(99, 0, -1),
+                ..Default::default()
+            }],
+            interval: vec![proto_schedule::IntervalSpec {
+                interval: Some(ProtoDuration {
+                    seconds: 1,
+                    nanos: 0,
+                }),
+                phase: Some(ProtoDuration {
+                    seconds: 0,
+                    nanos: 999_999_999,
+                }),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(spec_refusal(spec), [Ok(()), Ok(())]);
+        assert_eq!(
+            cron_comment(&format!("@every 1h # {}", "c".repeat(201))),
+            None
+        );
+        assert_eq!(cron_comment("CRON_TZ=UTC 0 * * * * #  note "), Some("note"));
+    }
+
+    // The spec's ranges are checked after its durations on both calls; on
+    // create the start action's checks come after them, and on update before
+    // them (`service/frontend/workflow_handler.go:3854-3861, 4649-4662 @ v1.32.0`).
+    #[test]
+    fn the_range_checks_follow_the_duration_checks() {
+        let mut spec = proto_schedule::ScheduleSpec {
+            structured_calendar: vec![proto_schedule::StructuredCalendarSpec {
+                hour: ranges(24, 0, 0),
+                ..Default::default()
+            }],
+            interval: vec![proto_schedule::IntervalSpec {
+                interval: Some(invalid_interval()),
+                phase: None,
+            }],
+            ..Default::default()
+        };
+        for outcome in spec_refusal(spec.clone()) {
+            assert!(
+                outcome
+                    .expect_err("refused")
+                    .1
+                    .starts_with("Invalid schedule spec: interval is not a valid duration")
+            );
+        }
+        spec.interval.clear();
+        let mut create = create_request("s");
+        let mut update = update_request();
+        for schedule in [create.schedule.as_mut(), update.schedule.as_mut()] {
+            let schedule = schedule.expect("a schedule");
+            schedule.spec = Some(spec.clone());
+            start_of(schedule.action.as_mut().expect("an action")).workflow_type = None;
+        }
+        assert_eq!(
+            refusal(validate_create_schedule_request(&create)).1,
+            "Invalid schedule spec: invalid calendar spec: Hour Start is not in range [0-23]"
+        );
+        assert_eq!(
+            refusal(
+                validate_update_action(&update)
+                    .and_then(|()| validate_update_after_action(&update)),
+            )
+            .1,
+            "WorkflowType is not set on request."
+        );
+    }
+
+    #[test]
+    fn a_list_page_size_outside_one_to_a_thousand_is_a_thousand() {
+        for (requested, expected) in [
+            (i32::MIN, 1000),
+            (-1, 1000),
+            (0, 1000),
+            (1, 1),
+            (1000, 1000),
+            (1001, 1000),
+            (i32::MAX, 1000),
+        ] {
+            assert_eq!(schedule_list_page_size(requested), expected, "{requested}");
+        }
+    }
+
+    #[test]
+    fn a_list_entry_asks_for_five_future_times() {
+        let (_, _, entry, _) = create_schedule_request_to_edge(
+            create_request("every-minute"),
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .expect("valid schedule");
+        assert_eq!(
+            list_future_action_times(&entry, OffsetDateTime::UNIX_EPOCH).len(),
+            5
         );
     }
 

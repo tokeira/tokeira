@@ -70,32 +70,40 @@ impl ScheduleEntry {
     /// the last calendar year as v1.32.0's default scheduler searches them
     /// (`getFutureActionTimes`, `service/worker/scheduler/workflow.go:1107-1150`;
     /// `maxCalendarYear`, `calendar.go:35`; `spec.go:301-303 @ v1.32.0`), so a
-    /// calendar that fires less than once a year still shows its times.
+    /// calendar that fires less than once a year still shows its times. A
+    /// schedule with limited actions shows no more times than it has actions
+    /// left (`:1127-1129`).
     ///
     /// Describe and visibility share the generator's terminal result. Moving
     /// the preview start forward must not expose times past a hard stop.
-    /// A complete search that finds nothing is remembered for this version
-    /// of the schedule, so a spec that can never fire costs one search to
-    /// 2100 per version rather than one per describe, list or tick.
+    ///
+    /// The answer is held for this version of the schedule until the first
+    /// time in it arrives, so describe, list and the idle check search once
+    /// per version and next time rather than once per call or tick: a spec
+    /// that can never fire costs one search to 2100 per version, and a rare
+    /// one, one search per time it fires.
     pub fn future_action_times(&self, now: OffsetDateTime, count: usize) -> Vec<OffsetDateTime> {
-        if count == 0
-            || self.info.search.wakeup == Wakeup::Stopped
-            || self
-                .info
-                .search
-                .never_fires_after(&self.conflict_token, now)
-        {
+        let count = if self.state.limited_actions {
+            count.min(usize::try_from(self.state.remaining_actions).unwrap_or(0))
+        } else {
+            count
+        };
+        if count == 0 || self.info.search.wakeup == Wakeup::Stopped {
             return Vec::new();
         }
-        let matches = next_times(&self.spec, now, count, &self.schedule_id);
-        // A hard stop found nothing only because it gave up, and a later
-        // `now` may start past the excluded run, so only a search that ran
-        // to the spec's end or the last calendar year proves anything.
-        if matches.times.is_empty() && !matches.exceeded {
-            self.info
-                .search
-                .remember_never_fires_after(&self.conflict_token, now);
+        if let Some(times) = self
+            .info
+            .search
+            .held_times(&self.conflict_token, now, count)
+        {
+            return times;
         }
+        #[cfg(test)]
+        search::probe::NEXT_TIME_SEARCHES.set(search::probe::NEXT_TIME_SEARCHES.get() + 1);
+        let matches = next_times(&self.spec, now, count, &self.schedule_id);
+        self.info
+            .search
+            .hold_times(&self.conflict_token, now, count, &matches);
         matches.times
     }
 }
@@ -412,17 +420,17 @@ pub enum ScheduleError {
 /// Concurrent edits are mediated by an optimistic conflict token (see
 /// [`Self::update`]) rather than locks held across awaits: a caller presents the
 /// token it last read, and the update is rejected if the stored token has since
-/// moved on.
+/// moved on. The token moves where v1.32.0's scheduler moves it and nowhere
+/// else (`incSeqNo`, `service/worker/scheduler/workflow.go:511, 516, 768, 938,
+/// 1028 @ v1.32.0`): on an update, a pause or unpause, a pause on failure and
+/// the use of one of a schedule's remaining actions. The engine's own
+/// bookkeeping, [`Self::record`], leaves it alone otherwise, so a client that
+/// describes a schedule and then updates it with the token it read succeeds
+/// while the schedule's workflows run.
 #[derive(Default, Debug)]
 pub struct ScheduleStore {
     schedules: DashMap<(NamespaceId, ScheduleId), ScheduleEntry>,
     next_start: tokio::sync::Mutex<HashMap<NamespaceId, tokio::time::Instant>>,
-    /// The idle check's memo: for a schedule found able to fire again, the
-    /// conflict token it was checked at and the time until which that answer
-    /// holds. The answer cannot change until the schedule changes (its token
-    /// moves) or the time found arrives. Losing this cache on restart repeats
-    /// one search without changing an expiration.
-    next_time_holds: DashMap<(NamespaceId, ScheduleId), (Vec<u8>, OffsetDateTime)>,
 }
 
 #[derive(Debug, Error)]
@@ -445,8 +453,8 @@ impl ScheduleStore {
             dashmap::mapref::entry::Entry::Occupied(_) => Err(ScheduleError::AlreadyExists),
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 // A recreated schedule starts at the same token as the one it
-                // replaces, so a memo left from that one must not answer for it.
-                self.next_time_holds.remove(slot.key());
+                // replaces, so an answer held for an entry it was copied from
+                // must not answer for it.
                 entry.info.search.reset_shared();
                 let token = entry.conflict_token.clone();
                 slot.insert(entry);
@@ -501,9 +509,42 @@ impl ScheduleStore {
             entry.info.search = SearchState::default();
         }
         entry.info.buffer_size = entry.info.buffered_actions.len() as i64;
-        // Every successful mutation advances the token so any concurrent holder
-        // of the previous token now reads as stale.
+        // An update, a pause and an unpause each advance the token, so any
+        // concurrent holder of the previous token now reads as stale
+        // (`workflow.go:511, 516, 1028 @ v1.32.0`).
         entry.conflict_token = increment_token(&entry.conflict_token);
+        Ok(entry.clone())
+    }
+
+    /// Apply the engine's own bookkeeping to a schedule: counters, buffered
+    /// and running workflows, recent actions and completion payloads.
+    ///
+    /// Unlike [`Self::update`] it checks no token, and it moves the token only
+    /// for the two changes v1.32.0 versions among them: an action that uses
+    /// one of the schedule's remaining actions (`canTakeScheduledAction`,
+    /// `service/worker/scheduler/workflow.go:765-769`) and a pause on
+    /// failure (`:925-938 @ v1.32.0`). Anything else the engine records,
+    /// such as a workflow that started or finished, leaves the token where
+    /// a client read it.
+    pub fn record<F>(
+        &self,
+        namespace_id: NamespaceId,
+        schedule_id: &ScheduleId,
+        recorder: F,
+    ) -> Result<ScheduleEntry, ScheduleError>
+    where
+        F: FnOnce(&mut ScheduleEntry),
+    {
+        let mut entry = self
+            .schedules
+            .get_mut(&(namespace_id, schedule_id.clone()))
+            .ok_or(ScheduleError::NotFound)?;
+        let (paused, remaining_actions) = (entry.state.paused, entry.state.remaining_actions);
+        recorder(&mut entry);
+        entry.info.buffer_size = entry.info.buffered_actions.len() as i64;
+        if entry.state.paused != paused || entry.state.remaining_actions != remaining_actions {
+            entry.conflict_token = increment_token(&entry.conflict_token);
+        }
         Ok(entry.clone())
     }
 
@@ -512,10 +553,8 @@ impl ScheduleStore {
         namespace_id: NamespaceId,
         schedule_id: &ScheduleId,
     ) -> Result<(), ScheduleError> {
-        let key = (namespace_id, schedule_id.clone());
-        self.next_time_holds.remove(&key);
         self.schedules
-            .remove(&key)
+            .remove(&(namespace_id, schedule_id.clone()))
             .map(|_| ())
             .ok_or(ScheduleError::NotFound)
     }
@@ -539,9 +578,9 @@ impl ScheduleStore {
     /// schedule out, as v1.32.0's frontend treats a closed scheduler
     /// (`service/frontend/workflow_handler.go:4465-4472`,
     /// `service/worker/scheduler/fx.go:32-36 @ v1.32.0`). It removes only the
-    /// version it judged: a request that changed the schedule meanwhile moved
-    /// its conflict token, and that schedule is left for the next tick to
-    /// judge again.
+    /// schedule it judged: a request that changed the schedule meanwhile moved
+    /// its conflict token, an action taken meanwhile moved its last event, and
+    /// either leaves the schedule for the next tick to judge again.
     pub fn remove_expired(&self, now: OffsetDateTime) -> Vec<(NamespaceId, ScheduleId)> {
         let mut removed = Vec::new();
         for entry in self.all_active_schedules() {
@@ -553,10 +592,10 @@ impl ScheduleStore {
                 .schedules
                 .remove_if(&key, |_, current| {
                     current.conflict_token == entry.conflict_token
+                        && schedule_last_event(&current.info) == schedule_last_event(&entry.info)
                 })
                 .is_some()
             {
-                self.next_time_holds.remove(&key);
                 removed.push(key);
             }
         }
@@ -581,34 +620,20 @@ impl ScheduleStore {
     /// `compiledCalendar.next` gives the zero time past `maxCalendarYear`
     /// (`service/worker/scheduler/calendar.go:30-35, 115-161`) and its idle
     /// check then counts retention from the last event
-    /// (`workflow.go:1679-1691 @ v1.32.0`). Both answers are remembered: a
-    /// time found holds until it arrives (`next_time_holds`), and no time at
-    /// all holds on the entry for this version of the schedule, so neither
-    /// is searched again every tick.
+    /// (`workflow.go:1679-1691 @ v1.32.0`). The search's answer is held on
+    /// the entry ([`ScheduleEntry::future_action_times`]), so an idle
+    /// schedule is not searched again every tick.
     fn may_fire_after(&self, entry: &ScheduleEntry, now: OffsetDateTime) -> bool {
         if !entry.spec.exclude_calendars.is_empty() {
             // An exhausted or over-excluded search has no next wakeup even
             // for a repeating spec (chasm/lib/scheduler/generator_tasks.go:146-184 @ v1.32.0).
-            return match entry.info.search.wakeup {
-                Wakeup::Stopped => false,
-                Wakeup::At(time) if time > now => true,
-                _ => !entry.future_action_times(now, 1).is_empty(),
-            };
+            if let Wakeup::At(time) = entry.info.search.wakeup
+                && time > now
+            {
+                return true;
+            }
         }
-        let key = (entry.namespace_id, entry.schedule_id.clone());
-        if let Some(hold) = self.next_time_holds.get(&key)
-            && hold.0 == entry.conflict_token
-            && now < hold.1
-        {
-            return true;
-        }
-        let Some(next) = entry.future_action_times(now, 1).first().copied() else {
-            self.next_time_holds.remove(&key);
-            return false;
-        };
-        self.next_time_holds
-            .insert(key, (entry.conflict_token.clone(), next));
-        true
+        !entry.future_action_times(now, 1).is_empty()
     }
 
     /// List a namespace's schedules that satisfy `query`, ordered by schedule
@@ -904,7 +929,7 @@ fn next_times(
     search(
         spec,
         start,
-        search::CALENDAR_END,
+        search::NO_WINDOW_END,
         schedule_id,
         count,
         Limits::current(),
@@ -1177,28 +1202,56 @@ pub fn compute_matching_times(
 }
 
 fn calendar_matches(spec: &StructuredCalendarSpec, time: OffsetDateTime) -> bool {
-    ranges_match(&spec.second, time.second() as i32)
-        && ranges_match(&spec.minute, time.minute() as i32)
-        && ranges_match(&spec.hour, time.hour() as i32)
-        && ranges_match(&spec.day_of_month, time.day() as i32)
-        && ranges_match(&spec.month, month_number(time.month()))
-        && ranges_match(&spec.year, time.year())
-        && ranges_match(&spec.day_of_week, weekday_number(time.weekday()))
+    field_matches(&spec.second, time.second() as i32)
+        && field_matches(&spec.minute, time.minute() as i32)
+        && field_matches(&spec.hour, time.hour() as i32)
+        && field_matches(&spec.day_of_month, time.day() as i32)
+        && field_matches(&spec.month, month_number(time.month()))
+        && year_matches(&spec.year, time.year())
+        && field_matches(&spec.day_of_week, weekday_number(time.weekday()))
 }
 
-fn ranges_match(ranges: &[Range], value: i32) -> bool {
-    ranges.is_empty()
-        || ranges.iter().any(|range| {
-            let step = range.step.max(1);
-            value >= range.start && value <= range.end && (value - range.start) % step == 0
-        })
+/// Whether a calendar field other than the year matches `value`. v1.32.0
+/// compiles each such field into the set of values its ranges list, so a
+/// field with no ranges matches no value and its calendar never fires, while
+/// an empty year means every year (`makeBitMatcher`, `makeYearMatcher`,
+/// `service/worker/scheduler/calendar.go:82-93, 344-368 @ v1.32.0`). The SDKs
+/// fill every field but the year with its default before they send a
+/// calendar, so only a client that builds the request itself meets the
+/// difference. A range that ends before it starts stands for its start alone,
+/// and a step below one for a step of one (`iterateRanges`, `:370-383`).
+fn field_matches(ranges: &[Range], value: i32) -> bool {
+    ranges.iter().any(|range| range_contains(range, value))
 }
 
-fn to_schedule_local_time(time: OffsetDateTime, timezone_name: &str) -> OffsetDateTime {
+fn year_matches(ranges: &[Range], value: i32) -> bool {
+    ranges.is_empty() || field_matches(ranges, value)
+}
+
+fn range_contains(range: &Range, value: i32) -> bool {
+    let (start, end, step) = (
+        i64::from(range.start),
+        i64::from(range.end.max(range.start)),
+        i64::from(range.step.max(1)),
+    );
+    let value = i64::from(value);
+    value >= start && value <= end && (value - start) % step == 0
+}
+
+/// The zone a spec's calendar fields are read in, `None` for UTC. A name the
+/// zone database does not know reads as UTC.
+fn schedule_zone(timezone_name: &str) -> Option<chrono_tz::Tz> {
     if timezone_name.is_empty() || timezone_name == "UTC" || timezone_name == "Etc/UTC" {
-        return time;
+        return None;
     }
-    let Ok(timezone) = timezone_name.parse::<chrono_tz::Tz>() else {
+    timezone_name.parse::<chrono_tz::Tz>().ok()
+}
+
+/// `time` with the offset `zone` keeps at that instant. A search resolves its
+/// zone once and reads every candidate through this, rather than parsing the
+/// zone's name again at each step of the walk.
+fn local_time_in(time: OffsetDateTime, zone: Option<chrono_tz::Tz>) -> OffsetDateTime {
+    let Some(timezone) = zone else {
         return time;
     };
     let Some(utc) = DateTime::<Utc>::from_timestamp(time.unix_timestamp(), time.nanosecond())
@@ -1459,7 +1512,7 @@ pub async fn handle_due_action<R>(
         return;
     }
     if origin == ActionOrigin::Spec && now - nominal_time > entry.policies.catchup_window {
-        let _ = store.update(namespace_id, schedule_id, &[], |current| {
+        let _ = store.record(namespace_id, schedule_id, |current| {
             current.info.missed_catchup_window += 1;
         });
         return;
@@ -1483,12 +1536,12 @@ pub async fn handle_due_action<R>(
             .await;
         }
         OverlapDecision::Skip => {
-            let _ = store.update(namespace_id, schedule_id, &[], |current| {
+            let _ = store.record(namespace_id, schedule_id, |current| {
                 current.info.overlap_skipped += 1;
             });
         }
         OverlapDecision::Buffer => {
-            let _ = store.update(namespace_id, schedule_id, &[], |current| {
+            let _ = store.record(namespace_id, schedule_id, |current| {
                 // BufferOne keeps only the newest pending action: evict the
                 // existing one (counting it as dropped) before pushing this one.
                 if policy == OverlapPolicy::BufferOne && !current.info.buffered_actions.is_empty() {
@@ -1511,7 +1564,7 @@ pub async fn handle_due_action<R>(
                 schedule_request_context(now, runtime.identities().as_ref()),
             )
             .await;
-            let _ = store.update(namespace_id, schedule_id, &[], |current| {
+            let _ = store.record(namespace_id, schedule_id, |current| {
                 current.info.running_workflows.clear();
             });
         }
@@ -1524,7 +1577,7 @@ pub async fn handle_due_action<R>(
                 schedule_request_context(now, runtime.identities().as_ref()),
             )
             .await;
-            let _ = store.update(namespace_id, schedule_id, &[], |current| {
+            let _ = store.record(namespace_id, schedule_id, |current| {
                 current.info.running_workflows.clear();
             });
             let _ = trigger_schedule_action(
@@ -1598,14 +1651,11 @@ where
         if entry.info.running_workflows.is_empty() {
             continue;
         }
-        let mut completed_without_state = false;
+        let mut finished = Vec::new();
         let mut completed = Vec::new();
-        let mut still_running = Vec::new();
         for workflow in &entry.info.running_workflows {
             match load_chain_latest_run(runtime, workflow).await {
-                Some(state) if state.status.is_open() => {
-                    still_running.push(workflow.clone());
-                }
+                Some(state) if state.status.is_open() => continue,
                 Some(state) => completed.push(CompletedWorkflowObservation {
                     workflow_id: workflow.workflow_id.clone(),
                     run_id: workflow.run_id,
@@ -1613,13 +1663,24 @@ where
                     result: state.close_result,
                     failure: state.close_failure,
                 }),
-                None => completed_without_state = true,
+                None => {}
             }
+            finished.push(workflow.clone());
         }
-        let any_completed = completed_without_state || !completed.is_empty();
+        let any_completed = !finished.is_empty();
+        if !any_completed {
+            // Nothing finished, so there is nothing to record, and the
+            // schedule is left exactly as a client last read it.
+            continue;
+        }
         let mut buffered_to_run = Vec::new();
-        let _ = store.update(entry.namespace_id, &entry.schedule_id, &[], |current| {
-            current.info.running_workflows = still_running;
+        let _ = store.record(entry.namespace_id, &entry.schedule_id, |current| {
+            // Remove only the runs seen to finish. A run an action started
+            // while these were being loaded is still running and stays.
+            current
+                .info
+                .running_workflows
+                .retain(|workflow| !finished.contains(workflow));
             apply_completed_workflows(current, &completed);
             // The first failed or timed-out run pauses the schedule; a paused
             // schedule keeps its notes (`workflow.go:923-938 @ v1.32.0`).
@@ -1921,7 +1982,7 @@ where
             start_workflow_status: WorkflowExecutionStatus::StartFailed,
         },
     };
-    let _ = store.update(namespace_id, schedule_id, &[], |current| {
+    let _ = store.record(namespace_id, schedule_id, |current| {
         if let Some(workflow) = result.start_workflow_result.clone()
             && result.start_workflow_status == WorkflowExecutionStatus::Running
         {
@@ -2472,7 +2533,11 @@ mod tests {
                     end: 2026,
                     step: 1,
                 }],
-                day_of_week: Vec::new(),
+                day_of_week: vec![Range {
+                    start: 0,
+                    end: 6,
+                    step: 1,
+                }],
                 comment: "ny business hour".to_string(),
             }],
             timezone_name: "America/New_York".to_string(),
@@ -2931,7 +2996,11 @@ mod tests {
                 day_of_month: only(1),
                 month: only(5),
                 year: only(2026),
-                day_of_week: Vec::new(),
+                day_of_week: vec![Range {
+                    start: 0,
+                    end: 6,
+                    step: 1,
+                }],
                 comment: String::new(),
             }],
             ..Default::default()

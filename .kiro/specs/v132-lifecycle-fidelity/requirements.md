@@ -709,8 +709,13 @@ shaped as `1.32.0` does.
 #### Acceptance Criteria
 
 1. WHEN `ListSchedules` returns an entry, THE `info.recent_actions` SHALL be the last
-   5 actions and `info.future_action_times` the first 5 (`workflow.go:207-209, 1218`;
-   `tests/schedule_test.go:1810-1812`).
+   5 actions and `info.future_action_times` the first 5, and the search for them SHALL
+   ask for no more than 5 (`workflow.go:207-209, 1218-1219`;
+   `tests/schedule_test.go:1810-1812`). WHEN its `maximum_page_size` is unset, below 1
+   or over 1,000, THE page SHALL hold up to 1,000 schedules, with no error
+   (`workflow_handler.go:5101-5104`; `frontend.visibilityMaxPageSize`,
+   `common/dynamicconfig/constants.go:709-713 @ v1.32.0`). For example, a page size
+   of 0 or 5,000 lists up to 1,000 schedules.
 2. WHEN `UpdateSchedule` or `PatchSchedule` carries a `request_id` longer than 1000
    bytes, THE request SHALL fail `INVALID_ARGUMENT` `"RequestId length exceeds limit."`
    before any other check of the request; `PatchSchedule` first refuses a request
@@ -735,7 +740,23 @@ shaped as `1.32.0` does.
    v1.36.11). Go spaces the rendered fields differently between builds; Tokeira
    separates them with one space. For example, an interval of 1 s and -1 ns fails
    `"Invalid schedule spec: interval is not a valid duration: proto: duration
-   (seconds:1 nanos:-1) has seconds and nanos with different signs"`.
+   (seconds:1 nanos:-1) has seconds and nanos with different signs"`. WHEN the
+   durations are valid but a structured calendar has a range whose start is outside
+   its field, whose end is set and before the start or past the field, or whose step
+   is negative, or a comment over 200 bytes, THE request SHALL fail `INVALID_ARGUMENT`
+   `"Invalid schedule spec: invalid calendar spec: <faults>"`, listing every fault of
+   the first faulty calendar in field order, joined with `", "`; the fields run
+   second 0–59, minute 0–59, hour 0–23, day of month 1–31, month 1–12, year
+   2000–2100 and day of week 0–6, and a calendar parsed from a `calendar` or
+   `cron_string` entry is checked after them for its comment. WHEN no calendar
+   fails, an interval under a second SHALL fail `"Invalid schedule spec: interval is
+   too small"`, a negative phase `"… phase is negative"` and a phase not under its
+   interval `"… phase cannot be greater than Interval"`. Exclusion calendars are not
+   checked (`canonicalizeSpec`, `validateStructuredCalendar`, `validateInterval`,
+   `service/worker/scheduler/spec.go:199-270`; `workflow_handler.go:6935-6938
+   @ v1.32.0`). For example, an hour range from 25 to 26 with a step of -1 fails
+   `"Invalid schedule spec: invalid calendar spec: Hour Start is not in range [0-23],
+   Hour End is before Start or not in range [0-23], Hour has invalid Step"`.
 6. WHEN `CreateSchedule`'s scheduler workflow ID, `temporal-sys-scheduler:` followed by
    the `schedule_id`, is longer than 1000 bytes, THE request SHALL fail
    `INVALID_ARGUMENT` `"WorkflowId exceeds maximum allowed length (<length>/1000)"`,
@@ -762,8 +783,9 @@ shaped as `1.32.0` does.
    workflow type is reported.
 8. THE schedule requests SHALL make their checks in `1.32.0`'s order, after the
    namespace resolves. `CreateSchedule`: the scheduler workflow ID, the `request_id`,
-   the spec's durations, then the start action (`workflow_handler.go:3812-3863`).
-   `UpdateSchedule`: the `request_id`, the start action, the spec's durations, the size
+   the spec's durations and ranges, then the start action
+   (`workflow_handler.go:3812-3863`). `UpdateSchedule`: the `request_id`, the start
+   action, the spec's durations and ranges, the size
    of the memo and the action's input together against `limit.blobSize.error`, then the
    memo rejection; an update without a start action fails the size check with
    `INVALID_ARGUMENT` `"Only StartWorkflow action is supported for schedules"`
@@ -868,6 +890,11 @@ state size described as `1.32.0` describes them.
    `*/6`, THE calendar SHALL span the field's whole range (0–59, 0–59, 0–23); an empty
    field means 0 (`service/worker/scheduler/calendar.go:226-228 @ v1.32.0`). For
    example, `{second: "7", minute: "*", hour: "*"}` fires at second 7 of every minute.
+   A structured calendar's field other than the year that lists no range SHALL match
+   no value, so the calendar never fires, and an empty year SHALL match every year
+   (`makeBitMatcher`, `makeYearMatcher`, `calendar.go:82-93, 344-368 @ v1.32.0`). For
+   example, a structured calendar for noon on 1 January with no day of week never
+   fires.
 8. WHEN a schedule has been idle for 7 days since its last event, THE schedule SHALL be
    removed: describe answers `NOT_FOUND` `schedule not found`, list and count leave it
    out, and its ID is free for a new schedule. A schedule is idle unless it is paused,
@@ -1447,29 +1474,46 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    third hits the limit produce two warnings and one exceeded count
    (`service/worker/scheduler/workflow.go:246-250,578-596,611-628,1107-1125,1152-1155,1173-1189`
    and `common/metrics/metric_defs.go:627-629,1550-1557 @ v1.32.0`).
-7. WHEN describe, list, a list or count query on `ScheduleNextActionTime`, or the
-   idle check (Requirement 15.8) asks for a schedule's next times, THE search SHALL
-   run to the spec's end or the last second of 2100, whether or not the spec has
-   exclusions. A calendar that fires less than once a year SHALL show its times, and
-   a spec with no time before then SHALL have no next time, so the schedule is idle
-   and is removed 7 days after its last event
+7. WHEN describe (ten times), a list entry (five), a list or count query on
+   `ScheduleNextActionTime` (one), or the idle check (one, Requirement 15.8) asks for
+   a schedule's next times, THE search SHALL run, whether or not the spec has
+   exclusions, until it has them or reaches the spec's end or the end of 2100. A
+   calendar time SHALL lie in 2100 or before both in the calendar's zone and in UTC,
+   and any next time's UTC year SHALL be 2100 or before; both bounds SHALL be tested
+   on the nominal time, before jitter, so jitter may carry the last time into 2101.
+   A schedule with limited actions SHALL show no more times than it has actions left.
+   A calendar that fires less than once a year SHALL show its times, and a spec with
+   no time before the end SHALL have no next time, so the schedule is idle and is
+   removed 7 days after its last event
    (`maxCalendarYear`, `service/worker/scheduler/calendar.go:30-35, 115-161`;
-   `spec.go:295-303`; `workflow.go:1107-1150, 1679-1705 @ v1.32.0`; the same at
-   `calendar.go:30-35, 159 @ v1.31.0`). For example, a calendar for noon UTC on
-   29 February when it is a Monday describes 2044-02-29 and 2072-02-29, and a
-   calendar for 30 February created at 09:00 on 17 December 2026 is removed at
-   09:00 on 24 December.
-8. WHEN a search for a schedule's next times that hits no hard limit finds none
-   after an instant, THE scheduler SHALL remember that answer for the schedule's
-   conflict token and SHALL NOT search again for that token at any later instant,
-   so a spec that can never fire costs one search per change to the schedule, not
-   one per describe, list or tick. THE search SHALL leave out any calendar with a
-   field that matches no value in its range, and SHALL take at most one step for
-   each local month that a calendar's year or month rules out, one for each local
-   day that its day of month or day of week rules out, and one for each hour and
-   each minute of a matching day before the time it matches. For example, a search
-   for 30 February from 2026 to 2100 steps over each month but February whole and
-   each day of February once.
+   `spec.go:295-303, 328, 333-338`; `workflow.go:1107-1150, 1127-1129, 1679-1705
+   @ v1.32.0`; the same at `calendar.go:30-35, 159 @ v1.31.0`). For example, a
+   calendar for noon UTC on 29 February when it is a Monday describes 2044-02-29 and
+   2072-02-29; a daily 03:00 in Asia/Tokyo last fires at 2100-12-30 18:00 UTC, local
+   31 December; and a calendar for 30 February created at 09:00 on 17 December 2026
+   is removed at 09:00 on 24 December.
+8. WHEN a search for a schedule's next times returns, THE scheduler SHALL hold its
+   times with the schedule's conflict token and the instant searched from, and a
+   later read at that token, from that instant up to but not including the first
+   time found, SHALL take the held times without searching when they number at least
+   the count asked for or are all there are; a search that hits the hard limit
+   before it finds any time SHALL NOT be held. So a spec that can never fire costs
+   one search per change to the schedule, and a rare calendar one per time it fires,
+   not one per describe, list or tick. THE conflict token SHALL move on an update, a
+   pause, an unpause, a pause after a failed or timed-out run and the use of a
+   remaining action, and on nothing else the scheduler records
+   (`service/worker/scheduler/workflow.go:511, 516, 765-769, 925-938, 1028
+   @ v1.32.0`), so an update with the token a describe returned succeeds while the
+   schedule's workflows start and run. THE search SHALL leave out any calendar with
+   a field that matches no value in its range, with days of the month in none of its
+   months, or with no year from the search's start to 2100. It SHALL take at most one
+   step for each local month a calendar rules out or finds no day in, one to reach a
+   matching day, one each for the hour, minute and second it matches there, and one
+   for each change of UTC offset, so each step reads every live calendar and a
+   search over C calendars costs O(C × steps). For example, a calendar for
+   30 February is never walked, and a calendar for 29 February on a Monday is
+   searched once between 2026 and 2044-02-29 12:00, however often it is described,
+   listed or checked for idleness.
 
 ### Requirement 28: Timeouts when a workflow continues as new
 

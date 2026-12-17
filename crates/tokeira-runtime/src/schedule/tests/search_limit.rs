@@ -15,14 +15,22 @@ fn seconds(start: i32, end: i32) -> StructuredCalendarSpec {
             end,
             step: 1,
         }],
-        minute: vec![],
-        hour: vec![],
-        day_of_month: vec![],
-        month: vec![],
+        minute: every(0, 59),
+        hour: every(0, 23),
+        day_of_month: every(1, 31),
+        month: every(1, 12),
         year: vec![],
-        day_of_week: vec![],
+        day_of_week: every(0, 6),
         comment: String::new(),
     }
+}
+
+fn every(start: i32, end: i32) -> Vec<Range> {
+    vec![Range {
+        start,
+        end,
+        step: 1,
+    }]
 }
 
 fn every_second() -> ScheduleEntry {

@@ -2171,9 +2171,31 @@ impl BasicKernel {
         let state = expect_open(loaded)?;
         let inline_identity = req.identity.clone();
         let inline_worker_version = req.worker_version.clone();
-        let (pending, started_event_id) =
-            validate_workflow_task_completion(&state, &req.token, req.force_new_workflow_task)?;
-        let pending = pending.clone();
+        let pending = state
+            .pending_workflow_task
+            .clone()
+            .ok_or(Reject::NoPendingWorkflowTask)?;
+        let started_event_id = pending
+            .started_event_id
+            .ok_or(Reject::WorkflowTaskNotStarted {
+                logical_seq: pending.logical_seq.0,
+            })?;
+
+        if pending.logical_seq != req.token.logical_seq {
+            return Err(Reject::WorkflowTaskSeqMismatch {
+                expected: pending.logical_seq.0,
+                got: req.token.logical_seq.0,
+            });
+        }
+        if pending.attempt != req.token.attempt || started_event_id != req.token.started_event_id {
+            return Err(Reject::WorkflowTaskTokenMismatch);
+        }
+
+        // Refuse after token validation, without mutating paused state
+        // (respondworkflowtaskcompleted/api.go:209-214 @ v1.31.0).
+        if state.status == ExecutionStatus::Paused && req.force_new_workflow_task {
+            return Err(Reject::ForcedWorkflowTaskWhilePaused);
+        }
         let completion_deployment_version = req.deployment_version.clone();
         // Apply affinity only after materialization or timeout has used the old
         // queue. Even a discarded speculative completion can otherwise send
@@ -5741,41 +5763,6 @@ fn initial_worker_deployment_name(
         .map(|v| v.deployment_name.clone())
 }
 
-/// Match a completion against an open run before looking up any command
-/// targets. The transition checks again because the task can time out or
-/// finish between that read and the fenced commit
-/// (service/history/api/respondworkflowtaskcompleted/api.go:202-219 @ v1.32.0).
-pub fn validate_workflow_task_completion<'a>(
-    state: &'a WorkflowState,
-    token: &tokeira_types::WorkflowTaskToken,
-    force_new_workflow_task: bool,
-) -> Result<(&'a PendingWorkflowTask, i64), Reject> {
-    let pending = state
-        .pending_workflow_task
-        .as_ref()
-        .ok_or(Reject::NoPendingWorkflowTask)?;
-    let started_event_id = pending
-        .started_event_id
-        .ok_or(Reject::WorkflowTaskNotStarted {
-            logical_seq: pending.logical_seq.0,
-        })?;
-
-    if pending.logical_seq != token.logical_seq {
-        return Err(Reject::WorkflowTaskSeqMismatch {
-            expected: pending.logical_seq.0,
-            got: token.logical_seq.0,
-        });
-    }
-    if pending.attempt != token.attempt || started_event_id != token.started_event_id {
-        return Err(Reject::WorkflowTaskTokenMismatch);
-    }
-
-    if state.status == ExecutionStatus::Paused && force_new_workflow_task {
-        return Err(Reject::ForcedWorkflowTaskWhilePaused);
-    }
-    Ok((pending, started_event_id))
-}
-
 fn expect_open(loaded: LoadedRun) -> Result<WorkflowState, Reject> {
     let state = match loaded {
         LoadedRun::Absent => return Err(Reject::MissingRun),
@@ -6175,49 +6162,26 @@ fn reject_if_search_attributes_too_large(
     Ok(())
 }
 
-// Only values supplied by this command are subject to admission. Checking
-// the merged map would reject a valid update to a run with older data.
-// The count precedes decoded values (common/searchattribute/validator.go:79-91,155-170
-// @ v1.32.0). The caller supplies the context after name inheritance.
-fn validate_command_search_attributes<'a>(
-    values: impl IntoIterator<Item = (&'a String, &'a SearchAttrValue)>,
+/// The key count is the first search attribute check v1.32.0's validator
+/// makes (common/searchattribute/validator.go:79-91 @ v1.32.0). Its name and
+/// type checks need the namespace registry, so the edge makes them. The
+/// caller supplies the context after name inheritance.
+fn reject_search_attribute_count(
     sizes: Option<&SearchAttributeSizes>,
     limits: &WorkflowTaskCompletionLimits,
     wrap: impl FnOnce(String) -> String,
 ) -> Result<(), Reject> {
     let limit = limits.search_attributes_keys_limit;
-    let fault = if let Some(sizes) = sizes
-        && sizes.keys > limit
-    {
-        Some(format!(
-            "number of search attributes {} exceeds limit {limit}",
-            sizes.keys
-        ))
-    } else {
-        values.into_iter().find_map(|(name, value)| {
-            let kind = match value {
-                SearchAttrValue::Keyword(text) if text.contains('\0') => "Keyword",
-                SearchAttrValue::Text(text) if text.contains('\0') => "Text",
-                SearchAttrValue::KeywordList(items)
-                    if items.iter().any(|item| item.contains('\0')) =>
-                {
-                    "KeywordList"
-                }
-                _ => return None,
-            };
-            Some(format!(
-                "invalid value for search attribute {name} of type {kind}: \
-                 value must not contain the NUL character (U+0000)."
-            ))
-        })
-    };
-    if let Some(message) = fault {
-        return Err(Reject::InvalidCommandAttributes {
+    match sizes {
+        Some(sizes) if sizes.keys > limit => Err(Reject::InvalidCommandAttributes {
             cause: WorkflowTaskFailedCause::BadSearchAttributes,
-            message: Some(wrap(message)),
-        });
+            message: Some(wrap(format!(
+                "number of search attributes {} exceeds limit {limit}",
+                sizes.keys
+            ))),
+        }),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// ContinueAsNew's and StartChild's input, memo and search attribute sizes, in
@@ -6489,6 +6453,16 @@ fn apply_workflow_command(
                 WorkflowTaskFailedCause::PendingActivitiesLimitExceeded,
                 "activities",
             )?;
+            // The pending limit is the last check v1.32.0 makes before the
+            // scheduled event (workflow_task_completed_handler.go:513-522 @ v1.32.0).
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+                [
+                    ("TaskQueue", task_queue.0.as_str()),
+                    ("ActivityId", activity_id.as_str()),
+                    ("ActivityType", activity_type.as_str()),
+                ],
+            )?;
 
             let schedule_event_id = builder.emit(HistoryEventKind::ActivityTaskScheduled {
                 use_workflow_build_id,
@@ -6609,17 +6583,6 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
-            // Upsert returns the validator message without a wrapper
-            // (service/history/api/command_attr_validator.go:355-366 @ v1.32.0).
-            validate_command_search_attributes(
-                patch.0.iter().filter_map(|(name, change)| match change {
-                    FieldChange::Set(value) => Some((name, value)),
-                    FieldChange::Clear | FieldChange::Unchanged => None,
-                }),
-                None,
-                limits,
-                std::convert::identity,
-            )?;
             // The key count was checked by the edge, before its registered-key
             // check; here the upserted fields, then the merged map
             // (workflow_task_completed_handler.go:1241-1264 @ v1.31.0).
@@ -6642,6 +6605,17 @@ fn apply_workflow_command(
                     WorkflowTaskFailedCause::BadSearchAttributes,
                 )?;
             }
+            // The size checks are the last v1.32.0 makes before the upsert
+            // event. Upsert gives the validator's message without a wrapper
+            // (service/history/api/command_attr_validator.go:355-366 and
+            // workflow_task_completed_handler.go:1354-1376 @ v1.32.0).
+            reject_nul_search_values(
+                patch.0.iter().filter_map(|(name, change)| match change {
+                    FieldChange::Set(value) => Some((name, value)),
+                    FieldChange::Clear | FieldChange::Unchanged => None,
+                }),
+                std::convert::identity,
+            )?;
             builder.emit(HistoryEventKind::UpsertWorkflowSearchAttributes {
                 workflow_task_completed_event_id,
                 patch: patch.clone(),
@@ -6679,8 +6653,8 @@ fn apply_workflow_command(
                     message.pop();
                 }
                 message.push_str(&format!(
-                    ". WorkflowType={workflow_type} TaskQueue=name:\"{task_queue}\" \
-                     kind:TASK_QUEUE_KIND_NORMAL"
+                    ". WorkflowType={workflow_type} TaskQueue={}",
+                    task_queue_message_text(task_queue)
                 ));
             }
             Err(Reject::InvalidCommandAttributes {
@@ -6692,6 +6666,12 @@ fn apply_workflow_command(
             cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
             message: Some("nested continue-as-new timing envelope".to_owned()),
         }),
+        // Nothing is committed: the edge maps this to the registry's answer,
+        // as history returns the lookup error before persisting anything
+        // (service/history/api/respondworkflowtaskcompleted/api.go:442-451 @ v1.32.0).
+        WorkflowCommand::UnresolvedTargetNamespace { refusal } => {
+            Err(Reject::TargetNamespaceRefused(refusal))
+        }
         WorkflowCommand::InvalidNexusOperation { refusal } => {
             let message = match refusal {
                 crate::NexusCommandRefusal::Disabled(message) => {
@@ -6943,31 +6923,31 @@ fn apply_workflow_command(
                     cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
                     message: Some(format!(
                         "error validating ContinueAsNewWorkflowExecutionCommand TaskQueue: {}. \
-                         WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
+                         WorkflowType={} TaskQueue={}",
                         internal_per_ns_task_queue_refusal(
                             &task_queue.0,
                             &builder.state.task_queue.0
                         ),
                         workflow_type.0,
-                        task_queue.0
+                        task_queue_message_text(&task_queue.0)
                     )),
                 });
             }
             // The wrapper names the normalized queue and inherited type
             // (service/history/api/command_attr_validator.go:402-452 @ v1.32.0).
-            validate_command_search_attributes(
-                &search_attributes.0,
+            let search_context = |message: String| {
+                format!(
+                    "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: \
+                     {}. WorkflowType={} TaskQueue={}",
+                    message.trim_end_matches('.'),
+                    workflow_type.0,
+                    task_queue_message_text(&task_queue.0)
+                )
+            };
+            reject_search_attribute_count(
                 sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
                 limits,
-                |message| {
-                    format!(
-                        "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: \
-                         {}. WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
-                        message.trim_end_matches('.'),
-                        workflow_type.0,
-                        task_queue.0
-                    )
-                },
+                search_context,
             )?;
             // Validation follows queue defaulting and precedes payload limits,
             // even when an override would suppress the requested inheritance
@@ -6988,6 +6968,16 @@ fn apply_workflow_command(
                 WorkflowTaskFailedCause::BadContinueAsNewAttributes,
                 "ContinueAsNewWorkflowExecutionCommandAttributes. Input exceeds size limit.",
                 "ContinueAsNewWorkflowExecutionCommandAttributes. Memo exceeds size limit.",
+            )?;
+            // The size checks are the last v1.32.0 makes before the
+            // continued-as-new event (workflow_task_completed_handler.go:1091-1114 @ v1.32.0).
+            reject_nul_search_values(&search_attributes.0, search_context)?;
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                [
+                    ("WorkflowType", workflow_type.0.as_str()),
+                    ("TaskQueue", task_queue.0.as_str()),
+                ],
             )?;
             // The close event records the requested delay verbatim. The runtime
             // applies continue_as_new_successor_backoff when it constructs the successor,
@@ -7205,20 +7195,20 @@ fn apply_workflow_command(
         } => {
             // A child's search attributes precede queue normalization
             // (service/history/api/command_attr_validator.go:529-546 @ v1.32.0).
-            validate_command_search_attributes(
-                &search_attributes.0,
+            let search_context = |message: String| {
+                format!(
+                    "invalid SearchAttributes on StartChildWorkflowCommand: {}. \
+                     WorkflowId={} WorkflowType={} Namespace={}",
+                    message.trim_end_matches('.'),
+                    child_workflow_id.0,
+                    workflow_type.0,
+                    namespace.as_deref().unwrap_or_default()
+                )
+            };
+            reject_search_attribute_count(
                 sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
                 limits,
-                |message| {
-                    format!(
-                        "invalid SearchAttributes on StartChildWorkflowCommand: {}. \
-                         WorkflowId={} WorkflowType={} Namespace={}",
-                        message.trim_end_matches('.'),
-                        child_workflow_id.0,
-                        workflow_type.0,
-                        namespace.as_deref().unwrap_or_default()
-                    )
-                },
+                search_context,
             )?;
             // Both failures belong to the task. A priority fault precedes
             // even an unrepresentable queue (service/history/api/
@@ -7256,8 +7246,7 @@ fn apply_workflow_command(
                     cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
                     message: Some(format!(
                         "invalid TaskQueue on StartChildWorkflowExecutionCommand: {}. \
-                         WorkflowId={} WorkflowType={} Namespace={} TaskQueue=name:\"{}\" \
-                         kind:TASK_QUEUE_KIND_NORMAL",
+                         WorkflowId={} WorkflowType={} Namespace={} TaskQueue={}",
                         internal_per_ns_task_queue_refusal(
                             &task_queue.0,
                             &builder.state.task_queue.0
@@ -7265,7 +7254,7 @@ fn apply_workflow_command(
                         child_workflow_id.0,
                         workflow_type.0,
                         namespace.as_deref().unwrap_or_default(),
-                        task_queue.0
+                        task_queue_message_text(&task_queue.0)
                     )),
                 });
             }
@@ -7291,14 +7280,6 @@ fn apply_workflow_command(
                     message: Some("StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue.".into()),
                 });
             }
-            // The child's queue first reaches DSQL through derived dispatch.
-            // History must not accept a child that can never be dispatched.
-            if task_queue.0.contains('\0') {
-                return Err(Reject::InvalidCommandAttributes {
-                    cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
-                    message: Some("TaskQueue must not contain the NUL character (U+0000).".into()),
-                });
-            }
             if builder.state.children.contains_key(&child_workflow_id) {
                 return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
             }
@@ -7315,6 +7296,32 @@ fn apply_workflow_command(
                 WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
                 "child workflow executions",
             )?;
+            // The child limit is the last check v1.32.0 makes before the
+            // initiated event (workflow_task_completed_handler.go:1243-1246 @ v1.32.0).
+            reject_nul_search_values(&search_attributes.0, search_context)?;
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                [
+                    ("WorkflowId", child_workflow_id.0.as_str()),
+                    ("WorkflowType", workflow_type.0.as_str()),
+                    ("TaskQueue", task_queue.0.as_str()),
+                ],
+            )?;
+            // The override's shape was checked where v1.32.0 checks it. Its
+            // stored version is text like the rest, so it follows the limits
+            // too (common/worker_versioning/worker_versioning.go:751-803,827-839 @ v1.32.0).
+            if let Some(version) = versioning_override
+                .as_ref()
+                .and_then(VersioningOverride::membership_version)
+            {
+                reject_nul_text(
+                    WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                    [
+                        ("DeploymentName", version.deployment_name.as_str()),
+                        ("BuildId", version.build_id.as_str()),
+                    ],
+                )?;
+            }
             // Inherit parent's namespace when the child's is nil (empty
             // string from the SDK means "same namespace as parent").
             let namespace_id = if namespace_id.0.is_nil() {
@@ -8376,6 +8383,87 @@ fn internal_per_ns_task_queue_refusal(target: &str, parent: &str) -> String {
         "cannot use internal per-namespace task queue:{target} (in parent component task queue: \
          {parent})"
     )
+}
+
+/// History stores and dispatches these names as text that cannot hold NUL.
+/// v1.32.0 accepts NUL there, so this Tokeira check follows every check it
+/// makes on the command and fails the task like them.
+fn reject_nul_text<const N: usize>(
+    cause: WorkflowTaskFailedCause,
+    fields: [(&str, &str); N],
+) -> Result<(), Reject> {
+    match fields.into_iter().find(|(_, value)| value.contains('\0')) {
+        Some((field, _)) => Err(Reject::InvalidCommandAttributes {
+            cause,
+            message: Some(format!(
+                "{field} must not contain the NUL character (U+0000)."
+            )),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Visibility stores Keyword, Text and KeywordList values as text that cannot
+/// hold NUL. v1.32.0's validator checks only that they are UTF-8
+/// (common/searchattribute/validator.go:154-169,
+/// common/searchattribute/sadefs/encode_value.go:61-89 @ v1.32.0), so like
+/// [`reject_nul_text`] this Tokeira check follows every check v1.32.0 makes on
+/// the command. It keeps the cause and the command context v1.32.0 gives a
+/// search attribute it refuses. Only values the command supplies are checked:
+/// checking the merged map would refuse a valid update to a run with older
+/// data.
+fn reject_nul_search_values<'a>(
+    values: impl IntoIterator<Item = (&'a String, &'a SearchAttrValue)>,
+    wrap: impl FnOnce(String) -> String,
+) -> Result<(), Reject> {
+    let fault = values.into_iter().find_map(|(name, value)| {
+        let kind = match value {
+            SearchAttrValue::Keyword(text) if text.contains('\0') => "Keyword",
+            SearchAttrValue::Text(text) if text.contains('\0') => "Text",
+            SearchAttrValue::KeywordList(items) if items.iter().any(|item| item.contains('\0')) => {
+                "KeywordList"
+            }
+            _ => return None,
+        };
+        Some(format!(
+            "invalid value for search attribute {name} of type {kind}: \
+             value must not contain the NUL character (U+0000)."
+        ))
+    });
+    match fault {
+        Some(message) => Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadSearchAttributes,
+            message: Some(wrap(message)),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// A normal task queue as v1.32.0 prints the `TaskQueue` message with `%s`:
+/// protobuf text, which escapes the queue name, so NUL appears as `\x00`
+/// (service/history/api/command_attr_validator.go:405-456,543-546 @ v1.32.0;
+/// `appendString` in google.golang.org/protobuf internal/encoding/text).
+fn task_queue_message_text(name: &str) -> String {
+    let mut text = String::with_capacity(name.len() + 40);
+    text.push_str("name:\"");
+    for c in name.chars() {
+        match c {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\n' => text.push_str("\\n"),
+            '\r' => text.push_str("\\r"),
+            '\t' => text.push_str("\\t"),
+            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
+                text.push_str(&format!("\\x{:02x}", u32::from(c)));
+            }
+            c if ('\u{80}'..='\u{9f}').contains(&c) => {
+                text.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            c => text.push(c),
+        }
+    }
+    text.push_str("\" kind:TASK_QUEUE_KIND_NORMAL");
+    text
 }
 
 /// Fail an activity schedule whose `task_queue` is reserved for a per-namespace
@@ -10727,6 +10815,11 @@ pub enum Reject {
     /// A disabled operation refuses the RPC without failing the task.
     #[error("{0}")]
     NexusOperationDisabled(String),
+
+    /// A command's target namespace could not be bound. The call fails
+    /// without failing the task.
+    #[error("{0}")]
+    TargetNamespaceRefused(crate::TargetNamespaceRefusal),
 
     /// A worker acknowledged cancellation without a durable cancellation request.
     #[error("unable to mark activity as canceled without activity being request canceled first")]

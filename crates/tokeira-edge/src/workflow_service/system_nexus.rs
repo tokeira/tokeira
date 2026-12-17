@@ -232,9 +232,11 @@ impl WorkflowService {
                     }
                     translate::priority_to_edge(request.priority.as_ref())
                         .map_err(|e| EdgeError::BadRequest(e.to_string()))?;
-                    // The override can reach dispatch text, but its storage
-                    // check must follow the command's search and priority
-                    // checks (chasm/lib/workflow/validator.go:210-220 @ v1.32.0).
+                    // v1.32.0 checks search attributes, priority and links
+                    // here, never the override
+                    // (chasm/lib/workflow/validator.go:210-219 @ v1.32.0).
+                    // Refusing override text that dispatch cannot store is
+                    // Tokeira's storage check, so it follows them.
                     translate::versioning_override_to_edge(request.versioning_override)
                         .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
                     Ok(())

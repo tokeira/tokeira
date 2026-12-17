@@ -1361,10 +1361,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 Action::RespondWorkflowTaskCompleted,
             )
             .await?;
-        let versioned_options =
-            translate::completion_deployment_options(req).map_err(proto_conversion_status)?;
-        // Owner-local queries and updates must see the original wire request.
-        if let Some(mut client) = self.workflow_reply_client(&headers, &reply).await? {
+        // Routing can load the run. Identity and versioning errors must win
+        // first, even on a page (service/frontend/workflow_handler.go:1218-1244
+        // @ v1.32.0). Keep refusals local for the same metrics as other replies.
+        let versioned_options = translate::completion_deployment_options(req);
+        if versioned_options.is_ok()
+            && let Some(mut client) = self.workflow_reply_client(&headers, &reply).await?
+        {
             request.get_mut().task_token = reply.into_task_token();
             return client
                 .respond_workflow_task_completed(Self::forwarded_workflow_reply(request))
@@ -1372,38 +1375,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .map(Self::forwarded_workflow_reply_response)
                 .map_err(Self::forwarded_workflow_reply_error);
         }
-        let mut request = request.into_inner();
-        let bindings = self
-            .inner
-            .resolve_wire_command_targets(&reply, &request)
-            .await?;
-        // A Nexus registry error must not mask the runtime's task, pause,
-        // versioning or pagination refusal. Only complete replies have commands
-        // to process (service/history/api/respondworkflowtaskcompleted/api.go:202-291,833-840 @ v1.32.0).
-        let refusal = if translate::is_completion_page(&request) {
-            None
-        } else {
-            translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
-            self.inner
-                .command_registry_refusal(&reply, &request.commands)
-                .await?
-        };
-        let edge_req = translate::translate_completion(
-            request,
-            self.inner.identities().as_ref(),
-            refusal,
-            versioned_options,
-        )
-        .map_err(proto_conversion_status)?;
+        let request = request.into_inner();
         debug!(
-            num_commands = edge_req.commands.len(),
-            num_query_results = edge_req.query_results.len(),
-            num_messages = edge_req.messages.len(),
+            num_commands = request.commands.len(),
+            num_query_results = request.query_results.len(),
+            num_messages = request.messages.len(),
             "respond_workflow_task_completed"
         );
         let edge_resp = self
             .inner
-            .respond_workflow_task_completed_admitted(&headers, reply, edge_req, bindings)
+            .respond_wire_workflow_task_completed(&headers, reply, request, versioned_options)
             .await?;
         debug!("respond_workflow_task_completed success");
         Ok(Response::new(translate::completed_response_to_proto(

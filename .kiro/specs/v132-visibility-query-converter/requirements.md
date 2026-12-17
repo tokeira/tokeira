@@ -834,11 +834,25 @@ in development and in production, including the error that tells me how to fix i
     For example, an invalid timer ID gives `BAD_START_TIMER_ATTRIBUTES`.
     An invalid search attribute on an upsert, child start or continue-as-new
     gives `BAD_SEARCH_ATTRIBUTES`. A missing child workflow type takes
-    precedence and gives `BAD_START_CHILD_EXECUTION_ATTRIBUTES`. A target
-    namespace that does not exist, including a name containing NUL, gives
-    `NamespaceNotFound` on the RPC and leaves the task and history unchanged.
-    Task, pause and versioning errors precede that lookup. A child start
-    checks search values before priority and priority before its queue.
+    precedence and gives `BAD_START_CHILD_EXECUTION_ATTRIBUTES`. An
+    activity, child, continue-as-new or upsert is checked for NUL, search
+    values included, only after every other check on it, including the
+    pending limit and the size limits. A close command that is not last
+    gives `InvalidArgument` with `invalid command sequence` before any
+    command is checked or any target is looked up, and leaves history
+    unchanged. A target namespace is
+    looked up when the task reaches that command. If an earlier command
+    fails, the task fails with that command's cause. Otherwise a target
+    that does not exist, including a name containing NUL, gives
+    `NamespaceNotFound` on the RPC and leaves the task and history
+    unchanged. For example, an activity with no ID
+    followed by a child in a missing namespace gives
+    `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES`; in the opposite order the call
+    gives `NamespaceNotFound`. A child start checks the search attribute
+    key count before priority and priority before its queue. An activity
+    sent with no task queue gives `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` with
+    `taskQueue is not set` before its other checks. A completion whose run
+    no longer exists gives `NotFound`.
 25. THE server SHALL preserve opaque bytes and replay accepted history
     unchanged. For example, a zero byte in workflow input survives a start
     and a Keyword with U+0000 in a recorded start survives replay.

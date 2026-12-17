@@ -268,7 +268,7 @@ async fn history(endpoint: &TemporalEndpoint, name: &str) -> Result<Vec<HistoryE
     }
 }
 
-fn schedule_activity(index: usize, input: Payloads, retry: bool) -> Command {
+fn schedule_activity(name: &str, index: usize, input: Payloads, retry: bool) -> Command {
     Command {
         command_type: CommandType::ScheduleActivityTask as i32,
         user_metadata: None,
@@ -279,6 +279,7 @@ fn schedule_activity(index: usize, input: Payloads, retry: bool) -> Command {
                 activity_type: Some(ActivityType {
                     name: "work".to_owned(),
                 }),
+                task_queue: task_queue(name),
                 start_to_close_timeout: Some(prost_types::Duration {
                     seconds: 60,
                     nanos: 0,
@@ -417,7 +418,7 @@ async fn the_state_size_limit_force_closes_flushes_and_terminates() -> Result<()
     start(&endpoint, name).await?;
     let first = poll(&endpoint, name).await?;
     let commands = (0..5)
-        .map(|index| schedule_activity(index, payloads(8), false))
+        .map(|index| schedule_activity(name, index, payloads(8), false))
         .collect();
     complete(&endpoint, first.task_token, commands)
         .await
@@ -499,7 +500,7 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
         .await
         .context("buffer a signal")?;
     let commands = (0..2)
-        .map(|index| schedule_activity(index, payloads(6 * MIB / 5), false))
+        .map(|index| schedule_activity(name, index, payloads(6 * MIB / 5), false))
         .collect();
     let status = complete(&endpoint, task.task_token, commands)
         .await
@@ -558,7 +559,7 @@ async fn a_retried_activity_gives_its_failure_cause_the_full_limit() -> Result<(
     complete(
         &endpoint,
         task.task_token,
-        vec![schedule_activity(0, payloads(8), true)],
+        vec![schedule_activity(name, 0, payloads(8), true)],
     )
     .await
     .context("schedule the activity")?;

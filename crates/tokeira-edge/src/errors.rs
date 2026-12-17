@@ -494,6 +494,22 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::Unimplemented(message.clone());
         }
+        // The registry's answer for a command target, returned when the
+        // transition reached that command and committed nothing
+        // (workflow_task_completed_handler.go:985-990,1161-1167,1274-1279 @ v1.32.0).
+        if let Some(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::TargetNamespaceRefused(refusal),
+        )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return match refusal {
+                tokeira_kernel::TargetNamespaceRefusal::NotFound(name) => {
+                    Self::NamespaceNotFound(name.clone())
+                }
+                tokeira_kernel::TargetNamespaceRefusal::Deleted(name) => {
+                    Self::FailedPrecondition(name.clone())
+                }
+            };
+        }
         if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::ForcedWorkflowTaskWhilePaused,
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()

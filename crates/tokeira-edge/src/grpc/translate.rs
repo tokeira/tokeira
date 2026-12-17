@@ -1426,10 +1426,36 @@ fn migrate_reuse_policy(
 /// Validate the oneof before considering deprecated fields. A modern version
 /// only needs to be present here. Membership is checked against the run's
 /// queue (common/worker_versioning/worker_versioning.go:751-840 @ v1.32.0).
-#[allow(deprecated)]
 pub(crate) fn versioning_override_to_edge(
     override_: Option<workflow::VersioningOverride>,
 ) -> Result<Option<VersioningOverride>, ProtoConversionError> {
+    versioning_override_from_wire(override_, true)
+}
+
+/// A child command's override is checked where v1.32.0 checks it, but the
+/// kernel refuses its stored text with the command's other text, after the
+/// pending limit (service/history/api/respondworkflowtaskcompleted/
+/// workflow_task_completed_handler.go:1188-1246 @ v1.32.0).
+fn child_versioning_override_to_edge(
+    override_: Option<workflow::VersioningOverride>,
+) -> Result<Option<VersioningOverride>, ProtoConversionError> {
+    versioning_override_from_wire(override_, false)
+}
+
+// Every stored version is checked for NUL only after its shape, so a
+// structural refusal always wins.
+#[allow(deprecated)]
+fn versioning_override_from_wire(
+    override_: Option<workflow::VersioningOverride>,
+    check_stored_text: bool,
+) -> Result<Option<VersioningOverride>, ProtoConversionError> {
+    let check_stored_version = |deployment: &str, build: &str| {
+        if check_stored_text {
+            check_version(deployment, build).map_err(ProtoConversionError::InvalidArgument)
+        } else {
+            Ok(())
+        }
+    };
     let Some(override_) = override_ else {
         return Ok(None);
     };
@@ -1447,8 +1473,7 @@ pub(crate) fn versioning_override_to_edge(
             // Only a structurally valid pin can supply a stored version. An
             // unrecognised nonzero behavior is stored too, so it is checked
             // the same way (common/worker_versioning/worker_versioning.go:751-803 @ v1.32.0).
-            check_version(&version.deployment_name, &version.build_id)
-                .map_err(ProtoConversionError::InvalidArgument)?;
+            check_stored_version(&version.deployment_name, &version.build_id)?;
             if pinned.behavior != PinnedOverrideBehavior::Pinned as i32 {
                 return Ok(Some(VersioningOverride::PinnedUnrecognised {
                     version: WorkerDeploymentVersionRef {
@@ -1473,8 +1498,7 @@ pub(crate) fn versioning_override_to_edge(
             // The target is the only text a one-time move stores. The
             // deprecated fields beside it are never read, so they are not
             // checked (common/worker_versioning/worker_versioning.go:772-777,827-828 @ v1.32.0).
-            check_version(&target.deployment_name, &target.build_id)
-                .map_err(ProtoConversionError::InvalidArgument)?;
+            check_stored_version(&target.deployment_name, &target.build_id)?;
             return Ok(Some(VersioningOverride::OneTime {
                 target: WorkerDeploymentVersionRef {
                     deployment_name: target.deployment_name,
@@ -1499,8 +1523,7 @@ pub(crate) fn versioning_override_to_edge(
                 if deployment.build_id.is_empty() {
                     return Err(invalid_argument("deployment build ID cannot be empty"));
                 }
-                check_version(&deployment.series_name, &deployment.build_id)
-                    .map_err(ProtoConversionError::InvalidArgument)?;
+                check_stored_version(&deployment.series_name, &deployment.build_id)?;
                 Ok(Some(VersioningOverride::PinnedDeployment {
                     deployment_series: deployment.series_name,
                     build_id: deployment.build_id,
@@ -1516,8 +1539,10 @@ pub(crate) fn versioning_override_to_edge(
                             go_quote(&override_.pinned_version)
                         ))
                     })?;
-                check_text("DeploymentVersion", &override_.pinned_version)
-                    .map_err(ProtoConversionError::InvalidArgument)?;
+                if check_stored_text {
+                    check_text("DeploymentVersion", &override_.pinned_version)
+                        .map_err(ProtoConversionError::InvalidArgument)?;
+                }
                 Ok(Some(VersioningOverride::Pinned {
                     deployment_series,
                     build_id,
@@ -4001,14 +4026,95 @@ pub(crate) fn is_completion_page(
     req.intermediate_page || req.page_number > 0
 }
 
-/// Match refusals by wire index before inserting unreferenced protocol
-/// messages, which can change a command's position in history.
+/// Completion fields the frontend checks before history reads the task or
+/// any command (service/frontend/workflow_handler.go:1218-1232 @ v1.32.0).
+#[derive(Debug)]
+pub(crate) struct CompletionRequestFields {
+    completion_deployment: tokeira_runtime::CompletionDeployment,
+    deployment_version: Option<WorkerDeploymentVersionRef>,
+    worker_deployment_name: Option<String>,
+    sticky: Option<tokeira_kernel::StickySpec>,
+}
+
+/// Use the options validated by [`completion_deployment_options`]. A sticky
+/// attribute error takes precedence over Tokeira's storage checks on the
+/// checksum, legacy build IDs and sticky worker identity.
 #[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
-pub(crate) fn translate_completion(
-    mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
-    identities: &dyn tokeira_types::IdentitySource,
-    refusal: Option<(usize, tokeira_kernel::NexusCommandRefusal)>,
+pub(crate) fn completion_request_fields(
+    req: &workflowservice::RespondWorkflowTaskCompletedRequest,
     versioned_options: Option<WorkerDeploymentVersionRef>,
+) -> Result<CompletionRequestFields, ProtoConversionError> {
+    let completion_deployment = if versioned_options.is_some() {
+        tokeira_runtime::CompletionDeployment::VersionedOptions
+    } else if req.deployment.is_some() {
+        tokeira_runtime::CompletionDeployment::Legacy
+    } else if enums::VersioningBehavior::try_from(req.versioning_behavior).is_err() {
+        // The check tests for any nonzero number after matching the task.
+        // Do not reject an unknown number ahead of a stale token
+        // (service/history/api/respondworkflowtaskcompleted/api.go:202-229 @ v1.32.0).
+        tokeira_runtime::CompletionDeployment::UnknownBehaviorWithoutDeployment
+    } else {
+        tokeira_runtime::CompletionDeployment::None
+    };
+    // The name can identify an unversioned worker. Its version, if any,
+    // still comes from the legacy pair outside VERSIONED mode
+    // (service/history/workflow/workflow_task_state_machine.go:812-839 and
+    // common/worker_versioning/worker_versioning.go:234-259 @ v1.32.0).
+    let worker_deployment_name = req
+        .deployment_options
+        .as_ref()
+        .and_then(|options| non_empty(options.deployment_name.clone()))
+        .or_else(|| worker_deployment_name_from_deprecated_deployment(req.deployment.as_ref()));
+    let deployment_version = versioned_options
+        .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
+    let sticky = sticky_spec_from_attributes(
+        completion_deployment == tokeira_runtime::CompletionDeployment::Legacy,
+        req.sticky_attributes.as_ref(),
+    )?;
+    check_text("BinaryChecksum", &req.binary_checksum)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    if let Some(stamp) = &req.worker_version_stamp {
+        check_text("BuildId", &stamp.build_id).map_err(ProtoConversionError::InvalidArgument)?;
+    }
+    if let Some(deployment) = &req.deployment {
+        check_version(&deployment.series_name, &deployment.build_id)
+            .map_err(ProtoConversionError::InvalidArgument)?;
+    }
+    if sticky.is_some() {
+        // Sticky dispatch binds the worker's identity as text. The identity
+        // in a task response alone is part of the encoded event.
+        check_text("Identity", &req.identity).map_err(ProtoConversionError::InvalidArgument)?;
+    }
+    Ok(CompletionRequestFields {
+        completion_deployment,
+        deployment_version,
+        worker_deployment_name,
+        sticky,
+    })
+}
+
+/// Check the request, then translate its commands.
+pub(crate) fn translate_completion(
+    req: workflowservice::RespondWorkflowTaskCompletedRequest,
+    identities: &dyn tokeira_types::IdentitySource,
+    refusal: Option<(usize, WorkflowCommand)>,
+    versioned_options: Option<WorkerDeploymentVersionRef>,
+) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
+    let fields = completion_request_fields(&req, versioned_options)?;
+    translate_checked_completion(req, fields, identities, refusal)
+}
+
+/// A refusal replaces the command at its wire index, and no later command is
+/// translated: history stops at the first command that fails
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185 @ v1.32.0).
+/// Match it before inserting unreferenced protocol messages, which can change
+/// a command's position in history.
+#[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
+pub(crate) fn translate_checked_completion(
+    mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
+    fields: CompletionRequestFields,
+    identities: &dyn tokeira_types::IdentitySource,
+    mut refusal: Option<(usize, WorkflowCommand)>,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
     let wire_completion_empty = req.commands.is_empty() && req.messages.is_empty();
     // Decoding a page could reject a partial protocol message or allocate
@@ -4037,6 +4143,7 @@ pub(crate) fn translate_completion(
     // Leftover messages can shift a close command. Keep measurements and
     // annotations beside their command until its final index is known.
     let mut commands = Vec::new();
+    let mut stopped = false;
     for (index, mut cmd) in req.commands.into_iter().enumerate() {
         // The original header belongs to the scheduled event. A start can
         // derive a different Operation-Timeout on each attempt, while cancel
@@ -4072,16 +4179,9 @@ pub(crate) fn translate_completion(
             })
         };
         let sizes = command_payload_sizes(&cmd);
-        if let Some((failed, reason)) = &refusal
-            && *failed == index
-        {
-            commands.push((
-                WorkflowCommand::InvalidNexusOperation {
-                    refusal: reason.clone(),
-                },
-                sizes,
-                annotations,
-            ));
+        if let Some((_, sentinel)) = refusal.take_if(|(failed, _)| *failed == index) {
+            commands.push((sentinel, sizes, annotations));
+            stopped = true;
             break;
         }
         match proto_command_to_workflow_command_with_identities(cmd, &request_namespace, identities)
@@ -4140,8 +4240,12 @@ pub(crate) fn translate_completion(
     // (TestLastWorkflowTask_HasUpdateMessage: 5 UpdateAccepted,
     // 6 WorkflowExecutionCompleted), so the leftovers splice in ahead of the
     // first close command instead of strictly last.
+    //
+    // A refused command stops history before the leftover messages, so they
+    // are not decoded: a malformed one cannot replace the refusal
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-207 @ v1.32.0).
     let mut leftover_commands = Vec::new();
-    for id in &message_order {
+    for id in message_order.iter().filter(|_| !stopped) {
         if let Some(msg) = messages_by_id.remove(id) {
             let sizes = protocol_message_sizes(msg.body.as_ref());
             let body = msg
@@ -4185,47 +4289,12 @@ pub(crate) fn translate_completion(
         })
         .unzip();
     let remaining_messages: Vec<ProtocolMessageDto> = Vec::new();
-    check_text("BinaryChecksum", &req.binary_checksum)
-        .map_err(ProtoConversionError::InvalidArgument)?;
-    if let Some(stamp) = &req.worker_version_stamp {
-        check_text("BuildId", &stamp.build_id).map_err(ProtoConversionError::InvalidArgument)?;
-    }
-    if let Some(deployment) = &req.deployment {
-        check_version(&deployment.series_name, &deployment.build_id)
-            .map_err(ProtoConversionError::InvalidArgument)?;
-    }
-    let completion_deployment = if versioned_options.is_some() {
-        tokeira_runtime::CompletionDeployment::VersionedOptions
-    } else if req.deployment.is_some() {
-        tokeira_runtime::CompletionDeployment::Legacy
-    } else if enums::VersioningBehavior::try_from(req.versioning_behavior).is_err() {
-        // The check tests for any nonzero number after matching the task.
-        // Do not reject an unknown number ahead of a stale token
-        // (service/history/api/respondworkflowtaskcompleted/api.go:202-229 @ v1.32.0).
-        tokeira_runtime::CompletionDeployment::UnknownBehaviorWithoutDeployment
-    } else {
-        tokeira_runtime::CompletionDeployment::None
-    };
-    // The name can identify an unversioned worker. Its version, if any,
-    // still comes from the legacy pair outside VERSIONED mode
-    // (service/history/workflow/workflow_task_state_machine.go:812-839 and
-    // common/worker_versioning/worker_versioning.go:234-259 @ v1.32.0).
-    let worker_deployment_name = req
-        .deployment_options
-        .as_ref()
-        .and_then(|options| non_empty(options.deployment_name.clone()))
-        .or_else(|| worker_deployment_name_from_deprecated_deployment(req.deployment.as_ref()));
-    let deployment_version = versioned_options
-        .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
-    let sticky = sticky_spec_from_attributes(
-        completion_deployment == tokeira_runtime::CompletionDeployment::Legacy,
-        req.sticky_attributes.as_ref(),
-    )?;
-    if sticky.is_some() {
-        // Sticky dispatch binds the worker's identity as text. The identity
-        // in a task response alone is part of the encoded event.
-        check_text("Identity", &req.identity).map_err(ProtoConversionError::InvalidArgument)?;
-    }
+    let CompletionRequestFields {
+        completion_deployment,
+        deployment_version,
+        worker_deployment_name,
+        sticky,
+    } = fields;
 
     Ok(RespondWorkflowTaskCompletedRequest {
         namespace: request_namespace,
@@ -6912,15 +6981,15 @@ fn invalid_command_attributes(
                 .or_else(|| check_text("TimerId", &a.timer_id).err()),
         ),
         Attributes::ScheduleActivityTaskCommandAttributes(a) => {
-            task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
-            let activity_type = a.activity_type.as_ref().map_or("", |t| t.name.as_str());
+            let queue_error = activity_task_queue_error(a.task_queue.as_ref());
+            // Only a well-formed queue reaches the kernel's reserved-name
+            // check, which precedes the other attribute checks.
+            if queue_error.is_none() {
+                task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
+            }
             (
                 WorkflowTaskFailedCause::BadScheduleActivityAttributes,
-                check_text("TaskQueue", task_queue)
-                    .err()
-                    .or_else(|| invalid_activity_duration(a))
-                    .or_else(|| check_text("ActivityId", &a.activity_id).err())
-                    .or_else(|| check_text("ActivityType", activity_type).err()),
+                queue_error.or_else(|| invalid_activity_duration(a)),
             )
         }
         Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => (
@@ -6993,9 +7062,7 @@ fn invalid_command_attributes(
             let kind = a.workflow_type.as_ref().map_or("", |t| t.name.as_str());
             (
                 WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
-                invalid_child_workflow_attributes(a, namespace, kind)
-                    .or_else(|| check_text("WorkflowId", &a.workflow_id).err())
-                    .or_else(|| check_text("WorkflowType", kind).err()),
+                invalid_child_workflow_attributes(a, namespace, kind),
             )
         }
         Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(a) => {
@@ -7003,10 +7070,7 @@ fn invalid_command_attributes(
             task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
             (
                 WorkflowTaskFailedCause::BadContinueAsNewAttributes,
-                check_text("WorkflowType", workflow_type)
-                    .err()
-                    .or_else(|| check_text("TaskQueue", task_queue).err())
-                    .or_else(|| invalid_continue_as_new_duration(a)),
+                invalid_continue_as_new_duration(a),
             )
         }
         Attributes::ScheduleNexusOperationCommandAttributes(a) => (
@@ -7018,9 +7082,36 @@ fn invalid_command_attributes(
     message.map(|message| WorkflowCommand::InvalidDuration {
         cause,
         message,
-        workflow_type: workflow_type.replace('\0', "\\x00"),
-        task_queue: task_queue.replace('\0', "\\x00"),
+        // v1.32.0 prints the type with `%s` and the queue as a protobuf
+        // message, so only the kernel's queue rendering escapes
+        // (service/history/api/command_attr_validator.go:405-456 @ v1.32.0).
+        workflow_type: workflow_type.to_owned(),
+        task_queue: task_queue.to_owned(),
     })
+}
+
+/// The queue checks an embedded activity makes first. It has no default
+/// name, unlike a child or continue-as-new. The reserved-name check needs the
+/// workflow's queue, so the kernel makes it next
+/// (chasm/lib/activity/validator.go:64-66 and
+/// common/tqid/task_queue_validator.go:73-147 @ v1.32.0).
+fn activity_task_queue_error(task_queue: Option<&taskqueue_proto::TaskQueue>) -> Option<String> {
+    let Some(task_queue) = task_queue else {
+        return Some("taskQueue is not set".to_owned());
+    };
+    if task_queue.name.is_empty() {
+        return Some("missing task queue name".to_owned());
+    }
+    if exceeds_id_length_limit(&task_queue.name) {
+        return Some("taskQueue length exceeds limit".to_owned());
+    }
+    if task_queue.name.starts_with("/_sys/") {
+        return Some("task queue name cannot start with reserved prefix /_sys/".to_owned());
+    }
+    // A sticky queue's normal name gets the length check only.
+    (task_queue.kind == enums::TaskQueueKind::Sticky as i32
+        && exceeds_id_length_limit(&task_queue.normal_name))
+    .then(|| "taskQueue length exceeds limit".to_owned())
 }
 
 fn timer_id_length_error(command: &str, id: &str) -> Option<String> {
@@ -7224,11 +7315,12 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     .as_ref()
                     .map(|activity_type| activity_type.name.clone())
                     .unwrap_or_default(),
-                // An omitted/empty activity queue inherits the workflow's
-                // normal queue. Preserve the wire value here because that
-                // default depends on authoritative run state and therefore
-                // belongs in the pure kernel
-                // (`ValidateActivityScheduleAttributes @ v1.31.0`).
+                // `invalid_command_attributes` has refused a missing or empty
+                // queue, as v1.32.0 does (chasm/lib/activity/validator.go:64-66,
+                // common/tqid/task_queue_validator.go:73-147 @ v1.32.0), so a
+                // wire activity always names one. The
+                // kernel's default to the run's queue serves only commands
+                // built through the Rust API.
                 task_queue: attrs
                     .task_queue
                     .as_ref()
@@ -7435,7 +7527,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
             // Keep the child intact for target namespace resolution and
             // search attribute validation, even on a malformed override
             // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1161-1206 @ v1.32.0).
-            let versioning_override = versioning_override_to_edge(attrs.versioning_override)
+            let versioning_override = child_versioning_override_to_edge(attrs.versioning_override)
                 .map(|value| value.as_ref().map(versioning_override_to_kernel))
                 .map_err(|error| error.to_string())
                 .transpose();
@@ -7930,6 +8022,7 @@ pub fn workflow_command_to_proto(
         | WorkflowCommand::UpdateRejected { .. }
         | WorkflowCommand::RequestNewWorkflowTask
         | WorkflowCommand::InvalidNexusOperation { .. }
+        | WorkflowCommand::UnresolvedTargetNamespace { .. }
         | WorkflowCommand::InvalidSearchAttributes { .. }
         | WorkflowCommand::InvalidDuration { .. }
         | WorkflowCommand::ContinueAsNewWithBackoff { .. } => {
@@ -15261,6 +15354,10 @@ mod eager_sdk_tests {
                             activity_id: "a".into(),
                             activity_type: Some(proto_common::ActivityType {
                                 name: "Activity".into(),
+                            }),
+                            task_queue: Some(taskqueue_proto::TaskQueue {
+                                name: "queue".into(),
+                                ..Default::default()
                             }),
                             request_eager_execution: eager,
                             use_workflow_build_id: compatible,

@@ -32,12 +32,12 @@ use tokeira_compatibility::{FEATURE_MATRIX, FeatureState};
 use tokeira_kernel::{
     ActivityRetryPolicyPatch, CancelRequest, FieldChange, HistoryEvent, HistoryEventKind,
     LoadedRun, NexusCancellationAttemptOutcome, NexusResolution, PendingNexusOperation,
-    ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest, TerminateRequest,
-    WorkflowCommand, WorkflowTaskCompletedRequest,
+    ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest, TargetNamespaceRefusal,
+    TerminateRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_proto::{
     conversions::ProtoConversionError,
-    enums::TaskQueueType,
+    enums::{CommandType, TaskQueueType},
     public::temporal::api::{
         command::v1::command::Attributes as WireAttributes,
         rules::v1::{WorkflowRule, WorkflowRuleSpec},
@@ -775,15 +775,6 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         _deployment: tokeira_runtime::CompletionDeployment,
     ) -> Result<WorkflowMutationOutcome> {
         self.complete_workflow_task(req).await
-    }
-
-    /// Check task ownership, pause and versioning before looking up external
-    /// targets. A runtime without this check cannot safely resolve targets.
-    async fn validate_workflow_task_completion(
-        &self,
-        _check: tokeira_runtime::WorkflowTaskCompletionCheck<'_>,
-    ) -> Result<()> {
-        anyhow::bail!("workflow task validation unavailable")
     }
 
     /// Check the page against the started task without consuming it. A
@@ -2717,30 +2708,34 @@ impl WorkflowService {
         Ok(resolved.namespace_id)
     }
 
-    /// Resolve the namespace a workflow command targets. This lookup belongs to
-    /// workflow task completion, not to the admission state check: a deprecated
-    /// target resolves, and a deleted one is refused by its name alone
-    /// (the lookups are at `service/history/api/respondworkflowtaskcompleted/
-    /// workflow_task_completed_handler.go:986,1162,1275 @ v1.32.0`).
-    async fn resolve_command_target_namespace_id(
+    /// Look up the namespace a workflow command targets. This lookup belongs
+    /// to workflow task completion, not to the admission state check: a
+    /// deprecated target resolves, and a deleted one is refused by its name
+    /// alone. A miss is an outcome, not an error, so the kernel can act on it
+    /// in command order (the lookups are at `service/history/api/
+    /// respondworkflowtaskcompleted/workflow_task_completed_handler.go:
+    /// 985-990,1161-1167,1274-1279 @ v1.32.0`).
+    async fn look_up_command_target(
         &self,
         namespace: &str,
-    ) -> EdgeResult<tokeira_types::NamespaceId> {
-        // A name that cannot exist must fail lookup before attribute
-        // validation, without binding it or recording a failed task
-        // (service/history/api/respondworkflowtaskcompleted/
-        // workflow_task_completed_handler.go:986-993,1162-1172,1275-1282 @ v1.32.0).
-        crate::interceptors::check_namespace_lookup(namespace)?;
-        match self
-            .namespaces
-            .get(namespace)
-            .await
-            .map_err(EdgeError::from)?
-        {
-            Some(resolved) if !resolved.is_deleted() => Ok(resolved.namespace_id),
-            Some(_) => Err(EdgeError::FailedPrecondition(namespace.to_string())),
-            None => Err(EdgeError::NamespaceNotFound(namespace.to_string())),
+    ) -> EdgeResult<Result<tokeira_types::NamespaceId, TargetNamespaceRefusal>> {
+        // No stored name can contain NUL. Such a name is absent without a
+        // store read.
+        if crate::interceptors::check_namespace_lookup(namespace).is_err() {
+            return Ok(Err(TargetNamespaceRefusal::NotFound(namespace.to_owned())));
         }
+        Ok(
+            match self
+                .namespaces
+                .get(namespace)
+                .await
+                .map_err(EdgeError::from)?
+            {
+                Some(resolved) if !resolved.is_deleted() => Ok(resolved.namespace_id),
+                Some(_) => Err(TargetNamespaceRefusal::Deleted(namespace.to_owned())),
+                None => Err(TargetNamespaceRefusal::NotFound(namespace.to_owned())),
+            },
+        )
     }
 
     /// Check the search attributes a start sets against the namespace's
@@ -2791,11 +2786,7 @@ impl WorkflowService {
         )
         .await?;
         if let Some(error) = later_refusal {
-            return Err(match error {
-                ProtoConversionError::Unimplemented(message) => EdgeError::Unimplemented(message),
-                ProtoConversionError::Internal(message) => EdgeError::Internal(message),
-                other => EdgeError::BadRequest(other.to_string()),
-            });
+            return Err(proto_conversion_error(error));
         }
         crate::search_attribute_admission::to_stored(&sent, &lookup)
             .map(Some)
@@ -6096,69 +6087,21 @@ impl WorkflowService {
         Ok(decorations)
     }
 
-    /// A failed command can lose its namespace during translation. Resolve
-    /// the wire names first, retaining one binding per name for the entire
-    /// completion (service/history/api/respondworkflowtaskcompleted/
-    /// workflow_task_completed_handler.go:985-993,1161-1172,1274-1282 @ v1.32.0).
-    #[allow(deprecated)] // Target names and worker stamps remain on the wire.
-    pub(crate) async fn resolve_wire_command_targets(
+    /// Admit a completion's command targets in command order. Authorization
+    /// covers every distinct target before any lookup. Each lookup is a read
+    /// before the commit; the first miss stops the lookups and is returned
+    /// with its command index for the kernel to act on when it reaches that
+    /// command, so an earlier command's failure still decides first
+    /// (service/history/api/respondworkflowtaskcompleted/
+    /// workflow_task_completed_handler.go:168-185,985-990,1161-1167,1274-1279 @ v1.32.0).
+    async fn admit_completion_targets(
         &self,
         reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
-        request: &tokeira_proto::workflowservice::RespondWorkflowTaskCompletedRequest,
-    ) -> EdgeResult<HashMap<String, tokeira_types::NamespaceId>> {
-        let targets = if crate::grpc::translate::is_completion_page(request) {
-            Vec::new()
-        } else {
-            distinct_command_targets(
-                &reply.namespace,
-                request.commands.iter().filter_map(|command| {
-                    match command.attributes.as_ref()? {
-                        WireAttributes::StartChildWorkflowExecutionCommandAttributes(a) => {
-                            Some((a.namespace.as_str(), Action::StartWorkflowExecution))
-                        }
-                        WireAttributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
-                            Some((a.namespace.as_str(), Action::SignalWorkflowExecution))
-                        }
-                        WireAttributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
-                            a,
-                        ) => Some((a.namespace.as_str(), Action::RequestCancelWorkflowExecution)),
-                        _ => None,
-                    }
-                }),
-            )
-        };
-        let stamp = request.worker_version_stamp.as_ref();
-        let deployment = if request.deployment_options.as_ref().is_some_and(|options| {
-            options.worker_versioning_mode
-                == tokeira_proto::enums::WorkerVersioningMode::Versioned as i32
-        }) {
-            tokeira_runtime::CompletionDeployment::VersionedOptions
-        } else if request.deployment.is_some() {
-            tokeira_runtime::CompletionDeployment::Legacy
-        } else {
-            tokeira_runtime::CompletionDeployment::None
-        };
-        self.resolve_completion_targets(
-            reply,
-            targets,
-            tokeira_runtime::WorkflowTaskCompletionCheck {
-                token: &reply.token,
-                force_new_workflow_task: request.force_create_new_workflow_task,
-                explicit_behavior: request.versioning_behavior != 0,
-                deployment,
-                build_id: stamp.map_or("", |stamp| stamp.build_id.as_str()),
-                use_versioning: stamp.is_some_and(|stamp| stamp.use_versioning),
-            },
-        )
-        .await
-    }
-
-    async fn resolve_completion_targets(
-        &self,
-        reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
-        targets: Vec<(String, Action)>,
-        check: tokeira_runtime::WorkflowTaskCompletionCheck<'_>,
-    ) -> EdgeResult<HashMap<String, tokeira_types::NamespaceId>> {
+        targets: Vec<(usize, &str, Action)>,
+    ) -> EdgeResult<(
+        HashMap<String, tokeira_types::NamespaceId>,
+        Option<(usize, TargetNamespaceRefusal)>,
+    )> {
         reply.require_action(Action::RespondWorkflowTaskCompleted)?;
         self.validate_legacy_task_namespace(
             &reply.context,
@@ -6166,7 +6109,11 @@ impl WorkflowService {
             reply.token.run_key,
         )
         .await?;
-        if !scoped_worker_allows_completion_targets(&reply.context, &targets) {
+        let distinct = distinct_command_targets(
+            &reply.namespace,
+            targets.iter().map(|(_, name, action)| (*name, *action)),
+        );
+        if !scoped_worker_allows_completion_targets(&reply.context, &distinct) {
             // A scoped Worker may schedule work onto another queue in
             // its current namespace, but its credential never grants
             // authority to mutate another namespace. Reject the whole
@@ -6179,29 +6126,25 @@ impl WorkflowService {
             return Err(scoped_worker_denied());
         }
         if cross_namespace_commands_enabled() {
-            for (target_namespace, action) in &targets {
+            for (target_namespace, action) in &distinct {
                 self.interceptors
                     .authorize_existing_context(&reply.context, *action, target_namespace)
                     .await?;
             }
         }
         let mut bindings = HashMap::new();
-        if !targets.is_empty() {
-            // Never disclose a target's existence on a stale or incompatible
-            // task (service/history/api/respondworkflowtaskcompleted/api.go:202-272 @ v1.32.0).
-            self.runtime
-                .validate_workflow_task_completion(check)
-                .await?;
-            for (name, _) in targets {
-                if let std::collections::hash_map::Entry::Vacant(entry) = bindings.entry(name) {
-                    let id = self
-                        .resolve_command_target_namespace_id(entry.key())
-                        .await?;
-                    entry.insert(id);
+        for (index, name, _) in targets {
+            if name.is_empty() || name == reply.namespace || bindings.contains_key(name) {
+                continue;
+            }
+            match self.look_up_command_target(name).await? {
+                Ok(id) => {
+                    bindings.insert(name.to_owned(), id);
                 }
+                Err(refusal) => return Ok((bindings, Some((index, refusal)))),
             }
         }
-        Ok(bindings)
+        Ok((bindings, None))
     }
 
     /// Process a WFT completion from the SDK.
@@ -6239,41 +6182,175 @@ impl WorkflowService {
                 Action::RespondWorkflowTaskCompleted,
             )
             .await?;
-        let targets = if req.paginated {
-            Vec::new()
-        } else {
-            cross_namespace_authorization_targets(&reply.namespace, &req.commands)
-        };
-        let stamp = req
-            .worker_version
-            .as_ref()
-            .and_then(|worker| worker.stamp.as_ref());
-        let bindings = self
-            .resolve_completion_targets(
-                &reply,
-                targets,
-                tokeira_runtime::WorkflowTaskCompletionCheck {
-                    token: &reply.token,
-                    force_new_workflow_task: req.force_create_new_workflow_task,
-                    explicit_behavior: req.versioning_behavior
-                        != tokeira_kernel::VersioningBehavior::Unspecified,
-                    deployment: req.completion_deployment,
-                    build_id: stamp.map_or("", |stamp| stamp.build_id.as_str()),
-                    use_versioning: stamp.is_some_and(|stamp| stamp.use_versioning),
-                },
-            )
-            .await?;
-        self.respond_workflow_task_completed_admitted(headers, reply, req, bindings)
-            .await
+        self.respond_workflow_task_completed_admitted(
+            headers,
+            reply,
+            AdmittedCompletion::Translated(req),
+        )
+        .await
     }
 
-    /// Owner-local waiter delivery and cross-namespace checks use the original admitted caller.
-    pub(crate) async fn respond_workflow_task_completed_admitted(
+    /// A gRPC reply from an admitted worker. Its request fields are checked
+    /// first, and its commands are translated only after their targets are
+    /// looked up.
+    pub(crate) async fn respond_wire_workflow_task_completed(
         &self,
         headers: &HeaderMap,
         reply: WorkerReply<tokeira_types::WorkflowTaskToken>,
-        mut req: RespondWorkflowTaskCompletedRequest,
-        bindings: HashMap<String, tokeira_types::NamespaceId>,
+        request: tokeira_proto::workflowservice::RespondWorkflowTaskCompletedRequest,
+        versioned_options: Result<
+            Option<tokeira_kernel::WorkerDeploymentVersionRef>,
+            ProtoConversionError,
+        >,
+    ) -> EdgeResult<RespondWorkflowTaskCompletedResponse> {
+        self.respond_workflow_task_completed_admitted(
+            headers,
+            reply,
+            AdmittedCompletion::Wire(request, versioned_options),
+        )
+        .await
+    }
+
+    /// Check the request, then the command sequence, then bind the command
+    /// targets and stop the commands at the first refusal. A page has no
+    /// commands to process
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
+    async fn admit_completion_commands(
+        &self,
+        headers: &HeaderMap,
+        reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
+        completion: AdmittedCompletion,
+    ) -> EdgeResult<(
+        RespondWorkflowTaskCompletedRequest,
+        HashMap<String, tokeira_types::NamespaceId>,
+    )> {
+        match completion {
+            AdmittedCompletion::Translated(mut req) => {
+                if !req.paginated {
+                    check_command_sequence(
+                        req.commands
+                            .iter()
+                            .map(|command| Ok(workflow_command_type(command))),
+                    )?;
+                }
+                let targets = if req.paginated {
+                    Vec::new()
+                } else {
+                    req.commands
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, command)| {
+                            command_target(command).map(|(name, action)| (index, name, action))
+                        })
+                        .collect()
+                };
+                let (bindings, refusal) = self.admit_completion_targets(reply, targets).await?;
+                if let Some((index, refusal)) = refusal {
+                    // Nothing after the refused command is reached, and
+                    // nothing before it may be skipped.
+                    req.commands.truncate(index);
+                    req.command_sizes.truncate(index);
+                    req.command_annotations.retain(|at, _| *at < index);
+                    req.commands
+                        .push(WorkflowCommand::UnresolvedTargetNamespace { refusal });
+                    if req.command_sizes.len() == index {
+                        req.command_sizes.push(Default::default());
+                    }
+                }
+                Ok((req, bindings))
+            }
+            AdmittedCompletion::Wire(mut request, versioned_options) => {
+                let fields = crate::grpc::translate::completion_request_fields(
+                    &request,
+                    versioned_options.map_err(proto_conversion_error)?,
+                )
+                .map_err(proto_conversion_error)?;
+                let page = crate::grpc::translate::is_completion_page(&request);
+                if !page {
+                    crate::grpc::translate::disable_eager_activity_for_buggy_clients(
+                        &mut request,
+                        headers,
+                    );
+                    check_command_sequence(request.commands.iter().map(wire_command_type))?;
+                }
+                let targets = if page {
+                    Vec::new()
+                } else {
+                    request
+                        .commands
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, command)| {
+                            wire_command_target(command).map(|(name, action)| (index, name, action))
+                        })
+                        .collect()
+                };
+                let (bindings, target_refusal) =
+                    self.admit_completion_targets(reply, targets).await?;
+                // Only the commands before a missing target are reached, so
+                // only they can answer from the Nexus registry.
+                let refusal = if page {
+                    None
+                } else {
+                    let reached = target_refusal
+                        .as_ref()
+                        .map_or(request.commands.len(), |(index, _)| *index);
+                    self.command_registry_refusal(reply, &request.commands[..reached])
+                        .await?
+                        .map(|(index, refusal)| {
+                            (index, WorkflowCommand::InvalidNexusOperation { refusal })
+                        })
+                        .or_else(|| {
+                            target_refusal.map(|(index, refusal)| {
+                                (
+                                    index,
+                                    WorkflowCommand::UnresolvedTargetNamespace { refusal },
+                                )
+                            })
+                        })
+                };
+                let req = crate::grpc::translate::translate_checked_completion(
+                    request,
+                    fields,
+                    self.identities().as_ref(),
+                    refusal,
+                )
+                .map_err(proto_conversion_error)?;
+                Ok((req, bindings))
+            }
+        }
+    }
+
+    async fn deliver_query_results(
+        &self,
+        task_token: &[u8],
+        results: &HashMap<String, QueryResultDto>,
+    ) {
+        for (query_id, result) in results {
+            if let Some(sender) = self.pending_queries.take(task_token, query_id).await {
+                let _ = sender.send(match result {
+                    QueryResultDto::Answered { result } => QueryResult::Completed {
+                        result: result.clone(),
+                    },
+                    QueryResultDto::Failed {
+                        error_message,
+                        failure,
+                    } => QueryResult::Failed {
+                        message: error_message.clone(),
+                        failure: failure.clone(),
+                    },
+                    QueryResultDto::ResultTooLarge => QueryResult::ResultTooLarge,
+                });
+            }
+        }
+    }
+
+    /// Owner-local waiter delivery and cross-namespace checks use the original admitted caller.
+    async fn respond_workflow_task_completed_admitted(
+        &self,
+        headers: &HeaderMap,
+        reply: WorkerReply<tokeira_types::WorkflowTaskToken>,
+        completion: AdmittedCompletion,
     ) -> EdgeResult<RespondWorkflowTaskCompletedResponse> {
         self.observe_edge_call(
             headers,
@@ -6281,6 +6358,9 @@ impl WorkflowService {
             None,
             None,
             async move {
+                let (mut req, bindings) = self
+                    .admit_completion_commands(headers, &reply, completion)
+                    .await?;
                 let WorkerReply {
                     token: task_token,
                     bytes,
@@ -6337,7 +6417,7 @@ impl WorkflowService {
                         .reject_paginated_workflow_task(internal, &name, deployment)
                         .await
                         .map(|never| match never {})
-                        .map_err(EdgeError::from);
+                        .map_err(completion_error);
                 }
                 let query_only = task_token.logical_seq.0 == 0;
                 let deployment = req.completion_deployment;
@@ -6345,8 +6425,10 @@ impl WorkflowService {
                 let mut req = to_internal::workflow_task_completed_with_token(
                     req, task_token, &context, self.clock().now(),
                 ).map_err(EdgeError::from)?;
-                // Command targets were bound after the same worker checks.
-                // A search-attribute registry read must not mask them either
+                // A missing target needs no early check: its placeholder is
+                // refused only after the lane's version check. A failed
+                // search-attribute registry read would end the call first, so
+                // it must not mask a version refusal
                 // (service/history/api/respondworkflowtaskcompleted/api.go:202-283
                 // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
                 let reads_search_attributes = req.commands.iter().any(|command| matches!(command.semantic_command(),
@@ -6387,26 +6469,7 @@ impl WorkflowService {
                         };
                     }
                 }
-                let answer_queries = async {
-                    for (query_id, result) in &results {
-                        if let Some(sender) = self.pending_queries.take(&bytes, query_id).await
-                        {
-                            let _ = sender.send(match result {
-                                QueryResultDto::Answered { result } => QueryResult::Completed {
-                                    result: result.clone(),
-                                },
-                                QueryResultDto::Failed {
-                                    error_message,
-                                    failure,
-                                } => QueryResult::Failed {
-                                    message: error_message.clone(),
-                                    failure: failure.clone(),
-                                },
-                                QueryResultDto::ResultTooLarge => QueryResult::ResultTooLarge,
-                            });
-                        }
-                    }
-                };
+                let answer_queries = self.deliver_query_results(&bytes, &results);
 
                 // Search-attribute registration is namespace-scoped edge state,
                 // so validate here and turn only the offending command into a
@@ -6561,8 +6624,10 @@ impl WorkflowService {
                     .complete_workflow_task_with_deployment(req, deployment)
                     .await;
                 // A persisted task failure still carries query answers. A
-                // version refusal or a dropped transient failure bypasses them
-                // (service/history/api/respondworkflowtaskcompleted/api.go:221-272,510-513,768-780 @ v1.32.0).
+                // version refusal, a refused command target or a dropped
+                // transient failure bypasses them: history answers only once
+                // it has handled every command or failed the task
+                // (service/history/api/respondworkflowtaskcompleted/api.go:221-272,442-451,510-513,768-780 @ v1.32.0).
                 if outcome.as_ref().err().is_none_or(|error| {
                     error.is::<tokeira_runtime::WorkflowTaskHeartbeatTimedOut>()
                         || error.downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>().is_some_and(|e| e.task_failed)
@@ -6570,7 +6635,7 @@ impl WorkflowService {
                 }) {
                     answer_queries.await;
                 }
-                let mut outcome = outcome.map_err(EdgeError::from)?;
+                let mut outcome = outcome.map_err(completion_error)?;
                 self.delete_consumed_task_provenance(
                     provenance,
                     Action::RespondWorkflowTaskCompleted,
@@ -11890,31 +11955,256 @@ fn is_internal_nexus_task_queue(task_queue: &str) -> bool {
     task_queue.starts_with("/temporal-sys/")
 }
 
-fn cross_namespace_authorization_targets(
-    source_namespace: &str,
-    commands: &[tokeira_kernel::WorkflowCommand],
-) -> Vec<(String, Action)> {
-    distinct_command_targets(
-        source_namespace,
-        commands.iter().filter_map(|command| match command {
-            tokeira_kernel::WorkflowCommand::SignalExternalWorkflowExecution {
-                target_namespace,
-                ..
-            } => target_namespace
-                .as_deref()
-                .map(|namespace| (namespace, Action::SignalWorkflowExecution)),
-            tokeira_kernel::WorkflowCommand::StartChildWorkflow { namespace, .. } => namespace
-                .as_deref()
-                .map(|namespace| (namespace, Action::StartWorkflowExecution)),
-            tokeira_kernel::WorkflowCommand::RequestCancelExternalWorkflowExecution {
-                target_namespace,
-                ..
-            } => target_namespace
-                .as_deref()
-                .map(|namespace| (namespace, Action::RequestCancelWorkflowExecution)),
-            _ => None,
-        }),
-    )
+/// The namespace a translated command names, with the action it needs there.
+fn command_target(command: &tokeira_kernel::WorkflowCommand) -> Option<(&str, Action)> {
+    match command {
+        tokeira_kernel::WorkflowCommand::SignalExternalWorkflowExecution {
+            target_namespace,
+            ..
+        } => target_namespace
+            .as_deref()
+            .map(|namespace| (namespace, Action::SignalWorkflowExecution)),
+        tokeira_kernel::WorkflowCommand::StartChildWorkflow { namespace, .. } => namespace
+            .as_deref()
+            .map(|namespace| (namespace, Action::StartWorkflowExecution)),
+        tokeira_kernel::WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            target_namespace,
+            ..
+        } => target_namespace
+            .as_deref()
+            .map(|namespace| (namespace, Action::RequestCancelWorkflowExecution)),
+        _ => None,
+    }
+}
+
+/// The namespace a wire command names. Read before translation, which can
+/// replace a command with invalid attributes and so lose its target.
+#[allow(deprecated)] // Target namespaces remain on the wire.
+fn wire_command_target(
+    command: &tokeira_proto::public::temporal::api::command::v1::Command,
+) -> Option<(&str, Action)> {
+    match command.attributes.as_ref()? {
+        WireAttributes::StartChildWorkflowExecutionCommandAttributes(a) => {
+            Some((a.namespace.as_str(), Action::StartWorkflowExecution))
+        }
+        WireAttributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
+            Some((a.namespace.as_str(), Action::SignalWorkflowExecution))
+        }
+        WireAttributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => {
+            Some((a.namespace.as_str(), Action::RequestCancelWorkflowExecution))
+        }
+        _ => None,
+    }
+}
+
+/// The gRPC status `proto_conversion_status` gives the same error.
+fn proto_conversion_error(error: ProtoConversionError) -> EdgeError {
+    match error {
+        ProtoConversionError::Unimplemented(message) => EdgeError::Unimplemented(message),
+        ProtoConversionError::Internal(message) => EdgeError::Internal(message),
+        other => EdgeError::BadRequest(other.to_string()),
+    }
+}
+
+/// A completion whose run no longer exists. v1.32.0 loads the run before it
+/// reads the task. The execution manager replaces the store's own message,
+/// so the call answers `NotFound` with `workflow execution not found for
+/// workflow ID "<id>" and run ID "<id>"`
+/// (service/history/api/respondworkflowtaskcompleted/api.go:132-150,
+/// common/persistence/execution_manager.go:474-481 @ v1.32.0). A Tokeira task
+/// token names the run by its key alone, and the IDs live in the missing
+/// row, so this answer keeps the status and the words before the IDs.
+fn completion_error(error: anyhow::Error) -> EdgeError {
+    if error
+        .downcast_ref::<tokeira_runtime::KernelRejected>()
+        .is_some_and(|rejected| matches!(rejected.0, tokeira_kernel::Reject::MissingRun))
+    {
+        return EdgeError::NotFound("workflow execution not found".to_owned());
+    }
+    EdgeError::from(error)
+}
+
+/// A completion as the edge admitted it. A wire reply is translated only
+/// after its command targets are looked up, so a miss can stand in for the
+/// command before its attributes are checked.
+#[derive(Debug)]
+enum AdmittedCompletion {
+    /// Carry the pre-routing verdict into the observed call so identity and
+    /// versioning refusals are counted exactly once.
+    Wire(
+        tokeira_proto::workflowservice::RespondWorkflowTaskCompletedRequest,
+        Result<Option<tokeira_kernel::WorkerDeploymentVersionRef>, ProtoConversionError>,
+    ),
+    /// A reply translated by its caller.
+    Translated(RespondWorkflowTaskCompletedRequest),
+}
+
+/// v1.32.0 checks the order of a completion's commands before it handles any
+/// of them. A close command that is not last is refused with nothing
+/// persisted, even when an earlier command names a missing namespace or
+/// fails its own checks
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175,
+/// service/history/api/command_attr_validator.go:637-690 @ v1.32.0). For
+/// example `[child, complete, timer]` gives `invalid command sequence:
+/// [COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+/// COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, COMMAND_TYPE_START_TIMER],
+/// command COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION must be the last
+/// command.` A type the enum does not name prints as its number, as Go
+/// prints it. The kernel keeps its own check for callers that reach it
+/// without the edge; every list this check passes, the kernel's passes too.
+fn check_command_sequence(
+    types: impl Iterator<Item = Result<CommandType, i32>> + Clone,
+) -> EdgeResult<()> {
+    fn name(command_type: &Result<CommandType, i32>) -> String {
+        match command_type {
+            Ok(command_type) => command_type.as_str_name().to_owned(),
+            Err(number) => number.to_string(),
+        }
+    }
+    let mut close = None;
+    for command_type in types.clone() {
+        if let Some(close) = close {
+            let sequence: Vec<_> = types.map(|command_type| name(&command_type)).collect();
+            return Err(EdgeError::BadRequest(format!(
+                "invalid command sequence: [{}], command {} must be the last command.",
+                sequence.join(", "),
+                name(&Ok(close))
+            )));
+        }
+        match command_type {
+            Ok(
+                CommandType::ScheduleActivityTask
+                | CommandType::RequestCancelActivityTask
+                | CommandType::StartTimer
+                | CommandType::CancelTimer
+                | CommandType::RecordMarker
+                | CommandType::RequestCancelExternalWorkflowExecution
+                | CommandType::SignalExternalWorkflowExecution
+                | CommandType::StartChildWorkflowExecution
+                | CommandType::UpsertWorkflowSearchAttributes
+                | CommandType::ModifyWorkflowProperties
+                | CommandType::ProtocolMessage
+                | CommandType::ScheduleNexusOperation
+                | CommandType::RequestCancelNexusOperation,
+            ) => {}
+            Ok(
+                closing @ (CommandType::ContinueAsNewWorkflowExecution
+                | CommandType::CompleteWorkflowExecution
+                | CommandType::FailWorkflowExecution
+                | CommandType::CancelWorkflowExecution),
+            ) => close = Some(closing),
+            other => {
+                return Err(EdgeError::BadRequest(format!(
+                    "unknown command type: {}",
+                    name(&other)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tokeira acts on a wire command's attributes, so they give its type for the
+/// sequence check. A command without attributes falls back to its declared
+/// type, which is the one v1.32.0 reads; such a command is refused later as
+/// missing its attributes.
+fn wire_command_type(
+    command: &tokeira_proto::public::temporal::api::command::v1::Command,
+) -> Result<CommandType, i32> {
+    Ok(match &command.attributes {
+        Some(WireAttributes::ScheduleActivityTaskCommandAttributes(_)) => {
+            CommandType::ScheduleActivityTask
+        }
+        Some(WireAttributes::StartTimerCommandAttributes(_)) => CommandType::StartTimer,
+        Some(WireAttributes::CompleteWorkflowExecutionCommandAttributes(_)) => {
+            CommandType::CompleteWorkflowExecution
+        }
+        Some(WireAttributes::FailWorkflowExecutionCommandAttributes(_)) => {
+            CommandType::FailWorkflowExecution
+        }
+        Some(WireAttributes::RequestCancelActivityTaskCommandAttributes(_)) => {
+            CommandType::RequestCancelActivityTask
+        }
+        Some(WireAttributes::CancelTimerCommandAttributes(_)) => CommandType::CancelTimer,
+        Some(WireAttributes::CancelWorkflowExecutionCommandAttributes(_)) => {
+            CommandType::CancelWorkflowExecution
+        }
+        Some(WireAttributes::RequestCancelExternalWorkflowExecutionCommandAttributes(_)) => {
+            CommandType::RequestCancelExternalWorkflowExecution
+        }
+        Some(WireAttributes::RecordMarkerCommandAttributes(_)) => CommandType::RecordMarker,
+        Some(WireAttributes::ContinueAsNewWorkflowExecutionCommandAttributes(_)) => {
+            CommandType::ContinueAsNewWorkflowExecution
+        }
+        Some(WireAttributes::StartChildWorkflowExecutionCommandAttributes(_)) => {
+            CommandType::StartChildWorkflowExecution
+        }
+        Some(WireAttributes::SignalExternalWorkflowExecutionCommandAttributes(_)) => {
+            CommandType::SignalExternalWorkflowExecution
+        }
+        Some(WireAttributes::UpsertWorkflowSearchAttributesCommandAttributes(_)) => {
+            CommandType::UpsertWorkflowSearchAttributes
+        }
+        Some(WireAttributes::ProtocolMessageCommandAttributes(_)) => CommandType::ProtocolMessage,
+        Some(WireAttributes::ModifyWorkflowPropertiesCommandAttributes(_)) => {
+            CommandType::ModifyWorkflowProperties
+        }
+        Some(WireAttributes::ScheduleNexusOperationCommandAttributes(_)) => {
+            CommandType::ScheduleNexusOperation
+        }
+        Some(WireAttributes::RequestCancelNexusOperationCommandAttributes(_)) => {
+            CommandType::RequestCancelNexusOperation
+        }
+        None => {
+            return CommandType::try_from(command.command_type).map_err(|_| command.command_type);
+        }
+    })
+}
+
+/// The wire type of a command built through the Rust API. The refusals and
+/// requests the edge adds for itself count as protocol messages, which may
+/// stand anywhere but after a close.
+fn workflow_command_type(command: &WorkflowCommand) -> CommandType {
+    match command.semantic_command() {
+        WorkflowCommand::ScheduleActivity { .. } => CommandType::ScheduleActivityTask,
+        WorkflowCommand::StartTimer { .. } | WorkflowCommand::StartTimerWithTimeout { .. } => {
+            CommandType::StartTimer
+        }
+        WorkflowCommand::UpsertMemo(_) | WorkflowCommand::UpsertMemoPatch(_) => {
+            CommandType::ModifyWorkflowProperties
+        }
+        WorkflowCommand::UpsertSearchAttributes(_)
+        | WorkflowCommand::UpsertSearchAttributesPatch(_) => {
+            CommandType::UpsertWorkflowSearchAttributes
+        }
+        WorkflowCommand::RecordMarker { .. } => CommandType::RecordMarker,
+        WorkflowCommand::CompleteWorkflow { .. } => CommandType::CompleteWorkflowExecution,
+        WorkflowCommand::FailWorkflow { .. } => CommandType::FailWorkflowExecution,
+        WorkflowCommand::ContinueAsNew { .. }
+        | WorkflowCommand::ContinueAsNewWithBackoff { .. } => {
+            CommandType::ContinueAsNewWorkflowExecution
+        }
+        WorkflowCommand::CancelWorkflow { .. } => CommandType::CancelWorkflowExecution,
+        WorkflowCommand::RequestCancelActivity { .. } => CommandType::RequestCancelActivityTask,
+        WorkflowCommand::CancelTimer { .. } => CommandType::CancelTimer,
+        WorkflowCommand::StartChildWorkflow { .. } => CommandType::StartChildWorkflowExecution,
+        WorkflowCommand::SignalExternalWorkflowExecution { .. } => {
+            CommandType::SignalExternalWorkflowExecution
+        }
+        WorkflowCommand::RequestCancelExternalWorkflowExecution { .. } => {
+            CommandType::RequestCancelExternalWorkflowExecution
+        }
+        WorkflowCommand::ScheduleNexusOperation { .. } => CommandType::ScheduleNexusOperation,
+        WorkflowCommand::CancelNexusOperation { .. } => CommandType::RequestCancelNexusOperation,
+        WorkflowCommand::UpdateCompleted { .. }
+        | WorkflowCommand::UpdateRejected { .. }
+        | WorkflowCommand::ProtocolMessage { .. }
+        | WorkflowCommand::RequestNewWorkflowTask
+        | WorkflowCommand::InvalidSearchAttributes { .. }
+        | WorkflowCommand::InvalidDuration { .. }
+        | WorkflowCommand::InvalidNexusOperation { .. }
+        | WorkflowCommand::UnresolvedTargetNamespace { .. } => CommandType::ProtocolMessage,
+    }
 }
 
 fn distinct_command_targets<'a>(
@@ -12150,7 +12440,7 @@ mod tests {
     use super::{
         EmptyVisibilityApi, ExecutionResolver, WorkflowService,
         activity_offer_requires_rule_evaluation, apply_matrix_capability_field,
-        build_update_activity_options_command, cross_namespace_authorization_targets,
+        build_update_activity_options_command, command_target, distinct_command_targets,
         resolve_build_id_reset_point, scoped_worker_allows_completion_targets,
         scoped_worker_allows_task_origin, system_capabilities_with_matrix_overlay,
         worker_identity_from_request, worker_rate_limit_when_api_unset,
@@ -12409,14 +12699,16 @@ mod tests {
             control: String::new(),
         };
 
-        let targets = cross_namespace_authorization_targets(
+        let targets = distinct_command_targets(
             "source",
-            &[
+            [
                 external_signal.clone(),
                 external_signal,
                 child,
                 local_cancel,
-            ],
+            ]
+            .iter()
+            .filter_map(command_target),
         );
 
         assert_eq!(
@@ -13188,6 +13480,942 @@ mod tests {
             &event.attributes, Some(WireEvent::WorkflowTaskFailedEventAttributes(failure))
                 if failure.cause == WireFailureCause::BadStartTimerAttributes as i32
         )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)] // Target namespaces are deprecated on the wire.
+    async fn earlier_command_failure_precedes_a_missing_target() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .unwrap();
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+        let before = service.repo.read_history_to_end(task.run_key, 0).await?;
+        let activity = wire_command::Command {
+            command_type: CommandType::ScheduleActivityTask as i32,
+            attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(
+                wire_command::ScheduleActivityTaskCommandAttributes::default(),
+            )),
+            ..Default::default()
+        };
+        let child = wire_command::Command {
+            command_type: CommandType::StartChildWorkflowExecution as i32,
+            attributes: Some(Attributes::StartChildWorkflowExecutionCommandAttributes(
+                wire_command::StartChildWorkflowExecutionCommandAttributes {
+                    namespace: "missing".into(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let reply = |commands| {
+            tonic::Request::new(workflowservice::RespondWorkflowTaskCompletedRequest {
+                namespace: "default".into(),
+                identity: "worker".into(),
+                task_token: token.clone(),
+                commands,
+                ..Default::default()
+            })
+        };
+
+        let mut versioned = reply(vec![child.clone()]);
+        versioned.get_mut().deployment_options = Some(
+            tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentOptions {
+                deployment_name: "deployment".into(),
+                worker_versioning_mode: tokeira_proto::enums::WorkerVersioningMode::Versioned
+                    as i32,
+                ..Default::default()
+            },
+        );
+        let status = grpc
+            .respond_workflow_task_completed(versioned)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(
+            service.repo.read_history_to_end(task.run_key, 0).await?,
+            before
+        );
+
+        let status = grpc
+            .respond_workflow_task_completed(reply(vec![child.clone(), activity.clone()]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert_eq!(status.message(), "Namespace missing is not found.");
+        assert_eq!(
+            service.repo.read_history_to_end(task.run_key, 0).await?,
+            before
+        );
+
+        let status = grpc
+            .respond_workflow_task_completed(reply(vec![activity, child]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert!(
+            status.message().contains("taskQueue is not set"),
+            "{status}"
+        );
+        let after = service.repo.read_history_to_end(task.run_key, 0).await?;
+        assert!(after[before.len()..].iter().any(|event| matches!(
+            event.kind,
+            tokeira_kernel::HistoryEventKind::WorkflowTaskFailed {
+                failure_cause:
+                    tokeira_kernel::WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+                ..
+            }
+        )));
+        Ok(())
+    }
+
+    async fn poll_default_task(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        namespace_id: NamespaceId,
+    ) -> Result<tokeira_runtime::StartedWorkflowTask> {
+        Ok(runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("a workflow task"))
+    }
+
+    fn wire_reply(
+        token: &[u8],
+        commands: Vec<wire_command::Command>,
+    ) -> tonic::Request<workflowservice::RespondWorkflowTaskCompletedRequest> {
+        tonic::Request::new(workflowservice::RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            identity: "worker".into(),
+            task_token: token.to_vec(),
+            commands,
+            ..Default::default()
+        })
+    }
+
+    #[allow(deprecated)] // Target namespaces are deprecated on the wire.
+    fn wire_child(namespace: &str) -> wire_command::Command {
+        wire_command::Command {
+            command_type: CommandType::StartChildWorkflowExecution as i32,
+            attributes: Some(Attributes::StartChildWorkflowExecutionCommandAttributes(
+                wire_command::StartChildWorkflowExecutionCommandAttributes {
+                    namespace: namespace.into(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn wire_timer() -> wire_command::Command {
+        wire_command::Command {
+            command_type: CommandType::StartTimer as i32,
+            attributes: Some(Attributes::StartTimerCommandAttributes(
+                wire_command::StartTimerCommandAttributes {
+                    timer_id: "timer".into(),
+                    start_to_fire_timeout: Some(prost_types::Duration {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn wire_complete() -> wire_command::Command {
+        wire_command::Command {
+            command_type: CommandType::CompleteWorkflowExecution as i32,
+            attributes: Some(Attributes::CompleteWorkflowExecutionCommandAttributes(
+                wire_command::CompleteWorkflowExecutionCommandAttributes::default(),
+            )),
+            ..Default::default()
+        }
+    }
+
+    // v1.32.0 answers the request's own checks, then the command order, then
+    // each command's target in order; none of these refusals persists
+    // anything (service/frontend/workflow_handler.go:1219-1231,
+    // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175 @ v1.32.0).
+    #[tokio::test]
+    #[allow(deprecated)] // Target namespaces are deprecated on the wire.
+    async fn request_and_command_order_checks_precede_every_target() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+        let before = service.repo.read_history_to_end(task.run_key, 0).await?;
+        let unchanged = || async {
+            assert_eq!(
+                service
+                    .repo
+                    .read_history_to_end(task.run_key, 0)
+                    .await
+                    .expect("history"),
+                before
+            );
+        };
+
+        // A NUL checksum is Tokeira's check, so the deployment options answer.
+        let versioned = |binary_checksum: &str| {
+            let mut request = wire_reply(&token, vec![wire_child("missing")]);
+            request.get_mut().binary_checksum = binary_checksum.into();
+            request.get_mut().deployment_options = Some(
+                tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentOptions {
+                    build_id: "build".into(),
+                    worker_versioning_mode: tokeira_proto::enums::WorkerVersioningMode::Versioned
+                        as i32,
+                    ..Default::default()
+                },
+            );
+            request
+        };
+        let options = grpc
+            .respond_workflow_task_completed(versioned(""))
+            .await
+            .unwrap_err();
+        assert_eq!(options.code(), tonic::Code::InvalidArgument, "{options}");
+        let status = grpc
+            .respond_workflow_task_completed(versioned("a\0"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (status.code(), status.message()),
+            (options.code(), options.message())
+        );
+        let mut checksum = wire_reply(&token, vec![wire_child("missing")]);
+        checksum.get_mut().binary_checksum = "a\0".into();
+        let status = grpc
+            .respond_workflow_task_completed(checksum)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert!(status.message().contains("NUL"), "{status}");
+        unchanged().await;
+
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(
+                &token,
+                vec![wire_child("missing"), wire_complete(), wire_timer()],
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(
+            status.message(),
+            "invalid command sequence: [COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION, \
+             COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, COMMAND_TYPE_START_TIMER], command \
+             COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION must be the last command."
+        );
+        unchanged().await;
+
+        // History stops at the refused command, so a leftover message after
+        // it is never read, even when it cannot be decoded.
+        let mut leftover = wire_reply(&token, vec![wire_timer(), wire_child("missing")]);
+        leftover.get_mut().messages = vec![
+            tokeira_proto::public::temporal::api::protocol::v1::Message {
+                id: "acceptance".into(),
+                protocol_instance_id: "update".into(),
+                body: Some(prost_types::Any {
+                    type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance".into(),
+                    value: vec![0xff],
+                }),
+                ..Default::default()
+            },
+        ];
+        for request in [
+            wire_reply(&token, vec![wire_timer(), wire_child("missing")]),
+            leftover,
+        ] {
+            let status = grpc
+                .respond_workflow_task_completed(request)
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+            assert_eq!(status.message(), "Namespace missing is not found.");
+            unchanged().await;
+        }
+
+        service
+            .namespaces
+            .insert(ResolvedNamespace {
+                state: crate::namespace_cache::NamespaceState::Deleted,
+                ..ResolvedNamespace::active("gone")
+            })
+            .await?;
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(
+                &token,
+                vec![wire_timer(), wire_child("gone")],
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+        assert_eq!(status.message(), "gone");
+        unchanged().await;
+        Ok(())
+    }
+
+    // The Rust API takes the same order check and stops at the same missing
+    // target as the wire path.
+    #[tokio::test]
+    async fn rust_api_completion_checks_order_and_stops_at_a_missing_target() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+        let before = service.repo.read_history_to_end(task.run_key, 0).await?;
+        let timer = WorkflowCommand::StartTimer {
+            timer_id: "timer".to_owned(),
+            fire_at: OffsetDateTime::now_utc() + Duration::seconds(60),
+        };
+        let complete = WorkflowCommand::CompleteWorkflow {
+            result: Payloads::default(),
+        };
+        let child = WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
+            child_workflow_id: WorkflowId("child".to_owned()),
+            namespace_id: ResolvedNamespace::active("missing").namespace_id,
+            namespace: Some("missing".to_owned()),
+            workflow_type: WorkflowType("child-type".to_owned()),
+            task_queue: TaskQueueName("child-queue".to_owned()),
+            input: Payloads::default(),
+            header: None,
+            memo: Memo::default(),
+            search_attributes: SearchAttributes::default(),
+            workflow_execution_timeout: None,
+            workflow_run_timeout: None,
+            workflow_task_timeout: Duration::seconds(10),
+            retry_policy: None,
+            cron_schedule: None,
+            parent_close_policy: ParentClosePolicy::Terminate,
+            reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
+            priority: None,
+            versioning_override: None,
+        };
+        let reply = |commands| RespondWorkflowTaskCompletedRequest {
+            namespace: "default".to_owned(),
+            ..scoped_workflow_completion(token.clone(), commands)
+        };
+
+        let error = service
+            .respond_workflow_task_completed(
+                &HeaderMap::new(),
+                reply(vec![complete, timer.clone()]),
+            )
+            .await
+            .expect_err("a close command must be last");
+        assert!(
+            matches!(&error, EdgeError::BadRequest(message) if message
+                == "invalid command sequence: [COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, \
+                    COMMAND_TYPE_START_TIMER], command COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION \
+                    must be the last command."),
+            "{error:?}"
+        );
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let metrics_guard = metrics::set_default_local_recorder(&recorder);
+        let error = service
+            .respond_workflow_task_completed(&HeaderMap::new(), reply(vec![timer, child]))
+            .await
+            .expect_err("a missing target refuses the completion");
+        drop(metrics_guard);
+        assert!(
+            matches!(&error, EdgeError::NamespaceNotFound(name) if name == "missing"),
+            "{error:?}"
+        );
+        // It commits nothing, so it counts as a refused token or page does.
+        let outcomes: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| {
+                key.key().name() == tokeira_runtime::metrics::WORKFLOW_TASK_COMPLETED_TOTAL
+            })
+            .map(|(key, .., value)| {
+                let outcome = key
+                    .key()
+                    .labels()
+                    .find(|label| label.key() == "outcome")
+                    .map(|label| label.value().to_owned());
+                (outcome, value)
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![(
+                Some("rejected".to_owned()),
+                metrics_util::debugging::DebugValue::Counter(1)
+            )]
+        );
+        assert_eq!(
+            service.repo.read_history_to_end(task.run_key, 0).await?,
+            before
+        );
+        Ok(())
+    }
+
+    // v1.32.0 loads the run before the task and answers a missing run with
+    // NotFound (service/history/api/respondworkflowtaskcompleted/api.go:132-150,
+    // common/persistence/execution_manager.go:474-481 @ v1.32.0).
+    #[tokio::test]
+    async fn a_missing_run_answers_not_found_on_both_completion_paths() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let mut missing = task.token.clone();
+        missing.run_key = RunKey::new();
+        let token = crate::task_token::encode(missing, namespace_id)?;
+
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(&token, vec![wire_timer()]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert_eq!(status.message(), "workflow execution not found");
+
+        let mut page = wire_reply(&token, vec![wire_timer()]);
+        page.get_mut().intermediate_page = true;
+        let status = grpc
+            .respond_workflow_task_completed(page)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert_eq!(status.message(), "workflow execution not found");
+        Ok(())
+    }
+
+    // Every answer the edge gives a completion is counted once, those from the
+    // request's own checks included.
+    #[tokio::test]
+    #[allow(deprecated)] // The binary checksum is deprecated on the wire.
+    async fn a_request_check_error_is_counted_once() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+        let mut checksum = wire_reply(&token, Vec::new());
+        checksum.get_mut().binary_checksum = "a\0".into();
+        let mut identity = wire_reply(&token, Vec::new());
+        identity.get_mut().identity = "w".repeat(2000);
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let metrics_guard = metrics::set_default_local_recorder(&recorder);
+        let checksum = grpc
+            .respond_workflow_task_completed(checksum)
+            .await
+            .unwrap_err();
+        let identity = grpc
+            .respond_workflow_task_completed(identity)
+            .await
+            .unwrap_err();
+        drop(metrics_guard);
+        assert_eq!(checksum.code(), tonic::Code::InvalidArgument, "{checksum}");
+        assert_eq!(identity.code(), tonic::Code::InvalidArgument, "{identity}");
+
+        // A snapshot drains histograms, so take one and read every metric from it.
+        let snapshot = snapshotter.snapshot().into_vec();
+        let recorded = |name: &str| -> Vec<&metrics_util::debugging::DebugValue> {
+            snapshot
+                .iter()
+                .filter(|(key, ..)| {
+                    key.key().name() == name
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.value() == "respond_workflow_task_completed")
+                })
+                .map(|(.., value)| value)
+                .collect()
+        };
+        for name in [
+            crate::metrics::GRPC_REQUEST_TOTAL,
+            crate::metrics::GRPC_ERROR_TOTAL,
+        ] {
+            let total: u64 = recorded(name)
+                .into_iter()
+                .map(|value| match value {
+                    metrics_util::debugging::DebugValue::Counter(count) => *count,
+                    other => panic!("{name} is not a counter: {other:?}"),
+                })
+                .sum();
+            assert_eq!(total, 2, "{name}");
+        }
+        let durations: usize = recorded(crate::metrics::GRPC_REQUEST_DURATION_SECONDS)
+            .into_iter()
+            .map(|value| match value {
+                metrics_util::debugging::DebugValue::Histogram(samples) => samples.len(),
+                other => panic!("the duration is not a histogram: {other:?}"),
+            })
+            .sum();
+        assert_eq!(durations, 2);
+        Ok(())
+    }
+
+    fn answer_query(request: &mut RespondWorkflowTaskCompletedRequest) {
+        request.query_results.insert(
+            "q".into(),
+            super::QueryResultDto::Answered {
+                result: Payloads::default(),
+            },
+        );
+    }
+
+    // A repeated failure whose cause is not UNHANDLED_COMMAND is dropped, so
+    // the task stays started and its query waits for a later reply
+    // (service/history/api/respondworkflowtaskcompleted/api.go:486-515,768-780 @ v1.32.0).
+    #[tokio::test]
+    async fn a_dropped_repeat_failure_answers_invalid_argument_and_no_query() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let invalid = || {
+            vec![WorkflowCommand::InvalidSearchAttributes {
+                message: "unknown key".into(),
+            }]
+        };
+        let first = poll_default_task(&runtime, namespace_id).await?;
+        let mut request = scoped_workflow_completion(
+            crate::task_token::encode(first.token, namespace_id)?,
+            invalid(),
+        );
+        request.namespace = "default".into();
+        service
+            .respond_workflow_task_completed(&HeaderMap::new(), request)
+            .await
+            .expect_err("the first failure is stored");
+        let retry = poll_default_task(&runtime, namespace_id).await?;
+        assert_eq!(retry.token.attempt, 2);
+        let token = crate::task_token::encode(retry.token, namespace_id)?;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        service.pending_queries.insert(&token, "q".into(), tx).await;
+        let mut request = scoped_workflow_completion(token, invalid());
+        request.namespace = "default".into();
+        answer_query(&mut request);
+        let history = service.repo.read_history_to_end(retry.run_key, 0).await?;
+        let error = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            tonic::Status::from(error).code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            service.repo.read_history_to_end(retry.run_key, 0).await?,
+            history
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
+
+    // Stands in for a store that refused the task failure. Nothing commits,
+    // and the runtime reports the failure as not stored.
+    struct UnstoredFailureRuntime(Arc<dyn super::WorkflowRuntimeApi>);
+
+    #[async_trait]
+    impl super::WorkflowRuntimeApi for UnstoredFailureRuntime {
+        async fn start_workflow(
+            &self,
+            req: StartRequest,
+        ) -> Result<super::WorkflowMutationOutcome> {
+            self.0.start_workflow(req).await
+        }
+
+        async fn start_workflow_with_policy(
+            &self,
+            req: StartRequest,
+        ) -> Result<tokeira_runtime::StartWorkflowResult> {
+            self.0.start_workflow_with_policy(req).await
+        }
+
+        async fn start_workflow_with_policy_and_callback_limit(
+            &self,
+            req: StartRequest,
+            completion_callback_limit: usize,
+        ) -> Result<tokeira_runtime::StartWorkflowResult> {
+            self.0
+                .start_workflow_with_policy_and_callback_limit(req, completion_callback_limit)
+                .await
+        }
+
+        async fn signal_with_start_workflow(
+            &self,
+            req: tokeira_kernel::SignalWithStartRequest,
+        ) -> Result<tokeira_runtime::SignalWithStartResult> {
+            self.0.signal_with_start_workflow(req).await
+        }
+
+        async fn signal_workflow(
+            &self,
+            run_key: RunKey,
+            req: tokeira_kernel::SignalRequest,
+        ) -> Result<super::WorkflowMutationOutcome> {
+            self.0.signal_workflow(run_key, req).await
+        }
+
+        async fn poll_workflow_task(
+            &self,
+            queue: tokeira_types::QueueKey,
+            worker_identity: WorkerIdentity,
+            timeout: std::time::Duration,
+        ) -> Result<Option<tokeira_runtime::StartedWorkflowTask>> {
+            self.0
+                .poll_workflow_task(queue, worker_identity, timeout)
+                .await
+        }
+
+        async fn complete_workflow_task(
+            &self,
+            req: tokeira_kernel::WorkflowTaskCompletedRequest,
+        ) -> Result<super::WorkflowMutationOutcome> {
+            self.0.complete_workflow_task(req).await
+        }
+
+        async fn complete_workflow_task_with_deployment(
+            &self,
+            _req: tokeira_kernel::WorkflowTaskCompletedRequest,
+            _deployment: tokeira_runtime::CompletionDeployment,
+        ) -> Result<super::WorkflowMutationOutcome> {
+            Err(tokeira_runtime::InvalidWorkflowCommand {
+                task_failed: false,
+                message: "BadSearchAttributes: unknown key".into(),
+            }
+            .into())
+        }
+
+        async fn poll_activity_task(
+            &self,
+            queue: tokeira_types::QueueKey,
+            worker_identity: WorkerIdentity,
+            timeout: std::time::Duration,
+        ) -> Result<Option<tokeira_runtime::StartedActivityTask>> {
+            self.0
+                .poll_activity_task(queue, worker_identity, timeout)
+                .await
+        }
+
+        async fn complete_activity_task(
+            &self,
+            token: tokeira_types::ActivityTaskToken,
+            result: Payloads,
+            worker_identity: Option<WorkerIdentity>,
+            request: RequestContext,
+        ) -> Result<super::WorkflowMutationOutcome> {
+            self.0
+                .complete_activity_task(token, result, worker_identity, request)
+                .await
+        }
+
+        async fn fail_activity_task(
+            &self,
+            token: tokeira_types::ActivityTaskToken,
+            failure: Payload,
+            failure_classification: tokeira_runtime::retry::ActivityFailure,
+            last_heartbeat_details: Option<Payloads>,
+            worker_identity: Option<WorkerIdentity>,
+            request: RequestContext,
+        ) -> Result<()> {
+            self.0
+                .fail_activity_task(
+                    token,
+                    failure,
+                    failure_classification,
+                    last_heartbeat_details,
+                    worker_identity,
+                    request,
+                )
+                .await
+        }
+
+        async fn record_activity_heartbeat(
+            &self,
+            token: tokeira_types::ActivityTaskToken,
+            details: Option<Payloads>,
+            identity: Option<WorkerIdentity>,
+        ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome> {
+            self.0
+                .record_activity_heartbeat(token, details, identity)
+                .await
+        }
+
+        async fn terminate_workflow(
+            &self,
+            run_key: RunKey,
+            req: tokeira_kernel::TerminateRequest,
+        ) -> Result<super::WorkflowMutationOutcome> {
+            self.0.terminate_workflow(run_key, req).await
+        }
+
+        async fn cancel_workflow(
+            &self,
+            run_key: RunKey,
+            req: tokeira_kernel::CancelRequest,
+        ) -> Result<super::WorkflowMutationOutcome> {
+            self.0.cancel_workflow(run_key, req).await
+        }
+
+        async fn reset_workflow(
+            &self,
+            execution: ExecutionRef,
+            req: tokeira_kernel::ResetRequest,
+        ) -> Result<tokeira_runtime::ResetWorkflowResult> {
+            self.0.reset_workflow(execution, req).await
+        }
+
+        async fn query_workflow(
+            &self,
+            execution: ExecutionRef,
+            query_type: String,
+            query_args: Payloads,
+            timeout: std::time::Duration,
+        ) -> Result<tokeira_runtime::QueryResult> {
+            self.0
+                .query_workflow(execution, query_type, query_args, timeout)
+                .await
+        }
+
+        async fn update_workflow(
+            &self,
+            execution: ExecutionRef,
+            update: tokeira_runtime::AdmittedUpdateRequest,
+            request: RequestContext,
+            timeout: std::time::Duration,
+            wait_policy: UpdateWaitPolicy,
+            request_bytes: u64,
+            callbacks_without_request_id: bool,
+        ) -> Result<tokeira_runtime::UpdateLifecycleSnapshot> {
+            self.0
+                .update_workflow(
+                    execution,
+                    update,
+                    request,
+                    timeout,
+                    wait_policy,
+                    request_bytes,
+                    callbacks_without_request_id,
+                )
+                .await
+        }
+
+        async fn pending_update_transports(
+            &self,
+            run_key: RunKey,
+            include_sent: bool,
+        ) -> Result<Vec<tokeira_runtime::AdmittedUpdateRequest>> {
+            self.0
+                .pending_update_transports(run_key, include_sent)
+                .await
+        }
+
+        async fn resolve_update_transport(
+            &self,
+            run_key: RunKey,
+            update_id: String,
+            resolution: tokeira_runtime::UpdateTransportResolution,
+        ) -> Result<bool> {
+            self.0
+                .resolve_update_transport(run_key, update_id, resolution)
+                .await
+        }
+
+        async fn peek_update_info(
+            &self,
+            run_key: RunKey,
+            update_id: String,
+        ) -> Result<Option<tokeira_runtime::AdmittedUpdateRequest>> {
+            self.0.peek_update_info(run_key, update_id).await
+        }
+
+        async fn resolve_nexus_operation(
+            &self,
+            run_key: RunKey,
+            operation_id: String,
+            scheduled_event_id: i64,
+            expected_attempt: Option<u32>,
+            resolution: tokeira_kernel::NexusResolution,
+        ) -> Result<bool> {
+            self.0
+                .resolve_nexus_operation(
+                    run_key,
+                    operation_id,
+                    scheduled_event_id,
+                    expected_attempt,
+                    resolution,
+                )
+                .await
+        }
+
+        async fn record_nexus_cancellation_attempt(
+            &self,
+            run_key: RunKey,
+            operation_id: String,
+            scheduled_event_id: i64,
+            requested_event_id: i64,
+            expected_attempt: u32,
+            outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
+        ) -> Result<bool> {
+            self.0
+                .record_nexus_cancellation_attempt(
+                    run_key,
+                    operation_id,
+                    scheduled_event_id,
+                    requested_event_id,
+                    expected_attempt,
+                    outcome,
+                )
+                .await
+        }
+    }
+
+    // Query answers ride on a stored task failure. When the store refuses
+    // the failure the task stays started, so the answers wait
+    // (service/history/api/respondworkflowtaskcompleted/api.go:486-515,768-780 @ v1.32.0).
+    #[tokio::test]
+    async fn an_unstored_task_failure_delivers_no_query_answers() -> Result<()> {
+        let (_, runtime, namespace_id, _, _) = update_test_service().await?;
+        let cache = Arc::new(InMemoryNamespaceCache::new());
+        cache.insert(ResolvedNamespace::default()).await?;
+        let service = WorkflowService::new(
+            Arc::new(UnstoredFailureRuntime(Arc::new(RuntimeAdapter::new(
+                runtime.clone(),
+            )))),
+            Arc::new(NoopResolver),
+            Arc::new(EmptyVisibilityApi),
+            runtime.repo(),
+            Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
+            cache.clone(),
+            Arc::new(crate::interceptors::EdgeInterceptors::permissive(cache)),
+            PollerRegistry::default(),
+            crate::PendingQueryStore::default(),
+            InMemoryBroker::default(),
+            LongPollGate::new(None),
+            Arc::new(LocalOnlyRouter),
+        );
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token, namespace_id)?;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        service.pending_queries.insert(&token, "q".into(), tx).await;
+        let mut request = scoped_workflow_completion(
+            token,
+            vec![WorkflowCommand::InvalidSearchAttributes {
+                message: "unknown key".into(),
+            }],
+        );
+        request.namespace = "default".into();
+        answer_query(&mut request);
+        let before = service.repo.load_run(task.run_key).await?;
+        let error = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            tonic::Status::from(error).code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(service.repo.load_run(task.run_key).await?, before);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
+
+    // A query-only reply matches no started task, and history matches the
+    // task before it reaches any command. The placeholder for its missing
+    // target is never reached: the reply answers not found, commits nothing
+    // and answers no query
+    // (service/history/api/respondworkflowtaskcompleted/api.go:202-219,442-451,768 @ v1.32.0).
+    #[tokio::test]
+    async fn a_query_only_reply_with_a_missing_target_answers_not_found_and_no_query() -> Result<()>
+    {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let mut idle = scoped_workflow_completion(
+            crate::task_token::encode(task.token.clone(), namespace_id)?,
+            Vec::new(),
+        );
+        idle.namespace = "default".into();
+        service
+            .respond_workflow_task_completed(&HeaderMap::new(), idle)
+            .await?;
+        let query_only = tokeira_types::WorkflowTaskToken {
+            logical_seq: tokeira_types::LogicalTaskSeq(0),
+            started_event_id: 0,
+            attempt: 1,
+            ..task.token
+        };
+        let token = crate::task_token::encode(query_only, namespace_id)?;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        service.pending_queries.insert(&token, "q".into(), tx).await;
+        let mut request = scoped_workflow_completion(
+            token,
+            vec![WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
+                versioning_override: None,
+                child_workflow_id: WorkflowId("child".into()),
+                namespace_id,
+                namespace: Some("missing".into()),
+                workflow_type: WorkflowType("child-type".into()),
+                task_queue: TaskQueueName("queue-a".into()),
+                input: Payloads::default(),
+                header: None,
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                workflow_execution_timeout: None,
+                workflow_run_timeout: None,
+                workflow_task_timeout: Duration::seconds(10),
+                retry_policy: None,
+                cron_schedule: None,
+                parent_close_policy: ParentClosePolicy::Terminate,
+                reuse_policy: Default::default(),
+                priority: None,
+            }],
+        );
+        request.namespace = "default".into();
+        answer_query(&mut request);
+        let before = service.repo.load_run(task.run_key).await?;
+        let history = service.repo.read_history_to_end(task.run_key, 0).await?;
+        let error = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request)
+            .await
+            .unwrap_err();
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert_eq!(status.message(), "Workflow task not found.");
+        assert_eq!(service.repo.load_run(task.run_key).await?, before);
+        assert_eq!(
+            service.repo.read_history_to_end(task.run_key, 0).await?,
+            history
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
         Ok(())
     }
 
@@ -15254,6 +16482,9 @@ mod tests {
             reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
             priority: None,
         };
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let metrics_guard = metrics::set_default_local_recorder(&recorder);
         let denied = service
             .respond_workflow_task_completed(
                 &HeaderMap::new(),
@@ -15261,7 +16492,44 @@ mod tests {
             )
             .await
             .expect_err("cross-namespace command must reject the whole completion");
+        drop(metrics_guard);
         assert!(matches!(denied, EdgeError::PermissionDenied { .. }));
+        let counted = |name: &str, label: (&str, &str)| {
+            snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| {
+                    key.key().name() == name
+                        && key.key().labels().any(|l| (l.key(), l.value()) == label)
+                })
+                .map(|(.., value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(count) => count,
+                    other => panic!("{name} is not a counter: {other:?}"),
+                })
+                .sum::<u64>()
+        };
+        assert_eq!(
+            counted(
+                crate::metrics::GRPC_REQUEST_TOTAL,
+                ("method", "respond_workflow_task_completed")
+            ),
+            1
+        );
+        assert_eq!(
+            counted(
+                crate::metrics::GRPC_ERROR_TOTAL,
+                ("error_code", "permission_denied")
+            ),
+            1
+        );
+        assert_eq!(
+            counted(
+                crate::metrics::SCOPED_WORKER_AUTHORIZATION_DENIED_TOTAL,
+                ("api_name", Action::RespondWorkflowTaskCompleted.api_name())
+            ),
+            1
+        );
         let tokeira_kernel::LoadedRun::Existing(after_denial) =
             runtime.repo().load_run(run_key).await?
         else {

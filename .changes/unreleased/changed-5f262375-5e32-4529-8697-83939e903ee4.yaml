@@ -1,0 +1,5 @@
+kind: changed
+body: A bad child or activity priority fails the workflow task, not the call. A sent activity needs a task queue. A close command must be last. A completion for a gone run is not found.
+time: 2026-12-17T16:00:00+00:00
+custom:
+    Slice: 5f262375-5e32-4529-8697-83939e903ee4

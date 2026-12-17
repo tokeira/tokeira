@@ -210,37 +210,79 @@ Nexus HTTP gives its own missing-namespace response. For example,
 `/namespaces/ns%00/` in an operation path gives HTTP 404 without a
 store read (`service/frontend/nexus_handler.go:369-380 @ v1.32.0`).
 
-The runtime checks the started task, pause state and worker version before
-the edge resolves explicit targets. A stale task gives `Workflow task not found.`
-even if its child names a missing namespace. The kernel checks the task
-again at commit because it can time out during lookup
-(`service/history/api/respondworkflowtaskcompleted/api.go:202-272 @ v1.32.0`).
+The kernel matches the started task and pause state before it reaches any
+command. A stale task gives `Workflow task not found.` even if its child
+names a missing namespace
+(`service/history/api/respondworkflowtaskcompleted/api.go:202-219 @ v1.32.0`).
 A command resolves its target namespace before attribute validation.
 A name containing NUL gives `NamespaceNotFound` without changing history
-(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:985-993,1161-1172,1274-1282 @ v1.32.0`).
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:985-990,1161-1167,1274-1279 @ v1.32.0`).
 An invalid command instead fails the workflow task and schedules its
-replacement together. The kernel checks only the search attribute values
-supplied by that command, after the key count. For example, a child with
-no workflow type and a NUL in a Keyword fails for the missing type.
-With a type, the same child fails with `BAD_SEARCH_ATTRIBUTES` and the
-message names its workflow ID, type and namespace. Continue-as-new names
-the effective type and queue. Upsert returns the value error directly
+replacement together. In a command's search attributes v1.32.0 refuses
+only too many keys; it accepts a NUL value. So the kernel checks the
+values the command supplies for NUL last, as it checks names. That check
+keeps the cause and context v1.32.0 gives a refused search attribute:
+`BAD_SEARCH_ATTRIBUTES`, and for a child its workflow ID, type and namespace.
+Continue-as-new names the effective type and queue. Upsert returns the
+value error directly
 (`service/history/api/command_attr_validator.go:355-366,402-452,489-546 @ v1.32.0`,
 `common/searchattribute/validator.go:79-91,155-170 @ v1.32.0`).
+Error text prints a type name as it is and a queue as protobuf text, so
+a NUL in a queue name prints as `\x00`
+(`service/history/api/command_attr_validator.go:405-456,543-546 @ v1.32.0`).
 
-A child start checks priority after search values and before normalizing
-its queue. For example, a negative priority key and a queue containing
-NUL give `BAD_START_CHILD_EXECUTION_ATTRIBUTES` with `priority key can't be negative`.
-An activity checks the queue first and priority before timeouts. A bad
+A child start checks priority after the search attribute key count and
+before normalizing its queue. For example, a negative priority key with a
+NUL in a Keyword value or in the queue gives
+`BAD_START_CHILD_EXECUTION_ATTRIBUTES` with `priority key can't be negative`.
+An activity checks the queue first and priority before timeouts. A wire
+activity has no default queue: a missing queue gives `taskQueue is not set`
+and an empty name gives `missing task queue name`, as in v1.32.0. An
+activity built through the Rust API still takes the workflow's queue when
+it names none, since no Temporal SDK reaches that path. A bad
 priority fails the task with `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES`. Continue-as-new
 checks its queue before timeouts and search values and has no priority field
 (`service/history/api/command_attr_validator.go:117-130,413-452,529-546 @ v1.32.0`,
-`chasm/lib/activity/validator.go:65-77,101-128 @ v1.32.0`,
+`chasm/lib/activity/validator.go:54-77,101-128 @ v1.32.0`,
+`common/tqid/task_queue_validator.go:73-147 @ v1.32.0`,
 `common/priorities/priority_util.go:10-18,51-61 @ v1.32.0`,
 `proto/upstream/temporal/api/command/v1/message.proto:158-193`).
+The kernel checks an activity, child, continue-as-new or upsert for NUL,
+search values included, only after the pending limit or payload sizes,
+the last checks v1.32.0 makes on the command
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:513-522,1091-1114,1243-1246,1354-1376 @ v1.32.0`).
 A system Nexus signal-with-start checks search attributes and priority
-before checking a version override for text that dispatch cannot store
-(`chasm/lib/workflow/validator.go:210-220 @ v1.32.0`).
+as v1.32.0 does (`chasm/lib/workflow/validator.go:210-219 @ v1.32.0`).
+That validator checks search attributes, priority and links, never the
+version override. Checking the override
+for text that dispatch cannot store is Tokeira's storage check, placed
+after those.
+
+The frontend checks a completion's own fields before history reads the
+task. Deployment options come first, so a NUL binary checksum beside
+versioned options with no deployment name gives the deployment options
+error (`service/frontend/workflow_handler.go:1219-1233,6600-6636 @ v1.32.0`).
+History then checks the command order before any command. A close command
+that is not last gives `invalid command sequence: [...], command ... must
+be the last command.` with nothing persisted, even when an earlier command
+names a missing namespace
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175 @ v1.32.0`,
+`service/history/api/command_attr_validator.go:637-690 @ v1.32.0`).
+A completion whose run is gone gives `NotFound` with
+`workflow execution not found`, as v1.32.0's run load does. v1.32.0 goes on
+`for workflow ID "<id>" and run ID "<id>"`, but a Tokeira task token names
+the run by its key, and the IDs live only in the missing row
+(`service/history/api/respondworkflowtaskcompleted/api.go:132-150 @ v1.32.0`,
+`common/persistence/execution_manager.go:474-481 @ v1.32.0`).
+
+A target namespace lookup is a read before the commit. The edge looks up
+each target in command order and stops at the first miss, which replaces
+that command. The kernel refuses when it reaches it, so an earlier
+command's failure decides first and nothing is committed otherwise
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185,985-990,1161-1167,1274-1279 @ v1.32.0`).
+History returns that error before it answers queries, so the edge holds
+query answers until the transition shows whether the task was handled
+(`service/history/api/respondworkflowtaskcompleted/api.go:442-451,768 @ v1.32.0`).
 
 | Incoming value | Where it reaches text |
 |---|---|

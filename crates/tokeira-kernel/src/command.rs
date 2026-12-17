@@ -2709,7 +2709,9 @@ pub enum WorkflowCommand {
     /// against the authoritative run, because omitted names inherit its values.
     /// An activity schedule carries its task queue too, because `1.32.0` checks
     /// the queue before the retry policy and the timeouts, and only the run
-    /// knows whether its own queue exempts a reserved one.
+    /// knows whether its own queue exempts a reserved one. Both names are the
+    /// wire text; the kernel escapes the queue where `1.32.0` prints it as
+    /// protobuf text.
     InvalidDuration {
         cause: WorkflowTaskFailedCause,
         message: String,
@@ -2732,6 +2734,33 @@ pub enum WorkflowCommand {
     StartTimerWithTimeout { timer_id: String, timeout: Duration },
     /// Preserve command order and the task fence without consulting the registry in the kernel.
     InvalidNexusOperation { refusal: NexusCommandRefusal },
+    /// The edge could not bind this command's target namespace. History looks
+    /// the target up before checking the command's attributes and stops the
+    /// whole completion on a miss, so earlier commands still decide first
+    /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185,985-993,1161-1170,1274-1282 @ v1.32.0).
+    UnresolvedTargetNamespace { refusal: TargetNamespaceRefusal },
+}
+
+/// The registry's answer for a command target the edge could not bind. The
+/// lookup is a read before the commit; this outcome carries it into the pure
+/// transition, which refuses only when it reaches the command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetNamespaceRefusal {
+    /// No namespace has this name. A name no store can hold is never looked
+    /// up and is equally absent.
+    NotFound(String),
+    /// The namespace exists but is deleted. Its name is the whole message.
+    Deleted(String),
+}
+
+impl std::fmt::Display for TargetNamespaceRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // common/namespace/nsregistry/registry.go:768 @ v1.32.0.
+            Self::NotFound(name) => write!(f, "Namespace {name} is not found."),
+            Self::Deleted(name) => f.write_str(name),
+        }
+    }
 }
 
 /// The command position decides whether a Nexus refusal can take effect

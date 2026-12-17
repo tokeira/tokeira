@@ -235,6 +235,7 @@ fn oversized(kind: usize, over: usize) -> (Command, WorkflowTaskFailedCause, &'s
                         activity_type: Some(tokeira_proto::common::ActivityType {
                             name: "work".to_owned(),
                         }),
+                        task_queue: task_queue("activity-queue"),
                         start_to_close_timeout: Some(prost_types::Duration {
                             seconds: 10,
                             nanos: 0,

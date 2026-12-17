@@ -2724,15 +2724,35 @@ mod tests {
             .register_attr(ns, "Tags".into(), SearchAttrType::KeywordList)
             .await
             .unwrap();
-        for query in [
-            r"WorkflowId = 'x\0'",
-            "WorkflowId NOT STARTS_WITH 'x\0'",
-            r"WorkflowId BETWEEN 'a\0' AND 'z\0'",
-            r"WorkflowId >= 'a\0b'",
-            r"WorkflowId < 'a\0b'",
-            r"Tags != '\0'",
-            r"Tags IN ('keep', 'x\0')",
-            r"WorkflowId NOT IN ('x\0', 'keep')",
+        let text = |value: &str| SqlValue::Text(value.to_owned());
+        let keep = || SqlValue::Strings(vec!["keep".to_owned()]);
+        for (query, binds) in [
+            (r"WorkflowId = 'x\0'", vec![]),
+            ("WorkflowId NOT STARTS_WITH 'x\0'", vec![]),
+            (
+                r"WorkflowId BETWEEN 'a\0' AND 'z\0'",
+                vec![
+                    ("business_id > $", text("a")),
+                    ("business_id <= $", text("z")),
+                ],
+            ),
+            (
+                r"WorkflowId >= 'a\0b'",
+                vec![("business_id > $", text("a"))],
+            ),
+            (
+                r"WorkflowId < 'a\0b'",
+                vec![("business_id <= $", text("a"))],
+            ),
+            (r"Tags != '\0'", vec![]),
+            (
+                r"Tags IN ('keep', 'x\0')",
+                vec![("keyword_value = ANY($", keep())],
+            ),
+            (
+                r"WorkflowId NOT IN ('x\0', 'keep')",
+                vec![("business_id <> ALL($", keep())],
+            ),
         ] {
             let filter =
                 crate::compile_query(Some(query), ns, &store, crate::QuerySurface::Workflow)
@@ -2741,33 +2761,23 @@ mod tests {
                     .filter;
             let (sql, values, _) = compile_filter(&filter, 2).unwrap();
             assert!(!sql.contains('\0'));
-            let strings: Vec<_> = values
+            let text_binds = values
                 .iter()
-                .flat_map(|value| match value {
-                    SqlValue::Text(text) => std::slice::from_ref(text),
-                    SqlValue::Strings(texts) => texts.as_slice(),
-                    _ => &[],
-                })
-                .map(String::as_str)
-                .collect();
-            let expected = if query.contains("keep") {
-                vec!["keep"]
-            } else if query.contains("BETWEEN") {
-                assert!(
-                    sql.contains("business_id > $") && sql.contains("business_id <= $"),
-                    "{sql}"
-                );
-                vec!["a", "z"]
-            } else if query.contains(">=") {
-                assert!(sql.contains("business_id > $"), "{sql}");
-                vec!["a"]
-            } else if query.contains('<') {
-                assert!(sql.contains("business_id <= $"), "{sql}");
-                vec!["a"]
-            } else {
-                vec![]
-            };
-            assert_eq!(strings, expected, "{query}");
+                .filter(|value| matches!(value, SqlValue::Text(_) | SqlValue::Strings(_)))
+                .count();
+            assert_eq!(text_binds, binds.len(), "{query}: {sql}");
+            for (operator, expected) in binds {
+                let (_, rest) = sql
+                    .split_once(operator)
+                    .unwrap_or_else(|| panic!("{query}: {operator} missing from {sql}"));
+                let param: usize = rest
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .unwrap();
+                assert_eq!(values[param - 2], expected, "{query}: {sql}");
+            }
         }
     }
 

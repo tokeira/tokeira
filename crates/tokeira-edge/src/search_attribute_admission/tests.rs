@@ -872,3 +872,33 @@ fn without_a_registry_a_custom_value_is_typed_by_its_payload() {
     assert_eq!(stored.get("Untyped"), Some(&V::Keyword("b".to_owned())));
     assert_eq!(stored.get("Nil"), None);
 }
+
+#[test]
+fn nul_is_refused_in_decoded_search_strings_only() {
+    for (kind, data) in [
+        (SearchAttrType::Keyword, r#""x\u0000y""#),
+        (SearchAttrType::Text, r#"["\u0000"]"#),
+        (SearchAttrType::KeywordList, r#"["ok","a\u0000"]"#),
+        (SearchAttrType::KeywordList, r#"[["\u0000","ok"]]"#),
+    ] {
+        let expected = format!(
+            "invalid value for search attribute Custom of type {}: value must not contain the NUL character (U+0000).",
+            type_name(kind)
+        );
+        assert_eq!(check_one(kind, json(data)), Err(expected.clone()));
+        let sent = attributes(&[("Custom", typed(data, type_name(kind)))]);
+        assert_eq!(
+            validate("ns", &sent, &SearchAttributeLookup::Unavailable),
+            Err(expected.clone())
+        );
+        assert_eq!(check_text_fields(Some(&sent)), Err(expected));
+    }
+    for data in [r#""a\\u0000""#, r#""\u0001日本語\ufffd""#] {
+        check_one(SearchAttrType::Text, json(data)).unwrap();
+    }
+    let bad = attributes(&[("Custom\0", nil())]);
+    assert_eq!(
+        check_text_fields(Some(&bad)).unwrap_err(),
+        "SearchAttributeName must not contain the NUL character (U+0000)."
+    );
+}

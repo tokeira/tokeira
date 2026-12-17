@@ -66,6 +66,10 @@ pub(crate) fn admit_pause(
             "workflow pause is not enabled for namespace: {namespace}"
         )));
     }
+    // This operator-supplied reason becomes a TemporalPauseInfo keyword
+    // (tokeira-storage/src/api.rs). Unpause and worker failures have no
+    // such index entry and keep their free text.
+    crate::text_admission::check_text("Reason", reason).map_err(EdgeError::BadRequest)?;
     check_field_lengths(reason, request_id, identity)
 }
 
@@ -88,6 +92,7 @@ fn check_field_lengths(reason: &str, request_id: &str, identity: &str) -> EdgeRe
             return Err(EdgeError::BadRequest(message.to_owned()));
         }
     }
+    crate::text_admission::check_text("RequestId", request_id).map_err(EdgeError::BadRequest)?;
     Ok(())
 }
 
@@ -96,6 +101,13 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn nul_in_pause_reason_is_a_visibility_value_only_on_pause() {
+        assert!(matches!(admit_pause("ns", true, "a\0b", "id", "who"),
+            Err(EdgeError::BadRequest(message)) if message.starts_with("Reason must not")));
+        assert!(admit_unpause("a\0b", "id", "who").is_ok());
+    }
 
     fn field(length: usize) -> String {
         "x".repeat(length)

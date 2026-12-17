@@ -32,9 +32,14 @@ use tokeira_types::{
 };
 use tonic::Status;
 
-use crate::grpc::{
-    payload_limits::{BLOB_SIZE_EXCEEDS_LIMIT, blob_exceeds_limit},
-    translate::{MAX_ID_LENGTH_LIMIT, exceeds_maximum_allowed_length, validate_user_task_queue},
+use crate::{
+    grpc::{
+        payload_limits::{BLOB_SIZE_EXCEEDS_LIMIT, blob_exceeds_limit},
+        translate::{
+            MAX_ID_LENGTH_LIMIT, exceeds_maximum_allowed_length, validate_user_task_queue,
+        },
+    },
+    text_admission::check_text,
 };
 
 /// v1.31.0 limits each repeated spec field in the ListSchedules memo view to
@@ -187,6 +192,10 @@ fn validate_start_workflow_args_for_schedule(
             "WorkflowType length exceeds limit.",
         ));
     }
+    check_text("WorkflowId", &start.workflow_id).map_err(Status::invalid_argument)?;
+    check_text("WorkflowType", workflow_type).map_err(Status::invalid_argument)?;
+    crate::search_attribute_admission::check_text_fields(start.search_attributes.as_ref())
+        .map_err(Status::invalid_argument)?;
     validate_user_task_queue(start.task_queue.as_ref()).map_err(conversion_status)?;
     crate::grpc::translate::validate_start_durations(
         start.workflow_execution_timeout.as_ref(),
@@ -230,6 +239,10 @@ fn start_workflow_action(
 pub fn validate_create_schedule_request(
     request: &workflowservice::CreateScheduleRequest,
 ) -> Result<(), Status> {
+    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
+    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
+    crate::search_attribute_admission::check_text_fields(request.search_attributes.as_ref())
+        .map_err(Status::invalid_argument)?;
     validate_schedule_workflow_id(&format!(
         "{SCHEDULER_WORKFLOW_ID_PREFIX}{}",
         request.schedule_id
@@ -257,6 +270,10 @@ pub fn validate_create_schedule_request(
 pub fn validate_update_schedule_request(
     request: &workflowservice::UpdateScheduleRequest,
 ) -> Result<(), Status> {
+    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
+    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
+    crate::search_attribute_admission::check_text_fields(request.search_attributes.as_ref())
+        .map_err(Status::invalid_argument)?;
     validate_schedule_request_id_length(&request.request_id)?;
     let schedule = request.schedule.as_ref();
     let start = start_workflow_action(schedule);
@@ -293,6 +310,8 @@ pub fn validate_patch_schedule_request(
     request: &workflowservice::PatchScheduleRequest,
     now: OffsetDateTime,
 ) -> Result<(), Status> {
+    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
+    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
     let Some(patch) = request.patch.as_ref() else {
         return Err(Status::invalid_argument("Patch is not set on request."));
     };
@@ -1537,6 +1556,57 @@ mod tests {
             request_id: "request".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn schedule_nul_is_rejected_in_both_maps_and_the_action() {
+        let attrs = common::SearchAttributes {
+            indexed_fields: [(
+                "Owner".into(),
+                common::Payload {
+                    data: br#""a\u0000b""#.to_vec(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        };
+        for action in [false, true] {
+            let mut create = create_request("schedule");
+            if action {
+                start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap())
+                    .search_attributes = Some(attrs.clone());
+            } else {
+                create.search_attributes = Some(attrs.clone());
+            }
+            let update = workflowservice::UpdateScheduleRequest {
+                schedule: create.schedule.clone(),
+                search_attributes: create.search_attributes.clone(),
+                ..update_request()
+            };
+            for result in [
+                validate_create_schedule_request(&create),
+                validate_update_schedule_request(&update),
+            ] {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                assert!(error.message().contains("invalid value for search attribute Owner of type Keyword: value must not contain the NUL"));
+            }
+        }
+        let mut create = create_request("schedule");
+        start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap()).workflow_id =
+            "id\0".into();
+        assert!(
+            validate_create_schedule_request(&create)
+                .unwrap_err()
+                .message()
+                .starts_with("WorkflowId must not")
+        );
+        assert!(
+            validate_create_schedule_request(&create_request("s\0"))
+                .unwrap_err()
+                .message()
+                .starts_with("ScheduleId must not")
+        );
     }
 
     fn invalid_interval() -> ProtoDuration {

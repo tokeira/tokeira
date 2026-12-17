@@ -162,6 +162,7 @@ mod search_attribute_admission;
 #[cfg(any(test, feature = "test-support"))]
 pub mod store_hooks;
 mod task_token;
+mod text_admission;
 pub mod translate;
 mod worker_inventory;
 mod workflow_pause;

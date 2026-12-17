@@ -851,3 +851,31 @@ fn memo_entries(entries: &[(&str, &str)]) -> Memo {
     }
     memo
 }
+
+// Admission protects both authoritative keys and asynchronous visibility writes.
+// Exercise the actual driver path, since SQL string escapes use a different parser.
+#[tokio::test]
+#[ignore = "requires a live DSQL cluster"]
+async fn dsql_text_parameter_refuses_nul() -> Result<()> {
+    let context = TestContext::connect()
+        .await?
+        .expect("set TOKEIRA_DSQL_TEST_DATABASE_URL");
+    let text = "a\0日本語";
+    let error = sqlx::query_scalar::<_, String>("SELECT $1::TEXT")
+        .bind(text)
+        .fetch_one(&context.pool)
+        .await
+        .expect_err("DSQL must refuse a NUL in TEXT");
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("22021"),
+        "{error}"
+    );
+    let valid = text.replace('\0', "");
+    let result: String = sqlx::query_scalar("SELECT $1::TEXT")
+        .bind(&valid)
+        .fetch_one(&context.pool)
+        .await?;
+    assert_eq!(result, valid);
+    Ok(())
+}

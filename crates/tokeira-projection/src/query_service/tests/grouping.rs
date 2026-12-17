@@ -538,6 +538,10 @@ async fn scalar_tuples_fail_at_sql_execution_with_the_operation_name() {
     let service = service(&[]).await;
     for (query, comparison) in [
         ("WorkflowId = ('x','y')", "character varying ="),
+        (
+            r"WorkflowId = ('x','y') AND WorkflowId = 'a\0'",
+            "character varying =",
+        ),
         ("WorkflowId IN ('x',('y','z'))", "character varying ="),
         ("HistoryLength > (1,2)", "bigint >"),
         ("HistoryLength BETWEEN (1,2) AND 3", "bigint >="),
@@ -637,20 +641,14 @@ async fn lists_convert_before_decoding_then_execute() {
 }
 
 #[tokio::test]
-async fn keyword_nul_fails_at_execution_even_with_no_matching_rows() {
+async fn keyword_nul_is_valid_for_lists_and_counts() {
     let service = service(&[]).await;
     service
         .store
         .register_attr(NS, "Tags".into(), SearchAttrType::KeywordList)
         .await
         .unwrap();
-    service
-        .store
-        .register_attr(NS, "Keyword01".into(), SearchAttrType::Keyword)
-        .await
-        .unwrap();
     for query in [
-        r"Keyword01 = ('x','y') AND Keyword01 = 'a\0'",
         "WorkflowId = 'a\0b'",
         r"WorkflowId STARTS_WITH 'a\0b'",
         r"WorkflowId BETWEEN 'a' AND 'b\0'",
@@ -659,28 +657,8 @@ async fn keyword_nul_fails_at_execution_even_with_no_matching_rows() {
         "Tags IN ('a','b\0')",
         r"Tags IN (('x','y\0')) GROUP BY ExecutionStatus",
     ] {
-        for (error, operation) in [
-            (
-                service.list_workflows(list(query)).await.unwrap_err(),
-                "ListWorkflowExecutions",
-            ),
-            (
-                service.count_workflows(count(query)).await.unwrap_err(),
-                if query.contains("GROUP BY") {
-                    "CountExecutions"
-                } else {
-                    "CountWorkflowExecutions"
-                },
-            ),
-        ] {
-            assert!(error.is::<VisibilityQueryFailed>(), "{query}: {error}");
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "{operation} operation failed.: PostgreSQL text cannot contain a zero byte"
-                )
-            );
-        }
+        service.list_workflows(list(query)).await.unwrap();
+        service.count_workflows(count(query)).await.unwrap();
     }
     service
         .count_workflows(count(r"Tags = 'a\\0b'"))

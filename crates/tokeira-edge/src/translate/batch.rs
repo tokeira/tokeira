@@ -21,8 +21,11 @@ use tokeira_runtime::{
     BatchOperationType, BatchPostResetOverride, BatchResetTarget, JobId, WorkflowExecutionRef,
 };
 
-use crate::grpc::translate::{
-    FRONTEND_VISIBILITY_MAX_PAGE_SIZE, post_reset_time_skipping, refuse_time_skipping,
+use crate::{
+    grpc::translate::{
+        FRONTEND_VISIBILITY_MAX_PAGE_SIZE, post_reset_time_skipping, refuse_time_skipping,
+    },
+    text_admission::check_text,
 };
 
 #[derive(Debug, Error)]
@@ -180,6 +183,15 @@ pub(crate) fn validate_start_batch_request(
     };
     if req.job_id.is_empty() {
         return Err(refuse("JobId is not set on request."));
+    }
+    check_text("JobId", &req.job_id).map_err(refuse)?;
+    for execution in &req.executions {
+        check_text("WorkflowId", &execution.workflow_id).map_err(refuse)?;
+        check_text("RunId", &execution.run_id).map_err(refuse)?;
+    }
+    for target in &req.target_executions {
+        check_text("WorkflowId", &target.business_id).map_err(refuse)?;
+        check_text("RunId", &target.run_id).map_err(refuse)?;
     }
     if selectors > 1 {
         return Err(refuse(
@@ -433,6 +445,7 @@ pub fn start_batch_request_to_edge(
             // (service/worker/batcher/activities.go:780-791 @ v1.32.0), which
             // raises any fault in them. The faults are carried to each item,
             // so the batch starts and every item answers as that call would.
+            crate::grpc::translate::check_override_text(op.workflow_execution_options.as_ref().and_then(|options| options.versioning_override.as_ref())).map_err(refuse)?;
             let update = crate::grpc::translate::workflow_execution_options_change(
                 op.workflow_execution_options,
                 op.update_mask,
@@ -627,6 +640,7 @@ pub fn stop_batch_request_to_edge(
     if req.namespace.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("namespace"));
     }
+    check_text("JobId", &req.job_id).map_err(refuse)?;
     if req.job_id.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("job_id"));
     }
@@ -644,6 +658,7 @@ pub fn describe_batch_request_to_edge(
     if req.namespace.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("namespace"));
     }
+    check_text("JobId", &req.job_id).map_err(refuse)?;
     if req.job_id.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("job_id"));
     }
@@ -1315,6 +1330,33 @@ mod tests {
                 prop_assert_eq!(Some(error.to_string()), reference_refusal(&request));
             }
         }
+    }
+
+    #[test]
+    fn batch_nul_is_valid_in_a_query_but_not_an_execution_or_job_id() {
+        let mut request = batch_reset_request(None);
+        request.visibility_query = r"WorkflowId IN ('keep','x\0')".into();
+        start_batch_request_to_edge(request.clone()).unwrap();
+        request.job_id.push('\0');
+        assert!(
+            start_batch_request_to_edge(request.clone())
+                .unwrap_err()
+                .to_string()
+                .starts_with("JobId must not")
+        );
+        request.job_id = "job".into();
+        request.visibility_query.clear();
+        request.target_executions.push(proto_common::Execution {
+            r#type: enums::ExecutionType::Workflow as i32,
+            business_id: "w\0".into(),
+            ..Default::default()
+        });
+        assert!(
+            start_batch_request_to_edge(request)
+                .unwrap_err()
+                .to_string()
+                .starts_with("WorkflowId must not")
+        );
     }
 
     #[test]

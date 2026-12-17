@@ -597,7 +597,6 @@ proptest! {
             if let Some(failure) = error.downcast_ref::<SqlFailure>() {
                 match failure.cause {
                     SqlFailureCause::ScalarTuple { .. } => prop_assert!(error.to_string().ends_with(" record (SQLSTATE 42883)")),
-                    SqlFailureCause::KeywordNul => prop_assert!(error.to_string().ends_with("zero byte")),
                 }
                 return Ok(());
             }
@@ -2239,5 +2238,46 @@ async fn text_literal_probes_match_in_memory_and_in_framed_patterns() {
                 .join(",");
             assert_eq!(framed, expected, "{query}");
         }
+    }
+}
+
+#[tokio::test]
+async fn keyword_nul_excludes_only_impossible_members_and_preserves_unknown() {
+    let store = seeded_store(&[]).await;
+    let sink = VisibilitySink::new(store.clone());
+    for (id, value) in [(1, Some("x")), (2, Some("y")), (3, None)] {
+        let mut attrs = SearchAttributes::default();
+        if let Some(value) = value {
+            attrs.0.insert(
+                "CustomKeywordField".into(),
+                SearchAttrValue::Keyword(value.into()),
+            );
+            attrs.0.insert(
+                "CustomKeywordListField".into(),
+                SearchAttrValue::KeywordList(vec![value.into()]),
+            );
+        }
+        sink.apply(&record(id, attrs, None), 0).await.unwrap();
+    }
+    for field in ["CustomKeywordField", "CustomKeywordListField"] {
+        for (predicate, ids) in [
+            ("= 'a\0b'", vec![]),
+            (r"!= 'a\0b'", vec![1, 2]),
+            (r"IN ('x','y\0')", vec![1]),
+            (r"NOT IN ('x','y\0')", vec![2]),
+            (r"NOT IN ('\0','y\0')", vec![1, 2]),
+        ] {
+            let query = format!("{field} {predicate}");
+            let expected = ids
+                .into_iter()
+                .map(|id| RunKey(Uuid::from_u128(id)))
+                .collect();
+            assert_eq!(listed(&store, &query).await, expected, "{query}");
+        }
+    }
+    for predicate in [r"> 'a\0'", r"STARTS_WITH 'a\0'", r"BETWEEN 'a' AND 'z\0'"] {
+        let query = format!("CustomKeywordField {predicate}");
+        assert!(listed(&store, &query).await.is_empty());
+        assert_eq!(listed(&store, &format!("NOT ({query})")).await.len(), 2);
     }
 }

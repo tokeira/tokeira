@@ -1495,6 +1495,16 @@ async fn standalone_start_checks_search_attributes_in_order() {
             status.message().to_owned()
         }
     };
+    let mut attrs = keyword_attributes(&[("CustomKeywordField", 3)]);
+    attrs
+        .indexed_fields
+        .get_mut("CustomKeywordField")
+        .unwrap()
+        .data = br#""a\u0000b""#.to_vec();
+    assert_eq!(
+        refusal("nul", payloads(b"input"), attrs).await,
+        "invalid value for search attribute CustomKeywordField of type Keyword: value must not contain the NUL character (U+0000)."
+    );
     let unregistered: Vec<String> = (0..101).map(|i| format!("Unregistered{i:03}")).collect();
     let many: Vec<(&str, usize)> = unregistered.iter().map(|name| (name.as_str(), 1)).collect();
 

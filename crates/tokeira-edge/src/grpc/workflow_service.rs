@@ -48,6 +48,7 @@ use crate::{
         peer_transport::PeerChannel,
         translate,
     },
+    text_admission::check_text,
     translate::{batch, nexus, schedule, worker_heartbeat},
     workflow_service::{ActivityReplyToken, WorkerReply, WorkflowService},
 };
@@ -299,6 +300,7 @@ impl WorkflowServiceGrpc {
                 },
             ));
         }
+        check_text("WorkflowId", workflow_id).map_err(Status::invalid_argument)?;
         Ok(ctx)
     }
 
@@ -335,6 +337,8 @@ impl WorkflowServiceGrpc {
         identity: Option<&str>,
         workflow_id: &str,
     ) -> Result<(), Status> {
+        check_text("WorkflowId", workflow_id).map_err(Status::invalid_argument)?;
+        check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
         if activity_id.is_empty() {
             return Err(Status::invalid_argument(
                 "ActivityId is not set on request.",
@@ -947,6 +951,7 @@ fn chasm_activity_info(
 /// form (the Start path uses a distinct "activityId" message and is validated on its
 /// own path). Length is compared in bytes, matching the Go `len(string)` check.
 fn validate_sa_activity_id(activity_id: &str, max_id_length: usize) -> Result<(), Status> {
+    check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
     if activity_id.is_empty() {
         return Err(Status::invalid_argument("activity ID is required"));
     }
@@ -987,6 +992,8 @@ fn validate_sa_request_metadata(
     if !enabled {
         return Ok(());
     }
+    check_text("RequestId", request_id).map_err(Status::invalid_argument)?;
+    check_text("Identity", identity).map_err(Status::invalid_argument)?;
     if request_id.len() > max_id_length {
         return Err(Status::invalid_argument(format!(
             "request ID exceeds length limit. Length={} Limit={}",
@@ -2694,6 +2701,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .as_ref()
             .map(|namespace| namespace.namespace_id)
             .ok_or_else(|| Status::internal("worker shutdown admitted without namespace"))?;
+        check_text("TaskQueue", &req.task_queue).map_err(Status::invalid_argument)?;
+        check_text("TaskQueue", &req.sticky_task_queue).map_err(Status::invalid_argument)?;
         let shutdown_heartbeat = req.worker_heartbeat.map(|proto| {
             worker_heartbeat::worker_heartbeat_from_proto(
                 namespace_id,
@@ -2857,6 +2866,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DescribeScheduleResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::DescribeSchedule)
             .await?;
@@ -2935,6 +2945,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::ListScheduleMatchingTimesResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::ListScheduleMatchingTimes)
             .await?;
@@ -2966,6 +2977,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DeleteScheduleResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::DeleteSchedule)
             .await?;
@@ -3101,6 +3113,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let execution = update_ref
             .workflow_execution
             .ok_or_else(|| Status::invalid_argument("update_ref.workflow_execution is required"))?;
+        check_text("WorkflowId", &execution.workflow_id).map_err(Status::invalid_argument)?;
+        check_text("RunId", &execution.run_id).map_err(Status::invalid_argument)?;
         let update_id = update_ref.update_id;
         if update_id.is_empty() {
             return Err(Status::invalid_argument("update_ref.update_id is required"));
@@ -3742,6 +3756,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let spec = req
             .spec
             .ok_or_else(|| Status::invalid_argument("Rule Specification is not set."))?;
+        check_text("Workflow Rule Id", &spec.id).map_err(Status::invalid_argument)?;
         if spec.id.is_empty() {
             return Err(Status::invalid_argument("Workflow Rule ID is not set."));
         }
@@ -3772,6 +3787,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        check_text("Workflow Rule Id", &req.rule_id).map_err(Status::invalid_argument)?;
         if req.rule_id.is_empty() {
             return Err(Status::invalid_argument("Workflow Rule ID is not set."));
         }
@@ -3797,6 +3813,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        check_text("Workflow Rule Id", &req.rule_id).map_err(Status::invalid_argument)?;
         if req.rule_id.is_empty() {
             return Err(Status::invalid_argument("Workflow Rule ID is not set."));
         }
@@ -3852,6 +3869,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::UpdateTaskQueueConfig)
             .await?;
+        check_text("TaskQueue", &req.task_queue).map_err(Status::invalid_argument)?;
         if req.task_queue.trim().is_empty() {
             return Err(Status::invalid_argument("task queue is required"));
         }

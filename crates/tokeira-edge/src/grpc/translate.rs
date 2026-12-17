@@ -100,6 +100,7 @@ use workflow::{
 use super::payload_limits;
 use crate::{
     namespace_cache::NamespaceState,
+    text_admission::{check_text, check_version},
     translate::{
         ActivityExecutionSummary, CompletionCallback as EdgeCompletionCallback,
         CountActivityExecutionsRequest, CountActivityExecutionsResponse,
@@ -355,6 +356,9 @@ pub(crate) fn standalone_activity_options(
     if activity_type.is_empty() {
         return Err(invalid_argument("activityType is not set"));
     }
+    check_text("ActivityId", &request.activity_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("ActivityType", activity_type).map_err(ProtoConversionError::InvalidArgument)?;
     validate_activity_retry_policy(activity_retry_policy_with_defaults(
         request.retry_policy.as_ref(),
     ))?;
@@ -1427,6 +1431,7 @@ fn versioning_override_to_edge(
     let Some(override_) = override_ else {
         return Ok(None);
     };
+    check_override_text(Some(&override_)).map_err(ProtoConversionError::InvalidArgument)?;
     match override_.r#override {
         Some(Override::AutoUpgrade(true)) => return Ok(Some(VersioningOverride::AutoUpgrade)),
         Some(Override::Pinned(pinned)) => {
@@ -1528,6 +1533,40 @@ fn versioning_override_to_edge(
             "override behavior {behavior} not recognized"
         ))),
     }
+}
+
+// Batch updates defer ordinary validation errors to each execution. A
+// deployment that cannot be stored must be refused before creating the job.
+pub(crate) fn check_override_text(
+    value: Option<&workflow::VersioningOverride>,
+) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    match value.r#override.as_ref() {
+        Some(workflow::versioning_override::Override::Pinned(pinned)) => {
+            if let Some(version) = &pinned.version {
+                check_version(&version.deployment_name, &version.build_id)?;
+            }
+        }
+        // A one-time move stores only its target. The deprecated fields
+        // beside it are never read, so they cannot reach a text column
+        // (common/worker_versioning/worker_versioning.go:772-777,827-828 @ v1.32.0).
+        Some(workflow::versioning_override::Override::OneTime(one_time)) => {
+            if let Some(target) = &one_time.target_deployment_version {
+                check_version(&target.deployment_name, &target.build_id)?;
+            }
+        }
+        Some(workflow::versioning_override::Override::AutoUpgrade(_)) => {}
+        _ => {
+            if let Some(deployment) = &value.deployment {
+                check_version(&deployment.series_name, &deployment.build_id)?;
+            } else {
+                check_text("DeploymentVersion", &value.pinned_version)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Split a deprecated `<deployment_name>.<build_id>` version string at its
@@ -1829,6 +1868,9 @@ pub fn update_workflow_execution_options_request_to_edge(
     // An absent execution reads as an empty ID, whitespace is an ID like any
     // other, and the run ID's form is left to history.
     let execution = req.workflow_execution.unwrap_or_default();
+    check_text("WorkflowId", &execution.workflow_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("RunId", &execution.run_id).map_err(ProtoConversionError::InvalidArgument)?;
     if execution.workflow_id.is_empty() {
         return Err(invalid_argument("WorkflowId is not set on request."));
     }
@@ -1838,6 +1880,8 @@ pub fn update_workflow_execution_options_request_to_edge(
     let mut options = req
         .workflow_execution_options
         .ok_or_else(|| invalid_argument("WorkflowExecutionOptions is required"))?;
+    check_override_text(options.versioning_override.as_ref())
+        .map_err(ProtoConversionError::InvalidArgument)?;
     let time_skipping = options.time_skipping_config.take();
     let change = workflow_execution_options_change(Some(options), req.update_mask);
     if let Some(fault) = change.mask_fault {
@@ -2241,6 +2285,8 @@ pub(crate) fn validate_queue_partition(
     task_type: i32,
     report_stats: bool,
 ) -> Result<(), String> {
+    check_text("TaskQueue", &queue.name)?;
+    check_text("TaskQueue", &queue.normal_name)?;
     let partition = queue
         .name
         .strip_prefix("/_sys/")
@@ -2490,6 +2536,10 @@ pub(super) fn completion_deployment_options(
         sticky_without_normal_name,
         versioned.map(|options| (options.deployment_name.as_str(), options.build_id.as_str())),
     )?;
+    if let Some(options) = versioned {
+        check_version(&options.deployment_name, &options.build_id)
+            .map_err(ProtoConversionError::InvalidArgument)?;
+    }
     Ok(versioned.map(|options| WorkerDeploymentVersionRef {
         deployment_name: options.deployment_name.clone(),
         build_id: options.build_id.clone(),
@@ -2536,6 +2586,7 @@ fn sticky_spec_from_attributes(
         Some(queue) if !queue.name.is_empty() => queue.name.clone(),
         _ => return Ok(None),
     };
+    check_text("TaskQueue", &queue_name).map_err(ProtoConversionError::InvalidArgument)?;
     // v1.31.0 defaults an unset sticky schedule-to-start timeout to 5s
     // (`stickyScheduleToStartTimeout` handling in matching); 30s was the old
     // tokeira TTL default and is kept — no corpus leaf pins the default.
@@ -2557,6 +2608,8 @@ pub fn create_worker_deployment_to_edge(
     namespace_id: NamespaceId,
 ) -> Result<CreateDeployment, ProtoConversionError> {
     validate_deployment_name(&req.deployment_name)?;
+    check_text("DeploymentName", &req.deployment_name)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     Ok(CreateDeployment {
         namespace_id,
         deployment_name: DeploymentName(req.deployment_name),
@@ -2570,6 +2623,8 @@ pub fn describe_worker_deployment_to_edge(
     req: workflowservice::DescribeWorkerDeploymentRequest,
     namespace_id: NamespaceId,
 ) -> Result<DeploymentKey, ProtoConversionError> {
+    check_text("DeploymentName", &req.deployment_name)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     require_non_empty(
         &req.deployment_name,
         "DescribeWorkerDeploymentRequest.deployment_name",
@@ -2585,6 +2640,8 @@ pub fn delete_worker_deployment_to_edge(
     req: workflowservice::DeleteWorkerDeploymentRequest,
     namespace_id: NamespaceId,
 ) -> Result<DeleteDeployment, ProtoConversionError> {
+    check_text("DeploymentName", &req.deployment_name)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     require_non_empty(
         &req.deployment_name,
         "DeleteWorkerDeploymentRequest.deployment_name",
@@ -2624,6 +2681,13 @@ pub fn create_worker_deployment_version_to_edge(
         .ok_or(ProtoConversionError::MissingField(
             "WorkerDeploymentVersion",
         ))?;
+    check_version(&version.deployment_name, &version.build_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    if let Some(config) = &req.compute_config {
+        for (name, scaling) in &config.scaling_groups {
+            check_scaling_group(name, Some(scaling))?;
+        }
+    }
     Ok(CreateVersion {
         namespace_id,
         deployment_name: DeploymentName(version.deployment_name.clone()),
@@ -2640,6 +2704,7 @@ pub fn describe_worker_deployment_version_to_edge(
     req: workflowservice::DescribeWorkerDeploymentVersionRequest,
     namespace_id: NamespaceId,
 ) -> Result<DescribeVersion, ProtoConversionError> {
+    check_text("DeploymentVersion", &req.version).map_err(ProtoConversionError::InvalidArgument)?;
     let version = req
         .deployment_version
         .as_ref()
@@ -2663,6 +2728,7 @@ pub fn delete_worker_deployment_version_to_edge(
     req: workflowservice::DeleteWorkerDeploymentVersionRequest,
     namespace_id: NamespaceId,
 ) -> Result<DeleteVersion, ProtoConversionError> {
+    check_text("DeploymentVersion", &req.version).map_err(ProtoConversionError::InvalidArgument)?;
     let version = req
         .deployment_version
         .as_ref()
@@ -2717,10 +2783,14 @@ pub fn set_worker_deployment_current_version_to_edge(
     req: workflowservice::SetWorkerDeploymentCurrentVersionRequest,
     namespace_id: NamespaceId,
 ) -> Result<SetCurrent, ProtoConversionError> {
+    check_text("DeploymentName", &req.deployment_name)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     require_non_empty(
         &req.deployment_name,
         "SetWorkerDeploymentCurrentVersionRequest.deployment_name",
     )?;
+    check_text("DeploymentVersion", &req.version).map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("BuildId", &req.build_id).map_err(ProtoConversionError::InvalidArgument)?;
     let build_id = resolve_set_target_build_id(&req.deployment_name, &req.version, &req.build_id);
     Ok(SetCurrent {
         namespace_id,
@@ -2739,6 +2809,8 @@ pub fn set_worker_deployment_ramping_version_to_edge(
     req: workflowservice::SetWorkerDeploymentRampingVersionRequest,
     namespace_id: NamespaceId,
 ) -> Result<SetRamping, ProtoConversionError> {
+    check_text("DeploymentName", &req.deployment_name)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     require_non_empty(
         &req.deployment_name,
         "SetWorkerDeploymentRampingVersionRequest.deployment_name",
@@ -2748,6 +2820,8 @@ pub fn set_worker_deployment_ramping_version_to_edge(
             "SetWorkerDeploymentRampingVersionRequest.percentage",
         ));
     }
+    check_text("DeploymentVersion", &req.version).map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("BuildId", &req.build_id).map_err(ProtoConversionError::InvalidArgument)?;
     let build_id = resolve_set_target_build_id(&req.deployment_name, &req.version, &req.build_id);
     Ok(SetRamping {
         namespace_id,
@@ -2767,6 +2841,12 @@ pub fn update_worker_deployment_version_compute_config_to_edge(
     namespace_id: NamespaceId,
 ) -> Result<UpdateComputeConfig, ProtoConversionError> {
     let version = worker_deployment_version_to_domain(req.deployment_version.as_ref())?;
+    for (name, update) in &req.compute_config_scaling_groups {
+        check_scaling_group(name, update.scaling_group.as_ref())?;
+    }
+    for name in &req.remove_compute_config_scaling_groups {
+        check_text("ScalingGroup", name).map_err(ProtoConversionError::InvalidArgument)?;
+    }
     Ok(UpdateComputeConfig {
         namespace_id,
         deployment_name: version.deployment_name,
@@ -2787,6 +2867,12 @@ pub fn validate_worker_deployment_version_compute_config_to_edge(
     namespace_id: NamespaceId,
 ) -> Result<ValidateComputeConfig, ProtoConversionError> {
     let version = worker_deployment_version_to_domain(req.deployment_version.as_ref())?;
+    for (name, update) in &req.compute_config_scaling_groups {
+        check_scaling_group(name, update.scaling_group.as_ref())?;
+    }
+    for name in &req.remove_compute_config_scaling_groups {
+        check_text("ScalingGroup", name).map_err(ProtoConversionError::InvalidArgument)?;
+    }
     Ok(ValidateComputeConfig {
         namespace_id,
         namespace_name: req.namespace,
@@ -2807,6 +2893,7 @@ pub fn update_worker_deployment_version_metadata_to_edge(
     req: workflowservice::UpdateWorkerDeploymentVersionMetadataRequest,
     namespace_id: NamespaceId,
 ) -> Result<UpdateMetadata, ProtoConversionError> {
+    check_text("DeploymentVersion", &req.version).map_err(ProtoConversionError::InvalidArgument)?;
     let version = req
         .deployment_version
         .as_ref()
@@ -2835,6 +2922,8 @@ pub fn set_worker_deployment_manager_to_edge(
     req: workflowservice::SetWorkerDeploymentManagerRequest,
     namespace_id: NamespaceId,
 ) -> Result<SetManager, ProtoConversionError> {
+    check_text("DeploymentName", &req.deployment_name)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     require_non_empty(
         &req.deployment_name,
         "SetWorkerDeploymentManagerRequest.deployment_name",
@@ -3114,6 +3203,8 @@ fn worker_deployment_version_to_domain(
             "WorkerDeploymentVersion.deployment_name/build_id",
         ));
     }
+    check_version(&value.deployment_name, &value.build_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     Ok(WorkerDeploymentVersionKey {
         deployment_name: DeploymentName(value.deployment_name.clone()),
         build_id: DeploymentBuildId(value.build_id.clone()),
@@ -3158,6 +3249,7 @@ fn validate_workflow_id(workflow_id: &str) -> Result<(), ProtoConversionError> {
     if exceeds_id_length_limit(workflow_id) {
         return Err(exceeds_maximum_allowed_length("WorkflowId", workflow_id));
     }
+    check_text("WorkflowId", workflow_id).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(())
 }
 
@@ -3200,10 +3292,12 @@ fn validate_signal_with_start_names<'a>(
             workflow_type,
         ));
     }
+    check_text("WorkflowType", workflow_type).map_err(ProtoConversionError::InvalidArgument)?;
     let task_queue = validate_user_task_queue(task_queue)?;
     if exceeds_id_length_limit(request_id) {
         return Err(exceeds_maximum_allowed_length("Request ID", request_id));
     }
+    check_text("RequestId", request_id).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(task_queue)
 }
 
@@ -3216,6 +3310,9 @@ fn validate_execution(
 ) -> Result<(&proto_common::WorkflowExecution, Option<String>), ProtoConversionError> {
     let execution =
         execution.ok_or_else(|| invalid_argument("Execution is not set on request."))?;
+    check_text("WorkflowId", &execution.workflow_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("RunId", &execution.run_id).map_err(ProtoConversionError::InvalidArgument)?;
     if execution.workflow_id.is_empty() {
         return Err(invalid_argument("WorkflowId is not set on request."));
     }
@@ -3250,6 +3347,7 @@ fn validate_workflow_type(
     if exceeds_id_length_limit(name) {
         return Err(invalid_argument("WorkflowType length exceeds limit."));
     }
+    check_text("WorkflowType", name).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(())
 }
 
@@ -3273,6 +3371,7 @@ fn validate_request_id_length(request_id: &str) -> Result<(), ProtoConversionErr
     if exceeds_id_length_limit(request_id) {
         return Err(invalid_argument("RequestId length exceeds limit."));
     }
+    check_text("RequestId", request_id).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(())
 }
 
@@ -3282,6 +3381,7 @@ pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConver
     if exceeds_id_length_limit(identity) {
         return Err(invalid_argument("Identity length exceeds limit."));
     }
+    check_text("Identity", identity).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(())
 }
 
@@ -3306,6 +3406,8 @@ pub(crate) fn validate_user_task_queue(
         // reserved prefix is checked on root partitions alone.
         return Err(invalid_argument("taskQueue length exceeds limit"));
     }
+    check_text("TaskQueue", &task_queue.normal_name)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     reject_internal_per_ns_task_queue(&task_queue.name)?;
     Ok(task_queue)
 }
@@ -3506,6 +3608,19 @@ fn conflict_token_from_proto(
 
 fn conflict_token_to_proto(value: ConflictToken) -> Vec<u8> {
     value.0.to_vec()
+}
+
+// These strings also become keys on provider actions after reconciliation.
+fn check_scaling_group(
+    name: &str,
+    scaling: Option<&compute_proto::ComputeConfigScalingGroup>,
+) -> Result<(), ProtoConversionError> {
+    check_text("ScalingGroup", name).map_err(ProtoConversionError::InvalidArgument)?;
+    if let Some(provider) = scaling.and_then(|scaling| scaling.provider.as_ref()) {
+        check_text("NexusEndpoint", &provider.nexus_endpoint)
+            .map_err(ProtoConversionError::InvalidArgument)?;
+    }
+    Ok(())
 }
 
 fn compute_config_to_domain(value: Option<&compute_proto::ComputeConfig>) -> ComputeConfig {
@@ -4094,6 +4209,15 @@ pub(crate) fn translate_completion(
         })
         .unzip();
     let remaining_messages: Vec<ProtocolMessageDto> = Vec::new();
+    check_text("BinaryChecksum", &req.binary_checksum)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    if let Some(stamp) = &req.worker_version_stamp {
+        check_text("BuildId", &stamp.build_id).map_err(ProtoConversionError::InvalidArgument)?;
+    }
+    if let Some(deployment) = &req.deployment {
+        check_version(&deployment.series_name, &deployment.build_id)
+            .map_err(ProtoConversionError::InvalidArgument)?;
+    }
     let completion_deployment = if versioned_options.is_some() {
         tokeira_runtime::CompletionDeployment::VersionedOptions
     } else if req.deployment.is_some() {
@@ -5965,6 +6089,7 @@ pub fn list_task_queue_partitions_request_to_edge(
     let task_queue = req.task_queue.ok_or(ProtoConversionError::MissingField(
         "ListTaskQueuePartitionsRequest.task_queue",
     ))?;
+    check_text("TaskQueue", &task_queue.name).map_err(ProtoConversionError::InvalidArgument)?;
     if task_queue.name.trim().is_empty() {
         return Err(ProtoConversionError::MissingField(
             "ListTaskQueuePartitionsRequest.task_queue.name",
@@ -6956,6 +7081,13 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
 ) -> Result<WorkflowCommand, ProtoConversionError> {
     use command::command::Attributes;
 
+    if let Some(refusal) = cmd
+        .attributes
+        .as_ref()
+        .and_then(crate::text_admission::command_refusal)
+    {
+        return Ok(refusal);
+    }
     if let Some(invalid) = invalid_command_duration(cmd.attributes.as_ref()) {
         return Ok(invalid);
     }
@@ -8467,6 +8599,11 @@ pub(crate) fn activity_options_patch_to_edge(
     let selected = |field| {
         !restore_original && crate::workflow_service::option_field_selected(update_mask, field)
     };
+    if selected("task_queue")
+        && let Some(queue) = &value.task_queue
+    {
+        check_text("TaskQueue", &queue.name).map_err(ProtoConversionError::InvalidArgument)?;
+    }
     let mut value = value.clone();
     mask_activity_priority(&mut value, update_mask, restore_original);
     for (field, duration) in [
@@ -8536,6 +8673,9 @@ fn validate_activity_target<A>(
     activity: Option<A>,
 ) -> Result<(proto_common::WorkflowExecution, A), ProtoConversionError> {
     let execution = execution.unwrap_or_default();
+    check_text("WorkflowId", &execution.workflow_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("RunId", &execution.run_id).map_err(ProtoConversionError::InvalidArgument)?;
     if execution.workflow_id.is_empty() {
         return Err(invalid_argument("WorkflowId is not set on request."));
     }
@@ -8747,6 +8887,7 @@ pub fn pause_activity_to_edge(
 ) -> Result<crate::translate::PauseActivityRequest, ProtoConversionError> {
     use workflowservice::pause_activity_request::Activity;
     let (execution, activity) = validate_activity_target(req.execution, req.activity)?;
+    check_text("RequestId", &req.request_id).map_err(ProtoConversionError::InvalidArgument)?;
     let target = match activity {
         Activity::Id(activity_id) => crate::translate::ActivityTarget::Id(activity_id),
         Activity::Type(activity_type) => crate::translate::ActivityTarget::Type(activity_type),
@@ -8886,6 +9027,7 @@ pub fn cancel_request_to_edge(
 ) -> Result<crate::translate::RequestCancelWorkflowExecutionRequest, ProtoConversionError> {
     // service/frontend/workflow_handler.go:2179-2185 @ v1.31.0.
     let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
+    check_text("RequestId", &req.request_id).map_err(ProtoConversionError::InvalidArgument)?;
     validate_links(&req.links)?;
     Ok(crate::translate::RequestCancelWorkflowExecutionRequest {
         namespace: req.namespace,
@@ -8953,6 +9095,11 @@ fn validate_update_id_length(
         .map_or("", |meta| meta.update_id.as_str());
     if exceeds_id_length_limit(update_id) {
         return Err(invalid_argument("UpdateId length exceeds limit."));
+    }
+    check_text("UpdateId", update_id).map_err(ProtoConversionError::InvalidArgument)?;
+    if let Some(request) = request {
+        check_text("RequestId", &request.request_id)
+            .map_err(ProtoConversionError::InvalidArgument)?;
     }
     Ok(())
 }

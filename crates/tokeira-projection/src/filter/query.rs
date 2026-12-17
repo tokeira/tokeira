@@ -79,8 +79,7 @@ pub struct QueryRefusal(pub String);
 ///
 /// An empty workflow query still selects the default division. Errors are
 /// a [`QueryRefusal`] for conversion failures, an `AttributeLookupError` for
-/// registry failures, or a deferred SQL failure for a scalar tuple or a
-/// zero byte in a Keyword or KeywordList literal.
+/// registry failures, or a deferred SQL failure for a scalar tuple.
 /// The query service supplies the operation name for the last case.
 pub async fn compile_query<S: VisibilityStore + ?Sized>(
     input: Option<&str>,
@@ -237,6 +236,10 @@ async fn resolve_field<S: VisibilityStore + ?Sized>(
     store: &S,
     surface: QuerySurface,
 ) -> Result<Option<Resolved>> {
+    // No registry name can contain NUL. Avoid binding an impossible name.
+    if name.contains('\0') {
+        return Ok(None);
+    }
     if surface == QuerySurface::Component && matches!(name, NAMESPACE_DIVISION | "archetype") {
         // The embedder contract: both names are the archetype-id column, compared as
         // a division name or id (`archetype_division_to_id`).
@@ -454,12 +457,11 @@ enum Read {
 }
 
 impl Read {
-    fn contains_nul(&self) -> bool {
-        match self {
-            Self::Go(GoValue::Str(text)) => text.contains('\0'),
-            Self::Tuple(items) => items.iter().any(Self::contains_nul),
-            _ => false,
-        }
+    fn impossible_keyword(&self, column: &Resolved) -> bool {
+        matches!(
+            column.attr_type,
+            SearchAttrType::Keyword | SearchAttrType::KeywordList
+        ) && matches!(self, Self::Go(GoValue::Str(text)) if text.contains('\0'))
     }
 
     fn into_filter_value(self, attr_type: SearchAttrType) -> FilterValue {
@@ -538,24 +540,19 @@ struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    // PostgreSQL receives even nested strings inline, including members
-    // that cannot match. A NUL terminates that SQL before execution
-    // (common/persistence/visibility/store/sql/query_converter.go:265-293,
-    // common/persistence/sql/sqlplugin/postgresql/query_converter.go:135-139,187-191,237-246
-    // @ v1.32.0). A Text phrase has its own word separator rules.
-    fn check_keyword(&mut self, column: &Resolved, value: &Read) {
-        if matches!(
-            column.attr_type,
-            SearchAttrType::Keyword | SearchAttrType::KeywordList
-        ) && value.contains_nul()
-        {
-            // A NUL ends the statement before PostgreSQL resolves any
-            // operator, even a scalar/tuple comparison earlier in the SQL.
-            // It must replace a recorded ScalarTuple failure.
-            self.sql_failure = Some(SqlFailure {
-                cause: SqlFailureCause::KeywordNul,
-                grouped: false,
-            });
+    // DSQL cannot bind NUL. Empty membership is false for every present
+    // value and unknown for an absent one, including under NOT. This keeps
+    // the membership semantics of common/persistence/sql/sqlplugin/mysql/query_converter.go:77-110
+    // @ v1.32.0 without sending the literal to either store.
+    fn no_match(field: FieldRef, negated: bool) -> FilterExpr {
+        let empty = FilterExpr::In {
+            field,
+            values: Vec::new(),
+        };
+        if negated {
+            FilterExpr::Not(Box::new(empty))
+        } else {
+            empty
         }
     }
 
@@ -751,8 +748,6 @@ impl<'a> Compiler<'a> {
         }
         let low = read_value(alias, column, from)?;
         let high = read_value(alias, column, to)?;
-        self.check_keyword(column, &low);
-        self.check_keyword(column, &high);
         // PostgreSQL expands BETWEEN into inclusive bounds, and NOT
         // BETWEEN into the two strict comparisons outside the range
         // (common/persistence/visibility/store/sql/query_converter.go:228-249 @ v1.32.0).
@@ -761,6 +756,9 @@ impl<'a> Compiler<'a> {
         }
         if matches!(high, Read::Tuple(_)) {
             return Ok(self.scalar_tuple(column, if negated { ">" } else { "<=" }));
+        }
+        if low.impossible_keyword(column) || high.impossible_keyword(column) {
+            return Ok(Some(Self::no_match(column.field.clone(), negated)));
         }
         let between = FilterExpr::Between {
             field: column.field.clone(),
@@ -784,7 +782,6 @@ impl<'a> Compiler<'a> {
     ) -> Refused<Option<FilterExpr>> {
         let (alias, column) = self.column(left)?;
         let read = read_value(alias, column, right)?;
-        self.check_keyword(column, &read);
         if !operator_allowed(column.attr_type, op) {
             return refuse(format!(
                 "operation is not supported: operator '{}' not supported for {} type search attribute '{alias}'",
@@ -793,6 +790,12 @@ impl<'a> Compiler<'a> {
             ));
         }
         let field = column.field.clone();
+        if read.impossible_keyword(column) {
+            return Ok(Some(Self::no_match(
+                field,
+                matches!(op, ComparisonOp::Ne | ComparisonOp::NotStartsWith),
+            )));
+        }
         match op {
             ComparisonOp::In | ComparisonOp::NotIn => {
                 let Read::Tuple(items) = read else {
@@ -818,7 +821,9 @@ impl<'a> Compiler<'a> {
                             if op == ComparisonOp::In { "=" } else { "<>" },
                         ));
                     }
-                    values.push(item.into_filter_value(column.attr_type));
+                    if !item.impossible_keyword(column) {
+                        values.push(item.into_filter_value(column.attr_type));
+                    }
                 }
                 let in_list = FilterExpr::In { field, values };
                 Ok(Some(if op == ComparisonOp::NotIn {
@@ -857,15 +862,7 @@ impl<'a> Compiler<'a> {
                             ));
                         }
                         SearchAttrType::KeywordList => {
-                            let empty = FilterExpr::In {
-                                field,
-                                values: Vec::new(),
-                            };
-                            return Ok(Some(if op == ComparisonOp::Ne {
-                                FilterExpr::Not(Box::new(empty))
-                            } else {
-                                empty
-                            }));
+                            return Ok(Some(Self::no_match(field, op == ComparisonOp::Ne)));
                         }
                         _ => {
                             return Ok(self.scalar_tuple(

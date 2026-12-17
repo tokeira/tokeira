@@ -1926,6 +1926,13 @@ impl WorkflowService {
         action: Action,
         heartbeat: &tokeira_types::WorkerHeartbeat,
     ) -> EdgeResult<()> {
+        crate::text_admission::check_text("TaskQueue", &heartbeat.task_queue.0)
+            .map_err(EdgeError::BadRequest)?;
+        crate::text_admission::check_version(
+            heartbeat.deployment_name.as_deref().unwrap_or_default(),
+            heartbeat.build_id.as_deref().unwrap_or_default(),
+        )
+        .map_err(EdgeError::BadRequest)?;
         self.interceptors
             .authorize_worker_operation_target(
                 context,
@@ -2691,6 +2698,7 @@ impl WorkflowService {
         &self,
         namespace: &str,
     ) -> EdgeResult<tokeira_types::NamespaceId> {
+        crate::text_admission::check_text("Namespace", namespace).map_err(EdgeError::BadRequest)?;
         let resolved = self
             .namespaces
             .get(namespace)
@@ -4741,6 +4749,8 @@ impl WorkflowService {
         for candidate in names.iter().filter_map(|name| {
             tokeira_projection::filter::schedule_attribute_custom_candidate(name)
         }) {
+            crate::text_admission::check_text("SearchAttributeName", candidate)
+                .map_err(EdgeError::BadRequest)?;
             match self
                 .visibility
                 .search_attribute_types(namespace_id, &[candidate.to_owned()])
@@ -9600,6 +9610,13 @@ impl WorkflowService {
                     &req.identity,
                 )?;
 
+                crate::text_admission::check_text("WorkflowId", &req.workflow_id)
+                    .map_err(EdgeError::BadRequest)?;
+                crate::text_admission::check_text(
+                    "RunId",
+                    req.run_id.as_deref().unwrap_or_default(),
+                )
+                .map_err(EdgeError::BadRequest)?;
                 // The workflow lease refuses an empty id after the lengths
                 // (`pauseworkflow/api.go:34-45 @ v1.32.0`).
                 if req.workflow_id.is_empty() {
@@ -9661,6 +9678,13 @@ impl WorkflowService {
                     &req.identity,
                 )?;
 
+                crate::text_admission::check_text("WorkflowId", &req.workflow_id)
+                    .map_err(EdgeError::BadRequest)?;
+                crate::text_admission::check_text(
+                    "RunId",
+                    req.run_id.as_deref().unwrap_or_default(),
+                )
+                .map_err(EdgeError::BadRequest)?;
                 // The workflow lease refuses an empty id after the lengths
                 // (`unpauseworkflow/api.go:34-45 @ v1.32.0`).
                 if req.workflow_id.is_empty() {
@@ -10919,15 +10943,17 @@ pub(crate) fn validate_poll_versioning(
     deployment_name: Option<&str>,
     build_id: Option<&str>,
 ) -> EdgeResult<()> {
+    let name = deployment_name.unwrap_or_default();
+    let build = build_id.unwrap_or_default();
     crate::grpc::translate::validate_versioning_info(
         metadata,
         is_sticky && normal_name.is_none_or(str::is_empty),
-        scoped_versioned.then_some((
-            deployment_name.unwrap_or_default(),
-            build_id.unwrap_or_default(),
-        )),
+        scoped_versioned.then_some((name, build)),
     )
-    .map_err(|error| EdgeError::BadRequest(error.to_string()))
+    .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
+    // Legacy routes also reach DSQL, even though only VERSIONED options
+    // require both fields. Preserve the first versioning error above.
+    crate::text_admission::check_version(name, build).map_err(EdgeError::BadRequest)
 }
 
 /// Render v1.31.0's `WorkflowExecutionAlreadyStarted` message for a start

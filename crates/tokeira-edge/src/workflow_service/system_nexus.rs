@@ -146,6 +146,9 @@ fn system_request(attrs: &Schedule, namespace: &str, gate: bool) -> EdgeResult<R
 }
 
 fn endpoint_refusal(registry: &NexusEndpointRegistry, name: &str) -> Option<String> {
+    if let Err(reason) = crate::text_admission::check_text("NexusEndpoint", name) {
+        return Some(reason);
+    }
     registry
         .resolve(name)
         .is_none()
@@ -221,6 +224,8 @@ impl WorkflowService {
             if attrs.endpoint == SYSTEM_NEXUS_ENDPOINT {
                 let result = async {
                     let request = system_request(attrs, &reply.namespace, enabled())?;
+                    translate::check_override_text(request.versioning_override.as_ref())
+                        .map_err(EdgeError::BadRequest)?;
                     if request.search_attributes.is_some() {
                         crate::search_attribute_admission::admit(
                             self.visibility.as_ref(),

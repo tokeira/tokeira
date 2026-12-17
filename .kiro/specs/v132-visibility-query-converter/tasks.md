@@ -337,7 +337,7 @@ has a required property-based test task. Corpus checkpoints run the named suites
       The parser shares one expression frame across both Boolean operators.
     - _Requirements: 3.5, 13.13, 13.15, 13.17–13.18_
   - [x] 3.10 Preserve SQL error status on workflow and activity visibility reads.
-    - DONE. `keyword_nul_fails_at_execution_even_with_no_matching_rows`
+    - DONE. `keyword_nul_is_valid_for_lists_and_counts`
       checks both attribute types. `lists_convert_before_decoding_then_execute`
       checks precedence. The `visibility_reads_` tests exercise List, Count,
       Scan and archived List through gRPC. A failing store covers both
@@ -365,3 +365,10 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - DONE. Tests cover both arms at the depth boundary, syntax precedence,
       the converter's COLLATE diagnostics and exact batch validation errors.
     - _Requirements: 2.4, 2.9–2.10, 13.4, 13.16_
+
+  - [x] 3.15 Refuse NUL in incoming DSQL text and preserve query semantics.
+    - DONE. The edge checks direct calls, nested starts and commands. The
+      history codec and replay test preserve accepted strings. Query tests
+      cover absence, negation, mixed lists, batch selectors and DSQL
+      parameters. An ignored live test checks the DSQL text restriction.
+    - _Requirements: 13.20, 13.23–13.25_

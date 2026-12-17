@@ -239,7 +239,7 @@ async fn visibility_reads_keep_persistence_limits_and_provider_errors() {
 }
 
 #[tokio::test]
-async fn batch_list_preserves_persistence_limits_during_attribute_lookup() {
+async fn batch_list_handles_nul_and_preserves_persistence_limits_during_attribute_lookup() {
     let ctx = crate::BatchDispatchContext {
         namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
         namespace_name: "default".into(),
@@ -253,6 +253,15 @@ async fn batch_list_preserves_persistence_limits_during_attribute_lookup() {
             is_long_poll: false,
         },
     };
+    let online = service(Arc::new(VisibilityQueryService::new(
+        InMemoryVisibilityStore::default(),
+    )));
+    let page = online
+        .inner
+        .list_workflows_batch_internal(&ctx, Some(r"WorkflowId = 'a\0b'".into()), None)
+        .await
+        .unwrap();
+    assert!(page.executions.is_empty());
     let error = FailingStore::AtCapacity
         .service()
         .inner
@@ -311,23 +320,13 @@ async fn read_errors(service: &WorkflowServiceGrpc, query: &str, token: &[u8]) -
 #[tokio::test]
 async fn visibility_reads_report_database_failures_as_unavailable() {
     let offline = FailingStore::Offline.service();
-    let online = service(Arc::new(VisibilityQueryService::new(
-        InMemoryVisibilityStore::default(),
-    )));
-    for (target, query, message) in [
-        (&offline, "", "database offline"),
-        (
-            &online,
-            r"WorkflowId = 'a\0b'",
-            "PostgreSQL text cannot contain a zero byte",
-        ),
-    ] {
-        for (index, error) in read_errors(target, query, &[]).await.iter().enumerate() {
+    for query in ["", r"WorkflowId = 'a\0b'"] {
+        for (index, error) in read_errors(&offline, query, &[]).await.iter().enumerate() {
             let op = if index == 3 { "Count" } else { "List" };
             assert_eq!(error.code(), Code::Unavailable, "{error}");
             assert_eq!(
                 error.message(),
-                format!("{op}WorkflowExecutions operation failed.: {message}")
+                format!("{op}WorkflowExecutions operation failed.: database offline")
             );
         }
     }
@@ -343,7 +342,7 @@ async fn visibility_reads_preserve_query_and_cursor_refusals() {
         assert!(error.message().starts_with("invalid query: "));
     }
     let [list, scan, archived, count] =
-        read_errors(&service, r"WorkflowId = 'a\0b'", b"garbage").await;
+        read_errors(&service, "WorkflowId = ('x','y')", b"garbage").await;
     for error in [list, scan, archived] {
         assert_eq!(error.code(), Code::InvalidArgument);
     }

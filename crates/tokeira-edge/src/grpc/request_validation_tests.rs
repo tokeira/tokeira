@@ -3477,3 +3477,145 @@ proptest! {
         prop_assert_eq!(error.as_ref().map(tonic::Status::message), expected);
     }
 }
+
+#[test]
+fn nul_in_start_keys_is_an_argument_error_and_input_bytes_are_opaque() {
+    for field in ["WorkflowId", "WorkflowType", "TaskQueue", "RequestId"] {
+        let mut request = start();
+        let mut signal = signal_with_start();
+        match field {
+            "WorkflowId" => {
+                request.workflow_id.push('\0');
+                signal.workflow_id.push('\0');
+            }
+            "WorkflowType" => {
+                request.workflow_type.as_mut().unwrap().name.push('\0');
+                signal.workflow_type.as_mut().unwrap().name.push('\0');
+            }
+            "TaskQueue" => {
+                request.task_queue = Some(normal_queue("q\0"));
+                signal.task_queue = request.task_queue.clone();
+            }
+            _ => {
+                request.request_id.push('\0');
+                signal.request_id.push('\0');
+            }
+        }
+        for error in [
+            start_request_to_edge(request).unwrap_err(),
+            signal_with_start_request_to_edge(signal).unwrap_err(),
+        ] {
+            let status = proto_conversion_status(error);
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                format!("{field} must not contain the NUL character (U+0000).")
+            );
+        }
+    }
+    let mut request = start();
+    request.input = Some(proto_common::Payloads {
+        payloads: vec![proto_common::Payload {
+            data: vec![0, 1, 0],
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        start_request_to_edge(request).unwrap().input.0[0].data,
+        [0, 1, 0]
+    );
+}
+
+#[test]
+fn nul_in_worker_routing_and_activity_keys_is_refused() {
+    let mut activity = workflowservice::StartActivityExecutionRequest {
+        activity_id: "id\0".into(),
+        activity_type: Some(proto_common::ActivityType {
+            name: "type".into(),
+        }),
+        ..Default::default()
+    };
+    assert!(
+        standalone_activity_options(&activity, 1000)
+            .unwrap_err()
+            .to_string()
+            .contains("ActivityId must not")
+    );
+    activity.activity_id = "id".into();
+    activity.activity_type.as_mut().unwrap().name.push('\0');
+    assert!(
+        standalone_activity_options(&activity, 1000)
+            .unwrap_err()
+            .to_string()
+            .contains("ActivityType must not")
+    );
+    for (name, build, field) in [("v\0", "b", "DeploymentName"), ("v", "b\0", "BuildId")] {
+        let request = workflowservice::CreateWorkerDeploymentVersionRequest {
+            deployment_version: Some(deployment_proto::WorkerDeploymentVersion {
+                deployment_name: name.into(),
+                build_id: build.into(),
+            }),
+            ..Default::default()
+        };
+        let error =
+            create_worker_deployment_version_to_edge(request, NamespaceId::new()).unwrap_err();
+        assert!(error.to_string().starts_with(field));
+    }
+    let sticky = taskqueue_proto::StickyExecutionAttributes {
+        worker_task_queue: Some(normal_queue("sticky\0")),
+        ..Default::default()
+    };
+    assert!(
+        sticky_spec_from_attributes(false, Some(&sticky))
+            .unwrap_err()
+            .to_string()
+            .starts_with("TaskQueue")
+    );
+}
+
+#[test]
+#[allow(deprecated)]
+fn nul_in_one_time_target_is_refused_and_unread_fields_beside_it_are_not() {
+    let one_time = |name: &str, build: &str| workflow::VersioningOverride {
+        r#override: Some(workflow::versioning_override::Override::OneTime(
+            workflow::versioning_override::OneTimeOverride {
+                target_deployment_version: Some(deployment_proto::WorkerDeploymentVersion {
+                    deployment_name: name.into(),
+                    build_id: build.into(),
+                }),
+            },
+        )),
+        ..Default::default()
+    };
+    for (value, field) in [
+        (one_time("d\0", "b"), "DeploymentName"),
+        (one_time("d", "b\0"), "BuildId"),
+    ] {
+        let mut request = start();
+        request.versioning_override = Some(value.clone());
+        let status = proto_conversion_status(start_request_to_edge(request).unwrap_err());
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            format!("{field} must not contain the NUL character (U+0000).")
+        );
+        assert_eq!(
+            check_override_text(Some(&value)),
+            Err(format!(
+                "{field} must not contain the NUL character (U+0000)."
+            ))
+        );
+    }
+    // A one-time override never reads the deprecated fields beside it, so
+    // they are never stored and need no check.
+    let mut beside = one_time("d", "b");
+    beside.deployment = Some(deployment_proto::Deployment {
+        series_name: "legacy\0".into(),
+        build_id: "b".into(),
+    });
+    beside.pinned_version = "legacy\0.b".into();
+    assert_eq!(check_override_text(Some(&beside)), Ok(()));
+    let mut request = start();
+    request.versioning_override = Some(beside);
+    start_request_to_edge(request).unwrap();
+}

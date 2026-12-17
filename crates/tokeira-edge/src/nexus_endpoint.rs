@@ -316,6 +316,8 @@ impl NexusEndpointAdmin {
 
         // Name (`getEndpointNameIssues`): empty short-circuits the rest of the name
         // checks (matching the Go `return issues` after the empty append).
+        crate::text_admission::check_text("NexusEndpoint", &spec.name)
+            .map_err(EdgeError::BadRequest)?;
         let name = spec.name.clone();
         if name.is_empty() {
             issues.push("endpoint name not set".to_owned());
@@ -349,6 +351,8 @@ impl NexusEndpointAdmin {
 
         let translated_target = match target {
             nexus_v1::endpoint_target::Variant::Worker(worker) => {
+                crate::text_admission::check_text("Namespace", &worker.namespace)
+                    .map_err(EdgeError::BadRequest)?;
                 if worker.namespace.is_empty() {
                     issues.push("target namespace not set".to_owned());
                     // No id to resolve; leave a placeholder, the issues abort below.
@@ -563,6 +567,7 @@ fn validate_delete_request(req: &operatorservice::DeleteNexusEndpointRequest) ->
 /// `invalid target task queue: %q`). Client starts share it for the name's
 /// length and prefix checks.
 pub(crate) fn validate_task_queue(task_queue: &str, max_length: usize) -> Result<(), String> {
+    crate::text_admission::check_text("TaskQueue", task_queue)?;
     if task_queue.is_empty() {
         return Err("taskQueue is not set".to_owned());
     }

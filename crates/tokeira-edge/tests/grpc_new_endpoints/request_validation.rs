@@ -1648,6 +1648,21 @@ fn multi_operation_start_error(status: &tonic::Status) -> String {
 async fn a_starts_search_attributes_are_checked_against_the_registry() {
     let refusals: Vec<(Vec<(&str, Payload)>, &str)> = vec![
         (
+            vec![("CustomKeyword", typed(r#""a\u0000b""#, "Text"))],
+            "invalid value for search attribute CustomKeyword of type Keyword: value must not contain the NUL character (U+0000).",
+        ),
+        (
+            vec![(
+                "CustomList",
+                typed(r#"["first","a\u0000b"]"#, "KeywordList"),
+            )],
+            "invalid value for search attribute CustomList of type KeywordList: value must not contain the NUL character (U+0000).",
+        ),
+        (
+            vec![("bad\0name", typed(r#""ok""#, "Keyword"))],
+            "SearchAttributeName must not contain the NUL character (U+0000).",
+        ),
+        (
             vec![("Unregistered", typed("\"a\"", "Keyword"))],
             "Namespace default has no mapping defined for search attribute Unregistered",
         ),

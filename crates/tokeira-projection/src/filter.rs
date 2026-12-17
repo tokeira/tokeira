@@ -40,8 +40,6 @@ pub(crate) enum SqlFailureCause {
         column_type: &'static str,
         operator: &'static str,
     },
-    #[error("PostgreSQL text cannot contain a zero byte")]
-    KeywordNul,
 }
 
 /// Preserves registry availability failures separately from invalid predicates.

@@ -156,23 +156,73 @@ elements using JSON containment, preserving case and spaces
 (`common/persistence/sql/sqlplugin/sqlite/query_converter.go:37-148 @ v1.32.0`,
 `common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124,212-246 @ v1.32.0`).
 
-**Keyword and KeywordList literals follow PostgreSQL.** A zero byte in
-either kind of literal fails execution. For example, `Tags IN ('a','b\0')`
-returns `UNAVAILABLE`. PostgreSQL is the reference where SQL stores
-differ because DSQL uses its dialect. Text has the separate phrase rule
-above. Admission still accepts a zero byte in an otherwise valid string
-(`common/searchattribute/validator.go:79-198,203-231 @ v1.32.0`,
-`common/searchattribute/sadefs/encode_value.go:75-91 @ v1.32.0`).
+**Decision to refuse NUL on receipt.** Tokeira refuses U+0000 in request
+values destined for DSQL text. For example, a start with `"a\u0000b"` as
+the JSON value of a Keyword named Owner returns `INVALID_ARGUMENT` with
+`invalid value for search attribute Owner of type Keyword: value must not contain the NUL character (U+0000).`
+The caller can remove the character and retry. Accepting the request
+could commit a run whose visibility update can never be written.
 
-Temporal puts each quoted string into the SQL, including the values
-inside a JSON containment test. The escape map preserves NUL
-(`common/persistence/visibility/store/sql/query_converter.go:25-34,162-213,265-293 @ v1.32.0`,
-`common/persistence/sql/sqlplugin/postgresql/query_converter.go:135-139,183-191,212-246 @ v1.32.0`).
-The pgx terminator described above cuts the statement short. Tokeira
-binds values as parameters. Both Tokeira stores report the operation
-prefix and `PostgreSQL text cannot contain a zero byte`. This explains
-the restriction without exposing input or claiming a driver diagnostic
-for a statement Tokeira never sends.
+NUL is valid UTF-8, encoded as the single byte `0x00`. Temporal accepts
+it in strings. Its search attribute validator checks for invalid UTF-8
+after decoding each string or list element
+(`common/searchattribute/sadefs/encode_value.go:62-90 @ v1.32.0`,
+`common/searchattribute/validator.go:155-169 @ v1.32.0`).
+MySQL, SQLite and Elasticsearch can hold the value. With PostgreSQL the
+request succeeds and the later visibility write to JSONB fails. The
+visibility task retries and reaches the dead-letter queue under the
+default policy
+(`service/history/visibility_queue_task_executor.go:216-233 @ v1.32.0`,
+`common/persistence/sql/sqlplugin/postgresql/visibility.go:54-70,163-179 @ v1.32.0`,
+`schema/postgresql/v12/visibility/schema.sql:33 @ v1.32.0`,
+`service/history/queues/executable.go:367-384,613-620 @ v1.32.0`,
+`common/dynamicconfig/constants.go:2860-2869 @ v1.32.0`).
+
+DSQL refuses the same character with both client and server encoding set
+to UTF8. The driver sends `client_encoding=UTF8`. A connection setting
+cannot make NUL storable. Every other UTF-8 character can be stored.
+
+| DSQL expression | SQLSTATE | Diagnostic |
+|---|---|---|
+| `chr(0)` | `54000` | `null character not permitted` |
+| `E'a\x00b'` | `22021` | `invalid byte sequence for encoding "UTF8": 0x00` |
+| `U&'a\0000b'` | `42601` | `invalid Unicode escape value` |
+
+The edge checks only incoming values. It checks attribute names before
+the registry lookup and string values after decoding, so the JSON string
+`"a\\u0000b"` retains its literal backslash. A direct request names the
+field in the error (`service/frontend/errors.go:26-32 @ v1.32.0`).
+A command refusal goes through workflow task completion so the failure
+and the replacement task commit together. The server uses the command's
+invalid-attributes cause, including `BAD_SEARCH_ATTRIBUTES` for the three
+commands that set search attributes
+(`service/history/api/command_attr_validator.go:81,145,183,263,308,355-366,397,451-452,467,529-530 @ v1.32.0`,
+`components/nexusoperations/workflow/commands.go:92-96 @ v1.32.0`).
+
+| Incoming value | Where it reaches text |
+|---|---|
+| Namespace, workflow, child and external target IDs, activity and timer IDs, request IDs | Execution keys, deduplication, dispatch and timers |
+| Workflow and activity types, schedule IDs and the caller's workflow pause reason | Visibility columns and server-managed keywords |
+| Normal and sticky queues, sticky worker identity, deployment, version and build IDs | Dispatch, worker provenance and visibility |
+| Workflow rule IDs, compute scaling names, Nexus endpoints | Rule keys and worker compute actions |
+| Search attribute names, Keyword, KeywordList and Text | Registry, keyword cells and word index |
+
+A batch validates its job ID and explicit targets before starting work.
+Scheduled starts validate the action before saving it. Payloads, memos,
+worker failure reports and stored history keep their bytes. Replay and the
+projector do not run admission checks.
+
+**Keyword and KeywordList literals containing NUL match no value.**
+For example, `Tags IN ('a','b\0')` has the same matches as `Tags IN ('a')`.
+The converter uses the MySQL membership result on a store without NUL
+values (`common/persistence/visibility/store/sql/query_converter.go:162-213 @ v1.32.0`,
+`common/persistence/sql/sqlplugin/mysql/query_converter.go:77-110 @ v1.32.0`).
+It drops impossible members after type checking. A comparison, prefix or
+range with such a literal becomes membership in an empty set. Negating
+that test matches every run with the attribute. An absent attribute stays
+unknown even under negation. Both stores use the same expression and no
+NUL reaches a DSQL parameter. Batch queries use the same list operation.
+Text phrases retain the word separator rule above.
 
 ### Departures from Temporal's mechanism
 
@@ -416,9 +466,7 @@ from KeywordList membership after validation. Equality against a record
 becomes membership in an empty set. Its negation requires a present value
 (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-104,212-246 @ v1.32.0`).
 
-The compiler records a `SqlFailure` for a scalar tuple or a zero byte
-in a Keyword or KeywordList literal. A zero byte prevents the statement
-from reaching operator resolution. The compiler validates the remaining
+The compiler records a `SqlFailure` for a scalar tuple and validates the remaining
 expressions and clauses. A conversion refusal takes precedence. If conversion
 succeeds, the query service keeps a possible `VisibilityQueryFailed` in
 `PreparedQuery` while it decodes the list cursor. A malformed cursor takes

@@ -2717,6 +2717,47 @@ mod tests {
     use crate::types::{workflow_lifecycle_state, workflow_status_keyword};
 
     #[tokio::test]
+    async fn keyword_nul_never_reaches_a_dsql_bind() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let ns = NamespaceId(Uuid::nil());
+        store
+            .register_attr(ns, "Tags".into(), SearchAttrType::KeywordList)
+            .await
+            .unwrap();
+        for query in [
+            r"WorkflowId = 'x\0'",
+            "WorkflowId NOT STARTS_WITH 'x\0'",
+            r"WorkflowId BETWEEN 'a\0' AND 'z'",
+            r"Tags != '\0'",
+            r"Tags IN ('keep', 'x\0')",
+            r"WorkflowId NOT IN ('x\0', 'keep')",
+        ] {
+            let filter =
+                crate::compile_query(Some(query), ns, &store, crate::QuerySurface::Workflow)
+                    .await
+                    .unwrap()
+                    .filter;
+            let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+            assert!(!sql.contains('\0'));
+            let strings: Vec<_> = values
+                .iter()
+                .flat_map(|value| match value {
+                    SqlValue::Text(text) => std::slice::from_ref(text),
+                    SqlValue::Strings(texts) => texts.as_slice(),
+                    _ => &[],
+                })
+                .map(String::as_str)
+                .collect();
+            let expected = if query.contains("keep") {
+                vec!["keep"]
+            } else {
+                vec![]
+            };
+            assert_eq!(strings, expected, "{query}");
+        }
+    }
+
+    #[tokio::test]
     async fn workflow_division_sql_uses_only_the_current_version() {
         let store = crate::InMemoryVisibilityStore::default();
         let ns = NamespaceId(Uuid::nil());

@@ -948,3 +948,166 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn nul_commands_reach_task_failure_with_their_attribute_cause() {
+    let sa = Some(proto_common::SearchAttributes {
+        indexed_fields: [(
+            "Tags".into(),
+            proto_common::Payload {
+                data: br#"["ok","a\u0000b"]"#.to_vec(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    });
+    for (attributes, expected) in [
+        (
+            Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+                command::UpsertWorkflowSearchAttributesCommandAttributes {
+                    search_attributes: sa.clone(),
+                },
+            ),
+            Cause::BadSearchAttributes,
+        ),
+        (
+            Attributes::StartChildWorkflowExecutionCommandAttributes(
+                command::StartChildWorkflowExecutionCommandAttributes {
+                    search_attributes: sa.clone(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadSearchAttributes,
+        ),
+        (
+            Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                    search_attributes: sa,
+                    ..Default::default()
+                },
+            ),
+            Cause::BadSearchAttributes,
+        ),
+        (
+            Attributes::StartChildWorkflowExecutionCommandAttributes(
+                command::StartChildWorkflowExecutionCommandAttributes {
+                    workflow_id: "w\0".into(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadStartChildExecutionAttributes,
+        ),
+        (
+            Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                    workflow_type: Some(proto_common::WorkflowType { name: "t\0".into() }),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadContinueAsNewAttributes,
+        ),
+        (
+            Attributes::StartTimerCommandAttributes(command::StartTimerCommandAttributes {
+                timer_id: "t\0".into(),
+                ..Default::default()
+            }),
+            Cause::BadStartTimerAttributes,
+        ),
+        (
+            Attributes::CancelTimerCommandAttributes(command::CancelTimerCommandAttributes {
+                timer_id: "t\0".into(),
+            }),
+            Cause::BadCancelTimerAttributes,
+        ),
+        (
+            Attributes::ScheduleActivityTaskCommandAttributes(
+                command::ScheduleActivityTaskCommandAttributes {
+                    activity_id: "a\0".into(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadScheduleActivityAttributes,
+        ),
+        (
+            Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                    workflow_id: "w\0".into(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+        ),
+        (
+            Attributes::SignalExternalWorkflowExecutionCommandAttributes(
+                command::SignalExternalWorkflowExecutionCommandAttributes {
+                    execution: Some(proto_common::WorkflowExecution {
+                        workflow_id: "w\0".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadSignalWorkflowExecutionAttributes,
+        ),
+        (
+            Attributes::ScheduleNexusOperationCommandAttributes(
+                command::ScheduleNexusOperationCommandAttributes {
+                    endpoint: "e\0".into(),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadScheduleNexusOperationAttributes,
+        ),
+        (
+            Attributes::StartChildWorkflowExecutionCommandAttributes(
+                command::StartChildWorkflowExecutionCommandAttributes {
+                    workflow_id: "w".into(),
+                    workflow_type: Some(proto_common::WorkflowType { name: "t".into() }),
+                    versioning_override: Some(workflow::VersioningOverride {
+                        r#override: Some(workflow::versioning_override::Override::OneTime(
+                            workflow::versioning_override::OneTimeOverride {
+                                target_deployment_version: Some(
+                                    deployment_proto::WorkerDeploymentVersion {
+                                        deployment_name: "d\0".into(),
+                                        build_id: "b".into(),
+                                    },
+                                ),
+                            },
+                        )),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            Cause::BadStartChildExecutionAttributes,
+        ),
+    ] {
+        let command = proto_command_to_workflow_command(
+            command::Command {
+                attributes: Some(attributes),
+                ..Default::default()
+            },
+            "default",
+        )
+        .unwrap();
+        let (state, request) = completion(command);
+        let failure = BasicKernel
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap_err();
+        let Reject::InvalidCommandAttributes {
+            cause,
+            message: Some(message),
+        } = failure
+        else {
+            panic!("{failure:?}")
+        };
+        assert_eq!(cause, expected);
+        assert!(
+            message.contains("NUL character (U+0000)") && !message.contains('\0'),
+            "{message}"
+        );
+    }
+}

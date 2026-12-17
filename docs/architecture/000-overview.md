@@ -103,14 +103,14 @@ This plane is intentionally open-ended and does **not** assume Elasticsearch.
 Tokeira should also have a **small, explicit set of operational services** that are outside the correctness hot path:
 
 - a **controller / autoscaler** service,
-- a **system service** for long-running internal workflows and operator jobs,
+- a **system service** for long-running operator jobs,
 - an **archival service** for exporting closed execution data to S3,
 - optional admin / repair tooling.
 
-These services exist because not every background concern belongs inside the runtime, and not every background concern should be implemented as a durable workflow. The rule is:
+These services exist because not every background concern belongs inside the runtime. The rule is:
 
 - **hot-path mechanics stay in runtime/control services**,
-- **long-running, auditable platform jobs may use Tokeira’s own workflow engine**.
+- **long-running, auditable platform jobs keep a durable record in storage**, never a workflow on Tokeira’s own engine (principle 8).
 
 ## Design principles
 
@@ -144,22 +144,35 @@ If Tokeira uses multiple workflow DSQL clusters, the system should adapt placeme
 
 Temporal’s self-hosted archival backs up closed Workflow Execution histories and visibility records to blob storage.[^archival] Tokeira should support the same category of outcome, but treat it as an explicit asynchronous service with its own pacing, retries, and S3 object model. DSQL hot retention can remain generous if cost and operational posture allow it; archival exists for long-tail durability, compliance, migration, and storage tiering, not because every closed execution must be evicted immediately.
 
-### 8. System workflows are optional and deliberate
+### 8. No system workflows
 
-Temporal’s Worker Service runs internal background workflows.[^temporal-server] Tokeira should keep the equivalent function, but not as a fourth core correctness service. Internal workflows are a good fit for long-running, auditable operator jobs; they are a poor fit for hot-path routing, delivery, or lease control.
+Temporal’s Worker Service runs internal background workflows, such as batch operations and worker deployments.[^temporal-server] Tokeira runs none. A control-plane job keeps its state as one durable record in storage, guarded by compare-and-swap, with its decisions made by pure functions; `crates/tokeira-runtime/src/deployment_registry.rs` is the pattern. Holding control-plane state in the history of a synthetic run would collide with history as authority for user runs (principle 1).
 
 ## Crate map
 
+The workspace `Cargo.toml` member list is the authority; this is orientation
+(`tokeira-` prefixes elided):
+
 ```text
-crates/
-  tokeira-types/
-  tokeira-proto/
-  tokeira-edge/
-  tokeira-kernel/
-  tokeira-runtime/
-  tokeira-storage/
-  tokeira-projection/
+apps/       tokeirad (server) · tkr (operator CLI) · controller · autoscaler · bench
+crates/     engine   types · proto · kernel · chasm{,-derive,-activity} · storage ·
+                     runtime · projection · edge · observability · auth · clock
+            compat   build-info · compatibility{,-proto,-service} ·
+                     conformance{,-proto,-control}
+            deploy   state · iac · deploy-engine · config · orchestrator ·
+                     platform-definition · k8s · aws · compose · build ·
+                     deployment · tkp · autoscaler ·
+                     controller · dagger-client
+platforms/  local · compose · ecs · eks
+tools/      tkw (fleet worktrees) · proto-sync · simulation (excluded)
+proto/      upstream/ — vendored Temporal protos (authoritative wire shape, AGENTS.md §8)
+.kiro/specs/  feature specs        spec/  TLA+/refinement stack
+scenarios/  e2e samples (excluded)
+docs/       agents · adr · architecture · conformance · operations · platforms ·
+            readiness · testing · crates · diagrams
 ```
+
+The engine crates at the centre of this design:
 
 ### `tokeira-types`
 
@@ -269,7 +282,6 @@ It does **not** mean preserving internal service boundaries or today’s exact q
 2. Are we comfortable stating “history as authority” even though `workflow_hot` remains a persisted summary?
 3. Do we want to treat delivery backlog as purely derived from run state, or do we want a stronger durable outbox abstraction inside storage? [042-durable-actionable-state](042-durable-actionable-state.md) proposes an answer: rows derived from run state, plus intent rows only for what a close still owes.
 4. Is the queue-aware / execution-scoped split clear enough to reason about multi-cell routing?
-5. Which internal jobs truly justify running as durable system workflows, and which should remain plain control services?
 
 ## References
 

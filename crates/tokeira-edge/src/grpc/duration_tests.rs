@@ -1025,12 +1025,6 @@ fn nul_commands_reach_task_failure_with_their_attribute_cause() {
             Cause::BadStartTimerAttributes,
         ),
         (
-            Attributes::CancelTimerCommandAttributes(command::CancelTimerCommandAttributes {
-                timer_id: "t\0".into(),
-            }),
-            Cause::BadCancelTimerAttributes,
-        ),
-        (
             Attributes::ScheduleActivityTaskCommandAttributes(
                 command::ScheduleActivityTaskCommandAttributes {
                     activity_id: "a\0".into(),
@@ -1063,6 +1057,7 @@ fn nul_commands_reach_task_failure_with_their_attribute_cause() {
                         workflow_id: "w\0".into(),
                         ..Default::default()
                     }),
+                    signal_name: "go".into(),
                     ..Default::default()
                 },
             ),
@@ -1120,6 +1115,36 @@ fn nul_commands_reach_task_failure_with_their_attribute_cause() {
             "{message}"
         );
     }
+
+    // A cancel stores nothing, and no stored timer holds NUL, so v1.32.0's
+    // missing-timer answer applies
+    // (service/history/workflow/mutable_state_impl.go:5477-5501 @ v1.32.0).
+    let command = proto_command_to_workflow_command(
+        command::Command {
+            attributes: Some(Attributes::CancelTimerCommandAttributes(
+                command::CancelTimerCommandAttributes {
+                    timer_id: "t\0".into(),
+                },
+            )),
+            ..Default::default()
+        },
+        "default",
+    )
+    .unwrap();
+    let (state, request) = completion(command);
+    assert_eq!(
+        BasicKernel.apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: Cause::BadCancelTimerAttributes,
+            message: Some(
+                "invalid history builder state for action: add-timer-canceled-event, TimerID: t\0"
+                    .into()
+            ),
+        })
+    );
 }
 
 fn command_failure(attributes: Attributes) -> Reject {

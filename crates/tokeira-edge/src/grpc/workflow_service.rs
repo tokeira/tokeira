@@ -565,7 +565,11 @@ impl WorkflowServiceGrpc {
                 }
             }
         } else {
-            run_id
+            // The run id was parsed on admission. v1.32.0's store reads any form
+            // google/uuid parses as the same 16 bytes, so the key takes the
+            // standard form a stored run carries (common/primitives/uuid.go:19-25 @ v1.32.0).
+            translate::go_uuid(&run_id, translate::GoUuid::Parse)
+                .map_or(run_id, |run_id| run_id.to_string())
         };
         Ok(tokeira_chasm::ExecutionKey::new(
             namespace_id.0.to_string(),
@@ -963,12 +967,23 @@ fn validate_sa_activity_id(activity_id: &str, max_id_length: usize) -> Result<()
 
 /// Validate an optional run id on a standalone-activity request: empty is allowed
 /// (the server resolves the activity's current run), but a non-empty run id must be
-/// a valid UUID (`chasm/lib/activity/validator.go @ v1.31.0`).
+/// one google/uuid parses (`chasm/lib/activity/validator.go:339-342,359-362 @ v1.32.0`).
 fn validate_sa_run_id(run_id: &str) -> Result<(), Status> {
-    if !run_id.is_empty() && uuid::Uuid::parse_str(run_id).is_err() {
+    if !run_id.is_empty() && translate::go_uuid(run_id, translate::GoUuid::Parse).is_none() {
         return Err(Status::invalid_argument(
             "invalid run id: must be a valid UUID",
         ));
+    }
+    Ok(())
+}
+
+/// An activity operator call that names a workflow goes on to that workflow's
+/// history, which loads the run and validates its ID as sent, more strictly
+/// than the activity validator's parse
+/// (chasm/lib/activity/handler.go:377-398, service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
+fn validate_workflow_activity_run_id(run_id: &str) -> Result<(), Status> {
+    if !run_id.is_empty() && translate::go_uuid(run_id, translate::GoUuid::Validate).is_none() {
+        return Err(Status::invalid_argument("RunId is not valid UUID."));
     }
     Ok(())
 }
@@ -3986,6 +4001,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &req.run_id,
         )?;
         validate_sa_reason(true, &req.reason, "PauseActivityExecution")?;
+        validate_workflow_activity_run_id(&req.run_id)?;
         let legacy = workflowservice::PauseActivityRequest {
             namespace: req.namespace,
             identity: req.identity,
@@ -4027,6 +4043,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &req.run_id,
         )?;
 
+        validate_workflow_activity_run_id(&req.run_id)?;
         let legacy = workflowservice::UnpauseActivityRequest {
             namespace: req.namespace,
             identity: req.identity,
@@ -4069,6 +4086,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &req.run_id,
         )?;
 
+        validate_workflow_activity_run_id(&req.run_id)?;
         let legacy = workflowservice::ResetActivityRequest {
             namespace: req.namespace,
             identity: req.identity,
@@ -4113,6 +4131,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         )?;
         translate::validate_activity_execution_options(&mut req)
             .map_err(proto_conversion_status)?;
+        validate_workflow_activity_run_id(&req.run_id)?;
         let legacy = workflowservice::UpdateActivityOptionsRequest {
             namespace: req.namespace,
             identity: req.identity,
@@ -7015,13 +7034,26 @@ mod tests {
         assert_eq!(not_found.code(), tonic::Code::NotFound);
 
         // Malformed run id → INVALID_ARGUMENT with history's text, before the
-        // lookup (service/history/workflow/cache/cache.go:427-429 @ v1.31.0).
-        let bad_run = grpc
-            .update_workflow_execution_options(Request::new(request("not-a-uuid")))
-            .await
-            .unwrap_err();
-        assert_eq!(bad_run.code(), tonic::Code::InvalidArgument);
-        assert_eq!(bad_run.message(), "RunId is not valid UUID.");
+        // lookup (service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
+        // google/uuid validates a braced form but not other brackets.
+        for run_id in ["not-a-uuid", "[0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9]"] {
+            let bad_run = grpc
+                .update_workflow_execution_options(Request::new(request(run_id)))
+                .await
+                .unwrap_err();
+            assert_eq!(bad_run.code(), tonic::Code::InvalidArgument);
+            assert_eq!(bad_run.message(), "RunId is not valid UUID.");
+        }
+        for run_id in [
+            "URN:UUID:0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9",
+            "{0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9}",
+        ] {
+            let missing = grpc
+                .update_workflow_execution_options(Request::new(request(run_id)))
+                .await
+                .unwrap_err();
+            assert_eq!(missing.code(), tonic::Code::NotFound, "{run_id}");
+        }
 
         // An absent mask, then absent options, are refused before the lookup
         // (service/frontend/workflow_handler.go:6811-6817 @ v1.31.0).
@@ -7123,6 +7155,20 @@ mod tests {
         let bad_run = validate_sa_run_id("invalid-run-id").unwrap_err();
         assert_eq!(bad_run.code(), tonic::Code::InvalidArgument);
         assert_eq!(bad_run.message(), "invalid run id: must be a valid UUID");
+        // google/uuid's parse takes any form its validation does, and ignores
+        // the characters around a 38-character one. A workflow's history then
+        // validates the ID as sent, so only it refuses that form.
+        let canonical = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+        let upper_urn = format!("URN:UUID:{}", canonical.to_uppercase());
+        let unbraced = format!("x{canonical}y");
+        for run_id in [upper_urn.as_str(), unbraced.as_str()] {
+            assert!(validate_sa_run_id(run_id).is_ok(), "{run_id}");
+        }
+        assert!(validate_workflow_activity_run_id("").is_ok());
+        assert!(validate_workflow_activity_run_id(&upper_urn).is_ok());
+        let unbraced = validate_workflow_activity_run_id(&unbraced).unwrap_err();
+        assert_eq!(unbraced.code(), tonic::Code::InvalidArgument);
+        assert_eq!(unbraced.message(), "RunId is not valid UUID.");
 
         // The enable gate: validation is skipped when disabled so a present-but-off
         // bridge still answers UNIMPLEMENTED (baseline) rather than InvalidArgument.

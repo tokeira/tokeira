@@ -367,7 +367,8 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - _Requirements: 2.4, 2.9–2.10, 13.4, 13.16_
 
   - [x] 3.15 Refuse NUL in incoming DSQL text and preserve query semantics.
-    - DONE. The edge checks direct calls, nested starts and commands. The
+    - DONE. The edge checks direct calls and nested starts, and each
+      command is checked after the last check v1.32.0 makes on it. The
       history codec and replay test preserve accepted strings. Query tests
       cover absence, negation, mixed lists, batch selectors and DSQL
       parameters. Ordered comparisons and both range bounds preserve byte
@@ -376,12 +377,14 @@ has a required property-based test task. Corpus checkpoints run the named suites
       the task match before the command order and a completion's own NUL
       text, the command order before any target, the declared command type,
       an earlier command's failure before a missing target, a recorded
-      deleted target, target run IDs, a missing or closed run, an expired
-      heartbeat, a query held under either token encoding, schedule
-      aliases before stored text, command priorities, NUL after each
-      command's last check, size and limit checks before a NUL search value
-      or a duplicate ID, queue text in errors, activity queues, one count
-      per answer, one completion outcome per call, a forward with no
-      answer, task failure and delivery of the replacement. An ignored live test checks the DSQL text
+      deleted target, target run IDs and signal names, run IDs in each
+      google/uuid form, a missing or closed run, an expired heartbeat, a
+      query held under either token encoding, schedule aliases before
+      stored text, command priorities, NUL after each command's last check,
+      a NUL target or timer behind its limit or duplicate check, size and
+      limit checks before a NUL search value or a duplicate ID, queue text
+      in errors, activity queues, one count per answer, one completion
+      outcome per call, a forward with no answer, task failure and delivery
+      of the replacement. An ignored live test checks the DSQL text
       restriction.
     - _Requirements: 13.20, 13.23–13.25_

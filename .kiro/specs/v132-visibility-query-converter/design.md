@@ -247,10 +247,17 @@ checks its queue before timeouts and search values and has no priority field
 `common/tqid/task_queue_validator.go:73-147 @ v1.32.0`,
 `common/priorities/priority_util.go:10-18,51-61 @ v1.32.0`,
 `proto/upstream/temporal/api/command/v1/message.proto:158-193`).
-The kernel checks an activity, child, continue-as-new or upsert for NUL,
-search values included, only after the pending limit or payload sizes,
-the last checks v1.32.0 makes on the command
-(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:513-522,1091-1114,1243-1246,1354-1376 @ v1.32.0`).
+The kernel checks an activity, child, continue-as-new, upsert, timer start,
+or cancel or signal of another run for NUL, search values included, only
+after the last check v1.32.0 makes on the command: the pending limit, the
+payload sizes or a duplicate timer. A signal's input size follows its
+pending limit, so a NUL target at that limit answers the limit
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:513-522,1006-1008,1091-1114,1243-1246,1294-1306,1354-1376 @ v1.32.0`,
+`service/history/workflow/mutable_state_impl.go:5388-5405 @ v1.32.0`).
+A timer cancel stores nothing, and no stored timer holds NUL, so it gets
+v1.32.0's missing-timer answer, for example
+`invalid history builder state for action: add-timer-canceled-event, TimerID: t`
+(`service/history/workflow/mutable_state_impl.go:85-86,5477-5501 @ v1.32.0`).
 A system Nexus signal-with-start checks search attributes and priority
 as v1.32.0 does (`chasm/lib/workflow/validator.go:210-219 @ v1.32.0`).
 That validator checks search attributes, priority and links, never the
@@ -355,9 +362,32 @@ characters with hyphens, the same in braces or after a `urn:uuid:` prefix
 in any case, or 32 hex digits. Any other value fails the task with that
 command's cause, for example `BAD_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_ATTRIBUTES`
 with `Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand.
-WorkflowId=target RunId=abc Namespace=`
+WorkflowId=target RunId=abc Namespace=`. A signal then needs a name, or it
+fails with `SignalName is not set on SignalExternalWorkflowExecutionCommand.
+WorkflowId=target Namespace= RunId=`
 (`service/history/api/command_attr_validator.go:285-293,334-345 @ v1.32.0`,
-google/uuid v1.6.0 `Validate`).
+google/uuid v1.6.0 `Validate`). Other calls check a run ID by the same
+rule, in the frontend and when history loads a workflow. A standalone
+activity call uses google/uuid's `Parse`, which also takes a 38-character
+form between any two characters, not only braces
+(`service/frontend/validators.go:22-26 @ v1.32.0`,
+`service/history/workflow/cache/cache.go:435-437 @ v1.32.0`,
+`chasm/lib/activity/validator.go:339-342 @ v1.32.0`).
+
+**Decision on a target run ID in another form.** v1.32.0 accepts a target
+run ID in any form google/uuid accepts: upper case, in braces, after
+`urn:uuid:`, or as 32 hex digits. It records the ID as sent, and its SQL
+store reads it as the same 16 bytes, so the same run is cancelled or
+signalled
+(`service/history/historybuilder/event_factory.go:628-631,709-712 @ v1.32.0`,
+`common/persistence/sql/execution.go:214-221 @ v1.32.0`,
+`common/primitives/uuid.go:19-25 @ v1.32.0`). Tokeira stores a run ID as a
+UUID. It reaches the same run with the same result, but its history and
+error text give the ID in the standard form:
+`{0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9}` reads back as
+`0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9`. Keeping the text as sent would mean
+storing a second copy of every target run ID, for forms the server never
+issues. A run ID on any other call is read the same way.
 History returns that error before it answers queries, so the edge holds
 query answers until the transition shows whether the task was handled
 (`service/history/api/respondworkflowtaskcompleted/api.go:442-451,768 @ v1.32.0`).

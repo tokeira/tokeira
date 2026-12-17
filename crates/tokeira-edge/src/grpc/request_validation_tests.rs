@@ -1320,6 +1320,26 @@ fn assert_execution_table<T: std::fmt::Debug>(
         translate(Some(execution("workflow", RUN_ID))).is_ok(),
         "{call}"
     );
+    // The frontend validates with google/uuid, which takes these forms too
+    // (service/frontend/validators.go:22-26 @ v1.32.0).
+    for run_id in [
+        format!("URN:UUID:{}", RUN_ID.to_uppercase()),
+        format!("{{{RUN_ID}}}"),
+        RUN_ID.replace('-', ""),
+    ] {
+        assert!(
+            translate(Some(execution("workflow", &run_id))).is_ok(),
+            "{call} {run_id}"
+        );
+    }
+    assert_eq!(
+        refusal(translate(Some(execution(
+            "workflow",
+            &format!("[{RUN_ID}]")
+        )))),
+        INVALID_RUN_ID,
+        "{call}"
+    );
     // No length is checked here.
     assert!(
         translate(Some(execution(&"w".repeat(OVER_LIMIT), ""))).is_ok(),
@@ -1374,6 +1394,23 @@ fn calls_that_name_a_run_check_the_execution_first() {
     assert_execution_table("ResetStickyTaskQueue", |execution| {
         execution_to_edge(execution.as_ref())
     });
+}
+
+// A run ID in any form google/uuid validates names the run in the standard
+// form, which is how Tokeira stores it.
+#[test]
+fn an_execution_run_id_reads_back_in_the_standard_form() {
+    for run_id in [
+        format!("URN:UUID:{}", RUN_ID.to_uppercase()),
+        format!("{{{RUN_ID}}}"),
+        RUN_ID.replace('-', ""),
+    ] {
+        assert_eq!(
+            execution_to_edge(Some(&execution("workflow", &run_id))).unwrap(),
+            ("workflow".to_owned(), Some(RUN_ID.to_owned())),
+            "{run_id}"
+        );
+    }
 }
 
 /// SignalWorkflowExecution: the execution, the signal name, the request ID,

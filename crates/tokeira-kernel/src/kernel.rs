@@ -6403,6 +6403,12 @@ fn apply_start_timer(
     if builder.state.timers.contains_key(&timer_id) {
         return Err(Reject::DuplicateTimerId(timer_id));
     }
+    // The duplicate check is the last v1.32.0 makes on the command
+    // (service/history/workflow/mutable_state_impl.go:5388-5405 @ v1.32.0).
+    reject_nul_text(
+        WorkflowTaskFailedCause::BadStartTimerAttributes,
+        [("TimerId", timer_id.as_str())],
+    )?;
     let started_event_id = builder.emit(HistoryEventKind::TimerStarted {
         workflow_task_completed_event_id,
         timer_id: timer_id.clone(),
@@ -7229,13 +7235,18 @@ fn apply_workflow_command(
                 });
                 return Ok(false);
             }
-            // Neither running nor fired-and-buffered: v1.31.0 FAILS THE
-            // WORKFLOW TASK (`failWorkflowTaskOnInvalidArgument(
-            // BAD_CANCEL_TIMER_ATTRIBUTES)`), not the completion call — the
-            // K4 invalid-command seam.
+            // Neither running nor fired-and-buffered: v1.32.0 fails the
+            // workflow task, not the completion call, with the mutable
+            // state's caller error. A timer ID holding NUL always lands here,
+            // as no stored timer can hold one
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:922-946,
+            // service/history/workflow/mutable_state_impl.go:85-86,5477-5501 @ v1.32.0).
             Err(Reject::InvalidCommandAttributes {
                 cause: WorkflowTaskFailedCause::BadCancelTimerAttributes,
-                message: Some(format!("TimerID: {timer_id}")),
+                message: Some(format!(
+                    "invalid history builder state for action: add-timer-canceled-event, \
+                     TimerID: {timer_id}"
+                )),
             })
         }
         WorkflowCommand::RequestNewWorkflowTask => {
@@ -7502,12 +7513,18 @@ fn apply_workflow_command(
                 "signals to external workflows",
             )?;
             // The input after the pending count, unlike the other commands
-            // (workflow_task_completed_handler.go:1182-1194 @ v1.31.0).
+            // (workflow_task_completed_handler.go:1294-1306 @ v1.32.0).
             reject_if_over_limit(
                 sizes.and_then(|sizes| sizes.payload),
                 limits.blob_size_limit,
                 WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
                 "SignalExternalWorkflowExecutionCommandAttributes.Input exceeds size limit.",
+            )?;
+            // The input size is the last check v1.32.0 makes on the command,
+            // so a NUL target at the pending limit answers the limit.
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+                [("WorkflowId", target_workflow_id.0.as_str())],
             )?;
             let dispatch_header = header.clone();
             let initiated_event_id =
@@ -7554,11 +7571,12 @@ fn apply_workflow_command(
             target_run_id,
             control,
         } => {
-            // Attribute validation fails the WORKFLOW TASK with
+            // Attribute validation fails the workflow task with
             // BadRequestCancelExternalWorkflowExecutionAttributes and the
-            // validator's message rendered from the RAW command attributes
-            // (`ValidateCancelExternalWorkflowExecutionAttributes`,
-            // command_attr_validator.go:250-293 @ v1.31.0).
+            // validator's text (command_attr_validator.go:250-298 @ v1.32.0).
+            // The namespace is as sent. The run ID is held parsed, so the text
+            // gives it in the standard form, as the design's decision on a
+            // target run ID in another form states.
             let raw_run_id = target_run_id.map(|r| r.0.to_string()).unwrap_or_default();
             let raw_namespace = target_namespace.clone().unwrap_or_default();
             // Inherit the source namespace when the command's is nil (empty
@@ -7613,6 +7631,12 @@ fn apply_workflow_command(
                 builder.state.pending_external_cancels.len(),
                 WorkflowTaskFailedCause::PendingRequestCancelLimitExceeded,
                 "requests to cancel external workflows",
+            )?;
+            // The pending limit is the last check v1.32.0 makes on the command
+            // (workflow_task_completed_handler.go:1006-1008 @ v1.32.0).
+            reject_nul_text(
+                WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+                [("WorkflowId", target_workflow_id.0.as_str())],
             )?;
             let initiated_event_id = builder.emit(
                 HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {

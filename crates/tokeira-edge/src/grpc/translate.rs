@@ -1315,20 +1315,29 @@ fn parent_close_policy_from_domain(value: ParentClosePolicy) -> i32 {
     }
 }
 
-fn parse_run_id(value: &str) -> Result<RunId, ProtoConversionError> {
-    Ok(RunId(Uuid::parse_str(value)?))
-}
-
 fn invalid_run_id(run_id: &str) -> ProtoConversionError {
     ProtoConversionError::InvalidArgument(format!("Invalid RunId {run_id}."))
 }
 
-/// A command's target run ID as v1.32.0 accepts it: google/uuid v1.6.0's
-/// `Validate`, which `command_attr_validator.go:291,340 @ v1.32.0` calls.
-/// It takes 36 characters with hyphens, the same in braces, the same after a
-/// `urn:uuid:` prefix in any case, or 32 hex digits. The `uuid` crate refuses
-/// an uppercase prefix, so it cannot decide this.
-fn command_run_id(value: &str) -> Option<RunId> {
+/// The google/uuid v1.6.0 function a run ID check mirrors. v1.32.0 checks a
+/// request's run ID with `Validate` (service/frontend/validators.go:23,
+/// service/history/api/command_attr_validator.go:291,340,
+/// service/history/workflow/cache/cache.go:436 @ v1.32.0) and a standalone
+/// activity's with `Parse` (chasm/lib/activity/validator.go:339,359 @ v1.32.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GoUuid {
+    /// Takes a 38-character form only inside braces.
+    Validate,
+    /// Takes any first and last character around a 38-character form.
+    Parse,
+}
+
+/// A run ID as google/uuid v1.6.0 reads it: 36 characters with hyphens, the
+/// same after a `urn:uuid:` prefix in any case, 32 hex digits, or a
+/// 38-character form as `rule` takes it. The `uuid` crate refuses an
+/// uppercase prefix, so it cannot decide this. Tokeira keeps the parsed
+/// UUID, so a run ID sent in another form reads back in the standard one.
+pub(crate) fn go_uuid(value: &str, rule: GoUuid) -> Option<Uuid> {
     const PAIRS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
     fn pair(text: &[u8], at: usize) -> Option<u8> {
         let digit = |byte: u8| char::from(byte).to_digit(16);
@@ -1341,10 +1350,10 @@ fn command_run_id(value: &str) -> Option<RunId> {
             for (index, byte) in out.iter_mut().enumerate() {
                 *byte = pair(bytes, 2 * index)?;
             }
-            return Some(RunId(Uuid::from_bytes(out)));
+            return Some(Uuid::from_bytes(out));
         }
         36 => bytes,
-        38 if bytes[0] == b'{' && bytes[37] == b'}' => &bytes[1..37],
+        38 if rule == GoUuid::Parse || (bytes[0] == b'{' && bytes[37] == b'}') => &bytes[1..37],
         45 if bytes[..9].eq_ignore_ascii_case(b"urn:uuid:") => &bytes[9..],
         _ => return None,
     };
@@ -1354,7 +1363,12 @@ fn command_run_id(value: &str) -> Option<RunId> {
     for (byte, at) in out.iter_mut().zip(PAIRS) {
         *byte = pair(text, at)?;
     }
-    Some(RunId(Uuid::from_bytes(out)))
+    Some(Uuid::from_bytes(out))
+}
+
+/// A command's target run ID, by the rule v1.32.0's validator applies.
+fn command_run_id(value: &str) -> Option<RunId> {
+    go_uuid(value, GoUuid::Validate).map(RunId)
 }
 
 fn extract_conflict_policy(value: i32) -> tokeira_kernel::WorkflowIdConflictPolicy {
@@ -3344,7 +3358,8 @@ fn validate_signal_with_start_names<'a>(
 
 /// The execution a call names: present, with a workflow ID, and with a run ID
 /// that is either empty or a UUID. A malformed run ID wins over a text
-/// refusal (service/frontend/validators.go:15-28 @ v1.32.0).
+/// refusal (service/frontend/validators.go:15-28 @ v1.32.0). The run ID is
+/// returned in the standard form, whichever form google/uuid accepted.
 fn validate_execution(
     execution: Option<&proto_common::WorkflowExecution>,
 ) -> Result<(&proto_common::WorkflowExecution, Option<String>), ProtoConversionError> {
@@ -3356,8 +3371,9 @@ fn validate_execution(
     let run_id = if execution.run_id.is_empty() {
         None
     } else {
-        parse_run_id(&execution.run_id).map_err(|_| invalid_argument("Invalid RunId."))?;
-        Some(execution.run_id.clone())
+        let run_id = go_uuid(&execution.run_id, GoUuid::Validate)
+            .ok_or_else(|| invalid_argument("Invalid RunId."))?;
+        Some(run_id.to_string())
     };
     check_text("WorkflowId", &execution.workflow_id)
         .map_err(ProtoConversionError::InvalidArgument)?;
@@ -4152,9 +4168,6 @@ fn completion_text_error(
 ) -> Result<(), String> {
     if let Some(version) = options_version {
         check_version(&version.deployment_name, &version.build_id)?;
-    }
-    if let Some(sticky) = sticky {
-        check_text("TaskQueue", &sticky.queue.0)?;
     }
     check_text("BinaryChecksum", &req.binary_checksum)?;
     if let Some(stamp) = &req.worker_version_stamp {
@@ -7317,16 +7330,17 @@ fn invalid_command_attributes(
         });
     }
     let (cause, message) = match attributes {
+        // A NUL timer ID is refused by the kernel after the duplicate check.
+        // A cancel stores nothing, so no timer it can name holds NUL and its
+        // answer is the missing timer's.
         Attributes::StartTimerCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadStartTimerAttributes,
             timer_id_length_error("StartTimerCommand", &a.timer_id)
-                .or_else(|| invalid_timer_duration(a))
-                .or_else(|| check_text("TimerId", &a.timer_id).err()),
+                .or_else(|| invalid_timer_duration(a)),
         ),
         Attributes::CancelTimerCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadCancelTimerAttributes,
-            timer_id_length_error("CancelTimerCommand", &a.timer_id)
-                .or_else(|| check_text("TimerId", &a.timer_id).err()),
+            timer_id_length_error("CancelTimerCommand", &a.timer_id),
         ),
         Attributes::ScheduleActivityTaskCommandAttributes(a) => {
             let queue_error = activity_task_queue_error(a.task_queue.as_ref());
@@ -7364,7 +7378,9 @@ fn invalid_command_attributes(
                     a.workflow_id, a.run_id, a.namespace
                 ))
             } else {
-                check_text("WorkflowId", &a.workflow_id).err()
+                // A NUL in the target's ID is refused by the kernel, after the
+                // pending-cancel limit that follows this validator.
+                None
             },
         ),
         Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
@@ -7403,8 +7419,18 @@ fn invalid_command_attributes(
                          WorkflowId={} Namespace={} RunId={} SignalName={}",
                         execution.workflow_id, a.namespace, execution.run_id, a.signal_name
                     ))
+                } else if a.signal_name.is_empty() {
+                    // The validator's last check
+                    // (service/history/api/command_attr_validator.go:343-345 @ v1.32.0).
+                    // A NUL in the target's ID is refused by the kernel, after
+                    // the pending-signals limit and the input size.
+                    Some(format!(
+                        "SignalName is not set on SignalExternalWorkflowExecutionCommand. \
+                         WorkflowId={} Namespace={} RunId={}",
+                        execution.workflow_id, a.namespace, execution.run_id
+                    ))
                 } else {
-                    check_text("WorkflowId", &execution.workflow_id).err()
+                    None
                 },
             )
         }
@@ -10551,10 +10577,10 @@ mod tests {
     };
     use tokeira_types::RunKey;
 
-    // google/uuid v1.6.0 `Validate`, which v1.32.0 applies to a command's
-    // target run ID, decides which forms are run IDs.
+    // google/uuid v1.6.0's `Validate` and `Parse` decide which forms are run
+    // IDs; they differ only on a 38-character form without braces.
     #[test]
-    fn command_run_ids_follow_go_uuid_validation() {
+    fn run_ids_follow_google_uuid() {
         let canonical = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
         let expected = Uuid::parse_str(canonical).unwrap();
         for accepted in [
@@ -10584,6 +10610,14 @@ mod tests {
         ] {
             assert_eq!(command_run_id(&refused), None, "{refused:?}");
         }
+        for parsed in [format!("[{canonical}]"), format!("x{canonical}y")] {
+            assert_eq!(go_uuid(&parsed, GoUuid::Validate), None, "{parsed}");
+            assert_eq!(go_uuid(&parsed, GoUuid::Parse), Some(expected), "{parsed}");
+        }
+        assert_eq!(
+            go_uuid(&format!("{{{}}}", "\u{e9}".repeat(18)), GoUuid::Parse),
+            None
+        );
     }
 
     #[test]

@@ -7763,22 +7763,23 @@ impl WorkflowService {
                     .await?;
 
                 // The frontend leaves the run ID's form to history, which
-                // refuses a malformed one as it loads the run
-                // (service/history/workflow/cache/cache.go:427-429 @ v1.31.0).
-                if req
+                // refuses one google/uuid does not validate as it loads the run
+                // (service/history/workflow/cache/cache.go:435-437 @ v1.32.0).
+                let run_id = req
                     .run_id
                     .as_deref()
-                    .is_some_and(|run_id| Uuid::parse_str(run_id).is_err())
-                {
-                    return Err(EdgeError::BadRequest("RunId is not valid UUID.".to_owned()));
-                }
+                    .map(|run_id| {
+                        crate::grpc::translate::go_uuid(
+                            run_id,
+                            crate::grpc::translate::GoUuid::Validate,
+                        )
+                        .map(|run_id| run_id.to_string())
+                        .ok_or_else(|| EdgeError::BadRequest("RunId is not valid UUID.".to_owned()))
+                    })
+                    .transpose()?;
 
                 let run_key = self
-                    .resolve_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        req.run_id.as_deref(),
-                    )
+                    .resolve_execution_run_key(&req.namespace, &req.workflow_id, run_id.as_deref())
                     .await?;
 
                 let state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
@@ -14300,18 +14301,18 @@ mod tests {
         Ok(())
     }
 
-    // v1.32.0 fails the task for a target run ID that google/uuid refuses, at
-    // that check's place in the command's validator: after the task match and
-    // the target's namespace, before the later attribute checks
-    // (service/history/api/command_attr_validator.go:285-293,334-342 @ v1.32.0).
+    // v1.32.0's validator fails the task for a target run ID google/uuid does
+    // not validate, then for a missing signal name: after the task match and
+    // the target's namespace. A NUL target ID is refused later, so these
+    // answer first (service/history/api/command_attr_validator.go:285-293,334-345 @ v1.32.0).
     #[tokio::test]
-    async fn a_target_run_id_google_uuid_refuses_fails_the_task() -> Result<()> {
-        let cancel = |run_id: &str| wire_command::Command {
+    async fn an_invalid_target_run_id_or_signal_name_fails_the_task() -> Result<()> {
+        let cancel = |workflow_id: &str, run_id: &str| wire_command::Command {
             command_type: CommandType::RequestCancelExternalWorkflowExecution as i32,
             attributes: Some(
                 Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
                     wire_command::RequestCancelExternalWorkflowExecutionCommandAttributes {
-                        workflow_id: "target".into(),
+                        workflow_id: workflow_id.into(),
                         run_id: run_id.into(),
                         ..Default::default()
                     },
@@ -14319,13 +14320,13 @@ mod tests {
             ),
             ..Default::default()
         };
-        let signal = |run_id: &str, signal_name: &str| wire_command::Command {
+        let signal = |workflow_id: &str, run_id: &str, signal_name: &str| wire_command::Command {
             command_type: CommandType::SignalExternalWorkflowExecution as i32,
             attributes: Some(
                 Attributes::SignalExternalWorkflowExecutionCommandAttributes(
                     wire_command::SignalExternalWorkflowExecutionCommandAttributes {
                         execution: Some(tokeira_proto::common::WorkflowExecution {
-                            workflow_id: "target".into(),
+                            workflow_id: workflow_id.into(),
                             run_id: run_id.into(),
                         }),
                         signal_name: signal_name.into(),
@@ -14335,21 +14336,50 @@ mod tests {
             ),
             ..Default::default()
         };
+        let cancel_cause =
+            tokeira_kernel::WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes;
+        let signal_cause =
+            tokeira_kernel::WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes;
         let cases = [
             (
-                cancel("abc"),
-                tokeira_kernel::WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+                cancel("target\u{0}", "abc"),
+                cancel_cause.clone(),
                 "BadRequestCancelExternalWorkflowExecutionAttributes: Invalid RunId set on \
-                 RequestCancelExternalWorkflowExecutionCommand. WorkflowId=target RunId=abc \
+                 RequestCancelExternalWorkflowExecutionCommand. WorkflowId=target\u{0} RunId=abc \
                  Namespace=",
             ),
             // The run ID answers before the missing signal name.
             (
-                signal("abc", ""),
-                tokeira_kernel::WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+                signal("target", "abc", ""),
+                signal_cause.clone(),
                 "BadSignalWorkflowExecutionAttributes: Invalid RunId set on \
                  SignalExternalWorkflowExecutionCommand. WorkflowId=target Namespace= RunId=abc \
                  SignalName=",
+            ),
+            (
+                signal("target", "", ""),
+                signal_cause.clone(),
+                "BadSignalWorkflowExecutionAttributes: SignalName is not set on \
+                 SignalExternalWorkflowExecutionCommand. WorkflowId=target Namespace= RunId=",
+            ),
+            (
+                signal("target\u{0}", "", ""),
+                signal_cause.clone(),
+                "BadSignalWorkflowExecutionAttributes: SignalName is not set on \
+                 SignalExternalWorkflowExecutionCommand. WorkflowId=target\u{0} Namespace= RunId=",
+            ),
+            // With every validator check passed, the NUL target ID answers.
+            (
+                signal("target\u{0}", "", "go"),
+                signal_cause,
+                "BadSignalWorkflowExecutionAttributes: WorkflowId must not contain the NUL \
+                 character (U+0000).",
+            ),
+            (
+                cancel("target\u{0}", ""),
+                cancel_cause,
+                "BadRequestCancelExternalWorkflowExecutionAttributes: WorkflowId must not contain \
+                 the NUL character (U+0000).",
             ),
         ];
         for (command, cause, message) in cases {
@@ -14395,6 +14425,7 @@ mod tests {
         grpc.respond_workflow_task_completed(wire_reply(
             &token,
             vec![signal(
+                "target",
                 "URN:UUID:0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9",
                 "go",
             )],

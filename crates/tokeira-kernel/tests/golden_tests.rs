@@ -6804,7 +6804,7 @@ fn an_expired_heartbeat_refuses_only_the_text_its_timeout_stores() {
     if let Some(task) = original.pending_workflow_task.as_mut() {
         task.original_scheduled_at = Some(now());
     }
-    let heartbeat = |on_timeout: Option<&str>, sticky: bool| {
+    let heartbeat = |on_timeout: Option<&str>, sticky: Option<&str>| {
         let mut request = completion_with(
             &original,
             vec![WorkflowCommand::RefusedOnReceipt {
@@ -6816,10 +6816,10 @@ fn an_expired_heartbeat_refuses_only_the_text_its_timeout_stores() {
         request.heartbeat.wire_empty = true;
         request.heartbeat.timeout = Duration::ZERO;
         request.now = now() + Duration::days(1);
-        if sticky {
+        if let Some(queue) = sticky {
             request.sticky = Some(tokeira_kernel::StickySpec {
                 legacy_deployment: false,
-                queue: TaskQueueName("sticky\0".into()),
+                queue: TaskQueueName(queue.into()),
                 schedule_to_start_timeout: Duration::seconds(5),
             });
         }
@@ -6830,7 +6830,7 @@ fn an_expired_heartbeat_refuses_only_the_text_its_timeout_stores() {
     };
 
     // A NUL checksum is never stored on this path, so the task times out.
-    for (on_timeout, sticky) in [(None, false), (Some("TaskQueue"), false)] {
+    for (on_timeout, sticky) in [(None, None), (Some("TaskQueue"), None)] {
         let transition = heartbeat(on_timeout, sticky).expect("the heartbeat times out");
         assert!(transition.workflow_task_heartbeat_timed_out);
         assert!(
@@ -6840,16 +6840,23 @@ fn an_expired_heartbeat_refuses_only_the_text_its_timeout_stores() {
                 .any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskTimedOut { .. }))
         );
     }
-    // The sticky queue would be stored, so its refusal answers instead.
-    assert_eq!(
-        heartbeat(
-            Some("TaskQueue must not contain the NUL character (U+0000)."),
-            true
+    // The sticky queue would be stored, so its refusal answers instead, and
+    // so does the identity bound to a clean queue.
+    for (refusal, queue) in [
+        (
+            "TaskQueue must not contain the NUL character (U+0000).",
+            "sticky\0",
         ),
-        Err(Reject::RefusedOnReceipt(
-            "TaskQueue must not contain the NUL character (U+0000).".into()
-        ))
-    );
+        (
+            "Identity must not contain the NUL character (U+0000).",
+            "sticky",
+        ),
+    ] {
+        assert_eq!(
+            heartbeat(Some(refusal), Some(queue)),
+            Err(Reject::RefusedOnReceipt(refusal.into()))
+        );
+    }
 
     // Within the window the completed event would store the checksum.
     let mut live = completion_with(
@@ -6871,6 +6878,151 @@ fn an_expired_heartbeat_refuses_only_the_text_its_timeout_stores() {
         Err(Reject::RefusedOnReceipt(
             "BinaryChecksum must not contain the NUL character (U+0000).".into()
         ))
+    );
+}
+
+// A NUL in a stored ID is refused after the last check v1.32.0 makes on its
+// command, so that check answers first: the duplicate timer, the pending
+// cancel limit, and the pending signal limit then the input size
+// (service/history/workflow/mutable_state_impl.go:5388-5405,
+// service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1006-1008,1294-1306 @ v1.32.0).
+#[test]
+fn a_nul_id_is_refused_after_its_command_last_check() {
+    let state = make_open_state_with_started_wft();
+    let nul = |field: &str| {
+        Some(format!(
+            "{field} must not contain the NUL character (U+0000)."
+        ))
+    };
+    let cancel = |workflow_id: &str| WorkflowCommand::RequestCancelExternalWorkflowExecution {
+        target_namespace_id: state.namespace_id,
+        target_namespace: None,
+        target_workflow_id: WorkflowId(workflow_id.into()),
+        target_run_id: None,
+        control: String::new(),
+    };
+    let signal = |workflow_id: &str| WorkflowCommand::SignalExternalWorkflowExecution {
+        target_namespace_id: state.namespace_id,
+        target_namespace: None,
+        target_workflow_id: WorkflowId(workflow_id.into()),
+        target_run_id: None,
+        signal_name: "sig".into(),
+        input: payloads("payload"),
+        header: None,
+        control: String::new(),
+    };
+    let apply = |commands: Vec<WorkflowCommand>,
+                 limits: tokeira_kernel::WorkflowTaskCompletionLimits,
+                 input: usize| {
+        let mut request = completion_with(&state, commands);
+        request.limits = limits;
+        request.command_sizes = vec![
+            tokeira_kernel::CommandPayloadSizes {
+                payload: Some(input),
+                ..Default::default()
+            };
+            request.commands.len()
+        ];
+        kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(request),
+        )
+    };
+    let limited = |signals, cancels| tokeira_kernel::WorkflowTaskCompletionLimits {
+        pending_signals: signals,
+        pending_cancel_requests: cancels,
+        ..tokeira_kernel::WorkflowTaskCompletionLimits::default()
+    };
+
+    // Alone, each NUL ID is refused with its command's cause.
+    assert_eq!(
+        apply(vec![signal("target\0")], limited(None, None), 1),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+            message: nul("WorkflowId"),
+        })
+    );
+    assert_eq!(
+        apply(vec![cancel("target\0")], limited(None, None), 1),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+            message: nul("WorkflowId"),
+        })
+    );
+    // At a pending limit, the limit answers.
+    assert_eq!(
+        apply(
+            vec![signal("first"), signal("target\0")],
+            limited(Some(1), None),
+            1
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::PendingSignalsLimitExceeded,
+            message: Some(
+                "the number of pending signals to external workflows, 1, has reached the \
+                 per-workflow limit of 1"
+                    .into()
+            ),
+        })
+    );
+    assert_eq!(
+        apply(
+            vec![cancel("first"), cancel("target\0")],
+            limited(None, Some(1)),
+            1
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::PendingRequestCancelLimitExceeded,
+            message: Some(
+                "the number of pending requests to cancel external workflows, 1, has reached \
+                 the per-workflow limit of 1"
+                    .into()
+            ),
+        })
+    );
+    // An oversized signal input terminates the run before the NUL is seen.
+    let oversized = tokeira_kernel::WorkflowTaskCompletionLimits::default().blob_size_limit + 1;
+    assert_eq!(
+        apply(vec![signal("target\0")], limited(None, None), oversized),
+        Err(Reject::CommandExceedsLimit {
+            cause: WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+            message: "SignalExternalWorkflowExecutionCommandAttributes.Input exceeds size limit."
+                .into(),
+        })
+    );
+
+    // A NUL timer ID is refused where the timer would start. A cancel of one
+    // names no timer, so the missing timer's answer applies.
+    assert_eq!(
+        apply(
+            vec![WorkflowCommand::StartTimer {
+                timer_id: "timer\0".into(),
+                fire_at: now() + Duration::minutes(5),
+            }],
+            limited(None, None),
+            0
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadStartTimerAttributes,
+            message: nul("TimerId"),
+        })
+    );
+    assert_eq!(
+        apply(
+            vec![WorkflowCommand::CancelTimer {
+                timer_id: "timer\0".into(),
+            }],
+            limited(None, None),
+            0
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadCancelTimerAttributes,
+            message: Some(
+                "invalid history builder state for action: add-timer-canceled-event, TimerID: \
+                 timer\0"
+                    .into()
+            ),
+        })
     );
 }
 
@@ -6974,7 +7126,11 @@ fn cancel_timer_unknown() {
         transition,
         Err(Reject::InvalidCommandAttributes {
             cause: tokeira_kernel::WorkflowTaskFailedCause::BadCancelTimerAttributes,
-            message: Some("TimerID: missing".to_string()),
+            message: Some(
+                "invalid history builder state for action: add-timer-canceled-event, TimerID: \
+                 missing"
+                    .to_string()
+            ),
         })
     );
 }

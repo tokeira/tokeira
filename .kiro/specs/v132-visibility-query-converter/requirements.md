@@ -837,9 +837,11 @@ in development and in production, including the error that tells me how to fix i
     An invalid search attribute on an upsert, child start or continue-as-new
     gives `BAD_SEARCH_ATTRIBUTES`. A missing child workflow type takes
     precedence and gives `BAD_START_CHILD_EXECUTION_ATTRIBUTES`. An
-    activity, child, continue-as-new or upsert is checked for NUL, search
-    values included, only after every other check on it, including the
-    pending limit and the size limits. A duplicate activity ID answers
+    activity, child, continue-as-new, upsert, timer start, or cancel or
+    signal of another run is checked for NUL, search values included, only
+    after every other check on it, including the pending limit, the size
+    limits and a duplicate timer. A timer cancel naming an ID with NUL gets
+    the missing-timer answer. A duplicate activity ID answers
     after the activity's input size and pending limit, and a duplicate
     child workflow ID after the child limit. Once the task matches, a
     close command that is not last gives `InvalidArgument` with
@@ -852,7 +854,11 @@ in development and in production, including the error that tells me how to fix i
     namespace is looked up when the task reaches that command, and a
     deleted namespace is recorded as v1.32.0 records it. A target run ID
     that google/uuid does not accept fails the task with that command's
-    cause and `Invalid RunId set on <Type>Command.`. A heartbeat reply past
+    cause and `Invalid RunId set on <Type>Command.`, and a signal with no
+    name then fails it with
+    `SignalName is not set on SignalExternalWorkflowExecutionCommand.`. A
+    run ID on any call is accepted in each form google/uuid accepts and
+    read in the standard form. A heartbeat reply past
     its limit is timed out unless the sticky queue or identity it would
     store contains NUL. If an earlier command
     fails, the task fails with that command's cause. Otherwise a target

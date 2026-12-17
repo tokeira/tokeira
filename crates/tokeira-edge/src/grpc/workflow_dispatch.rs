@@ -604,7 +604,9 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         )
         .await
         .map_err(forwarded_start_error)?;
-        // The bytes must equal the poll response's, which binds queries to them.
+        // The owner holds the task's queries under this token, encoded with the
+        // run's IDs as a poll response is. Waiters are keyed by the task it
+        // names, so a reply carrying the polling node's encoding finds them.
         let task_token = crate::task_token::encode_workflow(
             started.token.clone(),
             namespace_id,

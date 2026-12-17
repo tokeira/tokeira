@@ -276,10 +276,20 @@ async fn receive_start_response(
         Ok(response) => Ok(response.into_inner()),
         Err(status)
             if status.code() == Code::NotFound
-                && status
-                    .metadata()
-                    .contains_key("x-tokeira-stale-workflow-offer") =>
+                && status.metadata().contains_key(STALE_OFFER_HEADER) =>
         {
+            // The poller's queue home keeps the obsolete-build refusal so its
+            // discovery stops admitting the task there again.
+            if status
+                .metadata()
+                .get(STALE_OFFER_HEADER)
+                .is_some_and(|value| value == OBSOLETE_BUILD_OFFER)
+            {
+                return Err(tokeira_runtime::KernelRejected(
+                    tokeira_kernel::Reject::ObsoleteDispatchBuildId,
+                )
+                .into());
+            }
             Err(WorkflowOfferRejected.into())
         }
         Err(status)
@@ -313,6 +323,16 @@ fn forwarded_start_error(error: anyhow::Error) -> Status {
             | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. } => {
                 return stale_offer_status();
             }
+            // The forwarding matcher drops it like any superseded offer
+            // (service/matching/matching_engine.go:809-819 @ v1.32.0).
+            tokeira_kernel::Reject::ObsoleteDispatchBuildId => {
+                let mut status = stale_offer_status();
+                status.metadata_mut().insert(
+                    STALE_OFFER_HEADER,
+                    OBSOLETE_BUILD_OFFER.parse().expect("static metadata"),
+                );
+                return status;
+            }
             // service/history/workflow/mutable_state_impl.go:9756-9759 @ v1.32.0
             tokeira_kernel::Reject::DeploymentAlreadyEffective => {
                 return Status::internal(rejected.0.to_string());
@@ -323,12 +343,19 @@ fn forwarded_start_error(error: anyhow::Error) -> Status {
     Status::unavailable(error.to_string())
 }
 
+/// Marks a forwarded start the owner refused for good. Any value means a
+/// stale offer, so a receiver that knows only presence still drops the task.
+const STALE_OFFER_HEADER: &str = "x-tokeira-stale-workflow-offer";
+
+/// The header's value for a start refused because the queue's build is not
+/// the run's build.
+const OBSOLETE_BUILD_OFFER: &str = "obsolete-build";
+
 fn stale_offer_status() -> Status {
     let mut status = Status::not_found("workflow offer is no longer startable");
-    status.metadata_mut().insert(
-        "x-tokeira-stale-workflow-offer",
-        "1".parse().expect("static metadata"),
-    );
+    status
+        .metadata_mut()
+        .insert(STALE_OFFER_HEADER, "1".parse().expect("static metadata"));
     status
 }
 
@@ -429,12 +456,12 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         request: Request<StartWorkflowTaskRequest>,
     ) -> std::result::Result<Response<StartWorkflowTaskResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let request = request.into_inner();
+        let body = request.get_ref();
         let context = self
             .interceptors
             .begin_worker_preflight(
                 &headers,
-                Some(&request.namespace),
+                Some(&body.namespace),
                 Action::PollWorkflowTaskQueue,
                 false,
             )
@@ -444,16 +471,18 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
                 &context,
                 Action::PollWorkflowTaskQueue,
                 normalize_worker_poll_target(
-                    &request.task_queue,
-                    request.normal_task_queue.as_deref(),
-                    request.sticky,
-                    request.scoped_versioned,
-                    request.deployment.as_deref(),
-                    request.build_id.as_deref(),
+                    &body.task_queue,
+                    body.normal_task_queue.as_deref(),
+                    body.sticky,
+                    body.scoped_versioned,
+                    body.deployment.as_deref(),
+                    body.build_id.as_deref(),
                     WorkerTaskClass::Workflow,
                 ),
             )
             .await?;
+        let stamp = super::peer_transport::poll_stamp(request.metadata())?;
+        let request = request.into_inner();
         let namespace_id = resolved_namespace_id(&context, &request.namespace)?;
         let run_key = RunKey(
             uuid::Uuid::from_slice(&request.run_key)
@@ -568,11 +597,13 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
             priority: None,
             order: None,
         };
-        let started = self
-            .runtime
-            .start_prepared_workflow_task(prepared, task, worker)
-            .await
-            .map_err(forwarded_start_error)?;
+        let started = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.runtime
+                .start_prepared_workflow_task(prepared, task, worker),
+        )
+        .await
+        .map_err(forwarded_start_error)?;
         let task_token = crate::task_token::encode(started.token.clone(), namespace_id)
             .map_err(|_| Status::internal("failed to encode workflow token"))?;
         // Match the immutable poll-history boundary, including a transient or
@@ -701,6 +732,34 @@ mod tests {
         assert_eq!(forwarded.code(), tonic::Code::Internal);
         let local = Status::from(EdgeError::from(anyhow!(rejection().to_string())));
         assert_eq!(local.code(), tonic::Code::Internal);
+    }
+
+    // Matching drops a task on an obsolete build instead of retrying it, and
+    // the poller's queue home must learn why
+    // (service/matching/matching_engine.go:809-819 @ v1.32.0).
+    #[tokio::test]
+    async fn forwarded_obsolete_build_refusal_is_dropped_not_retried() {
+        let status = forwarded_start_error(anyhow::Error::new(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::ObsoleteDispatchBuildId,
+        )));
+        assert_eq!(status.code(), Code::NotFound);
+        let received = receive_start_response(std::future::ready(Err(status)))
+            .await
+            .unwrap_err();
+        assert!(!received.is::<tokeira_runtime::RetryableWorkflowTaskStart>());
+        assert_eq!(
+            received
+                .downcast_ref::<tokeira_runtime::KernelRejected>()
+                .map(|rejected| &rejected.0),
+            Some(&tokeira_kernel::Reject::ObsoleteDispatchBuildId)
+        );
+        let superseded = forwarded_start_error(anyhow::Error::new(
+            tokeira_runtime::KernelRejected(tokeira_kernel::Reject::NoPendingWorkflowTask),
+        ));
+        let received = receive_start_response(std::future::ready(Err(superseded)))
+            .await
+            .unwrap_err();
+        assert!(received.is::<WorkflowOfferRejected>());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1443,7 +1502,6 @@ mod tests {
             completion_callback_limit: usize::MAX,
             user_metadata: None,
             links: Vec::new(),
-            eager_worker_deployment_options: None,
             workflow_execution_timeout: None,
             workflow_run_timeout: None,
             workflow_task_timeout: None,

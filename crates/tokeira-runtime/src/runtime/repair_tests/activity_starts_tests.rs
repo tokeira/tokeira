@@ -148,6 +148,7 @@ async fn seed_start(repo: &Arc<Repo>) -> (WorkflowState, ActivityTaskStartReques
         event_id: activity.schedule_event_id,
         happened_at: activity.scheduled_at,
         kind: HistoryEventKind::ActivityTaskScheduled {
+            use_workflow_build_id: false,
             workflow_task_completed_event_id: activity.schedule_event_id - 1,
             activity_id: activity.activity_id.clone(),
             activity_type: activity.activity_type.clone(),

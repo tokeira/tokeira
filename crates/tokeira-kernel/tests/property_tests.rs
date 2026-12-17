@@ -146,6 +146,7 @@ fn stamp_callback_field_change(
 fn make_open_state(now: OffsetDateTime) -> WorkflowState {
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -170,6 +171,8 @@ fn make_open_state(now: OffsetDateTime) -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -300,6 +303,7 @@ fn bounded_workflow_command(
 ) -> WorkflowCommand {
     match resource {
         0 => WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
             versioning_override: None,
             child_workflow_id: WorkflowId(format!("child-{index}")),
             namespace_id,
@@ -464,6 +468,7 @@ proptest! {
                 2 => WorkflowCommand::FailWorkflow {failure: payload("failure")},
                 3 => WorkflowCommand::CancelWorkflow {details: None},
                 _ => WorkflowCommand::ContinueAsNew {
+                    inherit_build_id: false,
                     new_run_id: RunId::new(), workflow_type: state.workflow_type.clone(), task_queue: state.task_queue.clone(),
                     input: Default::default(), memo: Default::default(), search_attributes: Default::default(),
                     workflow_execution_timeout: None, workflow_run_timeout: None, workflow_task_timeout: Duration::seconds(10),
@@ -538,6 +543,7 @@ fn with_activity(mut state: WorkflowState, activity_id: &str) -> WorkflowState {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: activity_id.into(),
             activity_type: "activity-type".into(),
@@ -1341,6 +1347,7 @@ fn arb_wft_failed_request(
     )
         .prop_map(move |(failure_cause, failure_details, worker_identity)| {
             WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
@@ -1459,6 +1466,7 @@ fn arb_continue_as_new_command() -> impl Strategy<Value = WorkflowCommand> {
                 workflow_run_timeout,
                 workflow_task_timeout,
             )| WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType(workflow_type),
@@ -1708,6 +1716,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
             let logical_seq = 20 + offset;
             let state = with_pending_wft(make_open_state(now), logical_seq, None, 0);
             let req = StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(logical_seq),
                 worker_identity: WorkerIdentity("worker".into()),
@@ -1745,6 +1754,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 .prop_map(
                     |(child_workflow_id, workflow_type, task_queue, input, parent_close_policy)| {
                         vec![WorkflowCommand::StartChildWorkflow {
+                            inherit_build_id: false,
                             versioning_override: None,
                             child_workflow_id: WorkflowId(child_workflow_id),
                             namespace_id: NamespaceId::new(),
@@ -1841,6 +1851,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 .unwrap()
                 .cancel_requested = matches!(resolution, ActivityResolution::Canceled { .. });
             let req = ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution,
                 worker_identity: Some(WorkerIdentity("worker".into())),
@@ -2393,7 +2404,7 @@ proptest! {
 
     #[test]
     fn reserved_start_combines_schedule_and_started_events(mut req in arb_start_request(), worker in "\\PC{1,64}") {
-        req.reserved_poller_identity = Some(WorkerIdentity(worker.clone()));
+        req.reserved_poller_identity = Some(WorkerIdentity(worker.clone()).into());
 
         let transition = kernel().apply(LoadedRun::Absent, Command::Start(req)).unwrap();
         let event_kinds = transition
@@ -2439,7 +2450,7 @@ proptest! {
         req.eager_execution_accepted = candidate;
         req.workflow_start_delay = delay_seconds.map(Duration::seconds);
         req.reserved_poller_identity = inline_worker
-            .then(|| WorkerIdentity("inline-worker".to_string()));
+            .then(|| WorkerIdentity("inline-worker".to_string()).into());
 
         let transition = kernel()
             .apply(LoadedRun::Absent, Command::Start(req))
@@ -2488,6 +2499,7 @@ proptest! {
         let transition = kernel().apply(
             LoadedRun::Existing(state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: resolution.clone(),
                 worker_identity: Some(WorkerIdentity("worker".into())),
@@ -2640,6 +2652,7 @@ proptest! {
             .apply(
                 LoadedRun::Existing(state),
                 Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                    worker_version: None,
                     advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                     logical_seq: LogicalTaskSeq(30),
                     worker_identity: WorkerIdentity("worker".into()),
@@ -2945,7 +2958,7 @@ proptest! {
         // Feature: api-conformance-client-misc, Property 8: reset-point replay equivalence
         let kernel = kernel();
         start.workflow_start_delay = None;
-        start.reserved_poller_identity = Some(WorkerIdentity("worker".into()));
+        start.reserved_poller_identity = Some(WorkerIdentity("worker".into()).into());
         let replay_context = ReplayContext {
             run_key: start.run_key,
             namespace_id: start.namespace_id,
@@ -3030,6 +3043,7 @@ proptest! {
                     .apply(
                         LoadedRun::Existing(hot_state.clone()),
                         Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                            worker_version: None,
                             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                             logical_seq: pending.logical_seq,
                             worker_identity: WorkerIdentity("worker".into()),
@@ -3210,7 +3224,7 @@ proptest! {
             }),
         ).unwrap();
         let expected_deployment = activity_deployment.clone().or_else(|| workflow_deployment.clone());
-        let expected_build_id = activity_build_id.clone().or_else(|| workflow_build_id.clone());
+        let expected_build_id = activity_build_id.or_else(|| workflow_build_id.filter(|_| expected_deployment.is_some()));
         prop_assert_eq!(
             activity_transition.dispatch_ops.iter().any(|op| matches!(
                 op,
@@ -3269,6 +3283,7 @@ proptest! {
         let activity_transition = kernel().apply(
             LoadedRun::Existing(with_started_activity(base.clone(), "activity-1")),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: ActivityResolution::Completed { result: payloads("done") },
                 worker_identity: None,
@@ -3768,6 +3783,7 @@ proptest! {
                 event_id: started_event_id,
                 happened_at: now,
                 kind: HistoryEventKind::WorkflowTaskStarted {
+                    worker_version: None, build_id_redirect_counter: 0,
                     suggest_continue_as_new_reasons: Vec::new(),
                     logical_seq,
                     scheduled_event_id,
@@ -3965,6 +3981,7 @@ proptest! {
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
+                worker_versioning: Default::default(),
                 retry_last_worker_identity: None,
                 activity_id: "activity-2".into(),
                 activity_type: "activity-type".into(),
@@ -4212,6 +4229,7 @@ proptest! {
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
+                worker_versioning: Default::default(),
                 retry_last_worker_identity: None,
                 activity_id: "activity-2".into(),
                 activity_type: "activity-type".into(),
@@ -4532,6 +4550,7 @@ proptest! {
         let activity_transition = kernel().apply(
             LoadedRun::Existing(with_started_activity(paused.clone(), "activity-1")),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: ActivityResolution::Completed { result: completed },
                 worker_identity: None,
@@ -4971,6 +4990,7 @@ proptest! {
         let child_request = completion_request(
             &initial,
             vec![WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
                 versioning_override: None,
                 child_workflow_id: WorkflowId("priority-child".into()),
                 namespace_id: initial.namespace_id,
@@ -5078,6 +5098,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(transition.next_state.clone()),
                     Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                        worker_version: None,
                         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                         logical_seq: old_seq,
                         worker_identity: WorkerIdentity("stale-worker".into()),
@@ -5531,6 +5552,7 @@ proptest! {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::StartChildWorkflow {
+                    inherit_build_id: false,
                     versioning_override: None,
                     child_workflow_id: WorkflowId(child_workflow_id.clone()),
                     namespace_id: NamespaceId::new(),
@@ -5983,6 +6005,7 @@ fn property_42_parent_close_policy_all_paths() {
             }),
             wf_close(WorkflowCommand::CancelWorkflow { details: None }),
             wf_close(WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("next".into()),
@@ -6367,6 +6390,7 @@ fn property_57_close_clears_pending_updates() {
         }),
         wf_close(WorkflowCommand::CancelWorkflow { details: None }),
         wf_close(WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
             header: None,
             new_run_id: RunId::new(),
             workflow_type: WorkflowType("next".into()),
@@ -6856,6 +6880,7 @@ fn property_63_close_preserves_execution_options() {
         ),
         (
             wf_close(WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("next".into()),
@@ -7097,6 +7122,7 @@ proptest! {
                     worker_deployment_name: None,
                     sticky: None,
                     commands: vec![WorkflowCommand::ContinueAsNew {
+                        inherit_build_id: false,
                         header: None,
                         new_run_id: RunId::new(),
                         workflow_type: WorkflowType("wf".into()),
@@ -7754,6 +7780,7 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
         }),
         wf_close(WorkflowCommand::CancelWorkflow { details: None }),
         wf_close(WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
             header: None,
             new_run_id: RunId::new(),
             workflow_type: WorkflowType("next".into()),
@@ -8174,6 +8201,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(buffered),
                     Command::WorkflowTaskFailed(tokeira_kernel::WorkflowTaskFailedRequest {
+                        worker_version: None,
                         history_size_bytes: 0,
                         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                         logical_seq: LogicalTaskSeq(30),
@@ -8442,6 +8470,7 @@ fn wft_failed_with_buffered_events_schedules_fresh_normal_task() {
         .apply(
             LoadedRun::Existing(buffered),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(30),
@@ -8637,6 +8666,7 @@ proptest! {
             routing_target.clone(),
         );
         let command = Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+            worker_version: None,
             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
             logical_seq: LogicalTaskSeq(30),
             worker_identity: WorkerIdentity("worker".into()),
@@ -8858,7 +8888,7 @@ fn advice_start_request(
         client_cron_schedule: None,
         cron_schedule: None,
         eager_execution_accepted: false,
-        reserved_poller_identity,
+        reserved_poller_identity: reserved_poller_identity.map(Into::into),
         inherited_versioning_info: None,
     }
 }
@@ -8874,6 +8904,7 @@ fn advice_start_wft_request(
         .as_ref()
         .expect("a pending workflow task to start");
     StartWorkflowTaskRequest {
+        worker_version: None,
         advice_policy: policy,
         logical_seq: pending.logical_seq,
         worker_identity: WorkerIdentity("worker".into()),
@@ -8901,6 +8932,7 @@ fn advice_wft_failed_request(
         .as_ref()
         .expect("a pending workflow task to fail");
     WorkflowTaskFailedRequest {
+        worker_version: None,
         history_size_bytes,
         advice_policy: policy,
         logical_seq: pending.logical_seq,
@@ -9554,7 +9586,7 @@ fn arb_initial_run() -> impl Strategy<Value = WorkflowState> {
 /// consumed once, so the indirection costs nothing the test can observe.
 enum StepInput {
     Command(Box<Command>),
-    ActivityStart(tokeira_kernel::ActivityStartRequest),
+    ActivityStart(Box<tokeira_kernel::ActivityStartRequest>),
 }
 
 /// The kernel input `step` stands for in `state`, or `None` when it does not
@@ -9599,6 +9631,7 @@ fn step_input(
         RunStep::StartTask => {
             let task = pending.filter(|task| task.started_event_id.is_none())?;
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: task.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -9639,6 +9672,7 @@ fn step_input(
             Command::WorkflowTaskCompleted(request)
         }
         RunStep::FailTask => Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+            worker_version: None,
             history_size_bytes: 0,
             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
             logical_seq: pending?.logical_seq,
@@ -9697,18 +9731,21 @@ fn step_input(
             now: at,
         }),
         RunStep::ActivityStarted => {
-            return Some(StepInput::ActivityStart(
+            return Some(StepInput::ActivityStart(Box::new(
                 tokeira_kernel::ActivityStartRequest {
                     request_id: None,
                     activity_id: activity(false)?.activity_id,
                     identity: WorkerIdentity("activity-worker".into()),
                     principal: None,
+                    deployment: None,
+                    worker_version: None,
                     mode: tokeira_kernel::ActivityStartMode::Poll,
                     now: at,
                 },
-            ));
+            )));
         }
         RunStep::ActivityCompleted => Command::ActivityResolved(ActivityResolvedRequest {
+            worker_version: None,
             activity_id: activity(true)?.activity_id,
             resolution: ActivityResolution::Completed {
                 result: payloads("activity-result"),
@@ -9827,7 +9864,7 @@ fn drive(
                 BasicKernel.apply(LoadedRun::Existing(state.clone()), *command)
             }
             StepInput::ActivityStart(request) => {
-                BasicKernel.apply_activity_started(LoadedRun::Existing(state.clone()), request)
+                BasicKernel.apply_activity_started(LoadedRun::Existing(state.clone()), *request)
             }
         };
         match result {
@@ -10029,7 +10066,7 @@ proptest! {
         let mut started_by_origin = std::collections::HashMap::new();
         for event in &completed.history_events {
             match &event.kind {
-                HistoryEventKind::ActivityTaskStarted { scheduled_event_id, .. } => {
+                HistoryEventKind::ActivityTaskStarted { scheduled_event_id, .. } | HistoryEventKind::ActivityTaskStartedWithVersion { scheduled_event_id, .. } => {
                     started_by_origin.insert(*scheduled_event_id, event.event_id);
                 }
                 HistoryEventKind::ChildWorkflowExecutionStarted { initiated_event_id, .. } => {

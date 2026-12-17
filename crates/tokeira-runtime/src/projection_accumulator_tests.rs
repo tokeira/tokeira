@@ -170,6 +170,8 @@ async fn projection_accumulator_runtime_reset_commits_from_materialized_state() 
             event_id: 3,
             happened_at: at,
             kind: HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 logical_seq: pending.logical_seq,
                 scheduled_event_id: pending.scheduled_event_id,
                 attempt: 1,

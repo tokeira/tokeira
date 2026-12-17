@@ -49,6 +49,7 @@ fn open_state() -> WorkflowState {
     let now = now();
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -73,6 +74,8 @@ fn open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -239,6 +242,7 @@ fn start_task(state: &WorkflowState, index: usize) -> Transition {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -547,6 +551,7 @@ proptest! {
             .apply(
                 LoadedRun::Existing(state.clone()),
                 Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                    worker_version: None,
                     logical_seq: pending.logical_seq,
                     started_event_id: pending.started_event_id.unwrap(),
                     failure_cause: WorkflowTaskFailedCause::ResetWorkflow,
@@ -764,6 +769,7 @@ proptest! {
             .apply(
                 LoadedRun::Existing(state.clone()),
                 Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                    worker_version: None,
                     logical_seq: pending.logical_seq,
                     started_event_id: pending.started_event_id.unwrap(),
                     failure_cause: WorkflowTaskFailedCause::ResetWorkflow,

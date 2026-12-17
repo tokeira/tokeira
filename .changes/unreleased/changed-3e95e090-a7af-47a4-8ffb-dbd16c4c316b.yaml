@@ -1,0 +1,5 @@
+kind: changed
+body: An older release rewriting a run loses the inherited build for good. A shared build may appear independent. The activity version returns on its next start on a deployment worker.
+time: 2026-12-16T18:34:00+00:00
+custom:
+    Slice: 3e95e090-a7af-47a4-8ffb-dbd16c4c316b

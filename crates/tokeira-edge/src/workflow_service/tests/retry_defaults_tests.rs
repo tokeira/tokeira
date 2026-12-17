@@ -5,23 +5,27 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use tokeira_clock::Clock;
 use tokeira_kernel::{LoadedRun, WorkflowState, WorkflowTaskCompletedRequest};
 use tokeira_proto::{
-    common::RetryPolicy,
+    common::{RetryPolicy, WorkerVersionCapabilities, WorkerVersionStamp},
     history::history_event::Attributes as HistoryAttributes,
     public::temporal::api::{
         command::v1::{self as command, command::Attributes},
         schedule::v1 as schedule,
         workflow::v1 as workflow,
     },
-    workflowservice,
+    workflowservice::{self, workflow_service_server::WorkflowService as _},
 };
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, NexusCompletionDeps, NexusEndpointRegistry,
     NexusTimeoutScannerConfig, NoopNexusHttpClient, StartedWorkflowTask,
 };
 use tokeira_types::QueueKey;
+use tonic::Request;
 
 use crate::{
-    grpc::translate::{proto_command_to_workflow_command, start_request_to_edge},
+    grpc::{
+        translate::{proto_command_to_workflow_command, start_request_to_edge},
+        workflow_service::WorkflowServiceGrpc,
+    },
     translate::{history_serializer::history_event_to_proto, schedule as schedule_translate},
 };
 
@@ -79,10 +83,12 @@ async fn fixture() -> (
         store,
         Arc::new(InMemoryOperatorApi::new("local", "0.1.0+test0001")),
         cache.clone(),
-        Arc::new(EdgeInterceptors::permissive(cache)),
+        // The edge timestamps schedule admission and the runtime checks
+        // when it is due. Both must use the test clock that we advance.
+        Arc::new(EdgeInterceptors::permissive(cache).with_clock(clock.clone())),
         PollerRegistry::default(),
         crate::PendingQueryStore::default(),
-        InMemoryBroker::default(),
+        runtime.broker(),
         LongPollGate::new(None),
         Arc::new(LocalOnlyRouter),
     );
@@ -101,6 +107,157 @@ fn wire_start() -> workflowservice::StartWorkflowExecutionRequest {
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+fn worker_poll<T>(request: T) -> Request<T> {
+    let mut request = Request::new(request);
+    request.set_timeout(std::time::Duration::from_secs(70));
+    request
+}
+
+// These deprecated fields are still part of the public poll and history contract.
+#[allow(deprecated)]
+#[tokio::test(start_paused = true)]
+async fn worker_history_opted_out_polls_reach_both_task_starts() {
+    let capabilities = WorkerVersionCapabilities {
+        build_id: "b".into(),
+        use_versioning: false,
+        ..Default::default()
+    };
+    let stamp = WorkerVersionStamp {
+        build_id: "b".into(),
+        use_versioning: false,
+    };
+    for default_retry in [true, false] {
+        let (service, runtime, clock) = fixture().await;
+        let grpc = WorkflowServiceGrpc::new(service);
+        let start = wire_start();
+        let run = grpc
+            .start_workflow_execution(Request::new(start.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        let schedule = command::Command {
+            command_type: tokeira_proto::enums::CommandType::ScheduleActivityTask as i32,
+            attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(
+                command::ScheduleActivityTaskCommandAttributes {
+                    activity_id: "a".into(),
+                    activity_type: Some(tokeira_proto::common::ActivityType {
+                        name: "activity".into(),
+                    }),
+                    task_queue: start.task_queue.clone(),
+                    start_to_close_timeout: Some(prost_types::Duration {
+                        seconds: 60,
+                        nanos: 0,
+                    }),
+                    use_workflow_build_id: true,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        if default_retry {
+            let task = grpc
+                .poll_workflow_task_queue(worker_poll(
+                    workflowservice::PollWorkflowTaskQueueRequest {
+                        namespace: start.namespace.clone(),
+                        task_queue: start.task_queue.clone(),
+                        identity: "worker".into(),
+                        worker_version_capabilities: Some(capabilities.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            grpc.respond_workflow_task_completed(Request::new(
+                workflowservice::RespondWorkflowTaskCompletedRequest {
+                    namespace: start.namespace.clone(),
+                    task_token: task.task_token,
+                    identity: "worker".into(),
+                    commands: vec![schedule],
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        } else {
+            // Public schedules always receive a retry policy. Seed a policy-free
+            // activity so its start must come from the poll alone, before any reply
+            // (service/history/api/command_attr_validator.go:99-100 and
+            // service/history/workflow/mutable_state_impl.go:4387-4419 @ v1.32.0).
+            let task = poll(&runtime).await.unwrap();
+            let mut command = proto_command_to_workflow_command(schedule, "default").unwrap();
+            let WorkflowCommand::ScheduleActivity { retry_policy, .. } = &mut command else {
+                unreachable!()
+            };
+            *retry_policy = None;
+            complete(&runtime, task, vec![command], clock.now()).await;
+        }
+        let activity = grpc
+            .poll_activity_task_queue(worker_poll(workflowservice::PollActivityTaskQueueRequest {
+                namespace: start.namespace.clone(),
+                task_queue: start.task_queue.clone(),
+                identity: "worker".into(),
+                worker_version_capabilities: Some(capabilities.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !activity.task_token.is_empty(),
+            "default_retry={default_retry}"
+        );
+        if default_retry {
+            grpc.respond_activity_task_completed(Request::new(
+                workflowservice::RespondActivityTaskCompletedRequest {
+                    namespace: start.namespace.clone(),
+                    task_token: activity.task_token,
+                    identity: "worker".into(),
+                    worker_version: Some(stamp.clone()),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        }
+        let history = grpc
+            .get_workflow_execution_history(Request::new(
+                workflowservice::GetWorkflowExecutionHistoryRequest {
+                    namespace: start.namespace,
+                    execution: Some(tokeira_proto::common::WorkflowExecution {
+                        workflow_id: start.workflow_id,
+                        run_id: run.run_id,
+                    }),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .history
+            .unwrap();
+        let attributes = || {
+            history
+                .events
+                .iter()
+                .filter_map(|event| event.attributes.as_ref())
+        };
+        if default_retry {
+            assert!(attributes().any(|a| matches!(a,
+                HistoryAttributes::WorkflowTaskStartedEventAttributes(start)
+                if start.worker_version.as_ref() == Some(&stamp) && start.build_id_redirect_counter == 0)));
+        }
+        assert!(
+            attributes().any(|a| matches!(a,
+            HistoryAttributes::ActivityTaskScheduledEventAttributes(schedule)
+            if schedule.use_workflow_build_id && schedule.retry_policy.is_some() == default_retry))
+        );
+        assert!(attributes().any(|a| matches!(a,
+            HistoryAttributes::ActivityTaskStartedEventAttributes(start)
+            if start.worker_version.as_ref() == Some(&stamp) && start.build_id_redirect_counter == 0)));
     }
 }
 

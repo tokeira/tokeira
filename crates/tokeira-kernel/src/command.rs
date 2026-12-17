@@ -690,7 +690,7 @@ pub struct StartRequest {
     #[serde(default)]
     pub eager_execution_accepted: bool,
     /// Worker identity reserved by the runtime for synchronous first-WFT delivery.
-    pub reserved_poller_identity: Option<WorkerIdentity>,
+    pub reserved_poller_identity: Option<ReservedPollerIdentity>,
     /// Runtime-resolved versioning decision inherited from a predecessor run.
     ///
     /// Registry and task-queue membership reads happen before this request is
@@ -1370,6 +1370,9 @@ impl ContinueAsNewAdvicePolicy {
 /// up a workflow task.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StartWorkflowTaskRequest {
+    /// The polling worker can report a build without opting into routing.
+    #[serde(default)]
+    pub worker_version: Option<WorkerVersionStamp>,
     /// Logical task sequence that must match the pending WFT.
     pub logical_seq: tokeira_types::LogicalTaskSeq,
     /// Identity of the worker that started the task.
@@ -1509,6 +1512,28 @@ pub enum RetryContinuation {
     },
 }
 
+/// A parked worker or an eager caller that receives the first workflow task.
+/// Successor recipes only persist the identity. A reservation belongs to a
+/// live poll on the execution owner and cannot cross a durable handoff.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ReservedPollerIdentity {
+    /// Identity admitted for direct delivery.
+    pub identity: WorkerIdentity,
+    /// Eager callers have no matching poll and supply no stamp.
+    #[serde(skip)]
+    pub worker_version: Option<WorkerVersionStamp>,
+}
+
+impl From<WorkerIdentity> for ReservedPollerIdentity {
+    fn from(identity: WorkerIdentity) -> Self {
+        Self {
+            identity,
+            worker_version: None,
+        }
+    }
+}
+
 /// Deprecated structured worker-version stamp reported by an SDK.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerVersionStamp {
@@ -1516,6 +1541,23 @@ pub struct WorkerVersionStamp {
     pub build_id: String,
     /// Whether the worker opted into deprecated build-ID routing.
     pub use_versioning: bool,
+}
+
+impl WorkerVersionStamp {
+    /// Only versioned stamps assign builds. Opted-out workers still appear
+    /// in history (common/worker_versioning/worker_versioning.go:183-187,546-561 @ v1.32.0).
+    pub fn assigned_build(&self) -> Option<BuildId> {
+        (self.use_versioning && !self.build_id.is_empty()).then(|| BuildId(self.build_id.clone()))
+    }
+
+    /// Matching can reconstruct a versioned stamp from a bare build queue.
+    /// A deployment build never supplies a legacy assignment.
+    pub fn versioned(build: &BuildId) -> Self {
+        Self {
+            build_id: build.0.clone(),
+            use_versioning: true,
+        }
+    }
 }
 
 /// Legacy worker-build metadata retained on a workflow-task completion.
@@ -1856,6 +1898,9 @@ pub struct WorkflowTaskCompletedRequest {
 /// (non-determinism, bad commands, or reset).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowTaskFailedRequest {
+    /// The failure can materialize a speculative start with the reporting worker stamp.
+    #[serde(default)]
+    pub worker_version: Option<WorkerVersionStamp>,
     /// Logical task sequence of the failed task.
     pub logical_seq: LogicalTaskSeq,
     /// Event ID of the `WorkflowTaskStarted` event.
@@ -1956,15 +2001,14 @@ pub struct WorkflowExecutionTimedOutRequest {
 /// Which path recorded an activity start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivityStartMode {
-    /// A worker polled the activity task. Under a retry policy the start is
-    /// transient: recorded on the activity, with no history event until the
-    /// activity resolves (`AddActivityTaskStartedEvent`,
-    /// mutable_state_impl.go:4082-4152 @ v1.31.0).
+    /// A worker accepted the task by poll or eager delivery. A retry
+    /// policy defers the start until resolution
+    /// (service/history/workflow/mutable_state_impl.go:4387-4419 @ v1.32.0).
     Poll,
-    /// A by-id completion of an activity no worker started: the start is
-    /// written as an event carrying the completing caller's identity, whatever
-    /// the retry policy (respondactivitytaskcompleted/api.go:89-105 @
-    /// v1.31.0).
+    /// A fabricated start takes the caller's identity but no poll stamp.
+    /// A retry policy still defers the event until completion can supply
+    /// the last versioned build (service/history/api/respondactivitytaskcompleted/api.go:90-111
+    /// and service/history/workflow/mutable_state_impl.go:4312-4338,4387-4419 @ v1.32.0).
     CompletedById,
 }
 
@@ -1982,6 +2026,11 @@ pub struct ActivityStartRequest {
     pub identity: WorkerIdentity,
     /// Authenticated caller an appended event is attributed to.
     pub principal: Option<EventPrincipal>,
+    /// Worker that actually took the offer. A deployment supplies no legacy
+    /// build assignment (common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
+    pub deployment: Option<WorkerDeploymentVersionRef>,
+    /// A stamp with versioning disabled is still observable in immediate history.
+    pub worker_version: Option<WorkerVersionStamp>,
     /// Which path recorded the start.
     pub mode: ActivityStartMode,
     /// Wall-clock time the start was recorded.
@@ -1993,6 +2042,9 @@ pub struct ActivityStartRequest {
 /// canceled).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivityResolvedRequest {
+    /// A terminal response can supply the stamp for a deferred activity start.
+    #[serde(default)]
+    pub worker_version: Option<WorkerVersionStamp>,
     /// Activity that was resolved.
     pub activity_id: String,
     /// How the activity was resolved.
@@ -2504,6 +2556,9 @@ pub enum WorkflowCommand {
     /// Close the current run and start a new one with fresh
     /// parameters (continue-as-new pattern).
     ContinueAsNew {
+        /// The requested compatibility policy survives even when no build qualifies.
+        #[serde(default)]
+        inherit_build_id: bool,
         new_run_id: RunId,
         workflow_type: WorkflowType,
         task_queue: TaskQueueName,
@@ -2545,6 +2600,9 @@ pub enum WorkflowCommand {
     CancelTimer { timer_id: String },
     /// Initiate a child workflow execution.
     StartChildWorkflow {
+        /// The requested compatibility policy survives even when no build qualifies.
+        #[serde(default)]
+        inherit_build_id: bool,
         child_workflow_id: WorkflowId,
         namespace_id: NamespaceId,
         namespace: Option<String>,

@@ -423,6 +423,7 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool) {
         complete.request.received_at = complete.now;
         complete.commands = vec![match kind {
             0 => WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: RunId::new(),
                 workflow_type: request.workflow_type.clone(),
                 task_queue: request.task_queue.clone(),

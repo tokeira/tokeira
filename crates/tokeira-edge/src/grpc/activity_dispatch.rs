@@ -361,6 +361,7 @@ impl<R: RunRepository + 'static> ActivityTaskDispatch for ActivityTaskDispatchGr
         }
         validate_request(request.get_ref())?;
         let headers = super::metadata::metadata_to_header_map(request.metadata());
+        let stamp = super::peer_transport::poll_stamp(request.metadata())?;
         let request = request.into_inner();
         let context = self
             .interceptors
@@ -421,7 +422,10 @@ impl<R: RunRepository + 'static> ActivityTaskDispatch for ActivityTaskDispatchGr
         };
         let outcome = tokeira_runtime::scope_activity_start_response(
             ActivityResponsePreflight::new(context, namespace.clone(), namespace_id),
-            self.runtime.start_forwarded_activity_task(request),
+            tokeira_runtime::scope_worker_stamp(
+                stamp,
+                self.runtime.start_forwarded_activity_task(request),
+            ),
         )
         .await
         .map_err(start_status)?;

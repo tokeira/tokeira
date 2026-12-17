@@ -816,7 +816,6 @@ fn arb_start_request() -> impl Strategy<Value = StartWorkflowExecutionRequest> {
                 completion_callback_limit: usize::MAX,
                 user_metadata: None,
                 links: Vec::new(),
-                eager_worker_deployment_options: None,
                 workflow_execution_timeout: None,
                 workflow_run_timeout: None,
                 workflow_task_timeout: None,
@@ -889,7 +888,7 @@ fn arb_poll_request() -> impl Strategy<Value = PollWorkflowTaskQueueRequest> {
             worker_instance_key: String::new(),
             worker_control_task_queue: String::new(),
             scoped_versioned: false,
-            versioning_metadata_present: false,
+            versioning: Default::default(),
             deployment: None,
             build_id: None,
             sticky_run: None,
@@ -1121,6 +1120,8 @@ fn arb_description() -> impl Strategy<Value = WorkflowExecutionDescription> {
                 versioning_info: None,
                 worker_deployment_name: None,
                 priority: None,
+                assigned_build_id: None,
+                inherited_build_id: None,
                 most_recent_worker_version_stamp: None,
                 request_id_infos: std::collections::BTreeMap::new(),
                 reset_run_id: None,
@@ -1150,6 +1151,7 @@ fn arb_pending_activity() -> impl Strategy<Value = PendingActivityDescription> {
                 scheduled_at,
                 started_at,
             )| PendingActivityDescription {
+                worker_versioning: Default::default(),
                 current_attempt_scheduled_at: None,
                 last_attempt_complete_time: None,
                 activity_id,
@@ -1360,6 +1362,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             .prop_map(
                 |(workflow_type, task_queue, input, memo, search_attributes)| {
                     WorkflowCommand::ContinueAsNew {
+                        inherit_build_id: false,
                         new_run_id: tokeira_types::RunId::new(),
                         workflow_type: tokeira_types::WorkflowType(workflow_type),
                         task_queue: tokeira_types::TaskQueueName(task_queue),
@@ -1391,6 +1394,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             .prop_map(|(child_workflow_id, workflow_type, task_queue, input)| {
                 let namespace_id = tokeira_types::NamespaceId::new();
                 WorkflowCommand::StartChildWorkflow {
+                    inherit_build_id: false,
                     versioning_override: None,
                     child_workflow_id: tokeira_types::WorkflowId(child_workflow_id),
                     namespace: Some(namespace_id.0.to_string()),
@@ -1606,7 +1610,7 @@ fn arb_poll_activity_request() -> impl Strategy<Value = PollActivityTaskQueueReq
             worker_instance_key: String::new(),
             worker_control_task_queue: String::new(),
             scoped_versioned: false,
-            versioning_metadata_present: false,
+            versioning: Default::default(),
             deployment: None,
             build_id: None,
             worker_rate_limit: None,

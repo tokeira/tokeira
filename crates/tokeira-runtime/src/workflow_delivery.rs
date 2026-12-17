@@ -37,6 +37,29 @@ pub(crate) mod sweep;
 mod tests;
 use sender::PublicationSource;
 
+// History and query matching share the legacy directive. An opted-in
+// stamp can route a first task without assigning the run. An assignment
+// made by an earlier attempt of that task remains subject to the queue's
+// assignment rules unless it was inherited (rules are disabled by default).
+// service/history/worker_versioning_util.go:200-211,
+// service/history/api/queryworkflow/api.go:338-348 and
+// common/worker_versioning/worker_versioning.go:268-297 @ v1.32.0.
+pub(crate) fn workflow_task_build_id(state: &WorkflowState) -> Option<BuildId> {
+    if state.effective_behavior() != VersioningBehavior::Unspecified {
+        return None;
+    }
+    if let Some(assigned) = state.assigned_build_id() {
+        return (state.previous_started_event_id != 0 || state.inherited_build_id.is_some())
+            .then(|| assigned.clone());
+    }
+    state
+        .versioning_info
+        .as_ref()?
+        .most_recent_worker_version_stamp
+        .as_ref()?
+        .assigned_build()
+}
+
 /// Resolve a normal queue from the caller's state using the start path's policy.
 /// Local publication and recovery reuse their state; deferred sender fallback reloads it.
 pub(crate) async fn fallback_target(
@@ -47,7 +70,10 @@ pub(crate) async fn fallback_target(
     if queue.deployment.is_some() {
         return Ok(queue);
     }
-    if let Some(registry) = registry {
+    queue.build_id = workflow_task_build_id(state);
+    if queue.build_id.is_none()
+        && let Some(registry) = registry
+    {
         let routing = registry
             .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
             .await?;
@@ -144,20 +170,7 @@ pub struct WorkflowOfferDirective {
 impl WorkflowOfferDirective {
     pub(crate) fn from_state(state: &WorkflowState) -> Self {
         let behavior = state.effective_behavior();
-        // MakeDirectiveForWorkflowTask, common/worker_versioning/worker_versioning.go
-        // @ v1.31.0: modern behavior takes precedence over legacy assigned builds.
-        let assigned_build_id = (behavior == VersioningBehavior::Unspecified)
-            .then(|| {
-                state.assigned_build_id().cloned().or_else(|| {
-                    state
-                        .versioning_info
-                        .as_ref()
-                        .and_then(|info| info.most_recent_worker_version_stamp.as_ref())
-                        .filter(|stamp| stamp.use_versioning && !stamp.build_id.is_empty())
-                        .map(|stamp| BuildId(stamp.build_id.clone()))
-                })
-            })
-            .flatten();
+        let assigned_build_id = workflow_task_build_id(state);
         Self {
             workflow_id: state.workflow_id.clone(),
             behavior,

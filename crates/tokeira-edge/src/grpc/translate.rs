@@ -32,12 +32,12 @@ use tokeira_kernel::{
     ProtocolMessageSize, SearchAttributeSizes, SearchAttributesPatch, UpsertedFieldSizes,
     WorkerVersionStamp, WorkflowCommand, WorkflowTaskFailedCause, WorkflowTaskWorkerVersion,
     state::{
-        CallbackSpec as KernelCallbackSpec, CallbackState as KernelCallbackState,
-        CallbackTrigger as KernelCallbackTrigger, CompletionCallback as KernelCompletionCallback,
-        ContinueAsNewVersioningBehavior, Link as KernelLink,
-        LinkWorkflowEventReference as KernelLinkWorkflowEventReference, Priority as KernelPriority,
-        VersionTarget, VersioningBehavior, VersioningOverride as KernelVersioningOverride,
-        WorkerDeploymentVersionRef,
+        ActivityBuildAssignment, CallbackSpec as KernelCallbackSpec,
+        CallbackState as KernelCallbackState, CallbackTrigger as KernelCallbackTrigger,
+        CompletionCallback as KernelCompletionCallback, ContinueAsNewVersioningBehavior,
+        Link as KernelLink, LinkWorkflowEventReference as KernelLinkWorkflowEventReference,
+        Priority as KernelPriority, VersionTarget, VersioningBehavior,
+        VersioningOverride as KernelVersioningOverride, WorkerDeploymentVersionRef,
     },
 };
 use tokeira_proto::{
@@ -92,7 +92,10 @@ use tokeira_types::{
 };
 use tonic::{Code, Status, metadata::MetadataMap};
 use uuid::Uuid;
-use workflow::versioning_override::{Override, PinnedOverrideBehavior};
+use workflow::{
+    pending_activity_info::AssignedBuildId,
+    versioning_override::{Override, PinnedOverrideBehavior},
+};
 
 use super::payload_limits;
 use crate::{
@@ -128,8 +131,9 @@ use crate::{
         UpdateNamespaceRequest as EdgeUpdateNamespaceRequest,
         UpdateWorkflowExecutionOptionsRequest as EdgeUpdateWorkflowExecutionOptionsRequest,
         UpdateWorkflowExecutionOptionsResponse as EdgeUpdateWorkflowExecutionOptionsResponse,
-        UserMetadata, VersioningOverride, VersioningOverrideChange, WorkflowExecutionDescription,
-        WorkflowExecutionSummary, to_internal::versioning_override_to_kernel,
+        UserMetadata, VersioningOverride, VersioningOverrideChange, WorkerVersioningMetadata,
+        WorkflowExecutionDescription, WorkflowExecutionSummary,
+        to_internal::versioning_override_to_kernel,
     },
 };
 use tokeira_kernel::state::ParentClosePolicy;
@@ -2113,15 +2117,10 @@ fn stage_start_request(
         versioning_override_to_edge(req.versioning_override.take())
     })();
     let own = (|| {
-        // v1.31.0 makes no check of a start's eager worker deployment options.
-        let eager_worker_deployment_options = worker_deployment_version_from_options(
-            req.eager_worker_deployment_options.as_ref(),
-            || {
-                ProtoConversionError::MissingField(
-                    "StartWorkflowExecutionRequest.eager_worker_deployment_options",
-                )
-            },
-        )?;
+        // Eager execution bypasses Matching and starts without a worker
+        // deployment or stamp. Field 28 neither validates nor overrides the
+        // workflow route (service/history/api/startworkflow/api.go:133-159,254-274
+        // and service/history/api/create_workflow_util.go:90-118 @ v1.32.0).
         if req.continued_failure.is_some() {
             return Err(ProtoConversionError::MissingField(
                 "StartWorkflowExecutionRequest.continued_failure",
@@ -2132,11 +2131,11 @@ fn stage_start_request(
                 "StartWorkflowExecutionRequest.last_completion_result",
             ));
         }
-        Ok(eager_worker_deployment_options)
+        Ok(())
     })();
     let (frontend_fields, frontend) = split_stage(frontend);
     let (versioning_override, history) = split_stage(history);
-    let (eager_worker_deployment_options, own) = split_stage(own);
+    let own = own.err();
     let (priority, completion_callback_limit, completion_callbacks, links) = frontend_fields;
 
     let request = StartWorkflowExecutionRequest {
@@ -2165,7 +2164,6 @@ fn stage_start_request(
         completion_callback_limit,
         user_metadata: user_metadata_to_edge(req.user_metadata.as_ref()),
         links,
-        eager_worker_deployment_options,
         workflow_execution_timeout: workflow_timeout_to_time(
             req.workflow_execution_timeout.as_ref(),
         ),
@@ -2289,11 +2287,10 @@ pub fn poll_request_to_edge(
     let task_queue = req.task_queue.clone().unwrap_or_default();
     validate_queue_partition(&task_queue, enums::TaskQueueType::Workflow as i32, false)
         .map_err(ProtoConversionError::InvalidArgument)?;
-    let versioning_metadata_present = req.deployment_options.is_some()
-        || req
-            .worker_version_capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.use_versioning);
+    let versioning = poll_versioning_metadata(
+        req.deployment_options.is_some(),
+        req.worker_version_capabilities.as_ref(),
+    );
 
     let scoped_versioned = req.deployment_options.as_ref().is_some_and(|options| {
         enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()
@@ -2344,7 +2341,7 @@ pub fn poll_request_to_edge(
         worker_instance_key: req.worker_instance_key,
         worker_control_task_queue: req.worker_control_task_queue,
         scoped_versioned,
-        versioning_metadata_present,
+        versioning,
         deployment,
         build_id,
         sticky_run: None,
@@ -2380,22 +2377,120 @@ fn versioning_behavior_from_proto(value: i32) -> Result<VersioningBehavior, Prot
     )
 }
 
-fn worker_deployment_version_from_options(
-    options: Option<&deployment_proto::WorkerDeploymentOptions>,
-    incomplete: impl FnOnce() -> ProtoConversionError,
-) -> Result<Option<WorkerDeploymentVersionRef>, ProtoConversionError> {
-    let Some(options) = options else {
-        return Ok(None);
+/// Poll admission must check the original capabilities even if VERSIONED
+/// options take precedence for routing.
+pub(crate) fn poll_versioning_metadata(
+    options_present: bool,
+    capabilities: Option<&proto_common::WorkerVersionCapabilities>,
+) -> WorkerVersioningMetadata {
+    WorkerVersioningMetadata {
+        options_present,
+        use_versioning: capabilities.is_some_and(|caps| caps.use_versioning),
+        legacy_build_id_len: capabilities.map_or(0, |caps| caps.build_id.len()),
+    }
+}
+
+// An opted-out build cannot be recovered from the unversioned queue.
+// Named deployment workers omit the stamp altogether
+// (common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
+pub(super) fn unversioned_poll_stamp(
+    caps: Option<&proto_common::WorkerVersionCapabilities>,
+    scoped_versioned: bool,
+) -> Option<WorkerVersionStamp> {
+    caps.filter(|caps| !scoped_versioned && !caps.use_versioning && !caps.build_id.is_empty())
+        .map(|caps| WorkerVersionStamp {
+            build_id: caps.build_id.clone(),
+            use_versioning: false,
+        })
+}
+
+pub(super) fn worker_stamp(stamp: proto_common::WorkerVersionStamp) -> WorkerVersionStamp {
+    WorkerVersionStamp {
+        build_id: stamp.build_id,
+        use_versioning: stamp.use_versioning,
+    }
+}
+
+// Legacy stamps and capabilities have a separate limit.workerBuildIdSize
+// budget (common/dynamicconfig/constants.go:500-506 @ v1.32.0).
+pub(super) const WORKER_BUILD_ID_SIZE_LIMIT: usize = 255;
+
+/// The first fault wins even when options supersede the legacy route.
+/// Pass the pair only for VERSIONED options, retaining empty fields
+/// (service/frontend/workflow_handler.go:6600-6635 and
+/// service/frontend/errors.go:54-57 @ v1.32.0).
+pub(crate) fn validate_versioning_info(
+    metadata: WorkerVersioningMetadata,
+    sticky_without_normal_name: bool,
+    versioned_pair: Option<(&str, &str)>,
+) -> Result<(), ProtoConversionError> {
+    // Omit the first check, errWorkerVersioningWorkflowAPIsNotAllowed.
+    // It cannot fire with the fixed default of true for frontend.workerVersioningWorkflowAPIs
+    // (service/frontend/workflow_handler.go:6602-6604 and common/dynamicconfig/constants.go:1164-1168 @ v1.32.0).
+    if sticky_without_normal_name && (metadata.use_versioning || metadata.options_present) {
+        return Err(invalid_argument(
+            "NormalName must be set on sticky queue when UseVersioning is true or DeploymentOptions are set.",
+        ));
+    }
+    if metadata.use_versioning && metadata.legacy_build_id_len == 0 {
+        return Err(invalid_argument(
+            "WorkerVersionStamp must be present if UseVersioning is true.",
+        ));
+    }
+    if metadata.legacy_build_id_len > WORKER_BUILD_ID_SIZE_LIMIT {
+        return Err(invalid_argument(
+            "Build ID exceeds configured limit.workerBuildIdSize, use a shorter build ID.",
+        ));
+    }
+    let Some((name, build)) = versioned_pair else {
+        return Ok(());
     };
-    // Only VERSIONED requires both fields, including for future modes
-    // (service/frontend/workflow_handler.go:6621-6635 @ v1.32.0).
-    if options.worker_versioning_mode != enums::WorkerVersioningMode::Versioned as i32 {
-        return Ok(None);
+    // Either missing field wins over a malformed name. Only the name bans
+    // delimiters (common/worker_versioning/worker_versioning.go:589-639 @ v1.32.0).
+    if name.is_empty() || build.is_empty() {
+        return Err(invalid_argument(
+            "Deployment name and build id must be set together.",
+        ));
     }
-    if options.deployment_name.is_empty() || options.build_id.is_empty() {
-        return Err(incomplete());
+    validate_deployment_name(name)?;
+    if build.len() > WORKER_DEPLOYMENT_FIELD_MAX_LEN {
+        return Err(invalid_argument(
+            "size of BuildID larger than the maximum allowed",
+        ));
     }
-    Ok(Some(WorkerDeploymentVersionRef {
+    if build.starts_with("__") {
+        return Err(invalid_argument("BuildID cannot start with '__'"));
+    }
+    Ok(())
+}
+
+/// Validate before forwarding or resolving commands, even on a partial page
+/// (service/frontend/workflow_handler.go:1218-1235 @ v1.32.0).
+pub(super) fn completion_deployment_options(
+    req: &workflowservice::RespondWorkflowTaskCompletedRequest,
+) -> Result<Option<WorkerDeploymentVersionRef>, ProtoConversionError> {
+    validate_identity_length(&req.identity)?;
+    let stamp = req.worker_version_stamp.as_ref();
+    let sticky_without_normal_name = req
+        .sticky_attributes
+        .as_ref()
+        .and_then(|attrs| attrs.worker_task_queue.as_ref())
+        .is_some_and(|queue| {
+            queue.kind == enums::TaskQueueKind::Sticky as i32 && queue.normal_name.is_empty()
+        });
+    let versioned = req.deployment_options.as_ref().filter(|options| {
+        options.worker_versioning_mode == enums::WorkerVersioningMode::Versioned as i32
+    });
+    validate_versioning_info(
+        WorkerVersioningMetadata {
+            options_present: req.deployment_options.is_some(),
+            use_versioning: stamp.is_some_and(|stamp| stamp.use_versioning),
+            legacy_build_id_len: stamp.map_or(0, |stamp| stamp.build_id.len()),
+        },
+        sticky_without_normal_name,
+        versioned.map(|options| (options.deployment_name.as_str(), options.build_id.as_str())),
+    )?;
+    Ok(versioned.map(|options| WorkerDeploymentVersionRef {
         deployment_name: options.deployment_name.clone(),
         build_id: options.build_id.clone(),
     }))
@@ -3181,7 +3276,8 @@ fn validate_request_id_length(request_id: &str) -> Result<(), ProtoConversionErr
     Ok(())
 }
 
-/// A worker's identity on a task response (errors.go:40 @ v1.31.0).
+/// Polls and task responses share the identity limit
+/// (service/frontend/errors.go:32 and common/dynamicconfig/constants.go:494-499 @ v1.32.0).
 pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConversionError> {
     if exceeds_id_length_limit(identity) {
         return Err(invalid_argument("Identity length exceeds limit."));
@@ -3344,10 +3440,9 @@ pub fn decode_version_drainage_status(
     )
 }
 
-/// Maximum worker-deployment name length: the per-field budget v1.31.0 derives as
-/// `(maxIDLength - versionWorkflowIDInitialSize) / 2`
-/// (`ValidateDeploymentVersionFields`, `worker_versioning.go:563 @ v1.31.0`).
-const WORKER_DEPLOYMENT_NAME_MAX_LEN: usize =
+/// Both identifiers share the version workflow ID after its fixed prefix
+/// (common/worker_versioning/worker_versioning.go:52-61,617-621 @ v1.32.0).
+const WORKER_DEPLOYMENT_FIELD_MAX_LEN: usize =
     (MAX_ID_LENGTH_LIMIT - WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_INITIAL_SIZE) / 2;
 
 /// Validate a worker-deployment name against the v1.31.0 contract.
@@ -3366,7 +3461,7 @@ fn validate_deployment_name(name: &str) -> Result<(), ProtoConversionError> {
             "deployment name cannot be empty".to_string(),
         ));
     }
-    if name.len() > WORKER_DEPLOYMENT_NAME_MAX_LEN {
+    if name.len() > WORKER_DEPLOYMENT_FIELD_MAX_LEN {
         return Err(ProtoConversionError::InvalidArgument(
             "size of WorkerDeploymentName larger than the maximum allowed".to_string(),
         ));
@@ -3802,7 +3897,8 @@ pub(crate) fn respond_completed_request_to_edge_with_identities(
     req: workflowservice::RespondWorkflowTaskCompletedRequest,
     identities: &dyn tokeira_types::IdentitySource,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
-    translate_completion(req, identities, None)
+    let options = completion_deployment_options(&req)?;
+    translate_completion(req, identities, None, options)
 }
 
 /// A negative page number alone is a complete reply. Command validation and
@@ -3821,6 +3917,7 @@ pub(crate) fn translate_completion(
     mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
     identities: &dyn tokeira_types::IdentitySource,
     refusal: Option<(usize, tokeira_kernel::NexusCommandRefusal)>,
+    versioned_options: Option<WorkerDeploymentVersionRef>,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
     let wire_completion_empty = req.commands.is_empty() && req.messages.is_empty();
     // Decoding a page could reject a partial protocol message or allocate
@@ -3997,10 +4094,6 @@ pub(crate) fn translate_completion(
         })
         .unzip();
     let remaining_messages: Vec<ProtocolMessageDto> = Vec::new();
-    let versioned_options =
-        worker_deployment_version_from_options(req.deployment_options.as_ref(), || {
-            invalid_argument(crate::workflow_service::INCOMPLETE_DEPLOYMENT_OPTIONS)
-        })?;
     let completion_deployment = if versioned_options.is_some() {
         tokeira_runtime::CompletionDeployment::VersionedOptions
     } else if req.deployment.is_some() {
@@ -4013,9 +4106,14 @@ pub(crate) fn translate_completion(
     } else {
         tokeira_runtime::CompletionDeployment::None
     };
-    let worker_deployment_name = versioned_options
+    // The name can identify an unversioned worker. Its version, if any,
+    // still comes from the legacy pair outside VERSIONED mode
+    // (service/history/workflow/workflow_task_state_machine.go:812-839 and
+    // common/worker_versioning/worker_versioning.go:234-259 @ v1.32.0).
+    let worker_deployment_name = req
+        .deployment_options
         .as_ref()
-        .map(|v| v.deployment_name.clone())
+        .and_then(|options| non_empty(options.deployment_name.clone()))
         .or_else(|| worker_deployment_name_from_deprecated_deployment(req.deployment.as_ref()));
     let deployment_version = versioned_options
         .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
@@ -4033,10 +4131,7 @@ pub(crate) fn translate_completion(
             .metering_metadata
             .map(|metadata| metadata.encode_to_vec()),
         worker_version: {
-            let stamp = req.worker_version_stamp.map(|stamp| WorkerVersionStamp {
-                build_id: stamp.build_id,
-                use_versioning: stamp.use_versioning,
-            });
+            let stamp = req.worker_version_stamp.map(worker_stamp);
             if stamp.is_some() || !req.binary_checksum.is_empty() {
                 Some(WorkflowTaskWorkerVersion {
                     binary_checksum: req.binary_checksum,
@@ -4046,8 +4141,14 @@ pub(crate) fn translate_completion(
                 None
             }
         },
+        // Only a legacy deployment can admit a specified behavior alongside
+        // non-versioned options. Preserve a missing-deployment error for the
+        // runtime's task check (service/history/api/respondworkflowtaskcompleted/api.go:221-229
+        // and service/history/workflow/workflow_task_state_machine.go:818-823 @ v1.32.0).
         versioning_behavior: if completion_deployment
             == tokeira_runtime::CompletionDeployment::UnknownBehaviorWithoutDeployment
+            || (completion_deployment == tokeira_runtime::CompletionDeployment::Legacy
+                && req.deployment_options.is_some())
         {
             VersioningBehavior::Unspecified
         } else {
@@ -5079,7 +5180,25 @@ fn pending_activity_to_proto(
             && !act.paused
             && act.activity_options.retry_policy.is_some()
     });
+    // Only the structured version and its dotted string are populated.
+    // The deprecated deployment and worker stamp messages stay absent
+    // (service/history/workflow/activity.go:100-112 and
+    // common/worker_versioning/worker_versioning.go:1185-1190 @ v1.32.0).
+    let version = act.worker_versioning.last_deployment.as_ref();
     workflow::PendingActivityInfo {
+        last_deployment_version: version.map(worker_deployment_version_ref_to_proto),
+        last_worker_deployment_version: version
+            .map(|v| format!("{}.{}", v.deployment_name, v.build_id))
+            .unwrap_or_default(),
+        assigned_build_id: match &act.worker_versioning.assignment {
+            Some(ActivityBuildAssignment::Workflow) => {
+                Some(AssignedBuildId::UseWorkflowBuildId(()))
+            }
+            Some(ActivityBuildAssignment::Independent(id)) if !id.0.is_empty() => Some(
+                AssignedBuildId::LastIndependentlyAssignedBuildId(id.0.clone()),
+            ),
+            _ => None,
+        },
         last_attempt_complete_time: act.last_attempt_complete_time.map(to_proto_timestamp),
         next_attempt_schedule_time: next.map(to_proto_timestamp),
         current_retry_interval: next.map(|at| {
@@ -6828,6 +6947,8 @@ pub fn proto_command_to_workflow_command(
 }
 
 /// Allocate command-owned successors and Nexus IDs outside the deterministic kernel.
+// Both legacy compatibility flags are still observable in history.
+#[allow(deprecated)]
 pub(crate) fn proto_command_to_workflow_command_with_identities(
     cmd: command::Command,
     default_namespace: &str,
@@ -6989,6 +7110,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .unwrap_or_default();
             let backoff = proto_duration_to_time(attrs.backoff_start_interval.as_ref());
             let command = WorkflowCommand::ContinueAsNew {
+                inherit_build_id: attrs.inherit_build_id,
                 new_run_id: RunId(identities.next_uuid()),
                 workflow_type: WorkflowType(
                     attrs
@@ -7062,6 +7184,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .map_err(|error| error.to_string())
                 .transpose();
             Ok(WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: attrs.inherit_build_id,
                 versioning_override,
                 child_workflow_id: WorkflowId(attrs.workflow_id),
                 namespace_id: NamespaceId(Uuid::nil()),
@@ -7377,6 +7500,7 @@ pub fn workflow_command_to_proto(
             },
         )),
         WorkflowCommand::ContinueAsNew {
+            inherit_build_id,
             workflow_type,
             task_queue,
             input,
@@ -7389,6 +7513,7 @@ pub fn workflow_command_to_proto(
             ..
         } => Some(Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
             command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                inherit_build_id: *inherit_build_id,
                 workflow_type: Some(tokeira_proto::common::WorkflowType {
                     name: workflow_type.0.clone(),
                 }),
@@ -7409,6 +7534,7 @@ pub fn workflow_command_to_proto(
             },
         )),
         WorkflowCommand::StartChildWorkflow {
+            inherit_build_id,
             child_workflow_id,
             namespace_id,
             namespace,
@@ -7429,6 +7555,7 @@ pub fn workflow_command_to_proto(
             versioning_override,
         } => Some(Attributes::StartChildWorkflowExecutionCommandAttributes(
             command::StartChildWorkflowExecutionCommandAttributes {
+                inherit_build_id: *inherit_build_id,
                 namespace: namespace
                     .clone()
                     .unwrap_or_else(|| namespace_id.0.to_string()),
@@ -7617,6 +7744,18 @@ fn workflow_execution_info_from_description(
             ),
         ),
         auto_reset_points: reset_points_to_proto(&value.auto_reset_points),
+        // A worker stamp or deployment version alone implies neither ID
+        // (service/history/api/describeworkflow/api.go:136-141 @ v1.32.0).
+        assigned_build_id: value
+            .assigned_build_id
+            .as_ref()
+            .map(|id| id.0.clone())
+            .unwrap_or_default(),
+        inherited_build_id: value
+            .inherited_build_id
+            .as_ref()
+            .map(|id| id.0.clone())
+            .unwrap_or_default(),
         most_recent_worker_version_stamp: value.most_recent_worker_version_stamp.as_ref().map(
             |stamp| proto_common::WorkerVersionStamp {
                 build_id: stamp.build_id.clone(),
@@ -7925,11 +8064,10 @@ pub fn poll_activity_request_to_edge(
     let task_queue = req.task_queue.clone().unwrap_or_default();
     validate_queue_partition(&task_queue, enums::TaskQueueType::Activity as i32, false)
         .map_err(ProtoConversionError::InvalidArgument)?;
-    let versioning_metadata_present = req.deployment_options.is_some()
-        || req
-            .worker_version_capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.use_versioning);
+    let versioning = poll_versioning_metadata(
+        req.deployment_options.is_some(),
+        req.worker_version_capabilities.as_ref(),
+    );
 
     let scoped_versioned = req.deployment_options.as_ref().is_some_and(|options| {
         enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()
@@ -7976,7 +8114,7 @@ pub fn poll_activity_request_to_edge(
         worker_instance_key: req.worker_instance_key,
         worker_control_task_queue: req.worker_control_task_queue,
         scoped_versioned,
-        versioning_metadata_present,
+        versioning,
         deployment,
         build_id,
         worker_rate_limit: req
@@ -9629,8 +9767,11 @@ mod tests {
         translate::NamespaceDescription,
     };
     use proptest::prelude::*;
-    use tokeira_kernel::state::WorkflowVersioningInfo;
-    use tokeira_proto::public::temporal::api::{filter::v1 as filter, taskqueue::v1 as taskqueue};
+    use tokeira_kernel::{BasicKernel, Command, Kernel, LoadedRun, state::WorkflowVersioningInfo};
+    use tokeira_proto::{
+        history::history_event::Attributes as EventAttributes,
+        public::temporal::api::{filter::v1 as filter, taskqueue::v1 as taskqueue},
+    };
     use tokeira_types::RunKey;
 
     #[test]
@@ -11097,7 +11238,7 @@ mod tests {
             assert_eq!(message, expected, "message mismatch for {name:?}");
         }
 
-        let too_long = "a".repeat(WORKER_DEPLOYMENT_NAME_MAX_LEN + 1);
+        let too_long = "a".repeat(WORKER_DEPLOYMENT_FIELD_MAX_LEN + 1);
         let err = validate_deployment_name(&too_long).expect_err("over-long name should reject");
         let ProtoConversionError::InvalidArgument(message) = err else {
             panic!("expected InvalidArgument, got {err:?}");
@@ -11107,40 +11248,27 @@ mod tests {
             "size of WorkerDeploymentName larger than the maximum allowed"
         );
 
-        validate_deployment_name(&"a".repeat(WORKER_DEPLOYMENT_NAME_MAX_LEN))
+        validate_deployment_name(&"a".repeat(WORKER_DEPLOYMENT_FIELD_MAX_LEN))
             .expect("max-length name is accepted");
         validate_deployment_name("prod-deployment").expect("ordinary name is accepted");
     }
 
     #[test]
-    fn start_request_preserves_eager_worker_deployment_options() {
-        let edge = start_request_to_edge(workflowservice::StartWorkflowExecutionRequest {
-            namespace: "default".to_string(),
-            workflow_id: "workflow-a".to_string(),
-            workflow_type: Some(tokeira_proto::common::WorkflowType {
-                name: "workflow-type".to_string(),
-            }),
-            task_queue: Some(taskqueue::TaskQueue {
-                name: "queue".to_string(),
-                ..Default::default()
-            }),
-            request_eager_execution: true,
-            eager_worker_deployment_options: Some(deployment_proto::WorkerDeploymentOptions {
-                deployment_name: "eager-deployment".to_string(),
-                build_id: "eager-build".to_string(),
-                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-            }),
-            ..Default::default()
-        })
-        .expect("start request should convert");
-
-        assert_eq!(
-            edge.eager_worker_deployment_options,
-            Some(WorkerDeploymentVersionRef {
-                deployment_name: "eager-deployment".to_string(),
-                build_id: "eager-build".to_string(),
-            })
-        );
+    fn eager_worker_deployment_options_do_not_affect_start() {
+        for eager in [false, true] {
+            let mut req = minimal_start_proto();
+            req.request_eager_execution = eager;
+            let expected = start_request_to_edge(req.clone()).unwrap();
+            for build in ["", "b"] {
+                req.eager_worker_deployment_options =
+                    Some(deployment_proto::WorkerDeploymentOptions {
+                        deployment_name: "ignored".into(),
+                        build_id: build.into(),
+                        worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+                    });
+                assert_eq!(start_request_to_edge(req.clone()).unwrap(), expected);
+            }
+        }
     }
 
     fn minimal_start_proto() -> workflowservice::StartWorkflowExecutionRequest {
@@ -11873,7 +12001,7 @@ mod tests {
         .expect("translation stages validation until after authentication");
         assert!(workflow.is_sticky);
         assert_eq!(workflow.normal_task_queue, None);
-        assert!(workflow.versioning_metadata_present);
+        assert!(workflow.versioning.options_present);
 
         let activity =
             poll_activity_request_to_edge(workflowservice::PollActivityTaskQueueRequest {
@@ -11890,7 +12018,7 @@ mod tests {
             .expect("translation stages validation until after authentication");
         assert!(activity.is_sticky);
         assert_eq!(activity.normal_task_queue, None);
-        assert!(activity.versioning_metadata_present);
+        assert!(activity.versioning.use_versioning);
     }
 
     #[test]
@@ -12031,6 +12159,117 @@ mod tests {
         assert_eq!(
             reply.completion_deployment,
             tokeira_runtime::CompletionDeployment::UnknownBehaviorWithoutDeployment
+        );
+    }
+
+    #[test]
+    fn completion_checks_identifier_bytes_and_first_fault_on_every_page() {
+        let limit = "é".repeat(240);
+        let long = format!("__{limit}.");
+        for (name, build, message) in [
+            (
+                "bad.",
+                "",
+                "Deployment name and build id must be set together.",
+            ),
+            (
+                &long,
+                "__",
+                "size of WorkerDeploymentName larger than the maximum allowed",
+            ),
+            ("__:.", "__", "worker deployment name cannot contain '.'"),
+            ("__:", "__", "worker deployment name cannot contain ':'"),
+            ("__", &long, "WorkerDeploymentName cannot start with '__'"),
+            (
+                "ok",
+                &long,
+                "size of BuildID larger than the maximum allowed",
+            ),
+            ("ok", "__a", "BuildID cannot start with '__'"),
+        ] {
+            for page_number in [0, 1] {
+                let status = proto_conversion_status(
+                    respond_completed_request_to_edge(
+                        workflowservice::RespondWorkflowTaskCompletedRequest {
+                            page_number,
+                            deployment_options: Some(deployment_proto::WorkerDeploymentOptions {
+                                worker_versioning_mode: enums::WorkerVersioningMode::Versioned
+                                    as i32,
+                                deployment_name: name.into(),
+                                build_id: build.into(),
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err(),
+                );
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                assert_eq!(status.message(), message);
+            }
+        }
+        let mut options = deployment_proto::WorkerDeploymentOptions {
+            worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+            deployment_name: limit.clone(),
+            build_id: format!(".:{}", &limit[2..]),
+        };
+        for mode in [2, 1, 99] {
+            options.worker_versioning_mode = mode;
+            if mode != 2 {
+                options.deployment_name = long.clone();
+            }
+            let reply = respond_completed_request_to_edge(
+                workflowservice::RespondWorkflowTaskCompletedRequest {
+                    deployment_options: Some(options.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                reply.worker_deployment_name.as_ref(),
+                Some(&options.deployment_name)
+            );
+            assert_eq!(reply.deployment_version.is_some(), mode == 2);
+        }
+    }
+
+    #[test]
+    fn completion_sticky_and_stamp_faults_precede_deployment_options() {
+        let mut req = workflowservice::RespondWorkflowTaskCompletedRequest {
+            sticky_attributes: Some(taskqueue::StickyExecutionAttributes {
+                worker_task_queue: Some(taskqueue::TaskQueue {
+                    kind: enums::TaskQueueKind::Sticky as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            worker_version_stamp: Some(proto_common::WorkerVersionStamp {
+                use_versioning: true,
+                build_id: String::new(),
+            }),
+            deployment_options: Some(deployment_proto::WorkerDeploymentOptions {
+                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let fault = |req| {
+            proto_conversion_status(respond_completed_request_to_edge(req).unwrap_err())
+                .message()
+                .to_owned()
+        };
+        assert_eq!(
+            fault(req.clone()),
+            "NormalName must be set on sticky queue when UseVersioning is true or DeploymentOptions are set."
+        );
+        req.sticky_attributes = None;
+        assert_eq!(
+            fault(req.clone()),
+            "WorkerVersionStamp must be present if UseVersioning is true."
+        );
+        req.worker_version_stamp.as_mut().unwrap().build_id = "é".repeat(128);
+        assert_eq!(
+            fault(req),
+            "Build ID exceeds configured limit.workerBuildIdSize, use a shorter build ID."
         );
     }
 
@@ -12688,6 +12927,8 @@ mod tests {
             worker_deployment_name: case.worker_deployment_name.clone(),
             priority: None,
             auto_reset_points: Vec::new(),
+            assigned_build_id: None,
+            inherited_build_id: None,
             most_recent_worker_version_stamp: None,
             request_id_infos: std::collections::BTreeMap::new(),
             reset_run_id: None,
@@ -13545,6 +13786,228 @@ mod tests {
     }
 
     #[test]
+    fn worker_history_and_describe_rebuild_two_distinct_activity_assignments() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let context = crate::interceptors::EdgeContext {
+            request_id: crate::request_id::RequestId::new("request"),
+            claims: None,
+            auth_principal: None,
+            namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
+            received_at: now,
+            is_long_poll: false,
+        };
+        let mut start = crate::translate::to_internal::start_request(
+            start_request_to_edge(minimal_start_proto()).unwrap(),
+            &context,
+            now,
+        )
+        .unwrap();
+        let stamp = WorkerVersionStamp {
+            build_id: "workflow".into(),
+            use_versioning: true,
+        };
+        start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
+            identity: tokeira_types::WorkerIdentity("poller".into()),
+            worker_version: Some(stamp.clone()),
+        });
+        let replay = tokeira_kernel::ReplayContext {
+            run_key: start.run_key,
+            namespace_id: start.namespace_id,
+            workflow_id: start.workflow_id.clone(),
+            run_id: start.run_id,
+            deployment: None,
+            build_id: None,
+            parent_run_key: None,
+            parent_workflow_id: None,
+            first_run_started_at: None,
+        };
+        let started = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(start))
+            .unwrap();
+        let mut history = started.history_events.to_vec();
+        let worker = proto_common::WorkerVersionStamp {
+            build_id: "workflow".into(),
+            use_versioning: true,
+        };
+        let response = respond_completed_request_to_edge(
+            workflowservice::RespondWorkflowTaskCompletedRequest {
+                worker_version_stamp: Some(worker.clone()),
+                identity: "poller".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut completion = crate::translate::to_internal::workflow_task_completed_with_token(
+            response,
+            tokeira_types::WorkflowTaskToken {
+                run_key: replay.run_key,
+                logical_seq: tokeira_types::LogicalTaskSeq::ONE,
+                started_event_id: 3,
+                attempt: 1,
+                shard_epoch: tokeira_types::ShardEpoch::ZERO,
+            },
+            &context,
+            now,
+        )
+        .unwrap();
+        completion.commands = [("linked", true), ("separate", false)]
+            .into_iter()
+            .map(|(id, flag)| WorkflowCommand::ScheduleActivity {
+                activity_id: id.into(),
+                activity_type: "test".into(),
+                task_queue: TaskQueueName("activities".into()),
+                input: Payloads::default(),
+                header: None,
+                retry_policy: None,
+                request_eager_execution: false,
+                use_workflow_build_id: flag,
+                deployment: None,
+                build_id: None,
+                schedule_to_close_timeout: Some(time::Duration::MINUTE),
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: Some(time::Duration::SECOND),
+                heartbeat_timeout: None,
+                priority: None,
+            })
+            .collect();
+        let scheduled = BasicKernel
+            .apply(
+                LoadedRun::Existing(started.next_state),
+                Command::WorkflowTaskCompleted(completion),
+            )
+            .unwrap();
+        history.extend(scheduled.history_events);
+        let mut state = scheduled.next_state;
+        for (id, build) in [("linked", "workflow"), ("separate", "other")] {
+            let transition = BasicKernel
+                .apply_activity_started(
+                    LoadedRun::Existing(state),
+                    tokeira_kernel::ActivityStartRequest {
+                        activity_id: id.into(),
+                        request_id: None,
+                        identity: tokeira_types::WorkerIdentity("activity".into()),
+                        principal: None,
+                        deployment: None,
+                        worker_version: Some(WorkerVersionStamp {
+                            build_id: build.into(),
+                            use_versioning: true,
+                        }),
+                        mode: tokeira_kernel::ActivityStartMode::Poll,
+                        now,
+                    },
+                )
+                .unwrap();
+            state = transition.next_state;
+            history.extend(transition.history_events);
+        }
+        let bytes = tokeira_storage::codec::encode_history_events(&history).unwrap();
+        let history =
+            tokeira_storage::codec::decode_history_events(replay.run_key, &bytes).unwrap();
+        let rebuilt = BasicKernel.replay_history_prefix(replay, &history).unwrap();
+        let mut description = description_with_versioning(&VersioningProjectionCase {
+            versioning_info: None,
+            worker_deployment_name: None,
+        });
+        for id in ["linked", "separate"] {
+            let mut act = pending_description(false, true, false);
+            act.worker_versioning = rebuilt.activities[id].worker_versioning.clone();
+            assert_eq!(
+                act.worker_versioning,
+                state.activities[id].worker_versioning
+            );
+            description.pending_activities.push(act);
+        }
+        let activities = describe_response_to_proto(description).pending_activities;
+        assert_eq!(
+            activities[0].assigned_build_id,
+            Some(AssignedBuildId::UseWorkflowBuildId(()))
+        );
+        assert_eq!(
+            activities[1].assigned_build_id,
+            Some(AssignedBuildId::LastIndependentlyAssignedBuildId(
+                "other".into()
+            ))
+        );
+
+        let wire = get_history_response_to_proto(
+            crate::translate::GetWorkflowExecutionHistoryResponse {
+                history_principals: vec![None; history.len()],
+                history,
+                next_page_token: Vec::new(),
+            },
+            0,
+            true,
+        )
+        .history
+        .unwrap()
+        .events;
+        assert!(
+            matches!(&wire[2].attributes, Some(EventAttributes::WorkflowTaskStartedEventAttributes(a))
+            if a.worker_version.as_ref() == Some(&worker) && a.build_id_redirect_counter == 0)
+        );
+        assert!(
+            matches!(&wire[3].attributes, Some(EventAttributes::WorkflowTaskCompletedEventAttributes(a))
+            if a.worker_version.as_ref() == Some(&worker))
+        );
+        for (index, flag, build) in [(4, true, "workflow"), (5, false, "other")] {
+            assert!(
+                matches!(&wire[index].attributes, Some(EventAttributes::ActivityTaskScheduledEventAttributes(a))
+                if a.use_workflow_build_id == flag)
+            );
+            assert!(
+                matches!(&wire[index + 2].attributes, Some(EventAttributes::ActivityTaskStartedEventAttributes(a))
+                if a.worker_version.as_ref().is_some_and(|s| s.use_versioning && s.build_id == build) && a.build_id_redirect_counter == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn describe_projects_separate_workflow_builds_and_activity_assignments() {
+        let mut description = description_with_versioning(&VersioningProjectionCase {
+            versioning_info: None,
+            worker_deployment_name: None,
+        });
+        description.assigned_build_id = Some(BuildId("current".into()));
+        description.inherited_build_id = Some(BuildId("original".into()));
+        for assignment in [
+            Some(tokeira_kernel::state::ActivityBuildAssignment::Workflow),
+            Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
+                BuildId("independent".into()),
+            )),
+            None,
+        ] {
+            let mut act = pending_description(false, false, false);
+            act.worker_versioning.assignment = assignment;
+            description.pending_activities.push(act);
+        }
+        let response = describe_response_to_proto(description);
+        let info = response.workflow_execution_info.unwrap();
+        assert_eq!(info.assigned_build_id, "current");
+        assert_eq!(info.inherited_build_id, "original");
+        assert!(info.versioning_info.is_none());
+        let activities = response.pending_activities;
+        assert_eq!(
+            activities[0].assigned_build_id,
+            Some(workflow::pending_activity_info::AssignedBuildId::UseWorkflowBuildId(()))
+        );
+        assert_eq!(
+            activities[1].assigned_build_id,
+            Some(
+                workflow::pending_activity_info::AssignedBuildId::LastIndependentlyAssignedBuildId(
+                    "independent".into()
+                )
+            )
+        );
+        assert!(activities[2].assigned_build_id.is_none());
+        assert!(
+            activities
+                .iter()
+                .all(|a| a.last_deployment_version.is_none()
+                    && a.last_worker_deployment_version.is_empty())
+        );
+    }
+
+    #[test]
     fn pending_activity_reports_its_last_heartbeat_time() {
         let heartbeat_at = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(90);
         let details = Payloads(vec![tokeira_types::Payload {
@@ -13554,6 +14017,7 @@ mod tests {
         }]);
         let description = |heartbeat_details: Option<Payloads>, last_heartbeat_at| {
             crate::translate::PendingActivityDescription {
+                worker_versioning: Default::default(),
                 current_attempt_scheduled_at: None,
                 last_attempt_complete_time: None,
                 activity_id: "activity-1".to_string(),
@@ -14283,6 +14747,7 @@ mod tests {
         is_started: bool,
     ) -> crate::translate::PendingActivityDescription {
         crate::translate::PendingActivityDescription {
+            worker_versioning: Default::default(),
             current_attempt_scheduled_at: None,
             last_attempt_complete_time: None,
             activity_id: "activity-1".to_string(),

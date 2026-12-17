@@ -98,6 +98,8 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
             event_id: scheduled_event_id + 1,
             happened_at: state.started_at,
             kind: HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 logical_seq,
                 scheduled_event_id,
                 attempt: 1,
@@ -317,6 +319,7 @@ async fn long_list_is_trimmed_to_the_value_limit() {
 #[tokio::test]
 async fn a_closing_completion_lists_its_version_in_the_closing_image() {
     let continue_as_new = WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id: RunId::new(),
         workflow_type: WorkflowType("wf".into()),
         task_queue: TaskQueueName("queue".into()),

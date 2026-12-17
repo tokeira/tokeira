@@ -168,7 +168,9 @@ under its name (§ "Request-check differences for the delta specs").
 |-------|-------------|
 | `VersioningOverride.one_time` on every override-bearing request and response | 1, 2 |
 | `VersioningOverride.pinned.behavior` and `version` | 3, 4 |
-| Completion behavior, deployment, deployment options and worker stamp | 8, 15 |
+| Completion behavior, deployment, deployment options and worker stamp | 8, 15, 19, 20 |
+| Activity schedule build flag and workflow and activity start stamps and redirect counters | 20 |
+| Start `eager_worker_deployment_options` and Describe workflow and pending activity build and deployment fields | 19 |
 | `StartChildWorkflowExecutionCommandAttributes.versioning_override` (19) | 5 |
 | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | 5 |
 | `START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE` (3) | 5 |
@@ -504,13 +506,13 @@ options, so that tooling matching on it works.
 #### Acceptance Criteria
 
 1. WHEN `PollWorkflowTaskQueue`, `PollActivityTaskQueue`, `PollNexusTaskQueue` or
-   `RespondWorkflowTaskCompleted` carries deployment options with mode `VERSIONED` and
+   `RespondWorkflowTaskCompleted` reaches the options check with mode `VERSIONED` and
    an empty deployment name or build ID, THE edge SHALL refuse it with
    `INVALID_ARGUMENT` "Deployment name and build id must be set together."
    (`service/frontend/errors.go:57`; `workflow_handler.go:1084, 1223, 1358, 6329,
    6621-6635 @ v1.32.0`).
 2. WHEN the mode is anything but `VERSIONED`, including a value unknown to `v1.63.5`,
-   THE edge SHALL accept the options without reading the name or build ID
+   THE edge SHALL accept the options without validating the name or build ID
    (`workflow_handler.go:6625-6627 @ v1.32.0`).
 
 ### Requirement 9: Demotion signal stock posture
@@ -996,7 +998,7 @@ while workers register so I can change routing without racing their polls.
 
 ### Requirement 18: Moving to unversioned workers
 
-**User Story** As an operator, I want to unset the current version so that
+**User Story:** As an operator, I want to unset the current version so that
 unpinned workflows can continue on unversioned workers.
 
 #### Acceptance Criteria
@@ -1035,8 +1037,9 @@ unpinned workflows can continue on unversioned workers.
    in live execution and replay
    (`service/history/workflow/workflow_task_state_machine.go:1337-1405 @ v1.32.0`).
 7. WHEN a workflow task completes with effective auto-upgrade behavior,
-   THE kernel SHALL release any exact eager start route so the next task
-   can reach unversioned workers
+   THE kernel SHALL let the next task follow the queue's current routing.
+   For example, removing the current version lets the task reach unversioned
+   workers even if the first task ran eagerly
    (`service/history/worker_versioning_util.go:200-211` and
    `common/worker_versioning/worker_versioning.go:268-285 @ v1.32.0`).
 8. WHEN a worker supplies a sticky queue on completion, THE kernel SHALL
@@ -1074,3 +1077,193 @@ unpinned workflows can continue on unversioned workers.
     For example, asking an unversioned run to move to unversioned workers
     leaves its sticky queue and revision intact
     (`service/history/workflow/mutable_state_impl.go:9741-9759 @ v1.32.0`).
+
+### Requirement 19: Worker information on start, completion and Describe
+
+**User Story:** As an operator, I want to see which build or deployment a
+workflow and its pending activities used so I can identify the workers involved.
+
+#### Acceptance Criteria
+
+1. WHEN a client describes a run, THE service SHALL return its assigned and
+   inherited build IDs independently. For example, a deployment build alone
+   leaves both strings empty
+   (`service/history/api/describeworkflow/api.go:136-141 @ v1.32.0`).
+2. WHEN an activity starts on a deployment, THE service SHALL retain the
+   last such version across retries and report it in `last_deployment_version`
+   and `last_worker_deployment_version`. For example, deployment orders and
+   build a.1 give the string orders.a.1. THE service SHALL leave
+   `last_deployment` and `last_worker_version_stamp` absent
+   (`service/history/workflow/mutable_state_impl.go:4379-4382` and
+   `service/history/workflow/activity.go:100-112 @ v1.32.0`).
+3. WHEN an activity requests the workflow build and its workflow has an
+   assignment at schedule time, THE service SHALL report `use_workflow_build_id`.
+   WHEN the activity has no workflow assignment, THE service SHALL return
+   its last nonempty independent assignment or omit the oneof if absent
+   (`service/history/workflow/mutable_state_impl.go:4262-4272,4455-4472` and
+   `service/history/workflow/activity.go:106-112 @ v1.32.0`).
+4. WHEN a start includes `eager_worker_deployment_options`, THE service SHALL
+   ignore them for both admission and routing. For example, a missing build
+   permits both ordinary and eager starts. An eager task starts without a
+   worker deployment or stamp, even with a workflow override
+   (`service/history/api/startworkflow/api.go:133-159,254-274` and
+   `service/history/api/create_workflow_util.go:90-118 @ v1.32.0`).
+5. WHEN a worker polls for a workflow, activity or Nexus task or completes
+   a workflow task, THE frontend SHALL return the first `INVALID_ARGUMENT`
+   in the design's order. A sticky queue needs a normal name if
+   `use_versioning` is true or deployment options are present. The legacy
+   capabilities or stamp need a build if `use_versioning` is true and
+   may never exceed 255 build bytes. VERSIONED options need both fields,
+   each at most 480 bytes and neither starting with `__`. The name may
+   contain neither `.` nor `:`. Other modes skip only the options checks.
+   For example, an unversioned worker with a 256-byte capability build
+   cannot poll, even with valid deployment options
+   (`service/frontend/workflow_handler.go:1084,1223-1230,1358,6329,6600-6635`,
+   `common/dynamicconfig/constants.go:494-506` and
+   `common/worker_versioning/worker_versioning.go:589-639 @ v1.32.0`).
+6. WHEN a workflow task completes, THE service SHALL record the nonempty
+   options name in any mode, falling back to the legacy series name. THE
+   service SHALL select the version from VERSIONED options or a complete
+   legacy pair. For example, unversioned options naming blue and a legacy
+   red.a record the name blue and the version red.a
+   (`service/history/workflow/workflow_task_state_machine.go:812-839` and
+   `common/worker_versioning/worker_versioning.go:234-259 @ v1.32.0`).
+7. WHEN a completion with a legacy deployment supplies options in any mode
+   other than VERSIONED, THE service SHALL record UNSPECIFIED behavior.
+   WHERE options are absent, THE service SHALL preserve the reported behavior
+   on accepted completions. The missing-deployment check in Requirement 15 applies
+   (`service/history/api/respondworkflowtaskcompleted/api.go:221-229` and
+   `service/history/workflow/workflow_task_state_machine.go:818-839 @ v1.32.0`).
+8. WHEN an authorized worker polls, THE frontend SHALL check the deadline
+   first and the identity before versioning. THE frontend SHALL check the
+   queue after versioning for workflow polls and before identity for activity
+   and Nexus polls. THE Nexus handler SHALL accept authorized heartbeats
+   after the identity check and before versioning. For example, a missing
+   queue and a missing versioned build give the build error on a workflow
+   poll and the queue error on the other two polls
+   (`service/frontend/workflow_handler.go:1071-1105,1341-1369,6287-6335 @ v1.32.0`).
+9. WHEN visibility records a run, THE service SHALL take
+   `TemporalWorkerDeployment` from the override target, then the stored
+   deployment version, then the worker deployment name. For example, an
+   unversioned worker that reports the name orders makes the run searchable
+   by orders with or without an inherited build
+   (`service/history/workflow/mutable_state_impl.go:4061-4066,9665-9676 @ v1.32.0`).
+10. IF the pending activity observations in a run's state extension are
+    invalid, THEN storage SHALL discard them together, warn with the run ID,
+    count the discard and preserve inheritance, history stamps, assignments,
+    routing and fences. For example, a mismatched schedule can hide the
+    deployment version in Describe. A run that inherits b still reports b
+    and sends its first workflow task, any retry and a buffered query to b.
+    If only a failed first poll assigned b, the retry follows assignment
+    rules. An activity scheduled without a workflow assignment keeps
+    where its pending attempt was offered
+    (`common/worker_versioning/worker_versioning.go:286-295`,
+    `service/history/api/queryworkflow/api.go:154-178,338-348` and
+    `service/history/worker_versioning_util.go:200-236 @ v1.32.0`).
+
+### Requirement 20: Worker versions in workflow history
+
+**User Story:** As an operator, I want history and Describe to agree about a
+pending activity's build after a workflow reset.
+
+#### Acceptance Criteria
+
+1. WHEN a worker schedules an activity, THE service SHALL copy the command's
+   `use_workflow_build_id` into the scheduled event. For example, two commands
+   in one completion can record true and false respectively
+   (`service/history/historybuilder/event_factory.go:230-250 @ v1.32.0`).
+2. WHEN a task starts through Matching, THE service SHALL record the poll
+   stamp and legacy redirect counter on its start event. For example, a
+   worker reporting build b without opting in records b and false, while a
+   deployment worker supplies no stamp
+   (`common/worker_versioning/worker_versioning.go:546-561` and
+   `service/history/historybuilder/event_factory.go:136-149,264-275 @ v1.32.0`).
+3. WHEN an activity start is transient, THE service SHALL materialize it
+   with the terminal completion or failure stamp if present, otherwise with
+   the last versioned build recorded for the activity. For example, after
+   a worker on b starts a retryable activity, a timeout or cancellation
+   records b and true even if the deployment observations are unreadable.
+   An activity without a versioned build has no fallback stamp
+   (`service/history/workflow/mutable_state_impl.go:4303-4343,4495,4544,4598,4809 @ v1.32.0`).
+4. WHEN a workflow task completes, THE service SHALL record the response
+   stamp independently of the stamp on the start. For example, an empty
+   stamp on completion remains present even after an unstamped start
+   (`service/history/workflow/workflow_task_state_machine.go:789-805,829-838 @ v1.32.0`).
+5. WHEN rebuilding a history prefix, THE service SHALL restore each pending
+   activity's assignment from its own schedule and start. For example, after
+   reset a pending activity that selected an assigned workflow build still
+   reports that choice in Describe
+   (`service/history/workflow/mutable_state_rebuilder.go:311-330` and
+   `service/history/workflow/mutable_state_impl.go:4262-4272,4451-4472 @ v1.32.0`).
+6. WHEN a stored event lacks these fields, THE reader SHALL use false for
+   the flag, no stamp and zero for the redirect count. For example, a
+   scheduled activity in TKH2 has no workflow build assignment on replay.
+7. WHEN a continue-as-new or child command is accepted, THE service SHALL
+   record its `inherit_build_id` value in history. For example, a child
+   with an explicit override still records true if requested
+   (`service/history/historybuilder/event_factory.go:500,875 @ v1.32.0`).
+8. IF the flag is true, the run has no assigned build and the command
+   names a different nonempty queue, THEN THE service SHALL fail the
+   workflow task with the command's bad attributes cause. For example,
+   a worker stamp alone cannot authorize a change from orders to billing
+   (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1081-1087,1208-1214 @ v1.32.0`).
+9. WHEN a continue-as-new command or a child without an explicit override
+   requests inheritance and the source has unspecified effective behavior,
+   THE service SHALL use the current assignment or, if absent, the latest
+   opted-in worker stamp. Otherwise THE service SHALL supply neither.
+   For example, a child inherits the assignment at transfer even if its
+   parent had a different assignment at initiation
+   (`service/history/workflow/mutable_state_impl.go:2763-2790` and
+   `service/history/transfer_queue_active_task_executor.go:949-979,1740-1744 @ v1.32.0`).
+10. WHEN a retry or cron run starts, THE service SHALL copy the inherited
+    build ID from the preceding start. Only a retry with no current
+    assignment and unspecified effective behavior SHALL also take the
+    latest opted-in stamp. For example, when a run inherits build `a`
+    and times out on build `b`, its retry inherits build `a`
+    (`service/history/workflow/retry.go:274-301 @ v1.32.0`).
+11. WHEN a run starts or a reset replays its start, THE service SHALL
+    apply the recorded build and stamp to the assignment, BuildIds,
+    Describe, workflow task and query routing and completion checks.
+    For example, a source stamp for b with versioning enabled directs the
+    first task to b without assigning the run until a versioned poll.
+    A reply from b that opts out without versioned deployment options
+    receives InvalidArgument while the behavior remains unspecified
+    (`service/history/workflow/mutable_state_impl.go:3176-3202,3742-3751`,
+    `service/history/workflow/mutable_state_rebuilder.go:156-173`,
+    `service/history/api/describeworkflow/api.go:136-138`,
+    `service/history/api/queryworkflow/api.go:338-348`,
+    `common/worker_versioning/worker_versioning.go:268-297` and
+    `service/history/api/respondworkflowtaskcompleted/api.go:263-272 @ v1.32.0`).
+12. WHEN the effective workflow behavior is unspecified, THE service SHALL
+    route each activity attempt according to its scheduled
+    `use_workflow_build_id` flag. A compatible activity uses the current
+    assignment, then the latest worker stamp's build if the stamp opts in
+    and the build is nonempty. An independent activity or one without
+    either build follows its queue's routing. For example, a
+    workflow with no assignment and an opted-in stamp for b sends a
+    compatible activity to b and an independent activity to the queue's
+    current version. WHEN a transition moves the build that a pending
+    attempt of an activity scheduled without a workflow assignment
+    resolves to, and that attempt was due by the time the transition's
+    request was received, THE service SHALL keep offering the attempt
+    where it resolved before, a build or unversioned workers, including
+    after a restart or any other broker rebuild, until it starts or is
+    replaced. For example, if a completion moves the opted-in stamp from
+    b to c, the pending attempt stays on b without a redirect, and a
+    retry due after the change uses c. An attempt that falls due after
+    the request was received may be offered on either build, as in
+    Temporal, where the retry timer and the completion race for the run
+    (`service/history/workflow/mutable_state_impl.go:4262-4272`,
+    `service/history/api/respondworkflowtaskcompleted/api.go:231-243`,
+    `service/history/worker_versioning_util.go:213-236`,
+    `service/history/timer_queue_active_task_executor.go:591-610` and
+    `service/matching/task_queue_partition_manager.go:889-950,952-973,2214-2241,2278-2305,2338-2349 @ v1.32.0`).
+    IF a workflow task start names a build other than the workflow's
+    assignment after any workflow task has completed, THEN THE service
+    SHALL refuse it with "dispatch build ID is not the workflow's current
+    build ID", drop the offer and keep the poll waiting, whether or not
+    the workflow has an assignment. A start before the first completion
+    assigns its build
+    (`service/history/workflow/mutable_state_impl.go:3658-3669`,
+    `service/history/workflow/workflow_task_state_machine.go:224-241` and
+    `service/matching/matching_engine.go:809-819 @ v1.32.0`).

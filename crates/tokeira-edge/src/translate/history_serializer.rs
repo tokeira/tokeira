@@ -599,7 +599,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::WorkflowTaskFailed { .. } => E::WorkflowTaskFailed,
         HistoryEventKind::WorkflowTaskTimedOut { .. } => E::WorkflowTaskTimedOut,
         HistoryEventKind::ActivityTaskScheduled { .. } => E::ActivityTaskScheduled,
-        HistoryEventKind::ActivityTaskStarted { .. } => E::ActivityTaskStarted,
+        HistoryEventKind::ActivityTaskStarted { .. }
+        | HistoryEventKind::ActivityTaskStartedWithVersion { .. } => E::ActivityTaskStarted,
         HistoryEventKind::ActivityTaskCompleted { .. } => E::ActivityTaskCompleted,
         HistoryEventKind::ActivityTaskFailed { .. } => E::ActivityTaskFailed,
         HistoryEventKind::ActivityTaskTimedOut { .. } => E::ActivityTaskTimedOut,
@@ -724,6 +725,10 @@ use tokeira_proto::public::temporal::api::{
 // quietly migrated without a replay-compat spec.
 #[allow(deprecated)]
 fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
+    let stamp = |stamp: &tokeira_kernel::WorkerVersionStamp| proto_common::WorkerVersionStamp {
+        build_id: stamp.build_id.clone(),
+        use_versioning: stamp.use_versioning,
+    };
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted {
             workflow_type,
@@ -800,6 +805,8 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             ..
         } => Attributes::WorkflowExecutionStartedEventAttributes(
             history::WorkflowExecutionStartedEventAttributes {
+                inherited_build_id: event.kind.inherited_build_id().map_or_else(String::new, |id| id.0.clone()),
+                source_version_stamp: event.kind.source_version_stamp().map(stamp),
                 workflow_type: Some(proto_common::WorkflowType {
                     name: workflow_type.0.clone(),
                 }),
@@ -954,6 +961,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             },
         ),
         HistoryEventKind::WorkflowExecutionContinuedAsNew {
+            inherit_build_id,
             new_run_id,
             workflow_type,
             task_queue,
@@ -977,6 +985,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             workflow_task_completed_event_id,
         } => Attributes::WorkflowExecutionContinuedAsNewEventAttributes(
             history::WorkflowExecutionContinuedAsNewEventAttributes {
+                inherit_build_id: *inherit_build_id,
                 new_execution_run_id: new_run_id.0.to_string(),
                 workflow_type: Some(proto_common::WorkflowType {
                     name: workflow_type.0.clone(),
@@ -1046,6 +1055,8 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             },
         ),
         HistoryEventKind::WorkflowTaskStarted {
+            worker_version,
+            build_id_redirect_counter,
             logical_seq: _,
             scheduled_event_id,
             attempt: _,
@@ -1060,6 +1071,8 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             target_deployment_version: _,
         } => Attributes::WorkflowTaskStartedEventAttributes(
             history::WorkflowTaskStartedEventAttributes {
+                worker_version: worker_version.as_ref().map(stamp),
+                build_id_redirect_counter: *build_id_redirect_counter,
                 scheduled_event_id: *scheduled_event_id,
                 identity: identity.0.clone(),
                 request_id: request_id.clone(),
@@ -1073,7 +1086,6 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     .collect(),
                 target_worker_deployment_version_changed:
                     *target_worker_deployment_version_changed,
-                ..Default::default()
             },
         ),
         HistoryEventKind::WorkflowTaskCompleted {
@@ -1103,13 +1115,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     .map(|version| version.binary_checksum.clone())
                     .unwrap_or_default(),
                 worker_version: worker_version.as_ref().and_then(|version| {
-                    version
-                        .stamp
-                        .as_ref()
-                        .map(|stamp| proto_common::WorkerVersionStamp {
-                            build_id: stamp.build_id.clone(),
-                            use_versioning: stamp.use_versioning,
-                        })
+                    version.stamp.as_ref().map(stamp)
                 }),
                 versioning_behavior: versioning_behavior_to_proto(*versioning_behavior),
                 deployment_version: deployment_version.as_ref().map(deployment_version_to_proto),
@@ -1157,6 +1163,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             },
         ),
         HistoryEventKind::ActivityTaskScheduled {
+            use_workflow_build_id,
             workflow_task_completed_event_id,
             activity_id,
             activity_type,
@@ -1185,26 +1192,45 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 retry_policy: retry_policy.as_ref().map(retry_policy_to_proto),
                 workflow_task_completed_event_id: *workflow_task_completed_event_id,
                 priority: priority.as_ref().map(priority_to_proto),
-                ..Default::default()
+                use_workflow_build_id: *use_workflow_build_id,
             },
         ),
-        HistoryEventKind::ActivityTaskStarted {
-            activity_id: _,
+        HistoryEventKind::ActivityTaskStartedWithVersion {
             scheduled_event_id,
             attempt,
             identity,
             request_id,
             last_failure,
-        } => Attributes::ActivityTaskStartedEventAttributes(
-            history::ActivityTaskStartedEventAttributes {
-                scheduled_event_id: *scheduled_event_id,
-                identity: identity.0.clone(),
-                attempt: *attempt as i32,
-                request_id: request_id.clone(),
-                last_failure: last_failure.as_ref().map(payload_to_failure),
-                ..Default::default()
-            },
-        ),
+            ..
+        }
+        | HistoryEventKind::ActivityTaskStarted {
+            scheduled_event_id,
+            attempt,
+            identity,
+            request_id,
+            last_failure,
+            ..
+        } => {
+            let (worker_version, build_id_redirect_counter) = match &event.kind {
+                HistoryEventKind::ActivityTaskStartedWithVersion {
+                    worker_version,
+                    build_id_redirect_counter,
+                    ..
+                } => (Some(stamp(worker_version)), *build_id_redirect_counter),
+                _ => (None, 0),
+            };
+            Attributes::ActivityTaskStartedEventAttributes(
+                history::ActivityTaskStartedEventAttributes {
+                    worker_version,
+                    build_id_redirect_counter,
+                    scheduled_event_id: *scheduled_event_id,
+                    identity: identity.0.clone(),
+                    attempt: *attempt as i32,
+                    request_id: request_id.clone(),
+                    last_failure: last_failure.as_ref().map(payload_to_failure),
+                },
+            )
+        }
         HistoryEventKind::ActivityTaskCompleted {
             activity_id: _,
             scheduled_event_id,
@@ -1411,6 +1437,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             ..
         } => Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(
             history::StartChildWorkflowExecutionInitiatedEventAttributes {
+                inherit_build_id: event.kind.inherit_build_id(),
                 namespace: namespace.clone().unwrap_or_default(),
                 workflow_id: child_workflow_id.0.clone(),
                 workflow_type: Some(proto_common::WorkflowType {
@@ -2742,6 +2769,8 @@ mod tests {
             }),
             (1u64..100, 1i64..100, 1u32..5).prop_map(|(seq, sched, att)| {
                 HistoryEventKind::WorkflowTaskStarted {
+                    worker_version: None,
+                    build_id_redirect_counter: 0,
                     suggest_continue_as_new_reasons: Vec::new(),
                     logical_seq: LogicalTaskSeq(seq),
                     scheduled_event_id: sched,
@@ -2784,6 +2813,7 @@ mod tests {
             )
                 .prop_map(|(aid, at, tq, input, hdr, rp, s2c, s2s, stc, hb)| {
                     HistoryEventKind::ActivityTaskScheduled {
+                        use_workflow_build_id: false,
                         workflow_task_completed_event_id: 4,
                         activity_id: aid,
                         activity_type: at,
@@ -3187,6 +3217,8 @@ mod tests {
                 event_id: 3,
                 happened_at: OffsetDateTime::from_unix_timestamp(1_000).unwrap(),
                 kind: HistoryEventKind::WorkflowTaskStarted {
+                    worker_version: None,
+                    build_id_redirect_counter: 0,
                     logical_seq: LogicalTaskSeq(1),
                     scheduled_event_id: 2,
                     attempt: 1,
@@ -3482,6 +3514,8 @@ mod tests {
             event_id: 3,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 suggest_continue_as_new_reasons: Vec::new(),
                 logical_seq: LogicalTaskSeq(1),
                 scheduled_event_id: 2,
@@ -3566,6 +3600,8 @@ mod tests {
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStartedV2 {
+                inherited_build_id: None,
+                source_version_stamp: None,
                 initiator: None,
                 workflow_type: WorkflowType("MyWorkflow".to_string()),
                 task_queue: TaskQueueName("default".to_string()),
@@ -3861,6 +3897,7 @@ mod tests {
             event_id: 5,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: 4,
                 activity_id: "act-1".to_string(),
                 activity_type: "activity-type".to_string(),
@@ -4731,6 +4768,7 @@ mod tests {
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                    inherit_build_id: false,
                     workflow_task_completed_event_id: 4,
                     new_run_id: RunId(Uuid::from_u128(42)),
                     workflow_type: WorkflowType("W".to_string()),
@@ -4977,6 +5015,7 @@ mod tests {
                 event_id: 5,
                 happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
                 kind: HistoryEventKind::ActivityTaskScheduled {
+                    use_workflow_build_id: false,
                     workflow_task_completed_event_id: 4,
                     activity_id: "act-1".to_string(),
                     activity_type: "at".to_string(),
@@ -5145,6 +5184,7 @@ mod tests {
                 .apply(
                     tokeira_kernel::LoadedRun::Existing(before_start),
                     Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                        worker_version: None,
                         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                         logical_seq: LogicalTaskSeq(1),
                         worker_identity: WorkerIdentity("worker".into()),
@@ -5227,6 +5267,7 @@ mod tests {
                 event_id: 4,
                 happened_at,
                 kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                    inherit_build_id: false,
                     workflow_task_completed_event_id: 3,
                     new_run_id: RunId::new(),
                     workflow_type: WorkflowType("workflow".into()),

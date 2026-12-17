@@ -561,3 +561,88 @@ async fn poll_skips_retired_entries_before_current_generation() {
         );
     }
 }
+
+// A refused start commits nothing, so discovery rereads the same row on every
+// pass. Matching drops such a task once
+// (service/matching/matching_engine.go:809-819 @ v1.32.0).
+#[tokio::test]
+async fn discovery_does_not_readmit_an_offer_refused_on_its_queue() {
+    let (broker, homes) = fixture();
+    let refused_queue = queue(0);
+    let offer = task(&refused_queue, 0);
+    let key = (offer.run_key, offer.logical_seq);
+    let home = homes.local_home(&refused_queue).unwrap();
+    let mut reservation = broker.reserve_offers(&home, 2).await;
+    assert_eq!(
+        broker
+            .publish_discovered(offer.clone(), OffsetDateTime::UNIX_EPOCH, &mut reservation)
+            .await,
+        OfferAdmission::Admitted
+    );
+    let worker = WorkerIdentity("worker".into());
+    let (_, stamp) = broker
+        .try_take(&refused_queue, None, false, &worker, None, Instant::now())
+        .await
+        .unwrap()
+        .unwrap();
+    broker.refuse_offer(key, refused_queue.clone()).await;
+    broker.finish_offer(key, stamp.entered_at).await;
+    assert_eq!(
+        broker
+            .publish_discovered(offer.clone(), OffsetDateTime::UNIX_EPOCH, &mut reservation)
+            .await,
+        OfferAdmission::Known
+    );
+    assert_eq!(reservation.remaining(), 1);
+    assert!(!broker.knows_offer(key).await);
+
+    // Another queue, or a commit that publishes the task again, still admits it.
+    let other_queue = queue(1);
+    let other_home = homes.local_home(&other_queue).unwrap();
+    let mut other = broker.reserve_offers(&other_home, 1).await;
+    assert_eq!(
+        broker
+            .publish_discovered(
+                task(&other_queue, 0),
+                OffsetDateTime::UNIX_EPOCH,
+                &mut other
+            )
+            .await,
+        OfferAdmission::Admitted
+    );
+    let (_, stamp) = broker
+        .try_take(&other_queue, None, false, &worker, None, Instant::now())
+        .await
+        .unwrap()
+        .unwrap();
+    broker.finish_offer(key, stamp.entered_at).await;
+    assert_eq!(
+        broker
+            .admit_workflow_offer(offer, OfferSource::Local, None, None, false)
+            .await,
+        OfferAdmission::Admitted
+    );
+}
+
+#[test]
+fn refused_offers_forget_the_oldest_beyond_their_bound() {
+    let mut refused = RefusedOffers::default();
+    let refused_queue = queue(0);
+    let key = |id: u32| (task(&refused_queue, id).run_key, LogicalTaskSeq(1));
+    let capacity = u32::try_from(RefusedOffers::CAPACITY).unwrap();
+    for id in 0..=capacity {
+        refused.insert(key(id), refused_queue.clone());
+    }
+    assert!(!refused.contains(key(0), &refused_queue));
+    assert!(refused.contains(key(1), &refused_queue));
+    assert!(refused.contains(key(capacity), &refused_queue));
+
+    // A second refusal does not renew the first, so it is still forgotten next.
+    refused.insert(key(1), refused_queue.clone());
+    refused.insert(key(capacity + 1), refused_queue.clone());
+    assert!(!refused.contains(key(1), &refused_queue));
+    assert!(refused.contains(key(2), &refused_queue));
+    assert!(refused.contains(key(capacity + 1), &refused_queue));
+    assert_eq!(refused.order.len(), RefusedOffers::CAPACITY);
+    assert_eq!(refused.queues.len(), RefusedOffers::CAPACITY);
+}

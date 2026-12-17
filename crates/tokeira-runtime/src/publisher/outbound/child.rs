@@ -8,14 +8,16 @@ use anyhow::{Result, ensure};
 use time::OffsetDateTime;
 use tokeira_kernel::{
     ChildStartConfirmedRequest, ChildStartResult, ChildStartSeed, Command, HistoryEventKind,
-    LoadedRun, StartRequest, VersioningOverride, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
-    WorkflowState,
+    LoadedRun, StartRequest, VersioningOverride, WorkerDeploymentVersionRef,
+    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowVersioningInfo,
 };
 use tokeira_storage::{CommitResult, OperationRow, RecoveryError, RunRepository};
-use tokeira_types::{ExecutionRef, ExecutionStatus, RequestContext, RequestId, RunId, RunKey};
+use tokeira_types::{
+    BuildId, ExecutionRef, ExecutionStatus, RequestContext, RequestId, RunId, RunKey,
+};
 
 use super::{RuntimeDispatchPublisher, authority, metadata_transition, require_applied};
-use crate::{outbound::driver::Attempt, shard::ShardOwner};
+use crate::{outbound::driver::Attempt, shard::ShardOwner, successor::LegacyInheritance};
 
 impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     pub(super) async fn drive_child_start(
@@ -315,6 +317,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 // (service/history/transfer_queue_active_task_executor.go:965-1023,1692-1717 @ v1.32.0).
                 versioning_info: if explicit.is_some() {
                     None
+                } else if let Some(legacy) = legacy_child_seed(&source, &event.kind) {
+                    Some(legacy)
                 } else {
                     self.child_versioning_from_state(&source, namespace_id, task_queue)
                         .await?
@@ -788,6 +792,29 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     }
 }
 
+// Freeze the transfer-time decision in the existing seed. As on a
+// pending workflow task, an empty deployment name denotes a bare build.
+// Unpack it before authoring the start so it cannot become a deployment
+// or be reselected after the parent's next completion
+// (service/history/transfer_queue_active_task_executor.go:965-979,1740-1744 @ v1.32.0).
+fn legacy_child_seed(
+    source: &WorkflowState,
+    event: &HistoryEventKind,
+) -> Option<WorkflowVersioningInfo> {
+    let legacy = LegacyInheritance::command(source, event.inherit_build_id());
+    if legacy.build.is_none() && legacy.stamp.is_none() {
+        return None;
+    }
+    Some(WorkflowVersioningInfo {
+        deployment_version: legacy.build.map(|id| WorkerDeploymentVersionRef {
+            deployment_name: String::new(),
+            build_id: id.0,
+        }),
+        most_recent_worker_version_stamp: legacy.stamp,
+        ..Default::default()
+    })
+}
+
 /// Hydrate the accepted child recipe using only its persisted winning seed.
 pub(super) fn child_start_request(
     source: &WorkflowState,
@@ -892,6 +919,12 @@ pub(super) fn child_start_request(
             detail: "child seed is not committed",
         })?;
     let target = RunKey::derive(namespace_id, child_workflow_id, seed.child_run_id);
+    let build_id = seed
+        .versioning_info
+        .as_ref()
+        .and_then(|info| info.deployment_version.as_ref())
+        .filter(|v| v.deployment_name.is_empty() && !v.build_id.is_empty())
+        .map(|v| BuildId(v.build_id.clone()));
     Ok(StartRequest {
         advice_policy: crate::runtime::continue_as_new_advice_policy(),
         run_key: target,
@@ -901,7 +934,8 @@ pub(super) fn child_start_request(
         workflow_type: workflow_type.clone(),
         task_queue: task_queue.clone(),
         deployment: None,
-        build_id: None,
+        inherited_versioning_info: seed.versioning_info.clone().filter(|_| build_id.is_none()),
+        build_id,
         versioning_override: event.kind.child_versioning_override().cloned(),
         workflow_start_delay: cron_schedule
             .as_ref()
@@ -954,6 +988,5 @@ pub(super) fn child_start_request(
         cron_schedule: cron_schedule.clone(),
         eager_execution_accepted: false,
         reserved_poller_identity: None,
-        inherited_versioning_info: seed.versioning_info.clone(),
     })
 }

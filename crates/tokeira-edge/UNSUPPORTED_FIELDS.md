@@ -18,7 +18,7 @@ does not support or cannot yet populate, along with rationale.
 | `versioning_override` | Supported | Translated into kernel versioning override and routed through WFT dispatch |
 | `on_conflict_options` | Supported | Applies request id, callbacks, and links to the running workflow under `USE_EXISTING` |
 | `priority` | Supported | Persisted and rendered through describe/history |
-| `eager_worker_deployment_options` | Supported | Only eager requests use the deployment and build for routing. For a new run, `VERSIONED` options require both fields even when `request_eager_execution` is false. Temporal does not check these options (`service/history/api/startworkflow/api.go:133-159 @ v1.32.0`). |
+| `eager_worker_deployment_options` | Ignored | Starts accept this field without validation. The eager first task starts without a worker deployment or stamp. The workflow override still applies (`service/history/api/create_workflow_util.go:90-118 @ v1.32.0`). |
 | `time_skipping_config` | Disabled | Any present configuration, including `{}`, returns `UNIMPLEMENTED` with `The Time-Skipping feature is not enabled for namespace.` (`service/frontend/workflow_handler.go:699-715` and `service/frontend/errors.go:118 @ v1.32.0`). |
 
 ## Worker deployment overrides
@@ -42,19 +42,19 @@ does not support or cannot yet populate, along with rationale.
 
 | Field | Status | Rationale |
 |---|---|---|
-| `sticky_attributes` | Supported | Validated and translated into sticky affinity TTL on WFT completion |
+| `sticky_attributes` | Supported | Workflow task completions and workflow, activity and Nexus polls reject a sticky queue without a normal name when `use_versioning` is true or deployment options are present. Completions supply the sticky affinity TTL (`service/frontend/workflow_handler.go:6605-6610 @ v1.32.0`). |
 | `return_new_workflow_task` | Supported | Returns only a real durably scheduled and started WFT, or query-only WFT when the run is quiescent |
 | `binary_checksum` | Deprecated | Recorded in workflow task completion history and paired with the build ID for automatic reset points |
-| `worker_version_stamp` | Deprecated | Used for legacy build and versioning checks and recorded in completion history. The deployment build ID takes precedence over the stamp for automatic reset points. |
+| `worker_version_stamp` | Deprecated | Completions check the stamp and workflow, activity and Nexus polls check `worker_version_capabilities`. Each rejects an empty build with `use_versioning` or any legacy build over 255 bytes. History records the stamp. The deployment build ID takes precedence for automatic reset points (`service/frontend/workflow_handler.go:6611-6618` and `common/dynamicconfig/constants.go:500-506 @ v1.32.0`). |
 | `sdk_metadata` | Supported | Preserved on `WorkflowTaskCompleted` history |
 | `metering_metadata` | Supported | Preserved on `WorkflowTaskCompleted` history |
-| `deployment` | Deprecated | Supplies the fallback deployment when `deployment_options` is absent or its mode is not `VERSIONED`. A series name alone supplies the worker deployment name. A version requires both the series name and build ID. |
-| `deployment_options` | Partially supported | `VERSIONED` takes precedence over `deployment`. Tokeira checks for a nonempty deployment name and build ID in this mode and ignores both in other modes. Temporal also checks the identifier format and retains a supplied name in other modes (`service/frontend/workflow_handler.go:6621-6635` and `service/history/workflow/workflow_task_state_machine.go:812-826 @ v1.32.0`). |
+| `deployment` | Deprecated | A complete pair supplies the version outside VERSIONED mode. The series supplies the worker deployment name only when the options name is empty. |
+| `deployment_options` | Supported | Workflow, activity and Nexus polls and workflow task completions reject VERSIONED options with a missing name or build, either field over 480 bytes or starting with `__`, or a name containing `.` or `:`. A nonempty options name is recorded in every mode (`service/frontend/workflow_handler.go:1084,1223-1230,1358,6329,6621-6635`, `common/worker_versioning/worker_versioning.go:589-639` and `service/history/workflow/workflow_task_state_machine.go:812-826 @ v1.32.0`). |
 | `resource_id` | Supported | Preserved as routing envelope metadata |
 | `worker_instance_key` | Supported | Preserved as worker lifecycle envelope metadata |
 | `worker_control_task_queue` | Supported | Preserved as worker lifecycle envelope metadata |
 | `capabilities` | Supported | `discard_speculative_workflow_task_with_events` is preserved for speculative-WFT handling |
-| `versioning_behavior` | Partially supported | A specified behavior requires `VERSIONED` options or a legacy `deployment`. With a legacy deployment and explicit non-versioned options, Tokeira records the supplied behavior. Temporal records `UNSPECIFIED` (`service/history/workflow/workflow_task_state_machine.go:818-839 @ v1.32.0`). |
+| `versioning_behavior` | Supported | A specified behavior requires VERSIONED options or a legacy deployment. Explicit non-versioned options with a legacy deployment record UNSPECIFIED (`service/history/workflow/workflow_task_state_machine.go:818-839 @ v1.32.0`). |
 
 ## DescribeWorkflowExecutionResponse
 
@@ -63,11 +63,11 @@ does not support or cannot yet populate, along with rationale.
 | `execution_config.user_metadata` | Not populated | Start user metadata is not retained yet |
 | `workflow_execution_info.versioning_info` | Supported | Reports behavior, deployment version, override, version transition, revision number and initial continue-as-new behavior when present. Describe also fills legacy version strings, override `behavior` for pins and auto-upgrade, and `pinned_version` for pins. The deprecated `deployment` and `deployment_transition` messages stay unset. |
 | `workflow_execution_info.worker_deployment_name`, `most_recent_worker_version_stamp` | Supported | Reports the stored deployment name and the last completed workflow task's stamp when available. A stamp alone does not populate `versioning_info`. |
-| `workflow_execution_info.assigned_build_id`, `inherited_build_id` | Not populated | Both stay empty even when Describe reports build IDs in the `BuildIds` search attribute or automatic reset points. Temporal copies both from execution state (`service/history/api/describeworkflow/api.go:136-141 @ v1.32.0`). |
+| `workflow_execution_info.assigned_build_id`, `inherited_build_id` | Supported | Reports the current legacy assignment and the build inherited at start, independently of deployment versions and stamps (`service/history/api/describeworkflow/api.go:136-141 @ v1.32.0`). |
 | `workflow_execution_info.priority` | Not populated | Workflow priority state is not modeled yet |
 | `workflow_execution_info.external_payload_size_bytes`, `external_payload_count` | Not populated | External payload accounting is not modeled yet |
 | `pending_activities.heartbeat_details`, heartbeat/retry timing fields | Not populated | Activity heartbeat and attempt timing state is not retained yet |
-| `pending_activities` worker deployment/build-id fields | Not populated | [`PendingActivityInfo`](../../proto/upstream/temporal/api/workflow/v1/message.proto) reports `last_worker_identity` when known. Describe leaves `last_deployment_version`, `last_worker_deployment_version`, `last_deployment`, `last_worker_version_stamp` and both alternatives of `assigned_build_id` unset. Temporal copies the stored deployment versions and build assignment (`service/history/workflow/activity.go:100-112 @ v1.32.0`). |
+| `pending_activities` worker deployment/build-id fields | Supported | [`PendingActivityInfo`](../../proto/upstream/temporal/api/workflow/v1/message.proto) reports the last deployment as a structured version and a dotted string, and the workflow or independent build assignment when present. `last_deployment` and `last_worker_version_stamp` stay absent (`service/history/workflow/activity.go:100-112 @ v1.32.0`). |
 | `callbacks` | Empty | Kernel callbacks are placeholders without representable callback URL, trigger, state, or timing data |
 | `pending_nexus_operations` attempt/cancellation/block-reason fields | Not populated | Nexus delivery attempt and cancellation tracking is not retained yet |
 | `workflow_extended_info.last_reset_time`, `reset_run_id`, `request_id_infos` | Not populated | Reset and request-id linkage state is not retained yet |

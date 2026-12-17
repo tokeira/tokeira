@@ -12,6 +12,10 @@ use tokeira_types::validate_metric_name;
 
 pub const COMMIT_TRANSITION_DURATION_SECONDS: &str =
     "tokeira_storage_commit_transition_duration_seconds";
+/// Count discarded Describe observations once per affected run load.
+/// Run identifiers belong on the accompanying warning to bound cardinality.
+pub const WORKER_OBSERVATIONS_DROPPED_TOTAL: &str =
+    "tokeira_storage_worker_observations_dropped_total";
 pub const LOAD_RUN_DURATION_SECONDS: &str = "tokeira_storage_load_run_duration_seconds";
 pub const READ_HISTORY_DURATION_SECONDS: &str = "tokeira_storage_read_history_duration_seconds";
 pub const READ_HISTORY_EVENTS: &str = "tokeira_storage_read_history_events";
@@ -104,6 +108,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (READ_HISTORY_DURATION_SECONDS, MetricType::DurationHistogram),
     (READ_HISTORY_EVENTS, MetricType::Histogram),
     (OPERATION_TOTAL, MetricType::Counter),
+    (WORKER_OBSERVATIONS_DROPPED_TOTAL, MetricType::Counter),
     (DSQL_COMMITS_IN_FLIGHT, MetricType::Gauge),
     (DSQL_POOL_CONNECTIONS_TOTAL, MetricType::Gauge),
     (
@@ -216,6 +221,11 @@ pub fn record_commit_transition_duration(
         "outcome" => outcome,
     )
     .record(duration.as_secs_f64());
+}
+
+/// Record one discard regardless of the number of affected activities.
+pub(crate) fn record_worker_observations_dropped() {
+    counter!(WORKER_OBSERVATIONS_DROPPED_TOTAL).increment(1);
 }
 
 pub fn record_load_run_duration(duration: std::time::Duration) {

@@ -548,16 +548,24 @@ changes stored history follows these four rules, so the campaign has one mechani
    version, adds its field to the same version and extends its fixtures. Once a release
    has shipped it, the next field introduces another version, with its own frozen
    decoder.
-3. **The new version is written only for a batch that needs it.** TKH3 carries
-   event-group markers, command user metadata, Nexus cancellation failures, child
-   overrides and nonzero routing revisions. The frozen decoder reads TKHB and TKH2.
-   Every batch that needs none of these fields keeps its TKH2 bytes and History Size. For example, a task start at revision zero fits TKH2 on its own.
-   A child override in the same batch selects TKH3 for both events.
-4. **Rollback.** Each spec states which runs a rollback to the previous release can no
-   longer read, and the release note says so. The previous release refuses a batch under
-   the new magic with `BlobFormatError`, and fails on a batch holding an appended variant
-   with a postcard decode error. Both failures are loud; neither misreads. The same holds
-   for a node still on the previous release during a rolling upgrade.
+3. **The writer selects TKH3 for the whole batch if any event needs it.**
+   A true activity `use_workflow_build_id`, a worker stamp or nonzero redirect
+   counter on a workflow or activity task start, a nonzero routing revision,
+   a child override, an event-group marker, command user metadata or a Nexus
+   cancellation failure selects TKH3. Other batches keep their TKH2 bytes and
+   History Size. The frozen decoder reads TKHB and TKH2. For example, a workflow
+   task start at revision zero with no stamp or redirect fits TKH2 by itself.
+   Reporting build b with versioning off selects TKH3.
+4. **Rollback.** The previous release cannot read the history of most runs
+   that execute a workflow or activity task after the upgrade. For example,
+   the Go SDK reports a build on both polls and defaults the activity build
+   flag to true on the workflow's queue (`internal/internal_task_pollers.go:1150-1154,1407-1411`
+   and `internal/worker_version_sets.go:365-377` in Go SDK v1.44.0).
+   There is no write gate. The visibility upgrade on a nonempty database
+   already requires every writer to stop before any new writer starts.
+   The previous release rejects TKH3 with `BlobFormatError` and an unknown
+   appended variant with a postcard decode error. Neither failure silently
+   misreads a run. Each spec and the release notes state the rollback limits.
 
 None of this changes the DSQL schema or adds a migration. The kernel gains only data
 (AGENTS.md §2), and the history batch stays the authority (AGENTS.md §3). The codec's

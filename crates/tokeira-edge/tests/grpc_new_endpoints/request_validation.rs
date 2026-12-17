@@ -21,11 +21,13 @@ use tokeira_proto::{
     public::temporal::api::{
         batch::v1 as proto_batch,
         command::v1::{
-            Command, ScheduleActivityTaskCommandAttributes,
-            StartChildWorkflowExecutionCommandAttributes, command,
+            Command, ContinueAsNewWorkflowExecutionCommandAttributes,
+            ScheduleActivityTaskCommandAttributes, StartChildWorkflowExecutionCommandAttributes,
+            command,
         },
         deployment::v1 as deployment,
         errordetails::v1::ResourceExhaustedFailure,
+        query::v1::{WorkflowQuery, WorkflowQueryResult},
         workflow::v1::{
             PostResetOperation, VersioningOverride as RouteOverride, WorkflowExecutionOptions,
             post_reset_operation, versioning_override::Override as Route,
@@ -36,6 +38,8 @@ use tokeira_proto::{
 use tokeira_storage::{
     BuildId, ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DrainageInfo,
     StoredWorkerDeployment, VersionDrainageStatus, VersionTaskQueue, WorkerDeploymentVersionStatus,
+    codec,
+    memory::{RUN_STATE_EXTENSION_SECTION, SNAPSHOT_EXTENSION_MAGIC},
 };
 use tokio::sync::Notify;
 use tower::{Layer, ServiceExt};
@@ -2020,13 +2024,7 @@ const RUNNING: i32 = enums::WorkflowExecutionStatus::Running as i32;
 async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
     type Start = workflowservice::StartWorkflowExecutionRequest;
     type Apply = fn(&mut Start);
-    let fields: [(&str, Apply); 3] = [
-        ("eager_worker_deployment_options", |start| {
-            start.eager_worker_deployment_options = Some(deployment::WorkerDeploymentOptions {
-                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-                ..Default::default()
-            });
-        }),
+    let fields: [(&str, Apply); 2] = [
         ("continued_failure", |start| {
             start.continued_failure = Some(Failure::default());
         }),
@@ -3470,12 +3468,16 @@ async fn deployment_status(
 }
 
 async fn child_test_history(grpc: &WorkflowServiceGrpc, id: &str) -> Vec<HistoryEvent> {
+    run_history(grpc, id, "").await
+}
+
+async fn run_history(grpc: &WorkflowServiceGrpc, id: &str, run_id: &str) -> Vec<HistoryEvent> {
     grpc.get_workflow_execution_history(Request::new(
         workflowservice::GetWorkflowExecutionHistoryRequest {
             namespace: "default".into(),
             execution: Some(WorkflowExecution {
                 workflow_id: id.into(),
-                run_id: String::new(),
+                run_id: run_id.into(),
             }),
             ..Default::default()
         },
@@ -3486,6 +3488,585 @@ async fn child_test_history(grpc: &WorkflowServiceGrpc, id: &str) -> Vec<History
     .history
     .unwrap()
     .events
+}
+
+#[tokio::test]
+#[allow(deprecated)] // The legacy pair remains a wire fallback even when options are present.
+async fn eager_start_and_completion_record_distinct_worker_fields() {
+    let store = Arc::new(InMemoryStore::default());
+    let grpc = build_grpc(store.clone()).await;
+    for (id, legacy) in [("with-legacy", true), ("without-legacy", false)] {
+        let mut start = start_request(id);
+        start.request_eager_execution = true;
+        start.eager_worker_deployment_options = Some(worker_deployment_options(
+            "ignored",
+            if legacy { "build" } else { "" },
+        ));
+        let response = grpc
+            .start_workflow_execution(Request::new(start))
+            .await
+            .unwrap()
+            .into_inner();
+        let task = response.eager_workflow_task.unwrap();
+        let key = store
+            .resolve_execution(&ExecutionRef {
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+                workflow_id: WorkflowId(id.into()),
+                run_id: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let LoadedRun::Existing(state) = store.load_run(key).await.unwrap() else {
+            panic!("missing run")
+        };
+        assert!(state.deployment.is_none() && state.build_id.is_none());
+        assert!(
+            state
+                .pending_workflow_task
+                .unwrap()
+                .target_deployment_version
+                .is_none()
+        );
+        let mut reply = RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: task.task_token,
+            deployment_options: Some(worker_deployment_options("__bad.name", "b")),
+            ..Default::default()
+        };
+        let error = grpc
+            .respond_workflow_task_completed(Request::new(reply.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(error), "worker deployment name cannot contain '.'");
+        reply.deployment_options = Some(deployment::WorkerDeploymentOptions {
+            deployment_name: "blue".into(),
+            worker_versioning_mode: enums::WorkerVersioningMode::Unversioned as i32,
+            build_id: "ignored".into(),
+        });
+        if legacy {
+            reply.deployment = Some(deployment::Deployment {
+                series_name: "red".into(),
+                build_id: "a".into(),
+            });
+            reply.versioning_behavior = enums::VersioningBehavior::Pinned as i32;
+        }
+        grpc.respond_workflow_task_completed(Request::new(reply))
+            .await
+            .unwrap();
+        let history = child_test_history(&grpc, id).await;
+        let completed = history
+            .iter()
+            .find_map(|event| match event.attributes.as_ref()? {
+                Attributes::WorkflowTaskCompletedEventAttributes(attrs) => Some(attrs),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(completed.worker_deployment_name, "blue");
+        assert_eq!(
+            completed.deployment_version,
+            legacy.then(|| deployment_version("red", "a"))
+        );
+        assert_eq!(
+            completed.versioning_behavior,
+            enums::VersioningBehavior::Unspecified as i32
+        );
+        let info = grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    execution: Some(WorkflowExecution {
+                        workflow_id: id.into(),
+                        run_id: response.run_id,
+                    }),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .workflow_execution_info
+            .unwrap();
+        assert_eq!(info.worker_deployment_name, "blue");
+        assert!(info.assigned_build_id.is_empty() && info.inherited_build_id.is_empty());
+        assert!(info.versioning_info.is_none());
+    }
+}
+
+fn continue_with_build(task_queue: Option<TaskQueue>) -> Command {
+    Command {
+        command_type: enums::CommandType::ContinueAsNewWorkflowExecution as i32,
+        attributes: Some(
+            command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                ContinueAsNewWorkflowExecutionCommandAttributes {
+                    inherit_build_id: true,
+                    task_queue,
+                    ..Default::default()
+                },
+            ),
+        ),
+        ..Default::default()
+    }
+}
+
+async fn legacy_poll(
+    grpc: &WorkflowServiceGrpc,
+    versioned: bool,
+) -> workflowservice::PollWorkflowTaskQueueResponse {
+    let task = grpc
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: queue(),
+            identity: "worker".into(),
+            worker_version_capabilities: versioned.then(|| WorkerVersionCapabilities {
+                build_id: "b".into(),
+                use_versioning: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!task.task_token.is_empty());
+    task
+}
+
+fn legacy_reply(
+    token: Vec<u8>,
+    versioned: bool,
+    commands: Vec<Command>,
+) -> RespondWorkflowTaskCompletedRequest {
+    RespondWorkflowTaskCompletedRequest {
+        namespace: "default".into(),
+        task_token: token,
+        identity: "worker".into(),
+        commands,
+        worker_version_stamp: Some(tokeira_proto::common::WorkerVersionStamp {
+            build_id: "b".into(),
+            use_versioning: versioned,
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn legacy_build_cross_queue_refusals_record_the_command_cause() {
+    for (child, explicit_override) in [(false, false), (true, false), (true, true)] {
+        let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+        grpc.start_workflow_execution(Request::new(start_request("parent")))
+            .await
+            .unwrap();
+        let task = legacy_poll(&grpc, false).await;
+        let other = Some(TaskQueue {
+            name: "other".into(),
+            ..Default::default()
+        });
+        let (cmd, cause, message) = if child {
+            (
+                child_command(StartChildWorkflowExecutionCommandAttributes {
+                    workflow_id: "child".into(),
+                    workflow_type: start_request("child").workflow_type,
+                    task_queue: other,
+                    inherit_build_id: true,
+                    versioning_override: explicit_override.then(|| RouteOverride {
+                        r#override: Some(Route::AutoUpgrade(true)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                enums::WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                "BadStartChildExecutionAttributes: StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue.",
+            )
+        } else {
+            (
+                continue_with_build(other),
+                enums::WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                "BadContinueAsNewAttributes: ContinueAsNew with UseCompatibleVersion cannot run on different task queue.",
+            )
+        };
+        let error = grpc
+            .respond_workflow_task_completed(Request::new(legacy_reply(
+                task.task_token,
+                true,
+                vec![cmd],
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(error), message);
+        let history = child_test_history(&grpc, "parent").await;
+        assert!(history.iter().any(|event| matches!(&event.attributes,
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed))
+                if failed.cause == cause as i32 && failed.failure.as_ref().unwrap().message == message)));
+    }
+}
+
+async fn poll_legacy_successor(
+    grpc: &WorkflowServiceGrpc,
+    inherited: bool,
+) -> workflowservice::PollWorkflowTaskQueueResponse {
+    // An unversioned first poll leaves only a source stamp. The
+    // second continuation inherits the build assigned by the next poll.
+    let polls: &[bool] = if inherited { &[false, true] } else { &[false] };
+    for &versioned in polls {
+        let task = legacy_poll(grpc, versioned).await;
+        grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+            task.task_token,
+            true,
+            vec![continue_with_build(None)],
+        )))
+        .await
+        .unwrap();
+    }
+    legacy_poll(grpc, true).await
+}
+
+async fn restore_without_worker_observations(
+    store: &InMemoryStore,
+    key: tokeira_types::RunKey,
+) -> Arc<InMemoryStore> {
+    let mut bytes = store.snapshot().await.unwrap();
+    let trailer = tokeira_storage::memory::snapshot_trailer(&bytes);
+    let offset = bytes.len() - trailer.len();
+    let (magic, mut sections): (u32, Vec<(u32, Vec<u8>)>) = codec::decode(trailer).unwrap();
+    assert_eq!(magic, SNAPSHOT_EXTENSION_MAGIC);
+    let (_, runs) = sections
+        .iter_mut()
+        .find(|(tag, _)| *tag == RUN_STATE_EXTENSION_SECTION)
+        .unwrap();
+    let mut entries: Vec<(tokeira_types::RunKey, Vec<u8>)> = codec::decode(runs).unwrap();
+    let (_, extension) = entries.iter_mut().find(|(run, _)| *run == key).unwrap();
+    let (header, mut fields): (u32, Vec<(u32, Vec<u8>)>) = codec::decode(extension).unwrap();
+    fields.retain(|(tag, _)| *tag != codec::WORKER_OBSERVATIONS_SECTION);
+    fields.push((codec::WORKER_OBSERVATIONS_SECTION, vec![0xff]));
+    *extension = codec::encode(&(header, fields)).unwrap();
+    *runs = codec::encode(&entries).unwrap();
+    bytes.truncate(offset);
+    bytes.extend(codec::encode(&(SNAPSHOT_EXTENSION_MAGIC, sections)).unwrap());
+    let restored = Arc::new(InMemoryStore::from_snapshot(&bytes).unwrap());
+    tokeira_storage::prepare_execution_placement(restored.as_ref())
+        .await
+        .unwrap();
+    restored
+}
+
+#[tokio::test]
+async fn legacy_build_retry_and_buffered_query_survive_discarded_observations() {
+    for inherited in [true, false] {
+        let store = Arc::new(InMemoryStore::default());
+        let grpc = build_grpc(store.clone()).await;
+        grpc.start_workflow_execution(Request::new(start_request("parent")))
+            .await
+            .unwrap();
+        let first = poll_legacy_successor(&grpc, inherited).await;
+        let execution = first.workflow_execution.unwrap();
+        grpc.respond_workflow_task_failed(Request::new(
+            workflowservice::RespondWorkflowTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: first.task_token,
+                identity: "worker".into(),
+                cause: enums::WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure as i32,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let key = store
+            .resolve_execution(&ExecutionRef {
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+                workflow_id: WorkflowId("parent".into()),
+                run_id: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let restored = restore_without_worker_observations(&store, key).await;
+        let LoadedRun::Existing(run) = restored.load_run(key).await.unwrap() else {
+            panic!("missing successor")
+        };
+        assert_eq!(run.previous_started_event_id, 0);
+        assert_eq!(run.assigned_build_id().unwrap().0, "b");
+        assert_eq!(
+            run.inherited_build_id.as_ref().map(|id| id.0.as_str()),
+            inherited.then_some("b")
+        );
+        let grpc = build_grpc(restored.clone()).await;
+        let retry = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            legacy_poll(&grpc, inherited),
+        );
+        if !inherited {
+            // The source stamp sent the first poll to b, but that poll's
+            // assignment alone leaves the retry on assignment rules. The
+            // unversioned start counts a redirect and, having left b, turns
+            // the retry into a normal attempt-1 task
+            // (common/worker_versioning/worker_versioning.go:286-295,
+            // service/history/workflow/mutable_state_impl.go:3671-3679 and
+            // service/history/workflow/workflow_task_state_machine.go:664-683 @ v1.32.0).
+            let retry = retry.await.expect("retry on the unversioned queue");
+            assert_eq!(retry.workflow_execution, Some(execution));
+            assert_eq!(retry.attempt, 1);
+            let LoadedRun::Existing(run) = restored.load_run(key).await.unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(run.workflow_task_redirect_counter, 1);
+            assert_eq!(run.assigned_build_id().unwrap().0, "b");
+            continue;
+        }
+        let query = grpc.query_workflow(Request::new(workflowservice::QueryWorkflowRequest {
+            namespace: "default".into(),
+            execution: Some(execution.clone()),
+            query: Some(WorkflowQuery {
+                query_type: "read".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        // Before a first completion the query rides the retry, so admit it
+        // before polling (service/history/api/queryworkflow/api.go:154-178 @ v1.32.0).
+        let worker = async {
+            let retry = retry.await.expect("retry on inherited build b");
+            assert_eq!(retry.workflow_execution, Some(execution));
+            assert_eq!(retry.attempt, 2);
+            assert_eq!(retry.queries.len(), 1);
+            let (id, query) = retry.queries.into_iter().next().unwrap();
+            assert_eq!(query.query_type, "read");
+            let mut reply = legacy_reply(retry.task_token, true, vec![]);
+            reply.query_results.insert(
+                id,
+                WorkflowQueryResult {
+                    result_type: enums::QueryResultType::Answered as i32,
+                    answer: Some(Default::default()),
+                    ..Default::default()
+                },
+            );
+            grpc.respond_workflow_task_completed(Request::new(reply))
+                .await
+                .unwrap();
+        };
+        let (answer, ()) = tokio::join!(biased; query, worker);
+        assert!(answer.unwrap().into_inner().query_result.is_some());
+        let LoadedRun::Existing(run) = restored.load_run(key).await.unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(run.inherited_build_id.unwrap().0, "b");
+    }
+}
+
+#[tokio::test]
+async fn legacy_build_reset_replays_the_start_and_the_versioned_poll() {
+    for inherited in [false, true] {
+        let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+        grpc.start_workflow_execution(Request::new(start_request("parent")))
+            .await
+            .unwrap();
+        let task = poll_legacy_successor(&grpc, inherited).await;
+        let base = task.workflow_execution.unwrap();
+        grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+            task.task_token,
+            true,
+            vec![],
+        )))
+        .await
+        .unwrap();
+        let reset = grpc
+            .reset_workflow_execution(Request::new(
+                workflowservice::ResetWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    workflow_execution: Some(base.clone()),
+                    workflow_task_finish_event_id: task.started_event_id + 1,
+                    request_id: "reset".into(),
+                    reason: "replay through the poll".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(reset.run_id, base.run_id);
+        let history = run_history(&grpc, "parent", &reset.run_id).await;
+        let stamp = legacy_reply(Vec::new(), true, vec![]).worker_version_stamp;
+        let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) =
+            &history[0].attributes
+        else {
+            panic!("missing reset start")
+        };
+        let expected_id = if inherited { "b" } else { "" };
+        let expected_source = if inherited { None } else { stamp.clone() };
+        assert_eq!(start.inherited_build_id, expected_id);
+        assert_eq!(start.source_version_stamp, expected_source);
+        assert!(history.iter().any(|event| event.event_id == task.started_event_id
+            && matches!(&event.attributes, Some(Attributes::WorkflowTaskStartedEventAttributes(start))
+                if start.worker_version == stamp)));
+        let fork = WorkflowExecution {
+            workflow_id: "parent".into(),
+            run_id: reset.run_id,
+        };
+        let info = grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    execution: Some(fork.clone()),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .workflow_execution_info
+            .unwrap();
+        assert_eq!(info.inherited_build_id, expected_id);
+        assert_eq!(info.most_recent_worker_version_stamp, expected_source);
+        assert_eq!(info.assigned_build_id, "b");
+        // A retry of the first task still uses assignment rules unless
+        // the ID was inherited (common/worker_versioning/worker_versioning.go:286-295 @ v1.32.0).
+        assert_eq!(
+            legacy_poll(&grpc, inherited).await.workflow_execution,
+            Some(fork)
+        );
+    }
+}
+
+async fn check_inherited_stamp(
+    grpc: &WorkflowServiceGrpc,
+    store: &InMemoryStore,
+    key: tokeira_types::RunKey,
+) {
+    let start = child_test_history(grpc, "parent").await;
+    let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) = &start[0].attributes
+    else {
+        panic!("missing start")
+    };
+    let expected = legacy_reply(Vec::new(), true, vec![]).worker_version_stamp;
+    assert_eq!(start.source_version_stamp, expected);
+    assert!(start.inherited_build_id.is_empty());
+    let info = grpc
+        .describe_workflow_execution(Request::new(
+            workflowservice::DescribeWorkflowExecutionRequest {
+                namespace: "default".into(),
+                execution: Some(WorkflowExecution {
+                    workflow_id: "parent".into(),
+                    run_id: String::new(),
+                }),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .workflow_execution_info
+        .unwrap();
+    assert_eq!(info.most_recent_worker_version_stamp, expected);
+    assert!(info.assigned_build_id.is_empty() && info.inherited_build_id.is_empty());
+    assert!(info.versioning_info.is_none());
+    let task = legacy_poll(grpc, true).await;
+    let LoadedRun::Existing(before) = store.load_run(key).await.unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(before.assigned_build_id().unwrap().0, "b");
+    let pending = before.pending_workflow_task.as_ref().unwrap();
+    assert_eq!(
+        pending.target_deployment_version.as_ref().unwrap().build_id,
+        "b"
+    );
+    assert_eq!(pending.target_revision_number, 0);
+    let error = grpc
+        .respond_workflow_task_completed(Request::new(legacy_reply(
+            task.task_token.clone(),
+            false,
+            vec![],
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused(error),
+        "Workflow using versioning must continue to use versioning."
+    );
+    assert_eq!(
+        store.load_run(key).await.unwrap(),
+        LoadedRun::Existing(before)
+    );
+    grpc.respond_workflow_task_completed(Request::new(legacy_reply(task.task_token, true, vec![])))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_build_continue_routes_and_rejects_opt_out_before_and_after_rebuild() {
+    let store = Arc::new(InMemoryStore::default());
+    let grpc = build_grpc(store.clone()).await;
+    let first = grpc
+        .start_workflow_execution(Request::new(start_request("parent")))
+        .await
+        .unwrap()
+        .into_inner();
+    let task = legacy_poll(&grpc, false).await;
+    grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+        task.task_token,
+        true,
+        vec![continue_with_build(None)],
+    )))
+    .await
+    .unwrap();
+    let history = run_history(&grpc, "parent", &first.run_id).await;
+    assert!(matches!(&history.last().unwrap().attributes,
+        Some(Attributes::WorkflowExecutionContinuedAsNewEventAttributes(close)) if close.inherit_build_id));
+    let key = store
+        .resolve_execution(&ExecutionRef {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+            workflow_id: WorkflowId("parent".into()),
+            run_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    check_inherited_stamp(&grpc, &store, key).await;
+    let LoadedRun::Existing(base) = store.load_run(key).await.unwrap() else {
+        unreachable!()
+    };
+    let history = store.read_history_to_end(key, 0).await.unwrap();
+    let prefix = &history[..2];
+    assert!(matches!(
+        prefix[1].kind,
+        tokeira_kernel::HistoryEventKind::WorkflowTaskScheduled { .. }
+    ));
+    let mut rebuilt = tokeira_kernel::BasicKernel
+        .replay_history_prefix(
+            tokeira_kernel::ReplayContext {
+                run_key: key,
+                namespace_id: base.namespace_id,
+                workflow_id: base.workflow_id.clone(),
+                run_id: base.run_id,
+                deployment: base.deployment,
+                build_id: base.build_id,
+                parent_run_key: None,
+                parent_workflow_id: None,
+                first_run_started_at: base.first_run_started_at,
+            },
+            prefix,
+        )
+        .unwrap();
+    rebuilt.transition_seq = tokeira_types::TransitionSeq(1);
+    let restored = Arc::new(InMemoryStore::default());
+    restored
+        .commit_transition(
+            key,
+            tokeira_kernel::Transition {
+                expected_seq: tokeira_types::TransitionSeq::ZERO,
+                next_state: rebuilt,
+                history_events: prefix.iter().cloned().collect(),
+                event_principals: [None, None].into_iter().collect(),
+                workflow_task_heartbeat_timed_out: false,
+                request_dedupe_ops: Default::default(),
+                activity_ops: Default::default(),
+                timer_ops: Default::default(),
+                dispatch_ops: Default::default(),
+                events_numbered_at_close: 0,
+                growth_limits: None,
+            },
+            tokeira_storage::WriteFence::Unfenced,
+        )
+        .await
+        .unwrap();
+    let grpc = build_grpc(restored.clone()).await;
+    check_inherited_stamp(&grpc, &restored, key).await;
 }
 
 fn child_command(attrs: StartChildWorkflowExecutionCommandAttributes) -> Command {
@@ -3875,6 +4456,7 @@ async fn check_child_override(form: &str, member: bool, cross_queue: bool, idle:
         } else {
             queue()
         },
+        inherit_build_id: !wrong_queue,
         versioning_override: choice,
         ..Default::default()
     });
@@ -3921,7 +4503,9 @@ async fn check_child_override(form: &str, member: bool, cross_queue: bool, idle:
             }
             _ => None,
         });
-        assert_eq!(initiations.next().unwrap().versioning_override, expected);
+        let initiated = initiations.next().unwrap();
+        assert_eq!(initiated.inherit_build_id, !wrong_queue);
+        assert_eq!(initiated.versioning_override, expected);
         assert!(initiations.next().is_none());
         let failed = !member && !matches!(form, "absent" | "auto");
         let outcomes: Vec<_> = events
@@ -4223,6 +4807,7 @@ async fn pending_activity_follows_an_options_update() {
     redirect_waiting_activity(false).await;
 }
 
+#[allow(deprecated)] // Describe also exposes the dotted version and two older message fields.
 async fn redirect_waiting_activity(on_completion: bool) {
     let (grpc, store) = deployment_queues().await;
     let initial = if on_completion { "b2" } else { "b1" };
@@ -4279,6 +4864,25 @@ async fn redirect_waiting_activity(on_completion: bool) {
         complete_on(&grpc, current.task_token, "b2", vec![], false).await;
     }
     let task = poll_current_activity(&grpc).await;
+    let described = grpc
+        .describe_workflow_execution(Request::new(
+            workflowservice::DescribeWorkflowExecutionRequest {
+                namespace: "default".into(),
+                execution: task.workflow_execution.clone(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let pending = &described.pending_activities[0];
+    assert_eq!(
+        pending.last_deployment_version,
+        Some(deployment_version("d", "b2"))
+    );
+    assert_eq!(pending.last_worker_deployment_version, "d.b2");
+    assert!(pending.last_deployment.is_none());
+    assert!(pending.last_worker_version_stamp.is_none());
+    assert!(pending.assigned_build_id.is_none());
     assert_eq!(
         task.workflow_execution.unwrap().run_id,
         after.run_id.0.to_string()

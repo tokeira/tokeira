@@ -770,6 +770,7 @@ where
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: crate::worker_stamp(),
                     activity_id,
                     resolution: ActivityResolution::Completed { result },
                     worker_identity,
@@ -980,6 +981,7 @@ where
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: crate::worker_stamp(),
                     activity_id,
                     resolution: ActivityResolution::Failed {
                         failure,
@@ -1044,6 +1046,7 @@ where
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: None,
                     activity_id,
                     resolution: ActivityResolution::Canceled { details },
                     worker_identity,
@@ -1653,6 +1656,8 @@ where
                         activity_id: activity_id.to_string(),
                         identity: identity.clone(),
                         principal: request.principal.clone(),
+                        deployment: None,
+                        worker_version: None,
                         mode: ActivityStartMode::CompletedById,
                         now: self.clock.now(),
                     },
@@ -2251,6 +2256,12 @@ where
                         activity_id: task.activity_id.clone(),
                         identity: worker_identity.clone(),
                         principal: None,
+                        // The offer identifies the poller that took this attempt.
+                        // A fresh registry lookup can already point elsewhere
+                        // (service/history/api/recordactivitytaskstarted/api.go:187-193,260-264
+                        // and common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
+                        deployment: poller_deployment_version(&task.queue),
+                        worker_version: crate::worker_stamp::poll_stamp(&task.queue),
                         mode: ActivityStartMode::Poll,
                         now,
                     },
@@ -2930,12 +2941,8 @@ where
     }
 }
 
-/// Build the dispatchable envelope for an activity's current unstarted
-/// attempt exactly as the retry commit publishes it: queue coordinates from
-/// the activity with workflow-level fallback, the workflow's routing
-/// revision, the live stamp, the field-wise merged Priority, and no runtime
-/// delivery order. Shared by the retry commit and durable reconciliation so
-/// envelope construction cannot diverge between them.
+/// Retry and reconciliation must publish the same current attempt, including
+/// its build directive, stamp and priority. Delivery order is local to the broker.
 pub(crate) fn activity_dispatch_task(
     run_key: RunKey,
     state: &WorkflowState,
@@ -2943,16 +2950,7 @@ pub(crate) fn activity_dispatch_task(
 ) -> DispatchableActivityTask {
     DispatchableActivityTask {
         run_key,
-        queue: QueueKey {
-            namespace_id: state.namespace_id,
-            task_queue: activity.task_queue.clone(),
-            task_kind: tokeira_types::TaskKind::Activity,
-            deployment: activity
-                .deployment
-                .clone()
-                .or_else(|| state.deployment.clone()),
-            build_id: activity.build_id.clone().or_else(|| state.build_id.clone()),
-        },
+        queue: state.activity_dispatch_queue(activity),
         activity_id: activity.activity_id.clone(),
         schedule_event_id: activity.schedule_event_id,
         attempt: activity.attempt,
@@ -3156,7 +3154,10 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
         let mut next_state = state.clone();
         next_state.transition_seq = state.transition_seq.next();
         let mut next_activity = current;
+        // The pause fences the offer. Its unpause resolves the build afresh
+        // (service/history/transfer_queue_active_task_executor.go:276 @ v1.32.0).
         next_activity.stamp += 1;
+        next_activity.worker_versioning.offered_build = None;
         next_activity.current_attempt_scheduled_at = None;
         next_activity.pause_info = Some(pause_info_for_rule(rule, now));
         next_state
@@ -3213,7 +3214,7 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::{BTreeMap, HashSet},
         sync::Arc,
@@ -3300,6 +3301,7 @@ mod tests {
     fn open_state(info: Option<WorkflowVersioningInfo>) -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -3324,6 +3326,8 @@ mod tests {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -3443,7 +3447,7 @@ mod tests {
         }
     }
 
-    async fn register_activity_version(
+    pub(in crate::runtime) async fn register_activity_version(
         registry: &DeploymentRegistry,
         namespace_id: NamespaceId,
         deployment_name: &str,
@@ -3463,7 +3467,7 @@ mod tests {
             .expect("register activity worker deployment version");
     }
 
-    async fn set_current_activity_version(
+    pub(in crate::runtime) async fn set_current_activity_version(
         registry: &DeploymentRegistry,
         namespace_id: NamespaceId,
         deployment_name: &str,
@@ -3492,6 +3496,7 @@ mod tests {
             event_id: activity.schedule_event_id,
             happened_at: activity.scheduled_at,
             kind: HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: activity.schedule_event_id - 1,
                 activity_id: activity.activity_id.clone(),
                 activity_type: activity.activity_type.clone(),
@@ -3533,6 +3538,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".to_string(),
             activity_type: "activity-type".to_string(),
@@ -3654,6 +3660,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".to_string(),
             activity_type: "activity-type".to_string(),
@@ -3743,6 +3750,35 @@ mod tests {
             .await
             .expect("publish scheduled activity");
         (state, queue, task)
+    }
+
+    #[tokio::test]
+    async fn a_legacy_activity_poll_records_an_independent_build() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (_, _, mut task) = seed_scheduled_activity(&runtime, &repo).await;
+        task.queue.build_id = Some(RuntimeBuildId("independent".into()));
+        runtime
+            .start_activity_task(
+                &task,
+                Uuid::new_v4(),
+                tokio::time::Instant::now(),
+                &WorkerIdentity("worker".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let LoadedRun::Existing(run) = repo.load_run(task.run_key).await.unwrap() else {
+            panic!("missing run");
+        };
+        let worker = &run.activities[&task.activity_id].worker_versioning;
+        assert_eq!(
+            worker.assignment,
+            Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
+                RuntimeBuildId("independent".into())
+            ))
+        );
+        assert!(worker.last_deployment.is_none());
     }
 
     #[tokio::test]
@@ -3998,6 +4034,12 @@ mod tests {
                 .as_ref()
         );
         assert_eq!(after.pending_workflow_task.is_some(), serves_workflow_queue);
+        let worker = &after.activities[&task.activity_id].worker_versioning;
+        assert_eq!(
+            worker.last_deployment,
+            (!serves_workflow_queue).then(|| version_ref("deployment", "current"))
+        );
+        assert!(worker.assignment.is_none());
         assert_eq!(
             after.activities[&task.activity_id]
                 .started_event_id
@@ -5482,6 +5524,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".into(),
             activity_type: "activity-type".into(),
@@ -6600,6 +6643,7 @@ mod tests {
                     &token,
                     home,
                     ActivityResolvedRequest {
+                        worker_version: None,
                         activity_id: token.activity_id.clone(),
                         resolution: match resolution {
                             "completed" => ActivityResolution::Completed {

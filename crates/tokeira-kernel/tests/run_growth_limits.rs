@@ -53,6 +53,7 @@ fn open_state() -> WorkflowState {
     let now = now();
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -77,6 +78,8 @@ fn open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -257,6 +260,8 @@ fn start_activity(state: WorkflowState, index: usize) -> Transition {
                 activity_id: format!("activity-{index}"),
                 identity: WorkerIdentity("worker".into()),
                 principal: None,
+                deployment: None,
+                worker_version: None,
                 mode: ActivityStartMode::Poll,
                 now: now(),
             },
@@ -269,6 +274,7 @@ fn complete_activity(state: WorkflowState, index: usize, result: Payloads) -> Tr
         .apply(
             LoadedRun::Existing(state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: format!("activity-{index}"),
                 resolution: ActivityResolution::Completed { result },
                 worker_identity: Some(WorkerIdentity("worker".into())),
@@ -285,6 +291,7 @@ fn start_workflow_task(state: WorkflowState) -> Transition {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),

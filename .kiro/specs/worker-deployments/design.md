@@ -74,19 +74,17 @@ but the kernel owns no cache, registry, connection, or background process.
 ### Owning relationships (this spec consumes sibling-persisted state)
 
 - **`api-conformance-start-fields`** persists `StartWorkflowExecution.versioning_override`
-  and threads `eager_worker_deployment_options`. This spec consumes the persisted
-  override and **applies** it to first-WFT and subsequent routing (Requirement 9.3,
-  9.7). It does not re-specify the start-field translation.
+  and ignores `eager_worker_deployment_options`. The override applies to
+  workflow task routing. An eager task starts without a worker deployment
+  (`service/history/api/create_workflow_util.go:90-118 @ v1.32.0`).
 - **`api-conformance-wft-completion`** persists `RespondWorkflowTaskCompleted.deployment_options`
   / `versioning_behavior` onto history. This spec consumes that and **updates** the
   run's effective `deployment_version`, `behavior`, and `worker_deployment_name` after
   the task completes (Requirement 9.2). It does not re-specify WFT-completion
   persistence.
 - **`api-conformance-workflow-describe`** owns the `DescribeWorkflowExecution`
-  single-snapshot translation and explicitly leaves `versioning_info`,
-  `worker_deployment_name`, and the deprecated build-id/version-stamp fields default.
-  This spec fills those from the per-run versioning state, using the same run snapshot
-  (Requirement 10).
+  translation. The versioning information, deployment name, build IDs and
+  stamp come from the same run snapshot (Requirement 10).
 
 ### Non-goals
 
@@ -960,8 +958,9 @@ As defined in Components (`WorkflowVersioningInfo`). Maps to
 `revision_number` (8), `continue_as_new_initial_versioning_behavior` (9). The
 deprecated `deployment` (2), `version` (5), and `deployment_transition` (4) are not
 stored; describe leaves them default. `worker_deployment_name` projects from the
-run's `worker_deployment_name` (the deployment that completed the most recent WFT,
-`WorkflowExecutionInfo.worker_deployment_name`, field 23).
+run's `worker_deployment_name` (field 23). The last completion supplies its
+nonempty options name or falls back to the legacy series name
+(`service/history/workflow/workflow_task_state_machine.go:812-839 @ v1.32.0`).
 
 The two internal target-lineage fields are not members of public
 `WorkflowExecutionVersioningInfo`; they map instead to history behavior:
@@ -1007,11 +1006,11 @@ from that committed event rather than from a Temporal history-service request ob
 | `versioning_info.revision_number` | `.revision_number` |
 | `versioning_info.continue_as_new_initial_versioning_behavior` | `.continue_as_new_initial_versioning_behavior` |
 | `worker_deployment_name` (23) | `WorkflowState.worker_deployment_name` |
-| `assigned_build_id` (19), `inherited_build_id` (20), `most_recent_worker_version_stamp` (16) | left default — superseded in v1.31.0 |
+| `assigned_build_id` (19), `inherited_build_id` (20), `most_recent_worker_version_stamp` (16) | Run assignment, inherited build and last completed task stamp, each when available |
 
-Absent versioning state ⇒ `versioning_info` and `worker_deployment_name` left default
-(no fabricated placeholders, Requirement 10.4). Derived from the same `WorkflowState`
-snapshot the rest of describe uses (10.5).
+An unversioned worker can report a name without setting `versioning_info`.
+Each value comes from the same run snapshot
+(`service/history/api/describeworkflow/api.go:136-141 @ v1.32.0`).
 
 ## Correctness Properties
 
@@ -1214,10 +1213,9 @@ capabilities.
 `WorkflowExecutionInfo.versioning_info` (behavior, deployment_version,
 versioning_override, version_transition, revision_number,
 continue_as_new_initial_versioning_behavior) and `worker_deployment_name` exactly from
-that state, leaves the deprecated `assigned_build_id` / `inherited_build_id` /
-`most_recent_worker_version_stamp` default, and — when there is no versioning state —
-leaves `versioning_info` and `worker_deployment_name` default without fabricating
-placeholder values.
+that state. A deployment alone supplies no `assigned_build_id`,
+`inherited_build_id` or `most_recent_worker_version_stamp`. The name is
+independent of the presence of `versioning_info`.
 
 **Validates: Requirements 10.1, 10.2, 10.3, 10.4**
 
@@ -1402,7 +1400,7 @@ is not used for any of these user-facing conditions.
   2.14); namespace-not-found (1.11, 12.2); max-version eviction/exhaustion and
   task-queue-family exhaustion with exact messages (2.5, 2.17, 2.18); overlapping
   upsert/remove and update/remove → `INVALID_ARGUMENT` (6.3, 5.3);
-  `eager_worker_deployment_options` applied iff `request_eager_execution` (9.7); and
+  `eager_worker_deployment_options` ignored on ordinary and eager starts (9.7), and
   that all 13 v2 RPCs accept valid input without `UNIMPLEMENTED` (12.5). Tier 8.41
   examples cover notification-disabled lineage preservation, pinned-override
   suppression, target-to-unversioned, same/cross-task-queue pinned CaN, override

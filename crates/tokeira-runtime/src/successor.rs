@@ -5,11 +5,11 @@
 use anyhow::{Context as _, Result, anyhow, ensure};
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    HistoryEvent, HistoryEventKind, Link, StartRequest, Transition, WorkflowState,
-    WorkflowVersioningInfo, continue_as_new_successor_backoff,
+    HistoryEvent, HistoryEventKind, Link, StartRequest, Transition, VersioningBehavior,
+    WorkerVersionStamp, WorkflowState, WorkflowVersioningInfo, continue_as_new_successor_backoff,
 };
 use tokeira_storage::RunRepository;
-use tokeira_types::{Headers, Memo, Payloads, RunKey, SearchAttributes};
+use tokeira_types::{BuildId, Headers, Memo, Payloads, RunKey, SearchAttributes};
 
 use crate::runtime::workflow_task::{
     build_cron_successor_start, build_retry_successor_start, workflow_run_timeout_failure,
@@ -17,7 +17,7 @@ use crate::runtime::workflow_task::{
 
 /// History-owned inputs, never substituted with later mutable state.
 /// `SetupNewWorkflowForRetryOrCron` copies these from the started event
-/// (`service/history/workflow/retry.go:278-345 @ v1.31.0`).
+/// (`service/history/workflow/retry.go:274-301 @ v1.32.0`).
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct SuccessorStartedEvent {
@@ -29,6 +29,52 @@ pub(crate) struct SuccessorStartedEvent {
     pub cron_schedule: Option<String>,
     pub last_completion_result: Option<Payloads>,
     pub versioning_info: Option<WorkflowVersioningInfo>,
+    /// The original assignment survives later changes to the routing target.
+    pub inherited_build_id: Option<BuildId>,
+}
+
+/// A command observes the current assignment. Retry and cron instead
+/// copy the original ID, even if that assignment has since changed
+/// (service/history/workflow/mutable_state_impl.go:2763-2790,
+/// service/history/transfer_queue_active_task_executor.go:965-979 and
+/// service/history/workflow/retry.go:274-301 @ v1.32.0).
+#[derive(Debug, Default)]
+pub(crate) struct LegacyInheritance {
+    /// A bare assignment takes priority over the most recent stamp.
+    pub build: Option<BuildId>,
+    /// Inherited observation, which by itself leaves the run unassigned.
+    pub stamp: Option<WorkerVersionStamp>,
+}
+
+impl LegacyInheritance {
+    /// The caller excludes explicit child overrides before selection.
+    pub(crate) fn command(state: &WorkflowState, requested: bool) -> Self {
+        if !requested || state.effective_behavior() != VersioningBehavior::Unspecified {
+            return Self::default();
+        }
+        Self {
+            build: state.assigned_build_id().cloned(),
+            stamp: Self::source_stamp(state),
+        }
+    }
+
+    /// Retry also uses this rule without checking a command flag.
+    pub(crate) fn source_stamp(state: &WorkflowState) -> Option<WorkerVersionStamp> {
+        if state.assigned_build_id().is_some()
+            || state.effective_behavior() != VersioningBehavior::Unspecified
+        {
+            return None;
+        }
+        // StampIfUsingVersioning checks only the opt-in bit
+        // (common/worker_versioning/worker_versioning.go:174-179 @ v1.32.0).
+        state
+            .versioning_info
+            .as_ref()?
+            .most_recent_worker_version_stamp
+            .as_ref()
+            .filter(|s| s.use_versioning)
+            .cloned()
+    }
 }
 
 /// Both internal encodings implement the same public started-event contract.
@@ -64,6 +110,7 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             cron_schedule: cron_schedule.clone(),
             last_completion_result: last_completion_result.clone(),
             versioning_info: versioning_info.clone(),
+            inherited_build_id: event.kind.inherited_build_id().cloned(),
         }),
         _ => Err(anyhow!(
             "required successor history is not a workflow started event"
@@ -279,6 +326,7 @@ fn build_continue_as_new_start(
             initiator,
             last_completion_result,
             successor_versioning_info,
+            inherit_build_id,
             ..
         } => Some((
             *new_run_id,
@@ -297,6 +345,7 @@ fn build_continue_as_new_start(
             *initiator,
             last_completion_result.clone(),
             successor_versioning_info.clone(),
+            *inherit_build_id,
         )),
         _ => None,
     });
@@ -316,7 +365,8 @@ fn build_continue_as_new_start(
         header,
         initiator,
         successor_last_completion_result,
-        successor_versioning_info,
+        mut successor_versioning_info,
+        inherit_build_id,
     )) = successor_event
     {
         // Carry the chain's origin forward: the
@@ -347,6 +397,14 @@ fn build_continue_as_new_start(
         } else {
             (None, None)
         };
+        // Read the committed completion, including its new worker stamp.
+        // Preparing this from the pre-completion image loses the first opt-in.
+        let legacy = LegacyInheritance::command(new_state, inherit_build_id);
+        if legacy.stamp.is_some() {
+            successor_versioning_info
+                .get_or_insert_default()
+                .most_recent_worker_version_stamp = legacy.stamp;
+        }
         let start_request = StartRequest {
             run_key: successor_run_key,
             advice_policy: crate::runtime::continue_as_new_advice_policy(),
@@ -361,7 +419,12 @@ fn build_continue_as_new_start(
                 task_queue
             },
             deployment: new_state.deployment.clone(),
-            build_id: new_state.build_id.clone(),
+            build_id: legacy.build.or_else(|| {
+                new_state
+                    .build_id
+                    .clone()
+                    .filter(|_| new_state.deployment.is_some())
+            }),
             // Runtime already resolved whether an
             // override is compatible with the
             // successor queue and committed it in

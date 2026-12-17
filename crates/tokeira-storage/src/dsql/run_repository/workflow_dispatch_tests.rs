@@ -599,6 +599,8 @@ async fn reset_uses_execution_home(fixture: &Fixture) -> Result<()> {
             attempt: 1,
         },
         HistoryEventKind::WorkflowTaskStarted {
+            worker_version: None,
+            build_id_redirect_counter: 0,
             logical_seq: LogicalTaskSeq(2),
             scheduled_event_id: 6,
             attempt: 1,

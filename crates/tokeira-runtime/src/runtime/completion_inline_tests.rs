@@ -212,6 +212,220 @@ async fn update_only_inline_is_virtual_and_rejection_discards_it() {
     stop(&runtime).await;
 }
 
+// A completion on a run without an assignment records whatever stamp the
+// worker reports, so the run's next task goes to that stamp's build. Once a
+// task has completed, Temporal refuses a start there without redirect info,
+// and matching drops the task. The run keeps no assignment and no new
+// history (service/history/api/respondworkflowtaskcompleted/api.go:231-243,
+// common/worker_versioning/worker_versioning.go:286-288,
+// service/history/workflow/mutable_state_impl.go:3658-3669 and
+// service/matching/matching_engine.go:809-819 @ v1.32.0).
+#[tokio::test]
+async fn legacy_build_start_after_a_completion_is_refused_without_assigning() {
+    let (store, runtime, first, mut queue) = fixture().await;
+    let build = BuildId("b".into());
+    let mut reply = completion(&first, false);
+    reply.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
+    });
+    runtime.complete_workflow_task(reply).await.unwrap();
+    admit(&runtime, &first, "new").await;
+    let history = store.history_snapshot().await;
+    let LoadedRun::Existing(before) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert!(before.assigned_build_id().is_none());
+    let pending = before.pending_workflow_task.clone().unwrap();
+    assert_eq!(pending.task_type, WorkflowTaskType::Speculative);
+
+    let error = runtime
+        .submit_for_owned_shard(
+            first.run_key,
+            Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
+                logical_seq: pending.logical_seq,
+                worker_identity: WorkerIdentity("worker".into()),
+                request_id: "start-on-b".into(),
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                deployment_transition: None,
+                deployment_transition_revision_number: None,
+                polled_task_queue: queue.task_queue.clone(),
+                now: first.started_time,
+                target_version_changed_enabled: false,
+                target_revision_number: 0,
+                target_deployment_version: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::ObsoleteDispatchBuildId
+        ))
+    ));
+
+    // The poll takes the offer from b, drops it when the start is refused and
+    // answers empty, as matching does.
+    let offer = (first.run_key, pending.logical_seq);
+    assert!(runtime.broker.knows_offer(offer).await);
+    queue.build_id = Some(build);
+    let polled = runtime
+        .poll_workflow_task(
+            queue,
+            WorkerIdentity("worker".into()),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(polled.is_none());
+    assert!(!runtime.broker.knows_offer(offer).await);
+    let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert!(after.assigned_build_id().is_none());
+    assert_eq!(after.pending_workflow_task, before.pending_workflow_task);
+    assert_eq!(after.transition_seq, before.transition_seq);
+    assert_eq!(store.history_snapshot().await, history);
+    stop(&runtime).await;
+}
+
+// A refused start commits nothing, so the task's dispatch row stays and every
+// discovery pass reads it again. The refused poll's record keeps discovery
+// from offering the task to the same queue, as matching drops it once
+// (service/matching/matching_engine.go:809-819 @ v1.32.0).
+#[tokio::test]
+async fn discovery_does_not_readmit_a_task_whose_start_was_refused() {
+    let (store, runtime, first, mut queue) = fixture().await;
+    let build = BuildId("b".into());
+    let mut reply = completion(&first, false);
+    reply.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
+    });
+    runtime.complete_workflow_task(reply).await.unwrap();
+    let now = runtime.clock.now();
+    runtime
+        .signal_workflow(
+            ExecutionRef {
+                namespace_id: first.origin.namespace_id,
+                workflow_id: first.workflow_id.clone(),
+                run_id: Some(first.run_id),
+            },
+            SignalRequest {
+                signal_name: "signal".into(),
+                input: Payloads::default(),
+                header: None,
+                links: Vec::new(),
+                request: RequestContext {
+                    request_id: RequestId("signal".into()),
+                    ..RequestContext::unattributed(now)
+                },
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    let LoadedRun::Existing(state) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert!(state.assigned_build_id().is_none());
+    let pending = state.pending_workflow_task.clone().unwrap();
+    assert_eq!(pending.task_type, WorkflowTaskType::Normal);
+    let offer = (first.run_key, pending.logical_seq);
+    queue.build_id = Some(build);
+    let polled = runtime
+        .poll_workflow_task(
+            queue.clone(),
+            WorkerIdentity("worker".into()),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(polled.is_none());
+    assert!(!runtime.broker.knows_offer(offer).await);
+
+    let registry = crate::discovery::DiscoveryRegistry::default();
+    let home =
+        crate::discovery::QueueHomeProvider::local_home(runtime.discovery.1.as_ref(), &queue)
+            .unwrap();
+    let _demand = registry.register_poll(queue.clone(), home, tokio::time::Instant::now());
+    let mut pass = crate::discovery::DiscoveryPass::new(
+        crate::discovery::WorkflowSource {
+            repo: runtime.repo.clone(),
+            registry: runtime.worker_deployment_registry.clone(),
+        },
+        registry,
+        runtime.broker.clone(),
+        crate::activity_discovery::ActivityDiscovery {
+            source: Arc::new(crate::activity_discovery::ActivitySource {
+                repo: runtime.repo.clone(),
+                registry: runtime.worker_deployment_registry.clone(),
+                owner: runtime.shard_owner.clone(),
+            }),
+            registry: crate::activity_discovery::ActivityDiscoveryRegistry::default(),
+            broker: runtime.activity_broker.clone(),
+            clock: runtime.clock.clone(),
+        },
+        tokio_util::sync::CancellationToken::new(),
+        None,
+    );
+    pass.run_once().await;
+    pass.join().await;
+    assert!(!runtime.broker.knows_offer(offer).await);
+    let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert_eq!(after.pending_workflow_task, state.pending_workflow_task);
+    assert_eq!(after.transition_seq, state.transition_seq);
+    stop(&runtime).await;
+}
+
+// A caller without a deadline gets no fresh wait past its first one, however
+// long the per-wait budget, so refused tasks cannot hold a poll open
+// (common/util.go:663-677 and service/matching/matching_engine.go:691-696 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_refused_start_does_not_extend_a_poll_without_a_caller_deadline() {
+    let (store, runtime, first, mut queue) = fixture().await;
+    let build = BuildId("b".into());
+    let mut reply = completion(&first, false);
+    reply.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
+    });
+    runtime.complete_workflow_task(reply).await.unwrap();
+    admit(&runtime, &first, "new").await;
+    let LoadedRun::Existing(state) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    let offer = (
+        first.run_key,
+        state.pending_workflow_task.unwrap().logical_seq,
+    );
+    assert!(runtime.broker.knows_offer(offer).await);
+    queue.build_id = Some(build);
+    let wait = std::time::Duration::from_secs(1);
+    let polled_at = tokio::time::Instant::now();
+    let polled = runtime
+        .poll_workflow_activation_within(
+            queue,
+            None,
+            false,
+            WorkerIdentity("worker".into()),
+            wait,
+            None,
+            &|| std::time::Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    assert!(polled.is_none());
+    assert!(!runtime.broker.knows_offer(offer).await);
+    assert_eq!(tokio::time::Instant::now(), polled_at + wait);
+    stop(&runtime).await;
+}
+
 #[tokio::test]
 async fn speculative_version_refusal_only_clears_sticky_affinity() {
     for page in [false, true] {

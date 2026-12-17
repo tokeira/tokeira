@@ -260,8 +260,10 @@ fn activity_control_target(target: ActivityTarget) -> tokeira_kernel::ActivityCo
     }
 }
 
-/// A worker's identity on a task response, checked where v1.31.0 checks it:
-/// once the task token is admitted (errors.go:40 @ v1.31.0).
+/// Reject oversized identities on worker polls and task responses. Each
+/// caller orders this check relative to queue, token and failure validation
+/// (service/frontend/workflow_handler.go:1079-1096,1281-1283,1350-1355,1656-1658,
+/// 1851-1857,2072-2074,6293-6304 @ v1.32.0).
 fn check_worker_identity(identity: &str) -> EdgeResult<()> {
     crate::grpc::translate::validate_identity_length(identity)
         .map_err(|error| EdgeError::BadRequest(error.to_string()))
@@ -3042,23 +3044,14 @@ impl WorkflowService {
                     req.caller_deadline,
                     tokio::time::Instant::now(),
                 )?;
-                // The Nexus poll checks its task queue straight after its deadline
-                // (`service/frontend/workflow_handler.go:5949 @ v1.31.0`).
-                validate_poll_task_queue(req.task_queue_present, &req.task_queue)?;
-                validate_versioned_sticky_normal_name_after_auth(
-                    req.is_sticky,
+                // Nexus admits heartbeat observations after identity validation
+                // even if versioning later fails (service/frontend/workflow_handler.go:6287-6335 @ v1.32.0).
+                validate_poll_task_queue(
+                    req.task_queue_present,
+                    &req.task_queue,
                     req.normal_task_queue.as_deref(),
-                    req.versioning_metadata_present,
                 )?;
-                validate_complete_modern_poll_version(
-                    req.scoped_versioned,
-                    req.deployment
-                        .as_ref()
-                        .map(|version| version.deployment_name.as_str()),
-                    req.deployment
-                        .as_ref()
-                        .map(|version| version.build_id.as_str()),
-                )?;
+                check_worker_identity(&req.worker_identity)?;
                 let heartbeat_count = req.worker_heartbeats.len();
                 let heartbeats = req
                     .worker_heartbeats
@@ -3086,17 +3079,6 @@ impl WorkflowService {
                         .await?;
                     }
                 }
-                self.record_scoped_worker_poll_session(
-                    &context,
-                    Action::PollNexusTaskQueue,
-                    &req.namespace,
-                    &req.worker_instance_key,
-                    &req.worker_identity,
-                    &req.task_queue,
-                    req.normal_task_queue.as_deref(),
-                    req.is_sticky,
-                    None,
-                )?;
                 match self.heartbeat_store.insert_batch(heartbeats.clone()) {
                     Ok(()) => {
                         for heartbeat in heartbeats {
@@ -3141,6 +3123,25 @@ impl WorkflowService {
                     heartbeat_count,
                     "recorded Nexus-piggybacked worker heartbeats"
                 );
+                validate_poll_versioning(
+                    req.versioning,
+                    req.is_sticky,
+                    req.normal_task_queue.as_deref(),
+                    req.scoped_versioned,
+                    req.deployment.as_ref().map(|v| v.deployment_name.as_str()),
+                    req.deployment.as_ref().map(|v| v.build_id.as_str()),
+                )?;
+                self.record_scoped_worker_poll_session(
+                    &context,
+                    Action::PollNexusTaskQueue,
+                    &req.namespace,
+                    &req.worker_instance_key,
+                    &req.worker_identity,
+                    &req.task_queue,
+                    req.normal_task_queue.as_deref(),
+                    req.is_sticky,
+                    None,
+                )?;
                 crate::metrics::record_nexus_task_request(
                     &req.namespace,
                     "PollNexusTaskQueue",
@@ -5770,19 +5771,22 @@ impl WorkflowService {
                     req.caller_deadline,
                     tokio::time::Instant::now(),
                 )?;
-                validate_versioned_sticky_normal_name_after_auth(
+                // Workflow polls check the worker before the queue
+                // (service/frontend/workflow_handler.go:1071-1097 @ v1.32.0).
+                check_worker_identity(&req.worker_identity)?;
+                validate_poll_versioning(
+                    req.versioning,
                     req.is_sticky,
                     req.normal_task_queue.as_deref(),
-                    req.versioning_metadata_present,
-                )?;
-                validate_complete_modern_poll_version(
                     req.scoped_versioned,
                     req.deployment.as_ref().map(|value| value.0.as_str()),
                     req.build_id.as_ref().map(|value| value.0.as_str()),
                 )?;
-                // The workflow poll checks its task queue after its versioning options
-                // (`service/frontend/workflow_handler.go:1041 @ v1.31.0`).
-                validate_poll_task_queue(req.task_queue_present, &req.task_queue)?;
+                validate_poll_task_queue(
+                    req.task_queue_present,
+                    &req.task_queue,
+                    req.normal_task_queue.as_deref(),
+                )?;
                 self.record_scoped_worker_poll_session(
                     &ctx,
                     Action::PollWorkflowTaskQueue,
@@ -8290,15 +8294,18 @@ impl WorkflowService {
             req.caller_deadline,
             tokio::time::Instant::now(),
         )?;
-        // The activity poll checks its task queue straight after its deadline
-        // (`service/frontend/workflow_handler.go:1296 @ v1.31.0`).
-        validate_poll_task_queue(req.task_queue_present, &req.task_queue)?;
-        validate_versioned_sticky_normal_name_after_auth(
+        // Activity polls check the queue first, before either delivery path
+        // can claim work (service/frontend/workflow_handler.go:1341-1369 @ v1.32.0).
+        validate_poll_task_queue(
+            req.task_queue_present,
+            &req.task_queue,
+            req.normal_task_queue.as_deref(),
+        )?;
+        check_worker_identity(&req.worker_identity)?;
+        validate_poll_versioning(
+            req.versioning,
             req.is_sticky,
             req.normal_task_queue.as_deref(),
-            req.versioning_metadata_present,
-        )?;
-        validate_complete_modern_poll_version(
             req.scoped_versioned,
             req.deployment.as_ref().map(|value| value.0.as_str()),
             req.build_id.as_ref().map(|value| value.0.as_str()),
@@ -10870,64 +10877,49 @@ fn worker_task_provenance_error_kind(error: &WorkerTaskProvenanceError) -> &'sta
     }
 }
 
-/// Refuse a task poll without a task queue or with an empty name, with v1.31.0's
-/// `INVALID_ARGUMENT` messages (`tqid.NormalizeAndValidate`,
-/// `common/tqid/task_queue_validator.go @ v1.31.0`).
-///
-/// Each poll handler makes this check where v1.31.0's does: after the deadline check, so
-/// a poll whose deadline is missing or too short hears about that first. A name of
-/// spaces passes, as it does in v1.31.0. v1.31.0 goes on to refuse a name longer than
-/// `limit.maxIDLength` or one starting with `/_sys/`; Tokeira makes neither check yet.
-fn validate_poll_task_queue(task_queue_present: bool, task_queue: &str) -> EdgeResult<()> {
+// Only the poll queue must be a root. Sticky normal names share the
+// length limit but may name a partition (common/tqid/task_queue_validator.go:87-120,136-148 @ v1.32.0).
+fn validate_poll_task_queue(
+    task_queue_present: bool,
+    task_queue: &str,
+    normal_name: Option<&str>,
+) -> EdgeResult<()> {
     if !task_queue_present {
         return Err(EdgeError::BadRequest("taskQueue is not set".to_owned()));
     }
     if task_queue.is_empty() {
         return Err(EdgeError::BadRequest("missing task queue name".to_owned()));
     }
+    let limit = crate::grpc::translate::MAX_ID_LENGTH_LIMIT;
+    crate::nexus_endpoint::validate_task_queue(task_queue, limit).map_err(EdgeError::BadRequest)?;
+    if normal_name.is_some_and(|name| name.len() > limit) {
+        return Err(EdgeError::BadRequest(
+            "taskQueue length exceeds limit".to_owned(),
+        ));
+    }
     Ok(())
 }
 
-/// Shared by all three polls and ordinary or paginated completions
-/// (service/frontend/errors.go:57 and service/frontend/workflow_handler.go:6621-6635 @ v1.32.0).
-pub(crate) const INCOMPLETE_DEPLOYMENT_OPTIONS: &str =
-    "Deployment name and build id must be set together.";
-
-/// Called after authentication so a scoped worker cannot discover queue
-/// details from a malformed request.
-pub(crate) fn validate_complete_modern_poll_version(
+/// Validate only after authorizing the target. A scoped caller must not
+/// learn queue details from malformed options. Legacy routes can carry a
+/// deployment too, but only explicit VERSIONED options require the pair.
+pub(crate) fn validate_poll_versioning(
+    metadata: crate::translate::WorkerVersioningMetadata,
+    is_sticky: bool,
+    normal_name: Option<&str>,
     scoped_versioned: bool,
     deployment_name: Option<&str>,
     build_id: Option<&str>,
 ) -> EdgeResult<()> {
-    if scoped_versioned
-        && (deployment_name.is_none_or(str::is_empty) || build_id.is_none_or(str::is_empty))
-    {
-        return Err(EdgeError::BadRequest(
-            INCOMPLETE_DEPLOYMENT_OPTIONS.to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_versioned_sticky_normal_name_after_auth(
-    is_sticky: bool,
-    normal_task_queue: Option<&str>,
-    versioning_metadata_present: bool,
-) -> EdgeResult<()> {
-    if is_sticky && versioning_metadata_present && normal_task_queue.is_none_or(str::is_empty) {
-        // v1.31.0 rejects before poll admission because a versioned sticky
-        // queue cannot be redirected through its normal family
-        // (`WorkflowHandler.validateVersioningInfo`,
-        // workflow_handler.go:6356-6375 @ v1.31.0). Tokeira stages this after
-        // auth so a scoped credential cannot use validation as a resource
-        // oracle; ordinary callers retain the same external error.
-        return Err(EdgeError::BadRequest(
-            "NormalName must be set on sticky queue when UseVersioning is true or DeploymentOptions are set."
-                .to_owned(),
-        ));
-    }
-    Ok(())
+    crate::grpc::translate::validate_versioning_info(
+        metadata,
+        is_sticky && normal_name.is_none_or(str::is_empty),
+        scoped_versioned.then_some((
+            deployment_name.unwrap_or_default(),
+            build_id.unwrap_or_default(),
+        )),
+    )
+    .map_err(|error| EdgeError::BadRequest(error.to_string()))
 }
 
 /// Render v1.31.0's `WorkflowExecutionAlreadyStarted` message for a start
@@ -11088,6 +11080,8 @@ async fn append_transient_suffix(
             event_id: started_event_id,
             happened_at: started_at,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
+                worker_version: pending.transient_worker_version(),
+                build_id_redirect_counter: 0,
                 logical_seq: pending.logical_seq,
                 scheduled_event_id: pending.scheduled_event_id,
                 attempt: pending.attempt,
@@ -12199,6 +12193,7 @@ mod tests {
             control: String::new(),
         };
         let child = WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
             versioning_override: None,
             child_workflow_id: WorkflowId("child".into()),
             namespace_id: target_namespace_id,
@@ -13149,6 +13144,7 @@ mod tests {
         let mut request = scoped_workflow_completion(
             token,
             vec![WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
                 versioning_override: None,
                 child_workflow_id: WorkflowId("child".into()),
                 namespace_id,
@@ -14826,7 +14822,7 @@ mod tests {
                     worker_instance_key: "worker-instance-a".to_owned(),
                     worker_control_task_queue: "worker-control-a".to_owned(),
                     scoped_versioned: false,
-                    versioning_metadata_present: false,
+                    versioning: Default::default(),
                     deployment: None,
                     build_id: None,
                     sticky_run: None,
@@ -14871,7 +14867,10 @@ mod tests {
                     worker_instance_key: "worker-instance-a".to_owned(),
                     worker_control_task_queue: "worker-control-a".to_owned(),
                     scoped_versioned: true,
-                    versioning_metadata_present: true,
+                    versioning: crate::translate::WorkerVersioningMetadata {
+                        options_present: true,
+                        ..Default::default()
+                    },
                     deployment: workflow_queue.deployment.clone(),
                     build_id: workflow_queue.build_id.clone(),
                     sticky_run: None,
@@ -14890,6 +14889,7 @@ mod tests {
         };
 
         let cross_namespace = WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
             versioning_override: None,
             child_workflow_id: WorkflowId("cross-namespace-child".to_owned()),
             namespace_id: ResolvedNamespace::active("other").namespace_id,
@@ -15239,7 +15239,6 @@ mod tests {
             completion_callback_limit: usize::MAX,
             user_metadata: None,
             links: Vec::new(),
-            eager_worker_deployment_options: None,
             workflow_execution_timeout: None,
             workflow_run_timeout: None,
             workflow_task_timeout: Some(Duration::seconds(10)),
@@ -15824,7 +15823,7 @@ mod tests {
                         worker_instance_key: "worker-instance-a".to_owned(),
                         worker_control_task_queue: "worker-control-a".to_owned(),
                         scoped_versioned: false,
-                        versioning_metadata_present: false,
+                        versioning: Default::default(),
                         deployment: None,
                         build_id: None,
                         sticky_run: None,
@@ -16536,6 +16535,7 @@ mod tests {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::ContinueAsNew {
+                    inherit_build_id: false,
                     new_run_id: successor,
                     workflow_type: WorkflowType("workflow-type".into()),
                     task_queue: TaskQueueName("queue-a".into()),

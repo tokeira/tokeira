@@ -429,7 +429,7 @@ impl WorkflowServiceGrpc {
         &self,
         reply: WorkerReply<ActivityReplyToken<'_>>,
         headers: &http::HeaderMap,
-        req: workflowservice::RespondActivityTaskFailedRequest,
+        mut req: workflowservice::RespondActivityTaskFailedRequest,
         non_application_failure: bool,
     ) -> Result<(), Status> {
         if let Some((bridge, token, namespace_id)) = reply.standalone()? {
@@ -466,13 +466,19 @@ impl WorkflowServiceGrpc {
             self.inner.finish_standalone_reply(reply).await;
             return Ok(());
         }
+        // Deferred starts use the terminal request's stamp, including an
+        // explicitly empty message (service/history/workflow/mutable_state_impl.go:4312-4338,4495,4544 @ v1.32.0).
+        #[allow(deprecated)]
+        let stamp = req.worker_version.take().map(translate::worker_stamp);
         let mut edge_req =
             translate::respond_activity_failed_to_edge(req).map_err(proto_conversion_status)?;
         edge_req.non_application_failure = non_application_failure;
-        let _edge_resp = self
-            .inner
-            .respond_activity_task_failed_admitted(headers, reply, edge_req)
-            .await?;
+        let _edge_resp = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner
+                .respond_activity_task_failed_admitted(headers, reply, edge_req),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1306,14 +1312,24 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::PollWorkflowTaskQueueResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let caller_deadline = parse_grpc_deadline(request.metadata());
-        let mut edge_req = translate::poll_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
+        let req = request.into_inner();
+        // An opted-out poll can still report a build for start history.
+        #[allow(deprecated)]
+        let stamp = translate::unversioned_poll_stamp(
+            req.worker_version_capabilities.as_ref(),
+            req.deployment_options.as_ref().is_some_and(|opts| {
+                opts.worker_versioning_mode
+                    == tokeira_proto::enums::WorkerVersioningMode::Versioned as i32
+            }),
+        );
+        let mut edge_req = translate::poll_request_to_edge(req).map_err(proto_conversion_status)?;
         edge_req.caller_deadline = caller_deadline;
         debug!(task_queue = %edge_req.task_queue, "poll_workflow_task_queue");
-        let edge_resp = self
-            .inner
-            .poll_workflow_task_queue(&headers, edge_req)
-            .await?;
+        let edge_resp = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner.poll_workflow_task_queue(&headers, edge_req),
+        )
+        .await?;
 
         let has_task = edge_resp.is_some();
         let num_queries = edge_resp.as_ref().map(|r| r.queries.len()).unwrap_or(0);
@@ -1343,7 +1359,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 Action::RespondWorkflowTaskCompleted,
             )
             .await?;
-        translate::validate_identity_length(&req.identity).map_err(proto_conversion_status)?;
+        let versioned_options =
+            translate::completion_deployment_options(req).map_err(proto_conversion_status)?;
         // Owner-local queries and updates must see the original wire request.
         if let Some(mut client) = self.workflow_reply_client(&headers, &reply).await? {
             request.get_mut().task_token = reply.into_task_token();
@@ -1365,9 +1382,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .nexus_command_refusal(&reply, &request.commands)
                 .await?
         };
-        let edge_req =
-            translate::translate_completion(request, self.inner.identities().as_ref(), refusal)
-                .map_err(proto_conversion_status)?;
+        let edge_req = translate::translate_completion(
+            request,
+            self.inner.identities().as_ref(),
+            refusal,
+            versioned_options,
+        )
+        .map_err(proto_conversion_status)?;
         debug!(
             num_commands = edge_req.commands.len(),
             num_query_results = edge_req.query_results.len(),
@@ -1478,9 +1499,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             ));
         };
         let task_queue = edge_req.task_queue.clone();
-        let edge_resp = self
-            .inner
-            .poll_activity_task_queue_admitted(
+        // Activity and workflow starts take the same capability stamp.
+        #[allow(deprecated)]
+        let stamp = translate::unversioned_poll_stamp(
+            req.worker_version_capabilities.as_ref(),
+            edge_req.scoped_versioned,
+        );
+        let edge_resp = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner.poll_activity_task_queue_admitted(
                 &headers,
                 edge_req,
                 context.clone(),
@@ -1488,8 +1515,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     .as_deref()
                     .filter(|bridge| bridge.is_enabled()),
                 poll_deadline,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let edge_resp = match edge_resp {
             crate::workflow_service::ActivityPollResult::Workflow(response) => response,
             crate::workflow_service::ActivityPollResult::Standalone(task) => {
@@ -1609,13 +1637,19 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 translate::respond_activity_completed_to_proto(),
             ));
         }
+        // Deferred starts use the terminal request's stamp, including an
+        // explicitly empty message (service/history/workflow/mutable_state_impl.go:4312-4338,4495,4544 @ v1.32.0).
+        #[allow(deprecated)]
+        let stamp = req.worker_version.take().map(translate::worker_stamp);
         let edge_req =
             translate::respond_activity_completed_to_edge(req).map_err(proto_conversion_status)?;
         debug!("respond_activity_task_completed");
-        let _edge_resp = self
-            .inner
-            .respond_activity_task_completed_admitted(&headers, reply, edge_req)
-            .await?;
+        let _edge_resp = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner
+                .respond_activity_task_completed_admitted(&headers, reply, edge_req),
+        )
+        .await?;
         debug!("respond_activity_task_completed success");
         Ok(Response::new(
             translate::respond_activity_completed_to_proto(),
@@ -2056,15 +2090,21 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .as_ref()
             .map(tokeira_proto::conversions::common::failure_to_payload);
         debug!(cause = req.cause, "respond_workflow_task_failed");
-        self.inner
-            .respond_workflow_task_failed_admitted(
+        // A speculative failure can materialize a start from this report
+        // (service/history/api/respondworkflowtaskfailed/api.go:103-118 @ v1.32.0).
+        #[allow(deprecated)]
+        let stamp = req.worker_version.map(translate::worker_stamp);
+        tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.inner.respond_workflow_task_failed_admitted(
                 &headers,
                 reply,
                 failure_cause,
                 failure_details,
                 req.identity,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         Ok(Response::new(
             workflowservice::RespondWorkflowTaskFailedResponse {},
         ))
@@ -8033,7 +8073,7 @@ mod tests {
             worker_instance_key: String::new(),
             worker_control_task_queue: String::new(),
             scoped_versioned: false,
-            versioning_metadata_present: false,
+            versioning: Default::default(),
             deployment: None,
             build_id: None,
             worker_rate_limit: None,
@@ -8231,13 +8271,18 @@ mod tests {
         task_queue: Option<&str>,
         timeout: Option<&str>,
     ) -> Vec<(&'static str, tonic::Status)> {
-        task_poll_errors_under(LongPollGate::new(None), task_queue, timeout).await
+        task_poll_errors_under(
+            LongPollGate::new(None),
+            named_task_queue(task_queue),
+            timeout,
+        )
+        .await
     }
 
     /// [`task_poll_errors`], with every poll counted against `long_polls`.
     async fn task_poll_errors_under(
         long_polls: LongPollGate,
-        task_queue: Option<&str>,
+        task_queue: Option<tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue>,
         timeout: Option<&str>,
     ) -> Vec<(&'static str, tonic::Status)> {
         let cache = Arc::new(InMemoryNamespaceCache::new());
@@ -8256,7 +8301,7 @@ mod tests {
                 grpc.poll_workflow_task_queue(with_optional_grpc_timeout(
                     workflowservice::PollWorkflowTaskQueueRequest {
                         namespace: "default".to_owned(),
-                        task_queue: named_task_queue(task_queue),
+                        task_queue: task_queue.clone(),
                         identity: "worker-1".to_owned(),
                         ..Default::default()
                     },
@@ -8270,7 +8315,7 @@ mod tests {
                 grpc.poll_activity_task_queue(with_optional_grpc_timeout(
                     workflowservice::PollActivityTaskQueueRequest {
                         namespace: "default".to_owned(),
-                        task_queue: named_task_queue(task_queue),
+                        task_queue: task_queue.clone(),
                         identity: "worker-1".to_owned(),
                         ..Default::default()
                     },
@@ -8285,7 +8330,7 @@ mod tests {
                     .poll_nexus_task_queue(with_optional_grpc_timeout(
                         workflowservice::PollNexusTaskQueueRequest {
                             namespace: "default".to_owned(),
-                            task_queue: named_task_queue(task_queue),
+                            task_queue,
                             identity: "worker-1".to_owned(),
                             ..Default::default()
                         },
@@ -8295,6 +8340,174 @@ mod tests {
                     .expect_err("the Nexus poll is refused"),
             ),
         ]
+    }
+
+    // The legacy capability is validated even when modern options supply the route.
+    #[allow(deprecated)]
+    #[tokio::test(start_paused = true)]
+    async fn worker_versioning_poll_errors_follow_frontend_order() {
+        let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let missing_queue = "taskQueue is not set";
+        let identity_error = "Identity length exceeds limit.";
+        let missing_build = "WorkerVersionStamp must be present if UseVersioning is true.";
+        let long_build =
+            "Build ID exceeds configured limit.workerBuildIdSize, use a shorter build ID.";
+        let sticky_error = "NormalName must be set on sticky queue when UseVersioning is true or DeploymentOptions are set.";
+        let invalid_name = "worker deployment name cannot contain '.'";
+        let long_identity = "x".repeat(1001);
+        let over_limit = "é".repeat(128);
+        let at_limit = "b".repeat(255);
+        let queue = named_task_queue(Some("queue"));
+        let mut sticky = queue.clone();
+        sticky.as_mut().unwrap().kind = tokeira_proto::enums::TaskQueueKind::Sticky as i32;
+        let mut options = scoped_deployment_options();
+        options.deployment_name = "__a:b.c".into();
+        let invalid = Some(&options);
+        for (task_queue, identity, legacy, build, deployment, expected) in [
+            (
+                None,
+                long_identity.as_str(),
+                true,
+                "",
+                invalid,
+                [identity_error, missing_queue, missing_queue],
+            ),
+            (
+                None,
+                "worker",
+                true,
+                "",
+                invalid,
+                [missing_build, missing_queue, missing_queue],
+            ),
+            (
+                queue.clone(),
+                &long_identity,
+                true,
+                "",
+                invalid,
+                [identity_error; 3],
+            ),
+            (sticky.clone(), "worker", true, "", None, [sticky_error; 3]),
+            (sticky, "worker", false, "", invalid, [sticky_error; 3]),
+            (
+                queue.clone(),
+                "worker",
+                true,
+                "",
+                invalid,
+                [missing_build; 3],
+            ),
+            (
+                queue.clone(),
+                "worker",
+                false,
+                &over_limit,
+                None,
+                [long_build; 3],
+            ),
+            (
+                queue.clone(),
+                "worker",
+                false,
+                &over_limit,
+                invalid,
+                [long_build; 3],
+            ),
+            (
+                queue,
+                "worker",
+                false,
+                &at_limit,
+                invalid,
+                [invalid_name; 3],
+            ),
+        ] {
+            let capabilities =
+                tokeira_proto::public::temporal::api::common::v1::WorkerVersionCapabilities {
+                    use_versioning: legacy,
+                    build_id: build.into(),
+                    ..Default::default()
+                };
+            let workflow = grpc
+                .poll_workflow_task_queue(with_grpc_timeout(
+                    workflowservice::PollWorkflowTaskQueueRequest {
+                        namespace: "default".into(),
+                        task_queue: task_queue.clone(),
+                        identity: identity.into(),
+                        worker_version_capabilities: Some(capabilities.clone()),
+                        deployment_options: deployment.cloned(),
+                        ..Default::default()
+                    },
+                    "70S",
+                ))
+                .await
+                .unwrap_err();
+            let activity = grpc
+                .poll_activity_task_queue(with_grpc_timeout(
+                    workflowservice::PollActivityTaskQueueRequest {
+                        namespace: "default".into(),
+                        task_queue: task_queue.clone(),
+                        identity: identity.into(),
+                        worker_version_capabilities: Some(capabilities.clone()),
+                        deployment_options: deployment.cloned(),
+                        ..Default::default()
+                    },
+                    "70S",
+                ))
+                .await
+                .unwrap_err();
+            let nexus = grpc
+                .poll_nexus_task_queue(with_grpc_timeout(
+                    workflowservice::PollNexusTaskQueueRequest {
+                        namespace: "default".into(),
+                        task_queue,
+                        identity: identity.into(),
+                        worker_version_capabilities: Some(capabilities),
+                        deployment_options: deployment.cloned(),
+                        ..Default::default()
+                    },
+                    "70S",
+                ))
+                .await
+                .unwrap_err();
+            for (status, message) in [workflow, activity, nexus].iter().zip(expected) {
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                assert_eq!(status.message(), message);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nexus_heartbeat_precedes_worker_versioning_validation() {
+        let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let mut options = scoped_deployment_options();
+        options.build_id = "__reserved".into();
+        let error = grpc
+            .poll_nexus_task_queue(with_grpc_timeout(
+                workflowservice::PollNexusTaskQueueRequest {
+                    namespace: "default".into(),
+                    task_queue: named_task_queue(Some("queue")),
+                    identity: "worker".into(),
+                    worker_heartbeat: vec![test_worker_heartbeat("nexus-worker")],
+                    deployment_options: Some(options),
+                    ..Default::default()
+                },
+                "70S",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "BuildID cannot start with '__'");
+        let stored = grpc
+            .inner
+            .heartbeat_store()
+            .get_worker(
+                &tokeira_types::DEFAULT_NAMESPACE_ID,
+                &WorkerInstanceKey("nexus-worker".to_owned()),
+            )
+            .unwrap();
+        assert!(stored.is_some());
     }
 
     // Each task poll checks its deadline before its task queue, as v1.31.0's handlers do
@@ -8318,19 +8531,34 @@ mod tests {
         }
     }
 
-    // A task poll without a task queue, or with an empty name, is refused with v1.31.0's
-    // messages (`tqid.NormalizeAndValidate`, `common/tqid/task_queue_validator.go
-    // @ v1.31.0`).
+    // A missing queue and an empty name have distinct errors before the
+    // root partition checks (common/tqid/task_queue_validator.go:87-120,136-148 @ v1.32.0).
     #[tokio::test(start_paused = true)]
     async fn task_polls_without_a_task_queue_name_are_refused() {
+        let oversized = "é".repeat(501);
         for (task_queue, message) in [
             (None, "taskQueue is not set"),
             (Some(""), "missing task queue name"),
+            (Some(oversized.as_str()), "taskQueue length exceeds limit"),
+            (
+                Some("/_sys/base/1"),
+                "task queue name cannot start with reserved prefix /_sys/",
+            ),
         ] {
             for (poll, error) in task_poll_errors(task_queue, Some("5S")).await {
                 assert_eq!(error.code(), tonic::Code::InvalidArgument, "{poll}");
                 assert_eq!(error.message(), message, "{poll}");
             }
+        }
+
+        let mut sticky = named_task_queue(Some("sticky")).unwrap();
+        sticky.kind = tokeira_proto::enums::TaskQueueKind::Sticky as i32;
+        sticky.normal_name = oversized;
+        for (poll, error) in
+            task_poll_errors_under(LongPollGate::new(None), Some(sticky), Some("5S")).await
+        {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{poll}");
+            assert_eq!(error.message(), "taskQueue length exceeds limit", "{poll}");
         }
     }
 
@@ -8349,7 +8577,9 @@ mod tests {
             (None, Some("5S")),
             (Some(""), Some("5S")),
         ] {
-            for (poll, error) in task_poll_errors_under(gate.clone(), task_queue, timeout).await {
+            for (poll, error) in
+                task_poll_errors_under(gate.clone(), named_task_queue(task_queue), timeout).await
+            {
                 assert_eq!(
                     error.code(),
                     tonic::Code::ResourceExhausted,

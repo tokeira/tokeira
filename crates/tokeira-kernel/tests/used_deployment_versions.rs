@@ -190,6 +190,7 @@ impl Run {
             .logical_seq;
         let request_id = self.next_request("poll").request_id.0;
         self.apply(Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+            worker_version: None,
             advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
             logical_seq,
             worker_identity: WorkerIdentity("worker".into()),
@@ -270,6 +271,7 @@ impl Run {
         let pending = self.state.pending_workflow_task.clone().unwrap();
         let request = self.next_request("fail");
         self.apply(Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+            worker_version: None,
             logical_seq: pending.logical_seq,
             started_event_id: pending.started_event_id.unwrap(),
             failure_cause: WorkflowTaskFailedCause::UnhandledCommand,
@@ -530,6 +532,7 @@ fn a_closing_completion_lists_its_version_and_a_successor_starts_with_none() {
             VersioningBehavior::AutoUpgrade,
             2048,
             vec![WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("wf".into()),
                 task_queue: TaskQueueName("queue".into()),

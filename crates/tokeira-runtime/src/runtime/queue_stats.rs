@@ -403,7 +403,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 // A pin follows the workflow only on a member activity queue.
                 // Other activities share the unversioned source, including
                 // auto-upgrade tasks (service/matching/task_queue_partition_manager.go:2186-2206,2236-2239 @ v1.32.0).
-                let source = if state.versioning_info.is_none() {
+                let source = if !state.has_routing_versioning_info() {
                     queue_id(&row.queue)
                 } else {
                     pin(&state)

@@ -364,6 +364,56 @@ struct BrokerState {
     sticky_scaling: ScalingBook<(NamespaceId, TaskQueueName)>,
     /// Each queue's poller-scaling limiter and add/dispatch rates.
     scaling: ScalingBook<QueueKey>,
+    refused: RefusedOffers,
+}
+
+/// Offers whose start the execution owner refused because the queue's build
+/// is not the run's build, by task incarnation and queue.
+///
+/// Matching drops such a task once and history schedules no copy on that
+/// build (service/matching/matching_engine.go:809-819 @ v1.32.0). A refusal
+/// commits nothing, so the dispatch row stays as it was and every discovery
+/// pass would admit the task to the same queue again, for every poller there
+/// to refuse. The refusal cannot change while the incarnation lasts: only a
+/// completion or a start moves the build, and either ends the incarnation.
+/// A later commit that publishes the task again still admits it. Memory only,
+/// holding at most [`Self::CAPACITY`] refusals and forgetting them first in,
+/// first out by first refusal: refusing the same offer again does not renew
+/// it. Forgetting an entry costs one more refused start.
+#[derive(Debug, Default)]
+struct RefusedOffers {
+    // Keyed by incarnation so the discovery check needs no owned queue key.
+    // A task is refused on few queues, so each list stays short.
+    queues: HashMap<OfferKey, Vec<QueueKey>>,
+    order: VecDeque<(OfferKey, QueueKey)>,
+}
+
+impl RefusedOffers {
+    const CAPACITY: usize = 1024;
+
+    fn insert(&mut self, key: OfferKey, queue: QueueKey) {
+        let queues = self.queues.entry(key).or_default();
+        if queues.contains(&queue) {
+            return;
+        }
+        queues.push(queue.clone());
+        self.order.push_back((key, queue));
+        if self.order.len() > Self::CAPACITY
+            && let Some((oldest, oldest_queue)) = self.order.pop_front()
+            && let Some(queues) = self.queues.get_mut(&oldest)
+        {
+            queues.retain(|queue| *queue != oldest_queue);
+            if queues.is_empty() {
+                self.queues.remove(&oldest);
+            }
+        }
+    }
+
+    fn contains(&self, key: OfferKey, queue: &QueueKey) -> bool {
+        self.queues
+            .get(&key)
+            .is_some_and(|queues| queues.contains(queue))
+    }
 }
 
 impl BrokerState {
@@ -687,6 +737,7 @@ type HandOff = Result<Option<(StartedWorkflowTask, Instant, i32, bool)>>;
 
 #[derive(Debug)]
 struct WorkflowWaiter {
+    worker_version: Option<tokeira_kernel::WorkerVersionStamp>,
     id: u64,
     worker: WorkerIdentity,
     sticky: bool,
@@ -711,6 +762,12 @@ pub struct ReservedPoller {
 }
 
 impl ReservedPoller {
+    // Reservation hands the poll to a different task, outside the poll's
+    // RPC scope. The start caller's identity cannot recover its build.
+    pub(crate) fn worker_version(&self) -> Option<&tokeira_kernel::WorkerVersionStamp> {
+        self.waiter.worker_version.as_ref()
+    }
+
     pub fn worker_identity(&self) -> &WorkerIdentity {
         &self.waiter.worker
     }
@@ -1066,6 +1123,13 @@ impl InMemoryBroker {
         let mut inner = self.inner.lock().await;
         self.expire_locked(&mut inner, Instant::now());
         inner.enqueued.contains(&key) || inner.offers.contains(key)
+    }
+
+    /// Keep discovery from admitting `key` to `queue` again after the owner
+    /// refused its start there for an obsolete build. Call before finishing
+    /// the offer, whose capacity notice can start a discovery pass.
+    pub(crate) async fn refuse_offer(&self, key: OfferKey, queue: QueueKey) {
+        self.inner.lock().await.refused.insert(key, queue);
     }
 
     pub(crate) async fn finish_offer(&self, key: OfferKey, entered_at: Instant) {
@@ -1933,6 +1997,14 @@ impl InMemoryBroker {
                 metrics::counter!(runtime_metrics::WORKFLOW_OFFER_SATURATION_TOTAL, "bound" => "count").increment(1);
                 return outcome.record(OfferAdmission::Full);
             }
+            // Only discovery rereads a row the refusal left unchanged. Like a
+            // known offer, the skip keeps the page moving past this row.
+            if matches!(source, Some(OfferSource::Discovered))
+                && inner.refused.contains(dedupe_key, &queue)
+            {
+                reservation.1 = true;
+                return outcome.record(OfferAdmission::Known);
+            }
             inner
                 .acquisitions
                 .entry((home.id, home.generation))
@@ -2750,6 +2822,7 @@ impl InMemoryBroker {
             .entry(queue.clone())
             .or_default()
             .push_back(WorkflowWaiter {
+                worker_version: crate::worker_stamp::poll_stamp(queue),
                 id,
                 worker,
                 sticky,
@@ -5121,6 +5194,7 @@ mod tests {
                     .entry(queue.clone())
                     .or_default()
                     .push_back(WorkflowWaiter {
+                        worker_version: None,
                         id: 1,
                         worker: worker.clone(),
                         sticky: true,

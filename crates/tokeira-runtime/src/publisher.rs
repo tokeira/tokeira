@@ -383,20 +383,11 @@ where
         if queue.deployment.is_some() {
             return Ok(queue);
         }
-        let Some(registry_slot) = &self.worker_deployment_registry else {
-            return Ok(queue);
-        };
-        let Some(registry) = registry_slot
-            .read()
-            .expect("worker deployment registry lock poisoned")
-            .clone()
-        else {
-            return Ok(queue);
-        };
         let Some(state) = self.routing_state(run_key, committed).await? else {
             return Ok(queue);
         };
-        crate::workflow_delivery::fallback_target(Some(&registry), &state, queue).await
+        let registry = self.deployment_registry();
+        crate::workflow_delivery::fallback_target(registry.as_ref(), &state, queue).await
     }
 
     fn deployment_registry(&self) -> Option<DeploymentRegistry> {
@@ -463,13 +454,17 @@ where
         dispatch_revision: i64,
     ) -> Result<(QueueKey, i64)> {
         let registry = self.deployment_registry();
-        let Some(registry) = registry else {
+        // Even without a registry, a bare build must pass through the same
+        // revision selection as discovery and retry. The accepted receipt
+        // includes that revision, so two offers for one attempt must agree
+        // (service/matching/task_queue_partition_manager.go:2139,2215,2349 @ v1.32.0).
+        if registry.is_none() && (queue.deployment.is_some() || queue.build_id.is_none()) {
             return Ok((queue, dispatch_revision));
-        };
+        }
         let Some(state) = self.routing_state(run_key, committed).await? else {
             return Ok((queue, dispatch_revision));
         };
-        route_activity_task_queue(Some(&registry), &state, queue, dispatch_revision).await
+        route_activity_task_queue(registry.as_ref(), &state, queue, dispatch_revision).await
     }
 
     /// Attach the namespace-name resolver used to tag the External-endpoint outbound metric.

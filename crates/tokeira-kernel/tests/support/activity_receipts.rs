@@ -49,11 +49,12 @@ proptest! {
         let mut started = BasicKernel.apply_activity_started(LoadedRun::Existing(state), ActivityStartRequest {
             request_id: (!by_id).then_some(request_id), activity_id: "activity".into(),
             identity: WorkerIdentity(identity.clone()), principal: None,
-            mode: if by_id { ActivityStartMode::CompletedById } else { ActivityStartMode::Poll }, now,
+            deployment: None, worker_version: None, mode: if by_id { ActivityStartMode::CompletedById } else { ActivityStartMode::Poll }, now,
         }).unwrap();
         if !by_id { attach_receipt(&mut started.next_state, request_id, stamp); }
         let mut events = started.history_events;
         let mut resolved = BasicKernel.apply(LoadedRun::Existing(started.next_state), Command::ActivityResolved(ActivityResolvedRequest {
+            worker_version: None,
             activity_id: "activity".into(), resolution: ActivityResolution::Completed { result: Payloads::default() },
             worker_identity: Some(WorkerIdentity(identity.clone())), request: request_context("complete", completed_at), now: completed_at,
         })).unwrap();
@@ -86,7 +87,7 @@ proptest! {
         let request_id = Uuid::from_u128(u128::from(seed) + 1);
         let mut state = BasicKernel.apply_activity_started(LoadedRun::Existing(state), ActivityStartRequest {
             request_id: Some(request_id), activity_id: "activity".into(), identity: WorkerIdentity("worker".into()),
-            principal: None, mode: ActivityStartMode::Poll, now,
+            principal: None, deployment: None, worker_version: None, mode: ActivityStartMode::Poll, now,
         }).unwrap().next_state;
         attach_receipt(&mut state, request_id, 0);
         let mut expected_live = true;
@@ -133,5 +134,71 @@ proptest! {
         };
         let result = BasicKernel.prepare_reset_fork(state, fork).unwrap();
         prop_assert!(result.next_state.activity_start_receipts.is_empty());
+    }
+}
+
+#[test]
+fn worker_history_deployment_poll_and_eager_start_use_distinct_stamps() {
+    let now = fixed_now();
+    let build = tokeira_types::BuildId("legacy".into());
+    let version = WorkerDeploymentVersionRef {
+        deployment_name: "orders".into(),
+        build_id: "new".into(),
+    };
+    for eager in [false, true] {
+        let mut state = with_activity(make_open_state(now), "activity");
+        state.build_id = Some(build.clone());
+        let activity = state.activities.get_mut("activity").unwrap();
+        activity.retry_policy = Some(sample_retry_policy());
+        activity.worker_versioning.assignment =
+            Some(tokeira_kernel::ActivityBuildAssignment::Workflow);
+        let request_id = Uuid::from_u128(1);
+        let mut started = BasicKernel
+            .apply_activity_started(
+                LoadedRun::Existing(state),
+                ActivityStartRequest {
+                    request_id: Some(request_id),
+                    activity_id: "activity".into(),
+                    identity: WorkerIdentity("w".into()),
+                    principal: None,
+                    deployment: (!eager).then(|| version.clone()),
+                    worker_version: eager.then(|| WorkerVersionStamp::versioned(&build)),
+                    mode: ActivityStartMode::Poll,
+                    now,
+                },
+            )
+            .unwrap()
+            .next_state;
+        attach_receipt(&mut started, request_id, 0);
+        let queue = &mut started
+            .activity_start_receipts
+            .get_mut("activity")
+            .unwrap()
+            .selected_queue;
+        queue.deployment = Some(tokeira_types::DeploymentId(version.deployment_name.clone()));
+        queue.build_id = Some(tokeira_types::BuildId(version.build_id.clone()));
+        let resolved = BasicKernel
+            .apply(
+                LoadedRun::Existing(started),
+                Command::ActivityResolved(ActivityResolvedRequest {
+                    worker_version: None,
+                    activity_id: "activity".into(),
+                    resolution: ActivityResolution::Completed {
+                        result: Payloads::default(),
+                    },
+                    worker_identity: None,
+                    request: request_context("complete", now),
+                    now,
+                }),
+            )
+            .unwrap();
+        match &resolved.history_events[0].kind {
+            HistoryEventKind::ActivityTaskStarted { .. } => assert!(!eager),
+            HistoryEventKind::ActivityTaskStartedWithVersion { worker_version, .. } => {
+                assert!(eager);
+                assert_eq!(worker_version, &WorkerVersionStamp::versioned(&build));
+            }
+            other => panic!("expected activity start, got {other:?}"),
+        }
     }
 }

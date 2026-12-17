@@ -815,10 +815,8 @@ fn a_multi_operation_reports_each_operations_fault() {
 /// signal-with-start it precedes the signal input's limit
 /// (service/history/api/startworkflow/api.go:133-142;
 /// service/history/api/signalwithstartworkflow/api.go:68-77 @ v1.31.0).
-/// v1.31.0 makes no check of a start's eager worker deployment options, so
-/// Tokeira's own refusal of a malformed one comes last.
 #[test]
-fn the_versioning_override_and_eager_options_follow_the_search_attributes() {
+fn the_versioning_override_follows_the_search_attributes() {
     const OVERRIDE_FAULT: &str = "must provide version if override is pinned.";
     let bad_override = || {
         Some(workflow::VersioningOverride {
@@ -858,24 +856,15 @@ fn the_versioning_override_and_eager_options_follow_the_search_attributes() {
     );
     request.input = None;
     request.versioning_override = None;
-    // The eager options' fault is Tokeira's own: it travels with the request,
-    // for the runtime to answer only where a run is about to be started.
-    const EAGER_FAULT: &str =
-        "missing required field: StartWorkflowExecutionRequest.eager_worker_deployment_options";
-    assert_eq!(
+    assert!(
         start_request_to_edge(request.clone())
-            .expect("the eager options' fault travels")
+            .unwrap()
             .own_refusal
-            .as_deref(),
-        Some(EAGER_FAULT)
+            .is_none()
     );
-
-    // With search attributes the override's fault waits behind them, and the
-    // eager options' still travels.
     request.search_attributes = attributes();
-    let translated =
-        start_request_to_edge(request.clone()).expect("the eager options' fault travels");
-    assert_eq!(translated.own_refusal.as_deref(), Some(EAGER_FAULT));
+    let translated = start_request_to_edge(request.clone()).unwrap();
+    assert!(translated.own_refusal.is_none());
     assert_eq!(
         translated.search_attribute_admission.unwrap().later_refusal,
         None
@@ -1209,16 +1198,9 @@ fn a_multi_operation_makes_the_frontend_checks_before_historys() {
 /// only the frontend's fault.
 #[test]
 fn a_multi_operation_carries_tokeiras_own_start_refusals() {
-    let own_faults: [fn(&mut Start); 3] = [
+    let own_faults: [fn(&mut Start); 2] = [
         |request| request.continued_failure = Some(Default::default()),
         |request| request.last_completion_result = Some(Default::default()),
-        |request| {
-            request.eager_worker_deployment_options =
-                Some(deployment_proto::WorkerDeploymentOptions {
-                    worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-                    ..Default::default()
-                });
-        },
     ];
     for own_fault in own_faults {
         let mut request = start();
@@ -2969,14 +2951,7 @@ fn a_versioning_override_is_read_as_v1_32_0_validates_it() {
 #[test]
 fn refusals_made_after_historys_checks_travel_with_the_request() {
     type Apply = fn(&mut Start);
-    let own_faults: [(&str, Apply); 3] = [
-        ("eager_worker_deployment_options", |request| {
-            request.eager_worker_deployment_options =
-                Some(deployment_proto::WorkerDeploymentOptions {
-                    worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-                    ..Default::default()
-                });
-        }),
+    let own_faults: [(&str, Apply); 2] = [
         ("continued_failure", |request| {
             request.continued_failure = Some(Default::default());
         }),
@@ -3361,15 +3336,89 @@ proptest! {
         prop_assert_eq!(update.merge_fault.as_deref(), expected);
     }
 
+    // Feature: v132-worker-deployments, Property 15
+    // The worker name, selected version and reported behavior have distinct precedence.
+    #[test]
+    fn completion_deployment_fields(
+        mode in proptest::option::of(prop_oneof![Just(2i32), Just(0), Just(1), any::<i32>()]),
+        name in "[a-z]{0,4}",
+        build in "[a-z]{0,4}",
+        legacy in any::<bool>(),
+    ) {
+        let versioned = mode == Some(enums::WorkerVersioningMode::Versioned as i32);
+        let request = workflowservice::RespondWorkflowTaskCompletedRequest {
+            deployment: legacy.then(|| deployment_proto::Deployment {
+                series_name: "legacy".into(),
+                build_id: "b1".into(),
+            }),
+            deployment_options: mode.map(|worker_versioning_mode| {
+                deployment_proto::WorkerDeploymentOptions {
+                    worker_versioning_mode,
+                    deployment_name: name.clone(),
+                    build_id: build.clone(),
+                }
+            }),
+            versioning_behavior: enums::VersioningBehavior::Pinned as i32,
+            ..Default::default()
+        };
+        let result = respond_completed_request_to_edge(request);
+        if versioned && (name.is_empty() || build.is_empty()) {
+            prop_assert_eq!(refusal(result), "Deployment name and build id must be set together.");
+        } else {
+            let reply = result.unwrap();
+            let expected_name = if mode.is_some() && !name.is_empty() {
+                Some(name.as_str())
+            } else {
+                legacy.then_some("legacy")
+            };
+            prop_assert_eq!(reply.worker_deployment_name.as_deref(), expected_name);
+            let version = if versioned {
+                Some((name.as_str(), build.as_str()))
+            } else {
+                legacy.then_some(("legacy", "b1"))
+            };
+            let reported = reply.deployment_version.as_ref()
+                .map(|v| (v.deployment_name.as_str(), v.build_id.as_str()));
+            prop_assert_eq!(reported, version);
+            let behavior = if legacy && mode.is_some() && !versioned {
+                VersioningBehavior::Unspecified
+            } else {
+                VersioningBehavior::Pinned
+            };
+            prop_assert_eq!(reply.versioning_behavior, behavior);
+        }
+    }
+
     // Feature: v132-worker-deployments, Property 9: poll deployment options
-    // Every poll and completion requires both identifiers only in VERSIONED mode.
+    // All three polls and completion report the same first invalid VERSIONED field.
     #[test]
     fn poll_deployment_options(
-        mode in prop_oneof![Just(enums::WorkerVersioningMode::Versioned as i32), Just(0), Just(1), any::<i32>()],
-        deployment_name in "[a-z]{0,4}", build_id in "[a-z]{0,4}"
+        mode in prop_oneof![
+            Just(enums::WorkerVersioningMode::Versioned as i32),
+            Just(0), Just(1), any::<i32>(),
+        ],
+        deployment_name in prop_oneof!["[a-z._:]{0,5}", Just("__bad".into()), Just("é".repeat(241))],
+        build_id in prop_oneof!["[a-z._:]{0,5}", Just("__bad".into()), Just("é".repeat(241))],
     ) {
-        let versioned = mode == enums::WorkerVersioningMode::Versioned as i32;
-        let refused = versioned && (deployment_name.is_empty() || build_id.is_empty());
+        let expected = if mode != enums::WorkerVersioningMode::Versioned as i32 {
+            None
+        } else if deployment_name.is_empty() || build_id.is_empty() {
+            Some("Deployment name and build id must be set together.")
+        } else if deployment_name.len() > 480 {
+            Some("size of WorkerDeploymentName larger than the maximum allowed")
+        } else if deployment_name.contains('.') {
+            Some("worker deployment name cannot contain '.'")
+        } else if deployment_name.contains(':') {
+            Some("worker deployment name cannot contain ':'")
+        } else if deployment_name.starts_with("__") {
+            Some("WorkerDeploymentName cannot start with '__'")
+        } else if build_id.len() > 480 {
+            Some("size of BuildID larger than the maximum allowed")
+        } else if build_id.starts_with("__") {
+            Some("BuildID cannot start with '__'")
+        } else {
+            None
+        };
         let options = deployment_proto::WorkerDeploymentOptions {
             worker_versioning_mode: mode,
             deployment_name,
@@ -3383,32 +3432,48 @@ proptest! {
             deployment_options: Some(options.clone()),
             ..Default::default()
         }).unwrap();
-        let nexus = crate::translate::nexus::poll_request_to_edge(workflowservice::PollNexusTaskQueueRequest {
-            namespace: "default".into(),
-            deployment_options: Some(options.clone()),
-            ..Default::default()
-        }).unwrap();
-        for (scope, name, build) in [
-            (wf.scoped_versioned, wf.deployment.as_ref().map(|n| n.0.as_str()), wf.build_id.as_ref().map(|b| b.0.as_str())),
-            (act.scoped_versioned, act.deployment.as_ref().map(|n| n.0.as_str()), act.build_id.as_ref().map(|b| b.0.as_str())),
-            (nexus.scoped_versioned, nexus.deployment.as_ref().map(|v| v.deployment_name.as_str()), nexus.deployment.as_ref().map(|v| v.build_id.as_str())),
+        let nexus = crate::translate::nexus::poll_request_to_edge(
+            workflowservice::PollNexusTaskQueueRequest {
+                namespace: "default".into(),
+                deployment_options: Some(options.clone()),
+                ..Default::default()
+            },
+        ).unwrap();
+        for (metadata, scope, name, build) in [
+            (
+                wf.versioning,
+                wf.scoped_versioned,
+                wf.deployment.as_ref().map(|n| n.0.as_str()),
+                wf.build_id.as_ref().map(|b| b.0.as_str()),
+            ),
+            (
+                act.versioning,
+                act.scoped_versioned,
+                act.deployment.as_ref().map(|n| n.0.as_str()),
+                act.build_id.as_ref().map(|b| b.0.as_str()),
+            ),
+            (
+                nexus.versioning,
+                nexus.scoped_versioned,
+                nexus.deployment.as_ref().map(|v| v.deployment_name.as_str()),
+                nexus.deployment.as_ref().map(|v| v.build_id.as_str()),
+            ),
         ] {
-            let error = crate::workflow_service::validate_complete_modern_poll_version(scope, name, build)
-                .err()
-                .map(tonic::Status::from);
-            prop_assert_eq!(error.is_some(), refused);
+            let error = crate::workflow_service::validate_poll_versioning(
+                metadata, false, None, scope, name, build,
+            ).err().map(tonic::Status::from);
+            prop_assert_eq!(error.as_ref().map(tonic::Status::message), expected);
             if let Some(error) = error {
                 prop_assert_eq!(error.code(), tonic::Code::InvalidArgument);
-                prop_assert_eq!(error.message(), "Deployment name and build id must be set together.");
             }
         }
-        let result = respond_completed_request_to_edge(workflowservice::RespondWorkflowTaskCompletedRequest {
-            deployment_options: Some(options),
-            ..Default::default()
-        });
-        prop_assert_eq!(result.is_err(), refused);
-        if let Err(error) = result {
-            prop_assert_eq!(proto_conversion_status(error).message().to_owned(), "Deployment name and build id must be set together.");
-        }
+        let result = respond_completed_request_to_edge(
+            workflowservice::RespondWorkflowTaskCompletedRequest {
+                deployment_options: Some(options),
+                ..Default::default()
+            },
+        );
+        let error = result.err().map(proto_conversion_status);
+        prop_assert_eq!(error.as_ref().map(tonic::Status::message), expected);
     }
 }

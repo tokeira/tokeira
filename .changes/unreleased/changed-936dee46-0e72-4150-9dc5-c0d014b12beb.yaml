@@ -1,0 +1,5 @@
+kind: changed
+body: Previous releases cannot read the history of most runs that execute a workflow or activity task after the upgrade, even with worker versioning off.
+time: 2026-12-16T21:20:54+00:00
+custom:
+    Slice: 936dee46-0e72-4150-9dc5-c0d014b12beb

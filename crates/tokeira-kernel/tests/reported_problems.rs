@@ -36,6 +36,7 @@ fn kernel() -> BasicKernel {
 fn open_state() -> WorkflowState {
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -60,6 +61,8 @@ fn open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -164,6 +167,7 @@ fn real_sticky() -> StickyAffinity {
 
 fn fail_request(started_event_id: i64) -> WorkflowTaskFailedRequest {
     WorkflowTaskFailedRequest {
+        worker_version: None,
         history_size_bytes: 0,
         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
         logical_seq: LogicalTaskSeq(3),
@@ -513,6 +517,7 @@ fn sticky_queue_start_preserves_real_sticky_affinity() {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
                 worker_identity: WorkerIdentity("worker".into()),

@@ -21,7 +21,7 @@ use crate::{
 };
 
 pub(crate) fn strategy() -> impl Strategy<Value = (u8, bool, u8)> {
-    (0u8..4, any::<bool>(), 1u8..100)
+    (0u8..5, any::<bool>(), 1u8..100)
 }
 
 fn execution(state: &WorkflowState) -> ExecutionRef {
@@ -391,6 +391,15 @@ pub(crate) async fn outcomes(
             1 => attempt.expected_seq = TransitionSeq::ZERO,
             2 => attempt.request_dedupe_ops[0].request_id = RequestId("request-0".into()),
             3 => attempt = effects(start(&scope.states[1]), marker),
+            // A redirect count without a started task is a state the reader
+            // refuses, so the store must refuse it before writing anything.
+            4 => {
+                if let Some(task) = attempt.next_state.pending_workflow_task.as_mut() {
+                    task.started_event_id = None;
+                    task.started_at = None;
+                }
+                attempt.next_state.workflow_task_redirect_counter = 1;
+            }
             _ => {}
         }
         let before = observe(backend, &scope).await?;
@@ -401,7 +410,24 @@ pub(crate) async fn outcomes(
             HOMES[0],
             WriteFence::Unfenced,
         )
-        .await?;
+        .await;
+        if outcome == 4 {
+            let error = result
+                .err()
+                .context("a state the reader refuses was committed")?;
+            ensure!(
+                error.chain().any(|cause| cause
+                    .downcast_ref::<crate::codec::StateExtensionError>()
+                    .is_some_and(|defect| defect.defect == "invalid workflow task build")),
+                "unexpected refusal: {error:#}"
+            );
+            return equal(
+                &observe(backend, &scope).await?,
+                &before,
+                "refused state changed storage",
+            );
+        }
+        let result = result?;
         match (outcome, result) {
             (0, CommitResult::Applied { new_state }) => {
                 equal(&new_state, &attempt.next_state, "accepted return value")?;

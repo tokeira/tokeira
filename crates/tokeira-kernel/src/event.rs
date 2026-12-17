@@ -294,6 +294,12 @@ pub enum HistoryEventKind {
         /// replay. `None` represents the unversioned target.
         #[serde(default)]
         target_deployment_version: Option<WorkerDeploymentVersionRef>,
+        /// Poll or materialization stamp, independent of the deployment target.
+        #[serde(default)]
+        worker_version: Option<crate::WorkerVersionStamp>,
+        /// Legacy redirect count, independent of the deployment revision.
+        #[serde(default)]
+        build_id_redirect_counter: i64,
     },
     /// The worker successfully completed the workflow task
     /// and returned a batch of workflow commands.
@@ -348,6 +354,9 @@ pub enum HistoryEventKind {
         schedule_to_start_timeout: Option<Duration>,
         start_to_close_timeout: Option<Duration>,
         heartbeat_timeout: Option<Duration>,
+        /// The original command flag survives even when the workflow has no assignment.
+        #[serde(default)]
+        use_workflow_build_id: bool,
         /// Raw activity-level Priority override.
         #[serde(default)]
         priority: Option<Priority>,
@@ -765,6 +774,9 @@ pub enum HistoryEventKind {
     /// The workflow ended by spawning a new run via
     /// continue-as-new.
     WorkflowExecutionContinuedAsNew {
+        /// Raw command flag, independent of the successor’s effective routing.
+        #[serde(default)]
+        inherit_build_id: bool,
         workflow_task_completed_event_id: i64,
         new_run_id: RunId,
         workflow_type: WorkflowType,
@@ -839,6 +851,10 @@ pub enum HistoryEventKind {
     /// (`WorkflowExecutionStartedEventAttributes.eager_execution_accepted`,
     /// `service/history/historybuilder/event_factory.go @ v1.31.0`).
     WorkflowExecutionStartedV2 {
+        /// Original assignment retained across retries and cron runs.
+        inherited_build_id: Option<tokeira_types::BuildId>,
+        /// Source worker observation, independent of the new run’s assignment.
+        source_version_stamp: Option<crate::WorkerVersionStamp>,
         /// Workflow type selected by the start request.
         workflow_type: WorkflowType,
         /// Task queue that receives workflow tasks for this run.
@@ -942,6 +958,9 @@ pub enum HistoryEventKind {
     /// Child initiation with its accepted reuse policy, appended to preserve all
     /// older postcard discriminants. Both variants map to the existing upstream event.
     StartChildWorkflowExecutionInitiatedV2 {
+        /// Raw command flag, independent of the successor’s effective routing.
+        #[serde(default)]
+        inherit_build_id: bool,
         workflow_task_completed_event_id: i64,
         child_workflow_id: WorkflowId,
         workflow_type: WorkflowType,
@@ -1102,6 +1121,19 @@ pub enum HistoryEventKind {
         /// Wrapped failure from the handler, including its nested causes.
         failure: Payload,
     },
+    /// A distinct tag keeps the positional layout of starts already buffered
+    /// in workflow state. Both forms expose ActivityTaskStarted on the wire
+    /// (service/history/historybuilder/event_factory.go:255-275 @ v1.32.0).
+    ActivityTaskStartedWithVersion {
+        activity_id: String,
+        scheduled_event_id: i64,
+        attempt: u32,
+        identity: WorkerIdentity,
+        request_id: String,
+        last_failure: Option<Payload>,
+        worker_version: crate::WorkerVersionStamp,
+        build_id_redirect_counter: i64,
+    },
 }
 
 /// One caller's contribution to an update, separate from the original request
@@ -1118,6 +1150,41 @@ pub struct WorkflowUpdateOptionsUpdate {
 }
 
 impl HistoryEventKind {
+    /// Older starts predate both legacy inheritance fields.
+    pub fn inherited_build_id(&self) -> Option<&tokeira_types::BuildId> {
+        match self {
+            Self::WorkflowExecutionStartedV2 {
+                inherited_build_id, ..
+            } => inherited_build_id.as_ref().filter(|id| !id.0.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// A source stamp can exist before any worker has run on this execution.
+    pub fn source_version_stamp(&self) -> Option<&crate::WorkerVersionStamp> {
+        match self {
+            Self::WorkflowExecutionStartedV2 {
+                source_version_stamp,
+                ..
+            } => source_version_stamp.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Read the command decision even if a child override suppresses inheritance.
+    pub fn inherit_build_id(&self) -> bool {
+        matches!(
+            self,
+            Self::StartChildWorkflowExecutionInitiatedV2 {
+                inherit_build_id: true,
+                ..
+            } | Self::WorkflowExecutionContinuedAsNew {
+                inherit_build_id: true,
+                ..
+            }
+        )
+    }
+
     /// Actual terminal child run on formats that persisted this identity.
     pub fn child_terminal_run_id(&self) -> Option<RunId> {
         match self {

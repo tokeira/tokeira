@@ -104,6 +104,7 @@ impl BasicKernel {
         state.activity_start_receipts.clear();
         state.sticky = None;
         let request = WorkflowTaskFailedRequest {
+            worker_version: None,
             logical_seq: pending.logical_seq,
             started_event_id: pending.started_event_id.unwrap_or(0),
             failure_cause: WorkflowTaskFailedCause::ResetWorkflow,

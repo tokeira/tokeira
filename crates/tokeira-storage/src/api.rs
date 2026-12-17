@@ -3018,76 +3018,53 @@ fn projection_context(
                 );
             }
         }
-        if let Some(info) = state.versioning_info.as_ref() {
-            // These are mutable-state-derived visibility attributes, not client-authored
-            // WorkflowExecutionStarted attributes. Deriving them in the complete projection
-            // image mirrors `addBuildIDAndDeploymentInfoToSearchAttributesWithNoVisibilityTask`
-            // without leaking server-managed values into history
-            // (`service/history/workflow/mutable_state_impl.go:2870-2990,3767-3835 @ v1.31.0`).
-            let (deployment, version, behavior) = match info.versioning_override.as_ref() {
-                Some(
-                    VersioningOverride::Pinned { version }
-                    | VersioningOverride::OneTime { target: version },
-                ) => (
-                    Some(version.deployment_name.as_str()),
-                    Some(version),
-                    Some("Pinned"),
-                ),
-                // The behavior attribute uses the target or the deprecated behavior
-                // (unset for an unknown pin), independent of effective routing
-                // (service/history/workflow/mutable_state_impl.go:9665-9702 @ v1.32.0).
-                Some(VersioningOverride::PinnedUnrecognised { .. }) => (
-                    info.deployment_version
-                        .as_ref()
-                        .map(|version| version.deployment_name.as_str())
-                        .or(state.worker_deployment_name.as_deref()),
-                    info.deployment_version.as_ref(),
-                    None,
-                ),
-                Some(VersioningOverride::AutoUpgrade) => (
-                    info.deployment_version
-                        .as_ref()
-                        .map(|version| version.deployment_name.as_str())
-                        .or(state.worker_deployment_name.as_deref()),
-                    info.deployment_version.as_ref(),
-                    Some("AutoUpgrade"),
-                ),
-                None => (
-                    info.deployment_version
-                        .as_ref()
-                        .map(|version| version.deployment_name.as_str())
-                        .or(state.worker_deployment_name.as_deref()),
-                    info.deployment_version.as_ref(),
-                    match info.behavior {
-                        VersioningBehavior::Pinned => Some("Pinned"),
-                        VersioningBehavior::AutoUpgrade => Some("AutoUpgrade"),
-                        VersioningBehavior::Unspecified => None,
-                    },
-                ),
-            };
-            if let Some(deployment) = deployment.filter(|value| !value.is_empty()) {
-                search_attributes.0.insert(
-                    "TemporalWorkerDeployment".to_owned(),
-                    SearchAttrValue::Keyword(deployment.to_owned()),
-                );
+        // Visibility uses the override target or the reported version, never
+        // a pending transition. An unversioned worker can still report a name
+        // when there is no versioning record to project.
+        // service/history/workflow/mutable_state_impl.go:4061-4066,9665-9702 @ v1.32.0
+        let info = state.versioning_info.as_ref();
+        let version = state
+            .versioning_override()
+            .and_then(VersioningOverride::target)
+            .or_else(|| info.and_then(|info| info.deployment_version.as_ref()));
+        let deployment = version
+            .map(|version| version.deployment_name.as_str())
+            .or(state.worker_deployment_name.as_deref());
+        if let Some(deployment) = deployment.filter(|value| !value.is_empty()) {
+            search_attributes.0.insert(
+                "TemporalWorkerDeployment".to_owned(),
+                SearchAttrValue::Keyword(deployment.to_owned()),
+            );
+        }
+        if let Some(version) = version
+            .filter(|version| !version.deployment_name.is_empty() && !version.build_id.is_empty())
+        {
+            search_attributes.0.insert(
+                "TemporalWorkerDeploymentVersion".to_owned(),
+                SearchAttrValue::Keyword(format!(
+                    "{}:{}",
+                    version.deployment_name, version.build_id
+                )),
+            );
+        }
+        let behavior = info.and_then(|info| match info.versioning_override.as_ref() {
+            Some(VersioningOverride::Pinned { .. } | VersioningOverride::OneTime { .. }) => {
+                Some("Pinned")
             }
-            if let Some(version) = version.filter(|version| {
-                !version.deployment_name.is_empty() && !version.build_id.is_empty()
-            }) {
-                search_attributes.0.insert(
-                    "TemporalWorkerDeploymentVersion".to_owned(),
-                    SearchAttrValue::Keyword(format!(
-                        "{}:{}",
-                        version.deployment_name, version.build_id
-                    )),
-                );
-            }
-            if let Some(behavior) = behavior {
-                search_attributes.0.insert(
-                    "TemporalWorkflowVersioningBehavior".to_owned(),
-                    SearchAttrValue::Keyword(behavior.to_owned()),
-                );
-            }
+            // An unknown pin has no target or deprecated behavior to index.
+            Some(VersioningOverride::PinnedUnrecognised { .. }) => None,
+            Some(VersioningOverride::AutoUpgrade) => Some("AutoUpgrade"),
+            None => match info.behavior {
+                VersioningBehavior::Pinned => Some("Pinned"),
+                VersioningBehavior::AutoUpgrade => Some("AutoUpgrade"),
+                VersioningBehavior::Unspecified => None,
+            },
+        });
+        if let Some(behavior) = behavior {
+            search_attributes.0.insert(
+                "TemporalWorkflowVersioningBehavior".to_owned(),
+                SearchAttrValue::Keyword(behavior.to_owned()),
+            );
         }
         let mut pause_entries = Vec::new();
         if let Some(pause) = state.pause_info.as_ref() {

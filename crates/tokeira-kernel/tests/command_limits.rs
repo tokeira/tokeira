@@ -49,6 +49,7 @@ fn open_state() -> WorkflowState {
     let now = now();
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -73,6 +74,8 @@ fn open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -238,6 +241,7 @@ fn signal_external(index: usize) -> WorkflowCommand {
 
 fn start_child(index: usize) -> WorkflowCommand {
     WorkflowCommand::StartChildWorkflow {
+        inherit_build_id: false,
         versioning_override: None,
         child_workflow_id: WorkflowId(format!("child-{index}")),
         namespace_id: NamespaceId::new(),
@@ -435,6 +439,7 @@ proptest! {
 
 fn continue_as_new() -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id: RunId::new(),
         workflow_type: WorkflowType(String::new()),
         task_queue: TaskQueueName(String::new()),
@@ -1207,6 +1212,7 @@ fn a_terminating_failure_records_the_failure_the_buffer_and_the_termination() {
         .apply(
             LoadedRun::Existing(buffered),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: LogicalTaskSeq(30),
                 started_event_id: 14,
                 failure_cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,

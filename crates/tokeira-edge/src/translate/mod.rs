@@ -269,12 +269,6 @@ pub struct StartWorkflowExecutionRequest {
     pub completion_callback_limit: usize,
     pub user_metadata: Option<UserMetadata>,
     pub links: Vec<Link>,
-    /// Worker deployment requested for the eagerly returned first WFT.
-    ///
-    /// This field has routing effect only when `request_eager_execution` is
-    /// true. Keeping that gate at the DTO boundary preserves Temporal's
-    /// contract that non-eager starts ignore eager-only deployment options.
-    pub eager_worker_deployment_options: Option<tokeira_kernel::state::WorkerDeploymentVersionRef>,
     pub workflow_execution_timeout: Option<time::Duration>,
     pub workflow_run_timeout: Option<time::Duration>,
     pub workflow_task_timeout: Option<time::Duration>,
@@ -341,6 +335,18 @@ pub struct SignalWorkflowExecutionResponse {
     pub request_id: String,
 }
 
+/// Inputs to versioning validation that the selected route cannot reconstruct.
+/// Even a worker using deployment options can also send a legacy build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerVersioningMetadata {
+    /// Any options, including unversioned ones, require a normal name on sticky queues.
+    pub options_present: bool,
+    /// Only the legacy capability or stamp can set this flag.
+    pub use_versioning: bool,
+    /// The legacy byte limit applies even when the worker opts out of versioning.
+    pub legacy_build_id_len: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PollWorkflowTaskQueueRequest {
     pub namespace: String,
@@ -363,8 +369,8 @@ pub struct PollWorkflowTaskQueueRequest {
     /// Deprecated capabilities may still populate the compatibility routing
     /// fields below, but cannot prove scoped Worker authority.
     pub scoped_versioned: bool,
-    /// Whether modern or enabled deprecated versioning metadata was present.
-    pub versioning_metadata_present: bool,
+    /// Retained until the poll target has been authorized.
+    pub versioning: WorkerVersioningMetadata,
     pub deployment: Option<DeploymentId>,
     pub build_id: Option<BuildId>,
     pub sticky_run: Option<RunKey>,
@@ -562,6 +568,10 @@ pub struct WorkflowExecutionDescription {
     pub priority: Option<Priority>,
     /// First successful WFT boundary observed for each worker-build pair.
     pub auto_reset_points: Vec<tokeira_kernel::state::AutoResetPoint>,
+    /// Current legacy assignment, independent of a deployment's build.
+    pub assigned_build_id: Option<BuildId>,
+    /// The build carried into this run, even after a later assignment.
+    pub inherited_build_id: Option<BuildId>,
     /// Most recent structured worker-version stamp from a completed WFT.
     pub most_recent_worker_version_stamp: Option<tokeira_kernel::WorkerVersionStamp>,
     /// Per-request → authoring-event map for `WorkflowExtendedInfo.request_id_infos`
@@ -623,6 +633,8 @@ pub struct PendingActivityDescription {
     /// by heartbeats/retries (`GetPendingActivityInfo`,
     /// `workflow/activity.go:159-166 @ v1.31.0`). Empty = never reported.
     pub last_worker_identity: String,
+    /// Observed deployment and legacy assignment, retained across retries.
+    pub worker_versioning: tokeira_kernel::state::ActivityVersioning,
     pub paused: bool,
     pub pause_info: Option<PauseInfoDescription>,
     /// Current mutable activity options, including any management-API updates.
@@ -922,8 +934,8 @@ pub struct PollActivityTaskQueueRequest {
     pub worker_control_task_queue: String,
     /// True only for explicit `WorkerDeploymentOptions` in VERSIONED mode.
     pub scoped_versioned: bool,
-    /// Whether modern or enabled deprecated versioning metadata was present.
-    pub versioning_metadata_present: bool,
+    /// Retained until the poll target has been authorized.
+    pub versioning: WorkerVersioningMetadata,
     /// Worker Deployment selected by the poller's versioning options.
     pub deployment: Option<DeploymentId>,
     /// Build within `deployment` selected by the poller's versioning options.

@@ -1405,6 +1405,7 @@ pub(crate) fn run_completion_inline_cases(
                             LoadedRun::Existing(state.clone()),
                             Command::WorkflowTaskStarted(
                                 tokeira_kernel::StartWorkflowTaskRequest {
+                                    worker_version: None,
                                     logical_seq: state
                                         .pending_workflow_task
                                         .as_ref()

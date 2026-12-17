@@ -142,7 +142,7 @@ where
         });
         // Runtime admission owns this direct-delivery identity; never trust a
         // pre-populated value from an internal caller.
-        request.reserved_poller_identity = eager_worker_identity.clone();
+        request.reserved_poller_identity = eager_worker_identity.clone().map(Into::into);
         // A start may ask its lane for a parked poll: the lane reserves one
         // when it takes the start, commits the first WFT as started for it,
         // and hands it the task after the commit, whether or not this call
@@ -2601,7 +2601,7 @@ mod tests {
         assert!(asks_lane_for_poller(&deletion_start_request()));
 
         let mut eager = deletion_start_request();
-        eager.reserved_poller_identity = Some(WorkerIdentity("eager-worker".to_string()));
+        eager.reserved_poller_identity = Some(WorkerIdentity("eager-worker".to_string()).into());
         assert!(!asks_lane_for_poller(&eager));
 
         let mut delayed = deletion_start_request();

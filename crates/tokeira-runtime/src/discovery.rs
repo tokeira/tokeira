@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     broker::InMemoryBroker, deployment_registry::DeploymentRegistry,
-    runtime::workflow_task::resolve_workflow_task_target_version, workflow_offers::OfferAdmission,
+    workflow_delivery::fallback_target, workflow_offers::OfferAdmission,
 };
 
 #[cfg(test)]
@@ -227,17 +227,7 @@ impl<R: RunRepository + 'static> WorkflowSource<R> {
                     .read()
                     .expect("deployment registry lock poisoned")
                     .clone();
-                if let Some(registry) = registry {
-                    let routing = registry
-                        .workflow_task_routing_config(state.namespace_id, &queue.task_queue.0)
-                        .await?;
-                    let target = resolve_workflow_task_target_version(&routing, &state);
-                    if let Some(version) = target.deployment_version {
-                        queue.deployment =
-                            Some(tokeira_types::DeploymentId(version.deployment_name));
-                        queue.build_id = Some(tokeira_types::BuildId(version.build_id));
-                    }
-                }
+                queue = fallback_target(registry.as_ref(), &state, queue).await?;
             }
         }
         Ok(Some(DispatchableWorkflowTask {
@@ -887,7 +877,7 @@ impl<R: RunRepository + 'static> DiscoveryPass<R> {
         self.run_once().await;
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     /// Drain admitted slices without turning completion into another admission pass.
     pub(crate) async fn join(&mut self) {
         while self.slices.join_next().await.is_some() {}

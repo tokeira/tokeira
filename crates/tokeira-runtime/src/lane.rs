@@ -3353,7 +3353,10 @@ where
         queue.build_id = Some(tokeira_types::BuildId(target.build_id.clone()));
     }
     let reserved = publisher.reserve_start_poller(&queue).await?;
-    request.reserved_poller_identity = Some(reserved.worker_identity().clone());
+    request.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
+        identity: reserved.worker_identity().clone(),
+        worker_version: reserved.worker_version().cloned(),
+    });
     Some(reserved)
 }
 
@@ -3438,7 +3441,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::WorkflowTaskFailed { .. } => "WorkflowTaskFailed",
         HistoryEventKind::WorkflowTaskTimedOut { .. } => "WorkflowTaskTimedOut",
         HistoryEventKind::ActivityTaskScheduled { .. } => "ActivityTaskScheduled",
-        HistoryEventKind::ActivityTaskStarted { .. } => "ActivityTaskStarted",
+        HistoryEventKind::ActivityTaskStarted { .. }
+        | HistoryEventKind::ActivityTaskStartedWithVersion { .. } => "ActivityTaskStarted",
         HistoryEventKind::ActivityTaskCompleted { .. } => "ActivityTaskCompleted",
         HistoryEventKind::ActivityTaskFailed { .. } => "ActivityTaskFailed",
         HistoryEventKind::ActivityTaskTimedOut { .. } => "ActivityTaskTimedOut",
@@ -4806,6 +4810,7 @@ mod tests {
                     event_id: current.last_event_id + 1,
                     happened_at: OffsetDateTime::now_utc(),
                     kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                        inherit_build_id: false,
                         new_run_id: RunId::new(),
                         workflow_type: WorkflowType("continued".to_string()),
                         task_queue: TaskQueueName("continued-q".to_string()),
@@ -4898,6 +4903,7 @@ mod tests {
         let namespace_id = NamespaceId::new();
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -4935,6 +4941,8 @@ mod tests {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -5364,6 +5372,7 @@ mod tests {
         );
         let kernel = MockKernel::new(SmallVec::new());
         let command = Command::WorkflowTaskStarted(tokeira_kernel::StartWorkflowTaskRequest {
+            worker_version: None,
             logical_seq: LogicalTaskSeq(17),
             worker_identity: WorkerIdentity("worker".into()),
             request_id: "one-submission".into(),
@@ -7171,6 +7180,7 @@ mod tests {
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".into(),
             activity_type: "activity-type".into(),
@@ -7232,6 +7242,7 @@ mod tests {
             0,
             run_key,
             Command::ActivityResolved(tokeira_kernel::ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: activity.activity_id.clone(),
                 resolution: tokeira_kernel::ActivityResolution::Completed {
                     result: Payloads::default(),

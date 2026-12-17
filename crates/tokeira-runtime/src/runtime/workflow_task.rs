@@ -15,7 +15,7 @@ use tokeira_kernel::deadline_after;
 
 use super::*;
 use crate::successor::{
-    SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
+    LegacyInheritance, SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
     load_started_event_inputs,
 };
 use prost::Message as _;
@@ -717,6 +717,15 @@ pub(crate) async fn route_activity_task_queue(
     mut queue: QueueKey,
     fallback_revision: i64,
 ) -> Result<(QueueKey, i64)> {
+    // A legacy build directive bypasses deployment selection even on a
+    // queue with a current version. Independent activities still follow
+    // the queue's rules (service/matching/task_queue_partition_manager.go:2214-2229,2278-2305 @ v1.32.0).
+    if state.effective_behavior() == VersioningBehavior::Unspecified
+        && queue.deployment.is_none()
+        && queue.build_id.as_ref().is_some_and(|id| !id.0.is_empty())
+    {
+        return Ok((queue, 0));
+    }
     let Some(registry) = registry else {
         return Ok((queue, fallback_revision));
     };
@@ -928,7 +937,8 @@ where
     /// matched task turns out stale and is discarded, the poll waits again for
     /// `rewait()`, which the caller computes afresh each time, as v1.32.0's
     /// matching computes each `pollTask`'s wait and jitter anew
-    /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+    /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`). No wait
+    /// runs past `caller_deadline`, or without one, past the end of the first.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_workflow_activation_within(
         &self,
@@ -945,6 +955,13 @@ where
         self.ready().await?;
         let _demand = (!is_sticky).then(|| self.register_workflow_poll(&queue));
         let mut deadline = tokio::time::Instant::now() + timeout_after;
+        // v1.32.0 refuses a poll without a deadline, and every fresh wait ends
+        // by the caller's (service/frontend/workflow_handler.go:1071-1077,
+        // common/util.go:663-677 and
+        // service/matching/matching_engine.go:691-696,3049 @ v1.32.0). The first
+        // wait stands in for a caller that gave none, so discarded tasks that
+        // keep coming back cannot hold the poll open for ever.
+        let last_deadline = caller_deadline.unwrap_or(deadline);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let polled = match self
@@ -1017,7 +1034,7 @@ where
                                 ?error,
                                 "discarded superseded workflow task from broker; re-polling"
                             );
-                            deadline = tokio::time::Instant::now() + rewait();
+                            deadline = (tokio::time::Instant::now() + rewait()).min(last_deadline);
                             continue;
                         }
                         Err(error) if error.is::<crate::RetryableWorkflowTaskStart>() => {
@@ -1480,6 +1497,7 @@ where
                     run_key,
                     Command::WorkflowTaskCompletionFailed(
                         tokeira_kernel::WorkflowTaskFailedRequest {
+                            worker_version: None,
                             logical_seq: completion_token.logical_seq,
                             started_event_id: completion_token.started_event_id,
                             failure_cause: cause,
@@ -1541,6 +1559,7 @@ where
                     run_key,
                     Command::WorkflowTaskCompletionFailed(
                         tokeira_kernel::WorkflowTaskFailedRequest {
+                            worker_version: None,
                             logical_seq: completion_token.logical_seq,
                             started_event_id: completion_token.started_event_id,
                             failure_cause: cause,
@@ -1695,6 +1714,7 @@ where
             )
         } else {
             Command::WorkflowTaskFailed(tokeira_kernel::WorkflowTaskFailedRequest {
+                worker_version: crate::worker_stamp(),
                 logical_seq: token.logical_seq,
                 started_event_id: token.started_event_id,
                 failure_cause,
@@ -1912,6 +1932,7 @@ where
             tokeira.attempt = tracing::field::Empty,
         );
         let offer_key = (offered.run_key, offered.logical_seq);
+        let offered_queue = offered.queue.clone();
         let entered_at = stamp.entered_at;
         let result = if stamp
             .cancel
@@ -1938,6 +1959,15 @@ where
             .instrument(span.clone())
             .await
         };
+        if result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<crate::lane::KernelRejected>()
+                .is_some_and(|rejected| {
+                    rejected.0 == tokeira_kernel::Reject::ObsoleteDispatchBuildId
+                })
+        }) {
+            self.broker.refuse_offer(offer_key, offered_queue).await;
+        }
         // Ambiguous failures and cancelled futures keep only the bounded lease.
         // A late outcome cannot remove a replacement admitted after that lease.
         if result.is_ok()
@@ -2101,6 +2131,7 @@ where
         let now = self.clock.now();
         let advice_policy = continue_as_new_advice_policy();
         let request = StartWorkflowTaskRequest {
+            worker_version: crate::worker_stamp::poll_stamp(&offered.queue),
             logical_seq: offered.logical_seq,
             worker_identity: worker_identity.clone(),
             request_id: self.identities.next_uuid().to_string(),
@@ -2247,6 +2278,7 @@ fn resolve_start_target(
         state.namespace_id == offered.queue.namespace_id,
         "offered workflow namespace differs from run identity"
     );
+    let legacy_build = crate::workflow_delivery::workflow_task_build_id(state);
     if forwarded {
         // The internal endpoint is reachable by authenticated workers too.
         // An asserted offer cannot authorize another run's queue or version.
@@ -2263,6 +2295,8 @@ fn resolve_start_target(
         }
         let (deployment, build_id) = if state.deployment.is_some() {
             (state.deployment.clone(), state.build_id.clone())
+        } else if let Some(build) = &legacy_build {
+            (None, Some(build.clone()))
         } else {
             let version = routing.and_then(|config| {
                 resolve_workflow_task_target_version(config, state).deployment_version
@@ -2292,9 +2326,9 @@ fn resolve_start_target(
     // Assigned-build dispatch never selects a deployment routing revision.
     // common/worker_versioning/worker_versioning.go:268-295 and
     // service/matching/task_queue_partition_manager.go:2214-2229,2246-2266,2325-2349 @ v1.32.0
-    let (routing_target, target_revision_number) = if state.effective_behavior()
-        == VersioningBehavior::Unspecified
-        && state.assigned_build_id().is_some()
+    let (routing_target, target_revision_number) = if legacy_build.is_some()
+        || (state.effective_behavior() == VersioningBehavior::Unspecified
+            && state.assigned_build_id().is_some())
     {
         let build = offered
             .queue
@@ -2488,6 +2522,9 @@ fn is_stale_workflow_task_start(error: &anyhow::Error) -> bool {
                         | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. }
                         | tokeira_kernel::Reject::NoPendingWorkflowTask
                         | tokeira_kernel::Reject::WorkflowPaused
+                        // Matching drops a task on an obsolete build and keeps
+                        // polling (service/matching/matching_engine.go:809-819 @ v1.32.0).
+                        | tokeira_kernel::Reject::ObsoleteDispatchBuildId
                 )
             })
 }
@@ -2543,8 +2580,16 @@ pub(crate) fn build_retry_successor_start(
         run_id: new_run_id,
         workflow_type: state.workflow_type.clone(),
         task_queue: state.task_queue.clone(),
-        deployment: state.deployment.clone(),
-        build_id: state.build_id.clone(),
+        deployment: state
+            .deployment
+            .clone()
+            .filter(|_| started.inherited_build_id.is_none()),
+        build_id: started.inherited_build_id.clone().or_else(|| {
+            state
+                .build_id
+                .clone()
+                .filter(|_| state.deployment.is_some())
+        }),
         versioning_override: state.versioning_override().cloned(),
         workflow_start_delay: timing.minimum_backoff(state),
         completion_callbacks: state.completion_callbacks.clone(),
@@ -2626,6 +2671,7 @@ fn retry_successor_versioning_info(
 
     let mut inherited = WorkflowVersioningInfo {
         versioning_override: pinned_override,
+        most_recent_worker_version_stamp: LegacyInheritance::source_stamp(state),
         // Retry copies the original started event, even if newer matching
         // answers arrived on this run (service/history/workflow/retry.go:301 @ v1.32.0).
         declined_target_version_upgrade: started_decline,
@@ -2651,6 +2697,7 @@ fn retry_successor_versioning_info(
     }
 
     (inherited.has_execution_versioning_info()
+        || inherited.most_recent_worker_version_stamp.is_some()
         || inherited.declined_target_version_upgrade.is_some())
     .then_some(inherited)
 }
@@ -2708,8 +2755,16 @@ pub(crate) fn build_cron_successor_start(
         run_id: new_run_id,
         workflow_type: state.workflow_type.clone(),
         task_queue: state.task_queue.clone(),
-        deployment: state.deployment.clone(),
-        build_id: state.build_id.clone(),
+        deployment: state
+            .deployment
+            .clone()
+            .filter(|_| started.inherited_build_id.is_none()),
+        build_id: started.inherited_build_id.clone().or_else(|| {
+            state
+                .build_id
+                .clone()
+                .filter(|_| state.deployment.is_some())
+        }),
         versioning_override: state.versioning_override().cloned(),
         workflow_start_delay: timing.minimum_backoff(state),
         completion_callbacks: state.completion_callbacks.clone(),
@@ -4165,6 +4220,7 @@ pub(crate) mod tests {
         assert_eq!(target, Some(version_ref("d", "C")));
         assert_eq!(revision, expected_revision);
         let request = StartWorkflowTaskRequest {
+            worker_version: None,
             logical_seq: state.pending_workflow_task.as_ref().unwrap().logical_seq,
             worker_identity: WorkerIdentity("worker".into()),
             request_id: "start".into(),
@@ -4431,6 +4487,7 @@ pub(crate) mod tests {
     ) -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -4455,6 +4512,8 @@ pub(crate) mod tests {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -5166,6 +5225,7 @@ pub(crate) mod tests {
                 .as_ref()
                 .expect("a non-delayed successor schedules its first workflow task");
             let start_wft = Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: pending.logical_seq,
                 worker_identity: WorkerIdentity("boundary-worker".into()),

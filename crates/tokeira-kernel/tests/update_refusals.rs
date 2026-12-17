@@ -174,6 +174,7 @@ impl Run {
         if pending.started_event_id.is_none() {
             let logical_seq = pending.logical_seq;
             self.apply(Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),

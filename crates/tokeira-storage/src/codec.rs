@@ -108,6 +108,14 @@
 //! (service/matching/task_queue_partition_manager.go:889-950,952-973 @ v1.32.0).
 //! Unversioned is an explicit variant, never an empty build. Both stores
 //! check offers before a commit as well as on read.
+//!
+//! Section 15 ([`WORKFLOW_TASK_BUILD_SECTION`]) keeps the legacy build the
+//! current workflow task last started on, and that start's redirect counter.
+//! Without it a transient retry on the same build gets a Scheduled event of
+//! its own, and a Started event written at completion records no redirect.
+//! An earlier writer drops it on rewrite, with those effects
+//! (service/history/workflow/workflow_task_state_machine.go:113-118,664-683 @ v1.32.0).
+//!
 //! Section [`ACTIVITY_HEARTBEAT_SECTION`] holds each activity's last heartbeat time, and
 //! section [`SIGNAL_COUNT_SECTION`] the run's signal count (signal-update-limits,
 //! criterion 2.8). A reader without the count treats the run as having recorded no
@@ -254,6 +262,10 @@ pub const TARGET_REVISIONS_SECTION: u32 = 13;
 /// applies just its last deployment version. The positional deployment
 /// flag and assignment in the TKW5 activity builds stay authoritative.
 pub const WORKER_OBSERVATIONS_SECTION: u32 = 14;
+
+/// The current workflow task's legacy build and redirect counter, a frozen
+/// postcard `(Option<String>, i64)`. Written only when either is set.
+pub const WORKFLOW_TASK_BUILD_SECTION: u32 = 15;
 
 pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
     state
@@ -966,6 +978,16 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&workers)?,
         });
     }
+    if state.workflow_task_build.is_some() || state.workflow_task_redirect_counter != 0 {
+        let build = state
+            .workflow_task_build
+            .as_ref()
+            .map(|build| build.0.as_str());
+        sections.push(ExtensionSection {
+            tag: WORKFLOW_TASK_BUILD_SECTION,
+            payload: postcard::to_allocvec(&(build, state.workflow_task_redirect_counter))?,
+        });
+    }
     encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
 }
 
@@ -1150,6 +1172,25 @@ pub(crate) fn apply_state_extension(
                         "discarded activity deployment observations for Describe. History and routing remain intact"
                     );
                 }
+            }
+            WORKFLOW_TASK_BUILD_SECTION => {
+                let (build, counter) = decode_exact::<(Option<String>, i64)>(&section.payload)
+                    .ok_or("undecodable workflow task build")?;
+                // Only a started task carries a counter, and the writer
+                // omits an empty section.
+                if build.as_ref().is_some_and(String::is_empty)
+                    || counter < 0
+                    || (build.is_none() && counter == 0)
+                    || (counter != 0
+                        && !state
+                            .pending_workflow_task
+                            .as_ref()
+                            .is_some_and(|task| task.started_event_id.is_some()))
+                {
+                    return Err("invalid workflow task build");
+                }
+                state.workflow_task_build = build.map(tokeira_types::BuildId);
+                state.workflow_task_redirect_counter = counter;
             }
             // A later release's section: its data is safe to drop by rule.
             _ => {}
@@ -2928,6 +2969,47 @@ mod tests {
     }
 
     #[test]
+    fn workflow_task_build_preserves_the_positional_state() {
+        let mut state = layout_state();
+        let old = positional_encoding(&state);
+        assert_eq!(encode_workflow_state(&state).unwrap(), old);
+        state.workflow_task_build = Some(tokeira_types::BuildId("b".into()));
+        state.workflow_task_redirect_counter = 1;
+        let bytes = encode_workflow_state(&state).unwrap();
+        assert_eq!(
+            bytes.strip_prefix(old.as_slice()).unwrap(),
+            &[216, 174, 173, 162, 5, 1, 15, 4, 1, 1, b'b', 2]
+        );
+        assert_eq!(decode_workflow_state(run_key(), &bytes).unwrap(), state);
+        assert_eq!(workflow_state_encoded_len(&state).unwrap(), bytes.len());
+        assert_eq!(positional_encoding(&positional_decode(&bytes)), old);
+
+        let section = |payload: &(Option<&str>, i64)| {
+            encode_extension(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: WORKFLOW_TASK_BUILD_SECTION,
+                    payload: postcard::to_allocvec(payload).unwrap(),
+                }],
+            )
+            .unwrap()
+        };
+        let mut unstarted = layout_state();
+        unstarted.pending_workflow_task = None;
+        let mut kept = unstarted.clone();
+        apply_state_extension(&mut kept, &section(&(Some("b"), 0))).unwrap();
+        assert_eq!(kept.workflow_task_build, state.workflow_task_build);
+        for (mut target, payload) in [
+            (unstarted, (None, 1)),
+            (layout_state(), (Some(""), 0)),
+            (layout_state(), (Some("b"), -1)),
+            (layout_state(), (None, 0)),
+        ] {
+            assert!(apply_state_extension(&mut target, &section(&payload)).is_err());
+        }
+    }
+
+    #[test]
     fn target_revisions_preserve_the_positional_state() {
         let mut state = layout_state();
         state.versioning_info = Some(tokeira_kernel::WorkflowVersioningInfo {
@@ -3548,6 +3630,8 @@ mod tests {
             previous_started_event_id: 3,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -4726,7 +4810,7 @@ mod tests {
             state in arb_state(),
             // Zero is also unknown. Only the contiguous assigned tags have payload rules.
             unknown in proptest::collection::btree_map(
-                prop_oneof![Just(0u32), (WORKER_OBSERVATIONS_SECTION + 1)..64],
+                prop_oneof![Just(0u32), (WORKFLOW_TASK_BUILD_SECTION + 1)..64],
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

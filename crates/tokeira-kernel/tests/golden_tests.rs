@@ -286,6 +286,8 @@ fn make_open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -3276,13 +3278,14 @@ fn start_on(state: WorkflowState, build: &str) -> Result<Transition, Reject> {
     )
 }
 
-// Once a workflow task has completed, a start on any build but the
-// assignment is a task left on an old queue. v1.32.0 refuses it, with or
-// without an assignment, unless a redirect rule supplied redirect info,
-// and Tokeira refuses those rules
+// Once a workflow task has completed, v1.32.0 refuses a start on any build
+// but the assignment, with or without an assignment, unless a redirect rule
+// supplied redirect info, and Tokeira refuses those rules
 // (service/history/workflow/mutable_state_impl.go:3658-3669 @ v1.32.0).
-// Before the first completion the start still assigns the run
-// (service/history/workflow/workflow_task_state_machine.go:224-241 @ v1.32.0).
+// Before the first completion the start still assigns the run and counts a
+// redirect away from an earlier assignment
+// (service/history/workflow/mutable_state_impl.go:3671-3679 and
+// service/history/workflow/workflow_task_state_machine.go:204-243 @ v1.32.0).
 #[test]
 fn a_start_on_another_build_after_a_completion_is_refused() {
     let b = tokeira_types::BuildId("b".into());
@@ -3309,11 +3312,146 @@ fn a_start_on_another_build_after_a_completion_is_refused() {
 
     let mut first = make_open_state_with_pending_wft();
     first.build_id = Some(b);
-    let started = start_on(first, "c").unwrap().next_state;
+    let started = start_on(first, "c").unwrap();
+    assert!(matches!(
+        started.history_events.as_slice(),
+        [event] if matches!(event.kind, HistoryEventKind::WorkflowTaskStarted {
+            build_id_redirect_counter: 1,
+            ..
+        })
+    ));
     assert_eq!(
-        started.assigned_build_id(),
+        started.next_state.assigned_build_id(),
         Some(&tokeira_types::BuildId("c".into()))
     );
+}
+
+fn start_with(state: WorkflowState, worker_version: Option<WorkerVersionStamp>) -> Transition {
+    let logical_seq = state.pending_workflow_task.as_ref().unwrap().logical_seq;
+    let polled_task_queue = state.task_queue.clone();
+    kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                logical_seq,
+                worker_identity: WorkerIdentity("worker-a".into()),
+                request_id: format!("start-{}", logical_seq.0),
+                history_size_bytes: 0,
+                deployment_transition: None,
+                deployment_transition_revision_number: None,
+                target_version_changed_enabled: false,
+                target_revision_number: 0,
+                target_deployment_version: None,
+                polled_task_queue,
+                now: now(),
+            }),
+        )
+        .unwrap()
+}
+
+fn fail_started(state: WorkflowState) -> WorkflowState {
+    let pending = state.pending_workflow_task.clone().unwrap();
+    kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                logical_seq: pending.logical_seq,
+                started_event_id: pending.started_event_id.unwrap(),
+                failure_cause: WorkflowTaskFailedCause::UnhandledCommand,
+                failure_details: None,
+                worker_identity: WorkerIdentity("worker".into()),
+                request: tokeira_types::RequestContext::unattributed(
+                    time::OffsetDateTime::UNIX_EPOCH,
+                ),
+                now: now(),
+                reset_reapply: Vec::new(),
+                terminate_reason: None,
+            }),
+        )
+        .unwrap()
+        .next_state
+}
+
+// Before the first completion an assigned run's retry goes to unversioned
+// workers. Starting there counts a redirect, and leaving the failed
+// attempt's build turns the retry into a normal task. A further retry on
+// the same kind of worker stays transient, and its events written at
+// completion keep the count
+// (common/worker_versioning/worker_versioning.go:286-292,
+// service/history/workflow/mutable_state_impl.go:3671-3679 and
+// service/history/workflow/workflow_task_state_machine.go:113-118,644-685 @ v1.32.0).
+#[test]
+fn an_unversioned_retry_on_an_assigned_run_counts_a_redirect() {
+    let b = tokeira_types::BuildId("b".into());
+    let versioned = WorkerVersionStamp {
+        build_id: "b".into(),
+        use_versioning: true,
+    };
+    let first = start_with(make_open_state_with_pending_wft(), Some(versioned));
+    assert!(matches!(
+        first.history_events.as_slice(),
+        [event] if matches!(event.kind, HistoryEventKind::WorkflowTaskStarted {
+            build_id_redirect_counter: 0,
+            ..
+        })
+    ));
+    assert_eq!(first.next_state.assigned_build_id(), Some(&b));
+
+    let retry = fail_started(first.next_state);
+    let pending = retry.pending_workflow_task.clone().unwrap();
+    assert_eq!(pending.attempt, 2);
+    let converted = start_with(retry, None);
+    let [scheduled, started] = converted.history_events.as_slice() else {
+        panic!(
+            "expected Scheduled and Started, got {:?}",
+            converted.history_events
+        );
+    };
+    assert_eq!(scheduled.happened_at, pending.scheduled_at);
+    assert!(matches!(
+        scheduled.kind,
+        HistoryEventKind::WorkflowTaskScheduled { attempt: 2, .. }
+    ));
+    assert!(matches!(
+        started.kind,
+        HistoryEventKind::WorkflowTaskStarted {
+            attempt: 1,
+            build_id_redirect_counter: 1,
+            scheduled_event_id,
+            ..
+        } if scheduled_event_id == scheduled.event_id
+    ));
+    let state = converted.next_state;
+    assert_eq!(state.assigned_build_id(), Some(&b));
+    let task = state.pending_workflow_task.as_ref().unwrap();
+    assert_eq!(task.attempt, 1);
+    assert_eq!(task.task_type, tokeira_kernel::WorkflowTaskType::Normal);
+
+    let transient = start_with(fail_started(state), None);
+    assert!(transient.history_events.is_empty());
+    let state = transient.next_state;
+    let request = speculative_completion_request(&state, Vec::new());
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    assert!(completed.history_events.iter().any(|event| matches!(
+        event.kind,
+        HistoryEventKind::WorkflowTaskStarted {
+            attempt: 2,
+            build_id_redirect_counter: 1,
+            ..
+        }
+    )));
+    assert_eq!(completed.next_state.workflow_task_build, None);
+    assert_eq!(completed.next_state.workflow_task_redirect_counter, 0);
 }
 
 #[test]

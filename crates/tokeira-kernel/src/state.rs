@@ -131,6 +131,22 @@ pub struct WorkflowState {
     /// Attempt number to assign to the next scheduled
     /// workflow task.
     pub workflow_task_attempt: u32,
+    /// Legacy build the current workflow task's latest attempt started on,
+    /// kept for that task's transient retry. A retry that starts anywhere
+    /// else, on an unversioned worker too, becomes a normal task with its own
+    /// Scheduled event. A completion or a first attempt's schedule clears it
+    /// (`WorkflowTaskBuildId`,
+    /// service/history/workflow/workflow_task_state_machine.go:113-118,664-683,1081-1085 @ v1.32.0).
+    /// Stored in a state extension section, outside the frozen layout.
+    #[serde(skip)]
+    pub workflow_task_build: Option<BuildId>,
+    /// Redirect counter of the started attempt, for a Started event written
+    /// only later. Zero unless the attempt started away from the run's
+    /// assignment before the first completion (`WorkflowTaskBuildIdRedirectCounter`,
+    /// service/history/workflow/workflow_task_state_machine.go:220,240,1167-1168 @ v1.32.0).
+    /// Stored with `workflow_task_build`.
+    #[serde(skip)]
+    pub workflow_task_redirect_counter: i64,
     /// Consecutive workflow-task problems (failures and start-to-close
     /// timeouts) since the last successful WFT completion. Advances under
     /// exactly the same guard as the attempt counter in v1.31.0's
@@ -2278,6 +2294,8 @@ pub(crate) mod tests {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,

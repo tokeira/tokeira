@@ -1776,16 +1776,10 @@ opted-in stamp for b, and a poll on b then picks up the speculative task
 for a new update. The start is refused, and the run keeps no assignment
 and no new history
 (`service/history/workflow/mutable_state_impl.go:3658-3669 @ v1.32.0`).
-Before any completion, a versioned poll assigns the build even when a
-speculative task leaves no events, and a reset can only recover
-assignments recorded in its history prefix. Temporal applies the start
-in memory and skips the write when the completion adds no event or
-normal task
-(`service/history/workflow/workflow_task_state_machine.go:224-243,590-622,742-779`,
-`service/history/api/recordworkflowtaskstarted/api.go:180-182` and
-`service/history/api/respondworkflowtaskcompleted/api.go:665-670 @ v1.32.0`).
-Tokeira commits the assignment with the pending task so the execution
-owner can recover the accepted poll under the same fence after a restart.
+A speculative task is created only when no workflow task is pending, and
+the first workflow task stays pending until it completes, so no
+speculative task starts before the first completion
+(`service/history/api/updateworkflow/api.go:180-199 @ v1.32.0`).
 
 Activity dispatch follows the schedule's choice on each attempt. A
 compatible activity uses the current workflow assignment or, without an
@@ -1840,6 +1834,54 @@ to the stamp's build and refuses its start there, so such a run goes on
 only through its sticky queue, whose starts carry no build
 (`common/worker_versioning/worker_versioning.go:286-288` and
 `service/history/workflow/workflow_task_state_machine.go:651-657 @ v1.32.0`).
+Temporal's first check refuses an unversioned start on an assigned run
+after a completion. Tokeira never meets it: that run's normal tasks go
+only to its build, whose polls carry that build's stamp, a sticky start
+returns before the check, and an inline start uses the stamp of a
+completion that already matched the task's build
+(`service/history/workflow/mutable_state_impl.go:3652-3656`,
+`common/worker_versioning/worker_versioning.go:286-292` and
+`service/history/api/respondworkflowtaskcompleted/api.go:231-243,580-635 @ v1.32.0`).
+
+A start away from an earlier assignment before the first completion
+counts one redirect on its Started event. Before the first completion an
+assigned run's retry goes to unversioned workers, unless the run
+inherited its build, so an unversioned start of a retry whose first
+attempt assigned the run records 1. A transient retry that starts on a
+build other than the failed attempt's, including on an unversioned worker
+after a versioned one, becomes a normal task: a Scheduled event keeps its
+attempt count and schedule time, and the task starts as attempt 1. A
+Started event written later, at completion, keeps the start's count.
+Tokeira keeps no run-level counter, so a start on the assignment records
+zero. Only a versioned start away from the assignment before any
+completion would make it nonzero, and Tokeira offers no such task to
+another build
+(`common/worker_versioning/worker_versioning.go:286-292`,
+`service/history/workflow/mutable_state_impl.go:3671-3679` and
+`service/history/workflow/workflow_task_state_machine.go:113-118,204-243,644-685,1081-1085 @ v1.32.0`).
+v1.32.0's Started event for such a conversion keeps the retry's virtual
+scheduled ID, which differs from the new Scheduled event's ID only when
+events arrived while the retry waited. Tokeira names the new Scheduled
+event.
+
+Matching drops a refused task once
+(`service/matching/matching_engine.go:809-819 @ v1.32.0`). A refusal
+commits nothing in Tokeira, so the dispatch row stays as it was and each
+discovery pass, about once a second, would offer the task to the same
+queue again. The queue home's broker therefore remembers the refused task
+incarnation with its queue, in memory only, and discovery skips it there.
+The refusal cannot change while the incarnation lasts, since only a
+completion or a start moves the build and either ends it. A commit that
+publishes the task again still offers it. The memory keeps the 1024
+latest refusals, and a restart forgets it; each forgotten entry costs one
+more refused start. A forwarded start returns the refusal to the poller's
+node, which owns the offer. A refused task never extends a poll: each
+wait after one stops at the caller's deadline, or without one at the end
+of the poll's first wait. v1.32.0's frontend requires a deadline, and
+matching stops a poll when its context ends
+(`service/frontend/workflow_handler.go:1071-1077`,
+`common/util.go:663-677` and
+`service/matching/matching_engine.go:691-696 @ v1.32.0`).
 
 The run records where an attempt was offered only in the transition that
 moves the build the attempt resolves to. While such attempts exist, only
@@ -1887,7 +1929,9 @@ workflow rules and publishes it without a write, and the run keeps TKW4.
 A run with legacy versioning pays the same. A recorded offer adds a few
 bytes to the state write of the transition that moves the build, which
 the run commits anyway, and keeps the run in TKW5 until the attempt
-starts or is replaced. A run that moves from no build to a build records
+starts or is replaced. An attempt recorded on build b that starts there
+records b as the activity's own build, which keeps TKW5 until the
+activity closes. A run that moves from no build to a build records
 unversioned workers this way, and it has an opted-in stamp from then on.
 A workflow rule that pauses a due attempt still commits the pause.
 Temporal likewise writes nothing for the retry of an activity that
@@ -1960,6 +2004,7 @@ build only when the activity has no workflow assignment
 | Pending activity builds | TKW5 and snapshot version 9 keep the workflow or independent assignment, whether a deployment has started the activity and where a pending offer stays after the run's build moved, a build or an explicit unversioned marker, in activity ID order. Each entry names its schedule event. A run with none of these has no entries and keeps TKW4. Both stores refuse an offer on a started, independent or workflow-arm attempt before a commit as well as on read. | An absent entry means no assignment, deployment start or recorded offer. | A reader limited to TKW4 or snapshot version 8 rejects the newer version. |
 | Pending activity deployments | Section 14 supplies deployment identities for Describe, with an entry only for an activity a deployment worker started. | Missing observations omit the deployment version and dotted string. The assignment and history stamp survive. | Older readers skip section 14 and drop it on rewrite. |
 | Notification revisions | Section 13 holds the last notification, decline and pending start revisions. | A missing section means zero for each revision. Sections 10 and 11 hold update callbacks and Nexus attempts respectively. | Ignores section 13 and drops it on rewrite. |
+| Workflow task build | Section 15 holds the legacy build the current workflow task last started on and that start's redirect counter, written only when either is set. | No build and a zero counter. | Ignores section 15 and drops it on rewrite. A retry on the same build then gets its own Scheduled event, and a Started event written later records zero. |
 | Workflow task start, execution start and continue-as-new close | TKH3 carries the replay revision on a task start and lineage revisions with execution versioning information. | TKHB and TKH2 supply zero. A recorded notification at zero survives replay even after a different decline at zero. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in TKH3 | TKHB and TKH2 supply no override. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | `StartChildWorkflow` command | Optional override or validation error | Only the event is stored. | The event's rollback rule applies. |

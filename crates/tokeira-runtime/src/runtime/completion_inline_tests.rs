@@ -267,7 +267,10 @@ async fn legacy_build_start_after_a_completion_is_refused_without_assigning() {
         ))
     ));
 
-    // The poll drops the refused offer and answers empty, as matching does.
+    // The poll takes the offer from b, drops it when the start is refused and
+    // answers empty, as matching does.
+    let offer = (first.run_key, pending.logical_seq);
+    assert!(runtime.broker.knows_offer(offer).await);
     queue.build_id = Some(build);
     let polled = runtime
         .poll_workflow_task(
@@ -278,6 +281,7 @@ async fn legacy_build_start_after_a_completion_is_refused_without_assigning() {
         .await
         .unwrap();
     assert!(polled.is_none());
+    assert!(!runtime.broker.knows_offer(offer).await);
     let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else {
         panic!("missing run")
     };
@@ -285,6 +289,49 @@ async fn legacy_build_start_after_a_completion_is_refused_without_assigning() {
     assert_eq!(after.pending_workflow_task, before.pending_workflow_task);
     assert_eq!(after.transition_seq, before.transition_seq);
     assert_eq!(store.history_snapshot().await, history);
+    stop(&runtime).await;
+}
+
+// A caller without a deadline gets no fresh wait past its first one, however
+// long the per-wait budget, so refused tasks cannot hold a poll open
+// (common/util.go:663-677 and service/matching/matching_engine.go:691-696 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_refused_start_does_not_extend_a_poll_without_a_caller_deadline() {
+    let (store, runtime, first, mut queue) = fixture().await;
+    let build = BuildId("b".into());
+    let mut reply = completion(&first, false);
+    reply.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
+    });
+    runtime.complete_workflow_task(reply).await.unwrap();
+    admit(&runtime, &first, "new").await;
+    let LoadedRun::Existing(state) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    let offer = (
+        first.run_key,
+        state.pending_workflow_task.unwrap().logical_seq,
+    );
+    assert!(runtime.broker.knows_offer(offer).await);
+    queue.build_id = Some(build);
+    let wait = std::time::Duration::from_secs(1);
+    let polled_at = tokio::time::Instant::now();
+    let polled = runtime
+        .poll_workflow_activation_within(
+            queue,
+            None,
+            false,
+            WorkerIdentity("worker".into()),
+            wait,
+            None,
+            &|| std::time::Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    assert!(polled.is_none());
+    assert!(!runtime.broker.knows_offer(offer).await);
+    assert_eq!(tokio::time::Instant::now(), polled_at + wait);
     stop(&runtime).await;
 }
 

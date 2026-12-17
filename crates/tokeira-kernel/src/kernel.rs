@@ -589,6 +589,8 @@ impl BasicKernel {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -754,6 +756,8 @@ impl BasicKernel {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -953,6 +957,8 @@ impl BasicKernel {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -2087,11 +2093,13 @@ impl BasicKernel {
         if let Some(build) = build {
             // Once a workflow task has completed, only redirect info from a
             // redirect rule lets a start move the assignment, and Tokeira
-            // refuses those rules. A start on any other build is a task left
-            // on an old queue, refused whether or not the run has an
-            // assignment; matching drops it and keeps polling
-            // (service/history/workflow/mutable_state_impl.go:3658-3669,9077-9079
+            // refuses those rules. A start on any other build is refused,
+            // whether or not the run has an assignment; matching drops it and
+            // keeps polling (service/history/workflow/mutable_state_impl.go:3658-3669,9077-9079
             // and service/matching/matching_engine.go:809-819 @ v1.32.0).
+            // An assigned run's task goes only to its build, so the case that
+            // arises is a run without an assignment whose task went to its
+            // stamp's current build (common/worker_versioning/worker_versioning.go:286-295 @ v1.32.0).
             // Before the first completion the run has no activities, so a
             // reassignment moves nothing else
             // (service/history/workflow/workflow_task_state_machine.go:224-241 @ v1.32.0).
@@ -2338,6 +2346,8 @@ impl BasicKernel {
                 }
                 builder.state.pending_workflow_task = None;
                 builder.state.workflow_task_attempt = 1;
+                builder.state.workflow_task_build = None;
+                builder.state.workflow_task_redirect_counter = 0;
                 // M.1: the speculative task was discarded without a trace —
                 // count a rollback (SpeculativeWorkflowTaskRollbacks @ v1.31.0).
                 builder
@@ -2416,7 +2426,7 @@ impl BasicKernel {
                                 .as_ref()
                                 .and_then(|w| w.stamp.as_ref()),
                         ),
-                        build_id_redirect_counter: 0,
+                        build_id_redirect_counter: builder.state.workflow_task_redirect_counter,
                         logical_seq: pending.logical_seq,
                         scheduled_event_id: scheduled,
                         attempt: pending.attempt,
@@ -2475,6 +2485,10 @@ impl BasicKernel {
         );
         builder.state.previous_started_event_id = started_event_id;
         builder.state.workflow_task_attempt = 1;
+        // A completed task leaves no build to compare a retry with
+        // (service/history/workflow/workflow_task_state_machine.go:1098-1123 @ v1.32.0).
+        builder.state.workflow_task_build = None;
+        builder.state.workflow_task_redirect_counter = 0;
         // A successful completion clears the consecutive-problem accumulator
         // and the recorded problem identity — v1.31.0's
         // `afterAddWorkflowTaskCompletedEvent` zeroes
@@ -3971,7 +3985,7 @@ impl BasicKernel {
                     worker_version: builder
                         .state
                         .response_start_stamp(req.worker_version.as_ref()),
-                    build_id_redirect_counter: 0,
+                    build_id_redirect_counter: builder.state.workflow_task_redirect_counter,
                     logical_seq: pending.logical_seq,
                     scheduled_event_id: scheduled,
                     attempt: pending.attempt,
@@ -4105,6 +4119,7 @@ impl BasicKernel {
             // must be real events before the fresh task is scheduled, never
             // buffered behind that old task (workflow_resetter.go @ v1.31.0).
             builder.state.pending_workflow_task = None;
+            builder.state.workflow_task_redirect_counter = 0;
             reset.fail_inflight_activities(&mut builder)?;
         }
         if is_reset {
@@ -4402,6 +4417,7 @@ impl BasicKernel {
                 builder.state.workflow_task_attempt + 1
             };
             builder.state.pending_workflow_task = None;
+            builder.state.workflow_task_redirect_counter = 0;
         } else if flushed > 0 || is_reset || sticky_was_set {
             // Events buffered during the WFT invalidate any continuously-failing
             // (transient) suffix: v1.31.0 resets the next task to a NORMAL,
@@ -4434,6 +4450,9 @@ impl BasicKernel {
             current.started_event_id = None;
             current.started_at = None;
             current.clear_start_target();
+            // The retry keeps the failed attempt's build to compare with its
+            // own start (service/history/workflow/workflow_task_state_machine.go:1081-1085 @ v1.32.0).
+            builder.state.workflow_task_redirect_counter = 0;
             // A failed attempt starts a fresh scheduling/heartbeat window even
             // when its Scheduled event is suppressed
             // (workflow_task_state_machine.go:357-391 @ v1.31.0).
@@ -4842,6 +4861,10 @@ impl BasicKernel {
                 ..
             } => {
                 state.timers.remove(WORKFLOW_START_DELAY_TIMER_ID);
+                if *attempt <= 1 {
+                    state.workflow_task_build = None;
+                }
+                state.workflow_task_redirect_counter = 0;
                 state.pending_workflow_task = Some(PendingWorkflowTask {
                     original_scheduled_at: Some(event.happened_at),
                     task_type: WorkflowTaskType::Normal,
@@ -4875,14 +4898,22 @@ impl BasicKernel {
                 target_revision_number,
                 target_deployment_version,
                 worker_version,
+                build_id_redirect_counter,
                 ..
             } => {
-                if let Some(build) = worker_version
+                let started_build = worker_version
                     .as_ref()
-                    .and_then(crate::WorkerVersionStamp::assigned_build)
-                {
-                    state.assign_build(&build);
+                    .and_then(crate::WorkerVersionStamp::assigned_build);
+                if let Some(build) = &started_build {
+                    state.assign_build(build);
                 }
+                // A retry converted for a new build records its earlier
+                // attempts on the Scheduled event, and starts as attempt 1
+                // (service/history/workflow/workflow_task_state_machine.go:183-202,664-683 @ v1.32.0).
+                // Every other Started event repeats its Scheduled attempt.
+                state.workflow_task_attempt = *attempt;
+                state.workflow_task_build = started_build;
+                state.workflow_task_redirect_counter = *build_id_redirect_counter;
                 // A legacy start could notify a different target at revision
                 // zero despite a decline at zero. The recorded flag is
                 // authoritative for that history, even after the rule changed.
@@ -4958,6 +4989,8 @@ impl BasicKernel {
                 state.add_used_deployment_version(deployment_version.as_ref(), None);
                 state.previous_started_event_id = *started_event_id;
                 state.workflow_task_attempt = 1;
+                state.workflow_task_build = None;
+                state.workflow_task_redirect_counter = 0;
                 // Mirror the hot-path completion reset: success zeroes the
                 // consecutive-problem accumulator and the recorded problem
                 // (v1.31.0's rebuilder funnels the same
@@ -5637,6 +5670,8 @@ fn close_replayed_run(
     state.status = status;
     state.closed_at = Some(closed_at);
     state.pending_workflow_task = None;
+    state.workflow_task_build = None;
+    state.workflow_task_redirect_counter = 0;
     state.sticky = None;
     state.pause_info = None;
     // Pending activities stay, as in a live close (`TransitionBuilder::close`):
@@ -5735,11 +5770,54 @@ fn expect_open(loaded: LoadedRun) -> Result<WorkflowState, Reject> {
     Ok(state)
 }
 
-// Only a legacy redirect increments either task's counter. Tokeira uses
-// the default with rule writes disabled, so live starts have no redirect.
-// A deployment revision or retry attempt is never a substitute
-// (common/dynamicconfig/constants.go:1169-1173, service/frontend/workflow_handler.go:5604-5606
-// and service/history/workflow/mutable_state_impl.go:3658-3679,4363-4377 @ v1.32.0).
+/// A workflow task start's effect on legacy build bookkeeping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LegacyStartRedirect {
+    /// Redirect counter the Started event records.
+    counter: i64,
+    /// The transient retry becomes a normal task with its own Scheduled event.
+    converts: bool,
+}
+
+// Tokeira uses the default with rule writes disabled, so no start carries
+// redirect info and the run's own counter stays zero. The only increment
+// left is a start away from the run's assignment before the first
+// completion: an unversioned worker taking the retry of a task whose first
+// attempt assigned the run, since such a retry is not routed to that build.
+// Activities start only after a completion, where a start away from the
+// assignment is refused, so their counter stays zero. A deployment
+// revision or retry attempt is never a substitute
+// (common/dynamicconfig/constants.go:1169-1173, service/frontend/workflow_handler.go:5604-5606,
+// common/worker_versioning/worker_versioning.go:286-292,
+// service/history/workflow/mutable_state_impl.go:3645-3680,4363-4377 and
+// service/history/workflow/workflow_task_state_machine.go:644-685 @ v1.32.0).
+// Unversioned and sticky starts on a run without an assignment skip the
+// check. Before any check v1.32.0 refuses an unversioned start on an
+// assigned run after a completion; Tokeira never offers such a task to an
+// unversioned worker, and a sticky start is exempt there too.
+fn legacy_start_redirect(
+    state: &WorkflowState,
+    stamp: Option<&crate::WorkerVersionStamp>,
+    sticky_poll: bool,
+    attempt: u32,
+) -> LegacyStartRedirect {
+    let started_build = stamp.and_then(crate::WorkerVersionStamp::assigned_build);
+    let assigned = state.assigned_build_id();
+    if started_build.is_none() && (assigned.is_none() || sticky_poll) {
+        return LegacyStartRedirect::default();
+    }
+    // The comparison uses whatever build the worker reports, even an
+    // opted-out one, while the retry check below uses only a versioned build.
+    let reported = stamp.map_or("", |stamp| stamp.build_id.as_str());
+    LegacyStartRedirect {
+        counter: i64::from(
+            state.previous_started_event_id == 0
+                && assigned.is_some_and(|assigned| assigned.0 != reported),
+        ),
+        converts: attempt > 1 && state.workflow_task_build != started_build,
+    }
+}
+
 impl ActivityState {
     // Control edits fence the old delivery. Its backlog build must not
     // leak into the replacement, even if the attempt number is unchanged:
@@ -9015,6 +9093,7 @@ impl TransitionBuilder {
             self.state.workflow_task_attempt + 1
         };
         self.state.pending_workflow_task = None;
+        self.state.workflow_task_redirect_counter = 0;
         self.schedule_workflow_task();
         true
     }
@@ -9092,7 +9171,7 @@ impl TransitionBuilder {
             pending.started_at.unwrap_or(self.now),
             HistoryEventKind::WorkflowTaskStarted {
                 worker_version: None,
-                build_id_redirect_counter: 0,
+                build_id_redirect_counter: self.state.workflow_task_redirect_counter,
                 logical_seq: pending.logical_seq,
                 scheduled_event_id: scheduled,
                 attempt: pending.attempt,
@@ -9380,6 +9459,12 @@ impl TransitionBuilder {
         let Some(logical_seq) = self.allocate_workflow_task_seq() else {
             return;
         };
+        // Only a retry compares its start with the failed attempt's build
+        // (service/history/workflow/workflow_task_state_machine.go:104,113-118 @ v1.32.0).
+        if self.state.workflow_task_attempt <= 1 {
+            self.state.workflow_task_build = None;
+        }
+        self.state.workflow_task_redirect_counter = 0;
         // A continuously-failing workflow task (attempt > 1) is *transient*: v1.31.0
         // does not persist its WorkflowTaskScheduled event. The scheduled id is the
         // virtual next-event id (last_event_id + 1) and `last_event_id` is NOT
@@ -9506,6 +9591,19 @@ impl TransitionBuilder {
                 req.target_revision_number,
             );
         let attempt = pending.attempt.max(1);
+        let sticky_poll = self.state.sticky.as_ref().is_some_and(|sticky| {
+            !sticky.sticky_queue.0.is_empty() && sticky.sticky_queue == req.polled_task_queue
+        });
+        let started_build = req
+            .worker_version
+            .as_ref()
+            .and_then(crate::WorkerVersionStamp::assigned_build);
+        let redirect = legacy_start_redirect(
+            &self.state,
+            req.worker_version.as_ref(),
+            sticky_poll,
+            attempt,
+        );
         // The count operand is the id the next event would receive at this
         // moment (`GetNextEventID()`, workflow_task_state_machine.go:1452 @
         // v1.31.0): the started id for a persisted start and the virtual
@@ -9537,42 +9635,55 @@ impl TransitionBuilder {
         // invalid (workflow_task_state_machine.go:559-576 @ v1.31.0; the same
         // branch also flips a speculative task's `Type` to NORMAL).
         let suppressed = attempt > 1 || pending.task_type == WorkflowTaskType::Speculative;
-        let new_events_since_schedule =
-            suppressed && pending.scheduled_event_id != self.state.last_event_id + 1;
-        let (scheduled_event_id, started_event_id) = if suppressed && !new_events_since_schedule {
-            (pending.scheduled_event_id, pending.scheduled_event_id + 1)
+        let new_events_since_schedule = !redirect.converts
+            && suppressed
+            && pending.scheduled_event_id != self.state.last_event_id + 1;
+        let converted_scheduled = if redirect.converts {
+            // A retry on another build keeps its attempt count and schedule
+            // time on the Scheduled event, then starts as attempt 1, before
+            // the new-events check can apply
+            // (service/history/workflow/workflow_task_state_machine.go:563-571,664-683 @ v1.32.0).
+            // v1.32.0's Started event keeps the retry's virtual scheduled id;
+            // Tokeira names the event it just wrote. The two differ only when
+            // events arrived while the retry waited, where v1.32.0's id names
+            // one of those events instead.
+            let scheduled = self.emit_at(
+                pending.scheduled_at,
+                HistoryEventKind::WorkflowTaskScheduled {
+                    logical_seq: pending.logical_seq,
+                    task_queue: self.state.current_workflow_task_queue().clone(),
+                    workflow_task_timeout: self.state.workflow_task_timeout,
+                    attempt: pending.attempt,
+                },
+            );
+            self.state.workflow_task_attempt = 1;
+            Some(scheduled)
         } else if new_events_since_schedule {
             self.state.workflow_task_attempt = 1;
-            let scheduled = self.emit(HistoryEventKind::WorkflowTaskScheduled {
+            Some(self.emit(HistoryEventKind::WorkflowTaskScheduled {
                 logical_seq: pending.logical_seq,
                 task_queue: self.state.task_queue.clone(),
                 workflow_task_timeout: self.state.workflow_task_timeout,
                 attempt: 1,
-            });
-            let started = self.emit(HistoryEventKind::WorkflowTaskStarted {
-                worker_version: req.worker_version,
-                build_id_redirect_counter: 0,
-                logical_seq: pending.logical_seq,
-                scheduled_event_id: scheduled,
-                attempt: 1,
-                identity: req.worker_identity.clone(),
-                request_id: req.request_id,
-                history_size_bytes: advice.history_size_bytes,
-                suggest_continue_as_new: advice.suggest_continue_as_new,
-                suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons.clone(),
-                target_worker_deployment_version_changed,
-                target_version_changed_enabled,
-                target_revision_number,
-                target_deployment_version: target_deployment_version.clone(),
-            });
-            (scheduled, started)
+            }))
         } else {
+            None
+        };
+        let (scheduled_event_id, started_event_id) = if suppressed && converted_scheduled.is_none()
+        {
+            (pending.scheduled_event_id, pending.scheduled_event_id + 1)
+        } else {
+            let scheduled_event_id = converted_scheduled.unwrap_or(pending.scheduled_event_id);
             let started = self.emit(HistoryEventKind::WorkflowTaskStarted {
                 worker_version: req.worker_version,
-                build_id_redirect_counter: 0,
+                build_id_redirect_counter: redirect.counter,
                 logical_seq: pending.logical_seq,
-                scheduled_event_id: pending.scheduled_event_id,
-                attempt,
+                scheduled_event_id,
+                attempt: if converted_scheduled.is_some() {
+                    1
+                } else {
+                    attempt
+                },
                 identity: req.worker_identity.clone(),
                 request_id: req.request_id,
                 history_size_bytes: advice.history_size_bytes,
@@ -9583,8 +9694,13 @@ impl TransitionBuilder {
                 target_revision_number,
                 target_deployment_version: target_deployment_version.clone(),
             });
-            (pending.scheduled_event_id, started)
+            (scheduled_event_id, started)
         };
+        // The started attempt's build and counter replace the failed
+        // attempt's, and a late Started event takes this counter
+        // (service/history/workflow/workflow_task_state_machine.go:204-243 @ v1.32.0).
+        self.state.workflow_task_build = started_build;
+        self.state.workflow_task_redirect_counter = redirect.counter;
 
         let current = self
             .state
@@ -9602,7 +9718,7 @@ impl TransitionBuilder {
         // Recorded so a suppressed start's later materialization or synthesis
         // carries exactly this decision (Requirement 2.6).
         current.advice = advice;
-        if new_events_since_schedule {
+        if converted_scheduled.is_some() {
             // The conversion branch persisted real Scheduled/Started — the
             // task is normal from here on (`workflowTask.Type = NORMAL`,
             // workflow_task_state_machine.go:564-566 @ v1.31.0).
@@ -9673,7 +9789,7 @@ impl TransitionBuilder {
                     pending.started_at.unwrap_or(self.now),
                     HistoryEventKind::WorkflowTaskStarted {
                         worker_version: None,
-                        build_id_redirect_counter: 0,
+                        build_id_redirect_counter: self.state.workflow_task_redirect_counter,
                         logical_seq: pending.logical_seq,
                         scheduled_event_id: scheduled,
                         attempt: pending.attempt,
@@ -9752,6 +9868,7 @@ impl TransitionBuilder {
         }
         self.state.sticky = None;
         self.state.pending_workflow_task = None;
+        self.state.workflow_task_redirect_counter = 0;
         if schedule_successor {
             self.schedule_workflow_task();
         }
@@ -10084,13 +10201,17 @@ impl TransitionBuilder {
         // A reserved poll is still a matching start. Apply the recorded
         // stamp before capturing the attempt's build, just as replay does
         // (service/history/workflow/workflow_task_state_machine.go:224-243 @ v1.32.0).
-        if let Some(build) = poller
+        let redirect =
+            legacy_start_redirect(&self.state, poller.worker_version.as_ref(), false, attempt);
+        let started_build = poller
             .worker_version
             .as_ref()
-            .and_then(WorkerVersionStamp::assigned_build)
-        {
-            self.state.assign_build(&build);
+            .and_then(WorkerVersionStamp::assigned_build);
+        if let Some(build) = &started_build {
+            self.state.assign_build(build);
         }
+        self.state.workflow_task_build = started_build;
+        self.state.workflow_task_redirect_counter = redirect.counter;
         let target = self
             .state
             .assigned_build_id()
@@ -10104,7 +10225,7 @@ impl TransitionBuilder {
             self.state.apply_start_target(enabled, target.clone(), -1);
         let started_event_id = self.emit(HistoryEventKind::WorkflowTaskStarted {
             worker_version: poller.worker_version,
-            build_id_redirect_counter: 0,
+            build_id_redirect_counter: redirect.counter,
             logical_seq: pending.logical_seq,
             scheduled_event_id: pending.scheduled_event_id,
             attempt,
@@ -10153,6 +10274,8 @@ impl TransitionBuilder {
         self.state.closed_at = Some(self.now);
         self.schedule_completion_callbacks();
         self.state.pending_workflow_task = None;
+        self.state.workflow_task_build = None;
+        self.state.workflow_task_redirect_counter = 0;
         self.state.sticky = None;
         self.state.pause_info = None;
         self.state.pending_external_signals.clear();
@@ -10590,10 +10713,12 @@ pub enum Reject {
     )]
     CompletionCallbackLimitExceeded { limit: usize, existing: usize },
     /// A start reached the run on a build other than its assignment after a
-    /// workflow task had completed. Without redirect rules this is a task
-    /// left on an old queue; the poll path drops it and keeps polling, as
-    /// matching does with v1.32.0's `ObsoleteDispatchBuildId`
-    /// (service/history/workflow/mutable_state_impl.go:3663-3669 and
+    /// workflow task had completed. Without redirect rules this arises for a
+    /// run with no assignment whose task went to its stamp's current build;
+    /// the poll path drops it and keeps polling, as matching does with
+    /// v1.32.0's `ObsoleteDispatchBuildId`
+    /// (common/worker_versioning/worker_versioning.go:286-288,
+    /// service/history/workflow/mutable_state_impl.go:3663-3669 and
     /// service/matching/matching_engine.go:809-819 @ v1.32.0).
     #[error("dispatch build ID is not the workflow's current build ID")]
     ObsoleteDispatchBuildId,

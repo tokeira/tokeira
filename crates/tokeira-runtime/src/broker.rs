@@ -364,6 +364,44 @@ struct BrokerState {
     sticky_scaling: ScalingBook<(NamespaceId, TaskQueueName)>,
     /// Each queue's poller-scaling limiter and add/dispatch rates.
     scaling: ScalingBook<QueueKey>,
+    refused: RefusedOffers,
+}
+
+/// Offers whose start the execution owner refused because the queue's build
+/// is not the run's build, by task incarnation and queue.
+///
+/// Matching drops such a task once and history schedules no copy on that
+/// build (service/matching/matching_engine.go:809-819 @ v1.32.0). A refusal
+/// commits nothing, so the dispatch row stays as it was and every discovery
+/// pass would admit the task to the same queue again, for every poller there
+/// to refuse. The refusal cannot change while the incarnation lasts: only a
+/// completion or a start moves the build, and either ends the incarnation.
+/// A later commit that publishes the task again still admits it. Memory only
+/// and bounded; forgetting an entry costs one more refused start.
+#[derive(Debug, Default)]
+struct RefusedOffers {
+    keys: HashSet<(OfferKey, QueueKey)>,
+    order: VecDeque<(OfferKey, QueueKey)>,
+}
+
+impl RefusedOffers {
+    const CAPACITY: usize = 1024;
+
+    fn insert(&mut self, key: OfferKey, queue: QueueKey) {
+        if !self.keys.insert((key, queue.clone())) {
+            return;
+        }
+        self.order.push_back((key, queue));
+        if self.order.len() > Self::CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.keys.remove(&oldest);
+        }
+    }
+
+    fn contains(&self, key: OfferKey, queue: &QueueKey) -> bool {
+        self.keys.contains(&(key, queue.clone()))
+    }
 }
 
 impl BrokerState {
@@ -1073,6 +1111,13 @@ impl InMemoryBroker {
         let mut inner = self.inner.lock().await;
         self.expire_locked(&mut inner, Instant::now());
         inner.enqueued.contains(&key) || inner.offers.contains(key)
+    }
+
+    /// Keep discovery from admitting `key` to `queue` again after the owner
+    /// refused its start there for an obsolete build. Call before finishing
+    /// the offer, whose capacity notice can start a discovery pass.
+    pub(crate) async fn refuse_offer(&self, key: OfferKey, queue: QueueKey) {
+        self.inner.lock().await.refused.insert(key, queue);
     }
 
     pub(crate) async fn finish_offer(&self, key: OfferKey, entered_at: Instant) {
@@ -1939,6 +1984,14 @@ impl InMemoryBroker {
             {
                 metrics::counter!(runtime_metrics::WORKFLOW_OFFER_SATURATION_TOTAL, "bound" => "count").increment(1);
                 return outcome.record(OfferAdmission::Full);
+            }
+            // Only discovery rereads a row the refusal left unchanged. Like a
+            // known offer, the skip keeps the page moving past this row.
+            if matches!(source, Some(OfferSource::Discovered))
+                && inner.refused.contains(dedupe_key, &queue)
+            {
+                reservation.1 = true;
+                return outcome.record(OfferAdmission::Known);
             }
             inner
                 .acquisitions

@@ -937,7 +937,8 @@ where
     /// matched task turns out stale and is discarded, the poll waits again for
     /// `rewait()`, which the caller computes afresh each time, as v1.32.0's
     /// matching computes each `pollTask`'s wait and jitter anew
-    /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+    /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`). No wait
+    /// runs past `caller_deadline`, or without one, past the end of the first.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_workflow_activation_within(
         &self,
@@ -954,6 +955,13 @@ where
         self.ready().await?;
         let _demand = (!is_sticky).then(|| self.register_workflow_poll(&queue));
         let mut deadline = tokio::time::Instant::now() + timeout_after;
+        // v1.32.0 refuses a poll without a deadline, and every fresh wait ends
+        // by the caller's (service/frontend/workflow_handler.go:1071-1077,
+        // common/util.go:663-677 and
+        // service/matching/matching_engine.go:691-696,3049 @ v1.32.0). The first
+        // wait stands in for a caller that gave none, so discarded tasks that
+        // keep coming back cannot hold the poll open for ever.
+        let last_deadline = caller_deadline.unwrap_or(deadline);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let polled = match self
@@ -1026,7 +1034,7 @@ where
                                 ?error,
                                 "discarded superseded workflow task from broker; re-polling"
                             );
-                            deadline = tokio::time::Instant::now() + rewait();
+                            deadline = (tokio::time::Instant::now() + rewait()).min(last_deadline);
                             continue;
                         }
                         Err(error) if error.is::<crate::RetryableWorkflowTaskStart>() => {
@@ -1924,6 +1932,7 @@ where
             tokeira.attempt = tracing::field::Empty,
         );
         let offer_key = (offered.run_key, offered.logical_seq);
+        let offered_queue = offered.queue.clone();
         let entered_at = stamp.entered_at;
         let result = if stamp
             .cancel
@@ -1950,6 +1959,15 @@ where
             .instrument(span.clone())
             .await
         };
+        if result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<crate::lane::KernelRejected>()
+                .is_some_and(|rejected| {
+                    rejected.0 == tokeira_kernel::Reject::ObsoleteDispatchBuildId
+                })
+        }) {
+            self.broker.refuse_offer(offer_key, offered_queue).await;
+        }
         // Ambiguous failures and cancelled futures keep only the bounded lease.
         // A late outcome cannot remove a replacement admitted after that lease.
         if result.is_ok()
@@ -4494,6 +4512,8 @@ pub(crate) mod tests {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,

@@ -3796,11 +3796,20 @@ async fn legacy_build_retry_and_buffered_query_survive_discarded_observations() 
         );
         if !inherited {
             // The source stamp sent the first poll to b, but that poll's
-            // assignment alone leaves the retry on assignment rules
-            // (common/worker_versioning/worker_versioning.go:286-295 @ v1.32.0).
+            // assignment alone leaves the retry on assignment rules. The
+            // unversioned start counts a redirect and, having left b, turns
+            // the retry into a normal attempt-1 task
+            // (common/worker_versioning/worker_versioning.go:286-295,
+            // service/history/workflow/mutable_state_impl.go:3671-3679 and
+            // service/history/workflow/workflow_task_state_machine.go:664-683 @ v1.32.0).
             let retry = retry.await.expect("retry on the unversioned queue");
             assert_eq!(retry.workflow_execution, Some(execution));
-            assert_eq!(retry.attempt, 2);
+            assert_eq!(retry.attempt, 1);
+            let LoadedRun::Existing(run) = restored.load_run(key).await.unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(run.workflow_task_redirect_counter, 1);
+            assert_eq!(run.assigned_build_id().unwrap().0, "b");
             continue;
         }
         let query = grpc.query_workflow(Request::new(workflowservice::QueryWorkflowRequest {

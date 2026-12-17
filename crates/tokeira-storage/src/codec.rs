@@ -111,10 +111,17 @@
 //!
 //! Section 15 ([`WORKFLOW_TASK_BUILD_SECTION`]) keeps the legacy build the
 //! current workflow task last started on, and that start's redirect counter.
-//! Without it a transient retry on the same build gets a Scheduled event of
-//! its own, and a Started event written at completion records no redirect.
-//! An earlier writer drops it on rewrite, with those effects
+//! An earlier writer drops it on rewrite. A transient retry on the same build
+//! then gets a Scheduled event of its own, a retry that moves from a build to
+//! unversioned workers stays transient, and a Started event written at
+//! completion records no redirect
 //! (service/history/workflow/workflow_task_state_machine.go:113-118,664-683 @ v1.32.0).
+//! Each effect touches only the workflow task in flight at the rollback, and
+//! the history still replays: a retry that stays transient writes its
+//! Scheduled and Started events at completion, as any transient retry does,
+//! and reports its running attempt count instead of 1. A missing section
+//! cannot mean "unknown" instead, because the writer omits it whenever the
+//! build and counter are empty, as on every unversioned run.
 //!
 //! Section [`ACTIVITY_HEARTBEAT_SECTION`] holds each activity's last heartbeat time, and
 //! section [`SIGNAL_COUNT_SECTION`] the run's signal count (signal-update-limits,
@@ -808,6 +815,27 @@ pub(crate) fn validate_state_extension(
         }
         validate_held_requests(id, requests)?;
     }
+    validate_workflow_task_build(state)
+}
+
+/// The rules section 15 must meet, checked by the reader and before every
+/// commit so that no store writes a run it cannot read back.
+fn validate_workflow_task_build(state: &WorkflowState) -> std::result::Result<(), &'static str> {
+    // Unversioned is no build rather than an empty one, and only a started
+    // task carries a counter: the next start sets its own.
+    if state
+        .workflow_task_build
+        .as_ref()
+        .is_some_and(|build| build.0.is_empty())
+        || state.workflow_task_redirect_counter < 0
+        || (state.workflow_task_redirect_counter != 0
+            && !state
+                .pending_workflow_task
+                .as_ref()
+                .is_some_and(|task| task.started_event_id.is_some()))
+    {
+        return Err("invalid workflow task build");
+    }
     Ok(())
 }
 
@@ -1176,21 +1204,13 @@ pub(crate) fn apply_state_extension(
             WORKFLOW_TASK_BUILD_SECTION => {
                 let (build, counter) = decode_exact::<(Option<String>, i64)>(&section.payload)
                     .ok_or("undecodable workflow task build")?;
-                // Only a started task carries a counter, and the writer
-                // omits an empty section.
-                if build.as_ref().is_some_and(String::is_empty)
-                    || counter < 0
-                    || (build.is_none() && counter == 0)
-                    || (counter != 0
-                        && !state
-                            .pending_workflow_task
-                            .as_ref()
-                            .is_some_and(|task| task.started_event_id.is_some()))
-                {
+                // The writer omits an empty section.
+                if build.is_none() && counter == 0 {
                     return Err("invalid workflow task build");
                 }
                 state.workflow_task_build = build.map(tokeira_types::BuildId);
                 state.workflow_task_redirect_counter = counter;
+                validate_workflow_task_build(state)?;
             }
             // A later release's section: its data is safe to drop by rule.
             _ => {}
@@ -3006,6 +3026,25 @@ mod tests {
             (layout_state(), (None, 0)),
         ] {
             assert!(apply_state_extension(&mut target, &section(&payload)).is_err());
+        }
+
+        // A commit refuses each state the reader would refuse, before
+        // either store writes it.
+        let mut unstarted = layout_state();
+        unstarted.pending_workflow_task = None;
+        unstarted.workflow_task_redirect_counter = 1;
+        let mut empty = layout_state();
+        empty.workflow_task_build = Some(tokeira_types::BuildId(String::new()));
+        let mut negative = layout_state();
+        negative.workflow_task_redirect_counter = -1;
+        for run in [unstarted, empty, negative] {
+            let expected = "invalid workflow task build";
+            assert_eq!(validate_state_extension(&run), Err(expected));
+            assert_eq!(defect(encode_workflow_state(&run).unwrap_err()), expected);
+            assert_eq!(
+                defect(workflow_state_encoded_len(&run).unwrap_err()),
+                expected
+            );
         }
     }
 

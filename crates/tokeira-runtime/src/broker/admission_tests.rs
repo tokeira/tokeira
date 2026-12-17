@@ -633,9 +633,16 @@ fn refused_offers_forget_the_oldest_beyond_their_bound() {
     for id in 0..=capacity {
         refused.insert(key(id), refused_queue.clone());
     }
-    refused.insert(key(1), refused_queue.clone());
     assert!(!refused.contains(key(0), &refused_queue));
     assert!(refused.contains(key(1), &refused_queue));
     assert!(refused.contains(key(capacity), &refused_queue));
+
+    // A second refusal does not renew the first, so it is still forgotten next.
+    refused.insert(key(1), refused_queue.clone());
+    refused.insert(key(capacity + 1), refused_queue.clone());
+    assert!(!refused.contains(key(1), &refused_queue));
+    assert!(refused.contains(key(2), &refused_queue));
+    assert!(refused.contains(key(capacity + 1), &refused_queue));
     assert_eq!(refused.order.len(), RefusedOffers::CAPACITY);
+    assert_eq!(refused.queues.len(), RefusedOffers::CAPACITY);
 }

@@ -877,7 +877,7 @@ impl<R: RunRepository + 'static> DiscoveryPass<R> {
         self.run_once().await;
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     /// Drain admitted slices without turning completion into another admission pass.
     pub(crate) async fn join(&mut self) {
         while self.slices.join_next().await.is_some() {}

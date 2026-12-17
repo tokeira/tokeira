@@ -1776,10 +1776,24 @@ opted-in stamp for b, and a poll on b then picks up the speculative task
 for a new update. The start is refused, and the run keeps no assignment
 and no new history
 (`service/history/workflow/mutable_state_impl.go:3658-3669 @ v1.32.0`).
-A speculative task is created only when no workflow task is pending, and
-the first workflow task stays pending until it completes, so no
-speculative task starts before the first completion
-(`service/history/api/updateworkflow/api.go:180-199 @ v1.32.0`).
+An update creates a speculative task whenever no workflow task is
+pending, and unlike a signal it does not wait for the first task's
+backoff. So during a start delay, a cron wait or a retry backoff, an
+update's speculative task can start before any completion
+(`service/history/api/updateworkflow/api.go:180-199` and
+`service/history/api/signalworkflow/api.go:74-75 @ v1.32.0`). For
+example, a retry successor whose source stamp opts in to b sends that
+task to b (`common/worker_versioning/worker_versioning.go:286-288 @ v1.32.0`),
+and the versioned start assigns b even though the speculative task leaves
+no events. Temporal applies that start in memory and skips the write when
+the completion adds no event or normal task
+(`service/history/workflow/workflow_task_state_machine.go:224-243,590-622,742-779`,
+`service/history/api/recordworkflowtaskstarted/api.go:180-182` and
+`service/history/api/respondworkflowtaskcompleted/api.go:665-670 @ v1.32.0`).
+Tokeira commits the assignment with the pending task, so the execution
+owner can recover the accepted poll under the same fence after a
+restart. A reset recovers only assignments recorded in its history
+prefix, so it does not see this one.
 
 Activity dispatch follows the schedule's choice on each attempt. A
 compatible activity uses the current workflow assignment or, without an
@@ -1859,10 +1873,20 @@ another build
 (`common/worker_versioning/worker_versioning.go:286-292`,
 `service/history/workflow/mutable_state_impl.go:3671-3679` and
 `service/history/workflow/workflow_task_state_machine.go:113-118,204-243,644-685,1081-1085 @ v1.32.0`).
-v1.32.0's Started event for such a conversion keeps the retry's virtual
-scheduled ID, which differs from the new Scheduled event's ID only when
-events arrived while the retry waited. Tokeira names the new Scheduled
-event.
+Tokeira deliberately departs from v1.32.0 on which Scheduled event a
+conversion's start names. Tokeira's Started event, poll response and
+completion name the Scheduled event the conversion wrote. v1.32.0
+captures the ID before converting and builds the started task from that
+captured ID, so all three keep the retry's provisional ID
+(`service/history/workflow/workflow_task_state_machine.go:203-222,477,563,610-622,677-680`
+and `service/history/api/recordworkflowtaskstarted/api.go:417 @ v1.32.0`).
+The two IDs differ only when events arrived while the retry waited. In
+that case v1.32.0 cannot rebuild its own history: the rebuild looks the
+task up by the Started event's ID and fails with "unable to find workflow
+task"
+(`service/history/workflow/mutable_state_rebuilder.go:233-247` and
+`service/history/workflow/workflow_task_state_machine.go:184-188,1217-1224 @ v1.32.0`).
+Copying the ID would break Tokeira's replay and resets the same way.
 
 Matching drops a refused task once
 (`service/matching/matching_engine.go:809-819 @ v1.32.0`). A refusal
@@ -2004,7 +2028,7 @@ build only when the activity has no workflow assignment
 | Pending activity builds | TKW5 and snapshot version 9 keep the workflow or independent assignment, whether a deployment has started the activity and where a pending offer stays after the run's build moved, a build or an explicit unversioned marker, in activity ID order. Each entry names its schedule event. A run with none of these has no entries and keeps TKW4. Both stores refuse an offer on a started, independent or workflow-arm attempt before a commit as well as on read. | An absent entry means no assignment, deployment start or recorded offer. | A reader limited to TKW4 or snapshot version 8 rejects the newer version. |
 | Pending activity deployments | Section 14 supplies deployment identities for Describe, with an entry only for an activity a deployment worker started. | Missing observations omit the deployment version and dotted string. The assignment and history stamp survive. | Older readers skip section 14 and drop it on rewrite. |
 | Notification revisions | Section 13 holds the last notification, decline and pending start revisions. | A missing section means zero for each revision. Sections 10 and 11 hold update callbacks and Nexus attempts respectively. | Ignores section 13 and drops it on rewrite. |
-| Workflow task build | Section 15 holds the legacy build the current workflow task last started on and that start's redirect counter, written only when either is set. | No build and a zero counter. | Ignores section 15 and drops it on rewrite. A retry on the same build then gets its own Scheduled event, and a Started event written later records zero. |
+| Workflow task build | Section 15 holds the legacy build the current workflow task last started on and that start's redirect counter, written only when either is set. | No build and a zero counter. | Ignores section 15 and drops it on rewrite. A retry on the same build then gets its own Scheduled event, a retry that moves from a build to unversioned workers stays transient, and a Started event written later records zero. Each effect touches only the workflow task in flight at the rollback, and the history still replays: a retry that stays transient writes its events at completion, as any transient retry does, and reports its running attempt count instead of 1. A missing section cannot mean "unknown", because the writer omits it whenever the build and counter are empty, as on every unversioned run. |
 | Workflow task start, execution start and continue-as-new close | TKH3 carries the replay revision on a task start and lineage revisions with execution versioning information. | TKHB and TKH2 supply zero. A recorded notification at zero survives replay even after a different decline at zero. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in TKH3 | TKHB and TKH2 supply no override. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | `StartChildWorkflow` command | Optional override or validation error | Only the event is stored. | The event's rollback rule applies. |

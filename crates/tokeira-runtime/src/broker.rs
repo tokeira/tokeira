@@ -376,11 +376,15 @@ struct BrokerState {
 /// pass would admit the task to the same queue again, for every poller there
 /// to refuse. The refusal cannot change while the incarnation lasts: only a
 /// completion or a start moves the build, and either ends the incarnation.
-/// A later commit that publishes the task again still admits it. Memory only
-/// and bounded; forgetting an entry costs one more refused start.
+/// A later commit that publishes the task again still admits it. Memory only,
+/// holding at most [`Self::CAPACITY`] refusals and forgetting them first in,
+/// first out by first refusal: refusing the same offer again does not renew
+/// it. Forgetting an entry costs one more refused start.
 #[derive(Debug, Default)]
 struct RefusedOffers {
-    keys: HashSet<(OfferKey, QueueKey)>,
+    // Keyed by incarnation so the discovery check needs no owned queue key.
+    // A task is refused on few queues, so each list stays short.
+    queues: HashMap<OfferKey, Vec<QueueKey>>,
     order: VecDeque<(OfferKey, QueueKey)>,
 }
 
@@ -388,19 +392,27 @@ impl RefusedOffers {
     const CAPACITY: usize = 1024;
 
     fn insert(&mut self, key: OfferKey, queue: QueueKey) {
-        if !self.keys.insert((key, queue.clone())) {
+        let queues = self.queues.entry(key).or_default();
+        if queues.contains(&queue) {
             return;
         }
+        queues.push(queue.clone());
         self.order.push_back((key, queue));
         if self.order.len() > Self::CAPACITY
-            && let Some(oldest) = self.order.pop_front()
+            && let Some((oldest, oldest_queue)) = self.order.pop_front()
+            && let Some(queues) = self.queues.get_mut(&oldest)
         {
-            self.keys.remove(&oldest);
+            queues.retain(|queue| *queue != oldest_queue);
+            if queues.is_empty() {
+                self.queues.remove(&oldest);
+            }
         }
     }
 
     fn contains(&self, key: OfferKey, queue: &QueueKey) -> bool {
-        self.keys.contains(&(key, queue.clone()))
+        self.queues
+            .get(&key)
+            .is_some_and(|queues| queues.contains(queue))
     }
 }
 

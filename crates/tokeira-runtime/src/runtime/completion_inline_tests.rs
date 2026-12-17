@@ -292,6 +292,97 @@ async fn legacy_build_start_after_a_completion_is_refused_without_assigning() {
     stop(&runtime).await;
 }
 
+// A refused start commits nothing, so the task's dispatch row stays and every
+// discovery pass reads it again. The refused poll's record keeps discovery
+// from offering the task to the same queue, as matching drops it once
+// (service/matching/matching_engine.go:809-819 @ v1.32.0).
+#[tokio::test]
+async fn discovery_does_not_readmit_a_task_whose_start_was_refused() {
+    let (store, runtime, first, mut queue) = fixture().await;
+    let build = BuildId("b".into());
+    let mut reply = completion(&first, false);
+    reply.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
+    });
+    runtime.complete_workflow_task(reply).await.unwrap();
+    let now = runtime.clock.now();
+    runtime
+        .signal_workflow(
+            ExecutionRef {
+                namespace_id: first.origin.namespace_id,
+                workflow_id: first.workflow_id.clone(),
+                run_id: Some(first.run_id),
+            },
+            SignalRequest {
+                signal_name: "signal".into(),
+                input: Payloads::default(),
+                header: None,
+                links: Vec::new(),
+                request: RequestContext {
+                    request_id: RequestId("signal".into()),
+                    ..RequestContext::unattributed(now)
+                },
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    let LoadedRun::Existing(state) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert!(state.assigned_build_id().is_none());
+    let pending = state.pending_workflow_task.clone().unwrap();
+    assert_eq!(pending.task_type, WorkflowTaskType::Normal);
+    let offer = (first.run_key, pending.logical_seq);
+    queue.build_id = Some(build);
+    let polled = runtime
+        .poll_workflow_task(
+            queue.clone(),
+            WorkerIdentity("worker".into()),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(polled.is_none());
+    assert!(!runtime.broker.knows_offer(offer).await);
+
+    let registry = crate::discovery::DiscoveryRegistry::default();
+    let home =
+        crate::discovery::QueueHomeProvider::local_home(runtime.discovery.1.as_ref(), &queue)
+            .unwrap();
+    let _demand = registry.register_poll(queue.clone(), home, tokio::time::Instant::now());
+    let mut pass = crate::discovery::DiscoveryPass::new(
+        crate::discovery::WorkflowSource {
+            repo: runtime.repo.clone(),
+            registry: runtime.worker_deployment_registry.clone(),
+        },
+        registry,
+        runtime.broker.clone(),
+        crate::activity_discovery::ActivityDiscovery {
+            source: Arc::new(crate::activity_discovery::ActivitySource {
+                repo: runtime.repo.clone(),
+                registry: runtime.worker_deployment_registry.clone(),
+                owner: runtime.shard_owner.clone(),
+            }),
+            registry: crate::activity_discovery::ActivityDiscoveryRegistry::default(),
+            broker: runtime.activity_broker.clone(),
+            clock: runtime.clock.clone(),
+        },
+        tokio_util::sync::CancellationToken::new(),
+        None,
+    );
+    pass.run_once().await;
+    pass.join().await;
+    assert!(!runtime.broker.knows_offer(offer).await);
+    let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert_eq!(after.pending_workflow_task, state.pending_workflow_task);
+    assert_eq!(after.transition_seq, state.transition_seq);
+    stop(&runtime).await;
+}
+
 // A caller without a deadline gets no fresh wait past its first one, however
 // long the per-wait budget, so refused tasks cannot hold a poll open
 // (common/util.go:663-677 and service/matching/matching_engine.go:691-696 @ v1.32.0).

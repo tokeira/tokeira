@@ -3352,6 +3352,10 @@ fn start_with(state: WorkflowState, worker_version: Option<WorkerVersionStamp>) 
 }
 
 fn fail_started(state: WorkflowState) -> WorkflowState {
+    fail_started_transition(state).next_state
+}
+
+fn fail_started_transition(state: WorkflowState) -> Transition {
     let pending = state.pending_workflow_task.clone().unwrap();
     kernel()
         .apply(
@@ -3374,7 +3378,6 @@ fn fail_started(state: WorkflowState) -> WorkflowState {
             }),
         )
         .unwrap()
-        .next_state
 }
 
 // Before the first completion an assigned run's retry goes to unversioned
@@ -3385,6 +3388,56 @@ fn fail_started(state: WorkflowState) -> WorkflowState {
 // (common/worker_versioning/worker_versioning.go:286-292,
 // service/history/workflow/mutable_state_impl.go:3671-3679 and
 // service/history/workflow/workflow_task_state_machine.go:113-118,644-685 @ v1.32.0).
+// A redirect count belongs to a started attempt, and the next start sets
+// its own (service/history/workflow/workflow_task_state_machine.go:204-243 @ v1.32.0).
+// Replay ends a failed or timed-out attempt's count as the live paths do, so
+// a replayed retry never holds a count the reader refuses on an unstarted task.
+#[test]
+fn replay_drops_the_redirect_count_of_an_attempt_that_fails_or_times_out() {
+    let start_req = make_start_request();
+    let versioned = WorkerVersionStamp {
+        build_id: "b".into(),
+        use_versioning: true,
+    };
+    for timed_out in [false, true] {
+        let start = kernel()
+            .apply(LoadedRun::Absent, Command::Start(start_req.clone()))
+            .unwrap();
+        let first = start_with(start.next_state.clone(), Some(versioned.clone()));
+        let failed = fail_started_transition(first.next_state.clone());
+        let converted = start_with(failed.next_state.clone(), None);
+        assert_eq!(converted.next_state.workflow_task_redirect_counter, 1);
+        let pending = converted.next_state.pending_workflow_task.clone().unwrap();
+        let ended = if timed_out {
+            kernel()
+                .apply(
+                    LoadedRun::Existing(converted.next_state.clone()),
+                    Command::WorkflowTaskTimedOut(WorkflowTaskTimedOutRequest {
+                        logical_seq: pending.logical_seq,
+                        started_event_id: pending.started_event_id.unwrap(),
+                        timeout_type: WorkflowTaskTimeoutType::StartToClose,
+                        now: now(),
+                    }),
+                )
+                .unwrap()
+        } else {
+            fail_started_transition(converted.next_state.clone())
+        };
+        assert_eq!(ended.next_state.workflow_task_redirect_counter, 0);
+        let history = [start, first, failed, converted, ended]
+            .iter()
+            .flat_map(|transition| transition.history_events.clone())
+            .collect::<Vec<_>>();
+        let replayed = kernel()
+            .replay_history_prefix(replay_context_from_start(&start_req), &history)
+            .unwrap();
+        assert_eq!(
+            replayed.workflow_task_redirect_counter, 0,
+            "timed out: {timed_out}"
+        );
+    }
+}
+
 #[test]
 fn an_unversioned_retry_on_an_assigned_run_counts_a_redirect() {
     let b = tokeira_types::BuildId("b".into());

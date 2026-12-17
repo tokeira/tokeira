@@ -5030,6 +5030,9 @@ impl BasicKernel {
                         .saturating_add(1);
                     state.last_workflow_task_problem =
                         Some(WorkflowTaskProblem::Failed(failure_cause.clone()));
+                    // The retry keeps the failed attempt's build but not its
+                    // count, as on the live failure path.
+                    state.workflow_task_redirect_counter = 0;
                     let attempt = state
                         .pending_workflow_task
                         .as_ref()
@@ -5082,6 +5085,9 @@ impl BasicKernel {
                     state.last_workflow_task_problem =
                         Some(WorkflowTaskProblem::TimedOutStartToClose);
                 }
+                // As on the live timeout path, the retry keeps the timed-out
+                // attempt's build but not its count.
+                state.workflow_task_redirect_counter = 0;
                 let attempt = state
                     .pending_workflow_task
                     .as_ref()
@@ -9643,10 +9649,18 @@ impl TransitionBuilder {
             // time on the Scheduled event, then starts as attempt 1, before
             // the new-events check can apply
             // (service/history/workflow/workflow_task_state_machine.go:563-571,664-683 @ v1.32.0).
-            // v1.32.0's Started event keeps the retry's virtual scheduled id;
-            // Tokeira names the event it just wrote. The two differ only when
-            // events arrived while the retry waited, where v1.32.0's id names
-            // one of those events instead.
+            // Deliberate difference: the Started event, the poll response
+            // and the completion name the Scheduled event just written.
+            // v1.32.0 captures the id before the conversion and builds the
+            // started task from it, so all three keep the retry's provisional
+            // id (service/history/workflow/workflow_task_state_machine.go:203-222,477,563,610-622,677-680
+            // and service/history/api/recordworkflowtaskstarted/api.go:417 @ v1.32.0).
+            // The two ids differ only when events arrived while the retry
+            // waited. v1.32.0 cannot rebuild that history: its rebuild looks
+            // the task up by the Started event's id and fails
+            // (service/history/workflow/mutable_state_rebuilder.go:233-247 and
+            // service/history/workflow/workflow_task_state_machine.go:184-188,1217-1224 @ v1.32.0).
+            // Copying the id would break Tokeira's replay the same way.
             let scheduled = self.emit_at(
                 pending.scheduled_at,
                 HistoryEventKind::WorkflowTaskScheduled {
@@ -10203,6 +10217,12 @@ impl TransitionBuilder {
         // (service/history/workflow/workflow_task_state_machine.go:224-243 @ v1.32.0).
         let redirect =
             legacy_start_redirect(&self.state, poller.worker_version.as_ref(), false, attempt);
+        // Only a new run's first task reaches a reserved poller, so there is
+        // no failed attempt whose build a conversion would compare with.
+        debug_assert!(
+            !redirect.converts,
+            "a reserved start takes only a new run's first attempt"
+        );
         let started_build = poller
             .worker_version
             .as_ref()

@@ -360,3 +360,8 @@ has a required property-based test task. Corpus checkpoints run the named suites
       combines depth failures with malformed syntax and conversion errors.
       Both stack tests exercise the parser on 1 MiB threads.
     - _Requirements: 1.5, 2.9, 13.13_
+  - [x] 3.14 Check outer UNION arms and parenthesised COLLATE operands and
+    preserve the batch parser's error text.
+    - DONE. Tests cover both arms at the depth boundary, syntax precedence,
+      the converter's COLLATE diagnostics and exact batch validation errors.
+    - _Requirements: 2.4, 2.9–2.10, 13.4, 13.16_

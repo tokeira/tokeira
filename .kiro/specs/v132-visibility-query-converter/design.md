@@ -183,15 +183,22 @@ for a statement Tokeira never sends.
 | Temporal supplies a default division only when the query omits it (`common/persistence/visibility/store/query/converter.go:201-232,507-509 @ v1.32.0`). | Tokeira applies the endpoint's archetype after conversion in `query_service.rs`. | A division predicate can narrow the result. It cannot make an activity appear in a workflow response or a workflow in an activity response. |
 | `GROUP BY` is part of the converted query; the SQL list statement ignores it (`postgresql/query_converter.go:127-181`). | Same: the parser returns the group field; list ignores it, count uses it. | Direct match. |
 
-**Top-level UNION.** Tokeira returns `INVALID_ARGUMENT` for a `UNION`
-that extends the outer statement. For example, `WorkflowId = 'a' UNION SELECT 1`
-reports a syntax error at position 50 near `'union'`. Temporal asserts the
-parsed statement to `*sqlparser.Select` and reads `Limit` through the nil
-pointer that a `*sqlparser.Union` yields
+**Top-level UNION.** Syntax and depth checks cover the entire statement
+before conversion. A filter with a sum of 998 literals in either arm
+reaches depth 1,000 and gives `max ast depth reached` (sqlparser v0.1.0
+`ast.go:54-67,115-129,458-467`). A valid statement below that limit passes
+the batch syntax check (`service/frontend/workflow_handler.go:5765-5771 @ v1.32.0`).
+
+For visibility reads Tokeira reports the first outer `UNION` as
+`INVALID_ARGUMENT` only after those checks succeed. For example,
+`WorkflowId = 'a' UNION SELECT 1` reports a syntax error at position 50
+near `'union'`. Temporal's type assertion to `*sqlparser.Select` yields
+a nil pointer for a `*sqlparser.Union`. The converter reads `Limit`
+through that pointer
 (`common/persistence/visibility/store/query/converter.go:247-266 @ v1.32.0`).
 The frontend recovers the panic as `INTERNAL` with
 `runtime error: invalid memory address or nil pointer dereference`
-(`service/frontend/workflow_handler.go:2866-2867 @ v1.32.0` and
+(`service/frontend/workflow_handler.go:2729-2730,2866-2867 @ v1.32.0` and
 `common/log/panic.go:15-27 @ v1.32.0`). Tokeira deliberately reports the
 offending input because a recovered server panic is an implementation
 failure and gives the caller no useful location. A `UNION` inside a
@@ -319,12 +326,16 @@ only: no registry, no types.
 - Output: a private syntax tree with field names and SQL spellings, literals tagged
   string/int/float/bool, signed literals kept as a sign over a literal, and the
   `GROUP BY`, `ORDER BY` and `LIMIT` clauses.
-- Failure: `ParseError(String)` carrying the text after `invalid query: `. Unparsable
-  input yields `malformed SQL query: syntax error at position <n> near '<token>'`, the
-  shape `sqlparser` prints (`Tokenizer.Error`, `github.com/temporalio/sqlparser@v0.1.0`
-  `token.go:434-441`). `<n>` counts from the start of the statement `1.32.0` actually
-  parses, `select * from table1 where ` followed by the query (`converter.go:245-249 @
-  v1.32.0`), so it is the query offset plus that prefix's length.
+- Statement parsing returns the parser's own text. Only the visibility
+  converter adds `malformed SQL query: ` to a parser error. Positions count
+  from the start of the SQL statement (sqlparser v0.1.0 `token.go:434-441`).
+  For example, empty parentheses fail at position 30 after
+  `select * from table1 where ` and at position 29 after the batch prefix
+  `select * from dummy where `. The batch frontend returns
+  `invalid visibility query: syntax error at position 29`
+  (`common/persistence/visibility/store/query/converter.go:238-249`,
+  `common/sqlquery/query.go:14` and
+  `service/frontend/workflow_handler.go:5765-5771 @ v1.32.0`).
 - Parentheses parsed as `openb`, unary operators, `NOT` and `INTERVAL`
   share the nesting counter. This includes index hints and table lists.
   Type lengths, decimal precision and scale, and `USING` column lists use
@@ -336,7 +347,7 @@ only: no registry, no types.
   pairs each `CASE` with its `END` and checks the bodies iteratively with
   the enclosing depth. It keeps the earliest syntax error.
 - Syntax takes precedence over statement depth. After all clauses and
-  `CASE` bodies parse, a path of 1,000 edges from the outer `Select`
+  `CASE` bodies parse, a path of 1,000 edges from the outer `Select` or `Union`
   gives `max ast depth reached` before conversion, even with a `LIMIT`.
   For example, `WorkflowId` under `WHERE` has depth four through
   `Select → Where → ColName → TableName → TableIdent`. Each `IS NULL`

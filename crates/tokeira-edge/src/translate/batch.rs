@@ -1278,7 +1278,7 @@ mod tests {
                 _ => return None,
             };
             Some(format!(
-                "invalid visibility query: malformed SQL query: syntax error at position {position}"
+                "invalid visibility query: syntax error at position {position}"
             ))
         })
     }
@@ -1320,18 +1320,28 @@ mod tests {
     #[test]
     fn batch_query_requires_a_condition_but_does_not_resolve_names() {
         let mut request = batch_reset_request(None);
-        for query in [
-            "()",
-            "WorkflowId =",
-            "ORDER BY WorkflowId",
-            "GROUP BY WorkflowType",
+        for (query, error) in [
+            ("()", "syntax error at position 29"),
+            ("WorkflowId =", "syntax error at position 39"),
+            (
+                "ORDER BY WorkflowId",
+                "syntax error at position 32 near 'order'",
+            ),
+            (
+                "GROUP BY WorkflowType",
+                "syntax error at position 32 near 'group'",
+            ),
+            (
+                &"(".repeat(200),
+                "max nesting level reached at position 227",
+            ),
         ] {
             request.visibility_query = query.into();
-            assert!(
+            assert_eq!(
                 start_batch_request_to_edge(request.clone())
                     .unwrap_err()
-                    .to_string()
-                    .starts_with("invalid visibility query: ")
+                    .to_string(),
+                format!("invalid visibility query: {error}")
             );
         }
         request.visibility_query = "NotRegistered = 'x'".into();

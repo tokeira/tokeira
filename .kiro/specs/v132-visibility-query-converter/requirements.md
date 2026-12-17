@@ -188,7 +188,7 @@ query builders and saved queries are portable.
    refuses them by type with the Requirement 4.2 text.
 4. WHEN the text is not a valid statement of that grammar, THE converter SHALL refuse it
    with `invalid query: malformed SQL query: ` followed by a description of the syntax
-   error (`converter.go:250-252 @ v1.32.0`).
+   error (`common/persistence/visibility/store/query/converter.go:245-249 @ v1.32.0`).
    - Example: `WorkflowType = ` → `invalid query: malformed SQL query: syntax error at
      position …`.
    - Example: a query nesting 200 parentheses → `invalid query: malformed SQL query: max
@@ -220,11 +220,19 @@ query builders and saved queries are portable.
    With 996 suffixes a visibility read returns `INVALID_ARGUMENT` with
    `invalid query: malformed SQL query: max ast depth reached`. A batch
    selector returns `invalid visibility query: max ast depth reached`.
-   A trailing `AND` without an operand gives the syntax error in either case
-   (sqlparser v0.1.0 `ast.go:44-67,112-129`, `go.mod:52 @ v1.32.0`,
+   The limit includes both arms of an outer `UNION`. For example, a sum of
+   998 literals in either arm's filter reaches depth 1,000. A trailing
+   `AND` without an operand gives the syntax error in either case
+   (sqlparser v0.1.0 `ast.go:44-67,112-129,458-467`, `go.mod:52 @ v1.32.0`,
    `common/persistence/visibility/store/query/converter.go:238-254 @ v1.32.0`,
    `common/persistence/visibility/store/query/errors.go:18-35 @ v1.32.0`,
    `service/frontend/workflow_handler.go:5765-5771 @ v1.32.0`).
+10. WHEN a batch selector fails to parse, THE batch frontend SHALL return
+    `INVALID_ARGUMENT` with `invalid visibility query: ` followed directly by
+    the parser's error. For example, empty parentheses give
+    `invalid visibility query: syntax error at position 29`
+    (`service/frontend/workflow_handler.go:5765-5771` and
+    `common/sqlquery/query.go:14 @ v1.32.0`).
 
 ### Requirement 3: Field resolution
 
@@ -622,6 +630,11 @@ in development and in production, including the error that tells me how to fix i
    - `WorkflowId = CASE WHEN 1 THEN 2 END` reports `unexpected value type *sqlparser.CaseExpr`.
      `'a' COLLATE utf8mb4_bin` and `INTERVAL 1 DAY` in the same position
      identify `*sqlparser.CollateExpr` and `*sqlparser.IntervalExpr`.
+   - A parenthesised value followed by `COLLATE` also forms a
+     `*sqlparser.CollateExpr`. As the whole condition it gives
+     `operation is not supported: expression of type *sqlparser.CollateExpr`
+     (sqlparser v0.1.0 `sql.y:2183-2186`,
+     `common/persistence/visibility/store/query/converter.go:333-354 @ v1.32.0`).
    - `COUNT(t.*)` as a value reports `nested func`. The value `x->'$.a'`
      or `x->>'$.a'` reports `*sqlparser.BinaryExpr`. Extraction takes a column
      on the left and a literal on the right. `WorkflowId = x->y` fails near
@@ -735,10 +748,12 @@ in development and in production, including the error that tells me how to fix i
     For example, `WorkflowId = - f(1)` reports `unary operator not supported in "-f(1)"`.
     `COLLATE` binds before a sign, so `WorkflowId = - 'a' COLLATE x`
     reports `unary operator not supported in "-'a' collate x"`.
-16. WHEN `UNION` extends the outer visibility statement, THE parser SHALL
-    return `INVALID_ARGUMENT` at `UNION`. For example,
+16. WHEN an outer `UNION` passes syntax and depth checks, THE visibility
+    converter SHALL return `INVALID_ARGUMENT` at the first `UNION`. For example,
     `WorkflowId = 'a' UNION SELECT 1` fails at position 50 near `'union'`.
-    The design explains this deliberate difference from v1.32.0.
+    The design explains this deliberate difference from v1.32.0. The same
+    statement passes the batch frontend's syntax check
+    (`service/frontend/workflow_handler.go:5765-5771 @ v1.32.0`).
 17. WHEN a parenthesised expression starts with a subquery, THE parser
     SHALL require a complete SELECT or UNION as the left arm of a UNION
     (sqlparser v0.1.0 `sql.y:333-349,364-383`). For example,

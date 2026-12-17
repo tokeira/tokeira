@@ -123,9 +123,10 @@ at capacity THEN the projector SHALL keep every live history and back off the pa
 a failure on the 257th run leaves the first 256 counters and deadlines intact. One page covers failures
 for every image in one read. More failures indicate a wider outage. WHILE the table
 remains full, THE projector SHALL retry the untracked image every pass without individual backoff
-or a report at 70 failures. Persistent overflow keeps the partition at a one-second pause, about one
-attempt per second. THE projector SHALL count each untracked failure in
-`tokeira_projection_image_retry_overflow_total` with only the `partition_id` label. WHEN a tracked image
+or a report at 70 failures. With persistent overflow the partition pause ramps up to, then stays at,
+one second. The first four pauses last 100, 200, 400 and 800 ms. THE projector SHALL count
+each untracked failure in `tokeira_projection_image_retry_overflow_total` with only the
+`partition_id` label. WHEN a tracked image
 reaches 70 unexpected failures THEN the projector SHALL log its run key, transition and last error at
 error level and count the event once per retained history. Both automatic and manual passes SHALL retain
 histories during one acquisition. A restart or change of owner starts with all images eligible.

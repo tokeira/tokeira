@@ -165,8 +165,7 @@ static NON_RESERVED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
         .collect()
 });
 
-/// A refusal raised while reading the query's syntax; the text follows
-/// `invalid query: ` on the wire.
+/// The parser's diagnostic. Only visibility reads add converter context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParseError(pub(crate) String);
 
@@ -420,14 +419,19 @@ pub(crate) fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
     let has_where =
         !query.is_empty() && !starts_with_clause("order by") && !starts_with_clause("group by");
     let offset = SELECT_PREFIX_LEN + if has_where { WHERE_PREFIX_LEN } else { 0 };
-    // Only the converter wraps the parser's depth refusal as malformed SQL
-    // (common/persistence/visibility/store/query/converter.go:245-254 @ v1.32.0).
-    parse_statement(
-        query,
-        offset,
-        has_where,
-        "malformed SQL query: max ast depth reached",
-    )
+    // Only the converter wraps parser errors. After a successful parse
+    // Temporal expects a Select and dereferences nil for a Union. Report
+    // the first UNION so the caller can locate the offending input
+    // (common/persistence/visibility/store/query/converter.go:245-266
+    // and common/log/panic.go:15-27 @ v1.32.0).
+    parse_statement(query, offset, has_where)
+        .and_then(|statement| match statement {
+            Statement::Select(query) => Ok(query),
+            Statement::Union { first_union_end } => {
+                Err(syntax_error_at(offset, first_union_end, Some("union")))
+            }
+        })
+        .map_err(|error| ParseError(format!("malformed SQL query: {error}")))
 }
 
 /// Check the SQL condition of a batch selector without resolving search attributes.
@@ -435,22 +439,17 @@ pub(crate) fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
 /// ORDER BY clauses are errors even though ordinary visibility reads allow them
 /// (service/frontend/workflow_handler.go:5765-5771 and common/sqlquery/query.go:14 @ v1.32.0).
 pub fn validate_batch_query_syntax(query: &str) -> Result<(), String> {
-    parse_statement(
-        query,
-        "select * from dummy where ".len(),
-        true,
-        "max ast depth reached",
-    )
-    .map(|_| ())
-    .map_err(|error| error.0)
+    parse_statement(query, "select * from dummy where ".len(), true)
+        .map(|_| ())
+        .map_err(|error| error.0)
 }
 
-fn parse_statement(
-    query: &str,
-    offset: usize,
-    has_where: bool,
-    depth_error: &str,
-) -> Result<ParsedQuery, ParseError> {
+enum Statement {
+    Select(ParsedQuery),
+    Union { first_union_end: usize },
+}
+
+fn parse_statement(query: &str, offset: usize, has_where: bool) -> Result<Statement, ParseError> {
     let tokens = tokenize(query, offset)?;
     let mut parser = Parser {
         tokens,
@@ -462,42 +461,26 @@ fn parse_statement(
         offset,
         len: query.len(),
     };
-    let mut query = ParsedQuery::default();
-    // Select → TableExprs → AliasedTableExpr → TableName → TableIdent
-    // also covers the prefixed star (sqlparser v0.1.0, ast.go:333-347,1648-1699).
-    parser.heights.push(4);
-    let mut parsed = parser
-        .parse_clauses(has_where, &mut query)
-        .and_then(|()| parser.parse_tail(&mut query));
-    if parsed.is_ok() {
-        // An outer UNION yields a nil Select in Temporal
-        // (common/persistence/visibility/store/query/converter.go:247-266 @ v1.32.0).
-        // Deliberately point to UNION as invalid input instead of reproducing
-        // an internal error from panic recovery (common/log/panic.go:15-27 @ v1.32.0).
-        parser.eat(&Tok::Semicolon);
-        if parser.peek() != &Tok::Eof {
-            parsed = Err(Failure::Syntax);
-        }
-    }
+    let mut parsed = parser.outer_statement(has_where);
     if let Err(error) = parser.check_cases(0) {
         parsed = Err(error);
     }
-    parsed.map_err(|failure| match failure {
+    let statement = parsed.map_err(|failure| match failure {
         Failure::Syntax => parser.syntax_error(),
         Failure::Nesting => parser.nesting_error(),
         Failure::NextValue => {
             let token = &parser.tokens[parser.pos];
             ParseError(format!(
-                "malformed SQL query: expecting value after next at position {} near '{}'",
+                "expecting value after next at position {} near '{}'",
                 offset + token.end + 1,
                 token.text
             ))
         }
     })?;
     if parser.heights.too_deep() {
-        return Err(ParseError(depth_error.into()));
+        return Err(ParseError("max ast depth reached".into()));
     }
-    Ok(query)
+    Ok(statement)
 }
 
 // No recovery occurs after a parse error, so the cursor still identifies
@@ -519,6 +502,25 @@ enum Join {
 type Parsed<T> = Result<T, Failure>;
 
 impl Parser {
+    fn outer_statement(&mut self, has_where: bool) -> Parsed<Statement> {
+        let mut query = ParsedQuery::default();
+        // Select → TableExprs → AliasedTableExpr → TableName → TableIdent
+        // also covers the prefixed star (sqlparser v0.1.0, ast.go:333-347,1648-1699).
+        self.heights.push(4);
+        self.parse_clauses(has_where, &mut query)?;
+        self.parse_tail(&mut query)?;
+        let statement = if self.eat_word("union") {
+            let first_union_end = self.tokens[self.pos - 1].end;
+            self.union_arms()?;
+            Statement::Union { first_union_end }
+        } else {
+            Statement::Select(query)
+        };
+        self.eat(&Tok::Semicolon);
+        self.expect(&Tok::Eof)?;
+        Ok(statement)
+    }
+
     // Select walks through a Where (also for HAVING), GroupBy or Limit
     // to each expression. OrderBy also visits an Order per item
     // (sqlparser v0.1.0, ast.go:333-347,1928-1936,3068-3161).
@@ -679,12 +681,8 @@ fn syntax_error_at(offset: usize, end: usize, near: Option<&str>) -> ParseError 
     // read (the token plus its one-character lookahead).
     let position = offset + end + 1;
     match near {
-        Some(near) => ParseError(format!(
-            "malformed SQL query: syntax error at position {position} near '{near}'"
-        )),
-        None => ParseError(format!(
-            "malformed SQL query: syntax error at position {position}"
-        )),
+        Some(near) => ParseError(format!("syntax error at position {position} near '{near}'")),
+        None => ParseError(format!("syntax error at position {position}")),
     }
 }
 
@@ -1218,10 +1216,10 @@ impl Parser {
         let token = &self.tokens[self.pos];
         let position = self.offset + token.end + 1;
         ParseError(if token.text.is_empty() {
-            format!("malformed SQL query: max nesting level reached at position {position}")
+            format!("max nesting level reached at position {position}")
         } else {
             format!(
-                "malformed SQL query: max nesting level reached at position {position} near '{}'",
+                "max nesting level reached at position {position} near '{}'",
                 token.text
             )
         })
@@ -1418,8 +1416,9 @@ impl Parser {
         }))
     }
 
-    /// A subquery, a tuple or a parenthesis followed by a predicate
-    /// operator can stand on the left. Other parentheses group conditions.
+    /// A following operator or COLLATE needs a value on its left, even
+    /// when the parentheses could also group a condition (sqlparser
+    /// v0.1.0, sql.y:2183-2186).
     fn paren_opens_value(&self) -> bool {
         let mut depth = 0usize;
         if self.starts_select(self.pos + 1) {
@@ -1431,8 +1430,9 @@ impl Parser {
                 Tok::RParen => {
                     depth -= 1;
                     if depth == 0 {
+                        let next = &self.tokens[self.pos + index + 1];
                         return matches!(
-                            self.peek_at(index + 1),
+                            next.tok,
                             Tok::Op(_)
                                 | Tok::Keyword(
                                     Keyword::In
@@ -1443,7 +1443,7 @@ impl Parser {
                                         | Keyword::Between
                                         | Keyword::Is
                                 )
-                        );
+                        ) || (next.tok == Tok::Reserved && next.text == "collate");
                     }
                 }
                 Tok::Comma if depth == 1 => return true,
@@ -1956,6 +1956,13 @@ impl Parser {
                 return Ok(());
             }
         }
+        self.union_arms()
+    }
+
+    // The first UNION has been consumed. Each subsequent UNION adds
+    // an edge to the entire left side, including the prefixed SELECT
+    // (sqlparser v0.1.0, sql.y:342-345, ast.go:458-467).
+    fn union_arms(&mut self) -> Parsed<()> {
         loop {
             if !self.eat_word("all") {
                 self.eat_word("distinct");
@@ -2600,6 +2607,60 @@ mod tests {
         assert_eq!(
             validate_batch_query_syntax(query).unwrap_err(),
             "max ast depth reached"
+        );
+    }
+
+    #[test]
+    fn outer_union_checks_syntax_then_depth_before_conversion() {
+        let below = format!("1{}", " + 1".repeat(996));
+        let at_limit = format!("{below} + 1");
+        for statement in [
+            format!("{below} UNION SELECT 1"),
+            format!("1 UNION ALL SELECT 1 FROM t WHERE {below}"),
+        ] {
+            validate_batch_query_syntax(&statement).unwrap();
+            assert!(parse(&statement).unwrap_err().ends_with("near 'union'"));
+        }
+        for statement in [
+            format!("{at_limit} UNION SELECT 1"),
+            format!("1 UNION ALL SELECT 1 FROM t WHERE {at_limit}"),
+            format!("1 UNION DISTINCT (SELECT {below})"),
+            format!("1{}", " UNION SELECT 1".repeat(996)),
+            format!("1 UNION SELECT CASE WHEN 1 THEN {below} END"),
+        ] {
+            assert_depth_error(&statement);
+        }
+        let malformed = format!("{at_limit} UNION SELECT 1 FROM");
+        for error in [
+            parse(&malformed).unwrap_err(),
+            validate_batch_query_syntax(&malformed).unwrap_err(),
+        ] {
+            assert!(error.contains("syntax error at position"));
+            assert!(!error.contains("near 'union'"));
+        }
+        let tail = format!("1 UNION SELECT 1 ORDER BY {at_limit} LIMIT {at_limit}");
+        validate_batch_query_syntax(&tail).unwrap();
+        assert!(parse(&tail).unwrap_err().ends_with("near 'union'"));
+    }
+
+    #[test]
+    fn batch_reports_the_parser_error_without_converter_context() {
+        for (query, expected) in [
+            ("()", "syntax error at position 29"),
+            (
+                "'unterminated",
+                "syntax error at position 40 near 'unterminated'",
+            ),
+            (
+                "(SELECT NEXT foo FROM t)",
+                "expecting value after next at position 43 near 'foo'",
+            ),
+        ] {
+            assert_eq!(validate_batch_query_syntax(query).unwrap_err(), expected);
+        }
+        assert_eq!(
+            validate_batch_query_syntax(&format!("{}A", "NOT ".repeat(200))).unwrap_err(),
+            "max nesting level reached at position 826 near 'not'"
         );
     }
 

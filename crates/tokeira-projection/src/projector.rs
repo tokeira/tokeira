@@ -47,6 +47,9 @@ use crate::{
 /// Images read in one page of a pass.
 pub const PAGE_SIZE: usize = 256;
 
+/// The wait after a pass that applied and deleted nothing. An idle
+/// partition costs one read a second.
+///
 /// An image arriving just after an idle pass normally applies within
 /// about a second, inside the four-second visibility settle window
 /// (tests/testcore/constants.go:11 @ v1.32.0).

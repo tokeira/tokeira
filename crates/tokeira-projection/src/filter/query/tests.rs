@@ -1523,6 +1523,14 @@ async fn unsupported_sql_preserves_the_node_and_its_position() {
             "invalid expression: unexpected value type *sqlparser.CollateExpr",
         ),
         (
+            "(1) COLLATE x",
+            "operation is not supported: expression of type *sqlparser.CollateExpr",
+        ),
+        (
+            "(WorkflowId) cOlLaTe x = 'a'",
+            "invalid expression: must be a column name but was *sqlparser.CollateExpr",
+        ),
+        (
             "WorkflowId = INTERVAL 1 DAY",
             "invalid expression: unexpected value type *sqlparser.IntervalExpr",
         ),

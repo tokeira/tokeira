@@ -107,9 +107,10 @@ A full table keeps every live history. For example, when 257 runs fail in
 key order, the first 256 reach their tenth failure and start waiting on
 individual deadlines. While the table stays full, the 257th image is
 retried on every pass. It has no individual backoff and cannot trigger
-the report at 70 unexpected failures. Repeated failures keep the partition
-at its one-second pause, so it retries about once a second. Each untracked
-failure increments `tokeira_projection_image_retry_overflow_total` with
+the report at 70 unexpected failures. With persistent overflow the partition
+pause ramps up to, then stays at, one second. The first four pauses last
+100, 200, 400 and 800 ms. Each untracked failure increments
+`tokeira_projection_image_retry_overflow_total` with
 only the `partition_id` label. Once a slot opens, the next failure starts
 a fresh history.
 

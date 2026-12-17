@@ -604,8 +604,14 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         )
         .await
         .map_err(forwarded_start_error)?;
-        let task_token = crate::task_token::encode(started.token.clone(), namespace_id)
-            .map_err(|_| Status::internal("failed to encode workflow token"))?;
+        // The bytes must equal the poll response's, which binds queries to them.
+        let task_token = crate::task_token::encode_workflow(
+            started.token.clone(),
+            namespace_id,
+            &started.workflow_id.0,
+            &started.run_id.0.to_string(),
+        )
+        .map_err(|_| Status::internal("failed to encode workflow token"))?;
         // Match the immutable poll-history boundary, including a transient or
         // speculative suffix. Later events must not release queries early.
         let barrier = started
@@ -1139,8 +1145,14 @@ mod tests {
             runtime.buffered_queries().has_buffered(key),
             "delivery must retain the query until answered"
         );
-        let token =
-            crate::task_token::encode(started.token.clone(), offer.queue.namespace_id).unwrap();
+        // The bytes the forwarded start delivers, to which it bound the query.
+        let token = crate::task_token::encode_workflow(
+            started.token.clone(),
+            offer.queue.namespace_id,
+            &started.workflow_id.0,
+            &started.run_id.0.to_string(),
+        )
+        .unwrap();
         let committed = store.snapshot().await.unwrap();
         let stale = FORWARDED_POLL
             .scope(
@@ -1291,9 +1303,11 @@ mod tests {
         queue_service
             .respond_workflow_task_failed(authorized_reply(RespondWorkflowTaskFailedRequest {
                 namespace: "default".into(),
-                task_token: crate::task_token::encode(
+                task_token: crate::task_token::encode_workflow(
                     future_started.token,
                     offer.queue.namespace_id,
+                    &future_started.workflow_id.0,
+                    &future_started.run_id.0.to_string(),
                 )
                 .unwrap(),
                 cause: WorkflowTaskFailedCause::UnhandledCommand as i32,

@@ -3576,16 +3576,30 @@ fn nul_in_worker_routing_and_activity_keys_is_refused() {
             create_worker_deployment_version_to_edge(request, NamespaceId::new()).unwrap_err();
         assert!(error.to_string().starts_with(field));
     }
-    let sticky = taskqueue_proto::StickyExecutionAttributes {
-        worker_task_queue: Some(normal_queue("sticky\0")),
+    // A sticky queue is stored text, refused once the task matches.
+    let request = workflowservice::RespondWorkflowTaskCompletedRequest {
+        sticky_attributes: Some(taskqueue_proto::StickyExecutionAttributes {
+            worker_task_queue: Some(normal_queue("sticky\0")),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     assert!(
-        sticky_spec_from_attributes(false, Some(&sticky))
-            .unwrap_err()
-            .to_string()
-            .starts_with("TaskQueue")
+        receipt_refusal(&request).starts_with("TaskQueue"),
+        "{}",
+        receipt_refusal(&request)
     );
+}
+
+/// The refusal a completion carries to the kernel, which answers it once the
+/// task matches.
+fn receipt_refusal(request: &workflowservice::RespondWorkflowTaskCompletedRequest) -> String {
+    let translated = respond_completed_request_to_edge(request.clone())
+        .expect("a refusal on receipt is carried, not returned");
+    match translated.commands.as_slice() {
+        [WorkflowCommand::RefusedOnReceipt { message }] => message.clone(),
+        other => panic!("expected only a refusal on receipt, got {other:?}"),
+    }
 }
 
 #[test]
@@ -3683,24 +3697,18 @@ fn nul_in_a_pin_follows_structure_and_worker_identity_needs_sticky_dispatch() {
         identity: "worker\0".into(),
         ..Default::default()
     };
-    translate_completion(
-        request.clone(),
-        &tokeira_types::RandomIdentities,
-        None,
-        None,
-    )
-    .unwrap();
+    assert!(
+        respond_completed_request_to_edge(request.clone())
+            .unwrap()
+            .commands
+            .is_empty()
+    );
     request.sticky_attributes = Some(taskqueue_proto::StickyExecutionAttributes {
         worker_task_queue: Some(normal_queue("sticky")),
         ..Default::default()
     });
     assert_eq!(
-        refusal(translate_completion(
-            request,
-            &tokeira_types::RandomIdentities,
-            None,
-            None
-        )),
+        receipt_refusal(&request),
         "Identity must not contain the NUL character (U+0000)."
     );
     assert_eq!(

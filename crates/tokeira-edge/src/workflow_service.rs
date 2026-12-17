@@ -2710,9 +2710,13 @@ impl WorkflowService {
 
     /// Look up the namespace a workflow command targets. This lookup belongs
     /// to workflow task completion, not to the admission state check: a
-    /// deprecated target resolves, and a deleted one is refused by its name
-    /// alone. A miss is an outcome, not an error, so the kernel can act on it
-    /// in command order (the lookups are at `service/history/api/
+    /// deprecated or deleted target resolves. v1.32.0's registry keeps
+    /// deleted entries and history makes no state check here, so the command
+    /// is recorded and its effect meets the deleted namespace
+    /// (common/namespace/nsregistry/registry.go:558-570,
+    /// service/history/transfer_queue_active_task_executor.go:2000-2031 @ v1.32.0).
+    /// A miss is an outcome, not an error, so the kernel can act on it in
+    /// command order (the lookups are at `service/history/api/
     /// respondworkflowtaskcompleted/workflow_task_completed_handler.go:
     /// 985-990,1161-1167,1274-1279 @ v1.32.0`).
     async fn look_up_command_target(
@@ -2731,8 +2735,7 @@ impl WorkflowService {
                 .await
                 .map_err(EdgeError::from)?
             {
-                Some(resolved) if !resolved.is_deleted() => Ok(resolved.namespace_id),
-                Some(_) => Err(TargetNamespaceRefusal::Deleted(namespace.to_owned())),
+                Some(resolved) => Ok(resolved.namespace_id),
                 None => Err(TargetNamespaceRefusal::NotFound(namespace.to_owned())),
             },
         )
@@ -6094,10 +6097,16 @@ impl WorkflowService {
     /// command, so an earlier command's failure still decides first
     /// (service/history/api/respondworkflowtaskcompleted/
     /// workflow_task_completed_handler.go:168-185,985-990,1161-1167,1274-1279 @ v1.32.0).
+    ///
+    /// Only commands before `reached` are looked up: history never handles a
+    /// command after one that stops it, nor any command after a refusal on
+    /// receipt. Authorization still covers every target, so it answers before
+    /// any history check.
     async fn admit_completion_targets(
         &self,
         reply: &WorkerReply<tokeira_types::WorkflowTaskToken>,
         targets: Vec<(usize, &str, Action)>,
+        reached: usize,
     ) -> EdgeResult<(
         HashMap<String, tokeira_types::NamespaceId>,
         Option<(usize, TargetNamespaceRefusal)>,
@@ -6133,7 +6142,7 @@ impl WorkflowService {
             }
         }
         let mut bindings = HashMap::new();
-        for (index, name, _) in targets {
+        for (index, name, _) in targets.into_iter().filter(|(index, ..)| *index < reached) {
             if name.is_empty() || name == reply.namespace || bindings.contains_key(name) {
                 continue;
             }
@@ -6174,6 +6183,7 @@ impl WorkflowService {
         headers: &HeaderMap,
         mut req: RespondWorkflowTaskCompletedRequest,
     ) -> EdgeResult<RespondWorkflowTaskCompletedResponse> {
+        let started = Instant::now();
         let reply = self
             .admit_workflow_reply(
                 headers,
@@ -6181,7 +6191,14 @@ impl WorkflowService {
                 std::mem::take(&mut req.task_token),
                 Action::RespondWorkflowTaskCompleted,
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                record_unobserved_edge_error(
+                    "respond_workflow_task_completed",
+                    started,
+                    grpc_error_code(error),
+                );
+            })?;
         self.respond_workflow_task_completed_admitted(
             headers,
             reply,
@@ -6211,8 +6228,9 @@ impl WorkflowService {
         .await
     }
 
-    /// Check the request, then the command sequence, then bind the command
-    /// targets and stop the commands at the first refusal. A page has no
+    /// Check the request, then bind the command targets and stop the commands
+    /// at the first refusal. The command sequence and the stored text are
+    /// checked here but answer only after the task matches. A page has no
     /// commands to process
     /// (service/history/api/respondworkflowtaskcompleted/api.go:278-291,833-840 @ v1.32.0).
     async fn admit_completion_commands(
@@ -6226,14 +6244,7 @@ impl WorkflowService {
     )> {
         match completion {
             AdmittedCompletion::Translated(mut req) => {
-                if !req.paginated {
-                    check_command_sequence(
-                        req.commands
-                            .iter()
-                            .map(|command| Ok(workflow_command_type(command))),
-                    )?;
-                }
-                let targets = if req.paginated {
+                let targets: Vec<_> = if req.paginated {
                     Vec::new()
                 } else {
                     req.commands
@@ -6244,8 +6255,29 @@ impl WorkflowService {
                         })
                         .collect()
                 };
-                let (bindings, refusal) = self.admit_completion_targets(reply, targets).await?;
-                if let Some((index, refusal)) = refusal {
+                let sequence = if req.paginated {
+                    None
+                } else {
+                    crate::grpc::translate::command_sequence_error(
+                        req.commands
+                            .iter()
+                            .map(|command| Ok(workflow_command_type(command))),
+                    )
+                };
+                let reached = if sequence.is_some() {
+                    0
+                } else {
+                    req.commands.len()
+                };
+                let (bindings, refusal) = self
+                    .admit_completion_targets(reply, targets, reached)
+                    .await?;
+                if let Some(message) = sequence {
+                    // The kernel refuses this once the task matches.
+                    req.commands = vec![WorkflowCommand::RefusedOnReceipt { message }];
+                    req.command_sizes = vec![Default::default()];
+                    req.command_annotations.clear();
+                } else if let Some((index, refusal)) = refusal {
                     // Nothing after the refused command is reached, and
                     // nothing before it may be skipped.
                     req.commands.truncate(index);
@@ -6260,19 +6292,40 @@ impl WorkflowService {
                 Ok((req, bindings))
             }
             AdmittedCompletion::Wire(mut request, versioned_options) => {
-                let fields = crate::grpc::translate::completion_request_fields(
+                let mut fields = crate::grpc::translate::completion_request_fields(
                     &request,
                     versioned_options.map_err(proto_conversion_error)?,
                 )
                 .map_err(proto_conversion_error)?;
+                // A query-only reply with nothing to process answers without
+                // touching the run, so it stores no text a NUL could break.
+                if reply.token.logical_seq.0 == 0
+                    && request.commands.is_empty()
+                    && request.messages.is_empty()
+                {
+                    fields.receipt_refusal = None;
+                }
                 let page = crate::grpc::translate::is_completion_page(&request);
                 if !page {
                     crate::grpc::translate::disable_eager_activity_for_buggy_clients(
                         &mut request,
                         headers,
                     );
-                    check_command_sequence(request.commands.iter().map(wire_command_type))?;
                 }
+                // History handles commands in order and stops at one whose
+                // attributes are not those of its declared type, so neither a
+                // target nor the Nexus registry is read from it or after it.
+                let reached = if page || fields.receipt_refusal.is_some() {
+                    0
+                } else {
+                    request
+                        .commands
+                        .iter()
+                        .position(|command| {
+                            crate::grpc::translate::missing_attributes(command).is_some()
+                        })
+                        .unwrap_or(request.commands.len())
+                };
                 let targets = if page {
                     Vec::new()
                 } else {
@@ -6280,35 +6333,34 @@ impl WorkflowService {
                         .commands
                         .iter()
                         .enumerate()
+                        .filter(|(_, command)| {
+                            crate::grpc::translate::missing_attributes(command).is_none()
+                        })
                         .filter_map(|(index, command)| {
                             wire_command_target(command).map(|(name, action)| (index, name, action))
                         })
                         .collect()
                 };
-                let (bindings, target_refusal) =
-                    self.admit_completion_targets(reply, targets).await?;
+                let (bindings, target_refusal) = self
+                    .admit_completion_targets(reply, targets, reached)
+                    .await?;
                 // Only the commands before a missing target are reached, so
                 // only they can answer from the Nexus registry.
-                let refusal = if page {
-                    None
-                } else {
-                    let reached = target_refusal
-                        .as_ref()
-                        .map_or(request.commands.len(), |(index, _)| *index);
-                    self.command_registry_refusal(reply, &request.commands[..reached])
-                        .await?
-                        .map(|(index, refusal)| {
-                            (index, WorkflowCommand::InvalidNexusOperation { refusal })
+                let reached = target_refusal.as_ref().map_or(reached, |(index, _)| *index);
+                let refusal = self
+                    .command_registry_refusal(reply, &request.commands[..reached])
+                    .await?
+                    .map(|(index, refusal)| {
+                        (index, WorkflowCommand::InvalidNexusOperation { refusal })
+                    })
+                    .or_else(|| {
+                        target_refusal.map(|(index, refusal)| {
+                            (
+                                index,
+                                WorkflowCommand::UnresolvedTargetNamespace { refusal },
+                            )
                         })
-                        .or_else(|| {
-                            target_refusal.map(|(index, refusal)| {
-                                (
-                                    index,
-                                    WorkflowCommand::UnresolvedTargetNamespace { refusal },
-                                )
-                            })
-                        })
-                };
+                    });
                 let req = crate::grpc::translate::translate_checked_completion(
                     request,
                     fields,
@@ -6417,7 +6469,7 @@ impl WorkflowService {
                         .reject_paginated_workflow_task(internal, &name, deployment)
                         .await
                         .map(|never| match never {})
-                        .map_err(completion_error);
+                        .map_err(|error| completion_error(error, &bytes));
                 }
                 let query_only = task_token.logical_seq.0 == 0;
                 let deployment = req.completion_deployment;
@@ -6434,7 +6486,8 @@ impl WorkflowService {
                 let reads_search_attributes = req.commands.iter().any(|command| matches!(command.semantic_command(),
                     WorkflowCommand::UpsertSearchAttributesPatch(_)));
                 if reads_search_attributes && !query_only {
-                    self.runtime.preflight_workflow_task_completion(&req, deployment).await.map_err(EdgeError::from)?;
+                    self.runtime.preflight_workflow_task_completion(&req, deployment).await
+                        .map_err(|error| completion_error(error, &bytes))?;
                 }
                 // Reuse the admitted source and the exact targets already
                 // authorized and resolved, even if a name is recreated.
@@ -6635,7 +6688,7 @@ impl WorkflowService {
                 }) {
                     answer_queries.await;
                 }
-                let mut outcome = outcome.map_err(completion_error)?;
+                let mut outcome = outcome.map_err(|error| completion_error(error, &bytes))?;
                 self.delete_consumed_task_provenance(
                     provenance,
                     Action::RespondWorkflowTaskCompleted,
@@ -11189,7 +11242,45 @@ fn start_reject_message(
     }
 }
 
-fn grpc_error_code(error: &EdgeError) -> &'static str {
+/// Count a call that ended before it reached `observe_edge_call`: a reply
+/// refused at admission, or one that could not be routed to its owner. A
+/// call that reaches the observed call is counted there, and a forwarded
+/// call by the owner that answers it, so each call is counted once.
+pub(crate) fn record_unobserved_edge_error(
+    method: &'static str,
+    started: Instant,
+    error_code: &'static str,
+) {
+    edge_metrics::record_grpc_request(method, "", "error");
+    edge_metrics::record_grpc_request_duration(method, "", started.elapsed());
+    edge_metrics::record_grpc_error(method, "", error_code);
+}
+
+/// The error label a status code gives, named as [`grpc_error_code`] names
+/// the edge's own errors.
+pub(crate) fn status_error_code(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "ok",
+        tonic::Code::Cancelled => "cancelled",
+        tonic::Code::Unknown => "unknown",
+        tonic::Code::InvalidArgument => "invalid_argument",
+        tonic::Code::DeadlineExceeded => "deadline_exceeded",
+        tonic::Code::NotFound => "not_found",
+        tonic::Code::AlreadyExists => "already_exists",
+        tonic::Code::PermissionDenied => "permission_denied",
+        tonic::Code::ResourceExhausted => "resource_exhausted",
+        tonic::Code::FailedPrecondition => "failed_precondition",
+        tonic::Code::Aborted => "aborted",
+        tonic::Code::OutOfRange => "out_of_range",
+        tonic::Code::Unimplemented => "unimplemented",
+        tonic::Code::Internal => "internal",
+        tonic::Code::Unavailable => "unavailable",
+        tonic::Code::DataLoss => "data_loss",
+        tonic::Code::Unauthenticated => "unauthenticated",
+    }
+}
+
+pub(crate) fn grpc_error_code(error: &EdgeError) -> &'static str {
     match error {
         EdgeError::BadRequest(_) => "invalid_argument",
         EdgeError::Unimplemented(_) => "unimplemented",
@@ -12006,22 +12097,38 @@ fn proto_conversion_error(error: ProtoConversionError) -> EdgeError {
     }
 }
 
-/// A completion whose run no longer exists. v1.32.0 loads the run before it
-/// reads the task. The execution manager replaces the store's own message,
-/// so the call answers `NotFound` with `workflow execution not found for
-/// workflow ID "<id>" and run ID "<id>"`
+/// A completion's answer from history.
+///
+/// A run that no longer exists answers as v1.32.0 does: it loads the run
+/// before it reads the task, and the execution manager replaces the store's
+/// own message, so the call answers `NotFound` with `workflow execution not
+/// found for workflow ID "<id>" and run ID "<id>"`
 /// (service/history/api/respondworkflowtaskcompleted/api.go:132-150,
-/// common/persistence/execution_manager.go:474-481 @ v1.32.0). A Tokeira task
-/// token names the run by its key alone, and the IDs live in the missing
-/// row, so this answer keeps the status and the words before the IDs.
-fn completion_error(error: anyhow::Error) -> EdgeError {
-    if error
-        .downcast_ref::<tokeira_runtime::KernelRejected>()
-        .is_some_and(|rejected| matches!(rejected.0, tokeira_kernel::Reject::MissingRun))
-    {
-        return EdgeError::NotFound("workflow execution not found".to_owned());
+/// common/persistence/execution_manager.go:474-481 @ v1.32.0). The IDs come
+/// from the task token, because the run's row is gone. A token encoded before
+/// tokens carried them keeps the status and the words before the IDs.
+///
+/// A run that has closed has no task to complete. History answers that the
+/// task was not found, as it does for a page
+/// (service/history/api/respondworkflowtaskcompleted/api.go:202-219 @ v1.32.0),
+/// where other calls on a closed run answer that it already completed.
+fn completion_error(error: anyhow::Error, token: &[u8]) -> EdgeError {
+    match error.downcast_ref::<tokeira_runtime::KernelRejected>() {
+        Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::MissingRun)) => {
+            EdgeError::NotFound(match crate::task_token::execution_ids(token) {
+                Some((workflow_id, run_id)) => format!(
+                    "workflow execution not found for workflow ID {} and run ID {}",
+                    tokeira_runtime::go_quote::go_quote(&workflow_id),
+                    tokeira_runtime::go_quote::go_quote(&run_id)
+                ),
+                None => "workflow execution not found".to_owned(),
+            })
+        }
+        Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::RunClosed(_))) => {
+            EdgeError::NotFound("Workflow task not found.".to_owned())
+        }
+        _ => EdgeError::from(error),
     }
-    EdgeError::from(error)
 }
 
 /// A completion as the edge admitted it. A wire reply is translated only
@@ -12039,131 +12146,11 @@ enum AdmittedCompletion {
     Translated(RespondWorkflowTaskCompletedRequest),
 }
 
-/// v1.32.0 checks the order of a completion's commands before it handles any
-/// of them. A close command that is not last is refused with nothing
-/// persisted, even when an earlier command names a missing namespace or
-/// fails its own checks
-/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175,
-/// service/history/api/command_attr_validator.go:637-690 @ v1.32.0). For
-/// example `[child, complete, timer]` gives `invalid command sequence:
-/// [COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
-/// COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, COMMAND_TYPE_START_TIMER],
-/// command COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION must be the last
-/// command.` A type the enum does not name prints as its number, as Go
-/// prints it. The kernel keeps its own check for callers that reach it
-/// without the edge; every list this check passes, the kernel's passes too.
-fn check_command_sequence(
-    types: impl Iterator<Item = Result<CommandType, i32>> + Clone,
-) -> EdgeResult<()> {
-    fn name(command_type: &Result<CommandType, i32>) -> String {
-        match command_type {
-            Ok(command_type) => command_type.as_str_name().to_owned(),
-            Err(number) => number.to_string(),
-        }
-    }
-    let mut close = None;
-    for command_type in types.clone() {
-        if let Some(close) = close {
-            let sequence: Vec<_> = types.map(|command_type| name(&command_type)).collect();
-            return Err(EdgeError::BadRequest(format!(
-                "invalid command sequence: [{}], command {} must be the last command.",
-                sequence.join(", "),
-                name(&Ok(close))
-            )));
-        }
-        match command_type {
-            Ok(
-                CommandType::ScheduleActivityTask
-                | CommandType::RequestCancelActivityTask
-                | CommandType::StartTimer
-                | CommandType::CancelTimer
-                | CommandType::RecordMarker
-                | CommandType::RequestCancelExternalWorkflowExecution
-                | CommandType::SignalExternalWorkflowExecution
-                | CommandType::StartChildWorkflowExecution
-                | CommandType::UpsertWorkflowSearchAttributes
-                | CommandType::ModifyWorkflowProperties
-                | CommandType::ProtocolMessage
-                | CommandType::ScheduleNexusOperation
-                | CommandType::RequestCancelNexusOperation,
-            ) => {}
-            Ok(
-                closing @ (CommandType::ContinueAsNewWorkflowExecution
-                | CommandType::CompleteWorkflowExecution
-                | CommandType::FailWorkflowExecution
-                | CommandType::CancelWorkflowExecution),
-            ) => close = Some(closing),
-            other => {
-                return Err(EdgeError::BadRequest(format!(
-                    "unknown command type: {}",
-                    name(&other)
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Tokeira acts on a wire command's attributes, so they give its type for the
-/// sequence check. A command without attributes falls back to its declared
-/// type, which is the one v1.32.0 reads; such a command is refused later as
-/// missing its attributes.
-fn wire_command_type(
-    command: &tokeira_proto::public::temporal::api::command::v1::Command,
-) -> Result<CommandType, i32> {
-    Ok(match &command.attributes {
-        Some(WireAttributes::ScheduleActivityTaskCommandAttributes(_)) => {
-            CommandType::ScheduleActivityTask
-        }
-        Some(WireAttributes::StartTimerCommandAttributes(_)) => CommandType::StartTimer,
-        Some(WireAttributes::CompleteWorkflowExecutionCommandAttributes(_)) => {
-            CommandType::CompleteWorkflowExecution
-        }
-        Some(WireAttributes::FailWorkflowExecutionCommandAttributes(_)) => {
-            CommandType::FailWorkflowExecution
-        }
-        Some(WireAttributes::RequestCancelActivityTaskCommandAttributes(_)) => {
-            CommandType::RequestCancelActivityTask
-        }
-        Some(WireAttributes::CancelTimerCommandAttributes(_)) => CommandType::CancelTimer,
-        Some(WireAttributes::CancelWorkflowExecutionCommandAttributes(_)) => {
-            CommandType::CancelWorkflowExecution
-        }
-        Some(WireAttributes::RequestCancelExternalWorkflowExecutionCommandAttributes(_)) => {
-            CommandType::RequestCancelExternalWorkflowExecution
-        }
-        Some(WireAttributes::RecordMarkerCommandAttributes(_)) => CommandType::RecordMarker,
-        Some(WireAttributes::ContinueAsNewWorkflowExecutionCommandAttributes(_)) => {
-            CommandType::ContinueAsNewWorkflowExecution
-        }
-        Some(WireAttributes::StartChildWorkflowExecutionCommandAttributes(_)) => {
-            CommandType::StartChildWorkflowExecution
-        }
-        Some(WireAttributes::SignalExternalWorkflowExecutionCommandAttributes(_)) => {
-            CommandType::SignalExternalWorkflowExecution
-        }
-        Some(WireAttributes::UpsertWorkflowSearchAttributesCommandAttributes(_)) => {
-            CommandType::UpsertWorkflowSearchAttributes
-        }
-        Some(WireAttributes::ProtocolMessageCommandAttributes(_)) => CommandType::ProtocolMessage,
-        Some(WireAttributes::ModifyWorkflowPropertiesCommandAttributes(_)) => {
-            CommandType::ModifyWorkflowProperties
-        }
-        Some(WireAttributes::ScheduleNexusOperationCommandAttributes(_)) => {
-            CommandType::ScheduleNexusOperation
-        }
-        Some(WireAttributes::RequestCancelNexusOperationCommandAttributes(_)) => {
-            CommandType::RequestCancelNexusOperation
-        }
-        None => {
-            return CommandType::try_from(command.command_type).map_err(|_| command.command_type);
-        }
-    })
-}
-
-/// The wire type of a command built through the Rust API. The refusals and
-/// requests the edge adds for itself count as protocol messages, which may
-/// stand anywhere but after a close.
+/// The wire type of a command built through the Rust API. A placeholder for
+/// a failed command keeps that command's type, found from its cause, so a
+/// close command still closes. The other refusals and requests the edge adds
+/// for itself count as protocol messages, which may stand anywhere but after
+/// a close.
 fn workflow_command_type(command: &WorkflowCommand) -> CommandType {
     match command.semantic_command() {
         WorkflowCommand::ScheduleActivity { .. } => CommandType::ScheduleActivityTask,
@@ -12196,14 +12183,44 @@ fn workflow_command_type(command: &WorkflowCommand) -> CommandType {
         }
         WorkflowCommand::ScheduleNexusOperation { .. } => CommandType::ScheduleNexusOperation,
         WorkflowCommand::CancelNexusOperation { .. } => CommandType::RequestCancelNexusOperation,
-        WorkflowCommand::UpdateCompleted { .. }
+        WorkflowCommand::InvalidDuration { cause, .. }
+        | WorkflowCommand::MissingAttributes { cause, .. } => cause_command_type(cause),
+        WorkflowCommand::InvalidNexusOperation { .. } => CommandType::ScheduleNexusOperation,
+        // Several command types carry search attributes and this placeholder
+        // does not say which, so it stands where a protocol message may.
+        WorkflowCommand::InvalidSearchAttributes { .. }
+        | WorkflowCommand::UpdateCompleted { .. }
         | WorkflowCommand::UpdateRejected { .. }
         | WorkflowCommand::ProtocolMessage { .. }
         | WorkflowCommand::RequestNewWorkflowTask
-        | WorkflowCommand::InvalidSearchAttributes { .. }
-        | WorkflowCommand::InvalidDuration { .. }
-        | WorkflowCommand::InvalidNexusOperation { .. }
-        | WorkflowCommand::UnresolvedTargetNamespace { .. } => CommandType::ProtocolMessage,
+        | WorkflowCommand::UnresolvedTargetNamespace { .. }
+        | WorkflowCommand::RefusedOnReceipt { .. } => CommandType::ProtocolMessage,
+    }
+}
+
+/// The command type whose attributes a failure cause belongs to.
+fn cause_command_type(cause: &tokeira_kernel::WorkflowTaskFailedCause) -> CommandType {
+    use tokeira_kernel::WorkflowTaskFailedCause as Cause;
+    match cause {
+        Cause::BadScheduleActivityAttributes => CommandType::ScheduleActivityTask,
+        Cause::BadStartTimerAttributes => CommandType::StartTimer,
+        Cause::BadCancelTimerAttributes => CommandType::CancelTimer,
+        Cause::BadRecordMarkerAttributes => CommandType::RecordMarker,
+        Cause::BadRequestCancelActivityAttributes => CommandType::RequestCancelActivityTask,
+        Cause::BadSignalWorkflowExecutionAttributes => CommandType::SignalExternalWorkflowExecution,
+        Cause::BadRequestCancelExternalWorkflowExecutionAttributes => {
+            CommandType::RequestCancelExternalWorkflowExecution
+        }
+        Cause::BadStartChildExecutionAttributes => CommandType::StartChildWorkflowExecution,
+        Cause::BadContinueAsNewAttributes => CommandType::ContinueAsNewWorkflowExecution,
+        Cause::BadSearchAttributes => CommandType::UpsertWorkflowSearchAttributes,
+        Cause::BadFailWorkflowExecutionAttributes => CommandType::FailWorkflowExecution,
+        Cause::BadModifyWorkflowPropertiesAttributes => CommandType::ModifyWorkflowProperties,
+        Cause::BadScheduleNexusOperationAttributes => CommandType::ScheduleNexusOperation,
+        Cause::Reported(7) => CommandType::CompleteWorkflowExecution,
+        Cause::Reported(9) => CommandType::CancelWorkflowExecution,
+        Cause::Reported(34) => CommandType::RequestCancelNexusOperation,
+        _ => CommandType::ProtocolMessage,
     }
 }
 
@@ -13655,10 +13672,12 @@ mod tests {
         }
     }
 
-    // v1.32.0 answers the request's own checks, then the command order, then
-    // each command's target in order; none of these refusals persists
-    // anything (service/frontend/workflow_handler.go:1219-1231,
-    // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175 @ v1.32.0).
+    // v1.32.0 answers the request's own checks, then, once the task matches,
+    // the command order, then each command's target in order; none of these
+    // refusals persists anything. A deleted target is no refusal: the command
+    // is recorded (service/frontend/workflow_handler.go:1219-1231,
+    // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175,
+    // common/namespace/nsregistry/registry.go:558-570 @ v1.32.0).
     #[tokio::test]
     #[allow(deprecated)] // Target namespaces are deprecated on the wire.
     async fn request_and_command_order_checks_precede_every_target() -> Result<()> {
@@ -13765,16 +13784,34 @@ mod tests {
                 ..ResolvedNamespace::active("gone")
             })
             .await?;
-        let status = grpc
-            .respond_workflow_task_completed(wire_reply(
-                &token,
-                vec![wire_timer(), wire_child("gone")],
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
-        assert_eq!(status.message(), "gone");
-        unchanged().await;
+        let mut child = wire_child("gone");
+        if let Some(Attributes::StartChildWorkflowExecutionCommandAttributes(attributes)) =
+            &mut child.attributes
+        {
+            attributes.workflow_id = "child".into();
+            attributes.workflow_type = Some(
+                tokeira_proto::public::temporal::api::common::v1::WorkflowType {
+                    name: "child-type".into(),
+                },
+            );
+            attributes.task_queue = Some(TaskQueue {
+                name: "child-queue".into(),
+                ..Default::default()
+            });
+        }
+        grpc.respond_workflow_task_completed(wire_reply(&token, vec![wire_timer(), child]))
+            .await?;
+        let history = service.repo.read_history_to_end(task.run_key, 0).await?;
+        assert!(
+            history.iter().any(|event| matches!(
+                &event.kind,
+                tokeira_kernel::HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
+                    namespace: Some(namespace),
+                    ..
+                } if namespace == "gone"
+            )),
+            "{history:?}"
+        );
         Ok(())
     }
 
@@ -13887,14 +13924,16 @@ mod tests {
         let task = poll_default_task(&runtime, namespace_id).await?;
         let mut missing = task.token.clone();
         missing.run_key = RunKey::new();
-        let token = crate::task_token::encode(missing, namespace_id)?;
+        let token =
+            crate::task_token::encode_workflow(missing.clone(), namespace_id, "wf\"1", "run-1")?;
+        let full = "workflow execution not found for workflow ID \"wf\\\"1\" and run ID \"run-1\"";
 
         let status = grpc
             .respond_workflow_task_completed(wire_reply(&token, vec![wire_timer()]))
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
-        assert_eq!(status.message(), "workflow execution not found");
+        assert_eq!(status.message(), full);
 
         let mut page = wire_reply(&token, vec![wire_timer()]);
         page.get_mut().intermediate_page = true;
@@ -13903,7 +13942,259 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert_eq!(status.message(), full);
+
+        // A token from before tokens named the run keeps the words before the IDs.
+        let older = crate::task_token::encode(missing, namespace_id)?;
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(&older, vec![wire_timer()]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
         assert_eq!(status.message(), "workflow execution not found");
+        Ok(())
+    }
+
+    // An invalid command sequence, or a NUL in a field Tokeira stores, answers
+    // only once v1.32.0 would have loaded the run and matched the task, and
+    // stores nothing (service/history/api/respondworkflowtaskcompleted/api.go:132-219,
+    // workflow_task_completed_handler.go:168-175 @ v1.32.0).
+    #[tokio::test]
+    #[allow(deprecated)] // The binary checksum is deprecated on the wire.
+    async fn refusals_on_receipt_answer_after_the_task_matches() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+        let before = service.repo.read_history_to_end(task.run_key, 0).await?;
+        let bad_sequence = || vec![wire_complete(), wire_timer()];
+        let sequence_error = "invalid command sequence: [COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, \
+             COMMAND_TYPE_START_TIMER], command COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION must be \
+             the last command.";
+        let with_checksum = |token: &[u8]| {
+            let mut request = wire_reply(token, vec![wire_timer()]);
+            request.get_mut().binary_checksum = "a\u{0000}".into();
+            request
+        };
+
+        let mut missing = task.token.clone();
+        missing.run_key = RunKey::new();
+        let missing = crate::task_token::encode_workflow(missing, namespace_id, "wf", "run")?;
+        for request in [
+            wire_reply(&missing, bad_sequence()),
+            with_checksum(&missing),
+        ] {
+            let status = grpc
+                .respond_workflow_task_completed(request)
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+            assert_eq!(
+                status.message(),
+                "workflow execution not found for workflow ID \"wf\" and run ID \"run\""
+            );
+        }
+
+        // A retry of a task that already moved on, as a worker sends it.
+        let mut stale = task.token.clone();
+        stale.attempt += 1;
+        let stale = crate::task_token::encode(stale, namespace_id)?;
+        for request in [wire_reply(&stale, bad_sequence()), with_checksum(&stale)] {
+            let status = grpc
+                .respond_workflow_task_completed(request)
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+            assert_eq!(status.message(), "Workflow task not found.");
+        }
+        let error = service
+            .respond_workflow_task_completed(
+                &HeaderMap::new(),
+                RespondWorkflowTaskCompletedRequest {
+                    namespace: "default".to_owned(),
+                    ..scoped_workflow_completion(
+                        stale.clone(),
+                        vec![
+                            WorkflowCommand::CompleteWorkflow {
+                                result: Payloads::default(),
+                            },
+                            WorkflowCommand::StartTimer {
+                                timer_id: "timer".to_owned(),
+                                fire_at: OffsetDateTime::now_utc() + Duration::seconds(60),
+                            },
+                        ],
+                    )
+                },
+            )
+            .await
+            .expect_err("a stale token answers first");
+        assert!(
+            matches!(&error, EdgeError::NotFound(message) if message == "Workflow task not found."),
+            "{error:?}"
+        );
+        assert_eq!(
+            service.repo.read_history_to_end(task.run_key, 0).await?,
+            before
+        );
+
+        // Once the task matches, the sequence answers before the stored text.
+        let mut both = wire_reply(&token, bad_sequence());
+        both.get_mut().binary_checksum = "a\u{0000}".into();
+        let status = grpc
+            .respond_workflow_task_completed(both)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(status.message(), sequence_error);
+        let status = grpc
+            .respond_workflow_task_completed(with_checksum(&token))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(
+            status.message(),
+            "BinaryChecksum must not contain the NUL character (U+0000)."
+        );
+        assert_eq!(
+            service.repo.read_history_to_end(task.run_key, 0).await?,
+            before
+        );
+        // Neither refusal touched the task.
+        grpc.respond_workflow_task_completed(wire_reply(&token, vec![wire_timer()]))
+            .await?;
+        Ok(())
+    }
+
+    // History dispatches on the declared command type and reads that type's
+    // attributes (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:289-345,
+    // service/history/api/command_attr_validator.go:56-470,637-680 @ v1.32.0).
+    #[tokio::test]
+    async fn the_declared_command_type_decides() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+        let before = service.repo.read_history_to_end(task.run_key, 0).await?;
+
+        let mut unspecified = wire_timer();
+        unspecified.command_type = CommandType::Unspecified as i32;
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(&token, vec![unspecified]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(
+            status.message(),
+            "unknown command type: COMMAND_TYPE_UNSPECIFIED"
+        );
+        assert_eq!(
+            service.repo.read_history_to_end(task.run_key, 0).await?,
+            before
+        );
+
+        // A timer that carries complete attributes is no close command, so
+        // the sequence passes and the timer fails the task.
+        let mut timer = wire_complete();
+        timer.command_type = CommandType::StartTimer as i32;
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(&token, vec![timer, wire_timer()]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(
+            status.message(),
+            "BadStartTimerAttributes: StartTimerCommandAttributes is not set on StartTimerCommand."
+        );
+        assert!(
+            service
+                .repo
+                .read_history_to_end(task.run_key, 0)
+                .await?
+                .iter()
+                .any(|event| matches!(
+                    &event.kind,
+                    tokeira_kernel::HistoryEventKind::WorkflowTaskFailed { failure_cause, .. }
+                        if *failure_cause
+                            == tokeira_kernel::WorkflowTaskFailedCause::BadStartTimerAttributes
+                ))
+        );
+
+        // A declared type without attributes, even beside another type's
+        // target, is that type's missing attributes.
+        let retry = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(retry.token.clone(), namespace_id)?;
+        let mut activity = wire_child("missing");
+        activity.command_type = CommandType::ScheduleActivityTask as i32;
+        let bare = wire_command::Command {
+            command_type: CommandType::ScheduleActivityTask as i32,
+            ..Default::default()
+        };
+        for command in [activity, bare] {
+            let status = grpc
+                .respond_workflow_task_completed(wire_reply(&token, vec![command]))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+            assert_eq!(
+                status.message(),
+                "BadScheduleActivityAttributes: ScheduleActivityTaskCommandAttributes is not \
+                 set on ScheduleActivityTaskCommand."
+            );
+        }
+
+        // Through the Rust API, a continue-as-new with a bad timeout is still
+        // a close command.
+        let error = service
+            .respond_workflow_task_completed(
+                &HeaderMap::new(),
+                RespondWorkflowTaskCompletedRequest {
+                    namespace: "default".to_owned(),
+                    ..scoped_workflow_completion(
+                        token,
+                        vec![
+                            WorkflowCommand::InvalidDuration {
+                                cause:
+                                    tokeira_kernel::WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                                message: "Invalid WorkflowRunTimeout.".to_owned(),
+                                workflow_type: String::new(),
+                                task_queue: String::new(),
+                            },
+                            WorkflowCommand::StartTimer {
+                                timer_id: "timer".to_owned(),
+                                fire_at: OffsetDateTime::now_utc() + Duration::seconds(60),
+                            },
+                        ],
+                    )
+                },
+            )
+            .await
+            .expect_err("a close command must be last");
+        assert!(
+            matches!(&error, EdgeError::BadRequest(message) if message
+                == "invalid command sequence: [COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, \
+                    COMMAND_TYPE_START_TIMER], command \
+                    COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION must be the last command."),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    // A closed run has no task to complete
+    // (service/history/api/respondworkflowtaskcompleted/api.go:201-210 @ v1.32.0).
+    #[tokio::test]
+    async fn a_closed_run_answers_workflow_task_not_found() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = poll_default_task(&runtime, namespace_id).await?;
+        let token = crate::task_token::encode(task.token.clone(), namespace_id)?;
+        grpc.respond_workflow_task_completed(wire_reply(&token, vec![wire_complete()]))
+            .await?;
+        let status = grpc
+            .respond_workflow_task_completed(wire_reply(&token, vec![wire_timer()]))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert_eq!(status.message(), "Workflow task not found.");
         Ok(())
     }
 
@@ -13920,6 +14211,12 @@ mod tests {
         checksum.get_mut().binary_checksum = "a\0".into();
         let mut identity = wire_reply(&token, Vec::new());
         identity.get_mut().identity = "w".repeat(2000);
+        // Admission refuses these before the observed call begins.
+        let undecodable = wire_reply(b"not a token", Vec::new());
+        let rust_undecodable = RespondWorkflowTaskCompletedRequest {
+            namespace: "default".to_owned(),
+            ..scoped_workflow_completion(b"not a token".to_vec(), Vec::new())
+        };
 
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
@@ -13932,9 +14229,26 @@ mod tests {
             .respond_workflow_task_completed(identity)
             .await
             .unwrap_err();
+        let undecodable = grpc
+            .respond_workflow_task_completed(undecodable)
+            .await
+            .unwrap_err();
+        let rust_undecodable = service
+            .respond_workflow_task_completed(&HeaderMap::new(), rust_undecodable)
+            .await
+            .expect_err("an undecodable token is refused at admission");
         drop(metrics_guard);
         assert_eq!(checksum.code(), tonic::Code::InvalidArgument, "{checksum}");
         assert_eq!(identity.code(), tonic::Code::InvalidArgument, "{identity}");
+        assert_eq!(
+            undecodable.code(),
+            tonic::Code::InvalidArgument,
+            "{undecodable}"
+        );
+        assert!(
+            matches!(rust_undecodable, EdgeError::BadRequest(_)),
+            "{rust_undecodable:?}"
+        );
 
         // A snapshot drains histograms, so take one and read every metric from it.
         let snapshot = snapshotter.snapshot().into_vec();
@@ -13962,7 +14276,7 @@ mod tests {
                     other => panic!("{name} is not a counter: {other:?}"),
                 })
                 .sum();
-            assert_eq!(total, 2, "{name}");
+            assert_eq!(total, 4, "{name}");
         }
         let durations: usize = recorded(crate::metrics::GRPC_REQUEST_DURATION_SECONDS)
             .into_iter()
@@ -13971,7 +14285,7 @@ mod tests {
                 other => panic!("the duration is not a histogram: {other:?}"),
             })
             .sum();
-        assert_eq!(durations, 2);
+        assert_eq!(durations, 4);
         Ok(())
     }
 
@@ -16488,12 +16802,42 @@ mod tests {
         let denied = service
             .respond_workflow_task_completed(
                 &HeaderMap::new(),
-                scoped_workflow_completion(poll.task_token.clone(), vec![cross_namespace]),
+                scoped_workflow_completion(poll.task_token.clone(), vec![cross_namespace.clone()]),
             )
             .await
             .expect_err("cross-namespace command must reject the whole completion");
         drop(metrics_guard);
         assert!(matches!(denied, EdgeError::PermissionDenied { .. }));
+        // The scoped check answers before every history check: the command
+        // sequence and the task match.
+        let (mut stale, stale_namespace) =
+            crate::task_token::decode::<tokeira_types::WorkflowTaskToken>(&poll.task_token)?;
+        stale.attempt += 1;
+        let stale = crate::task_token::encode(stale, stale_namespace.expect("a namespaced token"))?;
+        for (token, commands) in [
+            (
+                poll.task_token.clone(),
+                vec![
+                    WorkflowCommand::CompleteWorkflow {
+                        result: Payloads::default(),
+                    },
+                    cross_namespace.clone(),
+                ],
+            ),
+            (stale, vec![cross_namespace.clone()]),
+        ] {
+            let denied = service
+                .respond_workflow_task_completed(
+                    &HeaderMap::new(),
+                    scoped_workflow_completion(token, commands),
+                )
+                .await
+                .expect_err("the scoped check answers first");
+            assert!(
+                matches!(denied, EdgeError::PermissionDenied { .. }),
+                "{denied:?}"
+            );
+        }
         let counted = |name: &str, label: (&str, &str)| {
             snapshotter
                 .snapshot()

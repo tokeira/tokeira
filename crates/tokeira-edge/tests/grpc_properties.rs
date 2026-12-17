@@ -405,7 +405,9 @@ proptest! {
             | WorkflowCommand::InvalidNexusOperation { .. }
             | WorkflowCommand::InvalidSearchAttributes { .. }
             | WorkflowCommand::InvalidDuration { .. }
-            | WorkflowCommand::UnresolvedTargetNamespace { .. } => {
+            | WorkflowCommand::UnresolvedTargetNamespace { .. }
+            | WorkflowCommand::MissingAttributes { .. }
+            | WorkflowCommand::RefusedOnReceipt { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_err());
             }
         }

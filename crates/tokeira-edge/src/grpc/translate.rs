@@ -2540,10 +2540,8 @@ pub(super) fn completion_deployment_options(
         sticky_without_normal_name,
         versioned.map(|options| (options.deployment_name.as_str(), options.build_id.as_str())),
     )?;
-    if let Some(options) = versioned {
-        check_version(&options.deployment_name, &options.build_id)
-            .map_err(ProtoConversionError::InvalidArgument)?;
-    }
+    // A NUL is a storage refusal, so completion_text_error checks it only
+    // for a full reply, after the command sequence.
     Ok(versioned.map(|options| WorkerDeploymentVersionRef {
         deployment_name: options.deployment_name.clone(),
         build_id: options.build_id.clone(),
@@ -2598,7 +2596,8 @@ fn sticky_spec_from_attributes(
         "RespondWorkflowTaskCompletedRequest.sticky_attributes.schedule_to_start_timeout",
     )?
     .unwrap_or(time::Duration::seconds(30));
-    check_text("TaskQueue", &queue_name).map_err(ProtoConversionError::InvalidArgument)?;
+    // The queue's text is checked where it would be stored, after the task
+    // matches (`completion_request_fields`).
     Ok(Some(tokeira_kernel::StickySpec {
         legacy_deployment,
         queue: tokeira_types::TaskQueueName(queue_name),
@@ -4034,11 +4033,21 @@ pub(crate) struct CompletionRequestFields {
     deployment_version: Option<WorkerDeploymentVersionRef>,
     worker_deployment_name: Option<String>,
     sticky: Option<tokeira_kernel::StickySpec>,
+    /// A refusal history makes only once it has matched the task: an invalid
+    /// command sequence, or a NUL in a field Tokeira stores as text. It
+    /// travels to the kernel as the completion's only command, so a missing
+    /// run, a stale token, a closed run, a pause or a version fault answers
+    /// first. A page stores nothing and has none.
+    pub(crate) receipt_refusal: Option<String>,
 }
 
-/// Use the options validated by [`completion_deployment_options`]. A sticky
-/// attribute error takes precedence over Tokeira's storage checks on the
-/// checksum, legacy build IDs and sticky worker identity.
+/// Use the options validated by [`completion_deployment_options`] before
+/// routing. Sticky attribute errors still answer immediately. History checks
+/// command order only after matching the task and checking versioning
+/// (service/history/api/respondworkflowtaskcompleted/api.go:202-283 and
+/// service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175 @ v1.32.0).
+/// Tokeira's NUL checks follow that sequence check, so a retry with a NUL
+/// checksum on a completed task answers `Workflow task not found.`.
 #[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
 pub(crate) fn completion_request_fields(
     req: &workflowservice::RespondWorkflowTaskCompletedRequest,
@@ -4065,31 +4074,293 @@ pub(crate) fn completion_request_fields(
         .as_ref()
         .and_then(|options| non_empty(options.deployment_name.clone()))
         .or_else(|| worker_deployment_name_from_deprecated_deployment(req.deployment.as_ref()));
+    let options_version = versioned_options.clone();
     let deployment_version = versioned_options
         .or_else(|| worker_deployment_version_from_deprecated_deployment(req.deployment.as_ref()));
     let sticky = sticky_spec_from_attributes(
         completion_deployment == tokeira_runtime::CompletionDeployment::Legacy,
         req.sticky_attributes.as_ref(),
     )?;
-    check_text("BinaryChecksum", &req.binary_checksum)
-        .map_err(ProtoConversionError::InvalidArgument)?;
-    if let Some(stamp) = &req.worker_version_stamp {
-        check_text("BuildId", &stamp.build_id).map_err(ProtoConversionError::InvalidArgument)?;
-    }
-    if let Some(deployment) = &req.deployment {
-        check_version(&deployment.series_name, &deployment.build_id)
-            .map_err(ProtoConversionError::InvalidArgument)?;
-    }
-    if sticky.is_some() {
-        // Sticky dispatch binds the worker's identity as text. The identity
-        // in a task response alone is part of the encoded event.
-        check_text("Identity", &req.identity).map_err(ProtoConversionError::InvalidArgument)?;
-    }
+    let receipt_refusal = if is_completion_page(req) {
+        None
+    } else {
+        command_sequence_error(req.commands.iter().map(declared_command_type))
+            .or_else(|| completion_text_error(req, options_version.as_ref(), sticky.as_ref()).err())
+    };
     Ok(CompletionRequestFields {
         completion_deployment,
         deployment_version,
         worker_deployment_name,
         sticky,
+        receipt_refusal,
+    })
+}
+
+/// The request's own fields that Tokeira stores as text.
+#[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
+fn completion_text_error(
+    req: &workflowservice::RespondWorkflowTaskCompletedRequest,
+    options_version: Option<&WorkerDeploymentVersionRef>,
+    sticky: Option<&tokeira_kernel::StickySpec>,
+) -> Result<(), String> {
+    if let Some(version) = options_version {
+        check_version(&version.deployment_name, &version.build_id)?;
+    }
+    if let Some(sticky) = sticky {
+        check_text("TaskQueue", &sticky.queue.0)?;
+    }
+    check_text("BinaryChecksum", &req.binary_checksum)?;
+    if let Some(stamp) = &req.worker_version_stamp {
+        check_text("BuildId", &stamp.build_id)?;
+    }
+    if let Some(deployment) = &req.deployment {
+        check_version(&deployment.series_name, &deployment.build_id)?;
+    }
+    if sticky.is_some() {
+        // Sticky dispatch binds the worker's identity as text. The identity
+        // in a task response alone is part of the encoded event.
+        check_text("Identity", &req.identity)?;
+    }
+    Ok(())
+}
+
+/// The type history dispatches a wire command on: the declared one, never
+/// the attributes (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:289,
+/// service/history/api/command_attr_validator.go:637-680 @ v1.32.0). A number
+/// the enum does not name is kept, to print as Go prints it.
+pub(crate) fn declared_command_type(command: &command::Command) -> Result<enums::CommandType, i32> {
+    enums::CommandType::try_from(command.command_type).map_err(|_| command.command_type)
+}
+
+/// v1.32.0 checks the order of a completion's commands before it handles any
+/// of them. A close command that is not last, or a type it does not know,
+/// refuses the call with nothing persisted, even when an earlier command
+/// names a missing namespace or fails its own checks
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175,
+/// service/history/api/command_attr_validator.go:637-690 @ v1.32.0). For
+/// example `[child, complete, timer]` gives `invalid command sequence:
+/// [COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+/// COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, COMMAND_TYPE_START_TIMER],
+/// command COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION must be the last
+/// command.`, and a command declared `COMMAND_TYPE_UNSPECIFIED` gives
+/// `unknown command type: COMMAND_TYPE_UNSPECIFIED`. A type the enum does
+/// not name prints as its number. The kernel keeps its own close check for
+/// callers that reach it without the edge; every list this check passes, the
+/// kernel's passes too.
+pub(crate) fn command_sequence_error(
+    types: impl Iterator<Item = Result<enums::CommandType, i32>> + Clone,
+) -> Option<String> {
+    use enums::CommandType;
+    fn name(command_type: &Result<CommandType, i32>) -> String {
+        match command_type {
+            Ok(command_type) => command_type.as_str_name().to_owned(),
+            Err(number) => number.to_string(),
+        }
+    }
+    let mut close = None;
+    for command_type in types.clone() {
+        if let Some(close) = close {
+            let sequence: Vec<_> = types.map(|command_type| name(&command_type)).collect();
+            return Some(format!(
+                "invalid command sequence: [{}], command {} must be the last command.",
+                sequence.join(", "),
+                name(&Ok(close))
+            ));
+        }
+        match command_type {
+            Ok(
+                CommandType::ScheduleActivityTask
+                | CommandType::RequestCancelActivityTask
+                | CommandType::StartTimer
+                | CommandType::CancelTimer
+                | CommandType::RecordMarker
+                | CommandType::RequestCancelExternalWorkflowExecution
+                | CommandType::SignalExternalWorkflowExecution
+                | CommandType::StartChildWorkflowExecution
+                | CommandType::UpsertWorkflowSearchAttributes
+                | CommandType::ModifyWorkflowProperties
+                | CommandType::ProtocolMessage
+                | CommandType::ScheduleNexusOperation
+                | CommandType::RequestCancelNexusOperation,
+            ) => {}
+            Ok(
+                closing @ (CommandType::ContinueAsNewWorkflowExecution
+                | CommandType::CompleteWorkflowExecution
+                | CommandType::FailWorkflowExecution
+                | CommandType::CancelWorkflowExecution),
+            ) => close = Some(closing),
+            other => return Some(format!("unknown command type: {}", name(&other))),
+        }
+    }
+    None
+}
+
+/// The failure history gives a command whose attributes are not those of
+/// its declared type. History reads the declared type's attributes, which
+/// are then unset, so the command fails the task with that type's cause and
+/// text (service/history/api/command_attr_validator.go:56-470,
+/// components/nexusoperations/workflow/commands.go:43-50,249-256 @ v1.32.0).
+/// For example, a declared `COMMAND_TYPE_START_TIMER` that carries complete
+/// attributes gives `BAD_START_TIMER_ATTRIBUTES` with `StartTimerCommandAttributes
+/// is not set on StartTimerCommand.` A type the sequence check refuses has
+/// none.
+///
+/// Decision: a start-child command without its attributes fails the task
+/// the same way. v1.32.0 writes the parent namespace into the absent
+/// attributes before it validates them and answers with a recovered panic
+/// (`Internal`, nothing persisted), which is a defect, not a contract
+/// (workflow_task_completed_handler.go:1161-1170 @ v1.32.0).
+pub(crate) fn missing_attributes(command: &command::Command) -> Option<WorkflowCommand> {
+    use command::command::Attributes as A;
+    use enums::CommandType as T;
+    let declared = enums::CommandType::try_from(command.command_type).ok()?;
+    let attributes = command.attributes.as_ref();
+    let (present, cause, name) = match declared {
+        T::ScheduleActivityTask => (
+            matches!(
+                attributes,
+                Some(A::ScheduleActivityTaskCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+            "ScheduleActivityTask",
+        ),
+        T::StartTimer => (
+            matches!(attributes, Some(A::StartTimerCommandAttributes(_))),
+            WorkflowTaskFailedCause::BadStartTimerAttributes,
+            "StartTimer",
+        ),
+        T::CompleteWorkflowExecution => (
+            matches!(
+                attributes,
+                Some(A::CompleteWorkflowExecutionCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::Reported(
+                ProtoTaskCause::BadCompleteWorkflowExecutionAttributes as i32,
+            ),
+            "CompleteWorkflowExecution",
+        ),
+        T::FailWorkflowExecution => (
+            matches!(
+                attributes,
+                Some(A::FailWorkflowExecutionCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::BadFailWorkflowExecutionAttributes,
+            "FailWorkflowExecution",
+        ),
+        T::RequestCancelActivityTask => (
+            matches!(
+                attributes,
+                Some(A::RequestCancelActivityTaskCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
+            "RequestCancelActivityTask",
+        ),
+        T::CancelTimer => (
+            matches!(attributes, Some(A::CancelTimerCommandAttributes(_))),
+            WorkflowTaskFailedCause::BadCancelTimerAttributes,
+            "CancelTimer",
+        ),
+        T::CancelWorkflowExecution => (
+            matches!(
+                attributes,
+                Some(A::CancelWorkflowExecutionCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::Reported(
+                ProtoTaskCause::BadCancelWorkflowExecutionAttributes as i32,
+            ),
+            "CancelWorkflowExecution",
+        ),
+        T::RequestCancelExternalWorkflowExecution => (
+            matches!(
+                attributes,
+                Some(A::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                    _
+                ))
+            ),
+            WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+            "RequestCancelExternalWorkflowExecution",
+        ),
+        T::RecordMarker => (
+            matches!(attributes, Some(A::RecordMarkerCommandAttributes(_))),
+            WorkflowTaskFailedCause::BadRecordMarkerAttributes,
+            "RecordMarker",
+        ),
+        T::ContinueAsNewWorkflowExecution => (
+            matches!(
+                attributes,
+                Some(A::ContinueAsNewWorkflowExecutionCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+            "ContinueAsNewWorkflowExecution",
+        ),
+        T::StartChildWorkflowExecution => (
+            matches!(
+                attributes,
+                Some(A::StartChildWorkflowExecutionCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+            "StartChildWorkflowExecution",
+        ),
+        T::SignalExternalWorkflowExecution => (
+            matches!(
+                attributes,
+                Some(A::SignalExternalWorkflowExecutionCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+            "SignalExternalWorkflowExecution",
+        ),
+        T::UpsertWorkflowSearchAttributes => (
+            matches!(
+                attributes,
+                Some(A::UpsertWorkflowSearchAttributesCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::BadSearchAttributes,
+            "UpsertWorkflowSearchAttributes",
+        ),
+        T::ProtocolMessage => (
+            matches!(attributes, Some(A::ProtocolMessageCommandAttributes(_))),
+            WorkflowTaskFailedCause::BadUpdateWorkflowExecutionMessage,
+            "ProtocolMessage",
+        ),
+        T::ModifyWorkflowProperties => (
+            matches!(
+                attributes,
+                Some(A::ModifyWorkflowPropertiesCommandAttributes(_))
+            ),
+            WorkflowTaskFailedCause::BadModifyWorkflowPropertiesAttributes,
+            "ModifyWorkflowProperties",
+        ),
+        T::ScheduleNexusOperation => {
+            if matches!(
+                attributes,
+                Some(A::ScheduleNexusOperationCommandAttributes(_))
+            ) {
+                return None;
+            }
+            return Some(WorkflowCommand::MissingAttributes {
+                cause: WorkflowTaskFailedCause::BadScheduleNexusOperationAttributes,
+                message: "empty ScheduleNexusOperationCommandAttributes".to_owned(),
+            });
+        }
+        T::RequestCancelNexusOperation => {
+            if matches!(
+                attributes,
+                Some(A::RequestCancelNexusOperationCommandAttributes(_))
+            ) {
+                return None;
+            }
+            return Some(WorkflowCommand::MissingAttributes {
+                cause: WorkflowTaskFailedCause::Reported(
+                    ProtoTaskCause::BadRequestCancelNexusOperationAttributes as i32,
+                ),
+                message: "empty CancelNexusOperationCommandAttributes".to_owned(),
+            });
+        }
+        T::Unspecified => return None,
+    };
+    (!present).then(|| WorkflowCommand::MissingAttributes {
+        cause,
+        message: format!("{name}CommandAttributes is not set on {name}Command."),
     })
 }
 
@@ -4112,7 +4383,7 @@ pub(crate) fn translate_completion(
 #[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
 pub(crate) fn translate_checked_completion(
     mut req: workflowservice::RespondWorkflowTaskCompletedRequest,
-    fields: CompletionRequestFields,
+    mut fields: CompletionRequestFields,
     identities: &dyn tokeira_types::IdentitySource,
     mut refusal: Option<(usize, WorkflowCommand)>,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
@@ -4120,7 +4391,10 @@ pub(crate) fn translate_checked_completion(
     // Decoding a page could reject a partial protocol message or allocate
     // child IDs before even matching the task.
     let paginated = is_completion_page(&req);
-    if paginated {
+    // A refusal on receipt stops history before the first command, so no
+    // command or message is decoded.
+    let receipt_refusal = fields.receipt_refusal.take();
+    if paginated || receipt_refusal.is_some() {
         req.commands.clear();
         req.messages.clear();
     }
@@ -4184,6 +4458,11 @@ pub(crate) fn translate_checked_completion(
             stopped = true;
             break;
         }
+        if let Some(missing) = missing_attributes(&cmd) {
+            commands.push((missing, sizes, annotations));
+            stopped = true;
+            break;
+        }
         match proto_command_to_workflow_command_with_identities(cmd, &request_namespace, identities)
         {
             Ok(WorkflowCommand::ProtocolMessage { message_id, .. }) => {
@@ -4244,6 +4523,13 @@ pub(crate) fn translate_checked_completion(
     // A refused command stops history before the leftover messages, so they
     // are not decoded: a malformed one cannot replace the refusal
     // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:179-207 @ v1.32.0).
+    if let Some(message) = receipt_refusal {
+        commands.push((
+            WorkflowCommand::RefusedOnReceipt { message },
+            CommandPayloadSizes::default(),
+            None,
+        ));
+    }
     let mut leftover_commands = Vec::new();
     for id in message_order.iter().filter(|_| !stopped) {
         if let Some(msg) = messages_by_id.remove(id) {
@@ -4294,6 +4580,7 @@ pub(crate) fn translate_checked_completion(
         deployment_version,
         worker_deployment_name,
         sticky,
+        receipt_refusal: _,
     } = fields;
 
     Ok(RespondWorkflowTaskCompletedRequest {
@@ -8025,6 +8312,8 @@ pub fn workflow_command_to_proto(
         | WorkflowCommand::UnresolvedTargetNamespace { .. }
         | WorkflowCommand::InvalidSearchAttributes { .. }
         | WorkflowCommand::InvalidDuration { .. }
+        | WorkflowCommand::MissingAttributes { .. }
+        | WorkflowCommand::RefusedOnReceipt { .. }
         | WorkflowCommand::ContinueAsNewWithBackoff { .. } => {
             return Err(ProtoConversionError::MissingField(
                 "WorkflowCommand has no proto Command equivalent",
@@ -8032,10 +8321,69 @@ pub fn workflow_command_to_proto(
         }
     };
 
+    // History dispatches on the declared type, not the attributes, so a
+    // command without it is `COMMAND_TYPE_UNSPECIFIED` and refused
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:289-345 @ v1.32.0).
     Ok(command::Command {
+        command_type: attributes
+            .as_ref()
+            .map_or(enums::CommandType::Unspecified, attributes_command_type)
+            as i32,
         attributes,
         ..Default::default()
     })
+}
+
+/// The command type each attributes variant belongs to.
+pub(crate) fn attributes_command_type(
+    attributes: &command::command::Attributes,
+) -> enums::CommandType {
+    use command::command::Attributes;
+    match attributes {
+        Attributes::ScheduleActivityTaskCommandAttributes(_) => {
+            enums::CommandType::ScheduleActivityTask
+        }
+        Attributes::StartTimerCommandAttributes(_) => enums::CommandType::StartTimer,
+        Attributes::CompleteWorkflowExecutionCommandAttributes(_) => {
+            enums::CommandType::CompleteWorkflowExecution
+        }
+        Attributes::FailWorkflowExecutionCommandAttributes(_) => {
+            enums::CommandType::FailWorkflowExecution
+        }
+        Attributes::RequestCancelActivityTaskCommandAttributes(_) => {
+            enums::CommandType::RequestCancelActivityTask
+        }
+        Attributes::CancelTimerCommandAttributes(_) => enums::CommandType::CancelTimer,
+        Attributes::CancelWorkflowExecutionCommandAttributes(_) => {
+            enums::CommandType::CancelWorkflowExecution
+        }
+        Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(_) => {
+            enums::CommandType::RequestCancelExternalWorkflowExecution
+        }
+        Attributes::RecordMarkerCommandAttributes(_) => enums::CommandType::RecordMarker,
+        Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(_) => {
+            enums::CommandType::ContinueAsNewWorkflowExecution
+        }
+        Attributes::StartChildWorkflowExecutionCommandAttributes(_) => {
+            enums::CommandType::StartChildWorkflowExecution
+        }
+        Attributes::SignalExternalWorkflowExecutionCommandAttributes(_) => {
+            enums::CommandType::SignalExternalWorkflowExecution
+        }
+        Attributes::UpsertWorkflowSearchAttributesCommandAttributes(_) => {
+            enums::CommandType::UpsertWorkflowSearchAttributes
+        }
+        Attributes::ProtocolMessageCommandAttributes(_) => enums::CommandType::ProtocolMessage,
+        Attributes::ModifyWorkflowPropertiesCommandAttributes(_) => {
+            enums::CommandType::ModifyWorkflowProperties
+        }
+        Attributes::ScheduleNexusOperationCommandAttributes(_) => {
+            enums::CommandType::ScheduleNexusOperation
+        }
+        Attributes::RequestCancelNexusOperationCommandAttributes(_) => {
+            enums::CommandType::RequestCancelNexusOperation
+        }
+    }
 }
 
 fn workflow_execution_info_from_description(

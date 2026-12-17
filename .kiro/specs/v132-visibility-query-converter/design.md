@@ -259,25 +259,80 @@ for text that dispatch cannot store is Tokeira's storage check, placed
 after those.
 
 The frontend checks a completion's own fields before history reads the
-task. Deployment options come first, so a NUL binary checksum beside
-versioned options with no deployment name gives the deployment options
-error (`service/frontend/workflow_handler.go:1219-1233,6600-6636 @ v1.32.0`).
-History then checks the command order before any command. A close command
-that is not last gives `invalid command sequence: [...], command ... must
-be the last command.` with nothing persisted, even when an earlier command
-names a missing namespace
-(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175 @ v1.32.0`,
-`service/history/api/command_attr_validator.go:637-690 @ v1.32.0`).
-A completion whose run is gone gives `NotFound` with
-`workflow execution not found`, as v1.32.0's run load does. v1.32.0 goes on
-`for workflow ID "<id>" and run ID "<id>"`, but a Tokeira task token names
-the run by its key, and the IDs live only in the missing row
+task: the identity length, then the shape of the deployment options. A NUL
+binary checksum beside versioned options with no deployment name gives the
+deployment options error
+(`service/frontend/workflow_handler.go:1205-1240,6600-6636 @ v1.32.0`).
+History then loads the run and matches the task. A completion whose run is
+gone gives `NotFound` with
+`workflow execution not found for workflow ID "<id>" and run ID "<id>"`
 (`service/history/api/respondworkflowtaskcompleted/api.go:132-150 @ v1.32.0`,
 `common/persistence/execution_manager.go:474-481 @ v1.32.0`).
+A Tokeira run is keyed by its run key, so the edge writes the workflow and
+run IDs into the task token it issues and reads them back for this answer.
+A token issued before carries neither ID and gives the words before them.
+A closed run, or a task that no longer matches, gives
+`Workflow task not found.`. The pause, version and page checks follow
+(`service/history/api/respondworkflowtaskcompleted/api.go:201-291 @ v1.32.0`).
+
+Only then does history check the command order, before any command. A
+close command that is not last gives `invalid command sequence: [...],
+command ... must be the last command.` with nothing persisted, even when an
+earlier command names a missing namespace
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-175 @ v1.32.0`,
+`service/history/api/command_attr_validator.go:637-690 @ v1.32.0`).
+History reads each command by its declared type and that type's attributes.
+A command of type `COMMAND_TYPE_UNSPECIFIED` is no known type, so the
+sequence check answers `unknown command type: COMMAND_TYPE_UNSPECIFIED`.
+A declared type whose attributes are absent or of another type fails the
+task with that type's cause and text, for example
+`BAD_START_TIMER_ATTRIBUTES` with
+`StartTimerCommandAttributes is not set on StartTimerCommand.`
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:289-345 @ v1.32.0`,
+`service/history/api/command_attr_validator.go:56-470 @ v1.32.0`,
+`components/nexusoperations/workflow/commands.go:43-50,249-256 @ v1.32.0`).
+A close command keeps its own type in that sequence check whatever its
+attributes say. When events are buffered, a close command with missing or
+invalid attributes gives `UNHANDLED_COMMAND`, as v1.32.0 checks buffered
+events first
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:801-803,856-858,952-954,1047-1049 @ v1.32.0`).
+
+**Decision on a child start without attributes.** v1.32.0 writes the parent
+namespace into the missing attributes before validating them, so the call
+fails with an internal error and the task stays
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1161-1169 @ v1.32.0`).
+Tokeira fails the task with `BAD_START_CHILD_EXECUTION_ATTRIBUTES` and
+`StartChildWorkflowExecutionCommandAttributes is not set on
+StartChildWorkflowExecutionCommand.`, as for every other type. An internal
+error would leave the worker retrying the same reply.
+
+**Decision to refuse a completion's own NUL text after the command order.**
+v1.32.0 stores a completion's binary checksum, build ID, deployment version,
+sticky queue and worker identity without checking for NUL. DSQL cannot
+store them. Tokeira refuses such a value with `InvalidArgument` naming the
+field, for example
+`BinaryChecksum must not contain the NUL character (U+0000).`, at the point
+where v1.32.0 makes its last refusal on the request: after the command
+order. The edge finds both answers on receipt and passes the first to the
+kernel as data. The kernel raises it after the task match and the pause
+check, so a stale retry carrying `binary_checksum="a\u0000"` gives
+`Workflow task not found.`, and nothing is committed. A heartbeat reply past
+its limit with such a value is refused too, rather than timed out: v1.32.0
+would store its sticky queue with the timeout
+(`service/history/api/respondworkflowtaskcompleted/api.go:304-365 @ v1.32.0`),
+and the task still times out on its own. A reply to a query-only task
+stores nothing, so it carries no such refusal.
 
 A target namespace lookup is a read before the commit. The edge looks up
 each target in command order and stops at the first miss, which replaces
-that command. The kernel refuses when it reaches it, so an earlier
+that command. A deleted namespace is still a namespace: v1.32.0's registry
+keeps deleted entries and records the command, and its transfer task then
+finds the target gone
+(`common/namespace/nsregistry/registry.go:558-570 @ v1.32.0`,
+`service/history/transfer_queue_active_task_executor.go:2000-2031 @ v1.32.0`).
+Tokeira likewise records it. Authorization, the scoped worker check and
+the legacy namespace check cover every target before any history check, so
+they answer even beside an invalid command order or a stale task. The kernel refuses when it reaches it, so an earlier
 command's failure decides first and nothing is committed otherwise
 (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185,985-990,1161-1167,1274-1279 @ v1.32.0`).
 History returns that error before it answers queries, so the edge holds

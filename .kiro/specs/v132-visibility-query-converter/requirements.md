@@ -821,7 +821,9 @@ in development and in production, including the error that tells me how to fix i
 23. WHEN a caller supplies U+0000 in a name, identifier or other value that
     would reach a DSQL text column, THE edge SHALL refuse the request with
     `INVALID_ARGUMENT` before committing it. Earlier validation and
-    lookup errors take precedence. A request for a namespace containing
+    lookup errors take precedence. On a workflow task completion that
+    includes the run load, the task match and the command order, so a
+    stale retry with a NUL binary checksum gives `Workflow task not found.`. A request for a namespace containing
     NUL gives `NamespaceNotFound` after authorization. Only registration
     stores the name, so it checks for NUL after the global flag and
     retention period. For example, an ID containing
@@ -837,11 +839,18 @@ in development and in production, including the error that tells me how to fix i
     precedence and gives `BAD_START_CHILD_EXECUTION_ATTRIBUTES`. An
     activity, child, continue-as-new or upsert is checked for NUL, search
     values included, only after every other check on it, including the
-    pending limit and the size limits. A close command that is not last
-    gives `InvalidArgument` with `invalid command sequence` before any
-    command is checked or any target is looked up, and leaves history
-    unchanged. A target namespace is
-    looked up when the task reaches that command. If an earlier command
+    pending limit and the size limits. A duplicate activity ID answers
+    after the activity's input size and pending limit, and a duplicate
+    child workflow ID after the child limit. Once the task matches, a
+    close command that is not last gives `InvalidArgument` with
+    `invalid command sequence` before any command is checked or any target
+    is looked up, and leaves history unchanged. Each command is read by its
+    declared type: `COMMAND_TYPE_UNSPECIFIED` gives
+    `unknown command type: COMMAND_TYPE_UNSPECIFIED`, and a type without its
+    own attributes fails the task with that type's cause and
+    `<Type>CommandAttributes is not set on <Type>Command.`. A target
+    namespace is looked up when the task reaches that command, and a
+    deleted namespace is recorded as v1.32.0 records it. If an earlier command
     fails, the task fails with that command's cause. Otherwise a target
     that does not exist, including a name containing NUL, gives
     `NamespaceNotFound` on the RPC and leaves the task and history
@@ -852,7 +861,8 @@ in development and in production, including the error that tells me how to fix i
     key count before priority and priority before its queue. An activity
     sent with no task queue gives `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` with
     `taskQueue is not set` before its other checks. A completion whose run
-    no longer exists gives `NotFound`.
+    no longer exists gives `NotFound` naming the workflow and run IDs, and
+    one whose run has closed gives `Workflow task not found.`.
 25. THE server SHALL preserve opaque bytes and replay accepted history
     unchanged. For example, a zero byte in workflow input survives a start
     and a Keyword with U+0000 in a recorded start survives replay.

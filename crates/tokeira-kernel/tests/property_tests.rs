@@ -296,6 +296,70 @@ fn completion_request(
     }
 }
 
+// History finds a duplicate activity or child ID only where it adds the
+// event, after the input size and the pending limit
+// (workflow_task_completed_handler.go:513-558,1243-1262 @ v1.32.0).
+#[test]
+fn a_duplicate_id_answers_after_the_pending_limit() {
+    let now = fixed_now();
+    for resource in [0u8, 1] {
+        let state = with_pending_wft(make_open_state(now), 30, Some(13), 1);
+        let repeated = vec![
+            bounded_workflow_command(resource, 0, state.namespace_id),
+            bounded_workflow_command(resource, 0, state.namespace_id),
+        ];
+        let limited = |limit| {
+            let mut limits = WorkflowTaskCompletionLimits {
+                pending_child_workflows: None,
+                pending_activities: None,
+                pending_signals: None,
+                pending_cancel_requests: None,
+                ..WorkflowTaskCompletionLimits::default()
+            };
+            if resource == 0 {
+                limits.pending_child_workflows = limit;
+            } else {
+                limits.pending_activities = limit;
+            }
+            kernel().apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskCompleted(completion_request(
+                    &state,
+                    repeated.clone(),
+                    limits,
+                    None,
+                    None,
+                    false,
+                    now,
+                )),
+            )
+        };
+        let (cause, resource_name, duplicate) = if resource == 0 {
+            (
+                WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
+                "child workflow executions",
+                Reject::DuplicateChildWorkflowId(WorkflowId("child-0".into())),
+            )
+        } else {
+            (
+                WorkflowTaskFailedCause::PendingActivitiesLimitExceeded,
+                "activities",
+                Reject::DuplicateActivityId("activity-0".into()),
+            )
+        };
+        assert_eq!(
+            limited(Some(1)),
+            Err(Reject::InvalidCommandAttributes {
+                cause,
+                message: Some(format!(
+                    "the number of pending {resource_name}, 1, has reached the per-workflow limit of 1"
+                )),
+            })
+        );
+        assert_eq!(limited(None), Err(duplicate));
+    }
+}
+
 fn bounded_workflow_command(
     resource: u8,
     index: usize,

@@ -2739,18 +2739,46 @@ pub enum WorkflowCommand {
     /// whole completion on a miss, so earlier commands still decide first
     /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:168-185,985-993,1161-1170,1274-1282 @ v1.32.0).
     UnresolvedTargetNamespace { refusal: TargetNamespaceRefusal },
+    /// A command whose declared type names attributes it does not carry.
+    /// History dispatches on the declared type and reads that type's
+    /// attributes, so a missing or mismatched set fails the task with that
+    /// type's cause when the command is reached. For example, a declared
+    /// `StartTimer` carrying `CompleteWorkflowExecution` attributes gives
+    /// `BAD_START_TIMER_ATTRIBUTES` with `StartTimerCommandAttributes is not
+    /// set on StartTimerCommand.` A close type checks for buffered events
+    /// first, as its handler does
+    /// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:289-345,801-803,1047-1049,
+    /// service/history/api/command_attr_validator.go:56-470 @ v1.32.0).
+    MissingAttributes {
+        cause: WorkflowTaskFailedCause,
+        message: String,
+    },
+    /// A refusal the edge finds on receipt that v1.32.0 makes only after it
+    /// has loaded the run and matched the task: an invalid command sequence,
+    /// or a NUL in a request field Tokeira stores as text. The edge sends it
+    /// as the completion's only command. The kernel refuses it right after the
+    /// task match and the pause check, before anything is recorded, so a
+    /// missing run, a stale token or a closed run answers first and nothing
+    /// is committed
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:132-243,
+    /// workflow_task_completed_handler.go:168-175 @ v1.32.0).
+    RefusedOnReceipt { message: String },
 }
 
 /// The registry's answer for a command target the edge could not bind. The
 /// lookup is a read before the commit; this outcome carries it into the pure
 /// transition, which refuses only when it reaches the command.
+///
+/// A deleted namespace is not a refusal. v1.32.0's registry keeps deleted
+/// entries, so history binds the target and records the command, and its
+/// effect then meets the deleted namespace like any other
+/// (common/namespace/nsregistry/registry.go:558-570,
+/// service/history/transfer_queue_active_task_executor.go:2000-2031 @ v1.32.0).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetNamespaceRefusal {
     /// No namespace has this name. A name no store can hold is never looked
     /// up and is equally absent.
     NotFound(String),
-    /// The namespace exists but is deleted. Its name is the whole message.
-    Deleted(String),
 }
 
 impl std::fmt::Display for TargetNamespaceRefusal {
@@ -2758,7 +2786,6 @@ impl std::fmt::Display for TargetNamespaceRefusal {
         match self {
             // common/namespace/nsregistry/registry.go:768 @ v1.32.0.
             Self::NotFound(name) => write!(f, "Namespace {name} is not found."),
-            Self::Deleted(name) => f.write_str(name),
         }
     }
 }

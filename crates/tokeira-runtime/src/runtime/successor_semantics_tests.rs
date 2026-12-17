@@ -1876,6 +1876,28 @@ async fn legacy_build_queries_share_the_worker_directive() {
     }
 }
 
+/// Each `outcome` the completion counter recorded, with its count.
+fn completion_outcomes(
+    recorder: &DebuggingRecorder,
+) -> Vec<(String, metrics_util::debugging::DebugValue)> {
+    recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == crate::metrics::WORKFLOW_TASK_COMPLETED_TOTAL)
+        .map(|(key, .., value)| {
+            let outcome = key
+                .key()
+                .labels()
+                .find(|label| label.key() == "outcome")
+                .map(|label| label.value().to_owned())
+                .unwrap_or_default();
+            (outcome, value)
+        })
+        .collect()
+}
+
 #[tokio::test(start_paused = true)]
 async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects() {
     for expected in [
@@ -2005,13 +2027,13 @@ async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects()
                 .len(),
             1
         );
-        assert!(
-            !recorder
-                .snapshotter()
-                .snapshot()
-                .into_vec()
-                .iter()
-                .any(|(key, ..)| key.key().name() == crate::metrics::WORKFLOW_TASK_COMPLETED_TOTAL)
+        // A refusal that commits nothing counts once as rejected.
+        assert_eq!(
+            completion_outcomes(&recorder),
+            [(
+                "rejected".to_owned(),
+                metrics_util::debugging::DebugValue::Counter(1)
+            )]
         );
         if matches!(expected, crate::WorkflowTaskPageError::WrongBuild { .. }) {
             reply.commands.clear();
@@ -2025,6 +2047,35 @@ async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects()
                 .unwrap();
         }
     }
+}
+
+// A storage read that fails before the commit leaves the call's effect
+// unknown, so it counts as a failure, once.
+#[tokio::test(start_paused = true)]
+async fn a_completion_whose_storage_read_fails_counts_as_failure() {
+    let runtime = runtime().await;
+    let start = request(vec![1]);
+    runtime.start_workflow(start.clone()).await.unwrap();
+    let mut reply = start_task(&runtime, &start).await;
+    reply.commands = vec![WorkflowCommand::CompleteWorkflow {
+        result: Payloads::default(),
+    }];
+    let history = runtime.repo.history_snapshot().await;
+    runtime.repo.fail_history_event_reads(1).await;
+    let recorder = DebuggingRecorder::new();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    runtime
+        .complete_workflow_task_with_deployment(reply, CompletionDeployment::None)
+        .await
+        .expect_err("the successor's start event cannot be read");
+    assert_eq!(runtime.repo.history_snapshot().await, history);
+    assert_eq!(
+        completion_outcomes(&recorder),
+        [(
+            "failure".to_owned(),
+            metrics_util::debugging::DebugValue::Counter(1)
+        )]
+    );
 }
 
 #[tokio::test]

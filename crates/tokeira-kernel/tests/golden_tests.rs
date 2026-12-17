@@ -5873,7 +5873,7 @@ fn reject_duplicate_activity_id() {
                     build_id: None,
                     schedule_to_close_timeout: None,
                     schedule_to_start_timeout: None,
-                    start_to_close_timeout: None,
+                    start_to_close_timeout: Some(Duration::minutes(1)),
                     heartbeat_timeout: None,
                     priority: None,
                 }],
@@ -6632,6 +6632,182 @@ fn close_command_with_buffered_events_is_unhandled_command() {
             cause: tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand,
             message: None,
         })
+    );
+}
+
+fn completion_with(
+    state: &WorkflowState,
+    commands: Vec<WorkflowCommand>,
+) -> WorkflowTaskCompletedRequest {
+    WorkflowTaskCompletedRequest {
+        client_discards_speculative_with_events: false,
+        token: WorkflowTaskToken {
+            run_key: state.run_key,
+            logical_seq: LogicalTaskSeq(3),
+            started_event_id: 9,
+            attempt: 1,
+            shard_epoch: ShardEpoch::ZERO,
+        },
+        identity: WorkerIdentity("worker".into()),
+        sdk_metadata: None,
+        metering_metadata: None,
+        worker_version: None,
+        versioning_behavior: VersioningBehavior::Unspecified,
+        deployment_version: None,
+        worker_deployment_name: None,
+        sticky: None,
+        commands,
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
+        heartbeat: Default::default(),
+        force_new_workflow_task: false,
+        limits: Default::default(),
+        delivered_update_ids: Vec::new(),
+        request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
+        now: now(),
+        command_annotations: Default::default(),
+        command_sizes: Vec::new(),
+    }
+}
+
+// A close command whose attributes are missing, or a continue-as-new whose
+// timeout is invalid, still checks for buffered events first
+// (workflow_task_completed_handler.go:801-803,856-858,952-954,1047-1049 @ v1.32.0).
+#[test]
+fn a_failed_close_command_with_buffered_events_is_unhandled_command() {
+    let mut state = make_open_state_with_started_wft();
+    state
+        .buffered_events
+        .push(tokeira_kernel::state::BufferedEvent {
+            admitted_at: now(),
+            kind: HistoryEventKind::WorkflowExecutionSignaled {
+                signal_name: "buffered".into(),
+                input: payloads("input"),
+                header: None,
+                links: Vec::new(),
+                request_id: "buffered-req".into(),
+                identity: None,
+            },
+            principal: None,
+        });
+    let missing = |cause| WorkflowCommand::MissingAttributes {
+        cause,
+        message: "not set".into(),
+    };
+    for command in [
+        missing(tokeira_kernel::WorkflowTaskFailedCause::Reported(7)),
+        missing(tokeira_kernel::WorkflowTaskFailedCause::BadFailWorkflowExecutionAttributes),
+        missing(tokeira_kernel::WorkflowTaskFailedCause::Reported(9)),
+        missing(tokeira_kernel::WorkflowTaskFailedCause::BadContinueAsNewAttributes),
+        WorkflowCommand::InvalidDuration {
+            cause: tokeira_kernel::WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+            message: "Invalid WorkflowRunTimeout.".into(),
+            workflow_type: String::new(),
+            task_queue: String::new(),
+        },
+    ] {
+        assert_eq!(
+            kernel().apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskCompleted(completion_with(&state, vec![command.clone()])),
+            ),
+            Err(Reject::InvalidCommandAttributes {
+                cause: tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand,
+                message: None,
+            }),
+            "{command:?}"
+        );
+    }
+    // Any other command reads its attributes regardless.
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(completion_with(
+                &state,
+                vec![missing(
+                    tokeira_kernel::WorkflowTaskFailedCause::BadStartTimerAttributes
+                )],
+            )),
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: tokeira_kernel::WorkflowTaskFailedCause::BadStartTimerAttributes,
+            message: Some("not set".into()),
+        })
+    );
+}
+
+// A refusal on receipt answers only once the task matches and the pause
+// check passes, and before anything is recorded
+// (service/history/api/respondworkflowtaskcompleted/api.go:201-219,
+// workflow_task_completed_handler.go:168-175 @ v1.32.0).
+#[test]
+fn a_refusal_on_receipt_follows_the_task_match_and_the_pause_check() {
+    let refused = || {
+        vec![WorkflowCommand::RefusedOnReceipt {
+            message: "invalid command sequence".into(),
+        }]
+    };
+    let state = make_open_state_with_started_wft();
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(completion_with(&state, refused())),
+        ),
+        Err(Reject::RefusedOnReceipt("invalid command sequence".into()))
+    );
+
+    let mut stale = completion_with(&state, refused());
+    stale.token.attempt += 1;
+    assert!(
+        !matches!(
+            kernel().apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskCompleted(stale)
+            ),
+            Err(Reject::RefusedOnReceipt(_)) | Ok(_)
+        ),
+        "a stale token answers first"
+    );
+
+    let mut closed = state.clone();
+    closed.status = tokeira_types::ExecutionStatus::Completed;
+    assert!(matches!(
+        kernel().apply(
+            LoadedRun::Existing(closed.clone()),
+            Command::WorkflowTaskCompleted(completion_with(&closed, refused())),
+        ),
+        Err(Reject::RunClosed(_))
+    ));
+
+    let mut paused = state.clone();
+    paused.status = tokeira_types::ExecutionStatus::Paused;
+    let mut forced = completion_with(&paused, refused());
+    forced.force_new_workflow_task = true;
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(paused),
+            Command::WorkflowTaskCompleted(forced)
+        ),
+        Err(Reject::ForcedWorkflowTaskWhilePaused)
+    );
+
+    // An expired heartbeat would record the worker's sticky queue, so the
+    // refusal answers first.
+    let mut heartbeat = completion_with(&state, refused());
+    heartbeat.force_new_workflow_task = true;
+    heartbeat.heartbeat.wire_empty = true;
+    heartbeat.heartbeat.timeout = Duration::ZERO;
+    heartbeat.now = now() + Duration::days(1);
+    let mut original = state.clone();
+    if let Some(task) = original.pending_workflow_task.as_mut() {
+        task.original_scheduled_at = Some(now());
+    }
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(original),
+            Command::WorkflowTaskCompleted(heartbeat)
+        ),
+        Err(Reject::RefusedOnReceipt("invalid command sequence".into()))
     );
 }
 

@@ -505,10 +505,17 @@ impl From<anyhow::Error> for EdgeError {
                 tokeira_kernel::TargetNamespaceRefusal::NotFound(name) => {
                     Self::NamespaceNotFound(name.clone())
                 }
-                tokeira_kernel::TargetNamespaceRefusal::Deleted(name) => {
-                    Self::FailedPrecondition(name.clone())
-                }
             };
+        }
+        // An invalid command sequence or a NUL in a stored request field,
+        // raised once the task matched. History returns it as the call's
+        // error and records nothing
+        // (workflow_task_completed_handler.go:168-175 @ v1.32.0).
+        if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::RefusedOnReceipt(
+            message,
+        ))) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::BadRequest(message.clone());
         }
         if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::ForcedWorkflowTaskWhilePaused,

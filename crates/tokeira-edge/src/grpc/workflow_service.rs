@@ -1350,6 +1350,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         mut request: Request<workflowservice::RespondWorkflowTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondWorkflowTaskCompletedResponse>, Status> {
+        const METHOD: &str = "respond_workflow_task_completed";
+        let started = std::time::Instant::now();
         let headers = metadata_to_header_map(request.metadata());
         let req = request.get_mut();
         let reply = self
@@ -1360,13 +1362,30 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 std::mem::take(&mut req.task_token),
                 Action::RespondWorkflowTaskCompleted,
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                crate::workflow_service::record_unobserved_edge_error(
+                    METHOD,
+                    started,
+                    crate::workflow_service::grpc_error_code(error),
+                );
+            })?;
         // Routing can load the run. Identity and versioning errors must win
         // first, even on a page (service/frontend/workflow_handler.go:1218-1244
-        // @ v1.32.0). Keep refusals local for the same metrics as other replies.
+        // @ v1.32.0). Count local refusals in the observed call below and
+        // leave forwarded replies to the owner of the queries and updates.
         let versioned_options = translate::completion_deployment_options(req);
         if versioned_options.is_ok()
-            && let Some(mut client) = self.workflow_reply_client(&headers, &reply).await?
+            && let Some(mut client) = self
+                .workflow_reply_client(&headers, &reply)
+                .await
+                .inspect_err(|status| {
+                    crate::workflow_service::record_unobserved_edge_error(
+                        METHOD,
+                        started,
+                        crate::workflow_service::status_error_code(status.code()),
+                    );
+                })?
         {
             request.get_mut().task_token = reply.into_task_token();
             return client

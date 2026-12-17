@@ -2196,6 +2196,15 @@ impl BasicKernel {
         if state.status == ExecutionStatus::Paused && req.force_new_workflow_task {
             return Err(Reject::ForcedWorkflowTaskWhilePaused);
         }
+        // The runtime made the version checks before this transition. A
+        // refusal found on receipt answers now, before a heartbeat timeout, a
+        // dropped speculative task or the completed event can record a field
+        // the refusal protects, and before any command
+        // (service/history/api/respondworkflowtaskcompleted/api.go:221-283,
+        // workflow_task_completed_handler.go:168-175 @ v1.32.0).
+        if let Some(WorkflowCommand::RefusedOnReceipt { message }) = req.commands.first() {
+            return Err(Reject::RefusedOnReceipt(message.clone()));
+        }
         let completion_deployment_version = req.deployment_version.clone();
         // Apply affinity only after materialization or timeout has used the old
         // queue. Even a discarded speculative completion can otherwise send
@@ -6345,6 +6354,13 @@ fn normalize_activity_command(
     }
 
     Ok(NormalizedActivityCommand {
+        // Decision: an activity built through the Rust API that names no
+        // queue runs on the workflow's queue. A wire activity never reaches
+        // this default, because the edge refuses a missing or empty queue as
+        // v1.32.0 does (`taskQueue is not set`, `missing task queue name`;
+        // chasm/lib/activity/validator.go:64-66,
+        // common/tqid/task_queue_validator.go:73-147 @ v1.32.0). No Temporal
+        // SDK reaches the Rust API, so the default changes no wire answer.
         task_queue: if task_queue.0.is_empty() {
             state.task_queue.clone()
         } else {
@@ -6385,6 +6401,31 @@ fn apply_start_timer(
     Ok(false)
 }
 
+/// The causes of the four close commands. Complete and cancel have no named
+/// variant, so they travel as their wire numbers (7 and 9).
+fn is_close_cause(cause: &WorkflowTaskFailedCause) -> bool {
+    matches!(
+        cause,
+        WorkflowTaskFailedCause::BadFailWorkflowExecutionAttributes
+            | WorkflowTaskFailedCause::BadContinueAsNewAttributes
+            | WorkflowTaskFailedCause::Reported(7 | 9)
+    )
+}
+
+/// A close command with buffered events fails the task with
+/// `UnhandledCommand` before its attributes are read, so the workflow sees
+/// those events first. The cause has no error text
+/// (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:801-803,856-858,952-954,1047-1049 @ v1.32.0).
+fn reject_close_with_buffered_events(builder: &TransitionBuilder) -> Result<(), Reject> {
+    if builder.state.buffered_events.is_empty() {
+        return Ok(());
+    }
+    Err(Reject::InvalidCommandAttributes {
+        cause: WorkflowTaskFailedCause::UnhandledCommand,
+        message: None,
+    })
+}
+
 fn apply_workflow_command(
     builder: &mut TransitionBuilder,
     command: WorkflowCommand,
@@ -6416,14 +6457,10 @@ fn apply_workflow_command(
             heartbeat_timeout,
             priority,
         } => {
-            // Attribute validation, the queue first, comes before the duplicate-id
-            // check, which `1.32.0` makes only when it adds the scheduled event
+            // Attribute validation checks the queue first
             // (`ValidateActivityScheduleAttributes`,
             // service/history/api/command_attr_validator.go:117-127 @ v1.32.0).
             reject_reserved_activity_task_queue(&builder.state, &task_queue.0)?;
-            if builder.state.activities.contains_key(&activity_id) {
-                return Err(Reject::DuplicateActivityId(activity_id));
-            }
             let normalized = normalize_activity_command(
                 &builder.state,
                 &activity_id,
@@ -6453,8 +6490,13 @@ fn apply_workflow_command(
                 WorkflowTaskFailedCause::PendingActivitiesLimitExceeded,
                 "activities",
             )?;
-            // The pending limit is the last check v1.32.0 makes before the
-            // scheduled event (workflow_task_completed_handler.go:513-522 @ v1.32.0).
+            // v1.32.0 finds a duplicate ID only when it adds the scheduled
+            // event, after the input size and the pending limit
+            // (workflow_task_completed_handler.go:513-558 @ v1.32.0).
+            if builder.state.activities.contains_key(&activity_id) {
+                return Err(Reject::DuplicateActivityId(activity_id));
+            }
+            // Adding the event is the last check v1.32.0 makes on the command.
             reject_nul_text(
                 WorkflowTaskFailedCause::BadScheduleActivityAttributes,
                 [
@@ -6637,6 +6679,7 @@ fn apply_workflow_command(
                 reject_reserved_activity_task_queue(&builder.state, &task_queue)?;
             }
             if cause == WorkflowTaskFailedCause::BadContinueAsNewAttributes {
+                reject_close_with_buffered_events(builder)?;
                 let workflow_type = if workflow_type.is_empty() {
                     &builder.state.workflow_type.0
                 } else {
@@ -6672,6 +6715,18 @@ fn apply_workflow_command(
         WorkflowCommand::UnresolvedTargetNamespace { refusal } => {
             Err(Reject::TargetNamespaceRefused(refusal))
         }
+        WorkflowCommand::MissingAttributes { cause, message } => {
+            if is_close_cause(&cause) {
+                reject_close_with_buffered_events(builder)?;
+            }
+            Err(Reject::InvalidCommandAttributes {
+                cause,
+                message: Some(message),
+            })
+        }
+        // The transition refuses this before any command; a list that carries
+        // it later is refused at the same point.
+        WorkflowCommand::RefusedOnReceipt { message } => Err(Reject::RefusedOnReceipt(message)),
         WorkflowCommand::InvalidNexusOperation { refusal } => {
             let message = match refusal {
                 crate::NexusCommandRefusal::Disabled(message) => {
@@ -7280,9 +7335,6 @@ fn apply_workflow_command(
                     message: Some("StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue.".into()),
                 });
             }
-            if builder.state.children.contains_key(&child_workflow_id) {
-                return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
-            }
             reject_if_start_payloads_too_large(
                 sizes,
                 limits,
@@ -7296,8 +7348,13 @@ fn apply_workflow_command(
                 WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
                 "child workflow executions",
             )?;
-            // The child limit is the last check v1.32.0 makes before the
-            // initiated event (workflow_task_completed_handler.go:1243-1246 @ v1.32.0).
+            // Children are keyed by workflow ID here. v1.32.0 keys them by
+            // initiated event and has no such check, so a duplicate is refused
+            // where v1.32.0 adds the initiated event, after the child limit
+            // (workflow_task_completed_handler.go:1243-1262 @ v1.32.0).
+            if builder.state.children.contains_key(&child_workflow_id) {
+                return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
+            }
             reject_nul_search_values(&search_attributes.0, search_context)?;
             reject_nul_text(
                 WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
@@ -10815,6 +10872,12 @@ pub enum Reject {
     /// A disabled operation refuses the RPC without failing the task.
     #[error("{0}")]
     NexusOperationDisabled(String),
+
+    /// A refusal the edge found on receipt, raised after the task match:
+    /// an invalid command sequence or a NUL in a stored request field. The
+    /// call answers `InvalidArgument` with this text and commits nothing.
+    #[error("{0}")]
+    RefusedOnReceipt(String),
 
     /// A command's target namespace could not be bound. The call fails
     /// without failing the task.

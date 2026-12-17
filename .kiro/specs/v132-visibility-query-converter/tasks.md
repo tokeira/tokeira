@@ -373,11 +373,14 @@ has a required property-based test task. Corpus checkpoints run the named suites
       parameters. Ordered comparisons and both range bounds preserve byte
       order. Tests check each SQL operator with its bound value,
       authorization before lookup, request checks before target lookup,
-      the command order before any target, an earlier command's failure
-      before a missing target, a missing run, schedule aliases before stored
-      text, command priorities, NUL after each command's last check, size
-      and limit checks before a NUL search value, queue text in errors,
-      activity queues, one count per answer, task failure and delivery of
-      the replacement. An ignored live test checks the DSQL text
+      the task match before the command order and a completion's own NUL
+      text, the command order before any target, the declared command type,
+      an earlier command's failure before a missing target, a recorded
+      deleted target, a missing or closed run, schedule aliases before
+      stored text, command priorities, NUL after each command's last check,
+      size and limit checks before a NUL search value or a duplicate ID,
+      queue text in errors, activity queues, one count per answer, one
+      completion outcome per call, task failure and delivery of the
+      replacement. An ignored live test checks the DSQL text
       restriction.
     - _Requirements: 13.20, 13.23–13.25_

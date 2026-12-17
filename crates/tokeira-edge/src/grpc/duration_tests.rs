@@ -973,6 +973,10 @@ fn nul_commands_reach_task_failure_with_their_attribute_cause() {
         (
             Attributes::StartChildWorkflowExecutionCommandAttributes(
                 command::StartChildWorkflowExecutionCommandAttributes {
+                    workflow_id: "child".into(),
+                    workflow_type: Some(proto_common::WorkflowType {
+                        name: "Child".into(),
+                    }),
                     search_attributes: sa.clone(),
                     ..Default::default()
                 },
@@ -991,6 +995,9 @@ fn nul_commands_reach_task_failure_with_their_attribute_cause() {
         (
             Attributes::StartChildWorkflowExecutionCommandAttributes(
                 command::StartChildWorkflowExecutionCommandAttributes {
+                    workflow_type: Some(proto_common::WorkflowType {
+                        name: "Child".into(),
+                    }),
                     workflow_id: "w\0".into(),
                     ..Default::default()
                 },
@@ -1023,6 +1030,10 @@ fn nul_commands_reach_task_failure_with_their_attribute_cause() {
             Attributes::ScheduleActivityTaskCommandAttributes(
                 command::ScheduleActivityTaskCommandAttributes {
                     activity_id: "a\0".into(),
+                    activity_type: Some(proto_common::ActivityType {
+                        name: "Activity".into(),
+                    }),
+                    start_to_close_timeout: Some(wire(1, 0)),
                     ..Default::default()
                 },
             ),
@@ -1048,15 +1059,6 @@ fn nul_commands_reach_task_failure_with_their_attribute_cause() {
                 },
             ),
             Cause::BadSignalWorkflowExecutionAttributes,
-        ),
-        (
-            Attributes::ScheduleNexusOperationCommandAttributes(
-                command::ScheduleNexusOperationCommandAttributes {
-                    endpoint: "e\0".into(),
-                    ..Default::default()
-                },
-            ),
-            Cause::BadScheduleNexusOperationAttributes,
         ),
         (
             Attributes::StartChildWorkflowExecutionCommandAttributes(
@@ -1110,4 +1112,117 @@ fn nul_commands_reach_task_failure_with_their_attribute_cause() {
             "{message}"
         );
     }
+}
+
+#[test]
+fn nul_search_value_follows_child_fields_and_uses_the_command_context() {
+    let sa = Some(proto_common::SearchAttributes {
+        indexed_fields: [(
+            "Owner".into(),
+            proto_common::Payload {
+                data: br#""a\u0000b""#.to_vec(),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    });
+    let failure = |attributes| {
+        let command = proto_command_to_workflow_command(
+            command::Command {
+                attributes: Some(attributes),
+                ..Default::default()
+            },
+            "default",
+        )
+        .unwrap();
+        let (state, request) = completion(command);
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap_err()
+    };
+    let mut child = command::StartChildWorkflowExecutionCommandAttributes {
+        workflow_id: "child".into(),
+        search_attributes: sa.clone(),
+        ..Default::default()
+    };
+    let start = Attributes::StartChildWorkflowExecutionCommandAttributes;
+    assert_eq!(
+        failure(start(child.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadStartChildExecutionAttributes,
+            message: Some(
+                "Required field WorkflowType is not set on StartChildWorkflowExecutionCommand. \
+                       WorkflowId=child Namespace=default"
+                    .into()
+            ),
+        }
+    );
+    child.workflow_type = Some(proto_common::WorkflowType {
+        name: "Child".into(),
+    });
+    let error = "invalid value for search attribute Owner of type Keyword: value must not contain the NUL character (U+0000).";
+    assert_eq!(
+        failure(start(child)),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            message: Some(format!(
+                "invalid SearchAttributes on StartChildWorkflowCommand: {error} \
+                               WorkflowId=child WorkflowType=Child Namespace=default"
+            )),
+        }
+    );
+    let mut successor = command::ContinueAsNewWorkflowExecutionCommandAttributes {
+        workflow_type: Some(proto_common::WorkflowType {
+            name: "Next".into(),
+        }),
+        search_attributes: sa.clone(),
+        ..Default::default()
+    };
+    let next = Attributes::ContinueAsNewWorkflowExecutionCommandAttributes;
+    assert_eq!(
+        failure(next(successor.clone())),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            message: Some(format!(
+                "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: \
+                               {error} WorkflowType=Next TaskQueue=name:\"queue\" kind:TASK_QUEUE_KIND_NORMAL"
+            )),
+        }
+    );
+    successor.workflow_run_timeout = Some(wire(-1, 0));
+    assert!(
+        matches!(failure(next(successor.clone())), Reject::InvalidCommandAttributes {
+        cause: Cause::BadContinueAsNewAttributes, message: Some(message),
+    } if message.starts_with("Invalid WorkflowRunTimeout"))
+    );
+    successor.workflow_run_timeout = None;
+    successor.task_queue = Some(taskqueue_proto::TaskQueue {
+        name: "q\0".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        failure(next(successor)),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadContinueAsNewAttributes,
+            message: Some(
+                "TaskQueue must not contain the NUL character (U+0000). \
+                       WorkflowType=Next TaskQueue=name:\"q\\x00\" kind:TASK_QUEUE_KIND_NORMAL"
+                    .into()
+            ),
+        }
+    );
+    assert_eq!(
+        failure(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+            command::UpsertWorkflowSearchAttributesCommandAttributes {
+                search_attributes: sa
+            }
+        )),
+        Reject::InvalidCommandAttributes {
+            cause: Cause::BadSearchAttributes,
+            message: Some(error.into()),
+        }
+    );
 }

@@ -1660,7 +1660,7 @@ async fn a_starts_search_attributes_are_checked_against_the_registry() {
         ),
         (
             vec![("bad\0name", typed(r#""ok""#, "Keyword"))],
-            "SearchAttributeName must not contain the NUL character (U+0000).",
+            "Namespace default has no mapping defined for search attribute bad\0name",
         ),
         (
             vec![("Unregistered", typed("\"a\"", "Keyword"))],

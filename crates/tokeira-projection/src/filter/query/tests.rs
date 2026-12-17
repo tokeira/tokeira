@@ -2275,9 +2275,29 @@ async fn keyword_nul_excludes_only_impossible_members_and_preserves_unknown() {
             assert_eq!(listed(&store, &query).await, expected, "{query}");
         }
     }
-    for predicate in [r"> 'a\0'", r"STARTS_WITH 'a\0'", r"BETWEEN 'a' AND 'z\0'"] {
+    for (predicate, ids) in [
+        (r"> 'a\0'", vec![1, 2]),
+        (r">= 'x\0z'", vec![2]),
+        ("< 'x\0'", vec![1]),
+        (r"<= 'x\0'", vec![1]),
+        (r"STARTS_WITH 'x\0'", vec![]),
+        (r"BETWEEN 'a' AND 'z\0'", vec![1, 2]),
+        (r"BETWEEN 'x\0' AND 'y'", vec![2]),
+        (r"BETWEEN '\0' AND 'x\0z'", vec![1]),
+        (r"NOT BETWEEN 'x\0' AND 'y\0'", vec![1]),
+    ] {
         let query = format!("CustomKeywordField {predicate}");
-        assert!(listed(&store, &query).await.is_empty());
-        assert_eq!(listed(&store, &format!("NOT ({query})")).await.len(), 2);
+        let keys = |matching| {
+            (1..=2)
+                .filter(|id| ids.contains(id) == matching)
+                .map(|id| RunKey(Uuid::from_u128(id)))
+                .collect()
+        };
+        assert_eq!(listed(&store, &query).await, keys(true), "{query}");
+        assert_eq!(
+            listed(&store, &format!("NOT ({query})")).await,
+            keys(false),
+            "{query}"
+        );
     }
 }

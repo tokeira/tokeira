@@ -18,8 +18,8 @@ use thiserror::Error;
 use time::{Duration, OffsetDateTime};
 use tokeira_types::{
     BuildId, DeploymentId, EventPrincipal, ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId,
-    Payloads, QueueKey, RunId, RunKey, SearchAttributes, StickyAffinity, TransitionSeq,
-    WorkerIdentity, WorkflowId,
+    Payloads, QueueKey, RunId, RunKey, SearchAttrValue, SearchAttributes, StickyAffinity,
+    TransitionSeq, WorkerIdentity, WorkflowId,
 };
 
 use crate::{
@@ -6162,25 +6162,49 @@ fn reject_if_search_attributes_too_large(
     Ok(())
 }
 
-/// More search attributes than the key limit fail the workflow task with
-/// `BadSearchAttributes` (`validator.go:60-75 @ v1.31.0`); `wrap` adds the
-/// command's context as its validator does.
-fn reject_if_too_many_search_attributes(
+// Only values supplied by this command are subject to admission. Checking
+// the merged map would reject a valid update to a run with older data.
+// The count precedes decoded values (common/searchattribute/validator.go:79-91,155-170
+// @ v1.32.0). The caller supplies the context after name inheritance.
+fn validate_command_search_attributes<'a>(
+    values: impl IntoIterator<Item = (&'a String, &'a SearchAttrValue)>,
     sizes: Option<&SearchAttributeSizes>,
     limits: &WorkflowTaskCompletionLimits,
     wrap: impl FnOnce(String) -> String,
 ) -> Result<(), Reject> {
     let limit = limits.search_attributes_keys_limit;
-    match sizes {
-        Some(sizes) if sizes.keys > limit => Err(Reject::InvalidCommandAttributes {
+    let fault = if let Some(sizes) = sizes
+        && sizes.keys > limit
+    {
+        Some(format!(
+            "number of search attributes {} exceeds limit {limit}",
+            sizes.keys
+        ))
+    } else {
+        values.into_iter().find_map(|(name, value)| {
+            let kind = match value {
+                SearchAttrValue::Keyword(text) if text.contains('\0') => "Keyword",
+                SearchAttrValue::Text(text) if text.contains('\0') => "Text",
+                SearchAttrValue::KeywordList(items)
+                    if items.iter().any(|item| item.contains('\0')) =>
+                {
+                    "KeywordList"
+                }
+                _ => return None,
+            };
+            Some(format!(
+                "invalid value for search attribute {name} of type {kind}: \
+                 value must not contain the NUL character (U+0000)."
+            ))
+        })
+    };
+    if let Some(message) = fault {
+        return Err(Reject::InvalidCommandAttributes {
             cause: WorkflowTaskFailedCause::BadSearchAttributes,
-            message: Some(wrap(format!(
-                "number of search attributes {} exceeds limit {limit}",
-                sizes.keys
-            ))),
-        }),
-        _ => Ok(()),
+            message: Some(wrap(message)),
+        });
     }
+    Ok(())
 }
 
 /// ContinueAsNew's and StartChild's input, memo and search attribute sizes, in
@@ -6572,6 +6596,17 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
+            // Upsert returns the validator message without a wrapper
+            // (service/history/api/command_attr_validator.go:355-366 @ v1.32.0).
+            validate_command_search_attributes(
+                patch.0.iter().filter_map(|(name, change)| match change {
+                    FieldChange::Set(value) => Some((name, value)),
+                    FieldChange::Clear | FieldChange::Unchanged => None,
+                }),
+                None,
+                limits,
+                std::convert::identity,
+            )?;
             // The key count was checked by the edge, before its registered-key
             // check; here the upserted fields, then the merged map
             // (workflow_task_completed_handler.go:1241-1264 @ v1.31.0).
@@ -6625,8 +6660,11 @@ fn apply_workflow_command(
                 } else {
                     &task_queue
                 };
-                // Validation runs after name inheritance and task-queue normalization
-                // (service/history/api/command_attr_validator.go:397-427 @ v1.31.0).
+                // The wrapper supplies its own punctuation after the fault
+                // (service/history/api/command_attr_validator.go:402-432 @ v1.32.0).
+                if message.ends_with('.') {
+                    message.pop();
+                }
                 message.push_str(&format!(
                     ". WorkflowType={workflow_type} TaskQueue=name:\"{task_queue}\" \
                      kind:TASK_QUEUE_KIND_NORMAL"
@@ -6902,19 +6940,19 @@ fn apply_workflow_command(
                     )),
                 });
             }
-            // The key count ends attribute validation; then the input, memo
-            // and search attribute sizes (command_attr_validator.go:446-448;
-            // workflow_task_completed_handler.go:983-1006 @ v1.31.0). v1.31.0
-            // prints the task queue as protobuf text.
-            reject_if_too_many_search_attributes(
+            // The wrapper names the normalized queue and inherited type
+            // (service/history/api/command_attr_validator.go:402-452 @ v1.32.0).
+            validate_command_search_attributes(
+                &search_attributes.0,
                 sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
                 limits,
-                |count_message| {
+                |message| {
                     format!(
                         "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: \
-                         {count_message}. WorkflowType={} TaskQueue=name:\"{}\" \
-                         kind:TASK_QUEUE_KIND_NORMAL",
-                        workflow_type.0, task_queue.0
+                         {}. WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
+                        message.trim_end_matches('.'),
+                        workflow_type.0,
+                        task_queue.0
                     )
                 },
             )?;
@@ -7152,6 +7190,23 @@ fn apply_workflow_command(
             priority,
             versioning_override,
         } => {
+            // A child's search attributes precede queue normalization
+            // (service/history/api/command_attr_validator.go:529-546 @ v1.32.0).
+            validate_command_search_attributes(
+                &search_attributes.0,
+                sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
+                limits,
+                |message| {
+                    format!(
+                        "invalid SearchAttributes on StartChildWorkflowCommand: {}. \
+                         WorkflowId={} WorkflowType={} Namespace={}",
+                        message.trim_end_matches('.'),
+                        child_workflow_id.0,
+                        workflow_type.0,
+                        namespace.as_deref().unwrap_or_default()
+                    )
+                },
+            )?;
             if builder.state.children.contains_key(&child_workflow_id) {
                 return Err(Reject::DuplicateChildWorkflowId(child_workflow_id));
             }
@@ -7193,19 +7248,6 @@ fn apply_workflow_command(
                     )),
                 });
             }
-            reject_if_too_many_search_attributes(
-                sizes.and_then(|sizes| sizes.search_attributes.as_ref()),
-                limits,
-                |count_message| {
-                    format!(
-                        "invalid SearchAttributes on StartChildWorkflowCommand: {count_message}. \
-                         WorkflowId={} WorkflowType={} Namespace={}",
-                        child_workflow_id.0,
-                        workflow_type.0,
-                        namespace.as_deref().unwrap_or_default()
-                    )
-                },
-            )?;
             // The override follows child attribute validation but precedes
             // payload and pending limits (service/history/api/command_attr_validator.go:458-546
             // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1188-1222 @ v1.32.0).

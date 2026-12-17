@@ -165,8 +165,8 @@ fn validate_schedule_spec_durations(
 /// task queue, the three timeouts, no cron schedule, and no ID reuse policy
 /// but `ALLOW_DUPLICATE` (`validateStartWorkflowArgsForSchedule`,
 /// `service/frontend/workflow_handler.go:3928-3984 @ v1.32.0`). Create and
-/// update make these checks; an absent action passes them. The search
-/// attributes it checks last are checked when the action is translated.
+/// update make these checks. An absent action passes them. Validate
+/// decoded search text last, before the schedule can be stored.
 fn validate_start_workflow_args_for_schedule(
     start: Option<&workflow::NewWorkflowExecutionInfo>,
 ) -> Result<(), Status> {
@@ -192,10 +192,6 @@ fn validate_start_workflow_args_for_schedule(
             "WorkflowType length exceeds limit.",
         ));
     }
-    check_text("WorkflowId", &start.workflow_id).map_err(Status::invalid_argument)?;
-    check_text("WorkflowType", workflow_type).map_err(Status::invalid_argument)?;
-    crate::search_attribute_admission::check_text_fields(start.search_attributes.as_ref())
-        .map_err(Status::invalid_argument)?;
     validate_user_task_queue(start.task_queue.as_ref()).map_err(conversion_status)?;
     crate::grpc::translate::validate_start_durations(
         start.workflow_execution_timeout.as_ref(),
@@ -216,6 +212,10 @@ fn validate_start_workflow_args_for_schedule(
             "Scheduled workflow must not contain WorkflowIDReusePolicy",
         ));
     }
+    check_text("WorkflowId", &start.workflow_id).map_err(Status::invalid_argument)?;
+    check_text("WorkflowType", workflow_type).map_err(Status::invalid_argument)?;
+    crate::search_attribute_admission::check_text_fields(start.search_attributes.as_ref())
+        .map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -239,10 +239,6 @@ fn start_workflow_action(
 pub fn validate_create_schedule_request(
     request: &workflowservice::CreateScheduleRequest,
 ) -> Result<(), Status> {
-    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
-    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
-    crate::search_attribute_admission::check_text_fields(request.search_attributes.as_ref())
-        .map_err(Status::invalid_argument)?;
     validate_schedule_workflow_id(&format!(
         "{SCHEDULER_WORKFLOW_ID_PREFIX}{}",
         request.schedule_id
@@ -253,7 +249,12 @@ pub fn validate_create_schedule_request(
     validate_schedule_request_id_length(&request.request_id)?;
     let schedule = request.schedule.as_ref();
     validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
-    validate_start_workflow_args_for_schedule(start_workflow_action(schedule))
+    validate_start_workflow_args_for_schedule(start_workflow_action(schedule))?;
+    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
+    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
+    crate::search_attribute_admission::check_text_fields(request.search_attributes.as_ref())
+        .map_err(Status::invalid_argument)?;
+    Ok(())
 }
 
 /// UpdateSchedule's checks, in v1.32.0's order: the request ID's length, the
@@ -270,10 +271,6 @@ pub fn validate_create_schedule_request(
 pub fn validate_update_schedule_request(
     request: &workflowservice::UpdateScheduleRequest,
 ) -> Result<(), Status> {
-    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
-    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
-    crate::search_attribute_admission::check_text_fields(request.search_attributes.as_ref())
-        .map_err(Status::invalid_argument)?;
     validate_schedule_request_id_length(&request.request_id)?;
     let schedule = request.schedule.as_ref();
     let start = start_workflow_action(schedule);
@@ -297,6 +294,10 @@ pub fn validate_update_schedule_request(
             "memo updates are not supported on workflow-backed schedules",
         ));
     }
+    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
+    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
+    crate::search_attribute_admission::check_text_fields(request.search_attributes.as_ref())
+        .map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -310,8 +311,6 @@ pub fn validate_patch_schedule_request(
     request: &workflowservice::PatchScheduleRequest,
     now: OffsetDateTime,
 ) -> Result<(), Status> {
-    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
-    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
     let Some(patch) = request.patch.as_ref() else {
         return Err(Status::invalid_argument("Patch is not set on request."));
     };
@@ -345,6 +344,8 @@ pub fn validate_patch_schedule_request(
     if blob_exceeds_limit(prost::Message::encoded_len(&encoded), "PatchSchedule") {
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
+    check_text("ScheduleId", &request.schedule_id).map_err(Status::invalid_argument)?;
+    check_text("RequestId", &request.request_id).map_err(Status::invalid_argument)?;
     Ok(())
 }
 

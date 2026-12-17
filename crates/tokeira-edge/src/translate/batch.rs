@@ -21,11 +21,8 @@ use tokeira_runtime::{
     BatchOperationType, BatchPostResetOverride, BatchResetTarget, JobId, WorkflowExecutionRef,
 };
 
-use crate::{
-    grpc::translate::{
-        FRONTEND_VISIBILITY_MAX_PAGE_SIZE, post_reset_time_skipping, refuse_time_skipping,
-    },
-    text_admission::check_text,
+use crate::grpc::translate::{
+    FRONTEND_VISIBILITY_MAX_PAGE_SIZE, post_reset_time_skipping, refuse_time_skipping,
 };
 
 #[derive(Debug, Error)]
@@ -183,15 +180,6 @@ pub(crate) fn validate_start_batch_request(
     };
     if req.job_id.is_empty() {
         return Err(refuse("JobId is not set on request."));
-    }
-    check_text("JobId", &req.job_id).map_err(refuse)?;
-    for execution in &req.executions {
-        check_text("WorkflowId", &execution.workflow_id).map_err(refuse)?;
-        check_text("RunId", &execution.run_id).map_err(refuse)?;
-    }
-    for target in &req.target_executions {
-        check_text("WorkflowId", &target.business_id).map_err(refuse)?;
-        check_text("RunId", &target.run_id).map_err(refuse)?;
     }
     if selectors > 1 {
         return Err(refuse(
@@ -445,7 +433,6 @@ pub fn start_batch_request_to_edge(
             // (service/worker/batcher/activities.go:780-791 @ v1.32.0), which
             // raises any fault in them. The faults are carried to each item,
             // so the batch starts and every item answers as that call would.
-            crate::grpc::translate::check_override_text(op.workflow_execution_options.as_ref().and_then(|options| options.versioning_override.as_ref())).map_err(refuse)?;
             let update = crate::grpc::translate::workflow_execution_options_change(
                 op.workflow_execution_options,
                 op.update_mask,
@@ -640,7 +627,6 @@ pub fn stop_batch_request_to_edge(
     if req.namespace.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("namespace"));
     }
-    check_text("JobId", &req.job_id).map_err(refuse)?;
     if req.job_id.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("job_id"));
     }
@@ -658,7 +644,6 @@ pub fn describe_batch_request_to_edge(
     if req.namespace.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("namespace"));
     }
-    check_text("JobId", &req.job_id).map_err(refuse)?;
     if req.job_id.trim().is_empty() {
         return Err(BatchTranslateError::MissingField("job_id"));
     }
@@ -842,6 +827,9 @@ fn reset_target_from_proto(
 mod tests {
     use proptest::prelude::*;
     use time::OffsetDateTime;
+    use tokeira_proto::public::temporal::api::{
+        deployment::v1::WorkerDeploymentVersion, workflow::v1 as workflow,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -1333,29 +1321,58 @@ mod tests {
     }
 
     #[test]
-    fn batch_nul_is_valid_in_a_query_but_not_an_execution_or_job_id() {
+    fn batch_accepts_nul_in_queries_explicit_targets_and_job_ids() {
         let mut request = batch_reset_request(None);
         request.visibility_query = r"WorkflowId IN ('keep','x\0')".into();
         start_batch_request_to_edge(request.clone()).unwrap();
         request.job_id.push('\0');
-        assert!(
-            start_batch_request_to_edge(request.clone())
-                .unwrap_err()
-                .to_string()
-                .starts_with("JobId must not")
-        );
-        request.job_id = "job".into();
+        start_batch_request_to_edge(request.clone()).unwrap();
         request.visibility_query.clear();
         request.target_executions.push(proto_common::Execution {
             r#type: enums::ExecutionType::Workflow as i32,
             business_id: "w\0".into(),
             ..Default::default()
         });
-        assert!(
-            start_batch_request_to_edge(request)
-                .unwrap_err()
-                .to_string()
-                .starts_with("WorkflowId must not")
+        start_batch_request_to_edge(request).unwrap();
+    }
+
+    #[test]
+    fn nul_in_a_batch_override_is_an_item_fault() {
+        let mut request = batch_reset_request(None);
+        request.operation = Some(StartOperation::UpdateWorkflowOptionsOperation(
+            proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
+                workflow_execution_options: Some(workflow::WorkflowExecutionOptions {
+                    versioning_override: Some(workflow::VersioningOverride {
+                        r#override: Some(workflow::versioning_override::Override::Pinned(
+                            workflow::versioning_override::PinnedOverride {
+                                behavior:
+                                    workflow::versioning_override::PinnedOverrideBehavior::Pinned
+                                        as i32,
+                                version: Some(WorkerDeploymentVersion {
+                                    deployment_name: "deploy".into(),
+                                    build_id: "build\0".into(),
+                                }),
+                            },
+                        )),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                update_mask: Some(prost_types::FieldMask {
+                    paths: vec!["versioning_override".into()],
+                }),
+                ..Default::default()
+            },
+        ));
+        let batch = start_batch_request_to_edge(request).unwrap();
+        let BatchOperationParams::UpdateWorkflowExecutionOptions { faults, .. } =
+            batch.operation_params
+        else {
+            panic!("expected an options update")
+        };
+        assert_eq!(
+            faults.versioning_override.as_deref(),
+            Some("BuildId must not contain the NUL character (U+0000).")
         );
     }
 
@@ -1576,7 +1593,6 @@ mod tests {
             tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentVersion,
         >,
     ) -> workflowservice::StartBatchOperationRequest {
-        use tokeira_proto::public::temporal::api::workflow::v1 as workflow;
         let pinned = workflow::VersioningOverride {
             r#override: Some(workflow::versioning_override::Override::Pinned(
                 workflow::versioning_override::PinnedOverride {

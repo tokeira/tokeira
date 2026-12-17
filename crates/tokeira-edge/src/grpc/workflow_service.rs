@@ -324,21 +324,15 @@ impl WorkflowServiceGrpc {
         validate_sa_run_id(run_id)
     }
 
-    /// v1.31.0's request checks of an activity response by ID, in its order: an
-    /// activity ID, the identity's length where the call checks it, and a
-    /// workflow ID unless standalone activities can take the response
-    /// (`service/frontend/workflow_handler.go:1472-1484, 1662-1678, 1871-1886,
-    /// 2071-2086; errors.go:13,14,40 @ v1.31.0`). They come before the payload
-    /// limits, so a response they refuse fails no activity. A response with no
-    /// workflow ID that passes goes to the standalone bridge as before.
+    /// Missing IDs and an overlong identity precede any storage lookup.
+    /// The response identity belongs to the event, so only its length matters
+    /// (service/frontend/workflow_handler.go:1712-1731 @ v1.32.0).
     fn validate_activity_by_id(
         &self,
         activity_id: &str,
         identity: Option<&str>,
         workflow_id: &str,
     ) -> Result<(), Status> {
-        check_text("WorkflowId", workflow_id).map_err(Status::invalid_argument)?;
-        check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
         if activity_id.is_empty() {
             return Err(Status::invalid_argument(
                 "ActivityId is not set on request.",
@@ -352,6 +346,8 @@ impl WorkflowServiceGrpc {
                 "WorkflowId is not set on request.",
             ));
         }
+        check_text("WorkflowId", workflow_id).map_err(Status::invalid_argument)?;
+        check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
         Ok(())
     }
 
@@ -951,7 +947,6 @@ fn chasm_activity_info(
 /// form (the Start path uses a distinct "activityId" message and is validated on its
 /// own path). Length is compared in bytes, matching the Go `len(string)` check.
 fn validate_sa_activity_id(activity_id: &str, max_id_length: usize) -> Result<(), Status> {
-    check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
     if activity_id.is_empty() {
         return Err(Status::invalid_argument("activity ID is required"));
     }
@@ -962,6 +957,7 @@ fn validate_sa_activity_id(activity_id: &str, max_id_length: usize) -> Result<()
             max_id_length
         )));
     }
+    check_text("ActivityId", activity_id).map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -992,8 +988,6 @@ fn validate_sa_request_metadata(
     if !enabled {
         return Ok(());
     }
-    check_text("RequestId", request_id).map_err(Status::invalid_argument)?;
-    check_text("Identity", identity).map_err(Status::invalid_argument)?;
     if request_id.len() > max_id_length {
         return Err(Status::invalid_argument(format!(
             "request ID exceeds length limit. Length={} Limit={}",
@@ -1008,6 +1002,7 @@ fn validate_sa_request_metadata(
             max_id_length
         )));
     }
+    check_text("RequestId", request_id).map_err(Status::invalid_argument)?;
     Ok(())
 }
 
@@ -1386,7 +1381,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         } else {
             translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
             self.inner
-                .nexus_command_refusal(&reply, &request.commands)
+                .command_registry_refusal(&reply, &request.commands)
                 .await?
         };
         let edge_req = translate::translate_completion(
@@ -2866,10 +2861,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DescribeScheduleResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::DescribeSchedule)
             .await?;
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         let store = self.inner.schedule_store();
         let mut entry = store
@@ -2945,10 +2940,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::ListScheduleMatchingTimesResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::ListScheduleMatchingTimes)
             .await?;
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         let store = self.inner.schedule_store();
         let entry = store
@@ -2977,10 +2972,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DeleteScheduleResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let namespace_id = self
             .admit_namespace_call(&headers, &req.namespace, Action::DeleteSchedule)
             .await?;
+        check_text("ScheduleId", &req.schedule_id).map_err(Status::invalid_argument)?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         self.inner
             .schedule_store()
@@ -3113,13 +3108,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let execution = update_ref
             .workflow_execution
             .ok_or_else(|| Status::invalid_argument("update_ref.workflow_execution is required"))?;
-        check_text("WorkflowId", &execution.workflow_id).map_err(Status::invalid_argument)?;
-        check_text("RunId", &execution.run_id).map_err(Status::invalid_argument)?;
         let update_id = update_ref.update_id;
         if update_id.is_empty() {
             return Err(Status::invalid_argument("update_ref.update_id is required"));
         }
 
+        check_text("WorkflowId", &execution.workflow_id).map_err(Status::invalid_argument)?;
+        check_text("RunId", &execution.run_id).map_err(Status::invalid_argument)?;
         let wait_policy = match req
             .wait_policy
             .as_ref()
@@ -7005,6 +7000,38 @@ mod tests {
     }
 
     #[test]
+    fn nul_does_not_mask_activity_or_namespace_validation() {
+        let (grpc, _) = versioning_test_service();
+        let error = grpc.validate_activity_by_id("", None, "w\0").unwrap_err();
+        assert_eq!(error.message(), "ActivityId is not set on request.");
+        grpc.validate_activity_by_id("a", Some("worker\0"), "w")
+            .unwrap();
+        assert_eq!(
+            validate_sa_activity_id("a\0", 1).unwrap_err().message(),
+            "activity ID exceeds length limit. Length=2 Limit=1"
+        );
+        assert_eq!(
+            validate_sa_request_metadata(true, 1, "r\0", "")
+                .unwrap_err()
+                .message(),
+            "request ID exceeds length limit. Length=2 Limit=1"
+        );
+        assert_eq!(
+            validate_sa_request_metadata(true, 1, "", "i\0")
+                .unwrap_err()
+                .message(),
+            "identity exceeds length limit. Length=2 Limit=1"
+        );
+        let name = format!(
+            "{}\0",
+            "x".repeat(crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH)
+        );
+        let status =
+            Status::from(crate::interceptors::check_namespace_name_length(&name).unwrap_err());
+        assert_eq!(status.message(), "Namespace length exceeds limit.");
+    }
+
+    #[test]
     fn standalone_activity_id_validation_matches_v131_messages() {
         // Mirrors `chasm/lib/activity/validator.go @ v1.31.0` and the conformance
         // `TestStandaloneActivityTestSuite/TestDelete/RequestValidations` expectations.
@@ -7623,11 +7650,13 @@ mod tests {
         let (grpc, _broker) = worker_heartbeat_test_service().await;
         let store = grpc.inner.heartbeat_store();
 
+        let mut heartbeat = test_worker_heartbeat("worker-a");
+        heartbeat.task_queue.push('\0');
         grpc.record_worker_heartbeat(Request::new(
             workflowservice::RecordWorkerHeartbeatRequest {
                 namespace: "default".to_string(),
                 identity: "client".to_string(),
-                worker_heartbeat: vec![test_worker_heartbeat("worker-a")],
+                worker_heartbeat: vec![heartbeat.clone()],
                 resource_id: String::new(),
             },
         ))
@@ -7648,7 +7677,7 @@ mod tests {
         assert_eq!(
             worker_heartbeat::worker_heartbeat_to_proto(&stored)
                 .expect("encoded heartbeat should decode"),
-            test_worker_heartbeat("worker-a")
+            heartbeat
         );
     }
 

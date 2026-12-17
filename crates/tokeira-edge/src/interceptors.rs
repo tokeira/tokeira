@@ -1246,12 +1246,12 @@ impl Action {
 /// cluster role and the authorization target has no namespace
 /// (common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0).
 pub(crate) fn check_namespace_name_length(name: &str) -> EdgeResult<()> {
-    crate::text_admission::check_text("Namespace", name).map_err(EdgeError::BadRequest)?;
     if name.len() > crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH {
         return Err(EdgeError::BadRequest(
             "Namespace length exceeds limit.".to_owned(),
         ));
     }
+    crate::text_admission::check_text("Namespace", name).map_err(EdgeError::BadRequest)?;
     Ok(())
 }
 

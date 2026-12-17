@@ -457,11 +457,20 @@ enum Read {
 }
 
 impl Read {
-    fn impossible_keyword(&self, column: &Resolved) -> bool {
-        matches!(
+    // In UTF-8 byte order, p is below p\0… and every storable extension
+    // of p is above it. Keep the comparison on the field so a missing
+    // attribute stays unknown under NOT, including NOT BETWEEN.
+    fn truncate_at_keyword_nul(&mut self, column: &Resolved) -> bool {
+        if matches!(
             column.attr_type,
             SearchAttrType::Keyword | SearchAttrType::KeywordList
-        ) && matches!(self, Self::Go(GoValue::Str(text)) if text.contains('\0'))
+        ) && let Self::Go(GoValue::Str(text)) = self
+            && let Some(end) = text.find('\0')
+        {
+            text.truncate(end);
+            return true;
+        }
+        false
     }
 
     fn into_filter_value(self, attr_type: SearchAttrType) -> FilterValue {
@@ -746,8 +755,8 @@ impl<'a> Compiler<'a> {
                 type_name(column.attr_type)
             ));
         }
-        let low = read_value(alias, column, from)?;
-        let high = read_value(alias, column, to)?;
+        let mut low = read_value(alias, column, from)?;
+        let mut high = read_value(alias, column, to)?;
         // PostgreSQL expands BETWEEN into inclusive bounds, and NOT
         // BETWEEN into the two strict comparisons outside the range
         // (common/persistence/visibility/store/sql/query_converter.go:228-249 @ v1.32.0).
@@ -757,13 +766,28 @@ impl<'a> Compiler<'a> {
         if matches!(high, Read::Tuple(_)) {
             return Ok(self.scalar_tuple(column, if negated { ">" } else { "<=" }));
         }
-        if low.impossible_keyword(column) || high.impossible_keyword(column) {
-            return Ok(Some(Self::no_match(column.field.clone(), negated)));
-        }
-        let between = FilterExpr::Between {
-            field: column.field.clone(),
-            low: low.into_filter_value(column.attr_type),
-            high: high.into_filter_value(column.attr_type),
+        // The upper bound stays inclusive on its prefix. A truncated
+        // lower bound becomes strict, which BETWEEN cannot express.
+        let strict = low.truncate_at_keyword_nul(column);
+        high.truncate_at_keyword_nul(column);
+        let low = low.into_filter_value(column.attr_type);
+        let high = high.into_filter_value(column.attr_type);
+        let field = column.field.clone();
+        let between = if strict {
+            FilterExpr::And(
+                Box::new(FilterExpr::Compare {
+                    field: field.clone(),
+                    op: CompareOp::Gt,
+                    value: low,
+                }),
+                Box::new(FilterExpr::Compare {
+                    field,
+                    op: CompareOp::Le,
+                    value: high,
+                }),
+            )
+        } else {
+            FilterExpr::Between { field, low, high }
         };
         Ok(Some(if negated {
             FilterExpr::Not(Box::new(between))
@@ -781,7 +805,7 @@ impl<'a> Compiler<'a> {
         right: &Value,
     ) -> Refused<Option<FilterExpr>> {
         let (alias, column) = self.column(left)?;
-        let read = read_value(alias, column, right)?;
+        let mut read = read_value(alias, column, right)?;
         if !operator_allowed(column.attr_type, op) {
             return refuse(format!(
                 "operation is not supported: operator '{}' not supported for {} type search attribute '{alias}'",
@@ -790,12 +814,20 @@ impl<'a> Compiler<'a> {
             ));
         }
         let field = column.field.clone();
-        if read.impossible_keyword(column) {
-            return Ok(Some(Self::no_match(
-                field,
-                matches!(op, ComparisonOp::Ne | ComparisonOp::NotStartsWith),
-            )));
-        }
+        let op = if read.truncate_at_keyword_nul(column) {
+            match op {
+                ComparisonOp::Gt | ComparisonOp::Ge => ComparisonOp::Gt,
+                ComparisonOp::Lt | ComparisonOp::Le => ComparisonOp::Le,
+                _ => {
+                    return Ok(Some(Self::no_match(
+                        field,
+                        matches!(op, ComparisonOp::Ne | ComparisonOp::NotStartsWith),
+                    )));
+                }
+            }
+        } else {
+            op
+        };
         match op {
             ComparisonOp::In | ComparisonOp::NotIn => {
                 let Read::Tuple(items) = read else {
@@ -811,7 +843,7 @@ impl<'a> Compiler<'a> {
                 // only the other candidates contribute to the disjunction
                 // (common/persistence/sql/sqlplugin/postgresql/query_converter.go:66-81,212-246 @ v1.32.0).
                 let mut values = Vec::with_capacity(items.len());
-                for item in items {
+                for mut item in items {
                     if matches!(item, Read::Tuple(_)) {
                         if column.attr_type == SearchAttrType::KeywordList {
                             continue;
@@ -821,7 +853,7 @@ impl<'a> Compiler<'a> {
                             if op == ComparisonOp::In { "=" } else { "<>" },
                         ));
                     }
-                    if !item.impossible_keyword(column) {
+                    if !item.truncate_at_keyword_nul(column) {
                         values.push(item.into_filter_value(column.attr_type));
                     }
                 }

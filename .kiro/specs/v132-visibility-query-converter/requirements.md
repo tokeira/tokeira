@@ -793,12 +793,14 @@ in development and in production, including the error that tells me how to fix i
     `common/persistence/visibility/store/sql/visibility_store.go:97-102,259-262,291-299,373-380,395-423,610-613,632-651,704-707 @ v1.32.0`,
     `common/persistence/visibility/visibility_manager_rate_limited.go:110-147 @ v1.32.0`,
     `common/persistence/persistence_rate_limited_clients.go:24-28 @ v1.32.0`).
-20. WHEN a Keyword or KeywordList comparison uses a literal containing a
-    raw NUL or the escape `\0`, THE query service SHALL treat the literal
-    as matching no value. THE service SHALL discard such members of an
-    `IN` list and preserve unknown results for missing attributes under
-    negation. For example, `Tags IN ('a','b\0')` matches a list containing
-    `a`. Its negation excludes a run without Tags. Batch selectors follow
+20. WHEN a Keyword or KeywordList literal contains a raw NUL or the
+    escape `\0`, THE query service SHALL answer as on a MySQL store
+    with no NUL in any stored value. For example, `Owner > 'a\0'`
+    includes `ab` and excludes `a`. THE service SHALL compare ordered
+    bounds in byte order, discard impossible members of an `IN` list
+    and preserve unknown results for missing attributes under negation.
+    For example, `Tags IN ('a','b\0')` matches a list containing `a`.
+    Its negation excludes a run without Tags. Batch selectors follow
     the same rule. See [SQL store decisions](design.md#sql-store-decisions).
 21. WHEN a predicate takes one or more `IS` suffixes, THE parser SHALL
     attach each suffix to the preceding expression before applying `NOT`,
@@ -817,8 +819,9 @@ in development and in production, including the error that tells me how to fix i
     the run, transition and last error and counts the event once per retained
     retry history. The image stays in the log for recovery.
 23. WHEN a caller supplies U+0000 in a name, identifier or other value that
-    will reach a DSQL text column, THE edge SHALL refuse the request with
-    `INVALID_ARGUMENT` before committing it. For example, an ID containing
+    would reach a DSQL text column, THE edge SHALL refuse the request with
+    `INVALID_ARGUMENT` before committing it. Earlier validation and
+    lookup errors take precedence. For example, an ID containing
     NUL gives `WorkflowId must not contain the NUL character (U+0000).`
     This includes a decoded Keyword, Text or KeywordList member, including
     in a scheduled action. A Keyword named Owner gives
@@ -827,7 +830,10 @@ in development and in production, including the error that tells me how to fix i
     workflow task with the cause for that command's invalid attributes.
     For example, an invalid timer ID gives `BAD_START_TIMER_ATTRIBUTES`.
     An invalid search attribute on an upsert, child start or continue-as-new
-    gives `BAD_SEARCH_ATTRIBUTES`.
+    gives `BAD_SEARCH_ATTRIBUTES`. A missing child workflow type takes
+    precedence and gives `BAD_START_CHILD_EXECUTION_ATTRIBUTES`. A target
+    namespace containing NUL gives `NamespaceNotFound` on the RPC and
+    leaves the task and history unchanged.
 25. THE server SHALL preserve opaque bytes and replay accepted history
     unchanged. For example, a zero byte in workflow input survives a start
     and a Keyword with U+0000 in a recorded start survives replay.

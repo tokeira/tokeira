@@ -1304,6 +1304,17 @@ fn assert_execution_table<T: std::fmt::Debug>(
         INVALID_RUN_ID,
         "{call}"
     );
+    for (workflow_id, expected) in [
+        ("", WORKFLOW_ID_NOT_SET),
+        ("workflow", INVALID_RUN_ID),
+        ("w\0", INVALID_RUN_ID),
+    ] {
+        assert_eq!(
+            refusal(translate(Some(execution(workflow_id, "r\0")))),
+            expected,
+            "{call}"
+        );
+    }
     assert!(translate(Some(execution("workflow", ""))).is_ok(), "{call}");
     assert!(
         translate(Some(execution("workflow", RUN_ID))).is_ok(),
@@ -3533,6 +3544,10 @@ fn nul_in_worker_routing_and_activity_keys_is_refused() {
         activity_type: Some(proto_common::ActivityType {
             name: "type".into(),
         }),
+        start_to_close_timeout: Some(prost_types::Duration {
+            seconds: 1,
+            nanos: 0,
+        }),
         ..Default::default()
     };
     assert!(
@@ -3592,20 +3607,29 @@ fn nul_in_one_time_target_is_refused_and_unread_fields_beside_it_are_not() {
         (one_time("d", "b\0"), "BuildId"),
     ] {
         let mut request = start();
-        request.versioning_override = Some(value.clone());
+        request.versioning_override = Some(value);
         let status = proto_conversion_status(start_request_to_edge(request).unwrap_err());
         assert_eq!(status.code(), Code::InvalidArgument);
         assert_eq!(
             status.message(),
             format!("{field} must not contain the NUL character (U+0000).")
         );
-        assert_eq!(
-            check_override_text(Some(&value)),
-            Err(format!(
-                "{field} must not contain the NUL character (U+0000)."
-            ))
-        );
     }
+    // A missing target is refused by structure before any text is read.
+    let mut missing = one_time("d", "b");
+    missing.r#override = Some(workflow::versioning_override::Override::OneTime(
+        workflow::versioning_override::OneTimeOverride {
+            target_deployment_version: None,
+        },
+    ));
+    missing.deployment = Some(deployment_proto::Deployment {
+        series_name: "legacy\0".into(),
+        build_id: "b".into(),
+    });
+    assert_eq!(
+        refusal(versioning_override_to_edge(Some(missing))),
+        "must provide target deployment version if override is one-time."
+    );
     // A one-time override never reads the deprecated fields beside it, so
     // they are never stored and need no check.
     let mut beside = one_time("d", "b");
@@ -3614,8 +3638,76 @@ fn nul_in_one_time_target_is_refused_and_unread_fields_beside_it_are_not() {
         build_id: "b".into(),
     });
     beside.pinned_version = "legacy\0.b".into();
-    assert_eq!(check_override_text(Some(&beside)), Ok(()));
     let mut request = start();
     request.versioning_override = Some(beside);
     start_request_to_edge(request).unwrap();
+    // An unrecognised pin behavior is stored with its version, so the
+    // version is checked as for an ordinary pin.
+    let unrecognised = workflow::VersioningOverride {
+        r#override: Some(workflow::versioning_override::Override::Pinned(
+            workflow::versioning_override::PinnedOverride {
+                behavior: 42,
+                version: Some(deployment_proto::WorkerDeploymentVersion {
+                    deployment_name: "d".into(),
+                    build_id: "b\0".into(),
+                }),
+            },
+        )),
+        ..Default::default()
+    };
+    assert_eq!(
+        refusal(versioning_override_to_edge(Some(unrecognised))),
+        "BuildId must not contain the NUL character (U+0000)."
+    );
+}
+
+#[test]
+fn nul_in_a_pin_follows_structure_and_worker_identity_needs_sticky_dispatch() {
+    let pinned = workflow::VersioningOverride {
+        r#override: Some(workflow::versioning_override::Override::Pinned(
+            workflow::versioning_override::PinnedOverride {
+                behavior: 0,
+                version: Some(deployment_proto::WorkerDeploymentVersion {
+                    deployment_name: "deployment".into(),
+                    build_id: "b\0".into(),
+                }),
+            },
+        )),
+        ..Default::default()
+    };
+    assert_eq!(
+        refusal(versioning_override_to_edge(Some(pinned))),
+        "must specify pinned override behavior if override is pinned."
+    );
+    let mut request = workflowservice::RespondWorkflowTaskCompletedRequest {
+        identity: "worker\0".into(),
+        ..Default::default()
+    };
+    translate_completion(
+        request.clone(),
+        &tokeira_types::RandomIdentities,
+        None,
+        None,
+    )
+    .unwrap();
+    request.sticky_attributes = Some(taskqueue_proto::StickyExecutionAttributes {
+        worker_task_queue: Some(normal_queue("sticky")),
+        ..Default::default()
+    });
+    assert_eq!(
+        refusal(translate_completion(
+            request,
+            &tokeira_types::RandomIdentities,
+            None,
+            None
+        )),
+        "Identity must not contain the NUL character (U+0000)."
+    );
+    assert_eq!(
+        refusal(validate_user_task_queue(Some(&normal_queue(&format!(
+            "{}\0",
+            "q".repeat(MAX_ID_LENGTH_LIMIT)
+        ))))),
+        "taskQueue length exceeds limit"
+    );
 }

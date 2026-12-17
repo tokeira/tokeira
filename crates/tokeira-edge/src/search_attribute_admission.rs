@@ -64,21 +64,29 @@ fn standard_attribute(name: &str) -> Option<&'static StandardSearchAttr> {
         .find(|attribute| attribute.name == name)
 }
 
-// Reject invalid names before the first registry lookup binds a TEXT parameter.
-pub(crate) fn check_names(attributes: &proto_common::SearchAttributes) -> Result<(), String> {
+// A NUL alias can never be registered. Give the mapper's normal error
+// without binding the name as TEXT (common/namespace/namespace.go:365-373
+// @ v1.32.0), including when there is no registry to consult.
+pub(crate) fn unmappable_name(attributes: &proto_common::SearchAttributes) -> Option<&str> {
     attributes
         .indexed_fields
         .keys()
-        .try_for_each(|name| check_text("SearchAttributeName", name))
+        .find(|key| key.contains('\0'))
+        .map(String::as_str)
 }
 
-// Commands and schedules decode without a registry. Keep their existing
-// decoding rules while applying the same string check as a registered start.
+pub(crate) fn missing_mapping(namespace: &str, key: &str) -> String {
+    format!("Namespace {namespace} has no mapping defined for search attribute {key}")
+}
+
+// A schedule validates its stored action before it can start a workflow.
 pub(crate) fn check_text_fields(
     attributes: Option<&proto_common::SearchAttributes>,
 ) -> Result<(), String> {
     if let Some(attributes) = attributes {
-        check_names(attributes)?;
+        if let Some(name) = unmappable_name(attributes) {
+            check_text("SearchAttributeName", name)?;
+        }
         for (name, value) in &attributes.indexed_fields {
             check_strings(name, value, None)?;
         }
@@ -147,13 +155,10 @@ pub(crate) fn validate(
     attributes: &proto_common::SearchAttributes,
     lookup: &SearchAttributeLookup,
 ) -> Result<(), String> {
-    check_names(attributes)?;
     // Un-aliasing comes first, so an unregistered key outranks the key count
     // (`common/namespace/namespace.go:348-356 @ v1.31.0`).
     if let SearchAttributeLookup::Unknown(key) = lookup {
-        return Err(format!(
-            "Namespace {namespace} has no mapping defined for search attribute {key}"
-        ));
+        return Err(missing_mapping(namespace, key));
     }
     let registered = registered_types(attributes, lookup);
     if attributes.indexed_fields.is_empty() {
@@ -217,9 +222,10 @@ pub(crate) async fn admit(
     let Some(attributes) = attributes else {
         return Ok(SearchAttributeLookup::Registered(Vec::new()));
     };
-    check_names(attributes).map_err(EdgeError::BadRequest)?;
     let keys = registry_keys(attributes);
-    let lookup = if keys.is_empty() {
+    let lookup = if let Some(name) = unmappable_name(attributes) {
+        SearchAttributeLookup::Unknown(name.to_owned())
+    } else if keys.is_empty() {
         SearchAttributeLookup::Registered(Vec::new())
     } else {
         visibility

@@ -188,41 +188,61 @@ cannot make NUL storable. Every other UTF-8 character can be stored.
 | `E'a\x00b'` | `22021` | `invalid byte sequence for encoding "UTF8": 0x00` |
 | `U&'a\0000b'` | `42601` | `invalid Unicode escape value` |
 
-The edge checks only incoming values. It checks attribute names before
-the registry lookup and string values after decoding, so the JSON string
-`"a\\u0000b"` retains its literal backslash. A direct request names the
-field in the error (`service/frontend/errors.go:26-32 @ v1.32.0`).
-A command refusal goes through workflow task completion so the failure
-and the replacement task commit together. The server uses the command's
-invalid-attributes cause, including `BAD_SEARCH_ATTRIBUTES` for the three
-commands that set search attributes
-(`service/history/api/command_attr_validator.go:81,145,183,263,308,355-366,397,451-452,467,529-530 @ v1.32.0`,
-`components/nexusoperations/workflow/commands.go:92-96 @ v1.32.0`).
+Only incoming values destined for text columns need this check.
+A workflow start with an unregistered search attribute name receives
+the usual missing mapping error, even if the name contains NUL. No such
+name can be registered, so the edge answers without a database read
+(`common/namespace/namespace.go:365-373 @ v1.32.0`). The edge checks
+string values after decoding, so the JSON string `"a\\u0000b"` retains
+its literal backslash. A direct refusal names the field.
+
+A command resolves its target namespace before attribute validation.
+A name containing NUL gives `NamespaceNotFound` without changing history
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:985-993,1161-1172,1274-1282 @ v1.32.0`).
+An invalid command instead fails the workflow task and schedules its
+replacement together. The kernel checks only the search attribute values
+supplied by that command, after the key count. For example, a child with
+no workflow type and a NUL in a Keyword fails for the missing type.
+With a type, the same child fails with `BAD_SEARCH_ATTRIBUTES` and the
+message names its workflow ID, type and namespace. Continue-as-new names
+the effective type and queue. Upsert returns the value error directly
+(`service/history/api/command_attr_validator.go:355-366,402-452,489-546 @ v1.32.0`,
+`common/searchattribute/validator.go:79-91,155-170 @ v1.32.0`).
 
 | Incoming value | Where it reaches text |
 |---|---|
 | Namespace, workflow, child and external target IDs, activity and timer IDs, request IDs | Execution keys, deduplication, dispatch and timers |
 | Workflow and activity types, schedule IDs and the caller's workflow pause reason | Visibility columns and server-managed keywords |
 | Normal and sticky queues, sticky worker identity, deployment, version and build IDs | Dispatch, worker provenance and visibility |
-| Workflow rule IDs, compute scaling names, Nexus endpoints | Rule keys and worker compute actions |
+| Workflow rule IDs, compute scaling names and provider endpoints | Rule keys and worker compute actions |
 | Search attribute names, Keyword, KeywordList and Text | Registry, keyword cells and word index |
 
-A batch validates its job ID and explicit targets before starting work.
-Scheduled starts validate the action before saving it. Payloads, memos,
-worker failure reports and stored history keep their bytes. Replay and the
-projector do not run admission checks.
+Batch job IDs and explicit targets stay in memory. An invalid version
+override fails each affected item when it runs
+(`service/worker/batcher/workflow.go:246-254 @ v1.32.0`,
+`service/worker/batcher/activities.go:780-791 @ v1.32.0`).
+Scheduled starts validate the action before saving it. Worker heartbeats,
+payloads, memos, worker failure reports and stored history keep their
+bytes. Replay and the projector do not run admission checks.
 
-**Keyword and KeywordList literals containing NUL match no value.**
-For example, `Tags IN ('a','b\0')` has the same matches as `Tags IN ('a')`.
-The converter uses the MySQL membership result on a store without NUL
-values (`common/persistence/visibility/store/sql/query_converter.go:162-213 @ v1.32.0`,
+**Queries assume no stored value contains NUL.** For example,
+`Tags IN ('a','b\0')` has the same matches as `Tags IN ('a')`.
+The converter follows MySQL's comparisons, range and membership tests
+(`common/persistence/visibility/store/sql/query_converter.go:162-213,228-249 @ v1.32.0`,
 `common/persistence/sql/sqlplugin/mysql/query_converter.go:77-110 @ v1.32.0`).
-It drops impossible members after type checking. A comparison, prefix or
-range with such a literal becomes membership in an empty set. Negating
-that test matches every run with the attribute. An absent attribute stays
-unknown even under negation. Both stores use the same expression and no
-NUL reaches a DSQL parameter. Batch queries use the same list operation.
-Text phrases retain the word separator rule above.
+Equality and prefix tests with such a literal match no value. The
+converter drops impossible list members after type checking.
+
+Ordered Keyword comparisons use UTF-8 byte order. The prefix before the
+first NUL sorts below the literal. Every stored extension of that prefix
+sorts above it because its next byte is greater than zero. Thus
+`Owner > 'a\0x'` and `Owner >= 'a\0x'` both mean `Owner > 'a'`.
+Both `<` and `<=` become `<=` on the prefix. The two bounds of a range
+follow the same rule independently. For example, `Owner BETWEEN 'a\0' AND 'b\0'`
+includes `ab` and `b` and excludes `a`. An absent attribute stays unknown
+even under negation. Both stores use the same expression and no NUL reaches
+a DSQL parameter. Batch queries use the same list operation. Text phrases
+retain the word separator rule above.
 
 ### Departures from Temporal's mechanism
 

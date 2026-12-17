@@ -370,5 +370,7 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - DONE. The edge checks direct calls, nested starts and commands. The
       history codec and replay test preserve accepted strings. Query tests
       cover absence, negation, mixed lists, batch selectors and DSQL
-      parameters. An ignored live test checks the DSQL text restriction.
+      parameters. Ordered comparisons and both range bounds preserve byte
+      order. The gRPC test checks namespace lookup, task failure and delivery
+      of the replacement. An ignored live test checks the DSQL text restriction.
     - _Requirements: 13.20, 13.23–13.25_

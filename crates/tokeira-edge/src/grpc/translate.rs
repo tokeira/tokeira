@@ -356,9 +356,6 @@ pub(crate) fn standalone_activity_options(
     if activity_type.is_empty() {
         return Err(invalid_argument("activityType is not set"));
     }
-    check_text("ActivityId", &request.activity_id)
-        .map_err(ProtoConversionError::InvalidArgument)?;
-    check_text("ActivityType", activity_type).map_err(ProtoConversionError::InvalidArgument)?;
     validate_activity_retry_policy(activity_retry_policy_with_defaults(
         request.retry_policy.as_ref(),
     ))?;
@@ -385,6 +382,9 @@ pub(crate) fn standalone_activity_options(
             ),
         ));
     }
+    check_text("ActivityId", &request.activity_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("ActivityType", activity_type).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(durations)
 }
 
@@ -1425,13 +1425,12 @@ fn migrate_reuse_policy(
 /// only needs to be present here. Membership is checked against the run's
 /// queue (common/worker_versioning/worker_versioning.go:751-840 @ v1.32.0).
 #[allow(deprecated)]
-fn versioning_override_to_edge(
+pub(crate) fn versioning_override_to_edge(
     override_: Option<workflow::VersioningOverride>,
 ) -> Result<Option<VersioningOverride>, ProtoConversionError> {
     let Some(override_) = override_ else {
         return Ok(None);
     };
-    check_override_text(Some(&override_)).map_err(ProtoConversionError::InvalidArgument)?;
     match override_.r#override {
         Some(Override::AutoUpgrade(true)) => return Ok(Some(VersioningOverride::AutoUpgrade)),
         Some(Override::Pinned(pinned)) => {
@@ -1443,6 +1442,11 @@ fn versioning_override_to_edge(
                     "must specify pinned override behavior if override is pinned.",
                 ));
             }
+            // Only a structurally valid pin can supply a stored version. An
+            // unrecognised nonzero behavior is stored too, so it is checked
+            // the same way (common/worker_versioning/worker_versioning.go:751-803 @ v1.32.0).
+            check_version(&version.deployment_name, &version.build_id)
+                .map_err(ProtoConversionError::InvalidArgument)?;
             if pinned.behavior != PinnedOverrideBehavior::Pinned as i32 {
                 return Ok(Some(VersioningOverride::PinnedUnrecognised {
                     version: WorkerDeploymentVersionRef {
@@ -1464,6 +1468,11 @@ fn versioning_override_to_edge(
             let target = one_time.target_deployment_version.ok_or_else(|| {
                 invalid_argument("must provide target deployment version if override is one-time.")
             })?;
+            // The target is the only text a one-time move stores. The
+            // deprecated fields beside it are never read, so they are not
+            // checked (common/worker_versioning/worker_versioning.go:772-777,827-828 @ v1.32.0).
+            check_version(&target.deployment_name, &target.build_id)
+                .map_err(ProtoConversionError::InvalidArgument)?;
             return Ok(Some(VersioningOverride::OneTime {
                 target: WorkerDeploymentVersionRef {
                     deployment_name: target.deployment_name,
@@ -1488,6 +1497,8 @@ fn versioning_override_to_edge(
                 if deployment.build_id.is_empty() {
                     return Err(invalid_argument("deployment build ID cannot be empty"));
                 }
+                check_version(&deployment.series_name, &deployment.build_id)
+                    .map_err(ProtoConversionError::InvalidArgument)?;
                 Ok(Some(VersioningOverride::PinnedDeployment {
                     deployment_series: deployment.series_name,
                     build_id: deployment.build_id,
@@ -1503,6 +1514,8 @@ fn versioning_override_to_edge(
                             go_quote(&override_.pinned_version)
                         ))
                     })?;
+                check_text("DeploymentVersion", &override_.pinned_version)
+                    .map_err(ProtoConversionError::InvalidArgument)?;
                 Ok(Some(VersioningOverride::Pinned {
                     deployment_series,
                     build_id,
@@ -1533,40 +1546,6 @@ fn versioning_override_to_edge(
             "override behavior {behavior} not recognized"
         ))),
     }
-}
-
-// Batch updates defer ordinary validation errors to each execution. A
-// deployment that cannot be stored must be refused before creating the job.
-pub(crate) fn check_override_text(
-    value: Option<&workflow::VersioningOverride>,
-) -> Result<(), String> {
-    let Some(value) = value else {
-        return Ok(());
-    };
-    match value.r#override.as_ref() {
-        Some(workflow::versioning_override::Override::Pinned(pinned)) => {
-            if let Some(version) = &pinned.version {
-                check_version(&version.deployment_name, &version.build_id)?;
-            }
-        }
-        // A one-time move stores only its target. The deprecated fields
-        // beside it are never read, so they cannot reach a text column
-        // (common/worker_versioning/worker_versioning.go:772-777,827-828 @ v1.32.0).
-        Some(workflow::versioning_override::Override::OneTime(one_time)) => {
-            if let Some(target) = &one_time.target_deployment_version {
-                check_version(&target.deployment_name, &target.build_id)?;
-            }
-        }
-        Some(workflow::versioning_override::Override::AutoUpgrade(_)) => {}
-        _ => {
-            if let Some(deployment) = &value.deployment {
-                check_version(&deployment.series_name, &deployment.build_id)?;
-            } else {
-                check_text("DeploymentVersion", &value.pinned_version)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Split a deprecated `<deployment_name>.<build_id>` version string at its
@@ -1868,9 +1847,6 @@ pub fn update_workflow_execution_options_request_to_edge(
     // An absent execution reads as an empty ID, whitespace is an ID like any
     // other, and the run ID's form is left to history.
     let execution = req.workflow_execution.unwrap_or_default();
-    check_text("WorkflowId", &execution.workflow_id)
-        .map_err(ProtoConversionError::InvalidArgument)?;
-    check_text("RunId", &execution.run_id).map_err(ProtoConversionError::InvalidArgument)?;
     if execution.workflow_id.is_empty() {
         return Err(invalid_argument("WorkflowId is not set on request."));
     }
@@ -1880,8 +1856,6 @@ pub fn update_workflow_execution_options_request_to_edge(
     let mut options = req
         .workflow_execution_options
         .ok_or_else(|| invalid_argument("WorkflowExecutionOptions is required"))?;
-    check_override_text(options.versioning_override.as_ref())
-        .map_err(ProtoConversionError::InvalidArgument)?;
     let time_skipping = options.time_skipping_config.take();
     let change = workflow_execution_options_change(Some(options), req.update_mask);
     if let Some(fault) = change.mask_fault {
@@ -1895,6 +1869,9 @@ pub fn update_workflow_execution_options_request_to_edge(
     // Presence matters even when the mask selects only other fields
     // (service/frontend/workflow_handler.go:7089-7098 @ v1.32.0).
     refuse_time_skipping(time_skipping.as_ref())?;
+    check_text("WorkflowId", &execution.workflow_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("RunId", &execution.run_id).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(EdgeUpdateWorkflowExecutionOptionsRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id,
@@ -2285,8 +2262,6 @@ pub(crate) fn validate_queue_partition(
     task_type: i32,
     report_stats: bool,
 ) -> Result<(), String> {
-    check_text("TaskQueue", &queue.name)?;
-    check_text("TaskQueue", &queue.normal_name)?;
     let partition = queue
         .name
         .strip_prefix("/_sys/")
@@ -2319,6 +2294,8 @@ pub(crate) fn validate_queue_partition(
     if report_stats && partition.is_some() {
         return Err("DescribeTaskQueue stats are only supported for the root partition".to_owned());
     }
+    check_text("TaskQueue", &queue.name)?;
+    check_text("TaskQueue", &queue.normal_name)?;
     Ok(())
 }
 
@@ -2586,7 +2563,6 @@ fn sticky_spec_from_attributes(
         Some(queue) if !queue.name.is_empty() => queue.name.clone(),
         _ => return Ok(None),
     };
-    check_text("TaskQueue", &queue_name).map_err(ProtoConversionError::InvalidArgument)?;
     // v1.31.0 defaults an unset sticky schedule-to-start timeout to 5s
     // (`stickyScheduleToStartTimeout` handling in matching); 30s was the old
     // tokeira TTL default and is kept — no corpus leaf pins the default.
@@ -2595,6 +2571,7 @@ fn sticky_spec_from_attributes(
         "RespondWorkflowTaskCompletedRequest.sticky_attributes.schedule_to_start_timeout",
     )?
     .unwrap_or(time::Duration::seconds(30));
+    check_text("TaskQueue", &queue_name).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(Some(tokeira_kernel::StickySpec {
         legacy_deployment,
         queue: tokeira_types::TaskQueueName(queue_name),
@@ -3302,17 +3279,13 @@ fn validate_signal_with_start_names<'a>(
 }
 
 /// The execution a call names: present, with a workflow ID, and with a run ID
-/// that is either empty or a UUID. v1.31.0 checks no length here
-/// (`validateExecution`, service/frontend/validators.go:15-28; errors.go:12,13,17
-/// @ v1.31.0). Returns the run ID when the call names one.
+/// that is either empty or a UUID. A malformed run ID wins over a text
+/// refusal (service/frontend/validators.go:15-28 @ v1.32.0).
 fn validate_execution(
     execution: Option<&proto_common::WorkflowExecution>,
 ) -> Result<(&proto_common::WorkflowExecution, Option<String>), ProtoConversionError> {
     let execution =
         execution.ok_or_else(|| invalid_argument("Execution is not set on request."))?;
-    check_text("WorkflowId", &execution.workflow_id)
-        .map_err(ProtoConversionError::InvalidArgument)?;
-    check_text("RunId", &execution.run_id).map_err(ProtoConversionError::InvalidArgument)?;
     if execution.workflow_id.is_empty() {
         return Err(invalid_argument("WorkflowId is not set on request."));
     }
@@ -3322,6 +3295,8 @@ fn validate_execution(
         parse_run_id(&execution.run_id).map_err(|_| invalid_argument("Invalid RunId."))?;
         Some(execution.run_id.clone())
     };
+    check_text("WorkflowId", &execution.workflow_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     Ok((execution, run_id))
 }
 
@@ -3381,7 +3356,6 @@ pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConver
     if exceeds_id_length_limit(identity) {
         return Err(invalid_argument("Identity length exceeds limit."));
     }
-    check_text("Identity", identity).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(())
 }
 
@@ -4245,6 +4219,11 @@ pub(crate) fn translate_completion(
         completion_deployment == tokeira_runtime::CompletionDeployment::Legacy,
         req.sticky_attributes.as_ref(),
     )?;
+    if sticky.is_some() {
+        // Sticky dispatch binds the worker's identity as text. The identity
+        // in a task response alone is part of the encoded event.
+        check_text("Identity", &req.identity).map_err(ProtoConversionError::InvalidArgument)?;
+    }
 
     Ok(RespondWorkflowTaskCompletedRequest {
         namespace: request_namespace,
@@ -6089,7 +6068,6 @@ pub fn list_task_queue_partitions_request_to_edge(
     let task_queue = req.task_queue.ok_or(ProtoConversionError::MissingField(
         "ListTaskQueuePartitionsRequest.task_queue",
     ))?;
-    check_text("TaskQueue", &task_queue.name).map_err(ProtoConversionError::InvalidArgument)?;
     if task_queue.name.trim().is_empty() {
         return Err(ProtoConversionError::MissingField(
             "ListTaskQueuePartitionsRequest.task_queue.name",
@@ -6103,6 +6081,7 @@ pub fn list_task_queue_partitions_request_to_edge(
             task_queue.kind
         )));
     }
+    check_text("TaskQueue", &task_queue.name).map_err(ProtoConversionError::InvalidArgument)?;
     Ok(EdgeListTaskQueuePartitionsRequest {
         namespace: req.namespace,
         task_queue: task_queue.name,
@@ -6880,65 +6859,134 @@ fn protocol_message_sizes(body: Option<&prost_types::Any>) -> CommandPayloadSize
     }
 }
 
-/// Preserve validation at the proto boundary: mixed signs disappear on conversion.
-/// Causes/messages: service/history/api/command_attr_validator.go:136-157,386-517;
-/// chasm/lib/activity/validator.go:149-160;
-/// components/nexusoperations/workflow/commands.go:120-143 @ v1.31.0.
-fn invalid_command_duration(
-    attributes: Option<&command::command::Attributes>,
+// A wire fault must go through completion so the failed task and its
+// replacement commit together. Keep the supplied names for diagnostics
+// when the kernel fills omitted continue-as-new fields from the run.
+// service/history/api/command_attr_validator.go:81-127,145-162,183-194,
+// 263-298,308-348,397-452,467-546 @ v1.32.0.
+#[allow(deprecated)] // The target namespace still travels by name on the wire.
+fn invalid_command_attributes(
+    attributes: &Attributes,
+    default_namespace: &str,
 ) -> Option<WorkflowCommand> {
-    let mut workflow_type = String::new();
-    let mut task_queue = String::new();
-    let (cause, message) = match attributes? {
-        Attributes::StartTimerCommandAttributes(attrs) => (
+    let mut workflow_type = "";
+    let mut task_queue = "";
+    let mut namespace = default_namespace;
+    let search_attributes = match attributes {
+        Attributes::StartChildWorkflowExecutionCommandAttributes(a) => {
+            if !a.namespace.is_empty() {
+                namespace = &a.namespace;
+            }
+            a.search_attributes.as_ref()
+        }
+        Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(a) => {
+            a.search_attributes.as_ref()
+        }
+        Attributes::UpsertWorkflowSearchAttributesCommandAttributes(a) => {
+            a.search_attributes.as_ref()
+        }
+        _ => None,
+    };
+    // Unaliasing precedes command validation. Decoded values, in contrast,
+    // follow the key count in the kernel (service/history/api/respondworkflowtaskcompleted/
+    // workflow_task_completed_handler.go:1053-1076,1172-1195,1328-1347 @ v1.32.0).
+    if let Some(name) =
+        search_attributes.and_then(crate::search_attribute_admission::unmappable_name)
+    {
+        return Some(WorkflowCommand::InvalidSearchAttributes {
+            message: crate::search_attribute_admission::missing_mapping(namespace, name),
+        });
+    }
+    let (cause, message) = match attributes {
+        Attributes::StartTimerCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadStartTimerAttributes,
-            invalid_timer_duration(attrs),
+            timer_id_length_error("StartTimerCommand", &a.timer_id)
+                .or_else(|| invalid_timer_duration(a))
+                .or_else(|| check_text("TimerId", &a.timer_id).err()),
         ),
-        Attributes::ScheduleActivityTaskCommandAttributes(attrs) => {
-            // The kernel checks the queue ahead of this fault, against the run's
-            // own queue, which the edge does not hold.
-            task_queue = attrs
-                .task_queue
-                .as_ref()
-                .map(|queue| queue.name.clone())
-                .unwrap_or_default();
+        Attributes::CancelTimerCommandAttributes(a) => (
+            WorkflowTaskFailedCause::BadCancelTimerAttributes,
+            timer_id_length_error("CancelTimerCommand", &a.timer_id)
+                .or_else(|| check_text("TimerId", &a.timer_id).err()),
+        ),
+        Attributes::ScheduleActivityTaskCommandAttributes(a) => {
+            task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
+            let activity_type = a.activity_type.as_ref().map_or("", |t| t.name.as_str());
             (
                 WorkflowTaskFailedCause::BadScheduleActivityAttributes,
-                invalid_activity_duration(attrs),
+                invalid_activity_duration(a)
+                    .or_else(|| check_text("ActivityId", &a.activity_id).err())
+                    .or_else(|| check_text("ActivityType", activity_type).err())
+                    .or_else(|| check_text("TaskQueue", task_queue).err()),
             )
         }
-        Attributes::StartChildWorkflowExecutionCommandAttributes(attrs) => (
-            WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
-            invalid_child_workflow_duration(attrs),
+        Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => (
+            WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+            if a.run_id.contains('\0') {
+                Some(format!(
+                    "Invalid RunId set on RequestCancelExternalWorkflowExecutionCommand. \
+                     WorkflowId={} RunId={} Namespace={}",
+                    a.workflow_id, a.run_id, a.namespace
+                ))
+            } else {
+                check_text("WorkflowId", &a.workflow_id).err()
+            },
         ),
-        Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(attrs) => {
-            workflow_type = attrs
-                .workflow_type
-                .as_ref()
-                .map(|kind| kind.name.clone())
-                .unwrap_or_default();
-            task_queue = attrs
-                .task_queue
-                .as_ref()
-                .map(|queue| queue.name.clone())
-                .unwrap_or_default();
+        Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
+            let execution = a.execution.as_ref()?;
+            (
+                WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+                if execution.run_id.contains('\0') {
+                    Some(format!(
+                        "Invalid RunId set on SignalExternalWorkflowExecutionCommand. \
+                         WorkflowId={} Namespace={} RunId={} SignalName={}",
+                        execution.workflow_id, a.namespace, execution.run_id, a.signal_name
+                    ))
+                } else {
+                    check_text("WorkflowId", &execution.workflow_id).err()
+                },
+            )
+        }
+        Attributes::StartChildWorkflowExecutionCommandAttributes(a) => {
+            let kind = a.workflow_type.as_ref().map_or("", |t| t.name.as_str());
+            let queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
+            (
+                WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                invalid_child_workflow_attributes(a, namespace, kind)
+                    .or_else(|| check_text("WorkflowId", &a.workflow_id).err())
+                    .or_else(|| check_text("WorkflowType", kind).err())
+                    .or_else(|| check_text("TaskQueue", queue).err()),
+            )
+        }
+        Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(a) => {
+            workflow_type = a.workflow_type.as_ref().map_or("", |t| t.name.as_str());
+            task_queue = a.task_queue.as_ref().map_or("", |q| q.name.as_str());
             (
                 WorkflowTaskFailedCause::BadContinueAsNewAttributes,
-                invalid_continue_as_new_duration(attrs),
+                invalid_continue_as_new_duration(a)
+                    .or_else(|| check_text("WorkflowType", workflow_type).err())
+                    .or_else(|| check_text("TaskQueue", task_queue).err()),
             )
         }
-        Attributes::ScheduleNexusOperationCommandAttributes(attrs) => (
+        Attributes::ScheduleNexusOperationCommandAttributes(a) => (
             WorkflowTaskFailedCause::BadScheduleNexusOperationAttributes,
-            invalid_nexus_duration(attrs),
+            invalid_nexus_duration(a),
         ),
         _ => return None,
     };
     message.map(|message| WorkflowCommand::InvalidDuration {
         cause,
         message,
-        workflow_type,
-        task_queue,
+        workflow_type: workflow_type.replace('\0', "\\x00"),
+        task_queue: task_queue.replace('\0', "\\x00"),
     })
+}
+
+fn timer_id_length_error(command: &str, id: &str) -> Option<String> {
+    exceeds_id_length_limit(id).then(|| format!(
+        "TimerId on {command} exceeds length limit. TimerId={id} Length={} Limit={MAX_ID_LENGTH_LIMIT}",
+        id.len()
+    ))
 }
 
 fn invalid_timer_duration(attrs: &command::StartTimerCommandAttributes) -> Option<String> {
@@ -6971,18 +7019,41 @@ fn invalid_activity_duration(
     .map(|error| error.to_string())
 }
 
-fn invalid_child_workflow_duration(
+fn invalid_child_workflow_attributes(
     attrs: &command::StartChildWorkflowExecutionCommandAttributes,
+    namespace: &str,
+    kind: &str,
 ) -> Option<String> {
-    let context = format!(
-        "WorkflowId={} WorkflowType={} Namespace={}",
-        attrs.workflow_id,
-        attrs
-            .workflow_type
-            .as_ref()
-            .map_or("", |kind| kind.name.as_str()),
-        attrs.namespace,
-    );
+    let id = &attrs.workflow_id;
+    if id.is_empty() {
+        return Some(format!(
+            "Required field WorkflowId is not set on StartChildWorkflowExecutionCommand. \
+             WorkflowType={kind} Namespace={namespace}"
+        ));
+    }
+    if kind.is_empty() {
+        return Some(format!(
+            "Required field WorkflowType is not set on StartChildWorkflowExecutionCommand. \
+             WorkflowId={id} Namespace={namespace}"
+        ));
+    }
+    if exceeds_id_length_limit(id) {
+        return Some(format!(
+            "WorkflowId on StartChildWorkflowExecutionCommand exceeds length limit. \
+             WorkflowId={id} Length={} Limit={MAX_ID_LENGTH_LIMIT} WorkflowType={kind} \
+             Namespace={namespace}",
+            id.len()
+        ));
+    }
+    if exceeds_id_length_limit(kind) {
+        return Some(format!(
+            "WorkflowType on StartChildWorkflowExecutionCommand exceeds length limit. \
+             WorkflowId={id} WorkflowType={kind} Length={} Limit={MAX_ID_LENGTH_LIMIT} \
+             Namespace={namespace}",
+            kind.len()
+        ));
+    }
+    let context = format!("WorkflowId={id} WorkflowType={kind} Namespace={namespace}");
     [
         (
             "WorkflowExecutionTimeout",
@@ -7004,6 +7075,18 @@ fn invalid_child_workflow_duration(
                 format!(
                     "invalid WorkflowRetryPolicy on StartChildWorkflowExecutionCommand: \
                      {error}. {context}"
+                )
+            })
+    })
+    .or_else(|| {
+        if attrs.cron_schedule.is_empty() {
+            return None;
+        }
+        validate_client_cron_schedule(Some(&attrs.cron_schedule))
+            .err()
+            .map(|error| {
+                format!(
+                    "invalid CronSchedule on StartChildWorkflowExecutionCommand: {error}. {context}"
                 )
             })
     })
@@ -7081,14 +7164,9 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
 ) -> Result<WorkflowCommand, ProtoConversionError> {
     use command::command::Attributes;
 
-    if let Some(refusal) = cmd
-        .attributes
-        .as_ref()
-        .and_then(crate::text_admission::command_refusal)
+    if let Some(attributes) = &cmd.attributes
+        && let Some(invalid) = invalid_command_attributes(attributes, default_namespace)
     {
-        return Ok(refusal);
-    }
-    if let Some(invalid) = invalid_command_duration(cmd.attributes.as_ref()) {
         return Ok(invalid);
     }
 
@@ -8673,15 +8751,15 @@ fn validate_activity_target<A>(
     activity: Option<A>,
 ) -> Result<(proto_common::WorkflowExecution, A), ProtoConversionError> {
     let execution = execution.unwrap_or_default();
-    check_text("WorkflowId", &execution.workflow_id)
-        .map_err(ProtoConversionError::InvalidArgument)?;
-    check_text("RunId", &execution.run_id).map_err(ProtoConversionError::InvalidArgument)?;
     if execution.workflow_id.is_empty() {
         return Err(invalid_argument("WorkflowId is not set on request."));
     }
     let activity = activity.ok_or_else(|| {
         invalid_argument("Either Activity.Id or Activity.Type should be set on request.")
     })?;
+    check_text("WorkflowId", &execution.workflow_id)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    check_text("RunId", &execution.run_id).map_err(ProtoConversionError::InvalidArgument)?;
     Ok((execution, activity))
 }
 

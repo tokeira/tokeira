@@ -511,9 +511,11 @@ impl StartActivityExecutor {
         let Some(attributes) = attributes else {
             return Ok(());
         };
-        search_attribute_admission::check_names(&attributes).map_err(EdgeError::BadRequest)?;
         let keys = search_attribute_admission::registry_keys(&attributes);
         let lookup = match &self.visibility {
+            _ if let Some(name) = search_attribute_admission::unmappable_name(&attributes) => {
+                SearchAttributeLookup::Unknown(name.to_owned())
+            }
             Some(visibility) if !keys.is_empty() => {
                 // A key's namespace id never changes, so one the registry cannot
                 // read is a permanent rejection rather than a task left pending

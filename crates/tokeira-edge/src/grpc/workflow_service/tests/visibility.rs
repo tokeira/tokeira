@@ -239,6 +239,18 @@ async fn visibility_reads_keep_persistence_limits_and_provider_errors() {
 }
 
 #[tokio::test]
+async fn schedule_field_with_nul_is_unknown_without_a_registry_read() {
+    let error = FailingStore::AtCapacity
+        .service()
+        .inner
+        .check_schedule_query(tokeira_types::DEFAULT_NAMESPACE_ID, "`bad\0name` = 'x'")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, crate::EdgeError::BadRequest(message)
+        if message == "invalid query: invalid search attribute: bad\0name"));
+}
+
+#[tokio::test]
 async fn batch_list_handles_nul_and_preserves_persistence_limits_during_attribute_lookup() {
     let ctx = crate::BatchDispatchContext {
         namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,

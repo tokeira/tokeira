@@ -2727,7 +2727,8 @@ mod tests {
         for query in [
             r"WorkflowId = 'x\0'",
             "WorkflowId NOT STARTS_WITH 'x\0'",
-            r"WorkflowId BETWEEN 'a\0' AND 'z'",
+            r"WorkflowId BETWEEN 'a\0' AND 'z\0'",
+            r"WorkflowId >= 'a\0b'",
             r"Tags != '\0'",
             r"Tags IN ('keep', 'x\0')",
             r"WorkflowId NOT IN ('x\0', 'keep')",
@@ -2750,6 +2751,10 @@ mod tests {
                 .collect();
             let expected = if query.contains("keep") {
                 vec!["keep"]
+            } else if query.contains("BETWEEN") {
+                vec!["a", "z"]
+            } else if query.contains(">=") {
+                vec!["a"]
             } else {
                 vec![]
             };

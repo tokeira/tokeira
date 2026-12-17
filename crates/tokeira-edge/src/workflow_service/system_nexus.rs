@@ -146,9 +146,6 @@ fn system_request(attrs: &Schedule, namespace: &str, gate: bool) -> EdgeResult<R
 }
 
 fn endpoint_refusal(registry: &NexusEndpointRegistry, name: &str) -> Option<String> {
-    if let Err(reason) = crate::text_admission::check_text("NexusEndpoint", name) {
-        return Some(reason);
-    }
     registry
         .resolve(name)
         .is_none()
@@ -210,22 +207,41 @@ impl WorkflowService {
         self
     }
 
-    pub(crate) async fn nexus_command_refusal(
+    #[allow(deprecated)] // The three cross-namespace commands use the wire name.
+    pub(crate) async fn command_registry_refusal(
         &self,
         reply: &WorkerReply<WorkflowTaskToken>,
         commands: &[Command],
     ) -> EdgeResult<Option<(usize, NexusCommandRefusal)>> {
         for (index, command) in commands.iter().enumerate() {
-            let Some(Attributes::ScheduleNexusOperationCommandAttributes(attrs)) =
-                &command.attributes
-            else {
-                continue;
+            // A malformed command can become a failure sentinel during
+            // translation and lose its target. An impossible namespace
+            // must win even then. Ordinary names are bound after admission.
+            let attrs = match &command.attributes {
+                Some(Attributes::ScheduleNexusOperationCommandAttributes(attrs)) => attrs,
+                Some(other) => {
+                    let target = match other {
+                        Attributes::StartChildWorkflowExecutionCommandAttributes(a) => &a.namespace,
+                        Attributes::SignalExternalWorkflowExecutionCommandAttributes(a) => {
+                            &a.namespace
+                        }
+                        Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(a) => {
+                            &a.namespace
+                        }
+                        _ => continue,
+                    };
+                    if target.contains('\0') {
+                        self.resolve_command_target_namespace_id(target).await?;
+                    }
+                    continue;
+                }
+                None => continue,
             };
             if attrs.endpoint == SYSTEM_NEXUS_ENDPOINT {
                 let result = async {
                     let request = system_request(attrs, &reply.namespace, enabled())?;
-                    translate::check_override_text(request.versioning_override.as_ref())
-                        .map_err(EdgeError::BadRequest)?;
+                    translate::versioning_override_to_edge(request.versioning_override)
+                        .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
                     if request.search_attributes.is_some() {
                         crate::search_attribute_admission::admit(
                             self.visibility.as_ref(),
@@ -2044,7 +2060,7 @@ mod tests {
         #[test]
         fn unregistered_endpoint_at_command_time(
             names in proptest::collection::btree_set("ep[0-5]", 0..7),
-            name in "ep[0-5]"
+            name in prop_oneof!["ep[0-5]", Just("ep\0".to_owned())]
         ) {
             let store = Arc::new(InMemoryNexusEndpointStore::new());
             let registry = NexusEndpointRegistry::new(store.clone());

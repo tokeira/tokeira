@@ -2703,9 +2703,9 @@ pub enum WorkflowCommand {
     /// the compatibility edge; this sentinel lets the pure kernel author the
     /// durable v1.31.0 failure event atomically with WFT rescheduling.
     InvalidSearchAttributes { message: String },
-    /// Preserve wire validation errors (durations and child override shape)
-    /// that the typed command cannot represent until the kernel can atomically fail
-    /// and reschedule the workflow task. Continue-as-new context is resolved
+    /// Preserve wire validation errors that the typed command cannot represent
+    /// (durations, text refusals and child override shape) until the kernel can
+    /// atomically fail and reschedule the task. Continue-as-new context is resolved
     /// against the authoritative run, because omitted names inherit its values.
     /// An activity schedule carries its task queue too, because `1.32.0` checks
     /// the queue before the retry policy and the timeouts, and only the run

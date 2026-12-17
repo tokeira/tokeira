@@ -1926,13 +1926,8 @@ impl WorkflowService {
         action: Action,
         heartbeat: &tokeira_types::WorkerHeartbeat,
     ) -> EdgeResult<()> {
-        crate::text_admission::check_text("TaskQueue", &heartbeat.task_queue.0)
-            .map_err(EdgeError::BadRequest)?;
-        crate::text_admission::check_version(
-            heartbeat.deployment_name.as_deref().unwrap_or_default(),
-            heartbeat.build_id.as_deref().unwrap_or_default(),
-        )
-        .map_err(EdgeError::BadRequest)?;
+        // Both direct and piggybacked heartbeats live only in memory.
+        // Authorization still applies to their exact queue and version.
         self.interceptors
             .authorize_worker_operation_target(
                 context,
@@ -2698,7 +2693,7 @@ impl WorkflowService {
         &self,
         namespace: &str,
     ) -> EdgeResult<tokeira_types::NamespaceId> {
-        crate::text_admission::check_text("Namespace", namespace).map_err(EdgeError::BadRequest)?;
+        crate::interceptors::check_namespace_name_length(namespace)?;
         let resolved = self
             .namespaces
             .get(namespace)
@@ -2713,11 +2708,18 @@ impl WorkflowService {
     /// workflow task completion, not to the admission state check: a deprecated
     /// target resolves, and a deleted one is refused by its name alone
     /// (the lookups are at `service/history/api/respondworkflowtaskcompleted/
-    /// workflow_task_completed_handler.go:878,1055,1163 @ v1.31.0`).
+    /// workflow_task_completed_handler.go:986,1162,1275 @ v1.32.0`).
     async fn resolve_command_target_namespace_id(
         &self,
         namespace: &str,
     ) -> EdgeResult<tokeira_types::NamespaceId> {
+        // A name that cannot exist must fail lookup before attribute
+        // validation, without binding it or recording a failed task
+        // (service/history/api/respondworkflowtaskcompleted/
+        // workflow_task_completed_handler.go:986-993,1162-1172,1275-1282 @ v1.32.0).
+        if namespace.contains('\0') {
+            return Err(EdgeError::NamespaceNotFound(namespace.to_owned()));
+        }
         match self
             .namespaces
             .get(namespace)
@@ -4749,8 +4751,11 @@ impl WorkflowService {
         for candidate in names.iter().filter_map(|name| {
             tokeira_projection::filter::schedule_attribute_custom_candidate(name)
         }) {
-            crate::text_admission::check_text("SearchAttributeName", candidate)
-                .map_err(EdgeError::BadRequest)?;
+            if candidate.contains('\0') {
+                // No registered alias can contain NUL. Let the schedule
+                // converter render its usual unknown-field error.
+                continue;
+            }
             match self
                 .visibility
                 .search_attribute_types(namespace_id, &[candidate.to_owned()])
@@ -6133,7 +6138,12 @@ impl WorkflowService {
             None,
             async move {
                 reply.require_action(Action::RespondWorkflowTaskCompleted)?;
-                self.validate_legacy_task_namespace(&reply.context, reply.token_namespace_id, reply.token.run_key).await?;
+                self.validate_legacy_task_namespace(
+                    &reply.context,
+                    reply.token_namespace_id,
+                    reply.token.run_key,
+                )
+                .await?;
                 let WorkerReply {
                     token: task_token,
                     bytes,
@@ -6195,17 +6205,29 @@ impl WorkflowService {
                         Some(namespace) => namespace.name.clone(),
                         None => {
                             let id = namespace_id.0.to_string();
-                            self.namespaces.get_by_id(&id).await.map_err(EdgeError::from)?
-                                .ok_or_else(|| EdgeError::NamespaceNotFound(id))?.name
+                            self.namespaces
+                                .get_by_id(&id)
+                                .await
+                                .map_err(EdgeError::from)?
+                                .ok_or_else(|| EdgeError::NamespaceNotFound(id))?
+                                .name
                         }
                     };
                     // Admission took the wire bytes, so match the page against
                     // the same decoded token as a complete reply.
                     let internal = to_internal::workflow_task_completed_with_token(
-                        req, task_token, &context, self.clock().now(),
-                    ).map_err(EdgeError::from)?;
-                    return self.runtime.reject_paginated_workflow_task(internal, &name, deployment)
-                        .await.map(|never| match never {}).map_err(EdgeError::from);
+                        req,
+                        task_token,
+                        &context,
+                        self.clock().now(),
+                    )
+                    .map_err(EdgeError::from)?;
+                    return self
+                        .runtime
+                        .reject_paginated_workflow_task(internal, &name, deployment)
+                        .await
+                        .map(|never| match never {})
+                        .map_err(EdgeError::from);
                 }
                 let query_only = task_token.logical_seq.0 == 0;
                 let deployment = req.completion_deployment;
@@ -6317,9 +6339,9 @@ impl WorkflowService {
                     {
                         req.commands[command_index] =
                             tokeira_kernel::WorkflowCommand::InvalidSearchAttributes {
-                                message: format!(
-                                    "Namespace {} has no mapping defined for search attribute {unknown}",
-                                    namespace
+                                message: crate::search_attribute_admission::missing_mapping(
+                                    namespace,
+                                    &unknown,
                                 ),
                             };
                         break;
@@ -6447,12 +6469,11 @@ impl WorkflowService {
                 if let (Some(workflow_namespace), Some(details)) =
                     (eager_activity_namespace.as_deref(), details.as_ref())
                 {
-                    let preflight =
-                        crate::grpc::activity_dispatch::ActivityResponsePreflight::new(
-                            context.clone(),
-                            workflow_namespace.to_owned(),
-                            namespace_id,
-                        );
+                    let preflight = crate::grpc::activity_dispatch::ActivityResponsePreflight::new(
+                        context.clone(),
+                        workflow_namespace.to_owned(),
+                        namespace_id,
+                    );
                     for started in &details.activity_tasks {
                         // A reply failure cannot undo a committed start. Withhold
                         // only this task and let its authoritative deadlines recover it.
@@ -6997,11 +7018,6 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-
-                // v1.31.0 restricts no characters in a namespace name: only an
-                // empty name and one over the length limit are refused, and
-                // admission has refused both
-                // (`common/rpc/interceptor/namespace_validator.go:124-129, 273-279 @ v1.31.0`).
 
                 // The global flag, then the retention, both before the name is
                 // looked up (`service/frontend/namespace_handler.go:97-115 @ v1.31.0`).
@@ -12018,6 +12034,13 @@ mod tests {
     use tokeira_kernel::{
         ActivityPriorityPatch, FieldChange, ParentClosePolicy, StartRequest, WorkflowCommand,
     };
+    use tokeira_proto::{
+        enums::{CommandType, WorkflowTaskFailedCause as WireFailureCause},
+        history::history_event::Attributes as WireEvent,
+        public::temporal::api::command::v1::{self as wire_command, command::Attributes},
+        taskqueue::TaskQueue,
+        workflowservice::{self, workflow_service_server::WorkflowService as _},
+    };
     use tokeira_runtime::{
         InMemoryBroker, LaneConfig, TaskQueueConfigEntry, TaskQueueConfigKind, TimerScannerConfig,
         TokeiraRuntime, UpdateLifecycleStage, UpdateWaitPolicy, WorkerRegistrationKey,
@@ -12884,6 +12907,117 @@ mod tests {
             assert_eq!(status.code(), code);
             assert_eq!(status.message(), text);
         }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)] // Target namespaces are deprecated on the wire.
+    async fn nul_command_target_leaves_history_unchanged_and_bad_timer_delivers_a_retry()
+    -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let grpc = crate::grpc::workflow_service::WorkflowServiceGrpc::new(service.clone());
+        let task = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .unwrap();
+        let token = crate::task_token::encode(task.token, namespace_id)?;
+        let before = service.repo.read_history_to_end(task.run_key, 0).await?;
+        let reply = |kind: CommandType, attributes| {
+            tonic::Request::new(workflowservice::RespondWorkflowTaskCompletedRequest {
+                namespace: "default".into(),
+                identity: "worker".into(),
+                task_token: token.clone(),
+                commands: vec![wire_command::Command {
+                    command_type: kind as i32,
+                    attributes: Some(attributes),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        for (kind, attrs) in [
+            (
+                CommandType::StartChildWorkflowExecution,
+                Attributes::StartChildWorkflowExecutionCommandAttributes(
+                    wire_command::StartChildWorkflowExecutionCommandAttributes {
+                        namespace: "missing\0".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                CommandType::SignalExternalWorkflowExecution,
+                Attributes::SignalExternalWorkflowExecutionCommandAttributes(
+                    wire_command::SignalExternalWorkflowExecutionCommandAttributes {
+                        namespace: "missing\0".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                CommandType::RequestCancelExternalWorkflowExecution,
+                Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                    wire_command::RequestCancelExternalWorkflowExecutionCommandAttributes {
+                        namespace: "missing\0".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ] {
+            let status = grpc
+                .respond_workflow_task_completed(reply(kind, attrs))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+            assert_eq!(
+                service.repo.read_history_to_end(task.run_key, 0).await?,
+                before
+            );
+        }
+        let timer =
+            Attributes::StartTimerCommandAttributes(wire_command::StartTimerCommandAttributes {
+                timer_id: "timer\0".into(),
+                ..Default::default()
+            });
+        let status = grpc
+            .respond_workflow_task_completed(reply(CommandType::StartTimer, timer))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status
+                .message()
+                .contains("TimerId must not contain the NUL character"),
+            "{status}"
+        );
+        let mut poll = tonic::Request::new(workflowservice::PollWorkflowTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(TaskQueue {
+                name: "queue-a".into(),
+                ..Default::default()
+            }),
+            identity: "worker".into(),
+            ..Default::default()
+        });
+        poll.set_timeout(std::time::Duration::from_secs(60));
+        let retry = grpc.poll_workflow_task_queue(poll).await?.into_inner();
+        assert_eq!(retry.attempt, 2);
+        assert!(!retry.task_token.is_empty());
+        assert_ne!(retry.task_token, token);
+        assert!(retry.history.unwrap().events.iter().any(|event| matches!(
+            &event.attributes, Some(WireEvent::WorkflowTaskFailedEventAttributes(failure))
+                if failure.cause == WireFailureCause::BadStartTimerAttributes as i32
+        )));
+        Ok(())
     }
 
     fn scoped_activity_origin() -> WorkerTaskOrigin {

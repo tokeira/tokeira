@@ -316,8 +316,6 @@ impl NexusEndpointAdmin {
 
         // Name (`getEndpointNameIssues`): empty short-circuits the rest of the name
         // checks (matching the Go `return issues` after the empty append).
-        crate::text_admission::check_text("NexusEndpoint", &spec.name)
-            .map_err(EdgeError::BadRequest)?;
         let name = spec.name.clone();
         if name.is_empty() {
             issues.push("endpoint name not set".to_owned());
@@ -351,8 +349,6 @@ impl NexusEndpointAdmin {
 
         let translated_target = match target {
             nexus_v1::endpoint_target::Variant::Worker(worker) => {
-                crate::text_admission::check_text("Namespace", &worker.namespace)
-                    .map_err(EdgeError::BadRequest)?;
                 if worker.namespace.is_empty() {
                     issues.push("target namespace not set".to_owned());
                     // No id to resolve; leave a placeholder, the issues abort below.
@@ -362,10 +358,15 @@ impl NexusEndpointAdmin {
                         task_queue: worker.task_queue.clone(),
                     }
                 } else {
-                    match self.namespaces.namespace_id(&worker.namespace).await {
-                        // Namespace-not-found is returned IMMEDIATELY as
-                        // FAILED_PRECONDITION, not accumulated (`validateUpsertSpec @
-                        // v1.31.0`).
+                    // No such namespace can be registered. Preserve the
+                    // target lookup error without binding the name as text
+                    // (service/frontend/nexus_endpoint_client.go:340-349 @ v1.32.0).
+                    let namespace = if worker.namespace.contains('\0') {
+                        None
+                    } else {
+                        self.namespaces.namespace_id(&worker.namespace).await
+                    };
+                    match namespace {
                         None => {
                             return Err(EdgeError::FailedPrecondition(format!(
                                 "could not verify namespace referenced by target exists: namespace {} not found",
@@ -567,7 +568,6 @@ fn validate_delete_request(req: &operatorservice::DeleteNexusEndpointRequest) ->
 /// `invalid target task queue: %q`). Client starts share it for the name's
 /// length and prefix checks.
 pub(crate) fn validate_task_queue(task_queue: &str, max_length: usize) -> Result<(), String> {
-    crate::text_admission::check_text("TaskQueue", task_queue)?;
     if task_queue.is_empty() {
         return Err("taskQueue is not set".to_owned());
     }
@@ -577,6 +577,7 @@ pub(crate) fn validate_task_queue(task_queue: &str, max_length: usize) -> Result
     if task_queue.starts_with("/_sys/") {
         return Err("task queue name cannot start with reserved prefix /_sys/".to_owned());
     }
+    crate::text_admission::check_text("TaskQueue", task_queue)?;
     Ok(())
 }
 
@@ -777,15 +778,16 @@ mod tests {
     #[tokio::test]
     async fn bad_name_regex_is_rejected() {
         let admin = admin(&[]);
-        // Leading digit violates the regex.
-        let err = create(&admin, external_spec("1bad", "https://h"))
-            .await
-            .unwrap_err();
-        let message = expect_bad_request(err);
-        assert!(
-            message.contains("endpoint name must match the regex:"),
-            "got: {message}"
-        );
+        for name in ["1bad", "bad\0name"] {
+            let err = create(&admin, external_spec(name, "https://h"))
+                .await
+                .unwrap_err();
+            let message = expect_bad_request(err);
+            assert!(
+                message.contains("endpoint name must match the regex:"),
+                "got: {message}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -803,7 +805,7 @@ mod tests {
     #[tokio::test]
     async fn worker_namespace_not_found_is_failed_precondition() {
         let admin = admin(&[]); // "missing" does not exist
-        let err = create(&admin, worker_spec("wep", "missing", "tq"))
+        let err = create(&admin, worker_spec("wep", "missing\0", "tq"))
             .await
             .unwrap_err();
         match err {

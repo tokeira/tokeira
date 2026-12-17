@@ -324,6 +324,7 @@ impl Fixture {
 
     fn child_command(&self, bytes: Vec<u8>) -> WorkflowCommand {
         WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
             versioning_override: None,
             child_workflow_id: self.target.workflow_id.clone(),
             namespace_id: self.target.namespace_id,
@@ -697,6 +698,87 @@ fn sibling_transition(source: &WorkflowState) -> tokeira_kernel::Transition {
             }),
         )
         .unwrap()
+}
+
+#[tokio::test]
+async fn legacy_child_uses_the_winning_transfer_assignment_or_stamp() {
+    for (assigned, explicit) in [(true, false), (false, false), (false, true)] {
+        let fixture = Fixture::new(0).await;
+        let mut command = fixture.child_command(Vec::new());
+        let WorkflowCommand::StartChildWorkflow {
+            inherit_build_id,
+            versioning_override,
+            task_queue,
+            ..
+        } = &mut command
+        else {
+            unreachable!()
+        };
+        *inherit_build_id = true;
+        *task_queue = fixture.source.task_queue.clone();
+        *versioning_override =
+            explicit.then_some(Ok(tokeira_kernel::VersioningOverride::AutoUpgrade));
+        let before = fixture.complete(&fixture.source, vec![command]).await;
+        let row = tokeira_storage::derive_operations(&before, ShardId(0))
+            .unwrap()
+            .remove(0);
+        let mut concurrent = sibling_transition(&before);
+        let stamp = tokeira_kernel::WorkerVersionStamp {
+            build_id: "stamp".into(),
+            use_versioning: true,
+        };
+        concurrent
+            .next_state
+            .versioning_info
+            .get_or_insert_default()
+            .most_recent_worker_version_stamp = Some(stamp.clone());
+        concurrent.next_state.build_id =
+            assigned.then(|| tokeira_types::BuildId("assigned".into()));
+        fixture
+            .repo
+            .metadata_before_commit
+            .lock()
+            .unwrap()
+            .push_back(concurrent);
+        let attempt = super::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap();
+        fixture
+            .publisher()
+            .drive_outbound_operation(row.clone(), attempt, &fixture.owner)
+            .await
+            .unwrap();
+        let parent = state(&fixture.repo, before.run_key).await;
+        let initiated = row.incarnation.key.initiating_event;
+        let seed = &parent.outbound.as_ref().unwrap().child_seeds[&initiated];
+        let key = RunKey::derive(
+            before.namespace_id,
+            &fixture.target.workflow_id,
+            seed.child_run_id,
+        );
+        let event = fixture
+            .repo
+            .read_history_event(key, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event.kind.inherited_build_id().map(|id| id.0.as_str()),
+            assigned.then_some("assigned")
+        );
+        assert_eq!(
+            event.kind.source_version_stamp(),
+            (!assigned && !explicit).then_some(&stamp)
+        );
+        assert!(
+            fixture
+                .repo
+                .read_history_event(before.run_key, initiated)
+                .await
+                .unwrap()
+                .unwrap()
+                .kind
+                .inherit_build_id()
+        );
+    }
 }
 
 #[tokio::test]
@@ -2610,6 +2692,7 @@ proptest! {
             fixture.repo.refuse_pair.store(true, Ordering::SeqCst);
             fixture.repo.lose_publication_reply.store(lose_publish_reply, Ordering::SeqCst);
             fixture.complete(&fixture.source, vec![WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: successor, workflow_type: fixture.source.workflow_type.clone(),
                 task_queue: fixture.source.task_queue.clone(), input: Payloads::default(),
                 memo: Memo::default(), search_attributes: SearchAttributes::default(),

@@ -301,6 +301,7 @@ fn bounded_workflow_command(
 ) -> WorkflowCommand {
     match resource {
         0 => WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
             versioning_override: None,
             child_workflow_id: WorkflowId(format!("child-{index}")),
             namespace_id,
@@ -465,6 +466,7 @@ proptest! {
                 2 => WorkflowCommand::FailWorkflow {failure: payload("failure")},
                 3 => WorkflowCommand::CancelWorkflow {details: None},
                 _ => WorkflowCommand::ContinueAsNew {
+                    inherit_build_id: false,
                     new_run_id: RunId::new(), workflow_type: state.workflow_type.clone(), task_queue: state.task_queue.clone(),
                     input: Default::default(), memo: Default::default(), search_attributes: Default::default(),
                     workflow_execution_timeout: None, workflow_run_timeout: None, workflow_task_timeout: Duration::seconds(10),
@@ -1462,6 +1464,7 @@ fn arb_continue_as_new_command() -> impl Strategy<Value = WorkflowCommand> {
                 workflow_run_timeout,
                 workflow_task_timeout,
             )| WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType(workflow_type),
@@ -1749,6 +1752,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 .prop_map(
                     |(child_workflow_id, workflow_type, task_queue, input, parent_close_policy)| {
                         vec![WorkflowCommand::StartChildWorkflow {
+                            inherit_build_id: false,
                             versioning_override: None,
                             child_workflow_id: WorkflowId(child_workflow_id),
                             namespace_id: NamespaceId::new(),
@@ -4984,6 +4988,7 @@ proptest! {
         let child_request = completion_request(
             &initial,
             vec![WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
                 versioning_override: None,
                 child_workflow_id: WorkflowId("priority-child".into()),
                 namespace_id: initial.namespace_id,
@@ -5545,6 +5550,7 @@ proptest! {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::StartChildWorkflow {
+                    inherit_build_id: false,
                     versioning_override: None,
                     child_workflow_id: WorkflowId(child_workflow_id.clone()),
                     namespace_id: NamespaceId::new(),
@@ -5997,6 +6003,7 @@ fn property_42_parent_close_policy_all_paths() {
             }),
             wf_close(WorkflowCommand::CancelWorkflow { details: None }),
             wf_close(WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("next".into()),
@@ -6381,6 +6388,7 @@ fn property_57_close_clears_pending_updates() {
         }),
         wf_close(WorkflowCommand::CancelWorkflow { details: None }),
         wf_close(WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
             header: None,
             new_run_id: RunId::new(),
             workflow_type: WorkflowType("next".into()),
@@ -6870,6 +6878,7 @@ fn property_63_close_preserves_execution_options() {
         ),
         (
             wf_close(WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("next".into()),
@@ -7111,6 +7120,7 @@ proptest! {
                     worker_deployment_name: None,
                     sticky: None,
                     commands: vec![WorkflowCommand::ContinueAsNew {
+                        inherit_build_id: false,
                         header: None,
                         new_run_id: RunId::new(),
                         workflow_type: WorkflowType("wf".into()),
@@ -7768,6 +7778,7 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
         }),
         wf_close(WorkflowCommand::CancelWorkflow { details: None }),
         wf_close(WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
             header: None,
             new_run_id: RunId::new(),
             workflow_type: WorkflowType("next".into()),

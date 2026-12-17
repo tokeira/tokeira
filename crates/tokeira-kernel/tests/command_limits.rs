@@ -239,6 +239,7 @@ fn signal_external(index: usize) -> WorkflowCommand {
 
 fn start_child(index: usize) -> WorkflowCommand {
     WorkflowCommand::StartChildWorkflow {
+        inherit_build_id: false,
         versioning_override: None,
         child_workflow_id: WorkflowId(format!("child-{index}")),
         namespace_id: NamespaceId::new(),
@@ -436,6 +437,7 @@ proptest! {
 
 fn continue_as_new() -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id: RunId::new(),
         workflow_type: WorkflowType(String::new()),
         task_queue: TaskQueueName(String::new()),

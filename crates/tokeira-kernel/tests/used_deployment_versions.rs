@@ -532,6 +532,7 @@ fn a_closing_completion_lists_its_version_and_a_successor_starts_with_none() {
             VersioningBehavior::AutoUpgrade,
             2048,
             vec![WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("wf".into()),
                 task_queue: TaskQueueName("queue".into()),

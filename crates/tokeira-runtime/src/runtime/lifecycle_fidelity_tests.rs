@@ -863,6 +863,7 @@ proptest! {
 
 fn continue_as_new_command(start: &StartRequest, new_run_id: RunId) -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id,
         workflow_type: start.workflow_type.clone(),
         task_queue: start.task_queue.clone(),

@@ -1069,8 +1069,9 @@ fn snapshot_version(store: &StoreState) -> u32 {
 // v7: retained deleted sources and intent target lineage pins.
 // v8: complete activity row coordinates and required start-request receipts.
 // Old readers must not discard the receipt extension and start a request twice.
-// v9: TKH3 events, expanded successor recipes, routing revisions and
-// Nexus attempt times or stops share one layout with a required trailer.
+// v9: TKH3 events, buffered stamped activity starts, expanded successor
+// recipes, routing revisions and Nexus attempt times or stops share one
+// layout with a required trailer.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 9;
 
 /// Magic that opens the snapshot extension after a snapshot's document (`"TKSX"`).

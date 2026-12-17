@@ -383,20 +383,11 @@ where
         if queue.deployment.is_some() {
             return Ok(queue);
         }
-        let Some(registry_slot) = &self.worker_deployment_registry else {
-            return Ok(queue);
-        };
-        let Some(registry) = registry_slot
-            .read()
-            .expect("worker deployment registry lock poisoned")
-            .clone()
-        else {
-            return Ok(queue);
-        };
         let Some(state) = self.routing_state(run_key, committed).await? else {
             return Ok(queue);
         };
-        crate::workflow_delivery::fallback_target(Some(&registry), &state, queue).await
+        let registry = self.deployment_registry();
+        crate::workflow_delivery::fallback_target(registry.as_ref(), &state, queue).await
     }
 
     fn deployment_registry(&self) -> Option<DeploymentRegistry> {

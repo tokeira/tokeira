@@ -15,7 +15,8 @@
 //! TKHB and TKH2 use the frozen three-field event in `history_v2`. TKH3
 //! carries a true activity `use_workflow_build_id`, a worker stamp or nonzero
 //! redirect counter on either task start, nonzero routing revisions, command
-//! annotations, Nexus cancellation failures and child overrides. One such
+//! annotations, Nexus cancellation failures, child overrides, true build
+//! inheritance flags and execution start builds or source stamps. One such
 //! event selects TKH3 for the whole batch. Other batches keep their TKH2
 //! bytes and History Size.
 //!
@@ -1091,6 +1092,9 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
             tokeira_kernel::HistoryEventKind::NexusOperationCanceledWithFailure { .. }
         )
         || event.kind.child_versioning_override().is_some()
+        || event.kind.inherit_build_id()
+        || event.kind.inherited_build_id().is_some()
+        || event.kind.source_version_stamp().is_some()
         || match &event.kind {
             tokeira_kernel::HistoryEventKind::ActivityTaskStartedWithVersion { .. } => true,
             tokeira_kernel::HistoryEventKind::ActivityTaskScheduled {
@@ -2295,7 +2299,7 @@ mod tests {
         // (9) before the annotations. A missing slot shifts the next event.
         let bytes = unhex(concat!(
             "b390ada20503",
-            "02e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e00000000",
+            "02e41e0100000000000000370000017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e00000000",
             "04e41e01000000000000000801020100000000000101120000000100010000",
             "06e41e010000000000000045026f700e0301020300000000",
         ));
@@ -2325,6 +2329,52 @@ mod tests {
     }
 
     #[test]
+    fn frozen_legacy_inheritance_uses_only_tkh3() {
+        let bytes = unhex(concat!(
+            "b390ada20502",
+            "02e41e01000000000000003701016101016201",
+            "017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000000000000",
+            "04e41e01000000000000003401021000000000000000000000000000000000",
+            "01770171000000000000140000000000000000000000",
+        ));
+        let mut batch = decode_history_events(run_key(), &bytes).unwrap();
+        let start = &batch[0].kind;
+        assert_eq!(start.inherited_build_id().unwrap().0, "a");
+        assert_eq!(
+            start.source_version_stamp(),
+            Some(&tokeira_kernel::WorkerVersionStamp::versioned(&BuildId(
+                "b".into()
+            )))
+        );
+        assert!(batch[1].kind.inherit_build_id());
+        assert_eq!(encode_history_events(&batch).unwrap(), bytes);
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            bytes.len() as i64
+        );
+        assert!(batch.iter().all(requires_v3));
+        let HistoryEventKind::WorkflowExecutionStartedV2 {
+            inherited_build_id, ..
+        } = &mut batch[0].kind
+        else {
+            unreachable!()
+        };
+        *inherited_build_id = None;
+        assert!(requires_v3(&batch[0]));
+        let HistoryEventKind::WorkflowExecutionStartedV2 {
+            inherited_build_id,
+            source_version_stamp,
+            ..
+        } = &mut batch[0].kind
+        else {
+            unreachable!()
+        };
+        *source_version_stamp = None;
+        *inherited_build_id = Some(BuildId("a".into()));
+        assert!(requires_v3(&batch[0]));
+    }
+
+    #[test]
     fn target_revisions_select_the_shared_history_envelope() {
         // Frozen TKH2 start with an unversioned decline, followed by a
         // task start. TKH3 assigns revisions 7 and 9 to the two observations.
@@ -2333,10 +2383,12 @@ mod tests {
         );
         // The revision fixture uses the shared TKH3 magic (b3).
         let revised = unhex(
-            "b390ada2050202e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e0000000004e41e01000000000000000801020100000000000101120000000000",
+            "b390ada2050202e41e0100000000000000370000017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e0000000004e41e01000000000000000801020100000000000101120000000000",
         );
         let mut batch = decode_history_events(run_key(), &old).unwrap();
         assert_eq!(encode_history_events(&batch).unwrap(), old);
+        assert!(batch[0].kind.inherited_build_id().is_none());
+        assert!(batch[0].kind.source_version_stamp().is_none());
         let HistoryEventKind::WorkflowExecutionStartedV2 {
             versioning_info: Some(info),
             ..
@@ -2397,13 +2449,14 @@ mod tests {
             \x07\x02\x07queue-2\x14\0\x01";
         // The child option also uses the shared TKH3 magic (179). TKH2 ends at the reuse policy.
         const OVERRIDDEN: &[u8] = &[
-            179, 144, 173, 162, 5, 2, 2, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 59, 2, 1, 99, 1, 119, 1,
-            113, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0,
-            0, 0, 0, 2, 1, 2, 1, 100, 1, 98, 0, 0, 4, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 7, 2, 7,
+            179, 144, 173, 162, 5, 2, 2, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 59, 1, 2, 1, 99, 1, 119,
+            1, 113, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0,
+            0, 0, 0, 0, 2, 1, 2, 1, 100, 1, 98, 0, 0, 4, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 7, 2, 7,
             113, 117, 101, 117, 101, 45, 50, 20, 0, 1, 0, 0,
         ];
         let mut batch = events(2);
         batch[0].kind = HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
+            inherit_build_id: false,
             workflow_task_completed_event_id: 1,
             child_workflow_id: WorkflowId("c".into()),
             workflow_type: WorkflowType("w".into()),
@@ -2430,6 +2483,14 @@ mod tests {
             ORIGINAL.len() as i64
         );
         let mut new = batch.clone();
+        let HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
+            inherit_build_id, ..
+        } = &mut new[0].kind
+        else {
+            unreachable!()
+        };
+        *inherit_build_id = true;
+        assert!(requires_v3(&new[0]));
         let HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
             versioning_override,
             ..

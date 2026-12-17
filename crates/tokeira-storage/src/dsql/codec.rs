@@ -634,6 +634,8 @@ mod tests {
             event_id,
             happened_at,
             kind: HistoryEventKind::WorkflowExecutionStartedV2 {
+                inherited_build_id: None,
+                source_version_stamp: None,
                 workflow_type,
                 task_queue,
                 input,

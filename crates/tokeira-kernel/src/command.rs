@@ -2556,6 +2556,9 @@ pub enum WorkflowCommand {
     /// Close the current run and start a new one with fresh
     /// parameters (continue-as-new pattern).
     ContinueAsNew {
+        /// The requested compatibility policy survives even when no build qualifies.
+        #[serde(default)]
+        inherit_build_id: bool,
         new_run_id: RunId,
         workflow_type: WorkflowType,
         task_queue: TaskQueueName,
@@ -2597,6 +2600,9 @@ pub enum WorkflowCommand {
     CancelTimer { timer_id: String },
     /// Initiate a child workflow execution.
     StartChildWorkflow {
+        /// The requested compatibility policy survives even when no build qualifies.
+        #[serde(default)]
+        inherit_build_id: bool,
         child_workflow_id: WorkflowId,
         namespace_id: NamespaceId,
         namespace: Option<String>,

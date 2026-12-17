@@ -805,6 +805,8 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             ..
         } => Attributes::WorkflowExecutionStartedEventAttributes(
             history::WorkflowExecutionStartedEventAttributes {
+                inherited_build_id: event.kind.inherited_build_id().map_or_else(String::new, |id| id.0.clone()),
+                source_version_stamp: event.kind.source_version_stamp().map(stamp),
                 workflow_type: Some(proto_common::WorkflowType {
                     name: workflow_type.0.clone(),
                 }),
@@ -959,6 +961,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             },
         ),
         HistoryEventKind::WorkflowExecutionContinuedAsNew {
+            inherit_build_id,
             new_run_id,
             workflow_type,
             task_queue,
@@ -982,6 +985,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             workflow_task_completed_event_id,
         } => Attributes::WorkflowExecutionContinuedAsNewEventAttributes(
             history::WorkflowExecutionContinuedAsNewEventAttributes {
+                inherit_build_id: *inherit_build_id,
                 new_execution_run_id: new_run_id.0.to_string(),
                 workflow_type: Some(proto_common::WorkflowType {
                     name: workflow_type.0.clone(),
@@ -1433,6 +1437,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             ..
         } => Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(
             history::StartChildWorkflowExecutionInitiatedEventAttributes {
+                inherit_build_id: event.kind.inherit_build_id(),
                 namespace: namespace.clone().unwrap_or_default(),
                 workflow_id: child_workflow_id.0.clone(),
                 workflow_type: Some(proto_common::WorkflowType {
@@ -3595,6 +3600,8 @@ mod tests {
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStartedV2 {
+                inherited_build_id: None,
+                source_version_stamp: None,
                 initiator: None,
                 workflow_type: WorkflowType("MyWorkflow".to_string()),
                 task_queue: TaskQueueName("default".to_string()),
@@ -4761,6 +4768,7 @@ mod tests {
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                    inherit_build_id: false,
                     workflow_task_completed_event_id: 4,
                     new_run_id: RunId(Uuid::from_u128(42)),
                     workflow_type: WorkflowType("W".to_string()),
@@ -5259,6 +5267,7 @@ mod tests {
                 event_id: 4,
                 happened_at,
                 kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                    inherit_build_id: false,
                     workflow_task_completed_event_id: 3,
                     new_run_id: RunId::new(),
                     workflow_type: WorkflowType("workflow".into()),

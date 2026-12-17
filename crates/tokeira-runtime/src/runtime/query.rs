@@ -183,7 +183,10 @@ where
         // of authoritative run + deployment state rather than edge state.
         let mut routed_version = state.effective_deployment().cloned();
         let has_versioning = state.has_routing_versioning_info();
-        if has_versioning && let Some(registry) = self.deployment_registry() {
+        if let Some(build) = crate::workflow_delivery::workflow_task_build_id(&state) {
+            queue.deployment = None;
+            queue.build_id = Some(build);
+        } else if has_versioning && let Some(registry) = self.deployment_registry() {
             let routing = registry
                 .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
                 .await?;

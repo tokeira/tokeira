@@ -54,9 +54,9 @@ pub struct WorkflowState {
     pub deployment: Option<DeploymentId>,
     /// Optional build identifier for versioned task routing.
     pub build_id: Option<BuildId>,
-    /// Build supplied by a parent or predecessor at start. Keep this Describe
-    /// observation in section 14 alone so readers that skip it see no extra
-    /// routing state, even after the run changes its assigned build.
+    /// Original assignment from the start event. Section 14 keeps it apart
+    /// from later assignments so the first task can bypass assignment rules
+    /// (common/worker_versioning/worker_versioning.go:286-295 @ v1.32.0).
     #[serde(skip)]
     pub inherited_build_id: Option<BuildId>,
     /// Worker Deployment v2 versioning state for this execution.
@@ -753,44 +753,78 @@ impl WorkflowState {
             .filter(|id| self.deployment.is_none() && !id.0.is_empty())
     }
 
-    // Only a bare build passed into a child or successor start is inherited.
-    // Capture it before any later assignment, independently of deployment
-    // builds and completed-task stamps (service/history/transfer_queue_active_task_executor.go:965-971
-    // and service/history/workflow/mutable_state_impl.go:2764-2769,3176-3181 @ v1.32.0).
-    pub(crate) fn record_inherited_build(&mut self, continued: Option<RunId>) {
-        if (self.parent_run_key.is_some() || continued.is_some())
-            && let Some(build) = self.assigned_build_id().cloned()
-        {
-            self.inherited_build_id = Some(build);
+    // Both live start and reset consume the event. A source stamp is an
+    // observation even without an assignment, and an inherited assignment
+    // indexes its own build without inventing a most recent worker.
+    // service/history/workflow/mutable_state_impl.go:2929-2944,3176-3202 and
+    // service/history/workflow/mutable_state_rebuilder.go:156-173 @ v1.32.0.
+    pub(crate) fn apply_start_build(&mut self, event: &crate::HistoryEventKind) {
+        let source = event.source_version_stamp();
+        if let Some(build) = event.inherited_build_id() {
+            self.inherited_build_id = Some(build.clone());
+            self.assign_build(build);
+        } else if let Some(stamp) = source.filter(|s| s.use_versioning && !s.build_id.is_empty()) {
+            self.record_build_attributes(Some(stamp), self.effective_behavior());
         }
+        if let Some(source) = source {
+            self.versioning_info
+                .get_or_insert_default()
+                .most_recent_worker_version_stamp = Some(source.clone());
+        }
+    }
+
+    // A change invalidates the old worker's sticky cache. The assignment
+    // and concrete build are both searchable, even before the first reply
+    // (service/history/workflow/mutable_state_impl.go:3742-3751,3858-3900 @ v1.32.0).
+    pub(crate) fn assign_build(&mut self, build: &BuildId) {
+        if self.assigned_build_id() == Some(build) {
+            return;
+        }
+        self.sticky = None;
+        self.deployment = None;
+        self.build_id = Some(build.clone());
+        self.record_build_attributes(
+            Some(&WorkerVersionStamp::versioned(build)),
+            self.effective_behavior(),
+        );
     }
 
     /// Record the legacy worker stamp and its visibility-index values from a
     /// successful workflow-task completion.
     ///
     /// The values are durable derived state reconstructed from the completed
-    /// event. v1.31.0 places the current unversioned sentinel first, preserves
-    /// earlier concrete build IDs, and appends a newly observed stamp
-    /// (`addBuildIdToLoadedSearchAttribute`,
-    /// `service/history/workflow/mutable_state_impl.go @ v1.31.0`).
+    /// event. The current assignment or unversioned marker goes first.
+    /// Concrete build IDs survive later assignments in observation order
+    /// (`service/history/workflow/mutable_state_impl.go:3858-3900 @ v1.32.0`).
     pub fn apply_wft_worker_version(
         &mut self,
         worker_version: Option<&WorkflowTaskWorkerVersion>,
         behavior: VersioningBehavior,
     ) {
-        let info = self
-            .versioning_info
-            .get_or_insert_with(WorkflowVersioningInfo::default);
         let stamp = worker_version.and_then(|version| version.stamp.as_ref());
-        info.most_recent_worker_version_stamp = stamp.cloned();
+        self.versioning_info
+            .get_or_insert_default()
+            .most_recent_worker_version_stamp = stamp.cloned();
+        self.record_build_attributes(stamp, behavior);
+    }
 
+    fn record_build_attributes(
+        &mut self,
+        stamp: Option<&WorkerVersionStamp>,
+        behavior: VersioningBehavior,
+    ) {
+        let assigned = self.assigned_build_id().cloned();
+        let info = self.versioning_info.get_or_insert_default();
         info.build_id_search_attributes
-            .retain(|value| value != "unversioned");
-        if behavior == VersioningBehavior::Unspecified
-            && !stamp.is_some_and(|stamp| stamp.use_versioning)
-        {
-            info.build_id_search_attributes
-                .insert(0, "unversioned".to_owned());
+            .retain(|value| value != "unversioned" && !value.starts_with("assigned:"));
+        if behavior == VersioningBehavior::Unspecified {
+            if !stamp.is_some_and(|stamp| stamp.use_versioning) {
+                info.build_id_search_attributes
+                    .insert(0, "unversioned".to_owned());
+            } else if let Some(id) = assigned {
+                info.build_id_search_attributes
+                    .insert(0, format!("assigned:{}", id.0));
+            }
         }
 
         if let Some(stamp) = stamp.filter(|stamp| !stamp.build_id.is_empty()) {
@@ -1672,7 +1706,7 @@ pub struct WorkflowVersioningInfo {
     /// continue-as-new boundaries.
     #[serde(default)]
     pub build_id_search_attributes: Vec<String>,
-    /// Most recent structured worker-version stamp from a completed WFT.
+    /// Source stamp until a workflow task completes, then that completion’s stamp.
     #[serde(default)]
     pub most_recent_worker_version_stamp: Option<WorkerVersionStamp>,
     /// Target most recently offered to a pinned execution through a WFT-start
@@ -2189,10 +2223,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn legacy_assignment_clears_sticky_only_on_change_and_replaces_the_search_marker() {
+        let mut state = open_state();
+        state.assign_build(&BuildId("old".into()));
+        state.sticky = Some(StickyAffinity {
+            worker_identity: WorkerIdentity("worker".into()),
+            sticky_queue: TaskQueueName("sticky".into()),
+            schedule_to_start_timeout: Duration::seconds(5),
+        });
+        state.assign_build(&BuildId("old".into()));
+        assert!(state.sticky.is_some());
+        state.assign_build(&BuildId("new".into()));
+        assert!(state.sticky.is_none());
+        let info = state.versioning_info.unwrap();
+        assert_eq!(
+            info.build_id_search_attributes,
+            ["assigned:new", "versioned:old", "versioned:new"]
+        );
+        assert!(info.most_recent_worker_version_stamp.is_none());
+    }
+
+    #[test]
     fn inherited_build_survives_compaction_without_affecting_routing() {
         let mut state = open_state();
         state.build_id = Some(BuildId("parent".into()));
-        state.record_inherited_build(Some(state.run_id));
+        state.inherited_build_id = state.assigned_build_id().cloned();
         assert!(state.versioning_info.is_none());
         state.versioning_info = Some(WorkflowVersioningInfo::default());
         assert!(!state.has_routing_versioning_info());
@@ -2209,9 +2264,8 @@ pub(crate) mod tests {
     fn inherited_and_activity_build_assignments_are_independent_of_deployment_routing() {
         let mut state = open_state();
         state.build_id = Some(BuildId("parent".into()));
-        state.record_inherited_build(None);
         assert!(state.inherited_build_id.is_none());
-        state.record_inherited_build(Some(state.run_id));
+        state.inherited_build_id = state.assigned_build_id().cloned();
         state.build_id = Some(BuildId("redirect".into()));
         assert_eq!(state.inherited_build_id, Some(BuildId("parent".into())));
         let mut linked = ActivityVersioning::scheduled(true, state.assigned_build_id().is_some());

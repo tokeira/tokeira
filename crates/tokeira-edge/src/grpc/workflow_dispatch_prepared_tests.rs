@@ -62,7 +62,10 @@ impl Authenticator for Policy {
             self.resume.notified().await;
         }
         if self.deny.load(Ordering::SeqCst) {
-            return Err(EdgeError::Unauthorized("worker policy changed".into()));
+            return Err(EdgeError::PermissionDenied {
+                message: "worker policy changed".into(),
+                reason: None,
+            });
         }
         Ok(None)
     }
@@ -154,6 +157,30 @@ async fn fixture(index: u32, sticky: bool, warm: bool) -> Fixture {
             scoped_versioned: false,
         },
     }
+}
+
+#[tokio::test]
+async fn malformed_poll_build_follows_authentication_and_queue_authorization() {
+    let f = fixture(7, false, false).await;
+    for (authenticated, denied, expected) in [
+        (false, false, Code::Unauthenticated),
+        (true, true, Code::PermissionDenied),
+        (true, false, Code::InvalidArgument),
+    ] {
+        f.policy.deny.store(denied, Ordering::SeqCst);
+        let mut request = if authenticated {
+            tests::authorized_reply(f.request.clone())
+        } else {
+            Request::new(f.request.clone())
+        };
+        request.metadata_mut().insert_bin(
+            "tokeira-poll-build-bin",
+            tonic::metadata::MetadataValue::from_bytes(&[0xff]),
+        );
+        let error = f.service.start_workflow_task(request).await.unwrap_err();
+        assert_eq!(error.code(), expected);
+    }
+    assert_eq!(f.policy.target_calls.load(Ordering::SeqCst), 2);
 }
 
 async fn signal(runtime: &TokeiraRuntime<InMemoryStore>, key: RunKey) {

@@ -15,7 +15,7 @@ use tokeira_kernel::deadline_after;
 
 use super::*;
 use crate::successor::{
-    SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
+    LegacyInheritance, SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
     load_started_event_inputs,
 };
 use prost::Message as _;
@@ -2251,6 +2251,7 @@ fn resolve_start_target(
         state.namespace_id == offered.queue.namespace_id,
         "offered workflow namespace differs from run identity"
     );
+    let legacy_build = crate::workflow_delivery::workflow_task_build_id(state);
     if forwarded {
         // The internal endpoint is reachable by authenticated workers too.
         // An asserted offer cannot authorize another run's queue or version.
@@ -2267,6 +2268,8 @@ fn resolve_start_target(
         }
         let (deployment, build_id) = if state.deployment.is_some() {
             (state.deployment.clone(), state.build_id.clone())
+        } else if let Some(build) = &legacy_build {
+            (None, Some(build.clone()))
         } else {
             let version = routing.and_then(|config| {
                 resolve_workflow_task_target_version(config, state).deployment_version
@@ -2296,9 +2299,9 @@ fn resolve_start_target(
     // Assigned-build dispatch never selects a deployment routing revision.
     // common/worker_versioning/worker_versioning.go:268-295 and
     // service/matching/task_queue_partition_manager.go:2214-2229,2246-2266,2325-2349 @ v1.32.0
-    let (routing_target, target_revision_number) = if state.effective_behavior()
-        == VersioningBehavior::Unspecified
-        && state.assigned_build_id().is_some()
+    let (routing_target, target_revision_number) = if legacy_build.is_some()
+        || (state.effective_behavior() == VersioningBehavior::Unspecified
+            && state.assigned_build_id().is_some())
     {
         let build = offered
             .queue
@@ -2547,8 +2550,16 @@ pub(crate) fn build_retry_successor_start(
         run_id: new_run_id,
         workflow_type: state.workflow_type.clone(),
         task_queue: state.task_queue.clone(),
-        deployment: state.deployment.clone(),
-        build_id: state.build_id.clone(),
+        deployment: state
+            .deployment
+            .clone()
+            .filter(|_| started.inherited_build_id.is_none()),
+        build_id: started.inherited_build_id.clone().or_else(|| {
+            state
+                .build_id
+                .clone()
+                .filter(|_| state.deployment.is_some())
+        }),
         versioning_override: state.versioning_override().cloned(),
         workflow_start_delay: timing.minimum_backoff(state),
         completion_callbacks: state.completion_callbacks.clone(),
@@ -2630,6 +2641,7 @@ fn retry_successor_versioning_info(
 
     let mut inherited = WorkflowVersioningInfo {
         versioning_override: pinned_override,
+        most_recent_worker_version_stamp: LegacyInheritance::source_stamp(state),
         // Retry copies the original started event, even if newer matching
         // answers arrived on this run (service/history/workflow/retry.go:301 @ v1.32.0).
         declined_target_version_upgrade: started_decline,
@@ -2655,6 +2667,7 @@ fn retry_successor_versioning_info(
     }
 
     (inherited.has_execution_versioning_info()
+        || inherited.most_recent_worker_version_stamp.is_some()
         || inherited.declined_target_version_upgrade.is_some())
     .then_some(inherited)
 }
@@ -2712,8 +2725,16 @@ pub(crate) fn build_cron_successor_start(
         run_id: new_run_id,
         workflow_type: state.workflow_type.clone(),
         task_queue: state.task_queue.clone(),
-        deployment: state.deployment.clone(),
-        build_id: state.build_id.clone(),
+        deployment: state
+            .deployment
+            .clone()
+            .filter(|_| started.inherited_build_id.is_none()),
+        build_id: started.inherited_build_id.clone().or_else(|| {
+            state
+                .build_id
+                .clone()
+                .filter(|_| state.deployment.is_some())
+        }),
         versioning_override: state.versioning_override().cloned(),
         workflow_start_delay: timing.minimum_backoff(state),
         completion_callbacks: state.completion_callbacks.clone(),

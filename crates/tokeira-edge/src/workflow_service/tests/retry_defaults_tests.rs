@@ -83,8 +83,8 @@ async fn fixture() -> (
         store,
         Arc::new(InMemoryOperatorApi::new("local", "0.1.0+test0001")),
         cache.clone(),
-        // A schedule admitted on wall time would never become due on the
-        // runtime's clock, which starts at the Unix epoch.
+        // The edge timestamps schedule admission and the runtime checks
+        // when it is due. Both must use the test clock that we advance.
         Arc::new(EdgeInterceptors::permissive(cache).with_clock(clock.clone())),
         PollerRegistry::default(),
         crate::PendingQueryStore::default(),

@@ -141,11 +141,12 @@ proptest! {
     fn new_child_policy_round_trips_behind_the_required_history_envelope(choice in 0usize..4) {
         let policy = [WorkflowIdReusePolicy::AllowDuplicate, WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
             WorkflowIdReusePolicy::RejectDuplicate, WorkflowIdReusePolicy::TerminateIfRunning][choice];
-        let kind = child_initiation!(StartChildWorkflowExecutionInitiatedV2, reuse_policy: policy, versioning_override: None,);
+        let kind = child_initiation!(StartChildWorkflowExecutionInitiatedV2, inherit_build_id: false, reuse_policy: policy, versioning_override: None,);
         prop_assert_eq!(kind.child_reuse_policy(), Some(policy));
         let legacy = postcard::to_allocvec(&child_initiation!(StartChildWorkflowExecutionInitiated,)).unwrap();
         let current = postcard::to_allocvec(&kind).unwrap();
-        prop_assert_eq!(&current[1..current.len()-2], &legacy[1..]);
+        prop_assert_eq!(current[1], 0);
+        prop_assert_eq!(&current[2..current.len()-2], &legacy[1..]);
         prop_assert_eq!(current[0], 59);
         let events = vec![HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
         let encoded = encode_history_events(&events).unwrap();

@@ -563,6 +563,8 @@ enum Kind {
         new_execution_run_id: Option<RunId>,
     },
     WorkflowExecutionContinuedAsNew {
+        #[serde(skip)]
+        inherit_build_id: bool,
         workflow_task_completed_event_id: i64,
         new_run_id: RunId,
         workflow_type: WorkflowType,
@@ -599,6 +601,10 @@ enum Kind {
         outcome: UpdateEventOutcome,
     },
     WorkflowExecutionStartedV2 {
+        #[serde(skip)]
+        inherited_build_id: Option<tokeira_types::BuildId>,
+        #[serde(skip)]
+        source_version_stamp: Option<tokeira_kernel::WorkerVersionStamp>,
         workflow_type: WorkflowType,
         task_queue: TaskQueueName,
         input: Payloads,
@@ -649,6 +655,8 @@ enum Kind {
         patch: SearchAttributesPatch,
     },
     StartChildWorkflowExecutionInitiatedV2 {
+        #[serde(skip)]
+        inherit_build_id: bool,
         workflow_task_completed_event_id: i64,
         child_workflow_id: WorkflowId,
         workflow_type: WorkflowType,

@@ -1071,6 +1071,7 @@ async fn child_fan_out_live_starts_every_child() -> Result<()> {
         let commands = children
             .iter()
             .map(|id| WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
                 versioning_override: None,
                 child_workflow_id: id.clone(),
                 namespace_id: parent.namespace_id,
@@ -1455,6 +1456,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
             repo.as_ref(),
             &parent,
             vec![WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
                 versioning_override: None,
                 child_workflow_id: child.workflow_id.clone(),
                 namespace_id: child.namespace_id,

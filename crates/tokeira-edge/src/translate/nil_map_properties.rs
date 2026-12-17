@@ -12,6 +12,8 @@ use uuid::Uuid;
 fn snapshot_events() -> Vec<HistoryEventKind> {
     vec![
         HistoryEventKind::WorkflowExecutionStartedV2 {
+            inherited_build_id: None,
+            source_version_stamp: None,
             initiator: None,
             workflow_type: WorkflowType("MyWorkflow".to_string()),
             task_queue: TaskQueueName("default".to_string()),
@@ -85,6 +87,7 @@ fn snapshot_events() -> Vec<HistoryEventKind> {
             priority: None,
         },
         HistoryEventKind::WorkflowExecutionContinuedAsNew {
+            inherit_build_id: false,
             workflow_task_completed_event_id: 4,
             new_run_id: RunId(Uuid::from_u128(42)),
             workflow_type: WorkflowType("W".to_string()),

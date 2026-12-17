@@ -49,6 +49,7 @@ async fn continue_as_new_has_successor_when_separate_start_fails() -> Result<()>
     let successor_key = RunKey::derive(request.namespace_id, &request.workflow_id, successor_id);
     let failed_start = repo.fail_start(successor_key);
     completion.commands = vec![WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id: successor_id,
         workflow_type: request.workflow_type.clone(),
         task_queue: request.task_queue.clone(),

@@ -998,7 +998,7 @@ while workers register so I can change routing without racing their polls.
 
 ### Requirement 18: Moving to unversioned workers
 
-**User Story** As an operator, I want to unset the current version so that
+**User Story:** As an operator, I want to unset the current version so that
 unpinned workflows can continue on unversioned workers.
 
 #### Acceptance Criteria
@@ -1156,7 +1156,7 @@ workflow and its pending activities used so I can identify the workers involved.
 
 ### Requirement 20: Worker versions in workflow history
 
-**User Story** As an operator, I want history and Describe to agree about a
+**User Story:** As an operator, I want history and Describe to agree about a
 pending activity's build after a workflow reset.
 
 #### Acceptance Criteria
@@ -1189,3 +1189,39 @@ pending activity's build after a workflow reset.
 6. WHEN a stored event lacks these fields, THE reader SHALL use false for
    the flag, no stamp and zero for the redirect count. For example, a
    scheduled activity in TKH2 has no workflow build assignment on replay.
+7. WHEN a continue-as-new or child command is accepted, THE service SHALL
+   record its `inherit_build_id` value in history. For example, a child
+   with an explicit override still records true if requested
+   (`service/history/historybuilder/event_factory.go:500,875 @ v1.32.0`).
+8. IF the flag is true, the run has no assigned build and the command
+   names a different nonempty queue, THEN THE service SHALL fail the
+   workflow task with the command's bad attributes cause. For example,
+   a worker stamp alone cannot authorize a change from orders to billing
+   (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1081-1087,1208-1214 @ v1.32.0`).
+9. WHEN a continue-as-new command or a child without an explicit override
+   requests inheritance and the source has unspecified effective behavior,
+   THE service SHALL use the current assignment or, if absent, the latest
+   opted-in worker stamp. Otherwise THE service SHALL supply neither.
+   For example, a child inherits the assignment at transfer even if its
+   parent had a different assignment at initiation
+   (`service/history/workflow/mutable_state_impl.go:2763-2790` and
+   `service/history/transfer_queue_active_task_executor.go:949-979,1740-1744 @ v1.32.0`).
+10. WHEN a retry or cron run starts, THE service SHALL copy the inherited
+    build ID from the preceding start. Only a retry with no current
+    assignment and unspecified effective behavior SHALL also take the
+    latest opted-in stamp. For example, when a run inherits build `a`
+    and times out on build `b`, its retry inherits build `a`
+    (`service/history/workflow/retry.go:274-301 @ v1.32.0`).
+11. WHEN a run starts or a reset replays its start, THE service SHALL
+    apply the recorded build and stamp to the assignment, BuildIds,
+    Describe, workflow task and query routing and completion checks.
+    For example, a source stamp for b with versioning enabled directs the
+    first task to b without assigning the run until a versioned poll.
+    A reply from b that opts out without versioned deployment options
+    receives InvalidArgument while the behavior remains unspecified
+    (`service/history/workflow/mutable_state_impl.go:3176-3202,3742-3751`,
+    `service/history/workflow/mutable_state_rebuilder.go:156-173`,
+    `service/history/api/describeworkflow/api.go:136-138`,
+    `service/history/api/queryworkflow/api.go:338-348`,
+    `common/worker_versioning/worker_versioning.go:268-297` and
+    `service/history/api/respondworkflowtaskcompleted/api.go:263-272 @ v1.32.0`).

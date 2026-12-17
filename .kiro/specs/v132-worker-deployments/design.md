@@ -45,7 +45,7 @@ stated so it is not mistaken for an oversight.
    (`crates/tokeira-storage/src/codec.rs:1-45`; `crates/tokeira-storage/src/dsql/codec.rs:58-72`).
    Routing revisions use state section 13. History uses TKH3 for activity
    build flags set to true, task start stamps, nonzero redirect counters,
-   child overrides and nonzero routing revisions. Command annotations and
+   child overrides, legacy build inheritance and nonzero routing revisions. Command annotations and
    Nexus cancellation failures share that layout. The shared
    encoding rules are in `.kiro/specs/temporal-v1.32-compatibility/design.md`
    under Stored history across the delta specs. The worker-compute
@@ -1531,6 +1531,15 @@ keep their delivery queues.
 
 **Validates: Requirements 19.3, 20.1, 20.5**
 
+### Property 17: Legacy build selection survives replay
+
+*For any* assignment, original inherited ID, worker stamp, effective
+behavior and command flag, live and rebuilt runs SHALL agree on the
+inherited ID, assignment, most recent stamp and workflow task directive
+for each continue-as-new, retry and cron start, including timeouts.
+
+**Validates: Requirements 20.9, 20.10, 20.11**
+
 ## Worker information on start, completion and Describe
 
 Describe reads the run's build assignment and inheritance independently of
@@ -1540,11 +1549,11 @@ values before filtering legacy-only versioning information
 (`service/history/api/describeworkflow/api.go:136-141` and
 `service/history/workflow/mutable_state_impl.go:3176-3181 @ v1.32.0`).
 
-The run stores the inherited build separately from versioning information.
-The observation alone cannot change query routing, sticky eligibility,
-activity backlog attribution or visibility. For example, a successor with
-only an inherited build has no versioning record, even for a reader that
-skips the observations.
+The inherited ID records the assignment at start independently of later
+assignments. A worker stamp or BuildIds entry alone leaves the public
+execution versioning information absent. For example, a successor that
+inherits b reports b as assigned and inherited without reporting a
+deployment.
 
 Visibility uses the deployment name from the override target, then the
 reported deployment version, then the run's worker deployment name.
@@ -1644,6 +1653,10 @@ The queue and deployment used for dispatch remain separate.
 
 | Public history field | Source | Missing value |
 |---|---|---|
+| WorkflowExecutionStarted.source_version_stamp (29) | Opted-in stamp selected at start | absent |
+| WorkflowExecutionStarted.inherited_build_id (32) | Selected build, independent of a stamp | empty |
+| WorkflowExecutionContinuedAsNew.inherit_build_id (15) | Command field 15 even if nothing qualifies | false |
+| StartChildWorkflowExecutionInitiated.inherit_build_id (19) | Command field 17 even with an override | false |
 | ActivityTaskScheduled.use_workflow_build_id (13) | Each command's flag, even without an assignment | false |
 | ActivityTaskStarted.worker_version (6) | Immediate start stamp or the stamp selected when a transient start becomes durable | absent |
 | WorkflowTaskStarted.worker_version (6) | Poll or response responsible for the start | absent |
@@ -1651,8 +1664,8 @@ The queue and deployment used for dispatch remain separate.
 | WorkflowTaskCompleted.worker_version (5) | Completion request, independently of binary checksum and deployment | absent |
 
 These are observations of accepted requests. Reading a history page adds
-no validation (`proto/upstream/temporal/api/history/v1/message.proto:334-355,461-490`
-and `service/history/historybuilder/event_factory.go:136-149,166-179,234-251,264-275 @ v1.32.0`).
+no validation (`proto/upstream/temporal/api/history/v1/message.proto:88,121,285,334-355,461-490,780`
+and `service/history/historybuilder/event_factory.go:76-79,136-149,166-179,234-251,264-275,500,875 @ v1.32.0`).
 
 A bare build queue identifies a legacy versioned poller. An opted-out
 poller's nonempty build travels separately from routing, including through
@@ -1693,14 +1706,71 @@ with a deployment (`crates/tokeira-edge/src/translate/to_internal.rs`,
 a pin to deployment d and build b cannot create a sticky poll on bare
 build b or an activity following a legacy workflow build.
 
+The two command flags record the request. The start records the result.
+For example, a same-queue continue-as-new with the flag set and a first
+completion reporting b with versioning enabled records true on the close,
+a source stamp for b on the start and an empty inherited ID
+(`proto/upstream/temporal/api/command/v1/message.proto:184,221`,
+`proto/upstream/temporal/api/history/v1/message.proto:88,121,285,780` and
+`service/history/historybuilder/event_factory.go:76-79,500,875 @ v1.32.0`).
+
+An unassigned workflow cannot request inheritance across queues. After
+queue defaulting and child override validation, before payload limits,
+a different nonempty queue with the flag set fails the workflow task.
+Continue-as-new uses `BadContinueAsNewAttributes` and
+`ContinueAsNew with UseCompatibleVersion cannot run on different task queue.`
+A child uses `BadStartChildExecutionAttributes` and
+`StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue.`
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1081-1087,1203-1214 @ v1.32.0`).
+
+| Start | Legacy selection |
+|---|---|
+| Client start | No source stamp or inherited build |
+| Continue-as-new | With the flag and unspecified effective behavior, take the assignment after completion or the latest opted-in stamp if unassigned. Otherwise take neither (`service/history/workflow/mutable_state_impl.go:2763-2790 @ v1.32.0`). |
+| Child | Use the same rule at transfer. An explicit override suppresses both values (`service/history/transfer_queue_active_task_executor.go:949-979,1740-1744 @ v1.32.0`). |
+| Retry and cron | Copy the ID from the predecessor's start. Only retry also takes the latest opted-in stamp when the assignment is empty and effective behavior unspecified (`service/history/workflow/retry.go:274-301 @ v1.32.0`). |
+| Reset | Apply the copied prefix. A later assignment on the base cannot affect the fork (`service/history/workflow/mutable_state_rebuilder.go:156-173 @ v1.32.0`). |
+
+The successor uses the committed close and the prepared start event.
+For example, a command and a timeout both use the original inherited ID
+even after reassignment
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1446-1477,1502-1537`
+and `service/history/timer_queue_active_task_executor.go:728-761 @ v1.32.0`).
+The child uses the parent state that wins the fenced write of its seed.
+The seed freezes the stamp or a build with an empty deployment name.
+The start request carries a bare build separately from a deployment pair
+and the source stamp in the inherited worker information. The kernel
+moves the stamp into its own start field.
+
+Live start and replay apply that event identically. Assigning b clears
+sticky affinity on a change and records `assigned:b` and `versioned:b`
+for unspecified behavior. A source stamp alone records `versioned:b`.
+Describe reads that stamp until the next completed workflow task replaces
+it. An accepted versioned poll assigns its build
+(`service/history/workflow/mutable_state_impl.go:2929-2944,3176-3202,3742-3751,3858-3900`
+and `service/history/workflow/workflow_task_state_machine.go:224-243,1323-1326 @ v1.32.0`).
+
+Deployment behavior takes precedence. Otherwise workflow tasks and queries
+use an opted-in stamp when unassigned. The first task without an inherited
+ID then follows assignment rules. Other tasks use the assignment if present.
+A build directive bypasses deployment routing and keeps dispatch revision
+zero. An opt-out without versioned deployment options fails the prior
+version check, after the attempt and wrong-build checks. For example, b
+can retry a refused reply on the same task token with versioning enabled
+(`common/worker_versioning/worker_versioning.go:174-179,268-297`,
+`service/history/worker_versioning_util.go:200-211`,
+`service/history/api/queryworkflow/api.go:338-348`,
+`service/matching/task_queue_partition_manager.go:2214-2229,2278-2305,2325-2349`
+and `service/history/api/respondworkflowtaskcompleted/api.go:231-243,263-272 @ v1.32.0`).
+
 For an activity following a legacy workflow build, Tokeira uses the
 accepted start receipt to identify the build. A retry retires that
 receipt so it cannot authorize a duplicate start. If a by-ID completion
 fabricates the next start before a poll, there is no receipt and the
 stamp is absent. Temporal keeps the last used build separately in
 `UseWorkflowBuildIdInfo` (`service/history/workflow/mutable_state_impl.go:4319-4325,4460-4467 @ v1.32.0`).
-Tokeira avoids adding stored data for this unreachable case. Inferring
-the last worker from the current assignment could name the wrong build.
+Tokeira leaves the stamp absent because the current assignment can name
+a different build from the last worker.
 
 Inline workflow starts and starts materialized on completion or worker
 failure omit a versioned stamp without an assigned build. The synthesized
@@ -1730,6 +1800,8 @@ build only when the activity has no workflow assignment
 | `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
 | `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2 before publication. |
 | Embedded snapshot | Version 9 covers TKH3 events in history or the audit, buffered stamped activity starts, successor recipes, routing revisions and Nexus attempt data. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch` even before a stamped activity start flushes. |
+| Execution starts, continue-as-new closes and child initiations | A source stamp, a nonempty inherited ID or either true inheritance flag selects TKH3. | TKHB and TKH2 supply no stamp, an empty ID and false flags. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
+| Child seed and successor request | The existing worker stamp carries the selected source. A bare build uses the seed's empty deployment name or the request's build without a deployment. | Absent values give no legacy inheritance. | An older reader can decode a child seed but the initiation requires TKH3. It rejects a version 2 successor request. |
 | Activity schedules and task starts | A true build flag, a worker stamp or a nonzero redirect counter selects TKH3 for the batch. The Go SDK defaults make this common even without versioning. | TKHB and TKH2 supply false, no stamp and zero. | A release without TKH3 rejects the batch with `BlobFormatError`. |
 | Buffered activity start | A stamped start uses an appended discriminant in workflow state until it flushes. | Unstamped starts retain their bytes. | A previous release rejects the unknown discriminant with a postcard decode error. |
 | Worker information for Describe | Section 14 holds an optional inherited build and activity observations in activity ID order. Each entry names its schedule event. | Missing observations leave the corresponding response fields empty. | Older readers skip section 14 and drop it on rewrite. This section alone permits snapshot version 8. |
@@ -1739,13 +1811,17 @@ build only when the activity has no workflow assignment
 | `StartChildWorkflow` command | Optional override or validation error | Only the event is stored. | The event's rollback rule applies. |
 | `WorkerComputeControllerRecord` | `provider_check` written after the record; `format_version` `2` | version `1`: no result, so the check is due at once | reads the record and ignores the trailing result; drops it on rewrite |
 
-A batch needs TKH3 for a true activity build flag, a start stamp, a nonzero
+A batch needs TKH3 for a true build inheritance or activity build flag,
+a nonempty inherited build, a source stamp, a task start stamp, a nonzero
 redirect counter, a nonzero lineage or task revision, an explicit child override, a
 command marker, command metadata or a Nexus cancellation with a recorded
 failure. All other batches keep TKH2 bytes and History Size.
 
-Each TKH3 task start includes a revision. Each present execution versioning
-value on a start or continue-as-new close includes two revisions. Each V2 child
+Each TKH3 V2 execution start includes two optional fields for the inherited
+build and source stamp. Each continue-as-new close and V2 child initiation
+includes its command flag. Each TKH3 task start includes a revision.
+Each present execution versioning value on a start or continue-as-new
+close includes two revisions. Each V2 child
 initiation includes an option tag for the override. For example, a task start
 at revision 9 and a Nexus cancellation failure share a single TKH3 batch.
 
@@ -1789,7 +1865,8 @@ gate because the visibility upgrade on a nonempty database already
 requires all writers to stop before the new release starts.
 
 An older node that rewrites a run without section 14 loses
-`inherited_build_id` permanently. A pending activity loses
+`inherited_build_id` from the summary. Replaying the recorded start restores
+it when the event carries the ID. A pending activity loses
 `last_deployment_version` and its dotted string until its next start on
 a deployment. A missing workflow build assignment can appear as an
 independent build on the next legacy versioned start. A transient activity

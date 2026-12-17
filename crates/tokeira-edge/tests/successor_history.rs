@@ -154,6 +154,7 @@ async fn continue_as_new_task_ids_increase_across_runs() {
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: successor_id,
                 workflow_type: start.workflow_type.clone(),
                 task_queue: start.task_queue.clone(),

@@ -570,8 +570,10 @@ impl BasicKernel {
             run_id: ctx.run_id,
             workflow_type: workflow_type.clone(),
             task_queue: task_queue.clone(),
+            // A bare assignment on the base may postdate the fork. Replay
+            // derives it from the start and accepted polls in the prefix.
+            build_id: ctx.build_id.filter(|_| ctx.deployment.is_some()),
             deployment: ctx.deployment,
-            build_id: ctx.build_id,
             versioning_info: initial_state_versioning(
                 versioning_info.clone(),
                 *continued_execution_run_id,
@@ -636,7 +638,7 @@ impl BasicKernel {
             buffered_events: Vec::new(),
             auto_reset_points: Vec::new(),
         };
-        state.record_inherited_build(*continued_execution_run_id);
+        state.apply_start_build(&first.kind);
         // Rebuild the start request id → WorkflowExecutionStarted mapping on cold
         // replay (the hot-state path records it in `apply_start`); kept in sync so
         // a reconstructed run reports the same request_id_infos.
@@ -657,23 +659,12 @@ impl BasicKernel {
             state.timers.insert(timer.timer_id.clone(), timer);
         }
 
-        // Track assignment at the schedule boundary independently of the
-        // runtime's routing coordinates. A completion stamp alone is no
-        // evidence of assignment (service/history/workflow/workflow_task_state_machine.go:224-241 @ v1.32.0).
-        let mut assigned = state.assigned_build_id().is_some();
         for event in events {
-            if let HistoryEventKind::WorkflowTaskStarted {
-                worker_version: Some(stamp),
-                ..
-            } = &event.kind
-            {
-                assigned |= stamp.use_versioning && !stamp.build_id.is_empty();
-            }
             state.last_event_id = event.event_id;
             let (count, size) = crate::event::external_payload_stats_for_event(event);
             state.external_payload_count += count;
             state.external_payload_size_bytes += size;
-            self.apply_replayed_event(&mut state, event, assigned);
+            self.apply_replayed_event(&mut state, event);
         }
         // A later event in the prefix may have accepted, rejected or
         // completed a history-admitted update.
@@ -708,15 +699,29 @@ impl BasicKernel {
         let canonical_root_run_id = req.root_run_id.unwrap_or(req.run_id);
         let event_root_workflow_id = req.root_workflow_id.clone();
         let event_root_run_id = req.root_run_id;
-        let initial_versioning_info = combined_initial_versioning_info(
-            req.inherited_versioning_info.clone(),
-            req.versioning_override.clone(),
-        );
+        // The frozen successor recipe has a slot for a worker stamp. Move
+        // it to its own event field so it never implies deployment behavior.
+        let mut inherited = req.inherited_versioning_info;
+        let source_version_stamp = inherited
+            .as_mut()
+            .and_then(|info| info.most_recent_worker_version_stamp.take());
+        if source_version_stamp.is_some()
+            && inherited.as_ref() == Some(&WorkflowVersioningInfo::default())
+        {
+            inherited = None;
+        }
+        let inherited_build_id = req.build_id.clone().filter(|build| {
+            req.deployment.is_none()
+                && !build.0.is_empty()
+                && (req.parent_run_key.is_some() || req.continued_execution_run_id.is_some())
+        });
+        let initial_versioning_info =
+            combined_initial_versioning_info(inherited, req.versioning_override.clone());
         let initial_worker_deployment_name =
             initial_worker_deployment_name_from_info(initial_versioning_info.as_ref());
         let mut completion_callbacks = req.completion_callbacks.clone();
         stamp_callback_registration_times(&mut completion_callbacks, req.now);
-        let mut initial = WorkflowState {
+        let initial = WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
             inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
@@ -730,7 +735,10 @@ impl BasicKernel {
             workflow_type: req.workflow_type.clone(),
             task_queue: req.task_queue.clone(),
             deployment: req.deployment.clone(),
-            build_id: req.build_id.clone(),
+            build_id: req
+                .build_id
+                .clone()
+                .filter(|_| inherited_build_id.is_none()),
             versioning_info: initial_state_versioning(
                 initial_versioning_info.clone(),
                 req.continued_execution_run_id,
@@ -796,7 +804,6 @@ impl BasicKernel {
             auto_reset_points: Vec::new(),
         };
 
-        initial.record_inherited_build(req.continued_execution_run_id);
         let mut builder = TransitionBuilder::new(initial, req.now, req.request.principal.clone());
         // Transfer confirms Started in the parent before creating the child's
         // first task (processStartChildExecution,
@@ -821,6 +828,8 @@ impl BasicKernel {
             request_id: req.request.request_id.clone(),
         });
         builder.emit(HistoryEventKind::WorkflowExecutionStartedV2 {
+            inherited_build_id,
+            source_version_stamp,
             workflow_type: req.workflow_type,
             task_queue: req.task_queue,
             input: req.input,
@@ -857,6 +866,9 @@ impl BasicKernel {
             worker_deployment_name: initial_worker_deployment_name,
             eager_execution_accepted,
         });
+        builder
+            .state
+            .apply_start_build(&builder.history_events[0].kind);
         // The starting request id authors the WorkflowExecutionStarted event
         // (just emitted, so it is `last_event_id`). Recorded for
         // DescribeWorkflowExecution.WorkflowExtendedInfo.request_id_infos and for
@@ -914,7 +926,7 @@ impl BasicKernel {
         let initial_versioning_info = initial_versioning_info(req.versioning_override.clone());
         let initial_worker_deployment_name =
             initial_worker_deployment_name(req.versioning_override.as_ref());
-        let mut initial = WorkflowState {
+        let initial = WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
             inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
@@ -991,12 +1003,13 @@ impl BasicKernel {
             auto_reset_points: Vec::new(),
         };
 
-        initial.record_inherited_build(req.continued_execution_run_id);
         let mut builder = TransitionBuilder::new(initial, req.now, req.request.principal.clone());
         builder.request_dedupe_ops.push(RequestDedupeOp {
             request_id: req.request.request_id.clone(),
         });
         builder.emit(HistoryEventKind::WorkflowExecutionStartedV2 {
+            inherited_build_id: None,
+            source_version_stamp: None,
             workflow_type: req.workflow_type,
             task_queue: req.task_queue,
             input: req.input,
@@ -2049,8 +2062,9 @@ impl BasicKernel {
         mut req: StartWorkflowTaskRequest,
     ) -> Result<Transition, Reject> {
         let state = expect_open(loaded)?;
-        // Sticky dispatch retains the run's routing coordinates, but Matching
-        // clears a legacy versioned build before recording a sticky poll.
+        // Matching uses the partition kind. Here the current sticky queue
+        // identifies that partition. If affinity was reset after an offer,
+        // the name alone no longer identifies a sticky poll.
         // A normal-queue fallback and an opted-out worker still report theirs
         // (service/matching/task_queue_partition_manager.go:769-798,
         // service/matching/matching_engine.go:775-783 and
@@ -2060,8 +2074,19 @@ impl BasicKernel {
         }) {
             req.worker_version = req.worker_version.filter(|stamp| !stamp.use_versioning);
         }
+        // Only matching can supply a new assignment. A completion-owned
+        // inline start has no redirect and cannot reassign the run from
+        // the completing worker’s stamp (service/history/workflow/mutable_state_impl.go:3658-3669
+        // and service/history/workflow/workflow_task_state_machine.go:224-243 @ v1.32.0).
+        let build = req
+            .worker_version
+            .as_ref()
+            .and_then(crate::WorkerVersionStamp::assigned_build);
         let mut builder = TransitionBuilder::new(state, req.now, None);
         builder.start_workflow_task(req)?;
+        if let Some(build) = build {
+            builder.state.assign_build(&build);
+        }
 
         builder.finish()
     }
@@ -4760,12 +4785,7 @@ impl BasicKernel {
         builder.finish()
     }
 
-    fn apply_replayed_event(
-        &self,
-        state: &mut WorkflowState,
-        event: &HistoryEvent,
-        assigned: bool,
-    ) {
+    fn apply_replayed_event(&self, state: &mut WorkflowState, event: &HistoryEvent) {
         match &event.kind {
             HistoryEventKind::WorkflowExecutionStarted { .. }
             | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => {}
@@ -4839,8 +4859,15 @@ impl BasicKernel {
                 target_version_changed_enabled,
                 target_revision_number,
                 target_deployment_version,
+                worker_version,
                 ..
             } => {
+                if let Some(build) = worker_version
+                    .as_ref()
+                    .and_then(crate::WorkerVersionStamp::assigned_build)
+                {
+                    state.assign_build(&build);
+                }
                 // A legacy start could notify a different target at revision
                 // zero despite a decline at zero. The recorded flag is
                 // authoritative for that history, even after the rule changed.
@@ -5065,7 +5092,7 @@ impl BasicKernel {
                         started_identity: None,
                         worker_versioning: crate::ActivityVersioning::scheduled(
                             *use_workflow_build_id,
-                            assigned,
+                            state.assigned_build_id().is_some(),
                         ),
                         retry_last_worker_identity: None,
                         activity_id: activity_id.clone(),
@@ -6724,6 +6751,7 @@ fn apply_workflow_command(
             Ok(true)
         }
         WorkflowCommand::ContinueAsNew {
+            inherit_build_id,
             new_run_id,
             workflow_type,
             task_queue,
@@ -6817,6 +6845,19 @@ fn apply_workflow_command(
                     )
                 },
             )?;
+            // Validation follows queue defaulting and precedes payload limits,
+            // even when an override would suppress the requested inheritance
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1081-1087,1203-1214 @ v1.32.0).
+            if inherit_build_id
+                && builder.state.assigned_build_id().is_none()
+                && !task_queue.0.is_empty()
+                && task_queue != builder.state.task_queue
+            {
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                    message: Some("ContinueAsNew with UseCompatibleVersion cannot run on different task queue.".into()),
+                });
+            }
             reject_if_start_payloads_too_large(
                 sizes,
                 limits,
@@ -6831,6 +6872,7 @@ fn apply_workflow_command(
             // service/history/workflow/mutable_state_impl.go:2786 @ v1.32.0).
             let backoff_start_interval = requested_backoff;
             builder.emit(HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                inherit_build_id,
                 workflow_task_completed_event_id,
                 new_run_id,
                 workflow_type,
@@ -7017,6 +7059,7 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::StartChildWorkflow {
+            inherit_build_id,
             child_workflow_id,
             namespace_id,
             namespace,
@@ -7099,6 +7142,19 @@ fn apply_workflow_command(
                     message: Some(message),
                 }
             })?;
+            // Validation follows queue defaulting and precedes payload limits,
+            // even when an override would suppress the requested inheritance
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1081-1087,1203-1214 @ v1.32.0).
+            if inherit_build_id
+                && builder.state.assigned_build_id().is_none()
+                && !task_queue.0.is_empty()
+                && task_queue != builder.state.task_queue
+            {
+                return Err(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                    message: Some("StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue.".into()),
+                });
+            }
             reject_if_start_payloads_too_large(
                 sizes,
                 limits,
@@ -7130,6 +7186,7 @@ fn apply_workflow_command(
                 merge_priority(builder.state.priority.as_ref(), priority.as_ref());
             let initiated_event_id =
                 builder.emit(HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
+                    inherit_build_id,
                     workflow_task_completed_event_id,
                     child_workflow_id: child_workflow_id.clone(),
                     workflow_type: workflow_type.clone(),

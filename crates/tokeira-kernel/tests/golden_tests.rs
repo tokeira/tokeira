@@ -990,6 +990,7 @@ fn make_timeout_request() -> WorkflowExecutionTimedOutRequest {
 
 fn make_continue_as_new_command() -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         header: None,
         new_run_id: RunId::new(),
         workflow_type: WorkflowType("wf-next".into()),
@@ -1153,7 +1154,12 @@ fn a_successor_preserves_its_inherited_legacy_build_on_start_and_replay() {
         .replay_history_prefix(context, &transition.history_events)
         .unwrap();
     for state in [&transition.next_state, &replayed] {
-        assert!(state.versioning_info.is_none());
+        let info = state.versioning_info.as_ref().unwrap();
+        assert_eq!(
+            info.build_id_search_attributes,
+            ["assigned:inherited", "versioned:inherited"]
+        );
+        assert!(info.most_recent_worker_version_stamp.is_none());
         assert_eq!(state.inherited_build_id.as_ref(), state.assigned_build_id());
         assert_eq!(state.inherited_build_id.as_ref().unwrap().0, "inherited");
     }
@@ -7018,6 +7024,7 @@ fn start_child_workflow_happy_path() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::StartChildWorkflow {
+                    inherit_build_id: false,
                     versioning_override: None,
                     child_workflow_id: child_workflow_id.clone(),
                     namespace_id: NamespaceId::new(),
@@ -11537,6 +11544,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
     assert_old_shape_rejected(&make_continue_as_new_command(), 2);
     assert_old_shape_rejected(
         &HistoryEventKind::WorkflowExecutionContinuedAsNew {
+            inherit_build_id: false,
             workflow_task_completed_event_id: 3,
             new_run_id: RunId::new(),
             workflow_type: WorkflowType("workflow".into()),

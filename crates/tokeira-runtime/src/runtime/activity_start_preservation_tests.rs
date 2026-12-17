@@ -453,6 +453,7 @@ proptest! {
                     complete.now = now; complete.request.received_at = now;
                     let new_run_id = RunId::new();
                     complete.commands = vec![WorkflowCommand::ContinueAsNew {
+                        inherit_build_id: false,
                         new_run_id, workflow_type: fixture.start.workflow_type.clone(), task_queue: fixture.start.task_queue.clone(), input: Payloads::default(),
                         memo: Default::default(), search_attributes: Default::default(), workflow_execution_timeout: None, workflow_run_timeout: None, workflow_task_timeout: fixture.start.workflow_task_timeout,
                         retry_policy: None, header: None, initial_versioning_behavior: Default::default(), successor_versioning_info: None,

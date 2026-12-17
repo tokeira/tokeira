@@ -3383,6 +3383,7 @@ mod tests {
 
         complete_next_task(&runtime, namespace_id, &task_queue, |state| {
             tokeira_kernel::WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: RunId::new(),
                 workflow_type: state.workflow_type.clone(),
                 task_queue: state.task_queue.clone(),

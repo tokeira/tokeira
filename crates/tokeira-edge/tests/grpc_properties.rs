@@ -1362,6 +1362,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             .prop_map(
                 |(workflow_type, task_queue, input, memo, search_attributes)| {
                     WorkflowCommand::ContinueAsNew {
+                        inherit_build_id: false,
                         new_run_id: tokeira_types::RunId::new(),
                         workflow_type: tokeira_types::WorkflowType(workflow_type),
                         task_queue: tokeira_types::TaskQueueName(task_queue),
@@ -1393,6 +1394,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             .prop_map(|(child_workflow_id, workflow_type, task_queue, input)| {
                 let namespace_id = tokeira_types::NamespaceId::new();
                 WorkflowCommand::StartChildWorkflow {
+                    inherit_build_id: false,
                     versioning_override: None,
                     child_workflow_id: tokeira_types::WorkflowId(child_workflow_id),
                     namespace: Some(namespace_id.0.to_string()),

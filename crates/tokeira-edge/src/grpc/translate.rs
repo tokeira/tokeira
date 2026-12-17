@@ -6947,6 +6947,8 @@ pub fn proto_command_to_workflow_command(
 }
 
 /// Allocate command-owned successors and Nexus IDs outside the deterministic kernel.
+// Both legacy compatibility flags are still observable in history.
+#[allow(deprecated)]
 pub(crate) fn proto_command_to_workflow_command_with_identities(
     cmd: command::Command,
     default_namespace: &str,
@@ -7108,6 +7110,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .unwrap_or_default();
             let backoff = proto_duration_to_time(attrs.backoff_start_interval.as_ref());
             let command = WorkflowCommand::ContinueAsNew {
+                inherit_build_id: attrs.inherit_build_id,
                 new_run_id: RunId(identities.next_uuid()),
                 workflow_type: WorkflowType(
                     attrs
@@ -7181,6 +7184,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .map_err(|error| error.to_string())
                 .transpose();
             Ok(WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: attrs.inherit_build_id,
                 versioning_override,
                 child_workflow_id: WorkflowId(attrs.workflow_id),
                 namespace_id: NamespaceId(Uuid::nil()),
@@ -7496,6 +7500,7 @@ pub fn workflow_command_to_proto(
             },
         )),
         WorkflowCommand::ContinueAsNew {
+            inherit_build_id,
             workflow_type,
             task_queue,
             input,
@@ -7508,6 +7513,7 @@ pub fn workflow_command_to_proto(
             ..
         } => Some(Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
             command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                inherit_build_id: *inherit_build_id,
                 workflow_type: Some(tokeira_proto::common::WorkflowType {
                     name: workflow_type.0.clone(),
                 }),
@@ -7528,6 +7534,7 @@ pub fn workflow_command_to_proto(
             },
         )),
         WorkflowCommand::StartChildWorkflow {
+            inherit_build_id,
             child_workflow_id,
             namespace_id,
             namespace,
@@ -7548,6 +7555,7 @@ pub fn workflow_command_to_proto(
             versioning_override,
         } => Some(Attributes::StartChildWorkflowExecutionCommandAttributes(
             command::StartChildWorkflowExecutionCommandAttributes {
+                inherit_build_id: *inherit_build_id,
                 namespace: namespace
                     .clone()
                     .unwrap_or_else(|| namespace_id.0.to_string()),

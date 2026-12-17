@@ -261,6 +261,7 @@ async fn timeout_at(
 
 pub(super) fn continue_command(start: &StartRequest) -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id: RunId::new(),
         workflow_type: start.workflow_type.clone(),
         task_queue: start.task_queue.clone(),
@@ -1161,6 +1162,70 @@ async fn pending_one_time_override_refuses_each_close_as_unhandled() {
         assert!(runtime.repo.history_snapshot().await[&start.run_key].iter().any(|event|
             matches!(&event.kind, HistoryEventKind::WorkflowExecutionOptionsUpdated {
                 versioning_override: FieldChange::Set(value), .. } if value == &movement)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_build_queries_share_the_worker_directive() {
+    for inherited in [false, true] {
+        let runtime = runtime().await;
+        let mut start = request(vec![1]);
+        if inherited {
+            start.continued_execution_run_id = Some(RunId::new());
+            start.build_id = Some(BuildId("b".into()));
+        }
+        runtime.start_workflow(start.clone()).await.unwrap();
+        let mut reply = start_task_on(
+            &runtime,
+            &start,
+            inherited.then(|| WorkerDeploymentVersionRef {
+                deployment_name: String::new(),
+                build_id: "b".into(),
+            }),
+        )
+        .await;
+        reply.commands.clear();
+        reply.worker_version = Some(WorkflowTaskWorkerVersion {
+            binary_checksum: String::new(),
+            stamp: Some(WorkerVersionStamp {
+                build_id: "b".into(),
+                use_versioning: true,
+            }),
+        });
+        runtime.complete_workflow_task(reply).await.unwrap();
+        let queue = QueueKey {
+            namespace_id: start.namespace_id,
+            task_queue: start.task_queue.clone(),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: Some(BuildId("b".into())),
+        };
+        let (result, ()) = tokio::join!(
+            runtime.query_workflow(
+                execution_of(&start),
+                "read".into(),
+                Payloads::default(),
+                Duration::seconds(5)
+            ),
+            async {
+                let task = runtime
+                    .broker()
+                    .poll_query_task(
+                        &queue,
+                        &WorkerIdentity("worker".into()),
+                        std::time::Duration::from_secs(1),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(task.queue, queue);
+                task.response_tx
+                    .send(QueryResult::Completed {
+                        result: Payloads::default(),
+                    })
+                    .unwrap();
+            }
+        );
+        assert!(matches!(result.unwrap(), QueryResult::Completed { .. }));
     }
 }
 

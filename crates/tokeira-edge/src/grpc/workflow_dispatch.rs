@@ -429,13 +429,12 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         request: Request<StartWorkflowTaskRequest>,
     ) -> std::result::Result<Response<StartWorkflowTaskResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let stamp = super::peer_transport::poll_stamp(request.metadata())?;
-        let request = request.into_inner();
+        let body = request.get_ref();
         let context = self
             .interceptors
             .begin_worker_preflight(
                 &headers,
-                Some(&request.namespace),
+                Some(&body.namespace),
                 Action::PollWorkflowTaskQueue,
                 false,
             )
@@ -445,16 +444,18 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
                 &context,
                 Action::PollWorkflowTaskQueue,
                 normalize_worker_poll_target(
-                    &request.task_queue,
-                    request.normal_task_queue.as_deref(),
-                    request.sticky,
-                    request.scoped_versioned,
-                    request.deployment.as_deref(),
-                    request.build_id.as_deref(),
+                    &body.task_queue,
+                    body.normal_task_queue.as_deref(),
+                    body.sticky,
+                    body.scoped_versioned,
+                    body.deployment.as_deref(),
+                    body.build_id.as_deref(),
                     WorkerTaskClass::Workflow,
                 ),
             )
             .await?;
+        let stamp = super::peer_transport::poll_stamp(request.metadata())?;
+        let request = request.into_inner();
         let namespace_id = resolved_namespace_id(&context, &request.namespace)?;
         let run_key = RunKey(
             uuid::Uuid::from_slice(&request.run_key)

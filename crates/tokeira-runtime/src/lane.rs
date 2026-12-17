@@ -4810,6 +4810,7 @@ mod tests {
                     event_id: current.last_event_id + 1,
                     happened_at: OffsetDateTime::now_utc(),
                     kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                        inherit_build_id: false,
                         new_run_id: RunId::new(),
                         workflow_type: WorkflowType("continued".to_string()),
                         task_queue: TaskQueueName("continued-q".to_string()),

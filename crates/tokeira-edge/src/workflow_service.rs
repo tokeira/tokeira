@@ -12193,6 +12193,7 @@ mod tests {
             control: String::new(),
         };
         let child = WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
             versioning_override: None,
             child_workflow_id: WorkflowId("child".into()),
             namespace_id: target_namespace_id,
@@ -13143,6 +13144,7 @@ mod tests {
         let mut request = scoped_workflow_completion(
             token,
             vec![WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
                 versioning_override: None,
                 child_workflow_id: WorkflowId("child".into()),
                 namespace_id,
@@ -14887,6 +14889,7 @@ mod tests {
         };
 
         let cross_namespace = WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
             versioning_override: None,
             child_workflow_id: WorkflowId("cross-namespace-child".to_owned()),
             namespace_id: ResolvedNamespace::active("other").namespace_id,
@@ -16532,6 +16535,7 @@ mod tests {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::ContinueAsNew {
+                    inherit_build_id: false,
                     new_run_id: successor,
                     workflow_type: WorkflowType("workflow-type".into()),
                     task_queue: TaskQueueName("queue-a".into()),

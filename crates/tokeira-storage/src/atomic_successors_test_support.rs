@@ -55,6 +55,7 @@ pub(crate) fn pair(
     let (started, events) = with_started_task(state.clone());
     let workflow_command = match kind {
         0 => WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
             new_run_id: successor_id,
             workflow_type: state.workflow_type.clone(),
             task_queue: state.task_queue.clone(),

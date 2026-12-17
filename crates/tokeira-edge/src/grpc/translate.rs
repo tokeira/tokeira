@@ -13806,7 +13806,6 @@ mod tests {
             build_id: "workflow".into(),
             use_versioning: true,
         };
-        start.build_id = stamp.assigned_build();
         start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
             identity: tokeira_types::WorkerIdentity("poller".into()),
             worker_version: Some(stamp.clone()),

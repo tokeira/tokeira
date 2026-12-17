@@ -3648,7 +3648,7 @@ fn legacy_reply(
 
 #[tokio::test]
 async fn legacy_build_cross_queue_refusals_record_the_command_cause() {
-    for child in [false, true] {
+    for (child, explicit_override) in [(false, false), (true, false), (true, true)] {
         let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
         grpc.start_workflow_execution(Request::new(start_request("parent")))
             .await
@@ -3665,6 +3665,10 @@ async fn legacy_build_cross_queue_refusals_record_the_command_cause() {
                     workflow_type: start_request("child").workflow_type,
                     task_queue: other,
                     inherit_build_id: true,
+                    versioning_override: explicit_override.then(|| RouteOverride {
+                        r#override: Some(Route::AutoUpgrade(true)),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 enums::WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
@@ -3690,6 +3694,92 @@ async fn legacy_build_cross_queue_refusals_record_the_command_cause() {
         assert!(history.iter().any(|event| matches!(&event.attributes,
             Some(Attributes::WorkflowTaskFailedEventAttributes(failed))
                 if failed.cause == cause as i32 && failed.failure.as_ref().unwrap().message == message)));
+    }
+}
+
+#[tokio::test]
+async fn legacy_build_reset_replays_the_start_and_the_versioned_poll() {
+    for inherited in [false, true] {
+        let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+        grpc.start_workflow_execution(Request::new(start_request("parent")))
+            .await
+            .unwrap();
+        // An unversioned first poll leaves only a source stamp. The
+        // second continuation inherits the build assigned by the next poll.
+        let polls: &[bool] = if inherited { &[false, true] } else { &[false] };
+        for &versioned in polls {
+            let task = legacy_poll(&grpc, versioned).await;
+            grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+                task.task_token,
+                true,
+                vec![continue_with_build(None)],
+            )))
+            .await
+            .unwrap();
+        }
+        let task = legacy_poll(&grpc, true).await;
+        let base = task.workflow_execution.unwrap();
+        grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+            task.task_token,
+            true,
+            vec![],
+        )))
+        .await
+        .unwrap();
+        let reset = grpc
+            .reset_workflow_execution(Request::new(
+                workflowservice::ResetWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    workflow_execution: Some(base.clone()),
+                    workflow_task_finish_event_id: task.started_event_id + 1,
+                    request_id: "reset".into(),
+                    reason: "replay through the poll".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(reset.run_id, base.run_id);
+        let history = run_history(&grpc, "parent", &reset.run_id).await;
+        let stamp = legacy_reply(Vec::new(), true, vec![]).worker_version_stamp;
+        let Some(Attributes::WorkflowExecutionStartedEventAttributes(start)) =
+            &history[0].attributes
+        else {
+            panic!("missing reset start")
+        };
+        let expected_id = if inherited { "b" } else { "" };
+        let expected_source = if inherited { None } else { stamp.clone() };
+        assert_eq!(start.inherited_build_id, expected_id);
+        assert_eq!(start.source_version_stamp, expected_source);
+        assert!(history.iter().any(|event| event.event_id == task.started_event_id
+            && matches!(&event.attributes, Some(Attributes::WorkflowTaskStartedEventAttributes(start))
+                if start.worker_version == stamp)));
+        let fork = WorkflowExecution {
+            workflow_id: "parent".into(),
+            run_id: reset.run_id,
+        };
+        let info = grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    execution: Some(fork.clone()),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .workflow_execution_info
+            .unwrap();
+        assert_eq!(info.inherited_build_id, expected_id);
+        assert_eq!(info.most_recent_worker_version_stamp, expected_source);
+        assert_eq!(info.assigned_build_id, "b");
+        // A retry of the first task still uses assignment rules unless
+        // the ID was inherited (common/worker_versioning/worker_versioning.go:286-295 @ v1.32.0).
+        assert_eq!(
+            legacy_poll(&grpc, inherited).await.workflow_execution,
+            Some(fork)
+        );
     }
 }
 

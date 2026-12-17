@@ -2941,12 +2941,8 @@ where
     }
 }
 
-/// Build the dispatchable envelope for an activity's current unstarted
-/// attempt exactly as the retry commit publishes it: queue coordinates from
-/// the activity with workflow-level fallback, the workflow's routing
-/// revision, the live stamp, the field-wise merged Priority, and no runtime
-/// delivery order. Shared by the retry commit and durable reconciliation so
-/// envelope construction cannot diverge between them.
+/// Retry and reconciliation must publish the same current attempt, including
+/// its build directive, stamp and priority. Delivery order is local to the broker.
 pub(crate) fn activity_dispatch_task(
     run_key: RunKey,
     state: &WorkflowState,
@@ -2954,16 +2950,7 @@ pub(crate) fn activity_dispatch_task(
 ) -> DispatchableActivityTask {
     DispatchableActivityTask {
         run_key,
-        queue: QueueKey {
-            namespace_id: state.namespace_id,
-            task_queue: activity.task_queue.clone(),
-            task_kind: tokeira_types::TaskKind::Activity,
-            deployment: activity
-                .deployment
-                .clone()
-                .or_else(|| state.deployment.clone()),
-            build_id: activity.build_id.clone().or_else(|| state.build_id.clone()),
-        },
+        queue: state.activity_dispatch_queue(activity),
         activity_id: activity.activity_id.clone(),
         schedule_event_id: activity.schedule_event_id,
         attempt: activity.attempt,

@@ -1,5 +1,5 @@
 kind: fixed
-body: Workflow history, Describe and task routing preserve inherited builds and worker stamps across continue-as-new, child starts, retries, cron runs and resets.
+body: Workflow history, Describe and routing preserve inherited builds and worker stamps across runs and resets. Only activities that request the workflow build follow it on retries.
 time: 2026-12-17T10:36:05+00:00
 custom:
     Slice: 8a741406-e00e-40bc-95cd-76430e88ba61

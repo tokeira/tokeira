@@ -1165,6 +1165,253 @@ async fn pending_one_time_override_refuses_each_close_as_unhandled() {
     }
 }
 
+fn legacy_worker() -> WorkflowTaskWorkerVersion {
+    WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(WorkerVersionStamp::versioned(&BuildId("b".into()))),
+    }
+}
+
+async fn legacy_completion(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    start: &StartRequest,
+) -> WorkflowTaskCompletedRequest {
+    let task = runtime
+        .poll_workflow_task(
+            QueueKey {
+                namespace_id: start.namespace_id,
+                task_queue: start.task_queue.clone(),
+                task_kind: TaskKind::Workflow,
+                deployment: None,
+                build_id: start.build_id.clone(),
+            },
+            WorkerIdentity("worker".into()),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("workflow task");
+    let mut completion = completion_inline_tests::completion(&task, false);
+    completion.now = runtime.clock.now();
+    completion.request.received_at = completion.now;
+    completion.worker_version = Some(legacy_worker());
+    completion
+}
+
+fn legacy_activity(id: &str, linked: bool, attempts: u32) -> WorkflowCommand {
+    let mut activity = completion_eager_tests::schedule(id, true);
+    let WorkflowCommand::ScheduleActivity {
+        use_workflow_build_id,
+        request_eager_execution,
+        start_to_close_timeout,
+        retry_policy,
+        ..
+    } = &mut activity
+    else {
+        unreachable!()
+    };
+    *use_workflow_build_id = linked;
+    *request_eager_execution = false;
+    *start_to_close_timeout = Some(Duration::seconds(1));
+    *retry_policy = Some(RetryPolicy {
+        initial_interval: Duration::milliseconds(100),
+        maximum_attempts: attempts,
+        ..retry_window_policy()
+    });
+    activity
+}
+
+async fn poll_legacy_activity(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    start: &StartRequest,
+    linked: bool,
+    attempt: u32,
+) -> ActivityTaskToken {
+    let queue = QueueKey {
+        namespace_id: start.namespace_id,
+        task_queue: TaskQueueName("activities".into()),
+        task_kind: TaskKind::Activity,
+        deployment: None,
+        build_id: linked.then(|| BuildId("b".into())),
+    };
+    let task = runtime
+        .poll_activity_task(
+            queue,
+            WorkerIdentity("worker".into()),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("activity on its selected queue");
+    assert_eq!(
+        task.activity_id,
+        if linked { "linked" } else { "independent" }
+    );
+    assert_eq!(task.attempt, attempt);
+    task.token
+}
+
+async fn fail_legacy_activity(runtime: &TokeiraRuntime<InMemoryStore>, token: ActivityTaskToken) {
+    runtime
+        .fail_activity_task(
+            token,
+            failure(),
+            crate::retry::ActivityFailure::Application {
+                error_type: "retryable".into(),
+                non_retryable: false,
+                next_retry_delay: None,
+            },
+            None,
+            None,
+            RequestContext::unattributed(runtime.clock.now()),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_build_activity_polls_follow_the_schedule_through_retry_timeout_and_restart() {
+    for (registry, inherited) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (store, runtime) = timer_deadline_tests::fixture().await;
+        let runtime = if registry {
+            runtime.with_worker_deployment_repository(store.clone())
+        } else {
+            runtime
+        };
+        let mut start = timer_deadline_tests::start(&runtime, false);
+        if inherited {
+            start.continued_execution_run_id = Some(RunId::new());
+            start.build_id = Some(BuildId("b".into()));
+        }
+        runtime.start_workflow(start.clone()).await.unwrap();
+        let mut reply = legacy_completion(&runtime, &start).await;
+        reply.commands = vec![
+            legacy_activity("linked", true, 3),
+            legacy_activity("independent", false, 3),
+        ];
+        runtime.complete_workflow_task(reply).await.unwrap();
+        for attempt in 1..=2 {
+            let linked = poll_legacy_activity(&runtime, &start, true, attempt).await;
+            let independent = poll_legacy_activity(&runtime, &start, false, attempt).await;
+            let failed = if attempt == 1 { linked } else { independent };
+            fail_legacy_activity(&runtime, failed).await;
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            crate::activity_timeout::scan_activity_timeouts_once(
+                &runtime.activity_retry_deps(),
+                Some(ShardId(0)),
+                &runtime.lanes,
+                runtime.lanes.len(),
+                &ActivityTimeoutScannerConfig::default(),
+            )
+            .await;
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            crate::activity_eligibility::scan_activity_eligibility_once(
+                &runtime.activity_retry_deps(),
+                ShardId(0),
+                runtime.clock.now(),
+            )
+            .await;
+        }
+        let clock = runtime.clock.clone();
+        discovery_tests::stop(&runtime).await;
+        let restarted = timer_deadline_tests::fixture_on(store.clone(), clock).await;
+        let restarted = if registry {
+            restarted.with_worker_deployment_repository(store)
+        } else {
+            restarted
+        };
+        restarted.ready().await.unwrap();
+        for linked in [false, true] {
+            poll_legacy_activity(&restarted, &start, linked, 3).await;
+        }
+        discovery_tests::stop(&restarted).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_build_successors_after_activity_failure_run_timeout_and_cron_close() {
+    for (timeout, cron) in [(false, false), (true, false), (true, true), (false, true)] {
+        for inherited in [true, false] {
+            let (store, runtime) = timer_deadline_tests::fixture().await;
+            let mut start = timer_deadline_tests::start(&runtime, false);
+            start.workflow_run_timeout = Some(Duration::seconds(5));
+            if inherited {
+                start.continued_execution_run_id = Some(RunId::new());
+                start.build_id = Some(BuildId("b".into()));
+            }
+            if cron {
+                start.cron_schedule = Some("@every 2s".into());
+            } else {
+                start.retry_policy = Some(retry_window_policy());
+            }
+            runtime.start_workflow(start.clone()).await.unwrap();
+            let mut reply = legacy_completion(&runtime, &start).await;
+            if timeout {
+                runtime.complete_workflow_task(reply).await.unwrap();
+                timeout_at(
+                    &runtime,
+                    &start,
+                    start.now + Duration::seconds(5),
+                    WorkflowTimeoutViolation::RunTimeout,
+                )
+                .await;
+            } else {
+                if cron {
+                    reply.commands.push(WorkflowCommand::CompleteWorkflow {
+                        result: Payloads::default(),
+                    });
+                } else {
+                    reply.worker_version = inherited.then(legacy_worker);
+                    reply
+                        .commands
+                        .push(legacy_activity("independent", false, 1));
+                    runtime.complete_workflow_task(reply).await.unwrap();
+                    let token = poll_legacy_activity(&runtime, &start, false, 1).await;
+                    fail_legacy_activity(&runtime, token).await;
+                    let history = store.read_history_to_end(start.run_key, 0).await.unwrap();
+                    assert!(
+                        history
+                            .iter()
+                            .any(|e| matches!(e.kind, HistoryEventKind::ActivityTaskFailed { .. }))
+                    );
+                    reply = legacy_completion(&runtime, &start).await;
+                    reply
+                        .commands
+                        .push(WorkflowCommand::FailWorkflow { failure: failure() });
+                }
+                runtime.complete_workflow_task(reply).await.unwrap();
+            }
+            let (next, event) = successor(&runtime, &start).await.unwrap();
+            assert_eq!(event.kind.inherited_build_id(), start.build_id.as_ref());
+            assert_eq!(next.assigned_build_id(), start.build_id.as_ref());
+            let source = if inherited || cron {
+                None
+            } else {
+                legacy_worker().stamp
+            };
+            assert_eq!(event.kind.source_version_stamp(), source.as_ref());
+            assert_eq!(
+                next.versioning_info
+                    .as_ref()
+                    .and_then(|info| info.most_recent_worker_version_stamp.as_ref()),
+                source.as_ref()
+            );
+            let HistoryEventKind::WorkflowExecutionStartedV2 { initiator, .. } = event.kind else {
+                panic!("start")
+            };
+            assert_eq!(
+                initiator,
+                Some(if cron {
+                    tokeira_kernel::ContinueAsNewInitiator::CronSchedule
+                } else {
+                    tokeira_kernel::ContinueAsNewInitiator::Retry
+                })
+            );
+            discovery_tests::stop(&runtime).await;
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn legacy_build_queries_share_the_worker_directive() {
     for inherited in [false, true] {
@@ -1185,13 +1432,7 @@ async fn legacy_build_queries_share_the_worker_directive() {
         )
         .await;
         reply.commands.clear();
-        reply.worker_version = Some(WorkflowTaskWorkerVersion {
-            binary_checksum: String::new(),
-            stamp: Some(WorkerVersionStamp {
-                build_id: "b".into(),
-                use_versioning: true,
-            }),
-        });
+        reply.worker_version = Some(legacy_worker());
         runtime.complete_workflow_task(reply).await.unwrap();
         let queue = QueueKey {
             namespace_id: start.namespace_id,
@@ -1241,6 +1482,7 @@ async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects()
     ] {
         let runtime = runtime().await;
         let mut start = request(vec![1]);
+        start.continued_execution_run_id = Some(RunId::new());
         if expected != crate::WorkflowTaskPageError::VersioningRequired {
             start.build_id = Some(BuildId("new".into()));
         }
@@ -1383,6 +1625,7 @@ async fn ordinary_completion_version_refusals_preserve_stored_task_and_effects()
 async fn legacy_task_without_a_recorded_target_expects_an_empty_build() {
     let runtime = runtime().await;
     let mut start = request(vec![1]);
+    start.continued_execution_run_id = Some(RunId::new());
     start.build_id = Some(BuildId("assigned".into()));
     runtime.start_workflow(start.clone()).await.unwrap();
     let mut reply = start_task(&runtime, &start).await;

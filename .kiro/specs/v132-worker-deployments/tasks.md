@@ -490,8 +490,11 @@ built with `--features conformance`.
   - [x] 6.12 Preserve legacy build inheritance from commands through start and replay.
     - DONE. Frozen TKH3 bytes cover the four fields. Tests cover command refusals,
       child transfer, retry and cron after completion or timeout, and Property 17.
-      Public requests verify history, Describe, routing and completion after rebuild.
-    - _Requirements: 20.6–20.11_
+      Public requests verify reset, Describe and the cross-queue refusal with
+      an override. Polls verify activity routing after failure, timeout and
+      restart with and without a deployment registry. A rejected speculative
+      update leaves the assignment in run state and adds no history.
+    - _Requirements: 20.6–20.12_
 
 ## Task Dependency Graph
 

@@ -3222,7 +3222,7 @@ proptest! {
             }),
         ).unwrap();
         let expected_deployment = activity_deployment.clone().or_else(|| workflow_deployment.clone());
-        let expected_build_id = activity_build_id.clone().or_else(|| workflow_build_id.clone());
+        let expected_build_id = activity_build_id.or_else(|| workflow_build_id.filter(|_| expected_deployment.is_some()));
         prop_assert_eq!(
             activity_transition.dispatch_ops.iter().any(|op| matches!(
                 op,

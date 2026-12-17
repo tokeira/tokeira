@@ -1225,3 +1225,12 @@ pending activity's build after a workflow reset.
     `service/history/api/queryworkflow/api.go:338-348`,
     `common/worker_versioning/worker_versioning.go:268-297` and
     `service/history/api/respondworkflowtaskcompleted/api.go:263-272 @ v1.32.0`).
+12. WHEN a workflow has an assigned build and unspecified effective
+    behavior, THE service SHALL route each activity attempt according to
+    its scheduled `use_workflow_build_id` flag. For example, on a queue
+    without routing rules, a workflow assigned b sends a compatible
+    activity to b and an independent activity to unversioned workers,
+    including after a retry
+    (`service/history/workflow/mutable_state_impl.go:4262-4272`,
+    `service/history/worker_versioning_util.go:213-236` and
+    `service/matching/task_queue_partition_manager.go:2278-2305,2338-2349 @ v1.32.0`).

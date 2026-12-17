@@ -213,6 +213,65 @@ async fn update_only_inline_is_virtual_and_rejection_discards_it() {
 }
 
 #[tokio::test]
+async fn legacy_build_speculative_drop_keeps_the_polls_assignment_out_of_history() {
+    let (store, runtime, first, mut queue) = fixture().await;
+    let build = BuildId("b".into());
+    let worker = tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(tokeira_kernel::WorkerVersionStamp::versioned(&build)),
+    };
+    let mut reply = completion(&first, false);
+    reply.worker_version = Some(worker.clone());
+    runtime.complete_workflow_task(reply).await.unwrap();
+    let history = store.history_snapshot().await;
+    let LoadedRun::Existing(before) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert!(before.assigned_build_id().is_none());
+
+    admit(&runtime, &first, "new").await;
+    queue.build_id = Some(build.clone());
+    let task = runtime
+        .poll_workflow_task(
+            queue,
+            WorkerIdentity("worker".into()),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("versioned speculative poll");
+    let LoadedRun::Existing(started) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    assert_eq!(
+        started.pending_workflow_task.unwrap().task_type,
+        WorkflowTaskType::Speculative
+    );
+    assert_eq!(started.build_id.as_ref(), Some(&build));
+    let mut reject = completion(&task, false);
+    reject.worker_version = Some(worker);
+    reject.commands.push(WorkflowCommand::ProtocolMessage {
+        message_id: "reject".into(),
+        body: UpdateProtocolBody::Rejected {
+            update_id: "new".into(),
+            failure: Payload::new(Vec::new()),
+        },
+    });
+    runtime.complete_workflow_task(reject).await.unwrap();
+    let LoadedRun::Existing(after) = store.load_run(first.run_key).await.unwrap() else {
+        panic!("missing run")
+    };
+    // The speculative start applies the assignment even when dropping the
+    // task skips all three events. Temporal retains it in mutable state
+    // (service/history/workflow/workflow_task_state_machine.go:224-243,590-622,742-779
+    // and service/history/api/respondworkflowtaskcompleted/api.go:665-670 @ v1.32.0).
+    assert_eq!(after.assigned_build_id(), Some(&build));
+    assert!(after.pending_workflow_task.is_none());
+    assert_eq!(store.history_snapshot().await, history);
+    stop(&runtime).await;
+}
+
+#[tokio::test]
 async fn speculative_version_refusal_only_clears_sticky_affinity() {
     for page in [false, true] {
         let (store, runtime, first, _) = fixture().await;

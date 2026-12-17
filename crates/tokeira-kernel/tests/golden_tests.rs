@@ -1141,6 +1141,41 @@ fn start_from_absent() {
 }
 
 #[test]
+fn a_root_start_can_only_acquire_a_legacy_build_from_the_poll() {
+    for reserved in [false, true] {
+        let mut start = make_start_request();
+        start.build_id = Some(tokeira_types::BuildId("ignored".into()));
+        let build = tokeira_types::BuildId("worker".into());
+        start.reserved_poller_identity = reserved.then(|| tokeira_kernel::ReservedPollerIdentity {
+            identity: WorkerIdentity("poller".into()),
+            worker_version: Some(WorkerVersionStamp::versioned(&build)),
+        });
+        let context = replay_context_from_start(&start);
+        let live = kernel()
+            .apply(LoadedRun::Absent, Command::Start(start))
+            .unwrap();
+        let replay = kernel()
+            .replay_history_prefix(context, &live.history_events)
+            .unwrap();
+        for state in [&live.next_state, &replay] {
+            assert_eq!(state.assigned_build_id(), reserved.then_some(&build));
+            assert!(state.inherited_build_id.is_none());
+            assert_eq!(
+                state
+                    .pending_workflow_task
+                    .as_ref()
+                    .unwrap()
+                    .target_deployment_version
+                    .as_ref()
+                    .map(|v| &v.build_id),
+                reserved.then_some(&build.0)
+            );
+        }
+        assert_eq!(live.next_state.versioning_info, replay.versioning_info);
+    }
+}
+
+#[test]
 fn a_successor_preserves_its_inherited_legacy_build_on_start_and_replay() {
     let mut req = make_start_request();
     req.continued_execution_run_id = Some(RunId::new());
@@ -12625,7 +12660,6 @@ proptest::proptest! {
         assigned in proptest::bool::ANY, flag in proptest::bool::ANY, build in "[a-z]{1,16}"
     ) {
         let mut start = make_start_request();
-        start.build_id = assigned.then(|| tokeira_types::BuildId(build.clone()));
         start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
             identity: WorkerIdentity("workflow".into()),
             worker_version: Some(WorkerVersionStamp { build_id: build.clone(), use_versioning: assigned }),
@@ -12653,8 +12687,11 @@ proptest::proptest! {
             let activity = &fork.next_state.activities[id];
             let expected = (choice && assigned).then_some(tokeira_kernel::ActivityBuildAssignment::Workflow);
             proptest::prop_assert_eq!(&activity.worker_versioning.assignment, &expected);
-            proptest::prop_assert_eq!(&activity.build_id, &completion.next_state.activities[id].build_id);
-            proptest::prop_assert_eq!(&activity.task_queue, &completion.next_state.activities[id].task_queue);
+            for state in [&completion.next_state, &fork.next_state] {
+                let queue = state.activity_dispatch_queue(&state.activities[id]);
+                proptest::prop_assert_eq!(queue.build_id.as_ref().map(|id| id.0.as_str()), (choice && assigned).then_some(build.as_str()));
+                proptest::prop_assert_eq!(&queue.task_queue, &activity.task_queue);
+            }
         }
     }
 }

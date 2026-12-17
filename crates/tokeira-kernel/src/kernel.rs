@@ -735,10 +735,10 @@ impl BasicKernel {
             workflow_type: req.workflow_type.clone(),
             task_queue: req.task_queue.clone(),
             deployment: req.deployment.clone(),
-            build_id: req
-                .build_id
-                .clone()
-                .filter(|_| inherited_build_id.is_none()),
+            // A client start can only supply a deployment pair. Like replay,
+            // take bare assignments solely from the recorded inherited ID
+            // (service/history/workflow/mutable_state_impl.go:3176-3182 @ v1.32.0).
+            build_id: req.build_id.filter(|_| req.deployment.is_some()),
             versioning_info: initial_state_versioning(
                 initial_versioning_info.clone(),
                 req.continued_execution_run_id,
@@ -939,8 +939,8 @@ impl BasicKernel {
             run_id: req.run_id,
             workflow_type: req.workflow_type.clone(),
             task_queue: req.task_queue.clone(),
+            build_id: req.build_id.filter(|_| req.deployment.is_some()),
             deployment: req.deployment,
-            build_id: req.build_id,
             versioning_info: initial_versioning_info.clone(),
             worker_deployment_name: initial_worker_deployment_name.clone(),
             status: ExecutionStatus::Running,
@@ -5100,7 +5100,7 @@ impl BasicKernel {
                         schedule_event_id: event.event_id,
                         task_queue: task_queue.clone(),
                         deployment: state.deployment.clone(),
-                        build_id: state.build_id.clone(),
+                        build_id: state.scheduled_activity_build_id(*use_workflow_build_id),
                         // The input and header stay in this event, which a start
                         // reads (`activity-inputs-from-history`).
                         retired_input: RetiredField::default(),
@@ -5916,16 +5916,7 @@ fn enqueue_activity_dispatch(builder: &mut TransitionBuilder, activity: &Activit
 
 fn activity_dispatch(state: &WorkflowState, activity: &ActivityState) -> DispatchOp {
     DispatchOp::EnqueueActivityTask {
-        queue: QueueKey {
-            namespace_id: state.namespace_id,
-            task_queue: activity.task_queue.clone(),
-            task_kind: tokeira_types::TaskKind::Activity,
-            deployment: activity
-                .deployment
-                .clone()
-                .or_else(|| state.deployment.clone()),
-            build_id: activity.build_id.clone().or_else(|| state.build_id.clone()),
-        },
+        queue: state.activity_dispatch_queue(activity),
         activity_id: activity.activity_id.clone(),
         schedule_event_id: activity.schedule_event_id,
         attempt: activity.attempt,
@@ -6336,8 +6327,6 @@ fn apply_workflow_command(
             let schedule_to_start_timeout = normalized.schedule_to_start_timeout;
             let start_to_close_timeout = normalized.start_to_close_timeout;
             let heartbeat_timeout = normalized.heartbeat_timeout;
-            let effective_priority =
-                merge_priority(builder.state.priority.as_ref(), priority.as_ref());
             // The input after attribute validation, before the pending count
             // (workflow_task_completed_handler.go:472-481 @ v1.31.0).
             reject_if_over_limit(
@@ -6384,11 +6373,13 @@ fn apply_workflow_command(
                 activity_id: activity_id.clone(),
                 activity_type,
                 schedule_event_id,
-                task_queue: task_queue.clone(),
-                deployment: deployment
-                    .clone()
-                    .or_else(|| builder.state.deployment.clone()),
-                build_id: build_id.clone().or_else(|| builder.state.build_id.clone()),
+                task_queue,
+                deployment: deployment.or_else(|| builder.state.deployment.clone()),
+                build_id: build_id.or_else(|| {
+                    builder
+                        .state
+                        .scheduled_activity_build_id(use_workflow_build_id)
+                }),
                 // The scheduled event above is the input's and header's only
                 // store, as in v1.31.0 (`activity-inputs-from-history`).
                 retired_input: RetiredField::default(),
@@ -6420,36 +6411,7 @@ fn apply_workflow_command(
             // Paused runs suppress generation; unpause re-enqueues pending work
             // (workflow_task_completed_handler.go:504-509 @ v1.31.0).
             if builder.state.status != ExecutionStatus::Paused {
-                builder.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
-                    queue: QueueKey {
-                        namespace_id: builder.state.namespace_id,
-                        task_queue,
-                        task_kind: tokeira_types::TaskKind::Activity,
-                        deployment: activity.deployment.clone(),
-                        build_id: activity.build_id.clone(),
-                    },
-                    activity_id,
-                    schedule_event_id,
-                    attempt: 1,
-                    dispatch_revision: builder
-                        .state
-                        .versioning_info
-                        .as_ref()
-                        .map(|info| info.revision_number)
-                        .unwrap_or_default(),
-                    // A freshly scheduled activity is at stamp 0; a later pause or
-                    // options update bumps it and fences this initial dispatch.
-                    stamp: 0,
-                    // The hint carries the same schedule clock as authority.
-                    // An epoch sentinel would make timeout reconstruction treat a
-                    // freshly scheduled activity as already overdue.
-                    dispatch_at: builder.now,
-                    schedule_to_close_timeout,
-                    schedule_to_start_timeout,
-                    start_to_close_timeout,
-                    heartbeat_timeout,
-                    priority: effective_priority,
-                });
+                enqueue_activity_dispatch(builder, &activity);
             }
             Ok(false)
         }
@@ -10048,9 +10010,16 @@ impl TransitionBuilder {
             self.state.completed_update_count,
             advice_policy,
         );
-        // The reserved poll matched the start queue exactly. Snapshot its
-        // legacy build for the same check as an ordinary poll start
+        // A reserved poll is still a matching start. Apply the recorded
+        // stamp before capturing the attempt's build, just as replay does
         // (service/history/workflow/workflow_task_state_machine.go:224-243 @ v1.32.0).
+        if let Some(build) = poller
+            .worker_version
+            .as_ref()
+            .and_then(WorkerVersionStamp::assigned_build)
+        {
+            self.state.assign_build(&build);
+        }
         let target = self
             .state
             .assigned_build_id()

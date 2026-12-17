@@ -1093,7 +1093,13 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
         )
         || event.kind.child_versioning_override().is_some()
         || event.kind.inherit_build_id()
-        || event.kind.inherited_build_id().is_some()
+        // Replay ignores an empty ID, but TKH2 would lose its presence.
+        || matches!(
+            event.kind,
+            tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV2 {
+                inherited_build_id: Some(_), ..
+            }
+        )
         || event.kind.source_version_stamp().is_some()
         || match &event.kind {
             tokeira_kernel::HistoryEventKind::ActivityTaskStartedWithVersion { .. } => true,
@@ -2361,17 +2367,22 @@ mod tests {
         };
         *inherited_build_id = None;
         assert!(requires_v3(&batch[0]));
-        let HistoryEventKind::WorkflowExecutionStartedV2 {
-            inherited_build_id,
-            source_version_stamp,
-            ..
-        } = &mut batch[0].kind
-        else {
-            unreachable!()
-        };
-        *source_version_stamp = None;
-        *inherited_build_id = Some(BuildId("a".into()));
-        assert!(requires_v3(&batch[0]));
+        for id in ["a", ""] {
+            let HistoryEventKind::WorkflowExecutionStartedV2 {
+                inherited_build_id,
+                source_version_stamp,
+                ..
+            } = &mut batch[0].kind
+            else {
+                unreachable!()
+            };
+            *source_version_stamp = None;
+            *inherited_build_id = Some(BuildId(id.into()));
+            let start = &batch[..1];
+            assert!(requires_v3(&start[0]));
+            let bytes = encode_history_events(start).unwrap();
+            assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), start);
+        }
     }
 
     #[test]

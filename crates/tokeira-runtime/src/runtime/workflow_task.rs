@@ -717,6 +717,15 @@ pub(crate) async fn route_activity_task_queue(
     mut queue: QueueKey,
     fallback_revision: i64,
 ) -> Result<(QueueKey, i64)> {
+    // A legacy build directive bypasses deployment selection even on a
+    // queue with a current version. Independent activities still follow
+    // the queue's rules (service/matching/task_queue_partition_manager.go:2214-2229,2278-2305 @ v1.32.0).
+    if state.effective_behavior() == VersioningBehavior::Unspecified
+        && queue.deployment.is_none()
+        && queue.build_id.as_ref().is_some_and(|id| !id.0.is_empty())
+    {
+        return Ok((queue, 0));
+    }
     let Some(registry) = registry else {
         return Ok((queue, fallback_revision));
     };

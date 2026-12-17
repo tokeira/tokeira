@@ -1529,7 +1529,7 @@ opposite build flags, replay and reset SHALL preserve the workflow choice
 only for the activity that selected an assigned build. Both activities
 keep their delivery queues.
 
-**Validates: Requirements 19.3, 20.1, 20.5**
+**Validates: Requirements 19.3, 20.1, 20.5, 20.12**
 
 ### Property 17: Legacy build selection survives replay
 
@@ -1763,6 +1763,30 @@ can retry a refused reply on the same task token with versioning enabled
 `service/matching/task_queue_partition_manager.go:2214-2229,2278-2305,2325-2349`
 and `service/history/api/respondworkflowtaskcompleted/api.go:231-243,263-272 @ v1.32.0`).
 
+A versioned poll assigns the build even when a speculative task leaves
+no events. For example, a worker on b rejects the only update. The run
+keeps its assignment to b, and a reset can only recover assignments
+recorded in its history prefix. Temporal applies the start in memory
+and skips the write when the completion adds no event or normal task
+(`service/history/workflow/workflow_task_state_machine.go:224-243,590-622,742-779`,
+`service/history/api/recordworkflowtaskstarted/api.go:180-182` and
+`service/history/api/respondworkflowtaskcompleted/api.go:665-670 @ v1.32.0`).
+Tokeira commits the assignment with the pending task so the execution
+owner can recover the accepted poll under the same fence after a restart.
+
+Activity dispatch follows the schedule's choice on each attempt.
+For example, on a workflow assigned b, a compatible activity uses b at
+revision zero and an independent activity follows its queue's rules.
+Without a deployment target or assignment rules the independent activity
+goes to unversioned workers. Deployment behavior takes precedence.
+The kernel derives the same queue for initial delivery, retries and
+reconstruction from pending activities
+(`service/history/workflow/mutable_state_impl.go:4262-4272`,
+`service/history/worker_versioning_util.go:213-236`,
+`service/history/transfer_queue_active_task_executor.go:276`,
+`service/history/timer_queue_active_task_executor.go:603` and
+`service/matching/task_queue_partition_manager.go:2214-2229,2278-2305,2338-2349 @ v1.32.0`).
+
 For an activity following a legacy workflow build, Tokeira uses the
 accepted start receipt to identify the build. A retry retires that
 receipt so it cannot authorize a duplicate start. If a by-ID completion
@@ -1800,7 +1824,7 @@ build only when the activity has no workflow assignment
 | `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
 | `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2 before publication. |
 | Embedded snapshot | Version 9 covers TKH3 events in history or the audit, buffered stamped activity starts, successor recipes, routing revisions and Nexus attempt data. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch` even before a stamped activity start flushes. |
-| Execution starts, continue-as-new closes and child initiations | A source stamp, a nonempty inherited ID or either true inheritance flag selects TKH3. | TKHB and TKH2 supply no stamp, an empty ID and false flags. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
+| Execution starts, continue-as-new closes and child initiations | A source stamp, a present inherited ID or either true inheritance flag selects TKH3. | TKHB and TKH2 supply no stamp, an empty ID and false flags. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
 | Child seed and successor request | The existing worker stamp carries the selected source. A bare build uses the seed's empty deployment name or the request's build without a deployment. | Absent values give no legacy inheritance. | An older reader can decode a child seed but the initiation requires TKH3. It rejects a version 2 successor request. |
 | Activity schedules and task starts | A true build flag, a worker stamp or a nonzero redirect counter selects TKH3 for the batch. The Go SDK defaults make this common even without versioning. | TKHB and TKH2 supply false, no stamp and zero. | A release without TKH3 rejects the batch with `BlobFormatError`. |
 | Buffered activity start | A stamped start uses an appended discriminant in workflow state until it flushes. | Unstamped starts retain their bytes. | A previous release rejects the unknown discriminant with a postcard decode error. |
@@ -1812,10 +1836,13 @@ build only when the activity has no workflow assignment
 | `WorkerComputeControllerRecord` | `provider_check` written after the record; `format_version` `2` | version `1`: no result, so the check is due at once | reads the record and ignores the trailing result; drops it on rewrite |
 
 A batch needs TKH3 for a true build inheritance or activity build flag,
-a nonempty inherited build, a source stamp, a task start stamp, a nonzero
+a present inherited build, a source stamp, a task start stamp, a nonzero
 redirect counter, a nonzero lineage or task revision, an explicit child override, a
 command marker, command metadata or a Nexus cancellation with a recorded
 failure. All other batches keep TKH2 bytes and History Size.
+The writer preserves even an explicitly empty inherited ID. For example,
+a start with an empty ID round-trips through TKH3 without assigning a build
+(`service/history/workflow/mutable_state_impl.go:3176-3182 @ v1.32.0`).
 
 Each TKH3 V2 execution start includes two optional fields for the inherited
 build and source stamp. Each continue-as-new close and V2 child initiation

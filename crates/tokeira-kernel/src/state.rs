@@ -12,8 +12,8 @@ use thiserror::Error;
 use time::{Duration, OffsetDateTime};
 use tokeira_types::{
     BuildId, DeploymentId, EventPrincipal, ExecutionStatus, Headers, LogicalTaskSeq, Memo,
-    NamespaceId, Payload, Payloads, RetryPolicy, RunId, RunKey, SearchAttributes, StickyAffinity,
-    TaskQueueName, TransitionSeq, WorkerIdentity, WorkflowId, WorkflowType,
+    NamespaceId, Payload, Payloads, QueueKey, RetryPolicy, RunId, RunKey, SearchAttributes,
+    StickyAffinity, TaskQueueName, TransitionSeq, WorkerIdentity, WorkflowId, WorkflowType,
 };
 
 use crate::command::{WorkerVersionStamp, WorkflowTaskFailedCause, WorkflowTaskWorkerVersion};
@@ -751,6 +751,56 @@ impl WorkflowState {
         self.build_id
             .as_ref()
             .filter(|id| self.deployment.is_none() && !id.0.is_empty())
+    }
+
+    // A workflow assignment is a live reference, never an implicit override
+    // on every activity. Without one, the older compatible-version directive
+    // uses the opted-in stamp and exposes no assignment in Describe
+    // (service/history/workflow/mutable_state_impl.go:4262-4272 and
+    // service/history/worker_versioning_util.go:227-236 @ v1.32.0).
+    pub(crate) fn scheduled_activity_build_id(
+        &self,
+        use_workflow_build_id: bool,
+    ) -> Option<BuildId> {
+        if self.deployment.is_some() {
+            return self.build_id.clone();
+        }
+        if use_workflow_build_id && self.assigned_build_id().is_none() {
+            return self
+                .versioning_info
+                .as_ref()?
+                .most_recent_worker_version_stamp
+                .as_ref()?
+                .assigned_build();
+        }
+        None
+    }
+
+    /// Resolve the activity's queue before applying deployment routing.
+    /// Initial dispatch, durable discovery and retries must all consult the
+    /// current assignment because a redirect can postdate the schedule
+    /// (service/history/worker_versioning_util.go:213-236 @ v1.32.0).
+    pub fn activity_dispatch_queue(&self, activity: &ActivityState) -> QueueKey {
+        let deployment = activity
+            .deployment
+            .clone()
+            .or_else(|| self.deployment.clone());
+        let build_id = if deployment.is_some() {
+            activity.build_id.clone().or_else(|| self.build_id.clone())
+        } else if self.effective_behavior() != VersioningBehavior::Unspecified {
+            None
+        } else if activity.worker_versioning.assignment == Some(ActivityBuildAssignment::Workflow) {
+            self.assigned_build_id().cloned()
+        } else {
+            activity.build_id.clone()
+        };
+        QueueKey {
+            namespace_id: self.namespace_id,
+            task_queue: activity.task_queue.clone(),
+            task_kind: tokeira_types::TaskKind::Activity,
+            deployment,
+            build_id,
+        }
     }
 
     // Both live start and reset consume the event. A source stamp is an

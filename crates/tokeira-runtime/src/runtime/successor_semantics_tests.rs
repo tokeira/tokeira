@@ -2,6 +2,7 @@
 //! Explicit scanner calls and request times make failures reproducible without sleeps.
 
 use super::{
+    activity::tests::{register_activity_version, set_current_activity_version},
     repair_tests::{Point, Repo},
     *,
 };
@@ -1227,12 +1228,17 @@ async fn poll_legacy_activity(
     linked: bool,
     attempt: u32,
 ) -> ActivityTaskToken {
+    let current = !linked && runtime.deployment_registry().is_some();
     let queue = QueueKey {
         namespace_id: start.namespace_id,
         task_queue: TaskQueueName("activities".into()),
         task_kind: TaskKind::Activity,
-        deployment: None,
-        build_id: linked.then(|| BuildId("b".into())),
+        deployment: current.then(|| DeploymentId("deployment".into())),
+        build_id: if current {
+            Some(BuildId("current".into()))
+        } else {
+            linked.then(|| BuildId("b".into()))
+        },
     };
     let task = runtime
         .poll_activity_task(
@@ -1248,6 +1254,13 @@ async fn poll_legacy_activity(
         if linked { "linked" } else { "independent" }
     );
     assert_eq!(task.attempt, attempt);
+    if linked {
+        let LoadedRun::Existing(state) = runtime.repo.load_run(start.run_key).await.unwrap() else {
+            panic!("missing run")
+        };
+        assert_eq!(state.versioning_info.as_ref().unwrap().revision_number, 7);
+        assert_eq!(state.activity_start_receipts["linked"].dispatch_revision, 0);
+    }
     task.token
 }
 
@@ -1279,6 +1292,22 @@ async fn legacy_build_activity_polls_follow_the_schedule_through_retry_timeout_a
             runtime
         };
         let mut start = timer_deadline_tests::start(&runtime, false);
+        start.inherited_versioning_info = Some(WorkflowVersioningInfo {
+            revision_number: 7,
+            ..Default::default()
+        });
+        if let Some(registry) = runtime.deployment_registry() {
+            register_activity_version(
+                &registry,
+                start.namespace_id,
+                "deployment",
+                "current",
+                "activities",
+            )
+            .await;
+            set_current_activity_version(&registry, start.namespace_id, "deployment", "current")
+                .await;
+        }
         if inherited {
             start.continued_execution_run_id = Some(RunId::new());
             start.build_id = Some(BuildId("b".into()));

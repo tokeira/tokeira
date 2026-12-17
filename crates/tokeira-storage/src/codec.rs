@@ -82,8 +82,10 @@
 //! start materializes later. A missing section means three zeros.
 //! Section 14 ([`WORKER_OBSERVATIONS_SECTION`]) holds the inherited build
 //! and a sorted list of pending activity workers. Missing observations leave
-//! Describe fields empty and can omit a deferred start stamp. They never
-//! feed a routing decision.
+//! Describe fields empty and can omit a deferred start stamp. Activity routing
+//! uses the positional build field even when the section is discarded. Without
+//! a deployment, a present empty ID follows the run's current assignment or
+//! opted-in stamp, while an absent ID leaves selection to the activity queue.
 //! Section [`ACTIVITY_HEARTBEAT_SECTION`] holds each activity's last heartbeat time, and
 //! section [`SIGNAL_COUNT_SECTION`] the run's signal count (signal-update-limits,
 //! criterion 2.8). A reader without the count treats the run as having recorded no
@@ -222,7 +224,7 @@ pub const UNVERSIONED_TRANSITION_SECTION: u32 = 12;
 pub const TARGET_REVISIONS_SECTION: u32 = 13;
 
 /// Inherited build and pending workers for Describe and delayed start stamps.
-/// A reader unaware of the section can drop it without changing delivery.
+/// Compatible activities retain their routing choice in positional state.
 pub const WORKER_OBSERVATIONS_SECTION: u32 = 14;
 
 pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
@@ -760,8 +762,8 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
 /// Apply a state extension to the state decoded from the same blob or run.
 ///
 /// On error the caller must discard `state`. A defect confined to the
-/// worker observations is recoverable because they cannot change delivery
-/// or fencing. A deferred start may lose its fallback stamp.
+/// worker observations leaves activity routing and fencing intact. A
+/// deferred start may lose its fallback stamp.
 pub(crate) fn apply_state_extension(
     state: &mut WorkflowState,
     bytes: &[u8],
@@ -928,16 +930,16 @@ pub(crate) fn apply_state_extension(
                 }
             }
             WORKER_OBSERVATIONS_SECTION => {
-                // Only Describe consumes these observations. A bad schedule
-                // must neither misidentify a worker nor block the run. The
-                // enclosing frame has already isolated this section's bytes.
+                // The enclosing frame isolates these bytes. A stale schedule
+                // must neither misidentify a worker nor block the run.
                 if let Err(defect) = apply_worker_observations(state, &section.payload) {
                     crate::metrics::record_worker_observations_dropped();
                     tracing::warn!(
                         run_key = %state.run_key.0,
                         run_id = %state.run_id.0,
                         defect,
-                        "discarded worker observations for Describe"
+                        "discarded worker observations for Describe and deferred starts. \
+                         Compatible activities still use the workflow assignment or opted-in stamp from positional state"
                     );
                 }
             }
@@ -2242,6 +2244,78 @@ mod tests {
     }
 
     #[test]
+    fn discarded_worker_observations_preserve_activity_dispatch() {
+        let mut run = layout_state();
+        run.activities.clear();
+        run.build_id = Some(BuildId("b".into()));
+        let schedules = [("linked", true), ("independent", false)]
+            .into_iter()
+            .map(
+                |(id, linked)| tokeira_kernel::WorkflowCommand::ScheduleActivity {
+                    activity_id: id.into(),
+                    activity_type: "work".into(),
+                    task_queue: run.task_queue.clone(),
+                    input: Payloads::default(),
+                    header: None,
+                    request_eager_execution: false,
+                    use_workflow_build_id: linked,
+                    retry_policy: None,
+                    deployment: None,
+                    build_id: None,
+                    schedule_to_close_timeout: None,
+                    schedule_to_start_timeout: None,
+                    start_to_close_timeout: Some(Duration::minutes(1)),
+                    heartbeat_timeout: None,
+                    priority: None,
+                },
+            )
+            .collect();
+        let request = completion(&run, None, VersioningBehavior::Unspecified, schedules);
+        let state = BasicKernel
+            .apply(
+                LoadedRun::Existing(run),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap()
+            .next_state;
+        let home = tokeira_types::ShardId(0);
+        let rows = crate::derive_activity_dispatch(&state, home).unwrap();
+        let mut sections = decode_extension(
+            WORKFLOW_STATE_EXTENSION_MAGIC,
+            &encode_state_extension(&state).unwrap(),
+        )
+        .unwrap();
+        sections
+            .iter_mut()
+            .find(|section| section.tag == WORKER_OBSERVATIONS_SECTION)
+            .unwrap()
+            .payload = vec![0xff];
+        let extension = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections).unwrap();
+        let bytes = with_extension(&state, &extension);
+        let restored = decode_workflow_state(state.run_key, &bytes).unwrap();
+        assert_eq!(
+            restored.activities["linked"].worker_versioning.assignment,
+            None
+        );
+        assert_eq!(
+            restored
+                .activity_dispatch_queue(&restored.activities["linked"])
+                .build_id,
+            Some(BuildId("b".into()))
+        );
+        assert_eq!(
+            restored
+                .activity_dispatch_queue(&restored.activities["independent"])
+                .build_id,
+            None
+        );
+        assert_eq!(
+            crate::derive_activity_dispatch(&restored, home).unwrap(),
+            rows
+        );
+    }
+
+    #[test]
     fn unreadable_worker_observations_require_an_intact_frame_to_skip() {
         let mut run = layout_state();
         run.signal_count = 7;
@@ -2327,6 +2401,27 @@ mod tests {
         assert!(
             matches!(&batch[2].kind, HistoryEventKind::NexusOperationCanceledWithFailure { failure, .. } if failure.data == [1, 2, 3])
         );
+        assert_eq!(encode_history_events(&batch).unwrap(), bytes);
+        assert_eq!(
+            history_batch_encoded_len(&batch).unwrap(),
+            bytes.len() as i64
+        );
+    }
+
+    #[test]
+    fn frozen_explicitly_empty_inherited_build_alone_selects_tkh3() {
+        let bytes = unhex(concat!(
+            "b390ada20501",
+            "02e41e010000000000000037010000",
+            "017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000000000000",
+        ));
+        let batch = decode_history_events(run_key(), &bytes).unwrap();
+        assert!(
+            matches!(&batch[0].kind, HistoryEventKind::WorkflowExecutionStartedV2 {
+            inherited_build_id: Some(BuildId(id)), source_version_stamp: None, ..
+        } if id.is_empty())
+        );
+        assert!(requires_v3(&batch[0]));
         assert_eq!(encode_history_events(&batch).unwrap(), bytes);
         assert_eq!(
             history_batch_encoded_len(&batch).unwrap(),

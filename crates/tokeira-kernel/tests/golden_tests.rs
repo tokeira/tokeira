@@ -12654,7 +12654,7 @@ proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(100))]
 
     // Feature: v132-worker-deployments, Property 16
-    // Replay and a reset preserve each activity's own choice without changing its queue.
+    // Live, replayed and reset activities follow later stamps and assignments only when requested.
     #[test]
     fn worker_history_reset_preserves_each_schedule(
         assigned in proptest::bool::ANY, flag in proptest::bool::ANY, build in "[a-z]{1,16}"
@@ -12691,6 +12691,18 @@ proptest::proptest! {
                 let queue = state.activity_dispatch_queue(&state.activities[id]);
                 proptest::prop_assert_eq!(queue.build_id.as_ref().map(|id| id.0.as_str()), (choice && assigned).then_some(build.as_str()));
                 proptest::prop_assert_eq!(&queue.task_queue, &activity.task_queue);
+            }
+        }
+        for mut state in [completion.next_state, fork.next_state] {
+            for (assignment, opted_in) in [(None, true), (Some("new"), true), (None, false)] {
+                state.build_id = assignment.map(|id| tokeira_types::BuildId(id.into()));
+                state.versioning_info.get_or_insert_default().most_recent_worker_version_stamp =
+                    Some(WorkerVersionStamp { build_id: "stamp".into(), use_versioning: opted_in });
+                for (id, choice) in [("one", flag), ("two", !flag)] {
+                    let queue = state.activity_dispatch_queue(&state.activities[id]);
+                    let expected = assignment.or(opted_in.then_some("stamp")).filter(|_| choice);
+                    proptest::prop_assert_eq!(queue.build_id.as_ref().map(|id| id.0.as_str()), expected);
+                }
             }
         }
     }

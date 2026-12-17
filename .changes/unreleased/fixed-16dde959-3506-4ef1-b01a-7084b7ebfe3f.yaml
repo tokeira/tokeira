@@ -1,0 +1,5 @@
+kind: fixed
+body: Compatible activities follow the workflow’s current build assignment or opted-in worker stamp on every attempt, even when stored worker observations are unreadable.
+time: 2026-12-17T12:08:02+00:00
+custom:
+    Slice: 16dde959-3506-4ef1-b01a-7084b7ebfe3f

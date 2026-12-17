@@ -1525,9 +1525,10 @@ record UNSPECIFIED for explicit non-versioned options with a legacy pair.
 ### Property 16: Activity assignments survive a reset
 
 *For any* workflow build assignment and two activities scheduled with
-opposite build flags, replay and reset SHALL preserve the workflow choice
-only for the activity that selected an assigned build. Both activities
-keep their delivery queues.
+opposite build flags, replay and reset SHALL preserve which activity
+follows the workflow's current assignment or opted-in stamp. Only an
+activity that selected an assigned build at schedule time reports the
+workflow assignment in Describe.
 
 **Validates: Requirements 19.3, 20.1, 20.5, 20.12**
 
@@ -1774,9 +1775,12 @@ and skips the write when the completion adds no event or normal task
 Tokeira commits the assignment with the pending task so the execution
 owner can recover the accepted poll under the same fence after a restart.
 
-Activity dispatch follows the schedule's choice on each attempt.
-For example, on a workflow assigned b, a compatible activity uses b at
-revision zero and an independent activity follows its queue's rules.
+Activity dispatch follows the schedule's choice on each attempt. A
+compatible activity uses the current workflow assignment or, without an
+assignment, the latest worker stamp if it opts in and names a build.
+For example, on a workflow with only an opted-in stamp for b, a compatible
+activity uses b at revision zero even when its queue has a current
+deployment version. An independent activity uses that current version.
 Without a deployment target or assignment rules the independent activity
 goes to unversioned workers. Deployment behavior takes precedence.
 The kernel derives the same queue for initial delivery, retries and
@@ -1785,7 +1789,15 @@ reconstruction from pending activities
 `service/history/worker_versioning_util.go:213-236`,
 `service/history/transfer_queue_active_task_executor.go:276`,
 `service/history/timer_queue_active_task_executor.go:603` and
-`service/matching/task_queue_partition_manager.go:2214-2229,2278-2305,2338-2349 @ v1.32.0`).
+`service/matching/task_queue_partition_manager.go:2139,2214-2241,2278-2305,2338-2349 @ v1.32.0`).
+
+The positional activity build field preserves the choice even if storage
+discards section 14. Without a deployment, an absent build means the
+activity is independent. A present empty ID means follow the workflow.
+An empty ID cannot select a legacy worker, so this leaves nonempty build
+overrides intact. For example, an activity scheduled before the workflow
+has any build can retry on a later assignment without adding a field to
+the snapshot or reconstructing the choice from Describe.
 
 For an activity following a legacy workflow build, Tokeira uses the
 accepted start receipt to identify the build. A retry retires that
@@ -1870,7 +1882,7 @@ does not apply to it.
 Storage checks all of section 14 before applying any observation. Describe
 uses these fields, and a transient activity can use its last versioned
 build to reconstruct a missing terminal stamp. Losing these observations
-cannot change routing or fencing.
+does not change activity routing or fencing.
 A defect confined to this section leaves the run available. For example, if
 one activity ID refers to a different schedule, storage discards the entire
 section, including the inherited build. It logs the run key, run ID and

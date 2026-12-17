@@ -3211,7 +3211,7 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::{BTreeMap, HashSet},
         sync::Arc,
@@ -3442,7 +3442,7 @@ mod tests {
         }
     }
 
-    async fn register_activity_version(
+    pub(in crate::runtime) async fn register_activity_version(
         registry: &DeploymentRegistry,
         namespace_id: NamespaceId,
         deployment_name: &str,
@@ -3462,7 +3462,7 @@ mod tests {
             .expect("register activity worker deployment version");
     }
 
-    async fn set_current_activity_version(
+    pub(in crate::runtime) async fn set_current_activity_version(
         registry: &DeploymentRegistry,
         namespace_id: NamespaceId,
         deployment_name: &str,

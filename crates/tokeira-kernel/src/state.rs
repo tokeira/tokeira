@@ -753,9 +753,9 @@ impl WorkflowState {
             .filter(|id| self.deployment.is_none() && !id.0.is_empty())
     }
 
-    // A workflow assignment is a live reference, never an implicit override
-    // on every activity. Without one, the older compatible-version directive
-    // uses the opted-in stamp and exposes no assignment in Describe
+    // An empty ID cannot select a legacy worker. Its presence in the
+    // positional activity therefore records the compatible flag even before
+    // the first assignment, independently of optional Describe observations
     // (service/history/workflow/mutable_state_impl.go:4262-4272 and
     // service/history/worker_versioning_util.go:227-236 @ v1.32.0).
     pub(crate) fn scheduled_activity_build_id(
@@ -765,20 +765,13 @@ impl WorkflowState {
         if self.deployment.is_some() {
             return self.build_id.clone();
         }
-        if use_workflow_build_id && self.assigned_build_id().is_none() {
-            return self
-                .versioning_info
-                .as_ref()?
-                .most_recent_worker_version_stamp
-                .as_ref()?
-                .assigned_build();
-        }
-        None
+        use_workflow_build_id.then(|| BuildId(String::new()))
     }
 
     /// Resolve the activity's queue before applying deployment routing.
-    /// Initial dispatch, durable discovery and retries must all consult the
-    /// current assignment because a redirect can postdate the schedule
+    /// On initial dispatch, discovery and retry, a compatible activity follows
+    /// the current assignment or, if absent, the latest opted-in stamp. Either
+    /// can change after scheduling. Independent activities use their own queue
     /// (service/history/worker_versioning_util.go:213-236 @ v1.32.0).
     pub fn activity_dispatch_queue(&self, activity: &ActivityState) -> QueueKey {
         let deployment = activity
@@ -789,8 +782,14 @@ impl WorkflowState {
             activity.build_id.clone().or_else(|| self.build_id.clone())
         } else if self.effective_behavior() != VersioningBehavior::Unspecified {
             None
-        } else if activity.worker_versioning.assignment == Some(ActivityBuildAssignment::Workflow) {
-            self.assigned_build_id().cloned()
+        } else if activity.build_id.as_ref().is_some_and(|id| id.0.is_empty()) {
+            self.assigned_build_id().cloned().or_else(|| {
+                self.versioning_info
+                    .as_ref()?
+                    .most_recent_worker_version_stamp
+                    .as_ref()?
+                    .assigned_build()
+            })
         } else {
             activity.build_id.clone()
         };
@@ -1236,7 +1235,9 @@ pub struct ActivityState {
     pub task_queue: TaskQueueName,
     /// Optional deployment override for this activity.
     pub deployment: Option<DeploymentId>,
-    /// Optional build identifier override for this activity.
+    /// Build override. Without a deployment, an explicitly empty ID means
+    /// follow the workflow at dispatch and absence means independent routing.
+    /// Only [`WorkflowState::activity_dispatch_queue`] resolves the empty ID.
     pub build_id: Option<BuildId>,
     /// The position of the input, which lives only in the ActivityTaskScheduled
     /// event. v1.31.0's activity info likewise holds no input or header, and keeps

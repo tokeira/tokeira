@@ -10,6 +10,7 @@ use tokeira_kernel::deadline_after;
 
 use prost_types::{Duration as ProtoDuration, Timestamp};
 use time::{Duration, OffsetDateTime};
+use tokeira_projection::VisibilityApi;
 use tokeira_proto::{
     conversions::common::{
         headers_from_domain, headers_to_domain, is_temporal_nil_payload, memo_from_domain,
@@ -37,12 +38,14 @@ use crate::{
     grpc::{
         payload_limits::{
             BLOB_SIZE_EXCEEDS_LIMIT, MEMO_SIZE_EXCEEDS_LIMIT, blob_exceeds_limit,
-            memo_exceeds_limit, memo_size_limit_error,
+            go_map_entry_size, go_payload_map_size, go_payload_size, length_delimited_size,
+            memo_exceeds_limit, memo_size_limit_error, string_field_size,
         },
         translate::{
             MAX_ID_LENGTH_LIMIT, exceeds_maximum_allowed_length, validate_user_task_queue,
         },
     },
+    search_attribute_admission,
     text_admission::check_text,
 };
 
@@ -94,9 +97,9 @@ pub(crate) fn list_future_action_times(
 /// A search for a calendar that fires rarely, or one with exclusions, can
 /// walk toward 2100 and take long enough to stall the async worker it runs
 /// on, and with it every call that worker serves. The permit bounds how
-/// many such searches run at once, so they never take every thread the
-/// blocking pool shares with other work; a call waits for a turn only while
-/// that many are running.
+/// many such searches run at once. A deadline cancels a queued wait, but
+/// a search that has started keeps its permit until it finishes, even if
+/// the caller goes away.
 pub(crate) async fn search_off_worker<T: Send + 'static>(
     store: &domain::ScheduleStore,
     search: impl FnOnce() -> T + Send + 'static,
@@ -402,8 +405,8 @@ fn cron_comment(cron: &str) -> Option<&str> {
 /// task queue, the three timeouts, no cron schedule, and no ID reuse policy
 /// but `ALLOW_DUPLICATE` (`validateStartWorkflowArgsForSchedule`,
 /// `service/frontend/workflow_handler.go:3928-3984 @ v1.32.0`). Create and
-/// update make these checks. An absent action passes them. The handler
-/// checks the action's search attributes last against the namespace.
+/// update make these checks before admitting the action's search attributes.
+/// An absent action passes them.
 fn validate_start_workflow_args_for_schedule(
     start: Option<&workflow::NewWorkflowExecutionInfo>,
 ) -> Result<(), Status> {
@@ -493,35 +496,17 @@ pub(crate) fn start_workflow_action_mut(
 /// Borrow the authored map for namespace admission. The scheduler input
 /// still needs its wire size, including clears and any client metadata
 /// (service/frontend/workflow_handler.go:3666-3680,3971-3978,4732-4747 @ v1.32.0).
-pub(crate) fn action_attributes(
+fn action_attributes(
     schedule: Option<&proto_schedule::Schedule>,
 ) -> Option<&common::SearchAttributes> {
     start_workflow_action(schedule)?.search_attributes.as_ref()
-}
-
-/// After sizing, leave only the clears for generic conversion. The handler
-/// supplies the namespace-typed values separately, but Describe also returns
-/// authored clears that have no stored value (service/frontend/workflow_handler.go:4564-4586 @ v1.32.0).
-pub(crate) fn retain_action_clears(schedule: Option<&mut proto_schedule::Schedule>) {
-    if let Some(start) = start_workflow_action_mut(schedule)
-        && let Some(attributes) = &mut start.search_attributes
-    {
-        attributes
-            .indexed_fields
-            .retain(|_, value| is_temporal_nil_payload(value));
-        if attributes.indexed_fields.is_empty() {
-            start.search_attributes = None;
-        }
-    }
 }
 
 /// Workflow-backed creation overwrites any supplied division before mapping.
 /// Its JSON payload counts toward both the key and byte limits, even when
 /// the client supplied no attributes (service/frontend/workflow_handler.go:3641-3655,
 /// service/worker/scheduler/fx.go:27 and common/payload/payload.go:20-23,66-81 @ v1.32.0).
-pub(crate) fn create_attributes(
-    attributes: Option<common::SearchAttributes>,
-) -> super::SearchAttributeAdmission {
+fn create_attributes(attributes: Option<common::SearchAttributes>) -> common::SearchAttributes {
     let mut sent = attributes.unwrap_or_default();
     sent.indexed_fields.insert(
         "TemporalNamespaceDivision".into(),
@@ -531,16 +516,13 @@ pub(crate) fn create_attributes(
             ..Default::default()
         },
     );
-    super::SearchAttributeAdmission {
-        sent,
-        later_refusal: None,
-    }
+    sent
 }
 
 /// The scheduler workflow's private fields do not appear in Describe or List.
 /// Keep only the public view in the schedule store, which has no backing
 /// workflow (service/frontend/workflow_handler.go:4556-4568,6962-6980 @ v1.32.0).
-pub(crate) fn public_attributes(mut attributes: SearchAttributes) -> SearchAttributes {
+fn public_attributes(mut attributes: SearchAttributes) -> SearchAttributes {
     for key in [
         "TemporalNamespaceDivision",
         "TemporalSchedulePaused",
@@ -551,6 +533,30 @@ pub(crate) fn public_attributes(mut attributes: SearchAttributes) -> SearchAttri
         attributes.0.remove(key);
     }
     attributes
+}
+
+/// A schedule and the workflow it starts have independent attribute maps.
+/// Keep their admitted values so translation uses the same namespace types
+/// that determined admission, even if a registration changes meanwhile.
+#[derive(Debug)]
+pub(crate) struct ScheduleAttributes {
+    schedule: SearchAttributes,
+    start: SearchAttributes,
+}
+
+async fn admit_attributes(
+    visibility: &dyn VisibilityApi,
+    namespace_id: NamespaceId,
+    namespace: &str,
+    attributes: Option<&common::SearchAttributes>,
+) -> Result<SearchAttributes, Status> {
+    let Some(attributes) = attributes else {
+        return Ok(SearchAttributes::default());
+    };
+    let lookup =
+        search_attribute_admission::admit(visibility, namespace_id, namespace, Some(attributes))
+            .await?;
+    search_attribute_admission::to_stored(attributes, &lookup).map_err(Status::invalid_argument)
 }
 
 /// CreateSchedule's checks before attribute admission, in v1.32.0's order:
@@ -578,12 +584,52 @@ pub fn validate_create_schedule_request(
     validate_start_workflow_args_for_schedule(start_workflow_action(schedule))
 }
 
+/// Admit both maps once, after compiling the spec. Only the action's
+/// original wire map contributes to the scheduler input size
+/// (service/frontend/workflow_handler.go:3641-3655,3666-3680,3854-3861 @ v1.32.0).
+pub(crate) async fn admit_create_schedule_request(
+    visibility: &dyn VisibilityApi,
+    namespace_id: NamespaceId,
+    request: &mut workflowservice::CreateScheduleRequest,
+) -> Result<ScheduleAttributes, Status> {
+    validate_create_schedule_request(request)?;
+    let start = admit_attributes(
+        visibility,
+        namespace_id,
+        &request.namespace,
+        action_attributes(request.schedule.as_ref()),
+    )
+    .await?;
+    let fields = create_attributes(request.search_attributes.take());
+    let schedule =
+        admit_attributes(visibility, namespace_id, &request.namespace, Some(&fields)).await?;
+    // Building the initial memo with negative capacity panics before
+    // history checks the input. Refuse the invalid count at that point
+    // to identify the field that needs correcting
+    // (service/frontend/workflow_handler.go:3681-3698, 3817, 6997-6999,
+    // service/worker/scheduler/workflow.go:1127-1134,
+    // 1219, 1732-1744 and common/log/panic.go:15-27 @ v1.32.0).
+    if request
+        .schedule
+        .as_ref()
+        .and_then(|s| s.state.as_ref())
+        .is_some_and(|state| state.limited_actions && state.remaining_actions < 0)
+    {
+        return Err(Status::invalid_argument(
+            "Remaining actions cannot be negative when actions are limited.",
+        ));
+    }
+    validate_create_payload(request)?;
+    Ok(ScheduleAttributes {
+        schedule: public_attributes(schedule),
+        start,
+    })
+}
+
 /// History checks the scheduler input after both attribute maps have passed
 /// admission (service/frontend/workflow_handler.go:3649-3680,3854-3871 and
 /// service/history/api/create_workflow_util.go:233-245,310-318 @ v1.32.0).
-pub(crate) fn validate_create_payload(
-    request: &workflowservice::CreateScheduleRequest,
-) -> Result<(), Status> {
+fn validate_create_payload(request: &workflowservice::CreateScheduleRequest) -> Result<(), Status> {
     if blob_exceeds_limit(start_schedule_args_size(request)?, "CreateSchedule") {
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
@@ -638,27 +684,57 @@ pub(crate) async fn validate_create_schedule_memo(
 
 /// Attribute validation follows the action's other checks and precedes
 /// even the spec durations on update (service/frontend/workflow_handler.go:4643-4662 @ v1.32.0).
-pub(crate) fn validate_update_action(
-    request: &workflowservice::UpdateScheduleRequest,
-) -> Result<(), Status> {
+fn validate_update_action(request: &workflowservice::UpdateScheduleRequest) -> Result<(), Status> {
     validate_schedule_request_id_length(&request.request_id)?;
     validate_start_workflow_args_for_schedule(start_workflow_action(request.schedule.as_ref()))
 }
 
 /// Update compiles the spec after action admission and before the payload
 /// size and memo checks (service/frontend/workflow_handler.go:4649-4694 @ v1.32.0).
-pub(crate) fn validate_update_after_action(
+fn validate_update_after_action(
     request: &workflowservice::UpdateScheduleRequest,
 ) -> Result<(), Status> {
     let schedule = request.schedule.as_ref();
     validate_schedule_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))
 }
 
+/// Update admits the action before compiling the spec and the schedule
+/// afterwards. Keep both wire maps intact for the signal size check
+/// (service/frontend/workflow_handler.go:4643-4681,4732-4758 @ v1.32.0).
+pub(crate) async fn admit_update_schedule_request(
+    visibility: &dyn VisibilityApi,
+    namespace_id: NamespaceId,
+    request: &workflowservice::UpdateScheduleRequest,
+) -> Result<ScheduleAttributes, Status> {
+    validate_update_action(request)?;
+    let start = admit_attributes(
+        visibility,
+        namespace_id,
+        &request.namespace,
+        action_attributes(request.schedule.as_ref()),
+    )
+    .await?;
+    validate_update_after_action(request)?;
+    let schedule = admit_attributes(
+        visibility,
+        namespace_id,
+        &request.namespace,
+        request.search_attributes.as_ref(),
+    )
+    .await?;
+    // An update builds no initial memo. A negative limited count
+    // prevents scheduled starts until a later update corrects it
+    // (service/worker/scheduler/workflow.go:751-773,1003-1012 @ v1.32.0).
+    validate_update_payload(request)?;
+    Ok(ScheduleAttributes {
+        schedule: public_attributes(schedule),
+        start,
+    })
+}
+
 /// An invalid schedule attribute takes precedence even over a missing
 /// action at the size check (service/frontend/workflow_handler.go:4664-4696 @ v1.32.0).
-pub(crate) fn validate_update_payload(
-    request: &workflowservice::UpdateScheduleRequest,
-) -> Result<(), Status> {
+fn validate_update_payload(request: &workflowservice::UpdateScheduleRequest) -> Result<(), Status> {
     let Some(start) = start_workflow_action(request.schedule.as_ref()) else {
         return Err(Status::invalid_argument(
             "Only StartWorkflow action is supported for schedules",
@@ -950,59 +1026,11 @@ fn go_form_ranges(
     ranges
 }
 
-/// The encoded length of a length-delimited field of `len` bytes.
-fn length_delimited_size(tag: u32, len: usize) -> usize {
-    prost::encoding::key_len(tag) + prost::encoding::encoded_len_varint(len as u64) + len
-}
-
-/// The encoded length of a string or bytes field of `len` bytes, which
-/// proto3 leaves out when it is empty.
-fn string_field_size(tag: u32, len: usize) -> usize {
-    if len == 0 {
-        0
-    } else {
-        length_delimited_size(tag, len)
-    }
-}
-
-/// The length Go's encoding gives one entry of a map field numbered `tag`:
-/// unlike prost, which leaves out an empty key or value, Go writes both
-/// (`sizeMap`, `google.golang.org/protobuf/internal/impl/codec_map.go:92-112`
-/// at the version v1.32.0 builds with, v1.36.8), so an entry with an empty
-/// `Payload` or empty bytes as its value counts 2 bytes more.
-fn go_map_entry_size(tag: u32, key_len: usize, value_len: usize) -> usize {
-    length_delimited_size(
-        tag,
-        length_delimited_size(1, key_len) + length_delimited_size(2, value_len),
-    )
-}
-
-/// A `Payload`'s length as Go encodes it ([`go_map_entry_size`]).
-fn go_payload_size(payload: &common::Payload) -> usize {
-    payload
-        .metadata
-        .iter()
-        .map(|(key, value)| go_map_entry_size(1, key.len(), value.len()))
-        .sum::<usize>()
-        + string_field_size(2, payload.data.len())
-        + prost::encoding::message::encoded_len_repeated(3, &payload.external_payloads)
-}
-
 fn go_payloads_size(payloads: &common::Payloads) -> usize {
     payloads
         .payloads
         .iter()
         .map(|payload| length_delimited_size(1, go_payload_size(payload)))
-        .sum()
-}
-
-/// The length of a `map<string, Payload>` held as field 1, as `Memo`,
-/// `SearchAttributes` and `Header` hold theirs, as Go encodes it.
-fn go_payload_map_size<'a>(
-    map: impl IntoIterator<Item = (&'a String, &'a common::Payload)>,
-) -> usize {
-    map.into_iter()
-        .map(|(key, value)| go_map_entry_size(1, key.len(), go_payload_size(value)))
         .sum()
 }
 
@@ -1129,9 +1157,10 @@ impl InitialMemoSize {
         self.others + go_map_entry_size(1, SCHEDULE_INFO_MEMO_FIELD.len(), payload)
     }
 
-    /// The memo's largest size with `count` future action times: each time
-    /// before 3058 has a seconds field of at most 5 bytes, and nanoseconds of
-    /// at most 5.
+    /// Nominal times end in 2100 and jitter adds less than 2^32 ms
+    /// (service/worker/scheduler/spec.go:301-303, 328, 403-406 @ v1.32.0).
+    /// Even the last time in 2101 fits in five varint bytes of seconds.
+    /// Nonzero nanoseconds are whole milliseconds and take three to five.
     pub(crate) fn at_most(&self, count: usize) -> usize {
         self.with_times(&vec![
             Timestamp {
@@ -1199,6 +1228,22 @@ pub fn validate_patch_schedule_request(
     Ok(())
 }
 
+fn translated_attributes(
+    admitted: Option<SearchAttributes>,
+    attributes: Option<&common::SearchAttributes>,
+) -> Result<SearchAttributes, Status> {
+    if let Some(admitted) = admitted {
+        return Ok(admitted);
+    }
+    attributes
+        .map(search_attributes_to_domain)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|err| Status::invalid_argument(err.to_string()))
+}
+
+/// Translate a request without a namespace registry. The gRPC handler
+/// supplies the values decoded during admission instead.
 pub fn create_schedule_request_to_edge(
     request: workflowservice::CreateScheduleRequest,
     namespace_id: NamespaceId,
@@ -1212,10 +1257,29 @@ pub fn create_schedule_request_to_edge(
     ),
     Status,
 > {
+    create_schedule_with_attributes(request, namespace_id, now, None)
+}
+
+/// Translate only after all size checks, using the values admitted for
+/// this request so client type hints cannot override the registered types.
+pub(crate) fn create_schedule_with_attributes(
+    request: workflowservice::CreateScheduleRequest,
+    namespace_id: NamespaceId,
+    now: OffsetDateTime,
+    attributes: Option<ScheduleAttributes>,
+) -> Result<
+    (
+        NamespaceId,
+        domain::ScheduleId,
+        domain::ScheduleEntry,
+        Option<domain::SchedulePatch>,
+    ),
+    Status,
+> {
     // The handler has admitted the action against the namespace. Its
     // errors precede the schedule's own aliases, which in turn precede
     // Tokeira's storage checks (service/frontend/workflow_handler.go:3854-3871,3649-3655 @ v1.32.0).
-    crate::search_attribute_admission::check_text_fields(
+    search_attribute_admission::check_text_fields(
         &request.namespace,
         request.search_attributes.as_ref(),
     )
@@ -1233,7 +1297,8 @@ pub fn create_schedule_request_to_edge(
         .schedule
         .ok_or_else(|| Status::invalid_argument("schedule is required"))?;
     let schedule_id = domain::ScheduleId(request.schedule_id);
-    let (spec, action, policies, state) = schedule_to_domain(schedule)?;
+    let (start, attributes) = attributes.map(|a| (a.start, a.schedule)).unzip();
+    let (spec, action, policies, state) = schedule_to_domain(schedule, start)?;
     let entry = domain::ScheduleEntry {
         schedule_id: schedule_id.clone(),
         namespace_id,
@@ -1248,11 +1313,7 @@ pub fn create_schedule_request_to_edge(
             .as_ref()
             .map(memo_to_domain)
             .unwrap_or_default(),
-        search_attributes: match request.search_attributes.as_ref() {
-            Some(attrs) => search_attributes_to_domain(attrs)
-                .map_err(|err| Status::invalid_argument(err.to_string()))?,
-            None => SearchAttributes::default(),
-        },
+        search_attributes: translated_attributes(attributes, request.search_attributes.as_ref())?,
         last_completion_result: None,
         continued_failure: None,
         conflict_token: Vec::new(),
@@ -1268,10 +1329,31 @@ pub fn create_schedule_request_to_edge(
     ))
 }
 
+/// Translate a request without a namespace registry. The gRPC handler
+/// supplies the values decoded during admission instead.
 pub fn update_schedule_request_to_edge(
     request: workflowservice::UpdateScheduleRequest,
     namespace_id: NamespaceId,
     now: OffsetDateTime,
+) -> Result<
+    (
+        NamespaceId,
+        domain::ScheduleId,
+        Vec<u8>,
+        domain::ScheduleEntry,
+    ),
+    Status,
+> {
+    update_schedule_with_attributes(request, namespace_id, now, None)
+}
+
+/// Translate only after all size checks, using the values admitted for
+/// this request so client type hints cannot override the registered types.
+pub(crate) fn update_schedule_with_attributes(
+    request: workflowservice::UpdateScheduleRequest,
+    namespace_id: NamespaceId,
+    now: OffsetDateTime,
+    attributes: Option<ScheduleAttributes>,
 ) -> Result<
     (
         NamespaceId,
@@ -1289,7 +1371,8 @@ pub fn update_schedule_request_to_edge(
         .schedule
         .ok_or_else(|| Status::invalid_argument("schedule is required"))?;
     let schedule_id = domain::ScheduleId(request.schedule_id);
-    let (spec, action, policies, state) = schedule_to_domain(schedule)?;
+    let (start, attributes) = attributes.map(|a| (a.start, a.schedule)).unzip();
+    let (spec, action, policies, state) = schedule_to_domain(schedule, start)?;
     let entry = domain::ScheduleEntry {
         schedule_id: schedule_id.clone(),
         namespace_id,
@@ -1300,11 +1383,7 @@ pub fn update_schedule_request_to_edge(
         state,
         info: domain::ScheduleInfo::new(now),
         memo: Memo::default(),
-        search_attributes: match request.search_attributes.as_ref() {
-            Some(attrs) => search_attributes_to_domain(attrs)
-                .map_err(|err| Status::invalid_argument(err.to_string()))?,
-            None => SearchAttributes::default(),
-        },
+        search_attributes: translated_attributes(attributes, request.search_attributes.as_ref())?,
         last_completion_result: None,
         continued_failure: None,
         conflict_token: request.conflict_token.clone(),
@@ -1450,6 +1529,7 @@ pub fn schedule_patch_to_domain(
 
 fn schedule_to_domain(
     schedule: proto_schedule::Schedule,
+    start_attributes: Option<SearchAttributes>,
 ) -> Result<
     (
         domain::ScheduleSpec,
@@ -1466,7 +1546,7 @@ fn schedule_to_domain(
     let action = schedule
         .action
         .ok_or_else(|| Status::invalid_argument("schedule.action is required"))
-        .and_then(schedule_action_to_domain)?;
+        .and_then(|action| schedule_action_with_attributes(action, start_attributes))?;
     let policies = schedule
         .policies
         .map(schedule_policies_to_domain)
@@ -1568,8 +1648,16 @@ fn schedule_spec_to_proto_inner(
     spec
 }
 
+/// Translate an action outside request admission, without a namespace registry.
 pub fn schedule_action_to_domain(
     action: proto_schedule::ScheduleAction,
+) -> Result<domain::ScheduleAction, Status> {
+    schedule_action_with_attributes(action, None)
+}
+
+fn schedule_action_with_attributes(
+    action: proto_schedule::ScheduleAction,
+    attributes: Option<SearchAttributes>,
 ) -> Result<domain::ScheduleAction, Status> {
     let Some(schedule_action::Action::StartWorkflow(start)) = action.action else {
         return Err(Status::invalid_argument(
@@ -1626,6 +1714,9 @@ pub fn schedule_action_to_domain(
             ),
             retry_policy: start.retry_policy.as_ref().map(retry_policy_to_domain),
             memo: start.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
+            // Describe returns the original clears alongside the typed values.
+            // They have no entry in the admitted map
+            // (service/frontend/workflow_handler.go:4564-4586 @ v1.32.0).
             search_attribute_clears: start
                 .search_attributes
                 .iter()
@@ -1633,11 +1724,7 @@ pub fn schedule_action_to_domain(
                 .filter(|(_, value)| is_temporal_nil_payload(value))
                 .map(|(name, value)| (name.clone(), payload_to_domain(value)))
                 .collect(),
-            search_attributes: match start.search_attributes.as_ref() {
-                Some(attrs) => search_attributes_to_domain(attrs)
-                    .map_err(|err| Status::invalid_argument(err.to_string()))?,
-                None => SearchAttributes::default(),
-            },
+            search_attributes: translated_attributes(attributes, start.search_attributes.as_ref())?,
             user_metadata: start.user_metadata.as_ref().map(|metadata| {
                 tokeira_kernel::UserMetadata {
                     summary: metadata.summary.as_ref().map(payload_to_domain),
@@ -2099,6 +2186,9 @@ fn retry_policy_from_domain(value: &RetryPolicy) -> common::RetryPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokeira_projection::{
+        InMemoryVisibilityStore, SearchAttrType, VisibilityQueryService, VisibilityStore,
+    };
     use tokeira_proto::taskqueue;
 
     #[test]
@@ -2462,30 +2552,6 @@ mod tests {
         }
     }
 
-    fn validate_update_schedule_request(
-        request: &workflowservice::UpdateScheduleRequest,
-    ) -> Result<(), Status> {
-        validate_update_action(request)?;
-        validate_update_after_action(request)?;
-        validate_update_payload(request)
-    }
-
-    async fn check_action_attributes(
-        namespace: &str,
-        schedule: Option<&proto_schedule::Schedule>,
-    ) -> Result<(), Status> {
-        if let Some(attributes) = action_attributes(schedule) {
-            crate::search_attribute_admission::admit(
-                &crate::EmptyVisibilityApi,
-                tokeira_types::DEFAULT_NAMESPACE_ID,
-                namespace,
-                Some(attributes),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
     async fn schedule_request_checks(
         create: &workflowservice::CreateScheduleRequest,
     ) -> [Result<(), Status>; 2] {
@@ -2496,42 +2562,24 @@ mod tests {
             search_attributes: create.search_attributes.clone(),
             ..update_request()
         };
+        let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
+        let visibility = &crate::EmptyVisibilityApi;
         let mut create = create.clone();
         let on_create = async {
-            validate_create_schedule_request(&create)?;
-            check_action_attributes(&create.namespace, create.schedule.as_ref()).await?;
-            let attributes = create_attributes(create.search_attributes.take());
-            crate::search_attribute_admission::admit(
-                &crate::EmptyVisibilityApi,
-                tokeira_types::DEFAULT_NAMESPACE_ID,
-                &create.namespace,
-                Some(&attributes.sent),
-            )
-            .await?;
-            validate_create_payload(&create)?;
-            retain_action_clears(create.schedule.as_mut());
-            create_schedule_request_to_edge(
+            let attributes =
+                admit_create_schedule_request(visibility, namespace, &mut create).await?;
+            create_schedule_with_attributes(
                 create,
-                tokeira_types::DEFAULT_NAMESPACE_ID,
+                namespace,
                 OffsetDateTime::UNIX_EPOCH,
+                Some(attributes),
             )
             .map(|_| ())
         }
         .await;
-        let on_update = async {
-            validate_update_action(&update)?;
-            check_action_attributes(&update.namespace, update.schedule.as_ref()).await?;
-            validate_update_after_action(&update)?;
-            crate::search_attribute_admission::admit(
-                &crate::EmptyVisibilityApi,
-                tokeira_types::DEFAULT_NAMESPACE_ID,
-                &update.namespace,
-                update.search_attributes.as_ref(),
-            )
-            .await?;
-            validate_update_payload(&update)
-        }
-        .await;
+        let on_update = admit_update_schedule_request(visibility, namespace, &update)
+            .await
+            .map(|_| ());
         [on_create, on_update]
     }
 
@@ -2621,6 +2669,36 @@ mod tests {
             seconds: 1,
             nanos: -1,
         }
+    }
+
+    fn without_registry(
+        future: impl Future<Output = Result<ScheduleAttributes, Status>>,
+    ) -> Result<(), Status> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(result) = std::pin::pin!(future).poll(&mut cx) else {
+            panic!("the empty visibility service answers synchronously");
+        };
+        result.map(|_| ())
+    }
+
+    fn validate_create_schedule_request(
+        request: &workflowservice::CreateScheduleRequest,
+    ) -> Result<(), Status> {
+        without_registry(admit_create_schedule_request(
+            &tokeira_projection::EmptyVisibilityApi,
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            &mut request.clone(),
+        ))
+    }
+
+    fn validate_update_schedule_request(
+        request: &workflowservice::UpdateScheduleRequest,
+    ) -> Result<(), Status> {
+        without_registry(admit_update_schedule_request(
+            &tokeira_projection::EmptyVisibilityApi,
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            request,
+        ))
     }
 
     fn refusal(result: Result<(), Status>) -> (tonic::Code, String) {
@@ -3136,7 +3214,9 @@ mod tests {
     struct UpdateFaults {
         request_id_too_long: bool,
         no_workflow_type: bool,
+        bad_action_attribute: bool,
         invalid_interval: bool,
+        bad_schedule_attribute: bool,
         over_blob_limit: bool,
         memo: bool,
     }
@@ -3153,6 +3233,12 @@ mod tests {
         let start = start_of(schedule.action.as_mut().expect("an action"));
         if faults.no_workflow_type {
             start.workflow_type = None;
+        }
+        if faults.bad_action_attribute {
+            start.search_attributes = Some(attribute("WorkflowId", b"1"));
+        }
+        if faults.bad_schedule_attribute {
+            request.search_attributes = Some(attribute("RunId", b"1"));
         }
         if faults.over_blob_limit {
             // The input and the memo count together; the input alone is over.
@@ -3183,9 +3269,19 @@ mod tests {
                 "WorkflowType is not set on request.",
             ),
             (
+                faults.bad_action_attribute,
+                invalid,
+                "WorkflowId attribute can't be set in SearchAttributes",
+            ),
+            (
                 faults.invalid_interval,
                 invalid,
                 "Invalid schedule spec: interval",
+            ),
+            (
+                faults.bad_schedule_attribute,
+                invalid,
+                "RunId attribute can't be set in SearchAttributes",
             ),
             (
                 faults.over_blob_limit,
@@ -3218,6 +3314,9 @@ mod tests {
         fn prop_schedule_list_caps_and_validation_order(
             recent in 0usize..13,
             future in 0usize..13,
+            bad_action_attribute in proptest::bool::ANY,
+            bad_schedule_attribute in proptest::bool::ANY,
+            negative_limit in proptest::bool::ANY,
             update in (
                 proptest::bool::ANY,
                 proptest::bool::ANY,
@@ -3265,14 +3364,14 @@ mod tests {
             let faults = UpdateFaults {
                 request_id_too_long: update.0,
                 no_workflow_type: update.1,
+                bad_action_attribute,
+                bad_schedule_attribute,
                 invalid_interval: update.2,
                 over_blob_limit: update.3,
                 memo: update.4,
             };
             let request = faulty_update(faults);
-            let outcome = validate_update_action(&request)
-                .and_then(|()| validate_update_after_action(&request))
-                .and_then(|()| validate_update_payload(&request));
+            let outcome = validate_update_schedule_request(&request);
             match first_update_refusal(faults) {
                 None => proptest::prop_assert!(outcome.is_ok()),
                 Some((code, message)) => {
@@ -3282,8 +3381,6 @@ mod tests {
                 }
             }
 
-            // Create: the scheduler workflow ID, a set request ID, its length,
-            // the spec's durations, then the start action.
             let faults = CreateFaults {
                 schedule_id_too_long: create.0,
                 request_id: create.1,
@@ -3309,6 +3406,19 @@ mod tests {
                 start_of(schedule.action.as_mut().expect("an action")).workflow_id =
                     "w".repeat(980);
             }
+            if bad_action_attribute {
+                start_of(schedule.action.as_mut().unwrap()).search_attributes = Some(attribute("WorkflowId", b"1"));
+            }
+            if bad_schedule_attribute {
+                request.search_attributes = Some(attribute("RunId", b"1"));
+            }
+            if negative_limit {
+                schedule.state = Some(proto_schedule::ScheduleState {
+                    limited_actions: true,
+                    remaining_actions: -1,
+                    ..Default::default()
+                });
+            }
             let expected = if faults.schedule_id_too_long {
                 Some("WorkflowId exceeds maximum allowed length (1001/1000)")
             } else if faults.request_id == Some(true) {
@@ -3319,6 +3429,12 @@ mod tests {
                 Some("Invalid schedule spec: interval")
             } else if faults.workflow_id_too_long {
                 Some("WorkflowId exceeds maximum allowed length (1001/1000)")
+            } else if bad_action_attribute {
+                Some("WorkflowId attribute can't be set in SearchAttributes")
+            } else if bad_schedule_attribute {
+                Some("RunId attribute can't be set in SearchAttributes")
+            } else if negative_limit {
+                Some("Remaining actions cannot be negative when actions are limited.")
             } else {
                 None
             };
@@ -3780,7 +3896,7 @@ mod tests {
     // empty memo value, an empty header key and an empty metadata value each
     // count the 2 bytes prost leaves out (`sizeMap`,
     // `google.golang.org/protobuf/internal/impl/codec_map.go:92-112` at
-    // v1.36.8).
+    // v1.36.11).
     #[test]
     fn map_entries_are_measured_as_go_writes_them() {
         let mut request = create_request("maps");
@@ -3940,7 +4056,6 @@ mod tests {
             let store = &store;
             async move {
                 validate_create_schedule_request(&request)?;
-                validate_create_payload(&request)?;
                 let measure = InitialMemoSize::of(&request)?;
                 let (_, _, entry, _) = create_schedule_request_to_edge(
                     request,
@@ -3996,5 +4111,175 @@ mod tests {
         for result in schedule_request_checks(&create).await {
             assert_eq!(refusal(result), refused);
         }
+    }
+
+    fn attribute(name: &str, data: &[u8]) -> common::SearchAttributes {
+        common::SearchAttributes {
+            indexed_fields: [(
+                name.into(),
+                common::Payload {
+                    metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+                    data: data.to_vec(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn schedule_attribute_value_limits_precede_the_action_count_and_blob_checks() {
+        let mut create = create_request("ordered");
+        let mut update = update_request();
+        let limit = crate::grpc::payload_limits::blob_size_limit_error();
+        with_input_of(&mut create.schedule, limit);
+        with_input_of(&mut update.schedule, limit);
+        create.schedule.as_mut().unwrap().state = Some(proto_schedule::ScheduleState {
+            limited_actions: true,
+            remaining_actions: -1,
+            ..Default::default()
+        });
+        let value = |size: usize| {
+            Some(attribute(
+                "TemporalScheduledById",
+                format!("\"{}\"", "x".repeat(size - 2)).as_bytes(),
+            ))
+        };
+        create.search_attributes = value(2049);
+        update.search_attributes = value(2049);
+        for result in [
+            validate_create_schedule_request(&create),
+            validate_update_schedule_request(&update),
+        ] {
+            assert_eq!(refusal(result), (tonic::Code::InvalidArgument, "search attribute TemporalScheduledById value size 2049 exceeds size limit 2048".into()));
+        }
+        create.search_attributes = value(2048);
+        assert_eq!(
+            refusal(validate_create_schedule_request(&create)).1,
+            "Remaining actions cannot be negative when actions are limited."
+        );
+        update.search_attributes = value(2048);
+        assert_eq!(
+            refusal(validate_update_schedule_request(&update)).1,
+            BLOB_SIZE_EXCEEDS_LIMIT
+        );
+    }
+
+    #[test]
+    fn the_search_attribute_total_counts_the_division_and_empty_metadata_as_go_does() {
+        let attributes = |size: usize| {
+            let mut attrs = attribute("TemporalScheduledById", br#""s""#);
+            let payload = attrs
+                .indexed_fields
+                .get_mut("TemporalScheduledById")
+                .unwrap();
+            payload.metadata.insert("empty".into(), vec![]);
+            payload.metadata.insert("padding".into(), vec![0; 40_000]);
+            // Go writes the empty bytes field that prost omits. Both sizes
+            // here stay within the same length-prefix widths.
+            let overhead = prost::Message::encoded_len(&attrs) + 2 - 40_000;
+            attrs
+                .indexed_fields
+                .get_mut("TemporalScheduledById")
+                .unwrap()
+                .metadata
+                .get_mut("padding")
+                .unwrap()
+                .resize(size - overhead, 0);
+            attrs
+        };
+        for total in [40_960, 40_961] {
+            // The division's 25-byte key and 45-byte JSON payload take
+            // 76 bytes with the three tags and three length prefixes.
+            let mut create = create_request("total");
+            create.search_attributes = Some(attributes(total - 76));
+            let mut update = update_request();
+            update.search_attributes = Some(attributes(total));
+            for result in [
+                validate_create_schedule_request(&create),
+                validate_update_schedule_request(&update),
+            ] {
+                if total == 40_960 {
+                    result.unwrap();
+                } else {
+                    assert_eq!(
+                        refusal(result),
+                        (
+                            tonic::Code::InvalidArgument,
+                            "total size of search attributes 40961 exceeds size limit 40960".into()
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn action_and_schedule_attributes_use_the_namespace_types_in_frontend_order() {
+        let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
+        let store = InMemoryVisibilityStore::default();
+        store
+            .register_attr(namespace, "CustomInt".into(), SearchAttrType::Int)
+            .await
+            .unwrap();
+        let visibility = VisibilityQueryService::new(store);
+        let mut create = create_request("registry");
+        let mut update = update_request();
+        for schedule in [&mut create.schedule, &mut update.schedule] {
+            let schedule = schedule.as_mut().unwrap();
+            schedule.spec.as_mut().unwrap().interval[0].interval = Some(invalid_interval());
+            start_of(schedule.action.as_mut().unwrap()).search_attributes =
+                Some(attribute("CustomInt", b"true"));
+        }
+        let create_error = admit_create_schedule_request(&visibility, namespace, &mut create)
+            .await
+            .unwrap_err();
+        assert!(create_error.message().contains("interval"));
+        let update_error = admit_update_schedule_request(&visibility, namespace, &update)
+            .await
+            .unwrap_err();
+        assert_eq!(update_error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            update_error.message(),
+            "invalid value for search attribute CustomInt of type Int: true"
+        );
+
+        create.schedule.as_mut().unwrap().spec = minimal_schedule().spec;
+        assert_eq!(
+            admit_create_schedule_request(&visibility, namespace, &mut create)
+                .await
+                .unwrap_err()
+                .message(),
+            update_error.message()
+        );
+        let start = start_of(create.schedule.as_mut().unwrap().action.as_mut().unwrap());
+        start.search_attributes = Some(attribute("CustomInt", b"[7]"));
+        create.search_attributes = Some(attribute("Unknown", b"true"));
+        assert_eq!(
+            admit_create_schedule_request(&visibility, namespace, &mut create)
+                .await
+                .unwrap_err()
+                .message(),
+            "Namespace default has no mapping defined for search attribute Unknown"
+        );
+        let mut typed = attribute("CustomInt", b"[8]");
+        typed
+            .indexed_fields
+            .get_mut("CustomInt")
+            .unwrap()
+            .metadata
+            .insert("type".into(), b"Keyword".to_vec());
+        create.search_attributes = Some(typed);
+        let admitted = admit_create_schedule_request(&visibility, namespace, &mut create)
+            .await
+            .unwrap();
+        assert_eq!(
+            admitted.start.0["CustomInt"],
+            tokeira_types::SearchAttrValue::Int(7)
+        );
+        assert_eq!(
+            admitted.schedule.0["CustomInt"],
+            tokeira_types::SearchAttrValue::Int(8)
+        );
     }
 }

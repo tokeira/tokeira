@@ -3,8 +3,8 @@
 //!
 //! A client call over a limit fails with `InvalidArgument`; a worker response
 //! over a limit is recorded as a non-retryable server failure instead. Sizes
-//! are protobuf-encoded sizes, `prost::Message::encoded_len`, which is what Go's
-//! `Size()` returns (`common/util.go:604-633 @ v1.32.0`).
+//! are protobuf-encoded sizes. For schedules and search attribute admission
+//! we count even empty map keys and values as Go's Size does.
 //!
 //! The limits are v1.31.0's values and Tokeira offers no setting to change
 //! them. Only the Temporal functional harness's build can override the
@@ -178,9 +178,57 @@ pub(crate) fn check_search_attribute_count(
     Ok(())
 }
 
+/// The encoded length of a length-delimited field of `len` bytes.
+pub(crate) fn length_delimited_size(tag: u32, len: usize) -> usize {
+    prost::encoding::key_len(tag) + prost::encoding::encoded_len_varint(len as u64) + len
+}
+
+/// The encoded length of a string or bytes field of `len` bytes, which
+/// proto3 leaves out when it is empty.
+pub(crate) fn string_field_size(tag: u32, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        length_delimited_size(tag, len)
+    }
+}
+
+/// The length Go's encoding gives one entry of a map field numbered `tag`:
+/// unlike prost, which leaves out an empty key or value, Go writes both
+/// (`sizeMap`, `google.golang.org/protobuf/internal/impl/codec_map.go:92-112`
+/// at the version v1.32.0 builds with, v1.36.11), so an entry with an empty
+/// `Payload` or empty bytes as its value counts 2 bytes more.
+pub(crate) fn go_map_entry_size(tag: u32, key_len: usize, value_len: usize) -> usize {
+    length_delimited_size(
+        tag,
+        length_delimited_size(1, key_len) + length_delimited_size(2, value_len),
+    )
+}
+
+/// A `Payload`'s length as Go encodes it ([`go_map_entry_size`]).
+pub(crate) fn go_payload_size(payload: &proto_common::Payload) -> usize {
+    payload
+        .metadata
+        .iter()
+        .map(|(key, value)| go_map_entry_size(1, key.len(), value.len()))
+        .sum::<usize>()
+        + string_field_size(2, payload.data.len())
+        + prost::encoding::message::encoded_len_repeated(3, &payload.external_payloads)
+}
+
+/// The length of a `map<string, Payload>` held as field 1, as `Memo`,
+/// `SearchAttributes` and `Header` hold theirs, as Go encodes it.
+pub(crate) fn go_payload_map_size<'a>(
+    map: impl IntoIterator<Item = (&'a String, &'a proto_common::Payload)>,
+) -> usize {
+    map.into_iter()
+        .map(|(key, value)| go_map_entry_size(1, key.len(), go_payload_size(value)))
+        .sum()
+}
+
 /// Each value's data length, then the map's encoded size
-/// (`validator.ValidateSize`, `common/searchattribute/validator.go:145-175 @
-/// v1.31.0`). The map iterates in key order, so the error names the same
+/// (`validator.ValidateSize`, `common/searchattribute/validator.go:203-232 @
+/// v1.32.0`). The map iterates in key order, so the error names the same
 /// attribute on every call.
 pub(crate) fn check_search_attribute_sizes(
     search_attributes: Option<&proto_common::SearchAttributes>,
@@ -197,7 +245,7 @@ pub(crate) fn check_search_attribute_sizes(
             ));
         }
     }
-    let total = attributes.encoded_len();
+    let total = go_payload_map_size(&attributes.indexed_fields);
     let total_limit = search_attributes_total_size_limit();
     if total > total_limit {
         return Err(format!(

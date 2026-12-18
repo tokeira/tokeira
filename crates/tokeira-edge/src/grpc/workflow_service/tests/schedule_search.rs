@@ -6,10 +6,10 @@ use std::{future::Future, pin::pin, task::Poll};
 use prost_types::Timestamp;
 use tokeira_conformance::{OverrideValue, overrides};
 use tokeira_proto::{
-    common::WorkflowType,
+    common::{Payload, SearchAttributes, WorkflowType},
     public::temporal::api::schedule::v1::{
         BackfillRequest, CalendarSpec, Schedule, ScheduleAction, SchedulePatch, ScheduleSpec,
-        schedule_action,
+        ScheduleState, schedule_action,
     },
     taskqueue::TaskQueue,
     workflow::NewWorkflowExecutionInfo,
@@ -202,4 +202,135 @@ async fn matching_times_and_backfills_search_under_a_permit() {
         [101, 102]
     );
     backfill.await.unwrap();
+}
+
+#[tokio::test]
+async fn create_counts_the_division_once_and_update_checks_only_the_supplied_keys() {
+    let (grpc, _) = worker_heartbeat_test_service().await;
+    let mut attributes = SearchAttributes {
+        indexed_fields: (0..100)
+            .map(|i| {
+                (
+                    format!("Key{i}"),
+                    Payload {
+                        metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+                        data: b"1".to_vec(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+    };
+    let create = |attrs| {
+        Request::new(CreateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "keys".into(),
+            schedule: Some(calendar_schedule(false)),
+            request_id: "create".into(),
+            search_attributes: Some(attrs),
+            ..Default::default()
+        })
+    };
+    let update = |attrs| {
+        Request::new(UpdateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "keys".into(),
+            schedule: Some(calendar_schedule(false)),
+            request_id: "update".into(),
+            search_attributes: Some(attrs),
+            ..Default::default()
+        })
+    };
+    let refusal = "number of search attributes 101 exceeds limit 100";
+    let error = grpc
+        .create_schedule(create(attributes.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), refusal);
+
+    let mut fewer = attributes.clone();
+    fewer.indexed_fields.remove("Key99");
+    fewer
+        .indexed_fields
+        .insert("TemporalNamespaceDivision".into(), Payload::default());
+    grpc.create_schedule(create(fewer)).await.unwrap();
+    let description = grpc
+        .describe_schedule(Request::new(DescribeScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "keys".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let fields = description.search_attributes.unwrap().indexed_fields;
+    assert_eq!(fields.len(), 99);
+    assert!(!fields.contains_key("TemporalNamespaceDivision"));
+
+    grpc.update_schedule(update(attributes.clone()))
+        .await
+        .unwrap();
+    attributes
+        .indexed_fields
+        .insert("Key100".into(), Payload::default());
+    let error = grpc.update_schedule(update(attributes)).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), refusal);
+}
+
+#[tokio::test]
+async fn a_negative_action_limit_prevents_create_but_an_update_can_be_corrected() {
+    let (grpc, _) = worker_heartbeat_test_service().await;
+    let schedule = |limited_actions, remaining_actions| Schedule {
+        state: Some(ScheduleState {
+            limited_actions,
+            remaining_actions,
+            ..Default::default()
+        }),
+        ..calendar_schedule(false)
+    };
+    let create = |limited| {
+        Request::new(CreateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "limited".into(),
+            schedule: Some(schedule(limited, -1)),
+            request_id: "create".into(),
+            ..Default::default()
+        })
+    };
+    let error = grpc.create_schedule(create(true)).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(
+        error.message(),
+        "Remaining actions cannot be negative when actions are limited."
+    );
+    grpc.create_schedule(create(false)).await.unwrap();
+    for (remaining, count) in [(-1, 0), (1, 1)] {
+        grpc.update_schedule(Request::new(UpdateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "limited".into(),
+            schedule: Some(schedule(true, remaining)),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let description = grpc
+            .describe_schedule(Request::new(DescribeScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: "limited".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            description
+                .schedule
+                .unwrap()
+                .state
+                .unwrap()
+                .remaining_actions,
+            remaining
+        );
+        assert_eq!(description.info.unwrap().future_action_times.len(), count);
+    }
 }

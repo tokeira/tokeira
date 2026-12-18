@@ -53,7 +53,7 @@ fn last_exclusion_counts_before_spec_end_and_across_days() {
             &entry.spec,
             first,
             first,
-            &entry.schedule_id,
+            &entry.jitter_seed(),
             1,
             Limits { warn: 2, max: 4 },
         );
@@ -75,7 +75,7 @@ fn the_limit_minus_one_allows_a_match_and_the_limit_discards_it() {
             &entry.spec,
             START,
             day(1),
-            &entry.schedule_id,
+            &entry.jitter_seed(),
             1,
             Limits { warn: 3, max },
         )
@@ -97,7 +97,7 @@ fn sparse_candidates_span_the_preview_horizon() {
         &entry.spec,
         START,
         day(1),
-        &entry.schedule_id,
+        &entry.jitter_seed(),
         1,
         Limits { warn: 2, max: 3 },
     );
@@ -115,7 +115,7 @@ fn interval_and_calendar_ties_count_once_before_jitter() {
         &entry.spec,
         START,
         day(1),
-        &entry.schedule_id,
+        &entry.jitter_seed(),
         1,
         Limits { warn: 2, max: 3 },
     );
@@ -146,7 +146,7 @@ fn both_occurrences_of_a_repeated_hour_count() {
         &entry.spec,
         start,
         start,
-        &entry.schedule_id,
+        &entry.jitter_seed(),
         1,
         Limits { warn: 1, max: 2 },
     );
@@ -579,7 +579,7 @@ proptest! {
         }
         let end = START + Duration::seconds(cases.len() as i64 - 1);
         entry.spec.end_time = Some(end);
-        let result = search(&entry.spec, START, end, &entry.schedule_id, usize::MAX, Limits { warn, max });
+        let result = search(&entry.spec, START, end, &entry.jitter_seed(), usize::MAX, Limits { warn, max });
         let mut expected = Vec::new();
         let mut run = 0;
         let mut warnings = Vec::new();

@@ -339,6 +339,33 @@ fn the_last_calendar_times_are_those_of_local_and_utc_year_2100() {
     );
 }
 
+// Go 1.26.8 Time.MarshalBinary and go-farm Fingerprint32 for the
+// default namespace and "jittered" give 2230884374 at Unix second 1
+// (service/worker/scheduler/spec.go:388-407 @ v1.32.0).
+#[test]
+fn jitter_uses_the_namespace_and_whole_milliseconds_up_to_the_next_time_or_cap() {
+    let start = OffsetDateTime::UNIX_EPOCH;
+    let nominal = start + Duration::seconds(1);
+    for (interval, jitter, millis) in [
+        (60, Duration::microseconds(999), 0),
+        (60, Duration::microseconds(1_234_999), 640),
+        (1, Duration::days(100), 519),
+        (10_000_000, Duration::days(100), 2_230_884_373),
+    ] {
+        let mut entry = sample_entry("jittered");
+        entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+        entry.spec.intervals[0].interval = Duration::seconds(interval);
+        entry.spec.intervals[0].phase = Duration::seconds(1 % interval);
+        entry.spec.jitter = Some(jitter);
+        let expected = nominal + Duration::milliseconds(millis);
+        assert_eq!(entry.future_action_times(start, 1), [expected]);
+        assert_eq!(
+            list_schedule_matching_times(&entry, start, expected).unwrap(),
+            [expected]
+        );
+    }
+}
+
 // The end of 2100 is tested against a time's nominal value, before jitter,
 // so jitter may carry the last time into 2101 (`spec.go:328, 333-338 @
 // v1.32.0`); the last time is shown, not lost.
@@ -348,9 +375,10 @@ fn jitter_may_carry_the_last_time_past_2100() {
     last_second.minute = only(59);
     last_second.second = only(59);
     let mut entry = calendar_entry("jittered", last_second);
+    entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     entry.spec.jitter = Some(Duration::hours(1));
     let nominal = datetime!(2100-12-31 23:59:59 UTC);
-    let jittered = apply_jitter(nominal, entry.spec.jitter, &entry.schedule_id);
+    let jittered = apply_jitter(nominal, entry.spec.jitter, &entry.jitter_seed());
     assert!(jittered > nominal);
     assert_eq!(
         entry.future_action_times(datetime!(2100-12-31 00:00 UTC), 10),
@@ -524,7 +552,7 @@ proptest! {
             &spec,
             start,
             end,
-            &ScheduleId("walk".to_string()),
+            "walk",
             usize::MAX,
             Limits::current(),
         );

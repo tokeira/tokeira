@@ -614,15 +614,57 @@ and the range ending at 6 (`service/worker/scheduler/calendar.go:215-302, 409-50
 memo, a header, the search attributes or a payload's metadata, is sized with its key
 and its value both written, as Go writes them even when empty, so an empty payload
 value counts 2 bytes (`sizeMap`, `google.golang.org/protobuf/internal/impl/codec_map.go:92-112`
-at v1.36.8). The size is v1.32.0's `Payloads.Size()`, with the namespace ID counted at
-a UUID's 36 bytes. Tests check the computation against the message encoded whole, at
-the limit and one byte over it, among them a create with 1,000 cron strings.
+at v1.36.11, pinned in `go.mod:85 @ v1.32.0`). The size is v1.32.0's
+`Payloads.Size()`, with the namespace ID counted at a UUID's 36 bytes. Tests check
+the computation against the message encoded whole, at the limit and one byte over
+it, among them a create with 1,000 cron strings.
 
-The search attributes are checked before either size, as v1.32.0 resolves a create's
-while it builds the scheduler workflow's start and checks an update's before its size
-check (`service/frontend/workflow_handler.go:3641-3655, 4664-4681 @ v1.32.0`). A time
-zone's data, when set, must read as Go's `LoadLocationFromTZData` reads it, or the
-request fails `"Invalid schedule spec: malformed time zone information"`
+Search attributes are checked independently for the start action and the schedule.
+Create checks the spec before the action. Update checks the action before the spec.
+The action checks end with its search attributes. Both calls check the schedule's
+own attributes after the spec and action, before any blob check
+(`service/frontend/workflow_handler.go:3827-3861, 3929-3978, 4643-4681 @ v1.32.0`).
+Create first sets the schedule's `TemporalNamespaceDivision` to the JSON string
+`"TemporalScheduler"`, replacing a supplied value. This entry counts once and takes
+76 bytes. Update checks the map as sent. The division stays out of the schedule
+returned to clients (`service/frontend/workflow_handler.go:3641-3655, 6962-6980`,
+`service/worker/scheduler/fx.go:27` and `common/payload/payload.go:20-23, 66-82
+@ v1.32.0`).
+
+`search_attribute_admission::admit` resolves custom names against the namespace,
+checks the 100-key limit, rejects system and reserved predefined attributes and
+checks values against their registered types. Then it limits each value's data to
+2,048 bytes and the Go encoding of the entire map to 40 KiB, metadata included
+(`chasm/lib/workflow/validator.go:126-146`, `common/searchattribute/mapper.go:185-223`,
+`common/searchattribute/validator.go:79-232` and `common/dynamicconfig/constants.go:889-902
+@ v1.32.0`). SQL visibility accepts the resulting custom values unchanged
+(`common/persistence/visibility/store/sql/visibility_store.go:108-112 @ v1.32.0`).
+Translation uses the same lookup to decode values. For example, an integer attribute
+sent as `[7]` is stored as 7 even if its metadata says `Keyword`.
+
+**Decision for a negative remaining count.** When actions are limited, create
+refuses a negative count with `INVALID_ARGUMENT` and
+`"Remaining actions cannot be negative when actions are limited."` after the
+attribute checks and before the size checks. Neither server creates a schedule.
+In v1.32.0 the initial memo asks for future times with a negative capacity.
+The frontend catches the panic and returns `INTERNAL`
+`"runtime error: makeslice: cap out of range"`
+(`service/frontend/workflow_handler.go:3681-3698, 3817, 6997-6999`,
+`service/worker/scheduler/workflow.go:1127-1134, 1219, 1732-1744` and
+`common/log/panic.go:15-27 @ v1.32.0`, Go 1.26.8 `src/runtime/slice.go:33-34, 102-114`).
+That error comes from a failed allocation. Naming the invalid field tells the
+caller how to correct the request.
+
+Update accepts the count. In v1.32.0 the frontend signals the update and the
+scheduler encounters the same panic on each attempt to refresh its memo
+(`service/frontend/workflow_handler.go:4693-4698, 4732-4763` and
+`service/worker/scheduler/workflow.go:369, 1003-1012, 1127-1134, 1219, 1270-1271
+@ v1.32.0`). Tokeira treats the count as exhausted for scheduled starts and future
+times. This preserves the successful update and absence of scheduled starts while
+allowing another update to correct the count.
+
+A time zone's data, when set, must read as Go's `LoadLocationFromTZData` reads it,
+or the request fails `"Invalid schedule spec: malformed time zone information"`
 (`loadTimezone`, `service/worker/scheduler/spec.go:272-275 @ v1.32.0`).
 `check_schedule_time_zone_data` in `crates/tokeira-runtime/src/schedule.rs` reads the
 header, the counts and the records as `src/time/zoneinfo_read.go:112-318` does at Go
@@ -642,6 +684,19 @@ remain (`addInitialScheduleMemo`, `service/frontend/workflow_handler.go:3681-368
 limit without the times or within it with the largest times there can be, and
 otherwise finds the times as describe does, off the async worker under a search
 permit.
+
+Jitter contributes whole milliseconds to the times in the memo. A zero fraction
+omits the timestamp's `nanos` field. A nonzero fraction takes three to five varint
+bytes plus its tag. `apply_jitter` uses the same draw for the memo, queries and
+scheduled starts. It fingerprints Go's binary UTC time followed by the namespace
+ID, a hyphen and the schedule ID, then takes the high 32 bits of the product of
+that fingerprint and the span in milliseconds. The span ends at the following
+nominal time if earlier and is capped at 4,294,967,295 ms. Thus even a final match
+in 2100 stays before 2102 and fits the memo's five-byte seconds bound
+(`service/worker/scheduler/spec.go:333-340, 388-407`,
+`service/worker/scheduler/workflow.go:1112-1118, 1579-1584 @ v1.32.0`,
+Go 1.26.8 `src/time/time.go:560, 1465-1520`). For example, 999 microseconds of
+jitter add nothing.
 
 **C3. Filter (Req 14).** `compile_schedule_filter` in
 `crates/tokeira-projection/src/filter.rs` parses comparisons (`=`, `!=`, `>`, `>=`, `<`,
@@ -983,7 +1038,37 @@ token it is given as v1.32.0 does: the big-endian number in its first 8 bytes, 0
 a shorter token, and a token that reads as 0 passes without a check
 (`workflow_handler.go:4736-4738`; `checkConflict`, `workflow.go:1311-1316`).
 
-*Repeated and skipped local times.* Tokeira matches a calendar against each instant's local wall-clock time, so a repeated time fires at both occurrences and a skipped time does not fire. v1.32.0's walk builds each candidate with Go's `time.Date` and then corrects it by the change in offset (`compiledCalendar.next`, `service/worker/scheduler/calendar.go:131-209 @ v1.32.0`). For a repeated local time `time.Date` picks the first occurrence in a zone whose offset after the change is west of UTC, and the second in one whose offset after the change is UTC or east of it, while the correction assumes the first. In a zone whose offset after the autumn change is west of UTC, every zone in the Americas and the Azores among them, the two agree and Tokeira's answers are v1.32.0's: `TestCalendarNextDST` checks US/Pacific (`calendar_test.go:195-247`), and `FuzzCalendar`, whose zones include Europe/London, checks only that each answer is stable and later than the last (`:372-429`). In a zone whose offset after the autumn change is UTC or east of it, which includes London, Dublin, Lisbon, Antarctica/Troll and every zone east of UTC that changes its clocks, v1.32.0's answers differ from the wall-clock times only around that change: from the start of the wall hour before the repeated times to less than an hour after they end. For a one-hour change that is the two hours before the change and the two after it; in a zone that changes at midnight, such as Asia/Beirut, it starts on the previous local date. Within it a time in the hour before the repeated times can fire twice, and a frequent schedule skips times and then runs an hour ahead until its next match. Australia/Lord_Howe, whose changes are 30 minutes, also differs at its spring change: a time in the skipped half-hour fires 30 minutes late, where Tokeira does not fire it, as v1.32.0 does not fire a time that a one-hour change skips. No other change differs. For example, on 2026-10-25 in Europe/London v1.32.0 fires a daily 00:30 at 00:30 BST and again at 01:30 BST, and a schedule for every minute at 01:00 BST, then 01:01 GMT and 02:02 GMT, with no time between; on 2027-04-04 in Australia/Lord_Howe it fires a daily 01:15 at 01:15 +11:00 and again at 01:45 +10:30; and on 2026-10-04 there it fires a daily 02:15, a time the change skips, at 02:45 +11:00. Tokeira fires the daily schedules once a day at their wall-clock times, does not fire the skipped 02:15, and fires the minute schedule every minute.
+*Repeated and skipped local times.* Tokeira matches a calendar against each
+instant's local wall-clock time, so a repeated time fires at both occurrences and a
+skipped time does not fire. v1.32.0's walk builds each candidate with Go's
+`time.Date` and then corrects it by the change in offset (`compiledCalendar.next`,
+`service/worker/scheduler/calendar.go:131-209 @ v1.32.0`). For a repeated local
+time `time.Date` picks the first occurrence in a zone whose offset after the change
+is west of UTC, and the second in one whose offset after the change is UTC or east
+of it, while the correction assumes the first. In a zone whose offset after the
+autumn change is west of UTC, every zone in the Americas and the Azores among them,
+the two agree and Tokeira's answers are v1.32.0's: `TestCalendarNextDST` checks
+US/Pacific (`calendar_test.go:195-247`), and `FuzzCalendar`, whose zones include
+Europe/London, checks only that each answer is stable and later than the last
+(`:372-429`). In a zone whose offset after the autumn change is UTC or east of it,
+which includes London, Dublin, Lisbon, Antarctica/Troll and every zone east of UTC
+that changes its clocks, v1.32.0's answers differ from the wall-clock times only
+around that change: from the start of the wall hour before the repeated times to
+less than an hour after they end. For a one-hour change that is the two hours
+before the change and the two after it; in a zone that changes at midnight, such as
+Asia/Beirut, it starts on the previous local date. Within it a time in the hour
+before the repeated times can fire twice, and a frequent schedule skips times and
+then runs an hour ahead until its next match. Australia/Lord_Howe, whose changes
+are 30 minutes, also differs at its spring change: a time in the skipped half-hour
+fires 30 minutes late, where Tokeira does not fire it, as v1.32.0 does not fire a
+time that a one-hour change skips. No other change differs. For example, on
+2026-10-25 in Europe/London v1.32.0 fires a daily 00:30 at 00:30 BST and again at
+01:30 BST, and a schedule for every minute at 01:00 BST, then 01:01 GMT and 02:02
+GMT, with no time between; on 2027-04-04 in Australia/Lord_Howe it fires a daily
+01:15 at 01:15 +11:00 and again at 01:45 +10:30; and on 2026-10-04 there it fires a
+daily 02:15, a time the change skips, at 02:45 +11:00. Tokeira fires the daily
+schedules once a day at their wall-clock times, does not fire the skipped 02:15,
+and fires the minute schedule every minute.
 
 *No waiting on a search.* No search whose length grows with the spec or with the
 distance to 2100 runs under a map lock, on an async worker or on the engine's tick.
@@ -1008,21 +1093,26 @@ rest of the run to the blocking pool (`ScheduleStore::spawn_look_ahead`,
 publishes the next time, or none, only while the schedule is still in that run with
 the same spec, create time and update time. A tick that reaches a time first fires
 it and starts the next run, so the look-ahead's answer for the old run is dropped,
-and one that arrives meanwhile is fired by the tick that reaches it. A time found in
-a window while no scheduled action can be taken ends the run there, and the next
-run starts from the tick's `now`, as v1.32.0 searches again from the end of a range
-it skips (`processTimeRange`, `service/worker/scheduler/workflow.go:698-705
-@ v1.32.0`). Splitting the walk changes no answer: the windows and the look-ahead
-walk the same candidates as one search, and the excluded candidates count toward
-Requirement 27's limits across them.
+and one that arrives meanwhile is fired by the tick that reaches it. The windows
+and the look-ahead count excluded candidates together for each run.
+
+When the scheduler skips a range while paused or out of actions, v1.32.0 asks
+for the next time after the range. It usually answers from its cache, where the
+count of exclusions began at an earlier cached time
+(`service/worker/scheduler/workflow.go:548-596, 599-662, 698-705 @ v1.32.0`).
+Tokeira keeps one wakeup so the tick need only walk its own window. It retains
+a pending wakeup or a search in progress. When the tick needs a fresh search
+after skipping a range, it starts at `now` with a count of zero. This
+changes a warning or stop only when the exclusions across a pause reach 86,400 or
+1,209,600 respectively and those after the restart alone fall short.
 
 The tick judges a schedule's retention in place when its pause, its last event, its
 remaining actions, a pending wakeup or a held answer decides it
 (`retention_without_search`), and hands each schedule that only a search can judge to
 the blocking pool (`ScheduleStore::check_idle_schedules`), one search at a time for a
-schedule. The verdict removes the schedule through `remove_unchanged`, so a slow
-search delays only that schedule's removal, never the tick or another schedule's
-action. Judging after the tick is still judging at the tick's instant: a schedule with
+schedule. A slow search can delay removals but the tick and due actions do not
+wait for it. The verdict removes the schedule through `remove_unchanged`.
+The check uses the tick's instant even when it finishes later. A schedule with
 no time after that instant has none after any later one, and anything that could keep
 it moves what `remove_unchanged` compares.
 
@@ -1030,8 +1120,20 @@ Searches on the blocking pool are bounded by the store's search permits, one for
 CPU the process may use (`std::thread::available_parallelism`, 4 when it is unknown;
 `ScheduleStore::search_permit`). The tick's look-ahead and idle check take a permit
 only if one is free, and otherwise leave the schedule to a later tick; describe,
-list, `ListScheduleMatchingTimes`, a backfill and a create's memo wait for one. A
-search is CPU-bound, so more searches at once than there are cores finish none
+list, `ListScheduleMatchingTimes`, a backfill and a create's memo near the limit
+wait for one. Tokio queues callers in arrival order. The wait can last as long as
+the longest search in flight, plus work queued ahead of it. Each search for one
+next time can reach the hard stop or the end of 2100. With `conformance` the hard
+stop can be off. A list page holds one permit across up to 1,000 schedules, each
+asking for up to five times. There is no fixed time bound. A client deadline drops
+the queued wait cleanly. A search already running keeps its permit until it ends.
+Sustained demand can delay the tick's look-aheads and idle removals, but no due
+action waits for a permit. The deadline drops the handler in
+`crates/tokeira-edge/src/grpc/deadline.rs` (`CallDeadline::call`). Tokio 1.51.6
+queues at the front, serves from the back and removes a dropped waiter
+(`src/sync/batch_semaphore.rs:340-359, 566-574, 758-780`).
+
+A search is CPU-bound, so more searches at once than there are cores finish none
 sooner. Without the bound, every schedule idle for 7 days would start its search on
 the first tick after a restart and fill tokio's blocking pool, which the storage layer
 also uses for the DNS lookups that open new database connections.
@@ -1338,11 +1440,12 @@ exactly one start, `remaining_actions` is unchanged, and completions are reconci
 *For any* schedule with `n` recent actions and `k` future times, the list entry
 carries `min(n, 5)` latest actions and `min(k, 5)` earliest times; for any update
 request carrying any set of faults, the refusal is the first fault's in the order
-request-id length, start action, spec durations, payload size, memo rejection; and for
-any create request, the first in the order scheduler workflow ID, request ID set,
-request-id length, spec durations, start action's workflow ID.
+request-id length, start action including its attributes, spec, schedule attributes,
+payload size, memo rejection and signal size. For any create request the order is
+scheduler workflow ID, request ID presence and length, spec, start action including
+its attributes, schedule attributes, limited action count, input size and memo size.
 
-**Validates: Requirements 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7, 13.8**
+**Validates: Requirements 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7, 13.8, 13.9, 13.10**
 
 ### Property 17: Schedule-id filter algebra
 

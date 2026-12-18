@@ -74,7 +74,7 @@ fn windows_and_the_look_ahead_answer_as_one_search() {
             &entry.spec,
             START,
             end,
-            &entry.schedule_id,
+            &entry.jitter_seed(),
             usize::MAX,
             limits,
         );
@@ -89,7 +89,7 @@ fn windows_and_the_look_ahead_answer_as_one_search() {
                 &entry.spec,
                 from,
                 at(cut),
-                &entry.schedule_id,
+                &entry.jitter_seed(),
                 limits,
                 carried,
             );
@@ -107,7 +107,7 @@ fn windows_and_the_look_ahead_answer_as_one_search() {
         let next = if stopped {
             None
         } else {
-            let ahead = look_ahead(&entry.spec, end, &entry.schedule_id, limits, carried);
+            let ahead = look_ahead(&entry.spec, end, &entry.jitter_seed(), limits, carried);
             assert!(ahead.times.is_empty());
             assert!(!ahead.unfinished);
             warnings.extend(&ahead.warnings);

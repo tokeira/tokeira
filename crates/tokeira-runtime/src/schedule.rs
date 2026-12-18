@@ -14,7 +14,6 @@ use tokeira_kernel::deadline_after;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    hash::{Hash, Hasher},
     sync::Arc,
     time::Duration as StdDuration,
 };
@@ -96,7 +95,7 @@ impl ScheduleEntry {
         let count = self.future_action_count(count);
         #[cfg(test)]
         search::probe::NEXT_TIME_SEARCHES.set(search::probe::NEXT_TIME_SEARCHES.get() + 1);
-        let matches = next_times(&self.spec, now, count, &self.schedule_id);
+        let matches = next_times(&self.spec, now, count, &self.jitter_seed());
         self.info
             .search
             .hold_times(&self.conflict_token, now, count, &matches);
@@ -119,6 +118,18 @@ impl ScheduleEntry {
         self.info
             .search
             .held_times(&self.conflict_token, now, count)
+    }
+
+    // All searches on a schedule must agree on the offset, including the
+    // preview used to size a create's memo. Only standalone previews lack
+    // a namespace (service/worker/scheduler/workflow.go:1112-1118, 1177,
+    // 1579-1584 @ v1.32.0).
+    fn jitter_seed(&self) -> String {
+        if self.spec.jitter.is_some_and(|d| d.is_positive()) {
+            format!("{}-{}", self.namespace_id.0, self.schedule_id.0)
+        } else {
+            String::new()
+        }
     }
 
     fn future_action_count(&self, count: usize) -> usize {
@@ -533,11 +544,10 @@ impl ScheduleStore {
     /// Wait for a turn to run a schedule search on the blocking pool, and
     /// hold the permit for as long as the search runs.
     ///
-    /// Describe, list, backfill and ListScheduleMatchingTimes take one before
-    /// a search that no held answer spares, so they wait for a turn only
-    /// while as many searches as the bound allows are running; the tick's own
-    /// searches take one only if one is free and otherwise try again on the
-    /// next tick.
+    /// Calls queue in FIFO order, with one permit covering an entire list
+    /// page. Dropping a waiting call cancels its place in line. The tick
+    /// only tries a free permit for look-ahead or idle removal, so queued
+    /// calls can delay those searches without delaying a due action.
     pub async fn search_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
         Arc::clone(&self.search_permits)
             .acquire_owned()
@@ -1141,21 +1151,23 @@ pub fn scheduled_workflow_search_attributes(
 /// year whether or not the spec has exclusions
 /// (`service/worker/scheduler/spec.go:301-303 @ v1.32.0`). An over-excluded
 /// spec returns its resolved prefix, as for a schedule that ends there
-/// (chasm/lib/scheduler/generator.go:98-114 @ v1.32.0).
+/// (chasm/lib/scheduler/generator.go:98-114 @ v1.32.0). This standalone
+/// preview uses the ID alone as the seed. For an existing schedule use
+/// [`ScheduleEntry::future_action_times`] to include its namespace.
 pub fn compute_next_times(
     spec: &ScheduleSpec,
     now: OffsetDateTime,
     count: usize,
     schedule_id: &ScheduleId,
 ) -> Vec<OffsetDateTime> {
-    next_times(spec, now, count, schedule_id).times
+    next_times(spec, now, count, &schedule_id.0).times
 }
 
 fn next_times(
     spec: &ScheduleSpec,
     now: OffsetDateTime,
     count: usize,
-    schedule_id: &ScheduleId,
+    seed: &str,
 ) -> search::Matches {
     let Some(start) = now.checked_add(Duration::nanoseconds(1)) else {
         return search::Matches::default();
@@ -1164,7 +1176,7 @@ fn next_times(
         spec,
         start,
         search::NO_WINDOW_END,
-        schedule_id,
+        seed,
         count,
         Limits::current(),
     )
@@ -1414,7 +1426,9 @@ fn parse_cron_value(value: &str) -> Result<i32, ScheduleError> {
 
 /// Return firing times in the inclusive range up to the first search that
 /// hits the exclusion limit. The matching-times RPC needs the error as well
-/// and uses [`list_schedule_matching_times`] instead.
+/// and uses [`list_schedule_matching_times`] instead. This standalone
+/// preview has only the supplied ID to seed jitter. The RPC also knows
+/// the schedule's namespace.
 pub fn compute_matching_times(
     spec: &ScheduleSpec,
     range_start: OffsetDateTime,
@@ -1428,7 +1442,7 @@ pub fn compute_matching_times(
         spec,
         range_start,
         range_end,
-        schedule_id,
+        &schedule_id.0,
         usize::MAX,
         Limits::current(),
     )
@@ -1625,32 +1639,31 @@ fn local_time_in(time: OffsetDateTime, zone: Option<chrono_tz::Tz>) -> OffsetDat
     time.to_offset(offset)
 }
 
-/// Offset a firing time deterministically within `[0, jitter]`.
-///
-/// The offset is hashed from the schedule id plus the nominal time rather than
-/// drawn randomly so the same firing always lands on the same jittered instant.
-/// That determinism matters because `compute_matching_times` is re-run every
-/// tick and for catchup/backfill: a random offset would make a firing's time
-/// shift between evaluations and risk double- or missed-firing.
-fn apply_jitter(
-    time: OffsetDateTime,
-    jitter: Option<Duration>,
-    schedule_id: &ScheduleId,
-) -> OffsetDateTime {
-    let Some(jitter) = jitter else {
-        return time;
-    };
-    if jitter <= Duration::ZERO {
+/// Match the scheduler's deterministic offset. A different draw can change
+/// the encoded length of the timestamp in the initial memo as well as the
+/// start time (service/worker/scheduler/spec.go:333-340, 388-407 @ v1.32.0).
+fn apply_jitter(time: OffsetDateTime, jitter: Option<Duration>, seed: &str) -> OffsetDateTime {
+    // Multiplying two 32-bit values leaves the high half in [0, span),
+    // so even a span ending at the following nominal time cannot reach it.
+    let span = jitter
+        .unwrap_or_default()
+        .whole_milliseconds()
+        .clamp(0, i128::from(u32::MAX)) as u64;
+    if span == 0 {
         return time;
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    schedule_id.hash(&mut hasher);
-    time.unix_timestamp_nanos().hash(&mut hasher);
-    // Keep the positive nanosecond range before narrowing; truncation could
-    // wrap span + 1 to zero or turn the chosen offset negative on legacy rows.
-    let span = jitter.whole_nanoseconds().clamp(0, i128::from(i64::MAX)) as u64;
-    let offset = (hasher.finish() % (span + 1)) as i64;
-    deadline_after(time, Duration::nanoseconds(offset))
+    // Go's Time.MarshalBinary for UTC uses version 1, seconds since
+    // 0001-01-01, nanoseconds and a zone offset of -1, all big endian
+    // (src/time/time.go:560, 1465-1520 in Go 1.26.8).
+    const UNIX_EPOCH_SECONDS: i64 = 62_135_596_800;
+    let mut input = Vec::with_capacity(15 + seed.len());
+    input.push(1);
+    input.extend_from_slice(&(time.unix_timestamp() + UNIX_EPOCH_SECONDS).to_be_bytes());
+    input.extend_from_slice(&time.nanosecond().to_be_bytes());
+    input.extend_from_slice(&(-1_i16).to_be_bytes());
+    input.extend_from_slice(seed.as_bytes());
+    let millis = (u64::from(crate::fingerprint32(&input)) * span) >> 32;
+    deadline_after(time, Duration::milliseconds(millis as i64))
 }
 
 fn month_number(month: Month) -> i32 {
@@ -1728,14 +1741,22 @@ impl ScheduleStore {
             if entry.state.paused {
                 return Vec::new();
             }
-            return compute_matching_times(&entry.spec, start, now, &entry.schedule_id);
+            return search(
+                &entry.spec,
+                start,
+                now,
+                &entry.jitter_seed(),
+                usize::MAX,
+                Limits::current(),
+            )
+            .times;
         }
 
-        // A paused schedule still searches from the end of the window. A
-        // wakeup already found is taken without searching again; the tick
-        // then walks the rest of its window, and the look-ahead finds the
-        // next wakeup off the tick
-        // (service/worker/scheduler/workflow.go:578-596,695-711 @ v1.32.0).
+        // A skipped range still needs the next wakeup. v1.32.0 asks
+        // from its end but usually reuses a cache whose exclusion count
+        // began earlier (service/worker/scheduler/workflow.go:548-596,
+        // 599-662, 698-705 @ v1.32.0). Keep a pending wakeup or a walk
+        // already in progress across ticks.
         let skip = entry.state.paused
             || (entry.state.limited_actions && entry.state.remaining_actions <= 0);
         let mut due = Vec::new();
@@ -1768,7 +1789,7 @@ impl ScheduleStore {
             &entry.spec,
             first,
             now,
-            &entry.schedule_id,
+            &entry.jitter_seed(),
             Limits::current(),
             excluded,
         );
@@ -1776,9 +1797,10 @@ impl ScheduleStore {
         // in it past its end; otherwise the run either ends in the window
         // or goes on to the look-ahead.
         let wakeup = if skip && !matches.times.is_empty() {
-            // A time passed while no scheduled action can be taken. v1.32.0
-            // skips the whole range and searches again from its end
-            // (`processTimeRange`, `workflow.go:698-705 @ v1.32.0`).
+            // We keep just one wakeup, so after passing a time while
+            // paused we restart at now. Compared with the cached walk
+            // above this only changes a warning or stop if the skipped
+            // exclusions straddle 86,400 or 1,209,600 across the pause.
             Wakeup::Ahead {
                 from: now,
                 through: now,
@@ -1875,7 +1897,7 @@ impl ScheduleStore {
             let matches = search::look_ahead(
                 &entry.spec,
                 through,
-                &entry.schedule_id,
+                &entry.jitter_seed(),
                 Limits::current(),
                 excluded,
             );
@@ -3229,23 +3251,31 @@ mod tests {
         store.create(entry).expect("create");
         let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
 
-        handle_due_action(
-            &store,
-            &runtime,
-            namespace_id,
-            &schedule_id,
-            OffsetDateTime::UNIX_EPOCH,
-            None,
-            ActionOrigin::Spec,
-            OffsetDateTime::UNIX_EPOCH,
-        )
-        .await;
+        for remaining in [0, -1] {
+            store
+                .update(namespace_id, &schedule_id, &[], |entry| {
+                    entry.state.remaining_actions = remaining;
+                })
+                .expect("update");
+            handle_due_action(
+                &store,
+                &runtime,
+                namespace_id,
+                &schedule_id,
+                OffsetDateTime::UNIX_EPOCH,
+                None,
+                ActionOrigin::Spec,
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .await;
 
-        let stored = store
-            .describe(namespace_id, &schedule_id)
-            .expect("describe");
-        assert_eq!(stored.info.action_count, 0);
-        assert!(stored.info.running_workflows.is_empty());
+            let stored = store
+                .describe(namespace_id, &schedule_id)
+                .expect("describe");
+            assert_eq!(stored.info.action_count, 0);
+            assert!(stored.info.running_workflows.is_empty());
+            assert_eq!(stored.state.remaining_actions, remaining);
+        }
         shutdown(&mut runtime).await;
     }
 

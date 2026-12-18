@@ -2783,6 +2783,12 @@ impl WorkflowService {
         )
     }
 
+    /// Schedule validation reads the namespace's attribute types before
+    /// checking payload sizes, once for each independently authored map.
+    pub(crate) fn visibility(&self) -> &dyn VisibilityApi {
+        self.visibility.as_ref()
+    }
+
     /// Check the search attributes a start sets against the namespace's
     /// registered attributes, in v1.31.0's order, as the crate's
     /// `search_attribute_admission` module checks them. An absent map passes.

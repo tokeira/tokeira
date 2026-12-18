@@ -848,6 +848,16 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `conformance` feature, doctests and rustdoc with `-D warnings`, then
       `cargo check --workspace --all-targets`.
     - _Requirements: 13.8, 14.2, 15.8, 27.4, 27.6, 27.8_
+  - [x] 14.8 Admit schedule and start action attributes and handle negative limits
+    - DONE. Both requests use the namespace registry and Go map sizes. Tests
+      cover the division, key and byte limits, refusal order and an update that
+      corrects a negative count.
+    - _Requirements: 13.8, 13.9, 13.10_
+  - [x] 14.9 Match schedule jitter and document search waits
+    - DONE. All schedule searches use the namespace and schedule IDs and the
+      whole-millisecond bound. Go reference values pin the offsets. The design
+      explains memo sizes, queued calls and exclusion counts across a pause.
+    - _Requirements: 13.8, 27.7, 27.8_
 
 ## Task Dependency Graph
 
@@ -881,7 +891,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "13.7": ["13.1", "13.2", "13.3", "13.4", "13.5", "13.6"],
   "14.1": ["13.4"], "14.2": ["13.4"], "14.3": ["13.2"], "14.4": ["13.2", "13.3"],
   "14.5": ["13.1"], "14.6": ["13.6", "14.1", "14.2"],
-  "14.7": ["14.1", "14.2", "14.3", "14.4", "14.5", "14.6"]
+  "14.7": ["14.1", "14.2", "14.3", "14.4", "14.5", "14.6"],
+  "14.8": ["14.4"], "14.9": ["14.1", "14.4", "14.6"]
 }
 ```
 

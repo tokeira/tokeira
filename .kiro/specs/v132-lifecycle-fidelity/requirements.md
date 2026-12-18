@@ -791,9 +791,10 @@ shaped as `1.32.0` does.
    workflow type is reported.
 8. THE schedule requests SHALL make their checks in `1.32.0`'s order, after the
    namespace resolves. `CreateSchedule`: the scheduler workflow ID, the `request_id`,
-   the spec's durations, ranges and time zone, the start action
-   (`workflow_handler.go:3827-3861`), the search attributes (`:3641-3655`), then the
-   size of the scheduler workflow's input against `limit.blobSize.error`, which
+   the spec's durations, ranges and time zone, the start action including its search
+   attributes (`service/frontend/workflow_handler.go:3827-3861, 3971-3978 @ v1.32.0`),
+   the schedule's search attributes (`:3641-3655`), the remaining action count, then
+   the size of the scheduler workflow's input against `limit.blobSize.error`, which
    history checks as it starts that workflow: one `binary/protobuf` payload holding
    the schedule with its spec in canonical form, the initial patch, and a state
    naming the namespace, its ID, the schedule ID and the first conflict token
@@ -809,9 +810,10 @@ shaped as `1.32.0` does.
    (`service/worker/scheduler/calendar.go:409-500`), and each map entry with its key
    and value, even when empty. For example, a create with 1,000 `0 0 * * *` cron
    strings is accepted at the limit, as `1.32.0` accepts it.
-   `UpdateSchedule`: the `request_id`, the start action, the spec's durations, ranges
-   and time zone, the search attributes (`:4664-4669`), the size of the memo and the
-   action's input together against
+   `UpdateSchedule`: the `request_id`, the start action including its search
+   attributes, the spec's durations, ranges and time zone, the schedule's search
+   attributes (`service/frontend/workflow_handler.go:4643-4669 @ v1.32.0`), the size
+   of the memo and the action's input together against
    `limit.blobSize.error`, the memo rejection, then the size of the update the
    scheduler workflow is signalled with against `limit.blobSize.error`: one
    `binary/protobuf` payload holding the schedule with its spec in canonical form,
@@ -829,6 +831,25 @@ shaped as `1.32.0` does.
    (`:4779-4834`; `common/constants.go:50`; `common/sdk/converter.go:11-17`). For
    example, an update carrying a 1001-byte `request_id` and an over-limit memo fails
    `"RequestId length exceeds limit."`.
+9. WHEN a create or update sets search attributes, THE frontend SHALL check the
+   start action and schedule independently. For each map it SHALL resolve aliases,
+   enforce at most 100 keys, check names and registered types, then allow at most
+   2,048 data bytes per value and 40 KiB for the map encoded as Go writes it.
+   A create SHALL first set `TemporalNamespaceDivision` to `TemporalScheduler` on
+   the schedule alone. An update SHALL check exactly the supplied maps
+   (`service/frontend/workflow_handler.go:3641-3655, 3971-3978, 4664-4681`,
+   `chasm/lib/workflow/validator.go:126-146`, `common/searchattribute/validator.go:79-232`
+   and `common/dynamicconfig/constants.go:889-902 @ v1.32.0`). For example, a
+   schedule with 100 custom keys fails creation with `INVALID_ARGUMENT`
+   `"number of search attributes 101 exceeds limit 100"` but fits on update.
+10. IF actions are limited and the remaining count is negative, THEN a create
+    SHALL fail after attribute admission and before payload sizes with
+    `INVALID_ARGUMENT` `"Remaining actions cannot be negative when actions are limited."`
+    and create nothing. An otherwise valid update SHALL accept that count and
+    allow no scheduled start until corrected. For example, an update with
+    `remaining_actions = -1` yields no future actions, and setting it to 1 allows
+    the next start.
+
 ### Requirement 14: Schedule-id filter and schedule search attributes
 
 **User Story:** As an operator, I want `ListSchedules` and `CountSchedules` to accept
@@ -1540,6 +1561,10 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    calendar time SHALL lie in 2100 or before both in the calendar's zone and in UTC,
    and any next time's UTC year SHALL be 2100 or before; both bounds SHALL be tested
    on the nominal time, before jitter, so jitter may carry the last time into 2101.
+   THE scheduler SHALL add a deterministic whole number of milliseconds below
+   the smaller of the requested jitter, the time to the next nominal match and
+   4,294,967,295 milliseconds. A bound below one millisecond adds nothing
+   (`service/worker/scheduler/spec.go:333-340, 388-407 @ v1.32.0`).
    A schedule with limited actions SHALL show no more times than it has actions left.
    A calendar that fires less than once a year SHALL show its times, and a spec with
    no time before the end SHALL have no next time, so the schedule is idle and is
@@ -1554,37 +1579,38 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
 8. WHEN a search for a schedule's next times returns, THE scheduler SHALL hold its
    times with the schedule's conflict token and the instant searched from, and a
    later read at that token, from that instant up to but not including the first
-   time found, SHALL take the held times without searching when they number at least
-   the count asked for or are all there are; a search that hits the hard limit
-   before it finds any time SHALL NOT be held. So a spec that can never fire costs
-   one such search per change to the schedule, and a rare calendar at most three per
-   time it fires, one for each count asked, not one per describe, list or tick. THE
-   engine's tick SHALL fire each due time on the tick that reaches it and SHALL walk
-   only the time since the last tick; the search past it for a spec with exclusions
-   SHALL run off the tick, with its excluded candidates counted as one search. THE conflict token SHALL move on an update, a
-   pause, an unpause (once each, so a patch with both moves it twice), a pause after
-   a failed or timed-out run and the use of a remaining action, and on nothing else
-   the scheduler records (`service/worker/scheduler/workflow.go:508-517, 765-769,
-   925-938, 1028 @ v1.32.0`), so an update with the token a describe returned
-   succeeds while the schedule's workflows start and run. A scheduled start SHALL use
-   one of a limited schedule's remaining actions, and so move the token, before it
-   starts the workflow, and a start that fails SHALL record nothing else: no recent
-   action, no action count and no running workflow (`canTakeScheduledAction`,
-   `processBuffer`, `workflow.go:751-773, 1413-1430`). An update's token SHALL be read
-   as the big-endian number in its first 8 bytes, a shorter token as 0, and a token
-   that reads as 0 SHALL pass without a check
+   time found, SHALL take the held times without searching when they number at
+   least the count asked for or are all there are; a search that hits the hard
+   limit before it finds any time SHALL NOT be held. So a spec that can never fire
+   costs one such search per change to the schedule, and a rare calendar at most
+   three per time it fires, one for each count asked, not one per describe, list or
+   tick. THE engine's tick SHALL fire each due time on the tick that reaches it and
+   SHALL walk only the time since the last tick; the search past it for a spec with
+   exclusions SHALL run off the tick, with its excluded candidates counted as one
+   search. THE conflict token SHALL move on an update, a pause, an unpause (once
+   each, so a patch with both moves it twice), a pause after a failed or timed-out
+   run and the use of a remaining action, and on nothing else the scheduler records
+   (`service/worker/scheduler/workflow.go:508-517, 765-769, 925-938, 1028 @
+   v1.32.0`), so an update with the token a describe returned succeeds while the
+   schedule's workflows start and run. A scheduled start SHALL use one of a limited
+   schedule's remaining actions, and so move the token, before it starts the
+   workflow, and a start that fails SHALL record nothing else: no recent action, no
+   action count and no running workflow (`canTakeScheduledAction`, `processBuffer`,
+   `workflow.go:751-773, 1413-1430`). An update's token SHALL be read as the
+   big-endian number in its first 8 bytes, a shorter token as 0, and a token that
+   reads as 0 SHALL pass without a check
    (`service/frontend/workflow_handler.go:4736-4738`; `checkConflict`,
    `workflow.go:1312-1316`). For example, an update carrying eight zero bytes or an
-   empty token succeeds whatever the schedule's token. THE search SHALL leave out any calendar with
-   a field that matches no value in its range, with days of the month in none of its
-   months, or with no year from the search's start to 2100. It SHALL take at most one
-   step for each local month a calendar rules out or finds no day in, one to reach a
-   matching day, one each for the hour, minute and second it matches there, and one
-   for each change of UTC offset, so each step reads every live calendar and a
-   search costs O(steps × the ranges of its live calendars). For example, a calendar for
-   30 February is never walked, and a calendar for 29 February on a Monday is
-   searched once between 2026 and 2044-02-29 12:00, however often it is described,
-   listed or checked for idleness.
+   empty token succeeds whatever the schedule's token. THE search SHALL leave out
+   any calendar with a field that matches no value in its range, with days of the
+   month in none of its months, or with no year from the search's start to 2100. It
+   SHALL take at most one step for each local month a calendar rules out or finds
+   no day in, one to reach a matching day, one each for the hour, minute and second
+   it matches there, and one for each change of UTC offset, so each step reads
+   every live calendar and a search costs O(steps × the ranges of its live
+   calendars). For example, a calendar for 30 February is never walked, and a
+   calendar for 29 February on a Monday is searched once between 2026 and
+   2044-02-29 12:00, however often it is described, listed or checked for idleness.
 
 ### Requirement 28: Timeouts when a workflow continues as new
 

@@ -12,7 +12,7 @@ use std::{
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 use super::{
-    Range, ScheduleEntry, ScheduleError, ScheduleId, ScheduleSpec, StructuredCalendarSpec, Wakeup,
+    Range, ScheduleEntry, ScheduleError, ScheduleSpec, StructuredCalendarSpec, Wakeup,
     apply_jitter, calendar_matches, field_matches, local_time_in, month_number, schedule_zone,
     weekday_number, year_matches,
 };
@@ -277,7 +277,7 @@ pub fn list_schedule_matching_times(
         &entry.spec,
         first,
         end,
-        &entry.schedule_id,
+        &entry.jitter_seed(),
         1000,
         Limits::current(),
     );
@@ -302,7 +302,7 @@ pub fn schedule_backfill_times(
         &entry.spec,
         start,
         end,
-        &entry.schedule_id,
+        &entry.jitter_seed(),
         usize::MAX,
         Limits::current(),
     );
@@ -314,11 +314,11 @@ pub(super) fn search(
     spec: &ScheduleSpec,
     start: OffsetDateTime,
     end: OffsetDateTime,
-    id: &ScheduleId,
+    seed: &str,
     count: usize,
     limits: Limits,
 ) -> Matches {
-    walk(spec, start, end, id, count, limits, Run::WHOLE)
+    walk(spec, start, end, seed, count, limits, Run::WHOLE)
 }
 
 /// The tick's walk of one window: every time from `start` through `end`,
@@ -334,7 +334,7 @@ pub(super) fn search_window(
     spec: &ScheduleSpec,
     start: OffsetDateTime,
     end: OffsetDateTime,
-    id: &ScheduleId,
+    seed: &str,
     limits: Limits,
     excluded: usize,
 ) -> Matches {
@@ -342,7 +342,7 @@ pub(super) fn search_window(
         spec,
         start,
         end,
-        id,
+        seed,
         usize::MAX,
         limits,
         Run {
@@ -359,7 +359,7 @@ pub(super) fn search_window(
 pub(super) fn look_ahead(
     spec: &ScheduleSpec,
     after: OffsetDateTime,
-    id: &ScheduleId,
+    seed: &str,
     limits: Limits,
     excluded: usize,
 ) -> Matches {
@@ -370,7 +370,7 @@ pub(super) fn look_ahead(
         spec,
         start,
         after,
-        id,
+        seed,
         usize::MAX,
         limits,
         Run {
@@ -384,7 +384,7 @@ fn walk(
     spec: &ScheduleSpec,
     start: OffsetDateTime,
     end: OffsetDateTime,
-    id: &ScheduleId,
+    seed: &str,
     count: usize,
     limits: Limits,
     run: Run,
@@ -440,9 +440,9 @@ fn walk(
                 };
                 let through = nominal.saturating_add(amount);
                 next_nominal(spec, &calendars, zone, first, through)
-                    .map_or(amount, |next| next - nominal - Duration::nanoseconds(1))
+                    .map_or(amount, |next| next - nominal)
             });
-            let actual = apply_jitter(nominal, jitter, id);
+            let actual = apply_jitter(nominal, jitter, seed);
             if excluded >= limits.warn {
                 result.warnings.push(Some(actual));
             }

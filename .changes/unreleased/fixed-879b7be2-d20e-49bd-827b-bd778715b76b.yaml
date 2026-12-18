@@ -1,0 +1,5 @@
+kind: fixed
+body: Scheduling an activity with an invalid priority fails the workflow task and records the reason in history.
+time: 2026-12-18T19:15:22+00:00
+custom:
+    Slice: 879b7be2-d20e-49bd-827b-bd778715b76b

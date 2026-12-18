@@ -201,8 +201,8 @@ pub(crate) fn build_successor_start(
         // here discards the entire transition before either run is written
         // (service/history/api/command_attr_validator.go:402-421,451-453 @ v1.32.0).
         if let Some(SuccessorPlan::RefusedContinueAsNew(error)) = plan {
-            // Mapping has no command context. Both later refusals report
-            // the names inherited by this attempt (service/history/api/command_attr_validator.go:402-453 @ v1.32.0).
+            // Only errors after queue normalization include the queue in
+            // their context (service/history/api/command_attr_validator.go:402-453 @ v1.32.0).
             let contextual = |message: &str| {
                 format!(
                     "{message}. WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
@@ -212,6 +212,10 @@ pub(crate) fn build_successor_start(
             let (cause, message) = match error {
                 crate::ContinueAsNewError::Mapping(message) => (
                     WorkflowTaskFailedCause::BadSearchAttributes,
+                    message.clone(),
+                ),
+                crate::ContinueAsNewError::WorkflowType(message) => (
+                    WorkflowTaskFailedCause::BadContinueAsNewAttributes,
                     message.clone(),
                 ),
                 crate::ContinueAsNewError::Timing(message) => (

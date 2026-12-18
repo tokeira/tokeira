@@ -305,6 +305,18 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     Property 13 checks byte limits and name order.
     - _Requirements: 15.15_
 
+- [x] 11. Continue-as-new and activity validation
+  - [x] 11.1 Check the effective workflow type before the queue.
+    DONE. Property 14 covers inheritance, mapping and UTF-8 byte limits.
+    Service tests check the error and history with and without queue and
+    timeout errors.
+    - _Requirements: 15.16_
+  - [x] 11.2 Fail the workflow task on an invalid activity priority.
+    DONE. Property 15 checks priority fields in order and preserves valid
+    values. Service tests check command order, queue, retry, name and
+    timeout precedence in the response and history.
+    - _Requirements: 15.17_
+
 ## Task Dependency Graph
 
 ```json
@@ -322,7 +334,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   "7.7": ["7.2", "7.3", "7.4", "7.5", "7.6"],
   "8.1": ["1.14"], "8.2": ["1.14"], "8.3": ["8.1", "8.2"],
   "9.1": ["8.2"], "9.2": ["8.2"], "9.3": ["9.2"],
-  "10.1": ["9.3"], "10.2": ["9.2"], "10.3": ["9.2"], "10.4": ["10.2"]
+  "10.1": ["9.3"], "10.2": ["9.2"], "10.3": ["9.2"], "10.4": ["10.2"],
+  "11.1": ["10.2"], "11.2": ["10.4"]
 }
 ```
 

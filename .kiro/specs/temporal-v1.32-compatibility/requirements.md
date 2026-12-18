@@ -646,7 +646,7 @@ its visibility is written again.
     custom attributes with their current type metadata and omit unmapped names,
     independently of when visibility was written.
 
-### Requirement 15: Search attribute values at admission and visibility
+### Requirement 15: Command validation and search attribute visibility
 
 **User Story** As a workflow operator, I want invalid values refused when
 submitted and a run's status to stay visible when I change a definition.
@@ -707,6 +707,20 @@ For example, if I register a Double called `Score` again as Int, a run with
     SHALL check priority after search attribute values. A name, timeout,
     retry, cron or priority failure returns `INVALID_ARGUMENT` and records
     `BAD_START_CHILD_EXECUTION_ATTRIBUTES`.
+16. WHEN a worker continues as new, THE WorkflowService SHALL check the
+    requested workflow type, or the current type if omitted or empty, after
+    mapping search attributes and before checking the task queue. IF the
+    name exceeds 1,000 UTF-8 bytes, THEN THE WorkflowService SHALL fail
+    the task with `BAD_CONTINUE_AS_NEW_ATTRIBUTES` and return
+    `INVALID_ARGUMENT` naming the type, byte length and limit. For example,
+    500 copies of `é` fit and adding `x` gives a length of 1,001.
+17. IF a worker schedules an activity with an invalid priority, THEN THE
+    WorkflowService SHALL fail the task with `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES`
+    and return `INVALID_ARGUMENT` with the same reason. THE WorkflowService
+    SHALL give earlier commands, queue, required names, retry policy and name
+    lengths precedence over priority, and priority precedence over timeouts.
+    For example, a negative priority key and a negative start-to-close timeout
+    give the priority error.
 
 ## Iteration and Feedback Notes
 

@@ -2223,6 +2223,11 @@ pub enum CompletionDeployment {
     VersionedOptions,
 }
 
+/// The same byte limit applies to names supplied by a client and workflow
+/// types inherited from a previous run (common/dynamicconfig/constants.go:494-498
+/// and service/history/api/command_attr_validator.go:402-410 @ v1.32.0).
+pub const MAX_ID_LENGTH_LIMIT: usize = 1000;
+
 /// A namespace lookup or validation fault on a continue-as-new command.
 /// The lane must still check the close against the buffered events left
 /// by earlier commands before it can refuse the workflow task.
@@ -2230,6 +2235,8 @@ pub enum CompletionDeployment {
 pub enum ContinueAsNewError {
     /// Unaliasing failed before task queue or other attribute validation.
     Mapping(String),
+    /// An oversized effective workflow type takes precedence over the queue.
+    WorkflowType(String),
     /// Timeout or retry policy validation follows queue normalization and
     /// precedes search attribute values (service/history/api/command_attr_validator.go:418-453 @ v1.32.0).
     Timing(String),

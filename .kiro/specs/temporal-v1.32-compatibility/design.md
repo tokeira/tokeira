@@ -389,7 +389,7 @@ reserved names and values before payload sizes
 | --- | --- |
 | Upsert | Require the search attributes message and at least one indexed field. A nil value clears its key. |
 | Start child | Resolve the child namespace and map names. Check required names, byte limits, timeouts, retry policy and cron before search attribute values and priority. |
-| Continue as new | Check remaining buffered events, then mapping and the effective queue, then timeouts, retry policy and search attribute values. |
+| Continue as new | Check remaining buffered events, mapping, effective workflow type, effective queue, timeouts, retry policy and search attribute values in order. |
 | Create a schedule | Compile the spec and check the action including its attributes. Add the scheduler division to the schedule's map before checking it. |
 | Update a schedule | Check the action including its attributes, compile the spec, then check the schedule's own map before payload size and memo. An omitted map preserves the attributes and a present empty map clears them. |
 | Start standalone activity | Validate the original payload before the size checks. Refuse the request without starting an activity. |
@@ -435,7 +435,19 @@ the child failure with the workflow ID, type and effective namespace
 
 The edge retains timing errors from the wire until name mapping succeeds.
 A missing mapping therefore wins over a negative timeout. Continue-as-new
-checks the effective queue next. For example, a workflow on a normal queue
+checks the effective workflow type before the queue. The runtime uses the
+current run's immutable type when the command omits it or supplies an empty
+name. The shared ID limit counts UTF-8 bytes. For example, 500 copies of
+`é` followed by `x` fail with `BadContinueAsNewAttributes` and
+`WorkflowType on ContinueAsNewWorkflowExecutionCommand exceeds length limit.`
+followed by `WorkflowType=`, the full name and ` Length=1001 Limit=1000`.
+This refusal carries no queue text. The lane checks the close for buffered
+events and skips the requested queue on either a mapping or a type failure
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1078`,
+`service/history/api/command_attr_validator.go:397-421` and
+`common/dynamicconfig/constants.go:494-498 @ v1.32.0`).
+
+The queue takes precedence over timeouts. For example, a workflow on a normal queue
 that requests `temporal-sys-per-ns-private` and a run timeout of −1 second
 gets the queue error (`service/history/api/command_attr_validator.go:418-433`,
 `common/tqid/task_queue_validator.go:74-85` and
@@ -469,6 +481,32 @@ do not block the close (`service/history/api/respondworkflowtaskcompleted/api.go
 and `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:934-944,1047-1060 @ v1.32.0`).
 The tentative close supplies inherited names. The runtime discards the
 transition before either run commits and follows normal task failure handling.
+
+#### Activity priority
+
+An invalid activity priority fails the workflow task at the scheduling
+command's position. For example, a key of −1 gives
+`BadScheduleActivityAttributes: invalid priorities: priority key can't be negative`.
+The edge keeps the failure with the command and preserves the queue for the
+check against the current run's queue. Queue validation, required activity ID
+and type, retry policy and ID and type byte limits all precede priority.
+Timeouts follow it (`service/history/api/command_attr_validator.go:81-129`,
+`chasm/lib/activity/validator.go:65-77,101-128` and
+`common/tqid/task_queue_validator.go:74-117 @ v1.32.0`).
+
+| First invalid priority field | Reason after `invalid priorities: ` |
+| --- | --- |
+| Negative priority key | `priority key can't be negative` |
+| Fairness key longer than 64 UTF-8 bytes | `fairness key length exceeds limit` |
+| Negative fairness weight | `must be greater than zero` |
+
+Zero weight passes. On the first attempt, the server discards the completion,
+records the cause and full message in `WorkflowTaskFailed` and returns the
+same message with `INVALID_ARGUMENT`. A repeated failure on a later attempt
+returns the error without another failure event
+(`common/priorities/priority_util.go:10-17,51-62`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:173-185,490-501,1555-1586,1614-1620`
+and `service/history/api/respondworkflowtaskcompleted/api.go:486-520,776-780,1123-1141 @ v1.32.0`).
 
 ## Data Models
 
@@ -793,6 +831,22 @@ reject the first name over 1,000 UTF-8 bytes, checking ID before type.
 A name of exactly 1,000 bytes passes that check.
 
 **Validates: Requirements 15.15**
+
+### Property 14: Effective workflow type length
+
+For any requested and inherited workflow types, a missing mapping SHALL win
+over either name. Otherwise the effective type SHALL fail before a timeout
+exactly when it exceeds 1,000 UTF-8 bytes.
+
+**Validates: Requirements 15.16**
+
+### Property 15: Activity priority order
+
+For any activity priority with valid preceding fields, the first invalid
+field in priority key, fairness key and weight order SHALL determine the
+task failure. A valid priority SHALL reach the activity command unchanged.
+
+**Validates: Requirements 15.17**
 
 ### Cross-spec invariant (owned by each delta spec)
 

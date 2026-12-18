@@ -1,0 +1,5 @@
+kind: fixed
+body: Continue-as-new fails the workflow task when the workflow type exceeds 1,000 UTF-8 bytes, before checking the task queue.
+time: 2026-12-18T19:15:22+00:00
+custom:
+    Slice: 1be43306-90e0-41f2-986d-a37ba75c8d3e

@@ -72,6 +72,7 @@ use tokeira_proto::{
     },
     workflowservice,
 };
+pub(crate) use tokeira_runtime::MAX_ID_LENGTH_LIMIT;
 use tokeira_runtime::{
     ComputeConfigScalingGroupUpdate, CreateDeployment, CreateVersion, DeleteDeployment,
     DeleteVersion, DeploymentPage, DeploymentView, DescribeVersion, ListDeployments,
@@ -3235,12 +3236,6 @@ fn require_non_empty(value: &str, field: &'static str) -> Result<(), ProtoConver
     }
     Ok(())
 }
-
-/// Maximum length of various server-side IDs (`limit.maxIDLength` default,
-/// `common/dynamicconfig/constants.go:423 @ v1.31.0`). Tokeira holds this as a
-/// constant rather than dynamic config: it is a behavioural limit, not a
-/// deployment-environment policy.
-pub(crate) const MAX_ID_LENGTH_LIMIT: usize = 1000;
 
 fn invalid_argument(text: &str) -> ProtoConversionError {
     ProtoConversionError::InvalidArgument(text.to_owned())
@@ -11012,6 +11007,47 @@ mod tests {
             let stats = task_queue_stats_to_proto(total.into());
             prop_assert_eq!((stats.tasks_add_rate, stats.tasks_dispatch_rate, stats.rate_limiting_active), expected(None));
             prop_assert_eq!(stats, broker_backlog_stats_to_proto(total));
+        }
+
+        // Feature: temporal-v1.32-compatibility, Property 15
+        // The first priority fault stays at the activity's command position.
+        #[test]
+        fn schedule_activity_priority_checks_key_then_fairness(
+            key in -1i32..=1, bytes in 62usize..=66, weight in -1i16..=1,
+        ) {
+            let priority = proto_common::Priority {
+                priority_key: key,
+                fairness_key: "é".repeat(bytes / 2) + &"a".repeat(bytes % 2),
+                fairness_weight: f32::from(weight),
+            };
+            let attrs = command::ScheduleActivityTaskCommandAttributes {
+                activity_id: "work".into(),
+                activity_type: Some(proto_common::ActivityType { name: "work".into() }),
+                task_queue: Some(taskqueue_proto::TaskQueue { name: "queue".into(), ..Default::default() }),
+                start_to_close_timeout: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+                priority: Some(priority.clone()),
+                ..Default::default()
+            };
+            let command = proto_command_to_workflow_command(command::Command {
+                attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(attrs)),
+                ..Default::default()
+            }, "default").unwrap();
+            let expected = if key < 0 { Some("priority key can't be negative") }
+                else if bytes > 64 { Some("fairness key length exceeds limit") }
+                else if weight < 0 { Some("must be greater than zero") } else { None };
+            match command {
+                WorkflowCommand::InvalidDuration { cause, message, task_queue, .. } => {
+                    prop_assert_eq!(cause, WorkflowTaskFailedCause::BadScheduleActivityAttributes);
+                    prop_assert_eq!(task_queue, "queue");
+                    prop_assert_eq!(message.strip_prefix("invalid priorities: "), expected);
+                    prop_assert!(expected.is_some());
+                }
+                WorkflowCommand::ScheduleActivity { priority: Some(actual), .. } => {
+                    prop_assert_eq!(expected, None);
+                    prop_assert_eq!(priority_from_kernel(&actual), priority);
+                }
+                other => prop_assert!(false, "unexpected {other:?}"),
+            }
         }
 
         // Feature: temporal-v1.32-compatibility, Property 13

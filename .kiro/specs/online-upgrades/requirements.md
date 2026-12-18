@@ -77,6 +77,9 @@ a durable row guarded by compare-and-swap, in the style of `crates/tokeira-runti
 - **Handover**: a process running alone giving its claim to a prepared successor, which takes it at once.
 - **Derivation version**: a number naming how a release derives a run's work rows from its state: workflow dispatch,
   activity dispatch and operation rows (`docs/architecture/042-durable-actionable-state.md`).
+- **Home-index walk**: a pass over every row of a shard's workflow-dispatch or activity-dispatch home index. It finds
+  rows that no queue index reaches: rows of closed runs, rows whose run no longer exists, and activity rows written
+  without a queue digest.
 - **Unresolved run**: a run whose Text visibility value the visibility pass can't recover from verified evidence.
 - **0.7.0 floor**: stores last run by 0.6.x or older are not upgraded directly; they pass through 0.9.x first.
 
@@ -94,6 +97,7 @@ What stops answering, in plain words:
 | Text matching switch | Nothing. Text queries keep 0.9.1's matching until the visibility pass finishes | — | The wait for the switch, never an answer |
 | Rollback before finishing | Each moved shard, as a rolling restart | As a rolling restart | As a rolling restart |
 | A store last run by 0.6.x or older | The new release refuses to start; the old one keeps serving | — | — |
+| First start on an empty store | Nothing yet: the service has never answered | As long as applying every migration, about 20 minutes on a fresh DSQL cluster in a live run | No |
 
 After finishing, rolling back is a restore from backup, and the command's plan says so before it is confirmed.
 
@@ -141,6 +145,12 @@ the campaign merges at its next checkpoint, where noted. Release facts come from
 - **The derived-row record exists.** `workflow_hot.derived_kinds` and `derived_kinds_seq` (V133, V134) say which work
   rows a run may hold, stamped with the sequence they describe. An older release's commit makes the stamp stop matching
   (`crates/tokeira-storage/src/dsql/run_repository/derived_record.rs`). Nothing records which derivation wrote them.
+- **The takeover walks both dispatch home indexes before the shard serves.** After repairing the recovery
+  candidates, `sweep_shard_inner` pages the complete workflow-dispatch and activity-dispatch home indexes and
+  reconciles every run it finds, so that rows of closed runs, rows whose run no longer exists and activity rows
+  without a queue digest are put right first (`crates/tokeira-runtime/src/recovery.rs`). The `activity-dispatch`
+  design requires it: rows without a queue digest "are enumerated by the home walk and rewritten from authority before
+  that execution home serves". The walk reads every dispatch row of the shard, so its time grows with stored rows.
 - **The takeover repair needs a silent shard:** "The caller must hold this execution home non-serving and exclude every
   authoritative writer for the whole acquisition" (`crates/tokeira-storage/src/api.rs`).
 - **Nothing durable says which release a node runs.** `RuntimeRegistration` carries a version to the controller, which
@@ -349,10 +359,16 @@ shard answers, so that no takeover waits for a repair.
 5. WHEN the floor reaches a release with a newer derivation, THE shard owner SHALL convert every run of the shard
    with an older stamp or a stale record, in the background, each in a transaction fenced by the shard lease and the
    run's transition sequence.
-6. WHILE a run waits for its conversion, a missing work row MAY delay that run's work until the pass reaches it, and a
-   stale one SHALL stay harmless: the start transition rejects a stale task row, and an operation executor re-checks
-   the run's state before it acts.
-7. THE takeover SHALL NOT repair derived rows.
+6. WHILE a run waits for its conversion, a missing work row, or an activity row without a queue digest, MAY delay that
+   run's work until the pass or a commit to the run reaches it, and a stale row SHALL stay harmless: the start
+   transition rejects a stale task row, and an operation executor re-checks the run's state before it acts.
+7. THE takeover SHALL NOT repair derived rows, and SHALL NOT walk the workflow-dispatch or activity-dispatch home
+   indexes.
+8. THE shard owner SHALL walk the workflow-dispatch and activity-dispatch home indexes in the background, and SHALL
+   reconcile each run it finds there, in a transaction fenced by the shard lease and the run's transition sequence:
+   rows no state derives are deleted, and activity rows without a queue digest are rewritten from the run's state.
+9. THE home-index walks SHALL run once on each shard when the floor first reaches a release whose takeover doesn't
+   walk the home indexes, and again whenever the floor reaches a release with a newer derivation.
 
 ### Requirement 11: Background conversions share one runner
 
@@ -446,8 +462,8 @@ design rests on evidence.
 
 1. THE implementation SHALL show, on a throwaway cluster deleted afterwards, that raising the floor conflicts with a
    concurrent lease take and a concurrent claim take that read it, and that only one of each pair commits.
-2. THE implementation SHALL measure the visibility pass and the derived-row conversion on a store of at least 100,000
-   runs, and report their DSQL reads and writes and their effect on live latency.
+2. THE implementation SHALL measure the visibility pass, the derived-row conversion and the home-index walks on a
+   store of at least 100,000 runs, and report their DSQL reads and writes and their effect on live latency.
 
 ### Requirement 17: Unchanged behaviour
 

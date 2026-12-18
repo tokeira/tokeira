@@ -115,9 +115,13 @@ In order:
     Remove the takeover repair's call from the acquisition once `durable-deadlines-immediate-serving` has landed;
     until then, leave the acquisition as it is.
     - _Requirements: 10.5, 10.6, 10.7_
-  - [ ] 6.5 Write the property test for Property 7
+  - [ ] 6.5 Move the workflow-dispatch and activity-dispatch home walks out of `sweep_shard_inner` and onto the runner,
+    as the `workflow-dispatch-home` and `activity-dispatch-home` conversions, started as the design says. Leave the
+    takeover walk in place until `durable-deadlines-immediate-serving` removes the takeover repair.
+    - _Requirements: 10.6, 10.7, 10.8, 10.9_
+  - [ ] 6.6 Write the property test for Property 7
     - **Property 7: A converted run's rows are exactly what its state derives**
-    - **Validates: Requirements 10.1, 10.2, 10.4, 10.5**
+    - **Validates: Requirements 10.1, 10.2, 10.4, 10.5, 10.8, 10.9**
 
 - [ ] 7. Checkpoint: below the floor nothing new is written; the runner converts behind live commits; the bar passes.
 
@@ -179,7 +183,8 @@ In order:
   - [ ] 13.1 On a throwaway cluster, deleted afterwards:
     - a rolling upgrade of three nodes from 0.9.2 to the release, a rollback before finishing, then the upgrade again
       and finishing;
-    - the visibility pass and the derived-row conversion on 100,000 runs, with their reads, writes and live latency.
+    - the visibility pass, the derived-row conversion and the home-index walks on 100,000 runs, with their reads,
+      writes and live latency.
     - _Requirements: 13.1, 16.2_
   - [ ] 13.2 Add a turmoil scenario for a rolling upgrade, a rollback, finishing and a handover, asserting the Target
     State.
@@ -202,7 +207,7 @@ In order:
     { "id": 3, "tasks": ["2.4", "2.5", "3.3", "3.5", "5.1", "6.1", "6.3", "10.2"] },
     { "id": 4, "tasks": ["2.6", "3.4", "5.2", "5.3", "6.2", "6.4"] },
     { "id": 5, "tasks": ["5.4", "5.5", "5.6", "6.5", "8.2", "8.3", "9.3"] },
-    { "id": 6, "tasks": ["8.4", "8.5", "9.1", "12.2"] },
+    { "id": 6, "tasks": ["6.6", "8.4", "8.5", "9.1", "12.2"] },
     { "id": 7, "tasks": ["3.6", "8.6", "9.2"] },
     { "id": 8, "tasks": ["8.7"] },
     { "id": 9, "tasks": ["13.1", "13.2", "13.3"] }

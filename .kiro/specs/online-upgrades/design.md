@@ -242,15 +242,33 @@ workflow. The command is a plan, confirm and apply in the AGENTS.md §4 style.
   `transition_seq`.
 - **When it runs.** It starts only when the floor reaches a release whose `DERIVATION_VERSION` is higher than its
   predecessor's. If 1.32 keeps version 1, it never runs.
+- **The home-index walks move here.** Today `sweep_shard_inner` walks the complete workflow-dispatch and
+  activity-dispatch home indexes before the shard serves. They find what no queue index reaches: rows of closed runs,
+  rows whose run no longer exists, and activity rows without a queue digest, which the queue index omits.
+  - **Two conversions.** `workflow-dispatch-home` and `activity-dispatch-home` page `list_workflow_dispatch_for_home`
+    and `list_activity_dispatch_home_page` on the runner below. They reconcile each run they find with today's repair
+    functions, fenced by the shard lease and the run's transition sequence. Repair of a run that no longer exists
+    deletes its rows.
+  - **When they run.** Once on each shard, when the floor first reaches a release whose takeover doesn't walk, which
+    is the release that brings `durable-deadlines-immediate-serving`; and again beside `derived-rows`, whenever the
+    derivation changes. Until that release, the takeover walk stays where it is.
+  - **While they run.** A stale row of a closed or vanished run is rejected by the start transition, and the discovery
+    pass that meets it deletes it. An activity row without a queue digest isn't offered until the walk or a commit to
+    its run rewrites it, so that activity waits but is never started wrongly. Every store run by 0.7.0 or later has
+    had such rows rewritten at each takeover, so few if any remain.
 
 ### The background conversion runner (`crates/tokeira-runtime/src/conversion.rs`, new)
 
 ```rust
+/// What a conversion pages: hot rows, or one of the two dispatch home indexes.
+pub enum Source { Hot, WorkflowDispatchHome, ActivityDispatchHome }
+
 pub trait Conversion: Send + Sync {
     fn name(&self) -> &'static str;
+    fn source(&self) -> Source;
     /// The floor at which the conversion starts.
     fn release(&self) -> Release;
-    /// From the narrow columns of a page of `workflow_hot`.
+    /// From the narrow columns of a page of `workflow_hot`; a home-index source converts every run it finds.
     fn needs(&self, row: &HotRowHeader) -> bool;
     /// In a transaction fenced by the shard lease and the run's sequence.
     async fn convert(&self, tx: &mut Tx, run: &HotRowHeader) -> Result<Converted>;
@@ -259,11 +277,11 @@ pub trait Conversion: Send + Sync {
 
 - **Progress rows.** `background_conversion(name, shard_id, release, position, completed_at)`. The owner of a shard
   creates the shard's row the first time it runs the conversion with the floor at `release`.
-- **How it runs.** While the shard answers, the owner pages `workflow_hot` for the shard by primary key, 100 rows at a
-  time, in the `Maintenance` class, with 16 runs in flight. It moves `position` after each page. A conflict with a live
+- **How it runs.** While the shard answers, the owner pages the conversion's source for the shard in key order, 100
+  rows at a time, in the `Maintenance` class, with 16 runs in flight. It moves `position` after each page. A conflict with a live
   commit is skipped, because a commit of the current release leaves the run converted.
 - **Completion.** A conversion is complete when every shard's row has `completed_at`. `upgrade-status` reports it.
-- **Users.** `derived-rows` above, and the deadline record of `durable-deadlines-immediate-serving`, whose `needs` is
+- **Users.** `derived-rows` and the two home-index walks above, and the deadline record of `durable-deadlines-immediate-serving`, whose `needs` is
   `next_due_seq IS DISTINCT FROM transition_seq`.
 - **What the runner reports.** `older_release_may_write()` is true while the cached floor is below the binary's own
   release. `conversion_complete(name)` is true once every shard's row has `completed_at`. A component that keeps a
@@ -308,7 +326,9 @@ dropped by contract migrations in a later release, which needs a floor at or abo
 
 ### Embedded migration (`crates/tokeira-engine/src/lib.rs`, `crates/tokeira-storage/src/dsql/migration.rs`)
 
-- **Start on an empty store** still creates the schema. Index builds on an empty table are immediate.
+- **Start on an empty store** still creates the schema, because nothing has been served yet. That takes as long as
+  applying every migration: 1,209 seconds on a fresh DSQL cluster in a live run. It doesn't grow with data, and it
+  happens once.
 - **Start on a store holding data** never applies migrations and never waits for a build. It refuses with "call
   `Engine::migrate` first" when migrations are missing.
 - **`Engine::migrate`** runs the schema command's steps without a runtime, so a host can call it while the previous
@@ -391,10 +411,12 @@ but verified evidence. The marker completes only after every run has been reache
 
 ### Property 7: A converted run's rows are exactly what its state derives
 
-*For any* mix of stamps, stale records and concurrent commits, after the pass every run's work rows equal what its
-state derives under the derivation in force, and its stamp is current. A commit of the current release leaves the same.
+*For any* mix of stamps, stale records, rows of closed or vanished runs, activity rows without a queue digest, and
+concurrent commits, after the passes every run's work rows equal what its state derives under the derivation in force,
+its stamp is current, and no dispatch row remains that no state derives. A commit of the current release leaves the
+same for its run.
 
-**Validates: Requirements 10.1, 10.2, 10.4, 10.5**
+**Validates: Requirements 10.1, 10.2, 10.4, 10.5, 10.8, 10.9**
 
 ### Property 8: The runner is resumable and never overwrites a newer commit
 
@@ -478,7 +500,8 @@ release's decoders accept every stored value.
 - **DSQL integration tests**, on a throwaway cluster deleted afterwards:
   - the floor raise conflicting with a concurrent lease take, claim take and renewal;
   - a rolling upgrade of three nodes from 0.9.2 to the new release with a rollback before finishing;
-  - the visibility pass and the derived-row conversion on 100,000 runs, with their reads, writes and live latency.
+  - the visibility pass, the derived-row conversion and the home-index walks on 100,000 runs, with their reads, writes
+    and live latency.
 - **0.9.2.** Its own tests, plus a mixed run against a store migrated by the new release.
 - **Simulation.** A turmoil scenario runs a rolling upgrade, a rollback, finishing, and a process-alone handover, and
   asserts the Target State.
@@ -502,5 +525,7 @@ release's decoders accept every stored value.
   - `outbound-dispatch-recovery`: its cutover retires;
   - `bounded-visibility-apply`: the copy retires;
   - `dsql-derived-row-record`: the stamp;
+  - `activity-dispatch` and `workflow-dispatch`: the home walks leave the takeover and run in the background, and
+    rows without a queue digest may wait for them;
   - `single-node-claim`: the handover;
   - `durable-deadlines-immediate-serving`: its deadline conversion runs on the runner.

@@ -25,10 +25,16 @@ The controller also has two gaps that leave shards unanswered. It notices a lost
 closes, so a host that vanishes without closing it is never noticed. And a node doesn't release its leases when it
 shuts down, so the next owner waits up to 30 seconds for them to expire.
 
+A process running alone, without a controller, has a longer gap. This is a `tokeirad` with no controller, or an
+embedded engine. Its commits carry no fence, so after it crashes its replacement waits for the single-node claim to
+expire, up to 60 seconds, and then 5 more minutes in case a transaction the dead process began still commits.
+
 This feature makes every deadline durable and time-ordered, as user timers already are, and lets a shard answer as
 soon as its lease is fenced. Overdue work is then found by its due time and caught up while the shard answers. CHASM
 executions get a home shard and a due time. The controller notices a lost node from its silence and hands its shards
-over without waiting for expiry, and a node releases its leases when it shuts down.
+over without waiting for expiry, and a node releases its leases when it shuts down. A process running alone fences
+its commits by its leases, as a node under a controller does, so its replacement answers once the claim lapses, with
+no extra wait.
 
 The rule this serves is AGENTS.md §13: nothing at start, shard takeover or lease renewal may hold serving for a time
 that grows with stored data.
@@ -36,7 +42,8 @@ that grows with stored data.
 Scope:
 
 - the DSQL store, the runtime's shard acquisition and timeout tracking, the deadline scanner, the CHASM outbox and its
-  visibility repair, the engine's start path, and the controller's membership;
+  visibility repair, the engine's start path, the controller's membership, and the single-node claim of a process
+  running alone;
 - the in-memory store keeps working, and gains the same deadline function so the two stores behave alike.
 
 Out of scope:
@@ -80,6 +87,11 @@ doesn't change (AGENTS.md §2).
 - **Planned handover**: a shard leaving a node that is still alive: a rebalance, a drain or a graceful shutdown.
 - **Lost node**: a node the controller has declared gone, because its stream closed or its heartbeats stopped.
 - **Directive**: a controller message telling a node which shards to acquire and which to hand over.
+- **Process running alone**: a `tokeirad` without a controller, or an embedded engine. It assigns itself every shard.
+- **Single-node claim**: the row of `tokeira_control_lease` that a process running alone holds, `tokeirad-owner` or
+  `embedded-owner`, so that only one such process serves a store (`single-node-claim`, `managed-embedded-dsql`).
+- **Quiescence**: the wait a process makes after it takes over an expired claim, before it admits work
+  (`EXPIRED_TAKEOVER_QUIESCENCE`).
 
 ## Target State
 
@@ -93,6 +105,8 @@ Nothing a node does before a shard answers reads rows whose number grows with st
 | Rebalance or drain | The moved shard | The old owner drains its commits in flight, releases the lease, and the new owner writes it. About a second. | No |
 | Graceful shutdown under a controller | Each of the node's shards | As a rebalance | No |
 | Embedded engine start | As process start | As process start | No |
+| Crash of a process running alone | The whole service | Until the replacement starts and the claim lapses, at most 6 seconds after the dead process's last renewal, then one lease write per shard | No |
+| Graceful stop of a process running alone | The whole service | Commits in flight drain, at most 5 seconds; the claim is released; the replacement starts and writes one lease per shard | No |
 
 Overdue work is caught up while the shard answers, oldest first, under catch-up pacing. A large backlog slows the
 catch-up, never the shard's answers.
@@ -159,6 +173,16 @@ All Tokeira paths are at the Temporal 1.32 campaign's tip, the code this feature
   swept. Acquisitions run before handovers.
 - **Leases aren't released at shutdown.** Only `apply_drain` releases a lease, through the epoch-checked
   `relinquish_bundle`. A shutdown leaves the leases to expire.
+- **A process running alone writes unfenced.** Its shard owner has no owner name, so `write_fence` returns
+  `WriteFence::Unfenced` for every shard (`crates/tokeira-runtime/src/shard.rs`) and its commits read no lease. Only its
+  single-node claim keeps a second process out (`crates/tokeira-engine/src/node_claim.rs`).
+- **So its replacement waits after a crash.** The claim is held for 60 seconds and renewed every 20
+  (`OWNER_LEASE_DURATION`, `OWNER_RENEW_INTERVAL`, `crates/tokeira-storage/src/dsql/control_lease.rs`). A process that
+  takes over an expired claim then waits `EXPIRED_TAKEOVER_QUIESCENCE`, 5 minutes, "bounded by DSQL's transaction
+  limit", before it admits work. A stopping process waits up to 30 seconds for admitted work before it releases the
+  claim (`RELEASE_DRAIN_TIMEOUT`).
+- **The fence needs no renewal.** The commit fence reads `owner, epoch` `FOR KEY SHARE` and compares both. It doesn't
+  read the expiry (`FENCE_READ`, `crates/tokeira-storage/src/dsql/run_repository/mod.rs`).
 
 The target behaviour, from Temporal v1.32.0:
 
@@ -186,6 +210,9 @@ The target behaviour, from Temporal v1.32.0:
 - **A lost host is noticed by its silence.** Membership runs on ringpop's failure detector, which notices a host that
   stops answering probes, and shards move when the ring changes (`common/membership/ringpop/monitor.go @ v1.32.0`).
   Closing a shard writes nothing (`service/history/shard/controller_impl.go:189-201 @ v1.32.0`).
+- **A stale owner's late write fails, and nobody waits for it.** Every execution write read-locks the shard row in its
+  own transaction and compares the range ID (`common/persistence/sql/shard.go:151-175 @ v1.32.0`), and a new owner
+  raises the range ID before it serves (`service/history/shard/context_impl.go:1160 @ v1.32.0`).
 
 ## Requirements
 
@@ -451,5 +478,29 @@ nothing a client sees changes.
 2. THE public API SHALL NOT change, and SHALL behave as Temporal v1.32.0 does for the same execution lineage.
 3. THE runtime's trackers SHALL CONTINUE TO fire deadlines from memory for precise timing.
 4. THE timer scanner, the dispatch discovery passes and the operation scanners SHALL CONTINUE TO work as they do.
-5. THE scan cadence, the look-ahead window and the heartbeat and loss intervals SHALL be constants, not dynamic
-   configuration.
+5. THE scan cadence, the look-ahead window, the heartbeat and loss intervals, and the single-node claim's hold and
+   renewal intervals SHALL be constants, not dynamic configuration.
+
+### Requirement 17: A process running alone is replaced within seconds
+
+**User Story:** As an operator running Tokeira as one process, I want a crash to cost seconds, so that a single
+process is as responsive as one process can be.
+
+#### Acceptance Criteria
+
+1. WHILE a process runs alone, THE runtime SHALL fence every commit by its shard's lease, with the process as the
+   owner, as it does for a node under a controller.
+2. WHEN a process running alone takes the single-node claim, THE process SHALL take every shard's lease at a new
+   epoch before it admits work.
+3. IF a process that was replaced still has a transaction in flight, THEN THE lease fence SHALL fail that transaction's
+   commit once its replacement's lease write commits.
+4. THE implementation SHALL list every write a process running alone makes, and SHALL fence each one by the lease or
+   record why it is safe when it lands after a takeover.
+5. WHEN every such write is fenced or recorded as safe, THE claim takeover SHALL admit work without a quiescence.
+6. THE single-node claim SHALL be held for 6 seconds and renewed every 2 seconds.
+7. WHILE a process running alone can't confirm its claim, THE process SHALL keep admitting work and retry the renewal.
+8. WHEN a renewal or a fenced commit finds another owner, THE process SHALL stop admitting work for good.
+9. WHEN a process running alone stops gracefully, THE process SHALL drain its commits in flight for at most 5 seconds
+   and then release the claim.
+10. WHILE another process holds the claim, THE process SHALL CONTINUE TO retry for one hold and one renewal interval
+    and then refuse to start.

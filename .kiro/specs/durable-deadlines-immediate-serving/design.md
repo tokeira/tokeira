@@ -18,10 +18,14 @@ it either isn't needed or runs while the shard answers:
   The lease's epoch, not its expiry, is what keeps a stale owner from committing, so the takeover is safe at once.
 - **A node releases its leases when it shuts down**, after draining its commits in flight, and applies directives off
   its heartbeat path.
+- **A process running alone fences its commits by its leases**, as a node under a controller does. Its replacement
+  takes every lease at a new epoch, so a late commit of the dead process fails, and the 5-minute quiescence after an
+  expired claim goes. The claim lapses after 6 seconds instead of 60.
 
 The availability effect, in plain words: nothing stops answering because of stored data. A shard is unanswered for
 one lease write after a start or a planned move, and for about 5 seconds of silence plus one lease write after a node
-dies. Overdue work fires while the shard answers, oldest first, behind live traffic.
+dies under a controller. A process running alone that crashes is replaced at most 6 seconds after its last claim
+renewal, plus its replacement's start. Overdue work fires while the shard answers, oldest first, behind live traffic.
 
 Sources: the current code at the Temporal 1.32 campaign's tip; Temporal v1.32.0 for the observable behaviour
 (AGENTS.md §8); `docs/architecture/042-durable-actionable-state.md` and `090-failover-and-recovery.md`, whose direction
@@ -312,6 +316,33 @@ On shutdown under a controller, for each owned shard: stop admitting new work, w
 seconds), then `relinquish_bundle` with the current epoch. The heartbeat that follows reports the release, and the
 controller directs a new owner at once. A shard whose release fails expires as today.
 
+### A process running alone (`crates/tokeira-engine/src/node_claim.rs`, `self_assign_dsql_shards` in `crates/tokeira-engine/src/lib.rs`, `crates/tokeira-runtime/src/shard.rs`, `crates/tokeira-storage/src/dsql/control_lease.rs`)
+
+- After it takes the single-node claim, `self_assign_dsql_shards` relinquishes and takes every lease as it does today,
+  under the process's own owner name, and records each epoch in the runtime's shard owner. The runtime then calls
+  `fence_writes` with that name, so `write_fence` returns `WriteFence::Lease` for every shard, as under a controller.
+- Each relinquish and take changes the epoch, a key column. Of two conflicting transactions DSQL fails the one that
+  commits last (`bundle-lease-fence`), so every transaction of the previous process that read the old epoch
+  `FOR KEY SHARE` fails if it commits after the take. That is what makes the quiescence unnecessary.
+- The process doesn't renew its shard leases. The fence compares owner and epoch, not expiry, and the claim keeps a
+  second process out.
+- The quiescence goes only once every write the process makes is fenced or recorded as safe when it lands after a
+  takeover. The list, kept in this section when the work is done, starts from these paths:
+  - commits through `commit_transition`, with the timer, dispatch and operation rows they write: fenced;
+  - outbound delivery, which carries its source's fence;
+  - publication through the guarded visibility sink, which orders publications by version;
+  - the deployment registry's compare-and-swap commits;
+  - bulk writes, which carry the epoch they started under (Requirement 8);
+  - claim renewal and release, conditioned on the owner and the claim's fence token.
+  A path found unfenced and unsafe gets the lease fence.
+- The claim's constants become: held for 6 seconds (`OWNER_LEASE_DURATION`), renewed every 2 (`OWNER_RENEW_INTERVAL`),
+  a failed renewal retried every 500 ms, a held claim tried for 8 seconds before refusing to start (`ACQUIRE_WINDOW`),
+  and commits drained for at most 5 seconds before release (`RELEASE_DRAIN_TIMEOUT`). `EXPIRED_TAKEOVER_QUIESCENCE` and
+  the hold's `Quiescing` phase go.
+- Admission no longer closes at a local deadline. Safety now rests on the fence, so a renewal that fails only retries.
+  The gate closes for good when a renewal finds another owner, or a fenced commit finds the lease moved.
+- Cost: a renewal every 2 seconds is 30 writes a minute for the whole process, against 3 today.
+
 ## Data Models
 
 | Table | Column or index | Type | Written by | Read by |
@@ -421,6 +452,22 @@ release failed, expiring; no commit lands after its shard's release.
 
 **Validates: Requirements 13.1, 13.3**
 
+### Property 13: A replaced process never commits late
+
+*For any* interleaving of a process's transactions in flight with a replacement's claim takeover and lease takes, no
+transaction of the first process commits after the replacement's take of that shard's lease commits, and the
+replacement admits work without a quiescence.
+
+**Validates: Requirements 17.1, 17.2, 17.3, 17.5**
+
+### Property 14: The claim closes admission only for another owner
+
+*For any* sequence of renewal outcomes under a paused clock, admission stays open through failed renewals, closes for
+good at the first renewal or fenced commit that finds another owner, and a waiting process takes an unrenewed claim
+no later than one hold after its last renewal.
+
+**Validates: Requirements 17.6, 17.7, 17.8, 17.10**
+
 ## Error Handling
 
 | Condition | Internal handling | External effect |
@@ -434,6 +481,8 @@ release failed, expiring; no commit lands after its shard's release.
 | Directed takeover conflicts repeatedly | Fall back to taking the lease at expiry | The shard answers at expiry, as today |
 | Release at shutdown fails | Lease expires | The shard answers after expiry, as today |
 | Bulk-write abandonment fails | Retried in the background, fenced | None for other runs |
+| Claim renewal fails, alone | Retried every 500 ms; admission stays open | None |
+| Renewal or fenced commit finds another owner, alone | Admission closes for good; the process stops | Requests to this process fail with today's unavailable error; the replacement answers |
 
 ## Departures From Temporal v1.32.0
 
@@ -444,6 +493,7 @@ release failed, expiring; no commit lands after its shard's release.
 | Pacing catch-up | Fixed per-shard and host-wide read rates from dynamic config (`service/history/queue_factory_base.go:229-233`) | The `Maintenance` DSQL class and a fixed number of checks in flight | Tokeira sets no rates from configuration (load-driven admission). |
 | Detecting a lost host | ringpop's gossip failure detector (`common/membership/ringpop/monitor.go`) | The controller's heartbeat silence, 5 s | Tokeira's membership runs through its controller, not gossip. |
 | Taking a lost host's shard | A range-ID bump on the shard row as soon as the ring changes | An epoch bump on the lease row, conditioned on the lost owner and epoch, as soon as the controller declares the node lost | Same mechanism; the lease also carries an expiry, kept only as the fallback. |
+| A process running alone | No such mode; every execution write compares the shard's range ID, and a new owner raises it before serving (`common/persistence/sql/shard.go:151-175`, `service/history/shard/context_impl.go:1160`) | Commits fenced by lease epoch; a replacement takes every lease at a new epoch; the claim keeps a second process out | Same mechanism; the claim only replaces the ring's single owner. |
 | Handover at shutdown | Closing a shard writes nothing (`service/history/shard/controller_impl.go:189-201`) | Release after draining | Tokeira's leases otherwise wait for expiry; the release makes a planned handover immediate. |
 | Namespaces at start | Listed once before serving when the store has no watch (`common/namespace/nsregistry/registry.go:216-238`) | Loaded by key on first use, full refresh in the background | AGENTS.md §13: start must not grow with stored data. |
 | A task that can't be processed | Dropped with metrics, or moved to a dead-letter queue where enabled (`service/history/queues/executable.go:159-161`) | Kept, with its due time moved out by a backoff | Keeping it loses nothing and lets a later release serve it. |
@@ -456,13 +506,16 @@ release failed, expiring; no commit lands after its shard's release.
   `next_due` and `recovery_entries`; Properties 3, 4, 5 and 7 in `crates/tokeira-runtime`, over a model shard with the
   real kernel, the in-memory store and a paused clock; Property 6 with a statement-counting repository over generated
   shard contents; Property 8 in the CHASM runtime; Properties 10–12 in `crates/tokeira-controller` and the membership
-  client under a paused clock.
+  client under a paused clock; Property 13 in `crates/tokeira-runtime` over a model of two processes, the lease table
+  and transactions held open across a takeover; Property 14 over the claim's pure decision functions in
+  `crates/tokeira-engine/src/node_claim.rs`.
 - **Model check.** `spec/tla/30_bundle_lease.tla` gains the directed takeover; TLC checks the three existing properties.
 - **Unit tests** for fixed edges: each deadline kind's time; a run with only a normal waiting task has no due time; a
   speculative task's deadline after an owner change; a closed run leaves the index; an unregistered archetype's error.
 - **DSQL integration tests** on a throwaway cluster: the statement budget with the record (no added statement); the
   write cost of the record and index through the lifecycle; a takeover of a shard with 100,000 runs pending, its reads
-  and its time to answer; a directed takeover racing a stale owner's commits.
+  and its time to answer; a directed takeover racing a stale owner's commits; a process running alone stopped with a
+  transaction held open, its replacement's time to answer, and the held transaction's failed commit.
 - **Simulation.** The turmoil scenarios gain a node that vanishes without closing its connection, and a rolling restart;
   both assert that every shard answers within the bounds of the Target State.
 
@@ -473,5 +526,7 @@ release failed, expiring; no commit lands after its shard's release.
 - `docs/architecture/090-failover-and-recovery.md`: acquisition is the lease write; catch-up runs while serving.
 - `recovery-index`: `recovery_needed` is retired once the conversion completes; `recovery_entries` stays.
 - `runtime-sweeper-recovery` and `shard-placement-membership`: the sweep before serving and the `Sweeping` state go.
-- `bundle-lease-fence`: the directed takeover joins the protocol and its model.
+- `bundle-lease-fence`: the directed takeover joins the protocol and its model, and a process running alone is fenced.
+- `single-node-claim` and `managed-embedded-dsql`: the claim's constants shorten, the quiescence goes, and admission
+  closes only for another owner.
 - `crates/tokeira-storage/AGENTS.md`: the new migrations in its list.

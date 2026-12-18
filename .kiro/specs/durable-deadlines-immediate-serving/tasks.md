@@ -13,7 +13,7 @@ In order:
 3. serving at the lease;
 4. CHASM;
 5. start reads;
-6. the controller, directives and shutdown;
+6. the controller, directives, shutdown, and fencing a process running alone;
 7. the transition on existing stores;
 8. the live proof, the documents this changes, and the specs it supersedes.
 
@@ -117,7 +117,7 @@ In order:
 
 - [ ] 8. Checkpoint: start reads no stored data that grows with use; the bar passes.
 
-- [ ] 9. The controller, directives and shutdown
+- [ ] 9. The controller, directives, shutdown and a process running alone
   - [ ] 9.1 Send heartbeats every second from their own task; apply directives on a second task, one at a time,
     handovers first.
     - _Requirements: 11.1, 12.1, 12.2, 12.3_
@@ -142,6 +142,21 @@ In order:
   - [ ] 9.8 Write the property test for Property 12
     - **Property 12: Shutdown hands every shard over**
     - **Validates: Requirements 13.1, 13.3**
+  - [ ] 9.9 Fence a process running alone: after the claim, take every lease at a new epoch under the process's owner
+    name, record the epochs in the shard owner and call `fence_writes`; leave the leases unrenewed.
+    - _Requirements: 17.1, 17.2, 17.3_
+  - [ ] 9.10 List every write a process running alone makes; fence each by the lease or record in the design why it is
+    safe when it lands after a takeover; then remove `EXPIRED_TAKEOVER_QUIESCENCE` and the `Quiescing` phase.
+    - _Requirements: 17.4, 17.5_
+  - [ ] 9.11 Write the property test for Property 13
+    - **Property 13: A replaced process never commits late**
+    - **Validates: Requirements 17.1, 17.2, 17.3, 17.5**
+  - [ ] 9.12 Shorten the claim: hold 6 s, renewal every 2 s, retry every 500 ms, try a held claim for 8 s, drain at
+    most 5 s; close admission only when a renewal or a fenced commit finds another owner.
+    - _Requirements: 17.6, 17.7, 17.8, 17.9, 17.10, 16.5_
+  - [ ] 9.13 Write the property test for Property 14
+    - **Property 14: The claim closes admission only for another owner**
+    - **Validates: Requirements 17.6, 17.7, 17.8, 17.10**
 
 - [ ] 10. The transition on existing stores
   - [ ] 10.1 Keep today's candidate pass, without the repair, as a background pass after the shard answers, under
@@ -155,14 +170,15 @@ In order:
 
 - [ ] 11. Live proof and documents
   - [ ] 11.1 On a throwaway cluster, deleted afterwards: a takeover of a shard holding 100,000 runs with pending work,
-    its reads and its time to answer, before and after; a directed takeover racing a stale owner's commits.
-    - _Requirements: 15.2_
+    its reads and its time to answer, before and after; a directed takeover racing a stale owner's commits; a process
+    running alone stopped with a transaction held open, its replacement's time to answer and the held commit's failure.
+    - _Requirements: 15.2, 17.3_
   - [ ] 11.2 Add turmoil scenarios for a node that vanishes without closing its connection and for a rolling restart,
     asserting the Target State's bounds.
     - _Requirements: 1.1, 11.2, 13.1_
   - [ ] 11.3 Update `docs/architecture/042-durable-actionable-state.md`, `docs/architecture/090-failover-and-recovery.md`
     and the specs this changes (`recovery-index`, `runtime-sweeper-recovery`, `shard-placement-membership`,
-    `bundle-lease-fence`) to the contract as it now stands.
+    `bundle-lease-fence`, `single-node-claim`, `managed-embedded-dsql`) to the contract as it now stands.
     - _Requirements: 16.1, 16.2, 16.3, 16.4_
 
 - [ ] 12. Checkpoint: the full bar passes; the live results are recorded here.
@@ -175,10 +191,10 @@ In order:
     { "id": 0, "tasks": ["1.1", "1.2"] },
     { "id": 1, "tasks": ["1.3", "1.4"] },
     { "id": 2, "tasks": ["1.5", "1.6"] },
-    { "id": 3, "tasks": ["3.1", "3.2", "4.5", "6.1", "7.1", "7.2", "7.3", "7.4", "9.1", "9.3"] },
-    { "id": 4, "tasks": ["3.3", "4.6", "6.2", "6.3", "9.2", "9.4", "9.5"] },
-    { "id": 5, "tasks": ["3.4", "6.4", "9.6", "9.7"] },
-    { "id": 6, "tasks": ["3.5", "3.6", "3.7", "4.1", "9.8"] },
+    { "id": 3, "tasks": ["3.1", "3.2", "4.5", "6.1", "7.1", "7.2", "7.3", "7.4", "9.1", "9.3", "9.9"] },
+    { "id": 4, "tasks": ["3.3", "4.6", "6.2", "6.3", "9.2", "9.4", "9.5", "9.10"] },
+    { "id": 5, "tasks": ["3.4", "6.4", "9.6", "9.7", "9.11", "9.12"] },
+    { "id": 6, "tasks": ["3.5", "3.6", "3.7", "4.1", "9.8", "9.13"] },
     { "id": 7, "tasks": ["4.2", "4.3", "4.4", "7.5"] },
     { "id": 8, "tasks": ["10.1", "10.2"] },
     { "id": 9, "tasks": ["11.1", "11.2", "11.3"] }

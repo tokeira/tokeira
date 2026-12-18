@@ -443,3 +443,12 @@ has a required property-based test task. Corpus checkpoints run the named suites
       the fork. Runtime tests cover `NONE`, buffered events with every type
       excluded, and stopping before the next run when the base is older.
     - _Requirements: 13.24, 13.26_
+
+  - [x] 3.19 Follow a change of current run while acquiring the workflow.
+    - DONE. A call that finds the current run closed confirms the pointer
+      and retries once if it moved. Query, history and activity task
+      responses by ID keep the run they resolve before taking the lease.
+      Wire tests commit continue-as-new during cancel, terminate, signal,
+      describe, options, delete and reset. They also cover a close without
+      a successor and two successive moves.
+    - _Requirements: 13.28_

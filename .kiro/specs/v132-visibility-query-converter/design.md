@@ -350,7 +350,7 @@ prefix. For example, the failure may be buffered while a task started
 inline is running, and the reset may go back to that task. Tokeira
 reapplies a start failure once if it matches a pending child or one of
 those refused starts. Because Tokeira keys pending children by workflow
-ID, a refused start has no pending child to retry. For each refusal still
+ID, a refused start has no start task to regenerate. For each refusal still
 unanswered after reapply, Tokeira records `WORKFLOW_ALREADY_EXISTS` in
 the reset batch immediately after scheduling the new workflow task.
 
@@ -359,9 +359,11 @@ as a pending child and regenerates its start task
 (`service/history/workflow/mutable_state_impl.go:6386-6413 @ v1.32.0`,
 `service/history/ndc/state_rebuilder.go:141 @ v1.32.0`,
 `service/history/workflow/task_refresher.go:501-538 @ v1.32.0`).
-That task first tries to reconnect. If the latest run for the child ID
-has the same parent workflow ID and the same original parent run,
-the task records `ChildWorkflowExecutionStarted` for this initiation
+That task first tries to reconnect. The latest run for the child ID
+must name this workflow ID as its parent. Its parent run must be this
+run's original run or have the same original run as this run
+(`service/history/transfer_queue_active_task_executor.go:1207-1242 @ v1.32.0`).
+When both checks pass, the task records `ChildWorkflowExecutionStarted` for this initiation
 with the child chain's first run ID. This applies whether the latest run
 is running or closed, under every reuse policy. Otherwise the task
 attempts a start under the usual conflict and reuse policies
@@ -386,7 +388,7 @@ in-flight workflow task and flushes a buffered child completion. The
 reset records the completion and retires the child. If a later run is
 current, its termination batch contributes nothing
 (`service/history/api/resetworkflow/api.go:233-259 @ v1.32.0`,
-`service/history/ndc/workflow_resetter.go:179-203,698-711,730-734,949-973,1038-1102,1380-1391 @ v1.32.0`,
+`service/history/ndc/workflow_resetter.go:179-203,698-711,730-734,949-1013,1038-1102,1380-1391 @ v1.32.0`,
 `service/history/workflow/util.go:27-51,98-125 @ v1.32.0`).
 
 A system Nexus signal-with-start checks search attributes and priority
@@ -566,25 +568,75 @@ changes nothing if a cancel was already requested
 `service/history/api/consistency_checker.go:186-198,229-272 @ v1.32.0`,
 `service/frontend/workflow_handler.go:2239-2269,2443-2481 @ v1.32.0`,
 `service/history/consts/const.go:51,55 @ v1.32.0`). When the current run
-it loaded has closed, v1.32.0 reads the current run again under the lock
-and answers `Unavailable`, for a retry, if another run has become
-current. The edge picks the run by the same rule but reads the current
-run once, before the transition, so a call that races a new run acts on
-the run it read. It passes the first execution run ID as sent to the
-kernel, which compares it with the stored first run ID, in its standard
-form, in the transition that acts on the run, so the comparison and the
-act see the same run. A run stored without a first run ID began its own
-chain. Pause and unpause
-load the run the request names in the same way
-(`service/history/api/pauseworkflow/api.go:38-56 @ v1.32.0`,
-`service/history/api/unpauseworkflow/api.go:38-61 @ v1.32.0`). Signal,
-reset, delete, describe, query, update, update options and the activity
-calls by workflow also load the run the request names, or the current run
-for an empty ID. Signal-with-start names no run and acts on the current
-run. A run ID that names no run gives `NotFound` with
+it loaded has closed, v1.32.0 reads the current run again under the lock.
+Tokeira passes the first execution run ID as sent to the kernel, which
+compares it with the stored first run ID in its standard form in the
+transition that acts on the run. A run stored without a first run ID
+began its own chain. Signal-with-start names no run and acts on the
+current run. A run ID that names no run gives `NotFound` with
 `workflow execution not found for workflow ID "<id>" and run ID "<id>"`,
 with the run ID in its standard form
 (`common/persistence/execution_manager.go:474-481 @ v1.32.0`).
+
+**A call that finds the current run closed checks the pointer again.**
+For example, if a workflow continues as new between a cancel's lookup
+and its transition, the cancel follows the successor. If the workflow
+finishes without a successor, the cancel succeeds and changes nothing.
+A request that names a specific run stays with it.
+
+The check applies when history receives an empty run ID for the lease.
+This includes terminate, cancel, pause, unpause, signal, update, workflow
+options, sticky queue reset, delete, reset and describe. It also includes
+pause, unpause, reset and options for activities within a workflow
+(`service/history/api/update_workflow_util.go:14-34 @ v1.32.0`,
+`service/history/api/pauseworkflow/api.go:38-56 @ v1.32.0`,
+`service/history/api/unpauseworkflow/api.go:38-56 @ v1.32.0`,
+`service/history/api/signalworkflow/api.go:34-57 @ v1.32.0`,
+`service/history/api/updateworkflow/api.go:74-90,109-125 @ v1.32.0`,
+`service/history/api/updateworkflowoptions/api.go:47-61 @ v1.32.0`,
+`service/history/api/resetstickytaskqueue/api.go:26-43 @ v1.32.0`,
+`service/history/api/deleteworkflow/api.go:25-52 @ v1.32.0`,
+`service/history/api/resetworkflow/api.go:56-73,86-116 @ v1.32.0`,
+`service/history/api/describeworkflow/api.go:77-88 @ v1.32.0`,
+`service/history/api/pauseactivity/api.go:26-38 @ v1.32.0`,
+`service/history/api/unpauseactivity/api.go:26-42 @ v1.32.0`,
+`service/history/api/resetactivity/api.go:24-38 @ v1.32.0`,
+`service/history/api/updateactivityoptions/api.go:56-66 @ v1.32.0`).
+
+Query and history fill in an empty run ID before taking the lease, as do
+activity task heartbeat, completion, failure and cancellation by ID. They
+stay with the first run they resolve, even if it closes. History page
+tokens keep that run ID
+(`service/history/api/queryworkflow/api.go:52-73 @ v1.32.0`,
+`service/history/api/get_workflow_util.go:43-67,307-315 @ v1.32.0`,
+`service/history/api/getworkflowexecutionhistory/api.go:155-165,273-286 @ v1.32.0`,
+`service/history/api/getworkflowexecutionhistoryreverse/api.go:44-51,83-92 @ v1.32.0`,
+`service/history/api/activity_util.go:26-40 @ v1.32.0`,
+`service/history/api/consistency_checker.go:187-198 @ v1.32.0`).
+
+Each attempt reads one run or submits its own fenced transition. A
+closed refusal or a closed cancel has no effect to repeat. Delete checks
+before removing a closed run and stays with a run it terminated itself.
+Reset checks the base before validation and fences the current pointer
+at publication. Both stores publish the successor and the current
+pointer together for continue-as-new, retry, cron, reset and ID reuse.
+If the close reserves a successor for later publication, the closed run
+remains current until publication. Once the call observes a committed
+close, a pointer read therefore identifies either the same closed run
+or its replacement.
+
+Only a changed pointer triggers another attempt. The edge repeats the
+lookup and operation once after the history service's 50 ms interval
+with jitter from 40 ms up to 50 ms exclusive. Each attempt checks the
+pointer on a closed result at most once. A second move gives
+`Unavailable` with `unable to locate current workflow execution`
+(`service/history/api/consistency_checker.go:255-272 @ v1.32.0`,
+`service/history/consts/const.go:29-30 @ v1.32.0`,
+`service/history/api/retry_util.go:12-18 @ v1.32.0`,
+`service/history/fx.go:264-268 @ v1.32.0`,
+`common/rpc/interceptor/retry.go:29-43 @ v1.32.0`,
+`common/util.go:55-56,225-227 @ v1.32.0`,
+`common/backoff/retrypolicy.go:143-145,173-184 @ v1.32.0`).
 
 | Incoming value | Where it reaches text |
 |---|---|

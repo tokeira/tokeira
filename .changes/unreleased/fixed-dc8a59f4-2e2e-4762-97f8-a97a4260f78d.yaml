@@ -1,0 +1,5 @@
+kind: fixed
+body: Calls such as cancel, terminate, signal and describe follow the new current run when the selected run closes before the call takes effect.
+time: 2026-12-18T00:54:40+00:00
+custom:
+    Slice: dc8a59f4-2e2e-4762-97f8-a97a4260f78d

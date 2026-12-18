@@ -1941,8 +1941,10 @@ pub struct WorkflowTaskFailedRequest {
     /// Reset-only: the post-fork events the resetter reapplies onto the
     /// successor branch, emitted BETWEEN the authored `WorkflowTaskFailed`
     /// and the freshly-scheduled workflow task (empty for a normal failure).
-    /// The lane populates this from the base run's post-fork history filtered
-    /// by the request's reapply exclude bits (`collect_reset_reapply`).
+    /// The coordinator filters the base's tail and its continue-as-new
+    /// chain. Excluding all skips that walk, but when the base is current
+    /// its termination can still flush child and options events for reapply
+    /// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0).
     #[serde(default)]
     pub reset_reapply: Vec<HistoryEventKind>,
     /// Persisted History Size of the run this command applies to. Used only

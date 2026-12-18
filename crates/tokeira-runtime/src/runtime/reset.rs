@@ -49,6 +49,15 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .repo
             .find_latest_run(execution.namespace_id, &execution.workflow_id)
             .await?;
+        // A reset by workflow ID must never fork the old run and terminate
+        // its replacement. An explicit base can legitimately differ from
+        // current (service/history/api/resetworkflow/api.go:56-73,86-116 @ v1.32.0).
+        // Publication fences this same pointer if it moves after this read.
+        if request.expected_current_run_key.is_some()
+            && request.expected_current_run_key != current_key
+        {
+            return Err(crate::CurrentRunChanged.into());
+        }
         let current = match current_key {
             Some(key) if key == base_key => Some(base.clone()),
             Some(key) => Some(self.reset_state(key).await?),
@@ -104,9 +113,10 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         // Excluding every type stops the history walk at the base. Read only
         // through the fork for validation, so no tail event or continue-as-new
         // link enters reapply. The last visited run is still the base. If it
-        // is current, its termination below flushes buffered child and options
-        // events that must reach the fork even with every type excluded
-        // (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0,
+        // is current, termination flushes every buffered event. Child and
+        // options events must reach the new run even when both filters
+        // exclude signals and updates
+        // (service/history/ndc/workflow_resetter.go:179-203,730-734,949-1013,1038-1102 @ v1.32.0,
         // service/history/workflow/util.go:27-51,98-125 @ v1.32.0).
         let base_end = if request.reapply_exclude_all {
             fork.min(base.last_event_id)
@@ -186,8 +196,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 let kinds = crate::lane::collect_reset_reapply(
                     std::slice::from_ref(&attributed.event),
                     after,
-                    request.reapply_exclude_signal,
-                    request.reapply_exclude_update,
+                    request.reapply_exclude_signal || request.reapply_exclude_all,
+                    request.reapply_exclude_update || request.reapply_exclude_all,
                 );
                 reapply.extend(
                     kinds
@@ -195,6 +205,10 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                         .map(|kind| (kind, attributed.principal.clone())),
                 );
             }
+            // The history includes the requested fork event for validation.
+            // If the caller picked the continue-as-new event itself, do not
+            // load its successor before prepare_reset_fork rejects the prefix
+            // for having no pending workflow task.
             let next = history.iter().find_map(|entry| match entry.event.kind {
                 HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. }
                     if entry.event.event_id > after =>

@@ -52,6 +52,10 @@ use workflowservice::{
 
 const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
 const QUEUE: &str = "validation";
+#[cfg(feature = "test-support")]
+#[path = "current_run.rs"]
+mod current_run;
+
 const WORKFLOW: &str = "validation";
 const ACTIVITY: &str = "activity";
 const NOT_APPLICATION_FAILURE: &str = "Failure must have ApplicationFailureInfo.";

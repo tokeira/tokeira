@@ -50,21 +50,18 @@ where
         query_args: Payloads,
         timeout_after: Duration,
     ) -> Result<QueryResult> {
-        // A query resolves the *current* execution — the open run if one exists, else the
-        // latest closed run — matching v1.31.0, which serves queries against closed
-        // workflows by worker replay (`service/frontend/workflow_handler.go:3123 @ v1.31.0`).
-        // `resolve_execution(run_id=None)` is open-only by repo contract, so fall back to
-        // `find_latest_run`, mirroring the fallback `StoreExecutionResolver` already applies
-        // to describe. An explicit run_id is an exact lookup and never falls back.
-        let run_key = match self.repo.resolve_execution(&execution).await? {
-            Some(rk) => rk,
-            None if execution.run_id.is_none() => self
-                .repo
-                .find_latest_run(execution.namespace_id, &execution.workflow_id)
-                .await?
-                .ok_or_else(|| anyhow!("execution not found"))?,
-            None => return Err(anyhow!("execution not found")),
-        };
+        // The current run can be closed. Pin it before loading state, as
+        // query fills the run ID before asking for a specific execution
+        // (service/history/api/queryworkflow/api.go:52-73 @ v1.32.0).
+        let run_key = match execution.run_id {
+            Some(_) => self.repo.resolve_execution(&execution).await?,
+            None => {
+                self.repo
+                    .find_latest_run(execution.namespace_id, &execution.workflow_id)
+                    .await?
+            }
+        }
+        .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
 
         let state = match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => state,

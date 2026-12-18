@@ -4172,12 +4172,10 @@ impl BasicKernel {
                 .workflow_task_attempts_since_last_success
                 .saturating_add(1);
         }
-        // A reset reapplies the base run's eligible post-fork events onto the
-        // successor branch, authored between the WorkflowTaskFailed above and the
-        // fresh WorkflowTaskScheduled below — mirroring v1.31.0's `reapplyEvents`
-        // (workflow_resetter.go): execution-options updates, signals, and
-        // re-admitted updates, in original order, filtered by the reapply
-        // exclude bits at the lane. Empty for a normal (non-reset) failure.
+        // The new task must see the reset's eligible child events, options
+        // changes, signals and re-admitted updates in order, including events
+        // flushed by termination of the last run visited
+        // (service/history/ndc/workflow_resetter.go:179-203,949-1013,1038-1102 @ v1.32.0).
         if let Some(reset) = reset {
             // The fork task has failed. Activity failures and post-reset options
             // must be real events before the fresh task is scheduled, never

@@ -28,6 +28,13 @@ pub const MAX_SERVICE_ERROR_MESSAGE_BYTES: usize = 4_000;
 #[error("workflow task heartbeat timeout")]
 pub struct WorkflowTaskHeartbeatTimedOut;
 
+/// The current pointer moved before a delete or reset could take effect.
+/// Only an unpinned request can retry this without changing its meaning
+/// (service/history/api/consistency_checker.go:255-272 @ v1.32.0).
+#[derive(Clone, Debug, Error)]
+#[error("unable to locate current workflow execution")]
+pub struct CurrentRunChanged;
+
 /// Atomic reset publication lost its captured base/current snapshot. No partial
 /// reset was exposed; retrying must load the current execution again.
 #[derive(Clone, Debug, Error)]

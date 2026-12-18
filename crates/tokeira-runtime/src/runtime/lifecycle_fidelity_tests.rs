@@ -969,8 +969,8 @@ async fn reset_excluding_all(
             tokeira_kernel::ResetRequest {
                 fork_event_id,
                 new_run_id: RunId::new(),
-                reapply_exclude_signal: true,
-                reapply_exclude_update: true,
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
                 reapply_exclude_all: true,
                 post_reset_versioning_overrides: Vec::new(),
                 expected_current_run_key: None,
@@ -985,6 +985,62 @@ async fn reset_excluding_all(
         panic!("missing reset run")
     };
     state
+}
+
+#[tokio::test]
+async fn exclude_all_alone_filters_signals_and_updates_flushed_by_reset() {
+    let repo = Arc::new(InMemoryStore::default());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let state = commit_command(
+        &repo,
+        LoadedRun::Absent,
+        Command::Start(start.clone()),
+        false,
+    )
+    .await;
+    let state = complete_commands(&repo, state, Vec::new(), false).await;
+    let fork = state.last_event_id - 1;
+    let mut state = start_task(&repo, state, false).await;
+    state.buffered_events.push(tokeira_kernel::BufferedEvent {
+        admitted_at: start.now,
+        principal: None,
+        kind: HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+            request: tokeira_kernel::AdmittedUpdateRequest::new(
+                "excluded",
+                "set",
+                Payloads::default(),
+            ),
+            origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+        },
+    });
+    let state = commit_command(
+        &repo,
+        LoadedRun::Existing(state),
+        signal("flushed", start.now),
+        false,
+    )
+    .await;
+    assert_eq!(state.buffered_events.len(), 2);
+    let reset = Box::pin(reset_excluding_all(&repo, &start, fork)).await;
+    let flushed = repo
+        .read_history_to_end(state.run_key, state.last_event_id)
+        .await
+        .unwrap();
+    assert!(flushed.iter().any(|event| matches!(
+        event.kind,
+        HistoryEventKind::WorkflowExecutionSignaled { .. }
+    )));
+    assert!(flushed.iter().any(|event| matches!(
+        event.kind,
+        HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. }
+    )));
+    let history = repo.read_history_to_end(reset.run_key, 0).await.unwrap();
+    assert!(!history.iter().any(|event| matches!(
+        event.kind,
+        HistoryEventKind::WorkflowExecutionSignaled { .. }
+            | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. }
+    )));
 }
 
 #[tokio::test]

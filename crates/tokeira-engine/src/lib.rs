@@ -5974,17 +5974,10 @@ where
             return Ok(None);
         };
         let namespace_id = namespace.namespace_id;
-        let result = self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id: None,
-            })
-            .await?;
-        if result.is_some() {
-            return Ok(result);
-        }
+        // Describe also calls this after a closed observation. The current
+        // pointer survives closure, so looking up the open run first would
+        // spend two reads on a single check
+        // (service/history/api/consistency_checker.go:257-272 @ v1.32.0).
         self.repo
             .find_latest_run(namespace_id, &WorkflowId(workflow_id.to_string()))
             .await
@@ -6000,27 +5993,25 @@ where
             return Ok(None);
         };
         let namespace_id = namespace.namespace_id;
-        let run_key = match self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id,
-            })
-            .await?
-        {
-            Some(rk) => rk,
-            None if run_id.is_none() => {
-                match self
-                    .repo
-                    .find_latest_run(namespace_id, &WorkflowId(workflow_id.to_string()))
+        let workflow_id = WorkflowId(workflow_id.to_string());
+        let selected = match run_id {
+            Some(_) => {
+                self.repo
+                    .resolve_execution(&ExecutionRef {
+                        namespace_id,
+                        workflow_id,
+                        run_id,
+                    })
                     .await?
-                {
-                    Some(rk) => rk,
-                    None => return Ok(None),
-                }
             }
-            None => return Ok(None),
+            None => {
+                self.repo
+                    .find_latest_run(namespace_id, &workflow_id)
+                    .await?
+            }
+        };
+        let Some(run_key) = selected else {
+            return Ok(None);
         };
 
         let (loaded, stats) = self.repo.load_run_with_stats(run_key).await?;

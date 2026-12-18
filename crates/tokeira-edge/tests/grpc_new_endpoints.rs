@@ -59,12 +59,12 @@ fn worker_poll<T>(message: T) -> Request<T> {
 }
 
 struct StoreExecutionResolver {
-    repo: Arc<InMemoryStore>,
+    repo: Arc<dyn RunRepository>,
     namespace_id: NamespaceId,
 }
 
 impl StoreExecutionResolver {
-    fn new(repo: Arc<InMemoryStore>, namespace_id: NamespaceId) -> Self {
+    fn new(repo: Arc<dyn RunRepository>, namespace_id: NamespaceId) -> Self {
         Self { repo, namespace_id }
     }
 }
@@ -77,11 +77,7 @@ impl ExecutionResolver for StoreExecutionResolver {
         workflow_id: &str,
     ) -> Result<Option<tokeira_types::RunKey>> {
         self.repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id: self.namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id: None,
-            })
+            .find_latest_run(self.namespace_id, &WorkflowId(workflow_id.to_string()))
             .await
     }
 
@@ -91,28 +87,26 @@ impl ExecutionResolver for StoreExecutionResolver {
         workflow_id: &str,
         run_id: Option<tokeira_types::RunId>,
     ) -> Result<Option<WorkflowExecutionDescription>> {
-        let Some(run_key) = self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id: self.namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id,
-            })
-            .await?
-        else {
-            if run_id.is_some() {
-                return Ok(None);
+        let workflow_id = WorkflowId(workflow_id.to_string());
+        let selected = match run_id {
+            Some(_) => {
+                self.repo
+                    .resolve_execution(&ExecutionRef {
+                        namespace_id: self.namespace_id,
+                        workflow_id,
+                        run_id,
+                    })
+                    .await?
             }
-            let Some(run_key) = self
-                .repo
-                .find_latest_run(self.namespace_id, &WorkflowId(workflow_id.to_string()))
-                .await?
-            else {
-                return Ok(None);
-            };
-            return self.describe_loaded_run(run_key).await;
+            None => {
+                self.repo
+                    .find_latest_run(self.namespace_id, &workflow_id)
+                    .await?
+            }
         };
-
+        let Some(run_key) = selected else {
+            return Ok(None);
+        };
         self.describe_loaded_run(run_key).await
     }
 }

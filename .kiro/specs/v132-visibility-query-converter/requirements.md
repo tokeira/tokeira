@@ -918,3 +918,13 @@ in development and in production, including the error that tells me how to fix i
     "<id>"`. For example, a terminate that names an older, closed run gives
     `workflow execution already completed` and leaves the current run
     running.
+28. WHEN a call takes a lease by workflow ID and finds the selected run
+    closed, THE server SHALL check which run is current before answering
+    or changing the closed run. IF the same run is current, THE server
+    SHALL keep that run's answer. IF a different run is current, THE
+    server SHALL retry the call once with a fresh lookup. IF the second
+    attempt also finds a different current run, THE server SHALL answer
+    `Unavailable` with `unable to locate current workflow execution`.
+    For example, a cancel that finds the workflow has continued as new
+    requests cancellation of the successor. A cancel naming the old run
+    alone succeeds without changing either run.

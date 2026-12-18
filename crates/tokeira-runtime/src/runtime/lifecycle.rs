@@ -1556,6 +1556,18 @@ where
         run_key: RunKey,
         request: DeleteWorkflowRequest,
     ) -> Result<WorkflowDeletion> {
+        self.delete_workflow_target(run_key, request, false).await
+    }
+
+    /// Delete the selected run. When the caller resolved an empty run ID,
+    /// confirm a closed target is still current before making it unreachable
+    /// (service/history/api/deleteworkflow/api.go:25-52 @ v1.32.0).
+    pub async fn delete_workflow_target(
+        &self,
+        run_key: RunKey,
+        request: DeleteWorkflowRequest,
+        mut require_current: bool,
+    ) -> Result<WorkflowDeletion> {
         let mut conflicts = 0;
         loop {
             let state = match self.repo.load_run(run_key).await? {
@@ -1571,7 +1583,12 @@ where
                     )
                     .await
                 {
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        // Our termination committed. A subsequent start may
+                        // reuse this ID but must never inherit this deletion.
+                        require_current = false;
+                        continue;
+                    }
                     Err(error)
                         if error
                             .downcast_ref::<crate::lane::KernelRejected>()
@@ -1587,6 +1604,19 @@ where
                 }
             }
 
+            if require_current {
+                let current = self
+                    .repo
+                    .find_latest_run(state.namespace_id, &state.workflow_id)
+                    .await?
+                    .ok_or(WorkflowDeletionNotFound { run_key })?;
+                if current != run_key {
+                    return Err(crate::CurrentRunChanged.into());
+                }
+                // Selection is final. Even if the tombstone conflicts below,
+                // its retry can only remove this already closed execution.
+                require_current = false;
+            }
             let (bundle, fence) = {
                 let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
                 let bundle = execution_home_bundle(

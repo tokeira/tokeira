@@ -2908,6 +2908,20 @@ where
             cache.insert(run_key, loaded.clone());
             check.validate(&loaded)?;
         }
+        // A closed cancel succeeds without advancing even the transition
+        // sequence (service/history/api/requestcancelworkflow/api.go:44-53 @ v1.32.0).
+        // Return this image so the caller can distinguish that no-op from
+        // cancelling an open run. Outbound delivery still needs its receipt.
+        if matches!(command, Command::Cancel(_))
+            && outbound.is_none()
+            && observed.is_none()
+            && let LoadedRun::Existing(state) = &loaded
+            && !state.is_open()
+        {
+            return Ok(LaneOutcome::bare(CommitResult::Applied {
+                new_state: state.clone(),
+            }));
+        }
         let command = &command;
         if let Some(check) = workflow_check
             && let Err(error) = check.validate(&loaded, command)

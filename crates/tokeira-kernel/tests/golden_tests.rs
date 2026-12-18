@@ -8436,8 +8436,8 @@ fn reset_reapplies_a_childs_events_only_to_the_child_they_name() {
 // to this parent's lineage, recording Started with the child's first run ID
 // even for a closed child and under any reuse policy. Otherwise it attempts
 // a start under the usual conflict and reuse rules
-// (service/history/transfer_queue_active_task_executor.go:1041-1112,1179-1245,
-// 1374-1405 @ v1.32.0, service/history/api/workflow_id_dedup.go:48-236 @ v1.32.0).
+// (service/history/transfer_queue_active_task_executor.go:1041-1112,1179-1245,1374-1405 @ v1.32.0,
+// service/history/api/workflow_id_dedup.go:48-236 @ v1.32.0).
 // Tokeira holds one pending child per workflow ID, so the reset itself
 // records the refusal after scheduling the new task.
 #[test]

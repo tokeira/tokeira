@@ -78,11 +78,9 @@ Responsibilities:
 
 This service should have independent admission, backoff, and throughput limits.
 
-### Optional orchestration via `tokeira-system`
+### Progress without a system workflow
 
-For very large exports, verification, retries across time, or compliance approval steps, `tokeira-archival` may choose to start or advance a system workflow in `tokeira-system`.
-
-That gives you durable progress tracking without forcing every simple archive export through a workflow runtime.
+Tokeira runs no system workflows ([025-system-services](025-system-services.md)). An export records its progress in DSQL, through the archival states under [Retention model](#retention-model), not in a workflow's history.
 
 ## Recommended data flow
 

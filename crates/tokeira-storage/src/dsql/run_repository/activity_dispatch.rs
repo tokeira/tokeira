@@ -19,6 +19,16 @@ pub(super) const COLUMNS: &str = "key, run_key, activity_id, shard_id, queue_nam
     queue_name, task_kind, deployment, build_id, schedule_event_id, attempt,
     dispatch_revision, stamp, priority_data, dispatch_at, queue_key";
 
+/// Read one stored row as the row this release would write.
+///
+/// `input_data` is not read: an activity's input lives only in its scheduled
+/// event (`activity-inputs-from-history`). So a commit and the home walk's repair,
+/// which rewrite a row only when it does not decode equal to the wanted row,
+/// never rewrite a row just to clear an input. They don't need to. Every release
+/// that wrote an input wrote no queue key: the column came later and is never
+/// backfilled. Such a row fails to decode here, so both rewrite it, and the input
+/// goes. Anything that lets a row with no queue key decode, a backfill included,
+/// must clear `input_data` too.
 pub(super) fn decode(row: &PgRow) -> Result<ActivityDispatchRow> {
     let result = ActivityDispatchRow {
         key: row.try_get("key")?,
@@ -154,6 +164,9 @@ pub(super) async fn maintain(
 
 /// Page through the run's stored rows, replacing changed wanted rows and
 /// deleting unwanted ones. Leaves in `wanted` only the rows with no stored row.
+///
+/// A row has changed when it does not decode equal to its wanted row. [`decode`]
+/// says why that still clears an input an earlier release wrote.
 async fn reconcile_existing(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run: RunKey,

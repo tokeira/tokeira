@@ -425,19 +425,21 @@ has a required property-based test task. Corpus checkpoints run the named suites
       cancel of the ID for the rest of the batch, and records the
       `WORKFLOW_ALREADY_EXISTS` failure after the completion's other events,
       whatever the start's reuse policy. Replay and a reset's reapply match
-      a child's events by its initiated event; replay holds a start whose
-      workflow ID a pending child holds until that child's outcome. A reset
-      records a failure only for a pending child or for a refused start the
-      copied prefix left without one, and records `WORKFLOW_ALREADY_EXISTS`
-      after its new workflow task for such a start the reapply left
-      unanswered. `NONE` still reapplies child events; excluding every type
-      reapplies nothing. Kernel tests cover two such starts in one
-      completion, the limit, the same-batch cancel, a completion that closes
-      the run, a `TERMINATE_IF_RUNNING` start, a failure buffered beside an
+      a child's events by initiated event ID and workflow ID. Replay waits
+      for the holder's outcome before promoting another start for the ID.
+      A reset reapplies a failure only to a pending child or an unanswered
+      refusal in the prefix. It records `WORKFLOW_ALREADY_EXISTS` after
+      scheduling the new task for each refusal still unanswered.
+      `NONE` still reapplies child events. Excluding every type
+      skips the tail and later runs but keeps eligible child events and
+      options updates flushed when the reset terminates the base.
+      Kernel tests cover two starts in one completion, the limit, the
+      same-batch cancel, a completion that closes the run, a
+      `TERMINATE_IF_RUNNING` start, a failure buffered beside an
       inline task with resets to that task and to the one before, replay of
       a child started again beside its holder's buffered outcome, a reset's
       reapply of each child event kind by initiated event, a failure from a
-      later run of the chain, and a start the reapply leaves unanswered. A
-      runtime test covers the reapply selection under `NONE` and with every
-      type excluded.
+      later run of the chain, and two refused starts for one ID through
+      the fork. Runtime tests cover `NONE`, buffered events with every type
+      excluded, and stopping before the next run when the base is older.
     - _Requirements: 13.24, 13.26_

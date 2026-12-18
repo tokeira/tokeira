@@ -328,12 +328,14 @@ start fails. It records the failure too when the first child has closed
 and the parent has not yet recorded it, where v1.32.0 could start the
 second child. When two starts of a new workflow ID come in one batch,
 Tokeira records the second start's failure before the first child's
-Started event. v1.32.0 holds the parent's lock from loading the start
-task until the child's Started event is recorded, so it always records
-the Started event first, and only which start wins can vary.
+Started event. Temporal v1.32.0 normally records Started first because
+the start task holds the parent's lock while starting the child and
+recording Started. If the start succeeds but the call returns a transient
+error, the task retries and the other start can record its failure first
+(`service/history/transfer_queue_active_task_executor.go:824-830,1095-1166 @ v1.32.0`).
 
-Replay and a reset match a child's events by its initiated event, as
-v1.32.0 does. A child's outcome retires only the pending child it names.
+Tokeira matches a child's events by initiated event ID and workflow ID.
+A child's outcome retires only the pending child it names.
 In replay, a start whose workflow ID a pending child still holds waits
 beside that child: its failure drops it, and the holder's outcome makes
 the earliest waiting start pending. That start is one the run accepted
@@ -343,28 +345,49 @@ follows the accepted one, and a start refused in an earlier batch has its
 failure written before the holder's outcome, since the flush writes
 failures before outcomes.
 
-A reset replays the copied prefix and keeps the refused starts that still
-have no outcome, which happens when the failure was buffered beside a task
-the completion started inline and the reset goes back to that task.
-v1.32.0's prefix holds such a start as a pending child. The reapply records
-a failure only for a pending child or for one of those refused starts,
-matched by initiated event and workflow ID, so a failure from the
-discarded tail or from a later run of the chain, numbered in that run,
-answers nothing. A refused start the reapply leaves unanswered, because
-every reapply type was excluded or its failure was never written, gets
-`WORKFLOW_ALREADY_EXISTS` after the reset's new workflow task. In v1.32.0
-the rebuilt run regenerates the pending child's start task, which meets
-the child holding the ID after the reset commits
-(`service/history/ndc/workflow_resetter.go:713-875,1252-1346 @ v1.32.0`,
-`service/history/workflow/task_refresher.go:501-538 @ v1.32.0`,
-`service/history/ndc/state_rebuilder.go:141 @ v1.32.0`).
+A reset keeps each refused start that has no outcome in the copied
+prefix. For example, the failure may be buffered while a task started
+inline is running, and the reset may go back to that task. Tokeira
+reapplies a start failure once if it matches a pending child or one of
+those refused starts. Because Tokeira keys pending children by workflow
+ID, a refused start has no pending child to retry. For each refusal still
+unanswered after reapply, Tokeira records `WORKFLOW_ALREADY_EXISTS` in
+the reset batch immediately after scheduling the new workflow task.
 
-A reset under the deprecated reapply type `NONE` excludes signals and
-updates only, so a child's events are still reapplied. A reset reapplies
-nothing, and reads no later run, only when it excludes every type
-v1.32.0 defines: signals, updates, Nexus and the deprecated cancel request
-(`service/history/api/resetworkflow/api.go:236-259 @ v1.32.0`,
-`service/history/ndc/workflow_resetter.go:731-734,1088-1103,1380-1391 @ v1.32.0`).
+Temporal v1.32.0 holds each unanswered initiation in the copied prefix
+as a pending child and regenerates its start task
+(`service/history/workflow/mutable_state_impl.go:6386-6413 @ v1.32.0`,
+`service/history/ndc/state_rebuilder.go:141 @ v1.32.0`,
+`service/history/workflow/task_refresher.go:501-538 @ v1.32.0`).
+That task first tries to reconnect. If the latest run for the child ID
+has the same parent workflow ID and the same original parent run,
+the task records `ChildWorkflowExecutionStarted` for this initiation
+with the child chain's first run ID. This applies whether the latest run
+is running or closed, under every reuse policy. Otherwise the task
+attempts a start under the usual conflict and reuse policies
+(`service/history/ndc/workflow_resetter.go:562-566 @ v1.32.0`,
+`service/history/transfer_queue_active_task_executor.go:1041-1112,1179-1245,1374-1405,1697-1711 @ v1.32.0`,
+`service/history/api/workflow_id_dedup.go:48-236,260-272 @ v1.32.0`).
+
+Tokeira requires both IDs on reapply because event numbers restart in
+each run. A failure for child B at initiated event 7 in a later run
+must not answer child A's start at event 7 in this run. Temporal v1.32.0
+looks up the pending child by initiated event ID alone, so it applies
+that failure to A
+(`service/history/ndc/workflow_resetter.go:801-824,867-875,1252-1346 @ v1.32.0`).
+
+The deprecated reapply type `NONE` excludes only signals and updates.
+Excluding every type, including Nexus and the deprecated cancel request,
+skips the base's history after the fork and all later runs. The base is
+then the last run visited. If it is current, the reset still reapplies
+eligible child events and `WorkflowExecutionOptionsUpdated` from its
+termination batch. For example, terminating the current base fails an
+in-flight workflow task and flushes a buffered child completion. The
+reset records the completion and retires the child. If a later run is
+current, its termination batch contributes nothing
+(`service/history/api/resetworkflow/api.go:233-259 @ v1.32.0`,
+`service/history/ndc/workflow_resetter.go:179-203,698-711,730-734,949-973,1038-1102,1380-1391 @ v1.32.0`,
+`service/history/workflow/util.go:27-51,98-125 @ v1.32.0`).
 
 A system Nexus signal-with-start checks search attributes and priority
 as v1.32.0 does (`chasm/lib/workflow/validator.go:210-219 @ v1.32.0`).

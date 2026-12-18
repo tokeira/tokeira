@@ -6811,7 +6811,7 @@ pub fn reset_request_to_edge(
     })
 }
 
-/// Return `(exclude_signal, exclude_update)` or the reset's INTERNAL message.
+/// Return `(exclude_signal, exclude_update, exclude_all)` or the reset's INTERNAL message.
 /// Only UNSPECIFIED defaults to ALL_ELIGIBLE. Using the generated getter
 /// would also default unknown wire values before the frontend can refuse them
 /// (common/enums/defaults.go:65-69, service/frontend/workflow_handler.go:2409-2412,
@@ -6832,10 +6832,10 @@ pub(crate) fn reset_reapply_exclusions(
     let excluded = |kind: enums::ResetReapplyExcludeType| exclude_types.contains(&(kind as i32));
     let exclude_signal = exclude_signal || excluded(enums::ResetReapplyExcludeType::Signal);
     let exclude_update = exclude_update || excluded(enums::ResetReapplyExcludeType::Update);
-    // NONE excludes only signals and updates. Nothing is reapplied only when
-    // every type v1.32.0 defines is excluded, the deprecated CANCEL_REQUEST
-    // included (service/history/api/resetworkflow/api.go:236-259;
-    // service/history/ndc/workflow_resetter.go:1380-1391 @ v1.32.0).
+    // NONE excludes only signals and updates. Skipping the history walk
+    // requires every type, including the deprecated CANCEL_REQUEST
+    // (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0,
+    // service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
     #[allow(deprecated)]
     let exclude_all = exclude_signal
         && exclude_update

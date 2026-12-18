@@ -3571,18 +3571,16 @@ fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
 
 /// Select eligible reapply events from a captured lineage segment. The caller
 /// retains attribution alongside these kinds; this selection performs no I/O.
-/// A request that excludes every reapply type selects nothing
-/// (service/history/ndc/workflow_resetter.go:731-734 @ v1.32.0).
+/// The reset coordinator limits the history walk. Child events and options
+/// updates remain eligible in the current base's termination batch even
+/// when the walk skips the entire tail
+/// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0).
 pub(crate) fn collect_reset_reapply(
     base_history: &[HistoryEvent],
     fork_event_id: i64,
     exclude_signal: bool,
     exclude_update: bool,
-    exclude_all: bool,
 ) -> Vec<HistoryEventKind> {
-    if exclude_all {
-        return Vec::new();
-    }
     base_history
         .iter()
         .filter(|event| event.event_id > fork_event_id)
@@ -3630,15 +3628,9 @@ pub(crate) fn collect_reset_reapply(
                 ),
                 origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
             }),
-            // Child lifecycle events re-deliver onto the successor when it
-            // still holds the child they name. `StartChildWorkflowExecution-
-            // Initiated` is not reapplied. No exclude type gates child events:
-            // NONE excludes only signals and updates, and only a request that
-            // excludes every type reapplies nothing, which the caller checks
-            // (service/history/ndc/workflow_resetter.go:731-734,1088-1103,1380-1391;
-            // service/history/api/resetworkflow/api.go:236-259 @ v1.32.0). The
-            // pending-child guard lives in the kernel's reapply loop, which
-            // holds successor state.
+            // Initiations stay in the copied prefix. Only the kernel has the
+            // successor state needed to match subsequent child events to them
+            // (service/history/ndc/workflow_resetter.go:1088-1102,1252-1346 @ v1.32.0).
             HistoryEventKind::ChildWorkflowExecutionStarted { .. }
             | HistoryEventKind::StartChildWorkflowExecutionFailed { .. }
             | HistoryEventKind::ChildWorkflowExecutionCompleted { .. }

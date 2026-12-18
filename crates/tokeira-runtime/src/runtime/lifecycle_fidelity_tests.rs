@@ -4,11 +4,13 @@ use std::{cell::Cell, future::ready};
 
 use proptest::prelude::*;
 use tokeira_kernel::{
-    BasicKernel, Kernel, ReplayContext, StartWorkflowTaskRequest, WorkflowCommand, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
+    BasicKernel, ChildResolution, ChildResolvedRequest, ChildStartConfirmedRequest,
+    ChildStartResult, Kernel, ParentClosePolicy, Priority, ReplayContext, StartWorkflowTaskRequest,
+    WorkflowCommand, WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
+    WorkflowTaskFailedRequest,
 };
-use tokeira_storage::InMemoryStore;
-use tokeira_types::{RequestId, ShardEpoch, WorkflowTaskToken};
+use tokeira_storage::{InMemoryStore, read_probe::ReadProbe};
+use tokeira_types::{RequestId, ShardEpoch, WorkflowId, WorkflowTaskToken};
 
 use super::{
     tests::{deletion_runtime, deletion_start_request},
@@ -928,6 +930,215 @@ async fn continue_as_new(
         panic!("pair commit: {result:?}")
     };
     successor_state
+}
+
+fn change_priority(priority_key: i32, now: OffsetDateTime) -> Command {
+    Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+        priority: FieldChange::Set(Priority {
+            priority_key,
+            fairness_key: String::new(),
+            fairness_weight: 0.0,
+        }),
+        versioning_override: VersioningOverrideChange::Unchanged,
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: Vec::new(),
+        attached_links: Vec::new(),
+        attached_request_id: None,
+        completion_callback_limit: None,
+        request: RequestContext {
+            request_id: RequestId(format!("priority-{priority_key}")),
+            ..RequestContext::unattributed(now)
+        },
+        now,
+    })
+}
+
+async fn reset_excluding_all(
+    repo: &Arc<InMemoryStore>,
+    base: &StartRequest,
+    fork_event_id: i64,
+) -> WorkflowState {
+    let runtime = deletion_runtime(repo.clone());
+    let result = runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: base.namespace_id,
+                workflow_id: base.workflow_id.clone(),
+                run_id: Some(base.run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id,
+                new_run_id: RunId::new(),
+                reapply_exclude_signal: true,
+                reapply_exclude_update: true,
+                reapply_exclude_all: true,
+                post_reset_versioning_overrides: Vec::new(),
+                expected_current_run_key: None,
+                reason: "reset".into(),
+                request: RequestContext::unattributed(base.now),
+                now: base.now,
+            },
+        )
+        .await
+        .unwrap();
+    let LoadedRun::Existing(state) = repo.load_run(result.successor_run_key).await.unwrap() else {
+        panic!("missing reset run")
+    };
+    state
+}
+
+#[tokio::test]
+async fn reset_excluding_all_keeps_buffered_child_completion_and_options_when_base_is_current() {
+    let repo = Arc::new(InMemoryStore::default());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    let child = WorkflowId("holder".into());
+    let state = commit_command(
+        &repo,
+        LoadedRun::Absent,
+        Command::Start(start.clone()),
+        false,
+    )
+    .await;
+    let initiate = WorkflowCommand::StartChildWorkflow {
+        child_workflow_id: child.clone(),
+        namespace_id: start.namespace_id,
+        namespace: None,
+        workflow_type: start.workflow_type.clone(),
+        task_queue: start.task_queue.clone(),
+        input: Payloads::default(),
+        header: None,
+        memo: Default::default(),
+        search_attributes: Default::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: start.workflow_task_timeout,
+        retry_policy: None,
+        cron_schedule: None,
+        parent_close_policy: ParentClosePolicy::Terminate,
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        versioning_override: None,
+        priority: None,
+    };
+    let state = complete_commands(&repo, state, vec![initiate], false).await;
+    let initiated = state.children[&child].initiated_event_id;
+    let confirmed = Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+        child_workflow_id: child.clone(),
+        initiated_event_id: initiated,
+        result: ChildStartResult::Started {
+            child_run_id: RunId::new(),
+            workflow_type: start.workflow_type.clone(),
+        },
+        now,
+    });
+    let state = commit_command(&repo, LoadedRun::Existing(state), confirmed, false).await;
+    let state = complete_commands(&repo, state, Vec::new(), false).await;
+    let fork = state.last_event_id - 1;
+    let state = commit_command(
+        &repo,
+        LoadedRun::Existing(state),
+        change_priority(2, now),
+        false,
+    )
+    .await;
+    let mut state = start_task(&repo, state, false).await;
+    let completed = Command::ChildResolved(ChildResolvedRequest {
+        child_workflow_id: child,
+        resolved_run_id: None,
+        resolution: ChildResolution::Completed {
+            result: Payloads::default(),
+        },
+        now,
+    });
+    for command in [completed, signal("excluded", now), change_priority(3, now)] {
+        state = commit_command(&repo, LoadedRun::Existing(state), command, false).await;
+    }
+    assert_eq!(state.buffered_events.len(), 3);
+
+    let reset = Box::pin(reset_excluding_all(&repo, &start, fork)).await;
+    assert!(reset.children.is_empty());
+    assert_eq!(reset.priority.as_ref().unwrap().priority_key, 3);
+    let suffix = repo
+        .read_history_to_end(reset.run_key, fork - 1)
+        .await
+        .unwrap();
+    let kinds: Vec<_> = suffix.iter().map(|event| &event.kind).collect();
+    // The flush puts child outcomes after options even when they arrived first
+    // (service/history/historybuilder/event_store.go:461-491 @ v1.32.0).
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                HistoryEventKind::WorkflowTaskFailed { .. },
+                HistoryEventKind::WorkflowExecutionOptionsUpdated { .. },
+                HistoryEventKind::ChildWorkflowExecutionCompleted { initiated_event_id, .. },
+                HistoryEventKind::WorkflowTaskScheduled { .. }
+            ] if *initiated_event_id == initiated
+        ),
+        "{kinds:?}"
+    );
+}
+
+#[tokio::test]
+async fn reset_excluding_all_skips_later_runs_and_their_termination_batches() {
+    let repo = Arc::new(InMemoryStore::default());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let state = commit_command(
+        &repo,
+        LoadedRun::Absent,
+        Command::Start(start.clone()),
+        false,
+    )
+    .await;
+    let state = complete_commands(&repo, state, Vec::new(), false).await;
+    let fork = state.last_event_id - 1;
+    let state = commit_command(
+        &repo,
+        LoadedRun::Existing(state),
+        change_priority(2, start.now),
+        false,
+    )
+    .await;
+    let middle = continue_as_new(&repo, state, &start).await;
+    let middle_key = middle.run_key;
+    let current = continue_as_new(&repo, middle, &start).await;
+    let current = start_task(&repo, current, false).await;
+    let current = commit_command(
+        &repo,
+        LoadedRun::Existing(current),
+        change_priority(3, start.now),
+        false,
+    )
+    .await;
+    assert_eq!(current.buffered_events.len(), 1);
+
+    let probe = ReadProbe::start(middle_key, "exclude-all");
+    let reset = Box::pin(reset_excluding_all(&repo, &start, fork)).await;
+    assert!(probe.report().counts.is_empty());
+    assert!(reset.priority.is_none());
+    let suffix = repo
+        .read_history_to_end(reset.run_key, fork - 1)
+        .await
+        .unwrap();
+    assert_eq!(suffix.len(), 2);
+    assert!(matches!(
+        suffix[0].kind,
+        HistoryEventKind::WorkflowTaskFailed { .. }
+    ));
+    assert!(matches!(
+        suffix[1].kind,
+        HistoryEventKind::WorkflowTaskScheduled { .. }
+    ));
+    let flushed = repo
+        .read_history_to_end(current.run_key, current.last_event_id)
+        .await
+        .unwrap();
+    assert!(flushed.iter().any(|event| matches!(
+        event.kind,
+        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+    )));
 }
 
 /// Run a continue-as-new chain whose runs receive `signals[i]` signals after

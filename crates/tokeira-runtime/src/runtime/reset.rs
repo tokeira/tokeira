@@ -100,8 +100,20 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 return Err(crate::ResetPublicationConflict.into());
             }
         }
-        let base_history = self.reset_history(&base).await?;
         let fork = request.fork_event_id;
+        // Excluding every type stops the history walk at the base. Read only
+        // through the fork for validation, so no tail event or continue-as-new
+        // link enters reapply. The last visited run is still the base. If it
+        // is current, its termination below flushes buffered child and options
+        // events that must reach the fork even with every type excluded
+        // (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0,
+        // service/history/workflow/util.go:27-51,98-125 @ v1.32.0).
+        let base_end = if request.reapply_exclude_all {
+            fork.min(base.last_event_id)
+        } else {
+            base.last_event_id
+        };
+        let base_history = self.reset_history(base_key, base_end).await?;
         let prefix_len = base_history
             .iter()
             .position(|event| event.event.event_id == fork)
@@ -153,12 +165,6 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let mut run = base.clone();
         let mut after = fork;
         loop {
-            // A request that excludes every reapply type reapplies nothing, so
-            // it reads no later run either
-            // (service/history/ndc/workflow_resetter.go:731-734 @ v1.32.0).
-            if request.reapply_exclude_all {
-                break;
-            }
             ensure!(
                 seen.insert(run.run_key) && seen.len() <= 100,
                 "reset lineage is cyclic or exceeds 100 runs"
@@ -182,7 +188,6 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     after,
                     request.reapply_exclude_signal,
                     request.reapply_exclude_update,
-                    request.reapply_exclude_all,
                 );
                 reapply.extend(
                     kinds
@@ -191,7 +196,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 );
             }
             let next = history.iter().find_map(|entry| match entry.event.kind {
-                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. } => {
+                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. }
+                    if entry.event.event_id > after =>
+                {
                     Some(new_run_id)
                 }
                 _ => None,
@@ -213,7 +220,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     LoadedRun::Absent => break,
                 }
             };
-            history = self.reset_history(&run).await?;
+            history = self.reset_history(run.run_key, run.last_event_id).await?;
             after = 0;
         }
         let activity_failures = state
@@ -292,14 +299,15 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         }
     }
 
-    async fn reset_history(&self, state: &WorkflowState) -> Result<Vec<AttributedHistoryEvent>> {
+    async fn reset_history(&self, key: RunKey, end: i64) -> Result<Vec<AttributedHistoryEvent>> {
         let mut result = Vec::new();
         let mut cursor = 0;
-        while cursor < state.last_event_id {
+        while cursor < end {
             let before = cursor;
+            let limit = usize::try_from((end - cursor).min(1024))?;
             let page = self
                 .repo
-                .read_attributed_history(state.run_key, cursor, 1024)
+                .read_attributed_history(key, cursor, limit)
                 .await?;
             ensure!(
                 !page.is_empty(),
@@ -307,7 +315,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             );
             for entry in page
                 .into_iter()
-                .take_while(|entry| entry.event.event_id <= state.last_event_id)
+                .take_while(|entry| entry.event.event_id <= end)
             {
                 ensure!(
                     entry.event.event_id == cursor + 1,

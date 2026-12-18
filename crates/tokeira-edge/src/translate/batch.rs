@@ -1744,8 +1744,9 @@ mod tests {
             )),
             (false, true, false)
         );
-        // NONE excludes signals and updates only; nothing is reapplied once
-        // every type is excluded, the deprecated CANCEL_REQUEST included.
+        // NONE needs both Nexus and the deprecated CANCEL_REQUEST to skip the
+        // history walk (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0,
+        // service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
         #[allow(deprecated)]
         let all = vec![
             enums::ResetReapplyExcludeType::Nexus as i32,

@@ -170,13 +170,19 @@ impl BasicKernel {
         );
         final_task.state.workflow_task_attempt = 1;
         final_task.schedule_workflow_task();
-        // v1.32.0's rebuilt run holds a refused start as a pending child and
-        // regenerates its start task, so the start keeps an outcome whatever
-        // the reapply excluded (service/history/workflow/task_refresher.go:501-538;
-        // service/history/ndc/state_rebuilder.go:141 @ v1.32.0). That task
-        // runs after the reset commits and meets the pending child that holds
-        // the ID. Tokeira records the failure its refusal records, after the
-        // fresh task, for each refused start the reapply left unanswered.
+        // Temporal rebuilds each unanswered initiation as a pending child and
+        // regenerates its start task (service/history/ndc/state_rebuilder.go:141
+        // @ v1.32.0, service/history/workflow/task_refresher.go:501-538 @ v1.32.0).
+        // For a start in the prefix, the task first checks the ID's latest run.
+        // If this parent's lineage started it, the task records Started with
+        // the child's first run ID, open or closed, under any reuse policy.
+        // Otherwise it attempts a start under the usual conflict and reuse rules
+        // (service/history/ndc/workflow_resetter.go:562-566 @ v1.32.0,
+        // service/history/transfer_queue_active_task_executor.go:1041-1112,1179-1245,1374-1405 @ v1.32.0,
+        // service/history/api/workflow_id_dedup.go:48-236 @ v1.32.0).
+        // Tokeira keys pending children by workflow ID, so a refused start has
+        // no task to regenerate. Record WORKFLOW_ALREADY_EXISTS in the reset
+        // batch just after scheduling the new task unless reapply answered it.
         let answered = transition
             .history_events
             .iter()

@@ -189,7 +189,8 @@ pub(crate) struct BatchResetItem<'a> {
     pub(crate) reapply_exclude_signal: bool,
     /// Whether the reset leaves updates out of its reapply.
     pub(crate) reapply_exclude_update: bool,
-    /// Whether the reset excludes every reapply type, so reapplies nothing.
+    /// Whether all types are excluded, skipping the tail and later runs
+    /// (service/history/ndc/workflow_resetter.go:730-734,1380-1391 @ v1.32.0).
     pub(crate) reapply_exclude_all: bool,
     /// The batch's post-reset overrides, in request order.
     pub(crate) post_reset_overrides: &'a [tokeira_runtime::BatchPostResetOverride],

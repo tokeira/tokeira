@@ -73,7 +73,7 @@ pub enum BatchOperationParams {
         /// each reset the batcher sends fails
         /// (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
         post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>,
-        /// Each reset's `(exclude_signal, exclude_update)` or its INTERNAL
+        /// Each reset's `(exclude_signal, exclude_update, exclude_all)` or its INTERNAL
         /// refusal. The batcher forwards the selected reapply type to each
         /// reset, so an unknown value fails the item after target resolution
         /// (service/worker/batcher/activities.go:718-750 @ v1.32.0).

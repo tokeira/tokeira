@@ -4194,19 +4194,13 @@ impl BasicKernel {
                 .map(|fork| fork.refused_child_starts.clone())
                 .unwrap_or_default();
             for (index, kind) in req.reset_reapply.into_iter().enumerate() {
-                // A child event reapplies only while the successor still holds
-                // the pending child it names, by initiated event as v1.32.0
-                // finds it: one initiated on the discarded tail or in a later
-                // run of the chain, or already resolved in the prefix, is
-                // dropped, and an already-started child skips a duplicate
-                // Started. A refused start's failure is the exception. v1.32.0's
-                // prefix holds the start as a pending child, but Tokeira's
-                // never does, so the failure is recorded when it names one of
-                // the prefix's unanswered refused starts, without touching the
-                // children (`reapplyChildEvents`,
-                // service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
-                // Matching the workflow ID as well as the initiated event keeps
-                // a later run's event, numbered in that run, from answering it.
+                // Temporal looks up a pending child by initiated event ID alone,
+                // even for an event from a later run naming a different child
+                // (service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
+                // Tokeira also requires the workflow ID. Event numbers restart
+                // in each run, so a later run's event must not answer another
+                // child's start here. Both checks also apply to a refused start,
+                // whose failure answers it once without retiring the ID holder.
                 let skip_child_event = match &kind {
                     HistoryEventKind::ChildWorkflowExecutionStarted {
                         child_workflow_id,

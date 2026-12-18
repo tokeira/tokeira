@@ -926,15 +926,17 @@ pub struct ResetRequest {
     /// Pre-assigned run ID for the new (reset) run.
     pub new_run_id: RunId,
     /// Exclude signals from the post-fork event reapply (derived from
-    /// `ResetReapplyType`/`ResetReapplyExcludeTypes`, resetworkflow/api.go:199-219).
+    /// `ResetReapplyType`/`ResetReapplyExcludeTypes`,
+    /// service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
     #[serde(default)]
     pub reapply_exclude_signal: bool,
     /// Exclude updates from the post-fork event reapply.
     #[serde(default)]
     pub reapply_exclude_update: bool,
-    /// The request excluded every reapply type v1.32.0 defines, so nothing is
-    /// reapplied, child events included (`shouldExcludeAllReapplyEvents`,
-    /// service/history/ndc/workflow_resetter.go:731-734,1380-1391 @ v1.32.0).
+    /// Excluding every type skips the base's tail and all later runs. If the
+    /// base is current, child events and options updates flushed by termination
+    /// are still eligible for reapply
+    /// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102,1380-1391 @ v1.32.0).
     #[serde(default)]
     pub reapply_exclude_all: bool,
     /// Ordered versioning changes applied to the successor before its fresh WFT.

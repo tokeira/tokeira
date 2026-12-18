@@ -12658,9 +12658,12 @@ mod tests {
         ActivityPriorityPatch, FieldChange, ParentClosePolicy, StartRequest, WorkflowCommand,
     };
     use tokeira_proto::{
-        enums::{CommandType, WorkflowTaskFailedCause as WireFailureCause},
+        enums::{CommandType, WorkerVersioningMode, WorkflowTaskFailedCause as WireFailureCause},
         history::history_event::Attributes as WireEvent,
-        public::temporal::api::command::v1::{self as wire_command, command::Attributes},
+        public::temporal::api::{
+            command::v1::{self as wire_command, command::Attributes},
+            deployment::v1::WorkerDeploymentOptions,
+        },
         taskqueue::TaskQueue,
         workflowservice::{self, workflow_service_server::WorkflowService as _},
     };
@@ -14222,6 +14225,15 @@ mod tests {
             request.get_mut().binary_checksum = "a\u{0000}".into();
             request
         };
+        let with_deployment = |token: &[u8], mode: WorkerVersioningMode| {
+            let mut request = wire_reply(token, vec![wire_timer()]);
+            request.get_mut().deployment_options = Some(WorkerDeploymentOptions {
+                deployment_name: "dep\0".into(),
+                worker_versioning_mode: mode as i32,
+                ..Default::default()
+            });
+            request
+        };
 
         let mut missing = task.token.clone();
         missing.run_key = RunKey::new();
@@ -14245,7 +14257,11 @@ mod tests {
         let mut stale = task.token.clone();
         stale.attempt += 1;
         let stale = crate::task_token::encode(stale, namespace_id)?;
-        for request in [wire_reply(&stale, bad_sequence()), with_checksum(&stale)] {
+        for request in [
+            wire_reply(&stale, bad_sequence()),
+            with_checksum(&stale),
+            with_deployment(&stale, WorkerVersioningMode::Unversioned),
+        ] {
             let status = grpc
                 .respond_workflow_task_completed(request)
                 .await
@@ -14284,7 +14300,8 @@ mod tests {
         );
 
         // Once the task matches, the sequence answers before the stored text.
-        let mut both = wire_reply(&token, bad_sequence());
+        let mut both = with_deployment(&token, WorkerVersioningMode::Unversioned);
+        both.get_mut().commands = bad_sequence();
         both.get_mut().binary_checksum = "a\u{0000}".into();
         let status = grpc
             .respond_workflow_task_completed(both)
@@ -14292,6 +14309,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
         assert_eq!(status.message(), sequence_error);
+        let mut unspecified = with_deployment(&token, WorkerVersioningMode::Unspecified);
+        unspecified.get_mut().binary_checksum = "a\0".into();
+        for request in [
+            with_deployment(&token, WorkerVersioningMode::Unversioned),
+            unspecified,
+        ] {
+            let status = grpc
+                .respond_workflow_task_completed(request)
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+            assert_eq!(
+                status.message(),
+                "DeploymentName must not contain the NUL character (U+0000)."
+            );
+        }
         let status = grpc
             .respond_workflow_task_completed(with_checksum(&token))
             .await
@@ -14305,7 +14338,7 @@ mod tests {
             service.repo.read_history_to_end(task.run_key, 0).await?,
             before
         );
-        // Neither refusal touched the task.
+        // The same task can still complete after every refusal.
         grpc.respond_workflow_task_completed(wire_reply(&token, vec![wire_timer()]))
             .await?;
         Ok(())
@@ -14466,6 +14499,11 @@ mod tests {
             request.get_mut().force_create_new_workflow_task = true;
             request.get_mut().return_new_workflow_task = true;
             request.get_mut().binary_checksum = "a\u{0000}".into();
+            request.get_mut().deployment_options = Some(WorkerDeploymentOptions {
+                deployment_name: "dep\0".into(),
+                worker_versioning_mode: WorkerVersioningMode::Unversioned as i32,
+                ..Default::default()
+            });
             if sticky {
                 request.get_mut().sticky_attributes =
                     Some(tokeira_proto::taskqueue::StickyExecutionAttributes {

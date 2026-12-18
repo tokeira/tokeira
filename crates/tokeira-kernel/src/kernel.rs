@@ -4023,17 +4023,26 @@ impl BasicKernel {
             .sticky
             .as_ref()
             .is_some_and(|sticky| !sticky.sticky_queue.0.is_empty());
-        // A started SPECULATIVE task persists Scheduled + Started late,
-        // immediately before the failed event — v1.31.0's
-        // `AddWorkflowTaskFailedEvent` creates "the corresponding
-        // WorkflowTaskScheduled and WorkflowTaskStarted events for
-        // speculative WT" first (workflow_task_state_machine.go:865-891
-        // @ v1.31.0; spec speculative-wft K4/K5 — the bad-update-message
-        // seam fails exactly these tasks). The retry below is then an
-        // ordinary transient attempt-2.
         let (scheduled_event_id, started_event_id) = if pending.task_type
             == WorkflowTaskType::Speculative
         {
+            // Only a speculative failure writes its stamp into the start event.
+            // Reset replay assigns a retained versioned build and indexes it in
+            // BuildIds, so refuse NUL after matching the task and filtering the
+            // stamp. An opted-out build stays in encoded history only.
+            // service/history/api/respondworkflowtaskfailed/api.go:58-121 and
+            // service/history/workflow/workflow_task_state_machine.go:224-241,903-928 @ v1.32.0.
+            let worker_version = builder
+                .state
+                .response_start_stamp(req.worker_version.as_ref());
+            if worker_version
+                .as_ref()
+                .is_some_and(|stamp| stamp.use_versioning && stamp.build_id.contains('\0'))
+            {
+                return Err(Reject::RefusedOnReceipt(
+                    "BuildId must not contain the NUL character (U+0000).".into(),
+                ));
+            }
             let scheduled = builder.emit_at(
                 pending.scheduled_at,
                 HistoryEventKind::WorkflowTaskScheduled {
@@ -4046,9 +4055,7 @@ impl BasicKernel {
             let started = builder.emit_at(
                 pending.started_at.unwrap_or(req.now),
                 HistoryEventKind::WorkflowTaskStarted {
-                    worker_version: builder
-                        .state
-                        .response_start_stamp(req.worker_version.as_ref()),
+                    worker_version,
                     build_id_redirect_counter: builder.state.workflow_task_redirect_counter,
                     logical_seq: pending.logical_seq,
                     scheduled_event_id: scheduled,
@@ -11227,9 +11234,9 @@ pub enum Reject {
     #[error("{0}")]
     NexusOperationDisabled(String),
 
-    /// A refusal the edge found on receipt, raised after the task match:
-    /// an invalid command sequence or a NUL in a stored request field. The
-    /// call answers `InvalidArgument` with this text and commits nothing.
+    /// An invalid command sequence or a NUL in a stored request field
+    /// is refused after the task matches. The call answers `InvalidArgument`
+    /// with this text and commits nothing.
     #[error("{0}")]
     RefusedOnReceipt(String),
 

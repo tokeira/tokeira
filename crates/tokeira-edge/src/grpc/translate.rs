@@ -4168,6 +4168,10 @@ fn completion_text_error(
 ) -> Result<(), String> {
     if let Some(version) = options_version {
         check_version(&version.deployment_name, &version.build_id)?;
+    } else if let Some(options) = &req.deployment_options {
+        // Outside VERSIONED mode only the name reaches TemporalWorkerDeployment
+        // (service/history/workflow/workflow_task_state_machine.go:812-839 @ v1.32.0).
+        check_text("DeploymentName", &options.deployment_name)?;
     }
     check_text("BinaryChecksum", &req.binary_checksum)?;
     if let Some(stamp) = &req.worker_version_stamp {

@@ -3769,6 +3769,79 @@ async fn restore_without_worker_observations(
 }
 
 #[tokio::test]
+#[allow(deprecated)] // A failed task reports its build through worker_version.
+async fn speculative_failure_refuses_only_a_build_that_reset_can_assign() {
+    for assigned in [true, false] {
+        let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+        grpc.start_workflow_execution(Request::new(start_request("parent")))
+            .await
+            .unwrap();
+        let first = if assigned {
+            poll_legacy_successor(&grpc, false).await
+        } else {
+            legacy_poll(&grpc, false).await
+        };
+        grpc.respond_workflow_task_completed(Request::new(legacy_reply(
+            first.task_token.clone(),
+            assigned,
+            vec![],
+        )))
+        .await
+        .unwrap();
+        let update = update_request(
+            "parent",
+            enums::UpdateWorkflowExecutionLifecycleStage::Accepted,
+        );
+        let task = tokio::select! {
+            result = grpc.update_workflow_execution(Request::new(update)) => panic!("{result:?}"),
+            task = legacy_poll(&grpc, assigned) => task,
+        };
+        let before = child_test_history(&grpc, "parent").await;
+        let failure = |stamp| {
+            Request::new(workflowservice::RespondWorkflowTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: task.task_token.clone(),
+                identity: "worker".into(),
+                cause: enums::WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure as i32,
+                worker_version: Some(stamp),
+                ..Default::default()
+            })
+        };
+        let mut stamp = tokeira_proto::common::WorkerVersionStamp {
+            build_id: "bad\0".into(),
+            use_versioning: true,
+        };
+        if assigned {
+            let mut previous = failure(stamp.clone());
+            previous.get_mut().task_token = first.task_token;
+            let status = grpc
+                .respond_workflow_task_failed(previous)
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), Code::NotFound, "{status}");
+            let status = grpc
+                .respond_workflow_task_failed(failure(stamp.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused(status),
+                "BuildId must not contain the NUL character (U+0000)."
+            );
+            assert_eq!(child_test_history(&grpc, "parent").await, before);
+            stamp.use_versioning = false;
+        }
+        grpc.respond_workflow_task_failed(failure(stamp.clone()))
+            .await
+            .unwrap();
+        let history = child_test_history(&grpc, "parent").await;
+        let expected = assigned.then_some(stamp);
+        assert!(history.iter().any(|event| event.event_id == task.started_event_id
+            && matches!(&event.attributes, Some(Attributes::WorkflowTaskStartedEventAttributes(start))
+                if start.worker_version == expected)));
+    }
+}
+
+#[tokio::test]
 async fn legacy_build_retry_and_buffered_query_survive_discarded_observations() {
     for inherited in [true, false] {
         let store = Arc::new(InMemoryStore::default());

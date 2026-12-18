@@ -1058,6 +1058,7 @@ async fn reset_excluding_all_keeps_buffered_child_completion_and_options_when_ba
     )
     .await;
     let initiate = WorkflowCommand::StartChildWorkflow {
+        inherit_build_id: false,
         child_workflow_id: child.clone(),
         namespace_id: start.namespace_id,
         namespace: None,

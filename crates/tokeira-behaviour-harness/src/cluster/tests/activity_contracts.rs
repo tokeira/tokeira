@@ -95,8 +95,7 @@ async fn comparison(started: bool, competition: u8, choices: &[u32]) -> explorat
 
 #[tokio::test(start_paused = true)]
 async fn model_activity_completion_by_id_describe() {
-    // One lookup per call puts the competing state read immediately
-    // before or after the commit for both describe and failure.
+    // Describe reads the run just before or just after the completion commits.
     for (choices, before) in [
         (&[0, 0, 0, 0, 1, 1][..], true),
         (&[0, 0, 0, 0, 1, 0, 1][..], false),
@@ -114,6 +113,7 @@ async fn model_activity_completion_by_id_describe() {
 
 #[tokio::test(start_paused = true)]
 async fn model_activity_completion_by_id_failure() {
+    // The failure request reads the run just before or just after the completion commits.
     for (choices, before) in [
         (&[0, 0, 0, 0, 1, 1][..], true),
         (&[0, 0, 0, 0, 1, 0, 1][..], false),

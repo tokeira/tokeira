@@ -918,31 +918,31 @@ in development and in production, including the error that tells me how to fix i
     "<id>"`. For example, a terminate that names an older, closed run gives
     `workflow execution already completed` and leaves the current run
     running.
-28. WHEN a call takes a lease by workflow ID and finds the selected run
-    closed, THE server SHALL confirm it is still current before answering
-    or changing it. IF the workflow has a different current run or has
-    reserved a successor, THE server SHALL repeat the lookup and operation
-    for up to eight attempts in all, without waiting past the call's
-    deadline. IF the same closed run is current and has no reservation,
-    THE server SHALL keep its answer. IF the run keeps changing or the
-    reservation outlasts the retries, THE server SHALL return
-    `Unavailable` with `unable to locate current workflow execution`.
+28. IF a call takes a lease by workflow ID and finds the selected run
+    closed, THEN THE server SHALL confirm it is still current before
+    answering or changing it. IF the workflow has a different current run
+    or has reserved a successor, THEN THE server SHALL repeat the lookup
+    and operation for up to eight attempts in all, without waiting past
+    the call's deadline. IF the same closed run is current and has no
+    reservation, THEN THE server SHALL keep its answer. IF the run keeps
+    changing or the reservation outlasts the retries, THEN THE server
+    SHALL return `Unavailable` with `unable to locate current workflow execution`.
     For example, if a workflow continues as new twice while a cancel
     acquires it, the third attempt cancels the third run. A cancel naming
     the first run alone succeeds without changing any run.
 29. WHEN a query, either direction of history, or an activity task
     heartbeat, completion, failure or cancellation by ID has an empty
     run ID, THE server SHALL pin the first run it resolves without a
-    pending successor reservation. IF publication is pending, THE server
-    SHALL retry only the lookup within the same eight attempts and return
-    `Unavailable` on exhaustion. For example, a completion by activity ID
-    waits for the successor and completes its activity.
+    pending successor reservation. IF publication is pending, THEN THE
+    server SHALL retry only the lookup within the same eight attempts and
+    return `Unavailable` on exhaustion. For example, a completion by
+    activity ID waits for the successor and completes its activity.
 30. IF the running workflow selected for signal-with-start or
     update-with-start finishes before accepting the command and is still
-    current, THE server SHALL resolve the start again under its reuse
+    current, THEN THE server SHALL resolve the start again under its reuse
     policy. For example, allowing duplicates starts a new run with the
     signal or update, and the finished run has neither.
-31. WHEN a call targets an explicit run ID, IF that ID names a reserved
+31. IF a call targets an explicit run ID that names a reserved
     successor, THEN THE server SHALL retry the same ID within the same
     eight attempts and return `Unavailable` on exhaustion. This applies
     to every call that selects a specific run, including query, history,

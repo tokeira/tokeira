@@ -758,15 +758,16 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         workflow_id: &WorkflowId,
         run_id: Option<RunId>,
     ) -> Result<Option<RunLookup>> {
-        let mut resources = resources::workflow(namespace_id, workflow_id);
-        if let Some(id) = run_id {
-            resources.push(ResourceKey::Run(RunKey::derive(
+        let call = self.call(
+            "RunRepository",
+            "lookup_run",
+            StoreAccess::Read,
+            resources::execution(&ExecutionRef {
                 namespace_id,
-                workflow_id,
-                id,
-            )));
-        }
-        let call = self.call("RunRepository", "lookup_run", StoreAccess::Read, resources)?;
+                workflow_id: workflow_id.clone(),
+                run_id,
+            }),
+        )?;
         self.invoke(
             call,
             self.inner.lookup_run(namespace_id, workflow_id, run_id),

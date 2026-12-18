@@ -494,27 +494,61 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
         .await?,
         None
     );
-    for (sql, index) in [
-        (load::LOOKUP_CURRENT_RUN, "current_execution_pkey"),
-        (load::LOOKUP_NAMED_RUN, "workflow_hot_pkey"),
+    for (sql, published_table) in [
+        (load::LOOKUP_CURRENT_RUN, "current_execution"),
+        (load::LOOKUP_NAMED_RUN, "workflow_hot"),
     ] {
         let plan = crate::dsql::query_plan_for_tests::generic_plan(
             &mut *fixture.pool.acquire().await?,
             sql,
         )
         .await?;
-        for index in [index, "successor_reservation_pkey"] {
+        for table in [published_table, "successor_reservation"] {
+            let index = format!("{table}_pkey");
             assert!(
-                plan.iter().any(|line| line.contains(index)),
+                plan.iter().any(|line| line.contains(&index)),
                 "expected {index}: {plan:#?}"
             );
+            assert!(
+                !plan.iter().any(|line| line.contains(table)
+                    && (line.contains("Full Scan") || line.contains("Seq Scan"))),
+                "unexpected table scan of {table}: {plan:#?}"
+            );
         }
-        assert!(
-            !plan
-                .iter()
-                .any(|line| line.contains("Seq Scan") && line.contains("successor_reservation")),
-            "{plan:#?}"
-        );
+    }
+    let workflow_key =
+        DsqlRunRepository::current_execution_key(source.namespace_id, &source.workflow_id);
+    for (run, published) in [(source.run_key, true), (request.run_key, false)] {
+        let mut explain = sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN (ANALYZE, VERBOSE) ");
+        explain.push(load::LOOKUP_NAMED_RUN);
+        let plan = explain
+            .build_query_scalar::<String>()
+            .bind(run.0)
+            .bind(workflow_key)
+            .fetch_all(&fixture.pool)
+            .await?;
+        let Some(probe) = plan
+            .iter()
+            .find(|line| line.contains("successor_reservation_pkey"))
+        else {
+            panic!("missing reservation probe: {plan:#?}");
+        };
+        if published {
+            assert!(
+                probe.contains("(never executed)"),
+                "a published run must skip the reservation probe: {plan:#?}"
+            );
+        } else {
+            // The unpublished successor has one matching reservation. Ignore the
+            // estimate and accept both DSQL's "actual rows=1" and PostgreSQL's
+            // "actual time=... rows=1" on the scan itself.
+            assert!(
+                probe.split_once("actual ").is_some_and(|(_, stats)| {
+                    stats.split_whitespace().any(|field| field == "rows=1")
+                }),
+                "the reservation probe must return the successor's row: {plan:#?}"
+            );
+        }
     }
     assert_eq!(repo.load_run(request.run_key).await?, LoadedRun::Absent);
     assert_eq!(

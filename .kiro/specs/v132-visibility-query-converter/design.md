@@ -655,7 +655,7 @@ completion returns an error
 Tokeira can also commit the close with a reservation when the pair
 exceeds the store's transaction limit. This keeps the chosen successor
 recoverable for continue-as-new, retry and cron. The pointer still
-names the closed run until publication. The comparison reads the
+names the closed run until publication. The lookup reads the
 pointer and its reservation in one snapshot, so it sees the successor
 whether publication has happened or not. Only the published run can
 be loaded. For example, a cancel retries while a reservation is pending
@@ -665,12 +665,14 @@ An explicit run ID stays fixed through publication. For example, a
 client can read the predecessor's continue-as-new event and request
 history for its `new_execution_run_id` before the successor is readable
 (`proto/upstream/temporal/api/history/v1/message.proto:255-257`).
-The exact lookup checks for a published run first. On a miss it checks
-for a matching reservation in the same snapshot. This keeps a run that
-publishes and closes between attempts reachable by ID. Tokeira retries
-a reserved ID and answers `Unavailable` if publication outlasts the budget.
-This keeps the close recoverable without telling a client that the promised
-run does not exist. An unrelated missing ID still gives `NotFound`.
+The lookup checks for a published run first, so a run that publishes
+and closes between attempts stays reachable by ID. On a miss it checks
+for a matching reservation in the same snapshot. This prevents a false
+`NotFound` if publication removes the reservation between the two checks.
+Tokeira retries a reserved ID and answers `Unavailable` if publication
+outlasts the budget. This keeps the close recoverable without telling
+a client that the promised run does not exist. An unrelated missing ID
+still gives `NotFound`.
 
 **A client call can reach history eight times.** When the current run
 changes, the history lease returns `Unavailable` with

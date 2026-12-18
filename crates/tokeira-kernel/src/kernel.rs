@@ -4026,6 +4026,10 @@ impl BasicKernel {
         let (scheduled_event_id, started_event_id) = if pending.task_type
             == WorkflowTaskType::Speculative
         {
+            // Failed needs real event IDs, so Temporal materializes Scheduled
+            // and Started first. Once the attempt increments, the retry is
+            // an ordinary transient task.
+            // service/history/workflow/workflow_task_state_machine.go:903-943,1048-1078 @ v1.32.0.
             // Only a speculative failure writes its stamp into the start event.
             // Reset replay assigns a retained versioned build and indexes it in
             // BuildIds, so refuse NUL after matching the task and filtering the

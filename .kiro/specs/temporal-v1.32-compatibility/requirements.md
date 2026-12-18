@@ -681,6 +681,32 @@ For example, if I register a Double called `Score` again as Int, a run with
     THE visibility store SHALL return `[]` in List and treat the key as
     present with no matching elements. For example, `[[]]` matches
     `Tags IS NOT NULL` and fails `Tags = ''`.
+11. WHEN a schedule is created or updated, THE WorkflowService SHALL check
+    its own search attributes against the namespace registry after the action
+    and spec pass and before the update payload and memo checks. For example,
+    an unknown name and a memo update return the name error.
+12. WHEN checking a schedule's attributes, THE WorkflowService SHALL enforce
+    the key count, registered types, value sizes and encoded size, including
+    the scheduler division on create. A refusal returns `INVALID_ARGUMENT`
+    and leaves the schedule unchanged.
+13. WHEN a worker starts a child or continues as new, THE WorkflowService
+    SHALL check name mappings before timeouts and the retry policy and check
+    the search attribute values afterwards. On continue-as-new, check
+    remaining buffered events before mapping and the effective task queue
+    after mapping and before timeouts.
+    IF the defaulted retry policy is invalid, THEN THE WorkflowService
+    SHALL fail the workflow task. For example, a negative attempt limit
+    fails both commands.
+14. IF an upsert omits its command attributes, omits `SearchAttributes` or
+    supplies no indexed fields, THEN THE WorkflowService SHALL fail the task
+    with `BAD_SEARCH_ATTRIBUTES` naming the missing field before applying
+    any size limit.
+15. WHEN a worker starts a child, THE WorkflowService SHALL require the
+    workflow ID and type, then check the namespace, ID and type byte lengths
+    in that order before timeouts, retry policy and cron. THE WorkflowService
+    SHALL check priority after search attribute values. A name, timeout,
+    retry, cron or priority failure returns `INVALID_ARGUMENT` and records
+    `BAD_START_CHILD_EXECUTION_ATTRIBUTES`.
 
 ## Iteration and Feedback Notes
 

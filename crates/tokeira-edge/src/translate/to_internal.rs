@@ -1113,7 +1113,7 @@ mod tests {
             client_discards_speculative_with_events: false,
             commands: Vec::new(),
             command_annotations: Default::default(),
-            command_search_attributes: Default::default(),
+            command_admission: Default::default(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
             paginated: false,

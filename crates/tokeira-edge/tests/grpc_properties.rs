@@ -305,6 +305,7 @@ proptest! {
         prop_assert_eq!(proto.groups.len(), edge.groups.len());
     }
 
+    // Only admitted commands round-trip. Empty upserts must preserve the field-specific task failure.
     #[test]
     fn property_workflow_command_roundtrip(cmd in arb_workflow_command()) {
         match &cmd {
@@ -345,17 +346,21 @@ proptest! {
             WorkflowCommand::UpsertSearchAttributes(search_attributes) => {
                 let proto = workflow_command_to_proto(&cmd).unwrap();
                 let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
-                let expected = WorkflowCommand::UpsertSearchAttributesPatch(
-                    SearchAttributesPatch(
+                // A present but empty map cannot encode an update
+                // (service/history/api/command_attr_validator.go:359-364 @ v1.32.0).
+                let expected = if search_attributes.0.is_empty() {
+                    WorkflowCommand::InvalidSearchAttributes {
+                        message: "IndexedFields is not set on UpsertWorkflowSearchAttributesCommand.".into(),
+                    }
+                } else {
+                    WorkflowCommand::UpsertSearchAttributesPatch(SearchAttributesPatch(
                         search_attributes
                             .0
                             .iter()
-                            .map(|(key, value)| {
-                                (key.clone(), FieldChange::Set(value.clone()))
-                            })
+                            .map(|(key, value)| (key.clone(), FieldChange::Set(value.clone())))
                             .collect(),
-                    ),
-                );
+                    ))
+                };
                 prop_assert_eq!(roundtrip, expected);
             }
             WorkflowCommand::StartTimer { .. }

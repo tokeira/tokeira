@@ -285,6 +285,26 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     Standalone activity admission tests cover type and size precedence.
     - _Requirements: 15.5_
 
+- [x] 10. Schedule and workflow command validation
+  - [x] 10.1 Admit schedule attributes through the namespace registry.
+    DONE. Create counts the division. Update checks the map before the
+    payload and memo. Service tests cover type, size and replacement.
+    - _Requirements: 15.11, 15.12_
+  - [x] 10.2 Preserve timeout and retry refusal order.
+    DONE. Completion keeps the wire error with its command. Service tests
+    check buffered events, mapping, queue errors before timeouts, negative
+    backoff coefficients and negative attempt limits in replies and history.
+    - _Requirements: 15.13_
+  - [x] 10.3 Reject empty upserts.
+    DONE. Tests distinguish missing command attributes, missing search
+    attributes and empty indexed fields in the RPC error and task failure.
+    - _Requirements: 15.14_
+  - [x] 10.4 Validate child names, cron and priority.
+    DONE. Service tests cover missing names, both cron errors and the
+    priority failure after search attribute values pass.
+    Property 13 checks byte limits and name order.
+    - _Requirements: 15.15_
+
 ## Task Dependency Graph
 
 ```json
@@ -301,7 +321,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   "7.1": ["6.3", "3.6"], "7.2": ["7.1"], "7.3": ["7.1"], "7.4": ["7.1"], "7.5": ["7.1"], "7.6": ["7.1"],
   "7.7": ["7.2", "7.3", "7.4", "7.5", "7.6"],
   "8.1": ["1.14"], "8.2": ["1.14"], "8.3": ["8.1", "8.2"],
-  "9.1": ["8.2"], "9.2": ["8.2"], "9.3": ["9.2"]
+  "9.1": ["8.2"], "9.2": ["8.2"], "9.3": ["9.2"],
+  "10.1": ["9.3"], "10.2": ["9.2"], "10.3": ["9.2"], "10.4": ["10.2"]
 }
 ```
 

@@ -263,6 +263,44 @@ pub(crate) fn take_action_attributes(
         })
 }
 
+/// Workflow-backed creation overwrites any supplied division before mapping.
+/// Its JSON payload counts toward both the key and byte limits, even when
+/// the client supplied no attributes (service/frontend/workflow_handler.go:3641-3655,
+/// service/worker/scheduler/fx.go:27 and common/payload/payload.go:20-23,66-81 @ v1.32.0).
+pub(crate) fn create_attributes(
+    attributes: Option<common::SearchAttributes>,
+) -> super::SearchAttributeAdmission {
+    let mut sent = attributes.unwrap_or_default();
+    sent.indexed_fields.insert(
+        "TemporalNamespaceDivision".into(),
+        common::Payload {
+            metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+            data: br#""TemporalScheduler""#.to_vec(),
+            ..Default::default()
+        },
+    );
+    super::SearchAttributeAdmission {
+        sent,
+        later_refusal: None,
+    }
+}
+
+/// The scheduler workflow's private fields do not appear in Describe or List.
+/// Keep only the public view in the schedule store, which has no backing
+/// workflow (service/frontend/workflow_handler.go:4556-4568,6962-6980 @ v1.32.0).
+pub(crate) fn public_attributes(mut attributes: SearchAttributes) -> SearchAttributes {
+    for key in [
+        "TemporalNamespaceDivision",
+        "TemporalSchedulePaused",
+        "TemporalScheduleInfoJSON",
+        "BinaryChecksums",
+        "BuildIds",
+    ] {
+        attributes.0.remove(key);
+    }
+    attributes
+}
+
 /// CreateSchedule's checks, made after the namespace resolves and before the
 /// request is translated, in v1.32.0's order: the scheduler workflow ID the
 /// schedule ID makes, a request ID that is set and within the ID limit, the
@@ -303,16 +341,15 @@ pub(crate) fn validate_update_after_action(
     request: &workflowservice::UpdateScheduleRequest,
 ) -> Result<(), Status> {
     let schedule = request.schedule.as_ref();
-    let start = start_workflow_action(schedule);
-    validate_schedule_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
-    // Schedule aliases precede the size and memo checks, even for
-    // workflow-backed schedules (service/frontend/workflow_handler.go:4664-4694 @ v1.32.0).
-    crate::search_attribute_admission::check_text_fields(
-        &request.namespace,
-        request.search_attributes.as_ref(),
-    )
-    .map_err(Status::invalid_argument)?;
-    let Some(start) = start else {
+    validate_schedule_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))
+}
+
+/// An invalid schedule attribute takes precedence even over a missing
+/// action at the size check (service/frontend/workflow_handler.go:4664-4696 @ v1.32.0).
+pub(crate) fn validate_update_payload(
+    request: &workflowservice::UpdateScheduleRequest,
+) -> Result<(), Status> {
+    let Some(start) = start_workflow_action(request.schedule.as_ref()) else {
         return Err(Status::invalid_argument(
             "Only StartWorkflow action is supported for schedules",
         ));
@@ -1650,7 +1687,15 @@ mod tests {
         let on_update = async {
             validate_update_action(&update)?;
             check_action_attributes(&update.namespace, update.schedule.as_mut()).await?;
-            validate_update_after_action(&update)
+            validate_update_after_action(&update)?;
+            crate::search_attribute_admission::admit(
+                &crate::EmptyVisibilityApi,
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                &update.namespace,
+                update.search_attributes.as_ref(),
+            )
+            .await?;
+            validate_update_payload(&update)
         }
         .await;
         [on_create, on_update]
@@ -1927,7 +1972,7 @@ mod tests {
         let mut request = update_request();
         request.schedule = None;
         assert_eq!(
-            refusal(validate_update_after_action(&request)),
+            refusal(validate_update_payload(&request)),
             (
                 tonic::Code::InvalidArgument,
                 "Only StartWorkflow action is supported for schedules".to_owned()
@@ -2133,7 +2178,8 @@ mod tests {
             };
             let request = faulty_update(faults);
             let outcome = validate_update_action(&request)
-                .and_then(|()| validate_update_after_action(&request));
+                .and_then(|()| validate_update_after_action(&request))
+                .and_then(|()| validate_update_payload(&request));
             match first_update_refusal(faults) {
                 None => proptest::prop_assert!(outcome.is_ok()),
                 Some((code, message)) => {

@@ -476,11 +476,13 @@ run that lasts longer than the window still starts when that run closes.
 
 **C2. Validation and caps (Req 13).** `translate/schedule.rs` `list_schedules_response_to_proto`
 tails `recent_actions` to 5 and heads `future_action_times` to 5.
-`validate_create_schedule_request`, `validate_update_schedule_request` and
-`validate_patch_schedule_request` in the same file make Requirement 13's checks in its
-order; the gRPC handlers call them once the namespace resolves and before
-translation. Create checks the scheduler workflow ID, `temporal-sys-scheduler:` plus
-the schedule ID; create and update check the start action's workflow ID with
+The gRPC handlers call `validate_create_schedule_request` and
+`validate_patch_schedule_request` after namespace resolution. On update,
+`validate_update_action` and `validate_update_after_action` surround action
+attribute admission. The handler calls `validate_update_payload` after
+checking the schedule's own attributes. Create checks the scheduler workflow
+ID formed by prefixing the schedule ID with `temporal-sys-scheduler:`.
+Create and update check the start action's workflow ID with
 `-2009-11-10T23:00:00Z` appended, then its type, task queue, timeouts, cron schedule
 and ID reuse policy. The payload sizes use the `limit.blobSize.*` accessors in
 `grpc/payload_limits.rs`.

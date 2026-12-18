@@ -346,7 +346,7 @@ where
         &self,
         req: WorkflowTaskCompletedRequest,
         deployment: tokeira_runtime::CompletionDeployment,
-        successor_error: Option<tokeira_runtime::ContinueAsNewSearchAttributeError>,
+        successor_error: Option<tokeira_runtime::ContinueAsNewError>,
     ) -> Result<WorkflowMutationOutcome> {
         #[cfg(test)]
         let req = WorkflowTaskCompletedRequest {

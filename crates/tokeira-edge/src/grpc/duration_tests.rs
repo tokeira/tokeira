@@ -567,18 +567,16 @@ fn retry_command_and_standalone_durations_validate_and_cap() {
                     Some(wire(3_153_600_000, 0))
                 );
             }
+            // All three commands default the maximum before applying the
+            // duration cap. Supply it explicitly to isolate capping from a
+            // signed overflow (common/retrypolicy/retry_policy.go:89-95,114-122 @ v1.32.0).
+            if initial && error.is_none() {
+                policy.maximum_interval = Some(value);
+            }
             for (mut attributes, cause, _) in command_cases(wire(1, 0)) {
                 let prefix = match &mut attributes {
                     Attributes::ScheduleActivityTaskCommandAttributes(a) => {
-                        let mut activity_policy = policy.clone();
-                        if initial && error.is_none() {
-                            // Defaulting the oversized initial would wrap the
-                            // derived maximum negative before validation. Supply
-                            // a maximum to isolate the duration cap in this test
-                            // (common/retrypolicy/retry_policy.go:49-50,70-80 @ v1.31.0).
-                            activity_policy.maximum_interval = Some(value);
-                        }
-                        a.retry_policy = Some(activity_policy);
+                        a.retry_policy = Some(policy.clone());
                         ""
                     }
                     Attributes::StartChildWorkflowExecutionCommandAttributes(a) => {

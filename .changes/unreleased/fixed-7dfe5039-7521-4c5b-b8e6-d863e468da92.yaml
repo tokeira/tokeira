@@ -1,0 +1,5 @@
+kind: fixed
+body: CreateSchedule and UpdateSchedule check the schedule’s own search attributes against the namespace registry and enforce key and size limits.
+time: 2026-12-18T18:10:14+00:00
+custom:
+    Slice: 7dfe5039-7521-4c5b-b8e6-d863e468da92

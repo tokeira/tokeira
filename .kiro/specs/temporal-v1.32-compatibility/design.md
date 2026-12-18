@@ -387,11 +387,11 @@ reserved names and values before payload sizes
 
 | Request | Validation and outcome |
 | --- | --- |
-| Upsert | Use the run's namespace. A nil value clears its key. |
-| Start child | Resolve the child namespace. Include workflow ID, type and namespace on a value error. |
-| Continue as new | Check remaining buffered events first. Include the effective workflow type and task queue on a value error. |
-| Create a schedule | Check interval durations and compile the spec first. Validate the start action, ending with its search attributes. Then convert the schedule's own attributes and initial patch. |
-| Update a schedule | Validate the start action, including its search attributes, before checking interval durations and compiling the spec. Then check payload size and memo. |
+| Upsert | Require the search attributes message and at least one indexed field. A nil value clears its key. |
+| Start child | Resolve the child namespace and map names. Check required names, byte limits, timeouts, retry policy and cron before search attribute values and priority. |
+| Continue as new | Check remaining buffered events, then mapping and the effective queue, then timeouts, retry policy and search attribute values. |
+| Create a schedule | Compile the spec and check the action including its attributes. Add the scheduler division to the schedule's map before checking it. |
+| Update a schedule | Check the action including its attributes, compile the spec, then check the schedule's own map before payload size and memo. An omitted map preserves the attributes and a present empty map clears them. |
 | Start standalone activity | Validate the original payload before the size checks. Refuse the request without starting an activity. |
 
 Mapping failures use the namespace error directly. The command handler adds
@@ -407,6 +407,59 @@ and update reports the attribute error
 `service/worker/scheduler/calendar.go:273-295`,
 `chasm/lib/workflow/validator.go:141-146` and
 `chasm/lib/activity/validator.go:297-319 @ v1.32.0`).
+
+A schedule uses the registered type even if the payload lacks type metadata.
+For example, Describe returns a registered Text value as Text. Workflow-backed
+creation includes `TemporalNamespaceDivision` set to `TemporalScheduler` in
+the count and encoded size. The public schedule omits this internal field
+(`service/frontend/workflow_handler.go:3641-3655,4556-4568,4664-4680,6962-6980`,
+`service/worker/scheduler/fx.go:27`, `chasm/lib/workflow/validator.go:126-146`
+and `common/searchattribute/validator.go:79-113,155-170,203-232 @ v1.32.0`).
+
+An upsert needs at least one field. If the command omits its attributes,
+the task failure names `UpsertWorkflowSearchAttributesCommandAttributes`.
+An absent map reports
+`BadSearchAttributes: SearchAttributes is not set on UpsertWorkflowSearchAttributesCommand.`
+An empty map names `IndexedFields` instead. Each error fails the task at
+the upsert's position in the completion and leaves history free of upsert events
+(`service/history/api/command_attr_validator.go:355-367` and
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1328-1359 @ v1.32.0`).
+
+A child needs an ID and a type. The edge checks their presence in that order,
+then checks the resolved namespace, ID and type against the 1,000-byte limit.
+For example, 501 copies of `é` take 1,002 bytes. Cron must parse and have a
+next occurrence. A bad expression returns `invalid CronSchedule.` inside
+the child failure with the workflow ID, type and effective namespace
+(`service/history/api/command_attr_validator.go:467-535`,
+`common/dynamicconfig/constants.go:494-499` and `common/backoff/cron.go:15-28 @ v1.32.0`).
+
+The edge retains timing errors from the wire until name mapping succeeds.
+A missing mapping therefore wins over a negative timeout. Continue-as-new
+checks the effective queue next. For example, a workflow on a normal queue
+that requests `temporal-sys-per-ns-private` and a run timeout of −1 second
+gets the queue error (`service/history/api/command_attr_validator.go:418-433`,
+`common/tqid/task_queue_validator.go:74-85` and
+`common/primitives/task_queues.go:57-72 @ v1.32.0`).
+
+Child starts and continue-as-new validate the retry policy after applying
+defaults and before decoding search attribute values. A single allowed attempt
+disables retries and skips policy validation. Otherwise a negative backoff
+coefficient or attempt limit fails the task. The default maximum interval
+is 100 times the initial interval in signed 64-bit nanoseconds. For example,
+an initial interval of 100,000,000 seconds makes the default maximum wrap
+to a negative duration and fails validation. A child reports
+`BadStartChildExecutionAttributes` and a successor reports
+`BadContinueAsNewAttributes` with the effective workflow type and queue
+(`service/history/api/command_attr_validator.go:397-453,509-531,570-582`
+and `common/retrypolicy/retry_policy.go:76-140 @ v1.32.0`).
+
+An invalid child priority fails the workflow task after the search attribute
+values pass. A priority key of −1 records
+`BadStartChildExecutionAttributes: priority key can't be negative`.
+If a registered Int also contains text, the task records `BadSearchAttributes`
+instead (`service/history/api/command_attr_validator.go:529-535`,
+`common/priorities/priority_util.go:15-17,51-62` and
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1555-1570 @ v1.32.0`).
 
 A deferred continue-as-new refusal travels with the runtime's successor plan.
 The lane applies the original close up to the failing check. A buffered signal
@@ -732,6 +785,14 @@ attributes. List SHALL include the converted value exactly when it is a
 whole number within the signed 64-bit range.
 
 **Validates: Requirements 15.6, 15.7**
+
+### Property 13: Child workflow name limits
+
+For any child workflow ID and type near the byte limit, admission SHALL
+reject the first name over 1,000 UTF-8 bytes, checking ID before type.
+A name of exactly 1,000 bytes passes that check.
+
+**Validates: Requirements 15.15**
 
 ### Cross-spec invariant (owned by each delta spec)
 

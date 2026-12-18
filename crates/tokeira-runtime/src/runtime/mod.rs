@@ -2227,10 +2227,13 @@ pub enum CompletionDeployment {
 /// The lane must still check the close against the buffered events left
 /// by earlier commands before it can refuse the workflow task.
 #[derive(Clone, Debug)]
-pub enum ContinueAsNewSearchAttributeError {
+pub enum ContinueAsNewError {
     /// Unaliasing failed before task queue or other attribute validation.
     Mapping(String),
-    /// The validation message needs the effective workflow type and queue.
+    /// Timeout or retry policy validation follows queue normalization and
+    /// precedes search attribute values (service/history/api/command_attr_validator.go:418-453 @ v1.32.0).
+    Timing(String),
+    /// A search attribute value needs the effective workflow type and queue.
     Validation(String),
 }
 

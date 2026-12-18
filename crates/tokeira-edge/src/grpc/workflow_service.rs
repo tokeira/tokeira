@@ -2883,6 +2883,17 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 schedule::take_action_attributes(request.schedule.as_mut()),
             )
             .await?;
+        let schedule_attributes = self
+            .inner
+            .admit_start_search_attributes(
+                namespace_id,
+                &request.namespace,
+                Some(schedule::create_attributes(
+                    request.search_attributes.take(),
+                )),
+            )
+            .await?
+            .expect("creation always includes the scheduler division");
         let store = self.inner.schedule_store();
         let (namespace_id, schedule_id, mut entry, initial_patch) =
             schedule::create_schedule_request_to_edge(
@@ -2893,6 +2904,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         if let Some(attributes) = attributes {
             entry.action.start_workflow.search_attributes = attributes;
         }
+        entry.search_attributes = schedule::public_attributes(schedule_attributes);
         let conflict_token = match store.create(entry) {
             Ok(token) => token,
             Err(ScheduleError::AlreadyExists) => {
@@ -2964,7 +2976,23 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             )
             .await?;
         schedule::validate_update_after_action(&request)?;
-        let replace_search_attributes = request.search_attributes.is_some();
+        // Unlike creation, update validates only the supplied map. Absence
+        // must survive admission so it cannot clear an existing schedule
+        // (service/frontend/workflow_handler.go:4664-4669,4734 @ v1.32.0).
+        let schedule_attributes = self
+            .inner
+            .admit_start_search_attributes(
+                namespace_id,
+                &request.namespace,
+                request.search_attributes.take().map(|sent| {
+                    crate::translate::SearchAttributeAdmission {
+                        sent,
+                        later_refusal: None,
+                    }
+                }),
+            )
+            .await?;
+        schedule::validate_update_payload(&request)?;
         let (namespace_id, schedule_id, token, mut replacement) =
             schedule::update_schedule_request_to_edge(
                 request,
@@ -2981,11 +3009,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 entry.action = replacement.action;
                 entry.policies = replacement.policies;
                 entry.state = replacement.state;
-                // UpdateSchedule treats absent search attributes as no change;
-                // a present empty map explicitly clears them
-                // (`service/frontend/workflow_handler.go @ v1.31.0`).
-                if replace_search_attributes {
-                    entry.search_attributes = replacement.search_attributes;
+                if let Some(attributes) = schedule_attributes {
+                    entry.search_attributes = schedule::public_attributes(attributes);
                 }
                 entry.info.update_time = Some(self.inner.clock().now());
             })

@@ -416,6 +416,19 @@ pub struct PollWorkflowTaskQueueResponse {
     pub poller_scaling_decision: Option<i32>,
 }
 
+/// Wire inputs whose validation depends on the destination namespace or the
+/// authoritative close. The index follows any inserted protocol messages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommandAdmission {
+    /// Preserve original bytes until the namespace supplies the type.
+    pub search_attributes: Option<tokeira_proto::common::SearchAttributes>,
+    /// Converting durations loses mixed signs. Retain the first timing
+    /// fault until the name mapping check has succeeded.
+    pub timing_error: Option<String>,
+    /// A child priority error follows the search attribute value checks.
+    pub priority_error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RespondWorkflowTaskCompletedRequest {
     /// Namespace named by the wire request, needed for namespace-scoped command
@@ -440,9 +453,8 @@ pub struct RespondWorkflowTaskCompletedRequest {
     pub commands: Vec<WorkflowCommand>,
     /// Only annotated commands have an entry, indexed after protocol messages are inserted.
     pub command_annotations: BTreeMap<usize, tokeira_kernel::CommandAnnotations>,
-    /// Original payloads by final command index. Only the edge can resolve
-    /// the target namespace and decode an untyped value against its registry.
-    pub command_search_attributes: BTreeMap<usize, tokeira_proto::common::SearchAttributes>,
+    /// Only commands with pending validation need an entry.
+    pub command_admission: BTreeMap<usize, CommandAdmission>,
     /// What was measured on each command's proto, by index
     /// (`workflow-task-command-limits`).
     pub command_sizes: Vec<tokeira_kernel::CommandPayloadSizes>,

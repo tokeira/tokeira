@@ -44,13 +44,17 @@ use tokeira_projection::{
     StandardSearchAttrCategory, VisibilityApi,
 };
 use tokeira_proto::public::temporal::api::common::v1 as proto_common;
-use tokeira_runtime::ContinueAsNewSearchAttributeError;
+use tokeira_runtime::ContinueAsNewError;
 use tokeira_types::{NamespaceId, SearchAttrValue};
 
 use crate::{
     errors::{EdgeError, EdgeResult},
-    grpc::payload_limits,
+    grpc::{
+        payload_limits,
+        translate::{child_attribute_error, invalid_child},
+    },
     text_admission::check_text,
+    translate::CommandAdmission,
 };
 
 /// Whether a list of several values is accepted for a search attribute of a
@@ -325,11 +329,15 @@ pub(crate) async fn admit_commands(
     namespace: &str,
     commands: &mut [WorkflowCommand],
     sizes: &[tokeira_kernel::CommandPayloadSizes],
-    sent: &BTreeMap<usize, proto_common::SearchAttributes>,
-) -> EdgeResult<Option<ContinueAsNewSearchAttributeError>> {
+    pending: &BTreeMap<usize, CommandAdmission>,
+) -> EdgeResult<Option<ContinueAsNewError>> {
     for (index, original) in commands.iter_mut().enumerate() {
         let command = original.semantic_command_mut();
-        let wire = sent.get(&index);
+        if matches!(command, WorkflowCommand::InvalidSearchAttributes { .. }) {
+            break;
+        }
+        let admission = pending.get(&index);
+        let wire = admission.and_then(|entry| entry.search_attributes.as_ref());
         let (target, name, keys) = match &*command {
             WorkflowCommand::UpsertSearchAttributesPatch(patch) => (
                 namespace_id,
@@ -376,26 +384,56 @@ pub(crate) async fn admit_commands(
                 .await
                 .map_err(EdgeError::from)?
         };
-        let successor = matches!(command, WorkflowCommand::ContinueAsNew { .. });
-        let message = if let SearchAttributeLookup::Unknown(key) = lookup {
+        if let SearchAttributeLookup::Unknown(key) = lookup {
             let message = missing_mapping(name, &key);
-            if successor {
+            if matches!(command, WorkflowCommand::ContinueAsNew { .. }) {
                 // No part of an unmapped command is admitted. Keep the
                 // close intact until the lane checks for buffered events
                 // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1060 @ v1.32.0).
-                return Ok(Some(ContinueAsNewSearchAttributeError::Mapping(message)));
+                return Ok(Some(ContinueAsNewError::Mapping(message)));
             }
-            message
-        } else if let Some(wire) = wire {
-            let Err(message) = apply_command_types(command, wire, &lookup) else {
-                continue;
-            };
+            *original = WorkflowCommand::InvalidSearchAttributes { message };
+            break;
+        }
+        // Mapping precedes command validation. Leave a refused close intact
+        // so that buffered events and the inherited queue still take priority
+        // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1078,1172-1199
+        // and service/history/api/command_attr_validator.go:418-453,489-535 @ v1.32.0).
+        let timing = admission.and_then(|entry| entry.timing_error.as_deref());
+        match &*command {
+            WorkflowCommand::ContinueAsNew { .. } => {
+                if let Some(message) = timing {
+                    return Ok(Some(ContinueAsNewError::Timing(message.to_owned())));
+                }
+            }
+            WorkflowCommand::StartChildWorkflow {
+                child_workflow_id,
+                workflow_type,
+                cron_schedule,
+                ..
+            } => {
+                if let Some(message) = child_attribute_error(
+                    &child_workflow_id.0,
+                    &workflow_type.0,
+                    name,
+                    timing,
+                    cron_schedule.as_deref(),
+                ) {
+                    *original = invalid_child(message);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        let message = if let Some(wire) = wire
+            && let Err(message) = apply_command_types(command, wire, &lookup)
+        {
             // Only validation errors carry command context. Mapping
             // failures go directly to the task failure handler
             // (service/history/api/command_attr_validator.go:365-367,451-453,529-531 @ v1.32.0).
             match command {
                 WorkflowCommand::ContinueAsNew { .. } => {
-                    return Ok(Some(ContinueAsNewSearchAttributeError::Validation(message)));
+                    return Ok(Some(ContinueAsNewError::Validation(message)));
                 }
                 WorkflowCommand::StartChildWorkflow {
                     child_workflow_id,
@@ -411,6 +449,9 @@ pub(crate) async fn admit_commands(
                 ),
                 _ => message,
             }
+        } else if let Some(message) = admission.and_then(|entry| entry.priority_error.as_ref()) {
+            *original = invalid_child(message.clone());
+            break;
         } else if let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command
             && patch.0.len() > payload_limits::search_attributes_number_of_keys_limit()
         {

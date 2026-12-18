@@ -218,9 +218,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Request-id length first; create requires a request id; payload size before the
       memo rejection using the `limit.blobSize.*` consult sites (verified `Wired`,
       task 5.3); duration validation with exact messages; list caps of 5.
-    - DONE 2026-12-12. `validate_update_schedule_request` and
-      `validate_patch_schedule_request` in `crates/tokeira-edge/src/translate/schedule.rs`;
-      `list_schedules_response_to_proto` caps both lists.
+    - DONE. `validate_update_action` and `validate_update_after_action` check
+      the action and spec. `validate_update_payload` checks size and memo.
+      `validate_patch_schedule_request` checks patches and
+      `list_schedules_response_to_proto` caps both lists in
+      `crates/tokeira-edge/src/translate/schedule.rs`.
       `an_invalid_interval_or_phase_duration_is_refused_with_the_field_named`,
       `an_update_without_a_start_action_fails_the_size_check` and
       `a_patch_is_checked_in_v1_32_0_order` pin the texts.

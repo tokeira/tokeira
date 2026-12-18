@@ -789,7 +789,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         &self,
         req: WorkflowTaskCompletedRequest,
         deployment: tokeira_runtime::CompletionDeployment,
-        successor_error: Option<tokeira_runtime::ContinueAsNewSearchAttributeError>,
+        successor_error: Option<tokeira_runtime::ContinueAsNewError>,
     ) -> Result<WorkflowMutationOutcome> {
         if successor_error.is_some() {
             anyhow::bail!("continue-as-new validation unavailable");
@@ -6317,14 +6317,14 @@ impl WorkflowService {
                     }];
                     req.command_sizes = vec![Default::default()];
                     req.command_annotations.clear();
-                    req.command_search_attributes.clear();
+                    req.command_admission.clear();
                 } else if let Some((index, refusal)) = refusal {
                     // Nothing after the refused command is reached, and
                     // nothing before it may be skipped.
                     req.commands.truncate(index);
                     req.command_sizes.truncate(index);
                     req.command_annotations.retain(|at, _| *at < index);
-                    req.command_search_attributes.retain(|at, _| *at < index);
+                    req.command_admission.retain(|at, _| *at < index);
                     req.commands
                         .push(WorkflowCommand::UnresolvedTargetNamespace { refusal });
                     if req.command_sizes.len() == index {
@@ -6517,7 +6517,7 @@ impl WorkflowService {
                 let query_only = task_token.logical_seq.0 == 0;
                 let deployment = req.completion_deployment;
                 let results = std::mem::take(&mut req.query_results);
-                let sent_attributes = std::mem::take(&mut req.command_search_attributes);
+                let command_admission = std::mem::take(&mut req.command_admission);
                 let mut req = to_internal::workflow_task_completed_with_token(
                     req,
                     task_token,
@@ -6531,7 +6531,9 @@ impl WorkflowService {
                 // it must not mask a version refusal
                 // (service/history/api/respondworkflowtaskcompleted/api.go:202-283
                 // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
-                let reads_search_attributes = !sent_attributes.is_empty()
+                let reads_search_attributes = command_admission
+                    .values()
+                    .any(|entry| entry.search_attributes.is_some())
                     || req.commands.iter().enumerate().any(|(index, command)| {
                         match command.semantic_command() {
                             WorkflowCommand::UpsertSearchAttributesPatch(_) => true,
@@ -6600,10 +6602,10 @@ impl WorkflowService {
                     &namespace,
                     &mut req.commands,
                     &req.command_sizes,
-                    &sent_attributes,
+                    &command_admission,
                 )
                 .await?;
-                drop(sent_attributes);
+                drop(command_admission);
 
                 // Hydrate an Acceptance message's command body with the update's
                 // name/input from the registry (the worker echoes only the message
@@ -15583,7 +15585,7 @@ mod tests {
             wire_completion_empty: commands.is_empty(),
             commands,
             command_annotations: Default::default(),
-            command_search_attributes: Default::default(),
+            command_admission: Default::default(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
             force_create_new_workflow_task: false,

@@ -6,7 +6,8 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     HistoryEvent, HistoryEventKind, Link, StartRequest, Transition, VersioningBehavior,
-    WorkerVersionStamp, WorkflowState, WorkflowVersioningInfo, continue_as_new_successor_backoff,
+    WorkerVersionStamp, WorkflowState, WorkflowTaskFailedCause, WorkflowVersioningInfo,
+    continue_as_new_successor_backoff,
 };
 use tokeira_storage::RunRepository;
 use tokeira_types::{BuildId, Headers, Memo, Payloads, RunKey, SearchAttributes};
@@ -158,7 +159,7 @@ pub(crate) enum SuccessorCause {
 /// Prepared reads and decisions; boxing keeps payload metadata out of every lane future's stack.
 #[derive(Clone, Debug)]
 pub(crate) enum SuccessorPlan {
-    RefusedContinueAsNew(crate::ContinueAsNewSearchAttributeError),
+    RefusedContinueAsNew(crate::ContinueAsNewError),
     ContinueAsNew {
         links: Vec<Link>,
     },
@@ -200,17 +201,33 @@ pub(crate) fn build_successor_start(
         // here discards the entire transition before either run is written
         // (service/history/api/command_attr_validator.go:402-421,451-453 @ v1.32.0).
         if let Some(SuccessorPlan::RefusedContinueAsNew(error)) = plan {
-            let message = match error {
-                crate::ContinueAsNewSearchAttributeError::Mapping(message) => message.clone(),
-                crate::ContinueAsNewSearchAttributeError::Validation(message) => format!(
-                    "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {message}. \
-                     WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
+            // Mapping has no command context. Both later refusals report
+            // the names inherited by this attempt (service/history/api/command_attr_validator.go:402-453 @ v1.32.0).
+            let contextual = |message: &str| {
+                format!(
+                    "{message}. WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
                     workflow_type.0, task_queue.0
+                )
+            };
+            let (cause, message) = match error {
+                crate::ContinueAsNewError::Mapping(message) => (
+                    WorkflowTaskFailedCause::BadSearchAttributes,
+                    message.clone(),
+                ),
+                crate::ContinueAsNewError::Timing(message) => (
+                    WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                    contextual(message),
+                ),
+                crate::ContinueAsNewError::Validation(message) => (
+                    WorkflowTaskFailedCause::BadSearchAttributes,
+                    contextual(&format!(
+                        "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {message}"
+                    )),
                 ),
             };
             return Err(
                 crate::KernelRejected(tokeira_kernel::Reject::InvalidCommandAttributes {
-                    cause: tokeira_kernel::WorkflowTaskFailedCause::BadSearchAttributes,
+                    cause,
                     message: Some(message),
                 })
                 .into(),

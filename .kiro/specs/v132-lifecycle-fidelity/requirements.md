@@ -834,7 +834,11 @@ shaped as `1.32.0` does.
 9. WHEN a create or update sets search attributes, THE frontend SHALL check the
    start action and schedule independently. For each map it SHALL resolve aliases,
    enforce at most 100 keys, check names and registered types, then allow at most
-   2,048 data bytes per value and 40 KiB for the map encoded as Go writes it.
+   2,048 data bytes per value and 40 KiB for the Go protobuf encoding of the
+   map with the client's custom keys. SQL visibility in v1.32.0 measures the
+   mapped field names such as `Keyword01` instead
+   (`common/searchattribute/mapper.go:200-216`, `common/namespace/namespace.go:365-371
+   @ v1.32.0`).
    A create SHALL first set `TemporalNamespaceDivision` to `TemporalScheduler` on
    the schedule alone. An update SHALL check exactly the supplied maps
    (`service/frontend/workflow_handler.go:3641-3655, 3971-3978, 4664-4681`,
@@ -846,7 +850,9 @@ shaped as `1.32.0` does.
     SHALL fail after attribute admission and before payload sizes with
     `INVALID_ARGUMENT` `"Remaining actions cannot be negative when actions are limited."`
     and create nothing. An otherwise valid update SHALL accept that count and
-    allow no scheduled start until corrected. For example, an update with
+    allow no scheduled start until corrected. Describe, triggers and backfills
+    SHALL remain available. Unless paused, the schedule SHALL expire seven days
+    after its last event if the count stays negative. For example, an update with
     `remaining_actions = -1` yields no future actions, and setting it to 1 allows
     the next start.
 
@@ -1494,10 +1500,12 @@ Temporal keeps, so I can diagnose a failed attempt from its recorded cause.
    Five bytes keep the cause with one byte for its text, even if it keeps
    no fields (`common/failure/failure.go:48-55,86-90 @ v1.32.0`).
 
-### Requirement 27: Bound the search for a schedule's next time
+### Requirement 27: Bound the next-time search for schedules and workflow cron
 
 **User Story:** As a schedule owner, I want a clear error when exclusions
 prevent the scheduler from finding a next time, so I can fix the spec.
+As a workflow author, I want a workflow's own cron to reach a leap day
+several years away and to end the chain when there is no next time.
 
 For example, a calendar that includes and excludes every second can be
 created or supplied in an update. Asking for matching times in the next
@@ -1565,6 +1573,11 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    the smaller of the requested jitter, the time to the next nominal match and
    4,294,967,295 milliseconds. A bound below one millisecond adds nothing
    (`service/worker/scheduler/spec.go:333-340, 388-407 @ v1.32.0`).
+   WHEN a pause or exhausted action count skips a range, THE scheduler SHALL
+   keep a pending time whose jitter places it after the range even if an earlier
+   time passed in the same tick. For example, unpausing at second 60 lets a
+   start due at second 60.084 fire (`service/worker/scheduler/workflow.go:325-334,
+   578-591, 698-711 @ v1.32.0`).
    A schedule with limited actions SHALL show no more times than it has actions left.
    A calendar that fires less than once a year SHALL show its times, and a spec with
    no time before the end SHALL have no next time, so the schedule is idle and is
@@ -1611,6 +1624,37 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    calendars). For example, a calendar for 30 February is never walked, and a
    calendar for 29 February on a Monday is searched once between 2026 and
    2044-02-29 12:00, however often it is described, listed or checked for idleness.
+9. WHEN `StartWorkflowExecution` or `SignalWithStartWorkflowExecution` carries a
+   nonempty `cron_schedule`, THE frontend SHALL validate it with robfig/cron
+   v3.0.1 standard semantics. A malformed expression SHALL give
+   `INVALID_ARGUMENT` with `"invalid CronSchedule."`. A valid expression with
+   no next time SHALL give `INVALID_ARGUMENT` with
+   `"invalid CronSchedule, no time can be found to satisfy the schedule"`.
+   A time zone prefix with no separating space SHALL give `INTERNAL` with
+   `"runtime error: slice bounds out of range [:-1]"`
+   (`service/frontend/workflow_handler.go:544, 633, 2339, 2345`,
+   `common/log/panic.go:15-27`, `common/backoff/cron.go:14-28 @ v1.32.0`,
+   robfig/cron v3.0.1 `parser.go:95-102, 217-230`). For example, six fields
+   are malformed and `0 0 31 FEB *` has no next time.
+10. WHEN a workflow cron asks for its next time, THE runtime SHALL interpret
+    five fields or a descriptor, with an optional `CRON_TZ=` or `TZ=` prefix.
+    The calendar search SHALL advance by fields from the next whole second
+    through the end of its fifth following local year. Either restricted day
+    field SHALL suffice when both are restricted. Otherwise both SHALL match
+    (robfig/cron v3.0.1 `parser.go:236-317, 365-433`, `spec.go:58-188`).
+    For example, `0 0 13 * FRI` fires every Friday and on the thirteenth.
+    A start on 1 March 2026 with `0 0 29 FEB *` SHALL delay its first workflow
+    task until 29 February 2028, rounding the delay up to whole seconds
+    (`common/util.go:576`, `common/backoff/cron.go:43-72 @ v1.32.0`).
+11. WHEN a cron run completes, fails or reaches its run timeout without a
+    retry, THE runtime SHALL keep the closing event and use the run's execution
+    time to find the next occurrence at or after the close. It SHALL link a
+    successor only when there is one. For example, a leap day run closing in
+    March 2030 links to February 2032. The leap day run in 2096 closes without
+    a successor because 2100 has no leap day
+    (`service/history/workflow/mutable_state_impl.go:1786-1794`,
+    `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:832-849, 887-919`,
+    `service/history/timer_queue_active_task_executor.go:690-719 @ v1.32.0`).
 
 ### Requirement 28: Timeouts when a workflow continues as new
 

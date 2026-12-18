@@ -378,8 +378,12 @@ fn jitter_may_carry_the_last_time_past_2100() {
     entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     entry.spec.jitter = Some(Duration::hours(1));
     let nominal = datetime!(2100-12-31 23:59:59 UTC);
-    let jittered = apply_jitter(nominal, entry.spec.jitter, &entry.jitter_seed());
-    assert!(jittered > nominal);
+    // Go's Fingerprint32 at Unix second 4_133_980_799 is 1_060_223_461.
+    let jittered = nominal + Duration::milliseconds(888_669);
+    assert_eq!(
+        apply_jitter(nominal, Some(Duration::days(100)), &entry.jitter_seed()),
+        nominal + Duration::milliseconds(1_060_223_460)
+    );
     assert_eq!(
         entry.future_action_times(datetime!(2100-12-31 00:00 UTC), 10),
         [jittered]

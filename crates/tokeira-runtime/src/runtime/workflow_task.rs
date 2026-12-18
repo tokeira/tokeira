@@ -2023,8 +2023,15 @@ where
                 state.started_at,
                 state.workflow_start_delay.unwrap_or(Duration::ZERO),
             );
-            let backoff =
-                crate::schedule::cron_backoff_for_next_schedule(schedule, scheduled_time, req.now)?;
+            // No next time is a terminal close. Preserve the retry decision
+            // on failure and leave the successor ID empty on both outcomes
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:
+            // 832-849, 887-919 @ v1.32.0).
+            let Some(backoff) =
+                crate::schedule::cron_backoff_for_next_schedule(schedule, scheduled_time, req.now)
+            else {
+                return Ok((retry, None, None));
+            };
             let failure_retry_state = match retry {
                 Some(RetryContinuation::Terminal { retry_state }) => retry_state,
                 _ => RetryState::RetryPolicyNotSet,

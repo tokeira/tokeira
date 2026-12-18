@@ -1,0 +1,5 @@
+kind: fixed
+body: A delayed schedule tick keeps a jittered start due after a pause even when an earlier start passed during the same tick.
+time: 2026-12-18T01:05:25+00:00
+custom:
+    Slice: 04791764-33d0-4e15-bf26-1ab8e6015dc0

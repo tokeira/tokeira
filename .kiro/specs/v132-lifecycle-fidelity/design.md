@@ -292,6 +292,64 @@ fills a missing recorded run timeout. The command and event encodings stay
 unchanged. Retry and cron take their timeouts from the run that started,
 outside this command path (`service/history/workflow/retry.go:180-189,251-253 @ v1.32.0`).
 
+**A workflow's own cron.** `StartWorkflowExecution` and
+`SignalWithStartWorkflowExecution` take a cron string in fields 13 and 16
+respectively (`proto/upstream/temporal/api/workflowservice/v1/request_response.proto:177, 915`).
+The started event carries that string and the first workflow task's backoff
+(`proto/upstream/temporal/api/history/v1/message.proto:71-74`).
+An empty string requests no cron. Both calls validate a nonempty expression
+before starting the workflow. The first delay is measured from the start
+instant and rounded up to whole seconds (`service/frontend/workflow_handler.go:562-570,
+633, 2345`, `service/history/api/signalwithstartworkflow/convert.go:17-43`,
+`common/util.go:576`, `common/backoff/cron.go:14-72 @ v1.32.0`).
+
+`crates/tokeira-runtime/src/schedule/workflow_cron.rs` evaluates workflow cron
+separately from the schedule service's calendars. It follows robfig/cron
+v3.0.1 (`go.mod:48 @ v1.32.0`). Standard expressions have minute, hour, day
+of month, month and weekday fields. Seconds are zero. The two day fields
+form a union unless either contains `*` or `?` with step one, in which case
+both must match. For example, `0 0 13 * FRI` includes Friday the second.
+Names are specific to their field. `CRON_TZ=` and `TZ=` select a zone before
+the parser reads fields or a descriptor. Without a zone, and for `Local`,
+the caller's UTC clock applies. The edge maps a missing space after a zone
+prefix to the internal error that the frontend catches. Other syntax errors
+and valid expressions without a next time have distinct invalid argument
+messages (`parser.go:88-119, 217-317, 365-433`, `spec.go:68-79, 177-188`,
+`common/log/panic.go:15-27 @ v1.32.0`).
+
+Each validation and each start or close parses once in linear time in the
+string length, with five fixed masks and at most 60 bits to set per range.
+`@every` uses Go duration syntax, discards fractional seconds and takes at
+least one second. Arithmetic on whole seconds preserves the execution
+time's phase in constant time even after many missed intervals
+(`constantdelay.go:14-26`, Go 1.26.8 `src/time/format.go:1615-1728`).
+The calendar walk begins at the next whole second and ends with the fifth
+following local year (`spec.go:81-174`). It skips excluded months and dates,
+advances by whole hour boundaries on the instant timeline, and jumps to
+the next selected minute or hour boundary. Each search covers at most 72
+months and 2,196 dates. Within a matching date it visits at most the hour
+boundaries and one selected minute per hour, including any repeated hours
+when the offset changes. No workflow cron search runs on the schedule tick.
+
+At close, a retry takes precedence. Otherwise the next cron time is strictly
+after the run's execution time and may equal the close time. If execution
+is still in the future it is itself the target. A search from the close
+can skip missed occurrences within the execution time's horizon. To reach
+an answer beyond that horizon, each later year with a match extends the
+limit by the same amount regardless of which match in that year is used.
+The search therefore checks at most one additional walk per elapsed year,
+stopping at the first gap longer than the horizon. For example, a run
+scheduled on 29 February 2096 cannot reach 2104 even if it closes in 2104
+(`common/backoff/cron.go:33-64`, `service/history/workflow/mutable_state_impl.go:1786-1794
+@ v1.32.0`).
+
+The closing task records completion or failure even if there is no next
+time. A run timeout likewise records its timeout. Only a successor gets
+a new run ID in the closing event, and a failed run keeps its retry state
+(`proto/upstream/temporal/api/history/v1/message.proto:236-252`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:832-849,
+887-919`, `service/history/timer_queue_active_task_executor.go:690-719 @ v1.32.0`).
+
 **A3. Update-with-start (Req 3).** Runtime update admission (`crates/tokeira-runtime`
 update registry) gains a per-run counter `admitted + completed` distinct update ids
 and rejects a new id at or above a non-zero `history.maxTotalUpdates` consult value
@@ -642,6 +700,15 @@ checks values against their registered types. Then it limits each value's data t
 Translation uses the same lookup to decode values. For example, an integer attribute
 sent as `[7]` is stored as 7 even if its metadata says `Keyword`.
 
+**Decision on the map size.** Tokeira stores custom attributes by the client's
+names, so it measures the map with those names. The SQL visibility mapper in
+v1.32.0 replaces each alias with a field name before measuring the map
+(`common/searchattribute/mapper.go:200-216`, `common/namespace/namespace.go:365-371`,
+`chasm/lib/workflow/validator.go:126-146`, `common/searchattribute/validator.go:223-229
+@ v1.32.0`). For example, `City` takes five fewer bytes than `Keyword01`
+when the length prefixes have the same width. The difference includes any
+change in those prefixes. Tokeira has no SQL field assignments to substitute.
+
 **Decision for a negative remaining count.** When actions are limited, create
 refuses a negative count with `INVALID_ARGUMENT` and
 `"Remaining actions cannot be negative when actions are limited."` after the
@@ -652,16 +719,25 @@ The frontend catches the panic and returns `INTERNAL`
 (`service/frontend/workflow_handler.go:3681-3698, 3817, 6997-6999`,
 `service/worker/scheduler/workflow.go:1127-1134, 1219, 1732-1744` and
 `common/log/panic.go:15-27 @ v1.32.0`, Go 1.26.8 `src/runtime/slice.go:33-34, 102-114`).
-That error comes from a failed allocation. Naming the invalid field tells the
-caller how to correct the request.
+That error reports a caught runtime panic, not a designed refusal. Naming the
+invalid field tells the caller how to correct the request.
 
 Update accepts the count. In v1.32.0 the frontend signals the update and the
-scheduler encounters the same panic on each attempt to refresh its memo
+schedule workflow panics when refreshing its memo, before the retention check.
+Until corrected, no action takes effect, including a trigger or backfill, and
+describe replays into the panic. A new workflow task attempt drains the update
+signals and applies the last one, so a correcting update restores the schedule
 (`service/frontend/workflow_handler.go:4693-4698, 4732-4763` and
-`service/worker/scheduler/workflow.go:369, 1003-1012, 1127-1134, 1219, 1270-1271
-@ v1.32.0`). Tokeira treats the count as exhausted for scheduled starts and future
-times. This preserves the successful update and absence of scheduled starts while
-allowing another update to correct the count.
+`service/worker/scheduler/workflow.go:325, 363-373, 780-782, 841-844, 1003-1012,
+1127-1134, 1152-1155, 1219, 1270-1271 @ v1.32.0`).
+
+Tokeira treats the count as exhausted for scheduled starts and future times.
+This preserves the successful update and lets a caller inspect and correct the
+count without failing a workflow task. Describe works normally, and triggers
+and backfills still run. Unless paused, a schedule left in this state expires
+seven days after its last event (`retention_without_search` in
+`crates/tokeira-runtime/src/schedule.rs`). An update before removal can restore
+scheduled starts.
 
 A time zone's data, when set, must read as Go's `LoadLocationFromTZData` reads it,
 or the request fails `"Invalid schedule spec: malformed time zone information"`
@@ -1095,15 +1171,19 @@ the same spec, create time and update time. A tick that reaches a time first fir
 it and starts the next run, so the look-ahead's answer for the old run is dropped,
 and one that arrives meanwhile is fired by the tick that reaches it. The windows
 and the look-ahead count excluded candidates together for each run.
+Splitting the walk changes no answer.
 
 When the scheduler skips a range while paused or out of actions, v1.32.0 asks
 for the next time after the range. It usually answers from its cache, where the
-count of exclusions began at an earlier cached time
-(`service/worker/scheduler/workflow.go:548-596, 599-662, 698-705 @ v1.32.0`).
+count of exclusions began at an earlier cached time. The cache compares
+jittered times. If a delayed tick passes one start and jitter puts a second
+start beyond the tick, the second stays pending even if its nominal time
+passed. Unpausing before it falls due lets it fire
+(`service/worker/scheduler/workflow.go:325-334, 578-591, 698-711 @ v1.32.0`).
 Tokeira keeps one wakeup so the tick need only walk its own window. It retains
 a pending wakeup or a search in progress. When the tick needs a fresh search
 after skipping a range, it starts at `now` with a count of zero. This
-changes a warning or stop only when the exclusions across a pause reach 86,400 or
+changes a warning or stop only when the exclusions across the range reach 86,400 or
 1,209,600 respectively and those after the restart alone fall short.
 
 The tick judges a schedule's retention in place when its pause, its last event, its

@@ -7,10 +7,12 @@
 //! translate protobufs without owning schedule behavior.
 
 mod search;
+mod workflow_cron;
 
 use search::{Limits, SearchState, search};
 pub use search::{list_schedule_matching_times, schedule_backfill_times};
 use tokeira_kernel::deadline_after;
+pub use workflow_cron::{cron_backoff_for_next_schedule, cron_initial_backoff};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -1182,248 +1184,6 @@ fn next_times(
     )
 }
 
-/// Compute the first-WFT delay for a client-authored cron start.
-///
-/// Temporal converts `StartWorkflowExecutionRequest.cron_schedule` into
-/// `FirstWorkflowTaskBackoff` before history is written
-/// (`common/util.go:550 @ v1.31.0`). Tokeira uses the same observable shape by
-/// feeding this delay into the existing durable delayed-start timer path.
-pub fn cron_initial_backoff(cron: &str, now: OffsetDateTime) -> Result<Duration, ScheduleError> {
-    // A brand-new cron start schedules from `now` itself — the scheduled anchor and
-    // the reference clock coincide.
-    cron_backoff_for_next_schedule(cron, now, now)
-}
-
-/// Backoff from `now` to the next cron fire, anchored on `scheduled_time`.
-///
-/// Mirrors v1.31.0 `GetBackoffForNextSchedule` (`common/backoff/cron.go`): starting
-/// from the closing run's scheduled (execution) time, advance the schedule until the
-/// first fire strictly after `now`, then round the remaining interval UP to whole
-/// seconds. Anchoring on `scheduled_time` (rather than `now + interval`) keeps a run
-/// that outlived one or more intervals — e.g. a cron run that hit its run timeout —
-/// aligned to the schedule's phase instead of drifting by the run's lifetime.
-pub fn cron_backoff_for_next_schedule(
-    cron: &str,
-    scheduled_time: OffsetDateTime,
-    now: OffsetDateTime,
-) -> Result<Duration, ScheduleError> {
-    let next = if now < scheduled_time {
-        scheduled_time
-    } else {
-        let mut candidate = cron_next(cron, scheduled_time)?;
-        while candidate < now {
-            candidate = cron_next(cron, candidate)?;
-        }
-        candidate
-    };
-    // roundedInterval := time.Second * Ceil(interval.Seconds()), clamped non-negative.
-    let secs = (next - now).as_seconds_f64().ceil() as i64;
-    Ok(Duration::seconds(secs.max(0)))
-}
-
-/// The next scheduled fire strictly after `t`, mirroring robfig's `Schedule.Next`.
-///
-/// `@every <duration>` drops the sub-second remainder of `t` and adds the interval
-/// (robfig `ConstantDelaySchedule.Next`); standard cron advances to the next whole
-/// minute after `t` and scans forward for the first calendar match.
-fn cron_next(cron: &str, t: OffsetDateTime) -> Result<OffsetDateTime, ScheduleError> {
-    if let Some(interval) = parse_every_descriptor(cron)? {
-        let floored = t - Duration::nanoseconds(i64::from(t.nanosecond()));
-        return Ok(deadline_after(floored, interval));
-    }
-    let spec = compile_standard_cron(cron)?;
-    let next_minute = t.unix_timestamp() - i64::from(t.second()) + 60;
-    let mut candidate = OffsetDateTime::from_unix_timestamp(next_minute)
-        .map_err(|_| ScheduleError::InvalidArgument("invalid CronSchedule.".to_string()))?;
-    let end = deadline_after(t, Duration::days(366));
-    while candidate <= end {
-        if calendar_matches(&spec, candidate) {
-            return Ok(candidate);
-        }
-        let Some(next) = candidate.checked_add(Duration::minutes(1)) else {
-            break;
-        };
-        candidate = next;
-    }
-    Err(ScheduleError::InvalidArgument(
-        "invalid CronSchedule, no time can be found to satisfy the schedule".to_string(),
-    ))
-}
-
-fn parse_every_descriptor(cron: &str) -> Result<Option<Duration>, ScheduleError> {
-    let fields: Vec<_> = cron.split_whitespace().collect();
-    if fields.first().copied() != Some("@every") {
-        return Ok(None);
-    }
-    if fields.len() != 2 {
-        return Err(ScheduleError::InvalidArgument(
-            "invalid CronSchedule.".to_string(),
-        ));
-    }
-    // Workflow cron uses robfig's `ParseStandard`, whose descriptors include
-    // `@every <duration>` (`common/backoff/cron.go:14 @ v1.31.0`). The runtime
-    // records a concrete first-WFT delay, so the interval is reduced to a
-    // deterministic duration here rather than stored as parser state.
-    parse_go_duration(fields[1]).map(Some)
-}
-
-fn parse_go_duration(value: &str) -> Result<Duration, ScheduleError> {
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    let mut total = Duration::ZERO;
-    while index < bytes.len() {
-        let start = index;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-        if start == index {
-            return Err(ScheduleError::InvalidArgument(
-                "invalid CronSchedule.".to_string(),
-            ));
-        }
-        let amount: i64 = value[start..index]
-            .parse()
-            .map_err(|_| ScheduleError::InvalidArgument("invalid CronSchedule.".to_string()))?;
-        let unit_start = index;
-        while index < bytes.len() && !bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-        let unit = &value[unit_start..index];
-        let part = match unit {
-            "ns" => Duration::nanoseconds(amount),
-            "us" | "µs" => Duration::microseconds(amount),
-            "ms" => Duration::milliseconds(amount),
-            "s" => Duration::seconds(amount),
-            "m" => Duration::minutes(amount),
-            "h" => Duration::hours(amount),
-            _ => {
-                return Err(ScheduleError::InvalidArgument(
-                    "invalid CronSchedule.".to_string(),
-                ));
-            }
-        };
-        total += part;
-    }
-    if total <= Duration::ZERO {
-        return Err(ScheduleError::InvalidArgument(
-            "invalid CronSchedule.".to_string(),
-        ));
-    }
-    Ok(total)
-}
-
-fn compile_standard_cron(cron: &str) -> Result<StructuredCalendarSpec, ScheduleError> {
-    let fields: Vec<_> = cron
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .collect();
-    let fields = match fields.as_slice() {
-        ["@hourly"] => vec!["0", "0", "*", "*", "*", "*", "*"],
-        ["@daily"] | ["@midnight"] => vec!["0", "0", "0", "*", "*", "*", "*"],
-        ["@weekly"] => vec!["0", "0", "0", "*", "*", "0", "*"],
-        ["@monthly"] => vec!["0", "0", "0", "1", "*", "*", "*"],
-        ["@yearly"] | ["@annually"] => vec!["0", "0", "0", "1", "1", "*", "*"],
-        [minute, hour, day_of_month, month, day_of_week] => {
-            vec![
-                "0",
-                *minute,
-                *hour,
-                *day_of_month,
-                *month,
-                *day_of_week,
-                "*",
-            ]
-        }
-        _ => {
-            return Err(ScheduleError::InvalidArgument(
-                "invalid CronSchedule.".to_string(),
-            ));
-        }
-    };
-    Ok(StructuredCalendarSpec {
-        second: parse_cron_field(fields[0], 0, 59)?,
-        minute: parse_cron_field(fields[1], 0, 59)?,
-        hour: parse_cron_field(fields[2], 0, 23)?,
-        day_of_month: parse_cron_field(fields[3], 1, 31)?,
-        month: parse_cron_field(fields[4], 1, 12)?,
-        day_of_week: parse_cron_field(fields[5], 0, 6)?,
-        year: parse_cron_field(fields[6], 1970, 9999)?,
-        comment: cron.to_string(),
-    })
-}
-
-fn parse_cron_field(value: &str, min: i32, max: i32) -> Result<Vec<Range>, ScheduleError> {
-    if value == "*" {
-        return Ok(vec![Range {
-            start: min,
-            end: max,
-            step: 1,
-        }]);
-    }
-    value
-        .split(',')
-        .map(|part| {
-            let (base, step) = match part.split_once('/') {
-                Some((base, step)) => {
-                    let step = step.parse::<i32>().map_err(|_| {
-                        ScheduleError::InvalidArgument("invalid CronSchedule.".to_string())
-                    })?;
-                    if step <= 0 {
-                        return Err(ScheduleError::InvalidArgument(
-                            "invalid CronSchedule.".to_string(),
-                        ));
-                    }
-                    (base, step)
-                }
-                None => (part, 1),
-            };
-            let (start, end) = match base.split_once('-') {
-                Some((start, end)) => (parse_cron_value(start)?, parse_cron_value(end)?),
-                None if base == "*" => (min, max),
-                None => {
-                    let value = parse_cron_value(base)?;
-                    (value, value)
-                }
-            };
-            if start < min || end > max || start > end {
-                return Err(ScheduleError::InvalidArgument(
-                    "invalid CronSchedule.".to_string(),
-                ));
-            }
-            Ok(Range { start, end, step })
-        })
-        .collect()
-}
-
-fn parse_cron_value(value: &str) -> Result<i32, ScheduleError> {
-    match value.to_ascii_lowercase().as_str() {
-        "sun" | "sunday" => Ok(0),
-        "mon" | "monday" => Ok(1),
-        "tue" | "tuesday" => Ok(2),
-        "wed" | "wednesday" => Ok(3),
-        "thu" | "thursday" => Ok(4),
-        "fri" | "friday" => Ok(5),
-        "sat" | "saturday" => Ok(6),
-        "jan" | "january" => Ok(1),
-        "feb" | "february" => Ok(2),
-        "mar" | "march" => Ok(3),
-        "apr" | "april" => Ok(4),
-        "may" => Ok(5),
-        "jun" | "june" => Ok(6),
-        "jul" | "july" => Ok(7),
-        "aug" | "august" => Ok(8),
-        "sep" | "september" => Ok(9),
-        "oct" | "october" => Ok(10),
-        "nov" | "november" => Ok(11),
-        "dec" | "december" => Ok(12),
-        other => other
-            .parse()
-            .map_err(|_| ScheduleError::InvalidArgument("invalid CronSchedule.".to_string())),
-    }
-}
-
 /// Return firing times in the inclusive range up to the first search that
 /// hits the exclusion limit. The matching-times RPC needs the error as well
 /// and uses [`list_schedule_matching_times`] instead. This standalone
@@ -1793,21 +1553,20 @@ impl ScheduleStore {
             Limits::current(),
             excluded,
         );
-        // The window shows the time after it only when jitter moves a time
-        // in it past its end; otherwise the run either ends in the window
-        // or goes on to the look-ahead.
-        let wakeup = if skip && !matches.times.is_empty() {
-            // We keep just one wakeup, so after passing a time while
-            // paused we restart at now. Compared with the cached walk
-            // above this only changes a warning or stop if the skipped
-            // exclusions straddle 86,400 or 1,209,600 across the pause.
+        // The cache compares jittered times (service/worker/scheduler/workflow.go:
+        // 578-591, 698-711 @ v1.32.0). Even if an earlier action passed while
+        // paused or out of actions, restarting at now would lose a later
+        // action whose nominal time passed but whose jittered time is ahead.
+        let wakeup = if let Some(next) = matches.next {
+            Wakeup::At(next)
+        } else if skip && !matches.times.is_empty() {
+            // With no pending time, a fresh search counts exclusions from
+            // the end of the skipped range.
             Wakeup::Ahead {
                 from: now,
                 through: now,
                 excluded: 0,
             }
-        } else if let Some(next) = matches.next {
-            Wakeup::At(next)
         } else if matches.unfinished {
             Wakeup::Ahead {
                 from: matches.times.last().copied().unwrap_or(from),
@@ -3241,7 +3000,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn limited_actions_stops_at_zero() {
+    async fn regression_nonpositive_remaining_actions_block_scheduled_starts() {
         let store = ScheduleStore::new();
         let mut entry = sample_entry("limited");
         entry.state.limited_actions = true;

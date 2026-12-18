@@ -337,6 +337,59 @@ fn assert_first_error_table<R, T: std::fmt::Debug>(
 }
 
 #[test]
+fn both_start_rpcs_preserve_workflow_cron_validation_status_and_text() {
+    for (spec, code, text) in [
+        (
+            "0 0 * * * #comment",
+            tonic::Code::InvalidArgument,
+            "invalid CronSchedule.",
+        ),
+        (
+            "0 0 0 * * *",
+            tonic::Code::InvalidArgument,
+            "invalid CronSchedule.",
+        ),
+        (
+            "0 0 * * JAN",
+            tonic::Code::InvalidArgument,
+            "invalid CronSchedule.",
+        ),
+        (
+            "TZ=Unknown/Zone @daily",
+            tonic::Code::InvalidArgument,
+            "invalid CronSchedule.",
+        ),
+        (
+            "@every 9223372036854775808ns",
+            tonic::Code::InvalidArgument,
+            "invalid CronSchedule.",
+        ),
+        (
+            "CRON_TZ=UTC 0 0 31 FEB *",
+            tonic::Code::InvalidArgument,
+            "invalid CronSchedule, no time can be found to satisfy the schedule",
+        ),
+        (
+            "TZ=UTC",
+            tonic::Code::Internal,
+            "runtime error: slice bounds out of range [:-1]",
+        ),
+    ] {
+        let mut plain = start();
+        plain.cron_schedule = spec.into();
+        let mut signal = signal_with_start();
+        signal.cron_schedule = spec.into();
+        for error in [
+            start_request_to_edge(plain).unwrap_err(),
+            signal_with_start_request_to_edge(signal).unwrap_err(),
+        ] {
+            let status = proto_conversion_status(error);
+            assert_eq!((status.code(), status.message()), (code, text), "{spec}");
+        }
+    }
+}
+
+#[test]
 fn start_reports_the_first_fault_in_v1_31_0_order() {
     assert_first_error_table(start, &start_faults(), start_request_to_edge);
 }

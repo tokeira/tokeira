@@ -3,8 +3,8 @@
 //!
 //! A client call over a limit fails with `InvalidArgument`; a worker response
 //! over a limit is recorded as a non-retryable server failure instead. Sizes
-//! are protobuf-encoded sizes. For schedules and search attribute admission
-//! we count even empty map keys and values as Go's Size does.
+//! are protobuf-encoded sizes. Schedule and search attribute admission
+//! count even empty map keys and values as Go's Size does.
 //!
 //! The limits are v1.31.0's values and Tokeira offers no setting to change
 //! them. Only the Temporal functional harness's build can override the

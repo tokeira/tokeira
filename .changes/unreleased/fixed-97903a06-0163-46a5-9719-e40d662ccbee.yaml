@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow cron honors time zones and either restricted day field, finds leap days up to five years ahead and closes the run without a successor when no time matches.
+time: 2026-12-18T01:05:25+00:00
+custom:
+    Slice: 97903a06-0163-46a5-9719-e40d662ccbee

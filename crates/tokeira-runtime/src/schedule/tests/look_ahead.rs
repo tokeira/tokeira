@@ -182,6 +182,34 @@ async fn a_look_ahead_to_2100_holds_up_no_due_action() {
     shutdown(&mut runtime).await;
 }
 
+#[tokio::test]
+async fn a_delayed_paused_tick_keeps_the_jittered_time_after_its_window() {
+    let gate = Arc::new(SearchGate::closed());
+    let store = ScheduleStore::with_search_gate(Arc::clone(&gate));
+    let mut entry = excluding("jittered", 30, (2, 2));
+    entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+    entry.spec.jitter = Some(Duration::seconds(1));
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let pause = |paused| {
+        store
+            .update(namespace, &id, &[], |e| e.state.paused = paused)
+            .unwrap()
+    };
+    let first = START + Duration::seconds(1);
+    let delayed = START + Duration::seconds(60);
+    let due = delayed + Duration::milliseconds(84);
+    assert!(store.due_times(&read(), START, first).is_empty());
+    assert!(store.due_times(&pause(true), first, delayed).is_empty());
+    let wakeup = read().info.search.wakeup;
+    let times = store.due_times(&pause(false), delayed, due);
+    gate.open();
+    store.background_searches_settled().await;
+    assert_eq!(wakeup, Wakeup::At(due));
+    assert_eq!(times, [due]);
+}
+
 // A time that falls in a later tick's window fires on that tick while the
 // look-ahead for it is still waiting.
 #[tokio::test]

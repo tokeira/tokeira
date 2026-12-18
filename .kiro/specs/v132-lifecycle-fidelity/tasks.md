@@ -859,6 +859,21 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       explains memo sizes, queued calls and exclusion counts across a pause.
     - _Requirements: 13.8, 27.7, 27.8_
 
+- [x] 15. Find a workflow's next cron time and keep pending schedule starts
+  - [x] 15.1 Keep jittered starts beyond a skipped range
+    - DONE. A delayed tick and Go jitter values cover unpause and the end of
+      2100. The design explains custom key sizes and recovery after an update
+      with a negative action count.
+    - _Requirements: 13.9, 13.10, 27.7, 27.8_
+  - [x] 15.2 Parse and search workflow cron on both start paths
+    - DONE. Tests cover leap day, both zone prefixes, daylight saving,
+      restricted days, descriptors, steps and refusal status and text.
+    - _Requirements: 27.9, 27.10_
+  - [x] 15.3 Close a cron run with or without a successor
+    - DONE. History tests cover a successor two years away and a gap past
+      the search horizon on completion, failure and run timeout.
+    - _Requirements: 27.10, 27.11_
+
 ## Task Dependency Graph
 
 ```json
@@ -892,7 +907,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "14.1": ["13.4"], "14.2": ["13.4"], "14.3": ["13.2"], "14.4": ["13.2", "13.3"],
   "14.5": ["13.1"], "14.6": ["13.6", "14.1", "14.2"],
   "14.7": ["14.1", "14.2", "14.3", "14.4", "14.5", "14.6"],
-  "14.8": ["14.4"], "14.9": ["14.1", "14.4", "14.6"]
+  "14.8": ["14.4"], "14.9": ["14.1", "14.4", "14.6"],
+  "15.1": ["14.8", "14.9"], "15.2": [], "15.3": ["15.2"]
 }
 ```
 

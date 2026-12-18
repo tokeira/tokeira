@@ -515,12 +515,19 @@ pub(crate) fn refuse_time_skipping(
 
 fn validate_client_cron_schedule(cron_schedule: Option<&str>) -> Result<(), ProtoConversionError> {
     if let Some(cron_schedule) = cron_schedule {
-        // Mirror `backoff.ValidateSchedule @ v1.31.0`: an unparseable or
-        // unsatisfiable cron is rejected with `InvalidArgument` and the verbatim
-        // message "invalid CronSchedule." (or "…, no time can be found to satisfy
-        // the schedule"). `cron_initial_backoff` already produces that exact text,
-        // so surface it rather than masking a valid-but-rejected cron as a missing
-        // field (`common/backoff/cron.go:14 @ v1.31.0`).
+        // With no space after a zone prefix robfig/cron v3.0.1 parser.go:95-102
+        // indexes at -1 before it can return a parse error. Preserve the caught
+        // panic's status without panicking (service/frontend/workflow_handler.go:
+        // 544, 633, 2339, 2345 and common/log/panic.go:15-27 @ v1.32.0).
+        if (cron_schedule.starts_with("TZ=") || cron_schedule.starts_with("CRON_TZ="))
+            && !cron_schedule.contains(' ')
+        {
+            return Err(ProtoConversionError::Internal(
+                "runtime error: slice bounds out of range [:-1]".into(),
+            ));
+        }
+        // Clients can distinguish malformed input from an impossible date
+        // by the validation text (common/backoff/cron.go:14-28 @ v1.32.0).
         cron_initial_backoff(cron_schedule, OffsetDateTime::now_utc()).map_err(
             |err| match err {
                 ScheduleError::InvalidArgument(message) => {

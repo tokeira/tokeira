@@ -22,15 +22,19 @@ pub(super) const LOOKUP_CURRENT_RUN: &str = "SELECT c.run_key, r.successor_run_k
        ON r.key = $1 AND r.predecessor_run_key = c.run_key
      WHERE c.key = $1";
 
-/// COALESCE stops at a published hit, including a closed historical run.
+/// V004 makes `transition_seq` non-null, so the scalar is null only on a
+/// miss. Only the primary index covers it. Selecting just `run_key` lets
+/// DSQL scan V073's recovery index and filter on its trailing column.
+/// CASE skips the reservation on a hit, including a closed historical run.
 /// On a miss the reservation alone suffices. It fences pointer writers until
 /// publication, and `successor::freeze` requires a different successor key.
 /// Thus a different result is the reserved run's predecessor in this snapshot.
-pub(super) const LOOKUP_NAMED_RUN: &str = "SELECT COALESCE(
-        (SELECT run_key FROM workflow_hot WHERE run_key = $1),
-        (SELECT predecessor_run_key FROM successor_reservation
-         WHERE key = $2 AND successor_run_key = $1)
-     )";
+pub(super) const LOOKUP_NAMED_RUN: &str = "SELECT CASE
+        WHEN (SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL
+        THEN $1
+        ELSE (SELECT predecessor_run_key FROM successor_reservation
+              WHERE key = $2 AND successor_run_key = $1)
+     END";
 
 const READ_LEGACY_PROJECTION: &str =
     "SELECT partition_id, fanout, run_key, transition_seq, context_data, context_parts

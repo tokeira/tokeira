@@ -2481,6 +2481,21 @@ mod tests {
     }
 
     #[test]
+    fn run_lookups_bind_primary_keys_and_probe_a_non_null_hot_value() {
+        let named = super::load::LOOKUP_NAMED_RUN;
+        assert!(
+            named.contains(
+                "(SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL"
+            )
+        );
+        assert!(named.contains("WHERE key = $2 AND successor_run_key = $1"));
+
+        let current = super::load::LOOKUP_CURRENT_RUN;
+        assert!(current.contains("ON r.key = $1"));
+        assert!(current.contains("WHERE c.key = $1"));
+    }
+
+    #[test]
     fn history_reads_check_preparation_once_per_statement() {
         for sql in [
             super::load::READ_HISTORY_BATCHES_SQL,

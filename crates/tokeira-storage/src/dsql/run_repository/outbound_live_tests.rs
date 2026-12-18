@@ -373,6 +373,24 @@ async fn outbound_live_owed_release_survives_parent_deletion() -> Result<()> {
     Ok(())
 }
 
+fn assert_lookup_seek<'a>(plan: &'a [String], table: &str, condition: &str) -> &'a str {
+    let index = format!("{table}_pkey");
+    let Some(probe) = plan.iter().find(|line| line.contains(&index)) else {
+        panic!("expected {index}: {plan:#?}");
+    };
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("Index Cond:") && line.contains(condition)),
+        "expected a seek on {condition}: {plan:#?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains(table)
+            && (line.contains("Full Scan") || line.contains("Seq Scan"))),
+        "unexpected table scan of {table}: {plan:#?}"
+    );
+    probe
+}
+
 #[tokio::test]
 async fn outbound_live_successor_reservation_and_interrupted_publication() -> Result<()> {
     let Some(fixture) = Fixture::connect().await? else {
@@ -494,27 +512,27 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
         .await?,
         None
     );
-    for (sql, published_table) in [
-        (load::LOOKUP_CURRENT_RUN, "current_execution"),
-        (load::LOOKUP_NAMED_RUN, "workflow_hot"),
+    for (sql, table, condition, reservation) in [
+        (
+            load::LOOKUP_CURRENT_RUN,
+            "current_execution",
+            "c.key = $1",
+            "r.key = $1",
+        ),
+        (
+            load::LOOKUP_NAMED_RUN,
+            "workflow_hot",
+            "workflow_hot.run_key = $1",
+            "successor_reservation.key = $2",
+        ),
     ] {
         let plan = crate::dsql::query_plan_for_tests::generic_plan(
             &mut *fixture.pool.acquire().await?,
             sql,
         )
         .await?;
-        for table in [published_table, "successor_reservation"] {
-            let index = format!("{table}_pkey");
-            assert!(
-                plan.iter().any(|line| line.contains(&index)),
-                "expected {index}: {plan:#?}"
-            );
-            assert!(
-                !plan.iter().any(|line| line.contains(table)
-                    && (line.contains("Full Scan") || line.contains("Seq Scan"))),
-                "unexpected table scan of {table}: {plan:#?}"
-            );
-        }
+        assert_lookup_seek(&plan, table, condition);
+        assert_lookup_seek(&plan, "successor_reservation", reservation);
     }
     let workflow_key =
         DsqlRunRepository::current_execution_key(source.namespace_id, &source.workflow_id);
@@ -527,12 +545,12 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
             .bind(workflow_key)
             .fetch_all(&fixture.pool)
             .await?;
-        let Some(probe) = plan
-            .iter()
-            .find(|line| line.contains("successor_reservation_pkey"))
-        else {
-            panic!("missing reservation probe: {plan:#?}");
-        };
+        assert_lookup_seek(&plan, "workflow_hot", "workflow_hot.run_key = ");
+        let probe = assert_lookup_seek(
+            &plan,
+            "successor_reservation",
+            "successor_reservation.key = ",
+        );
         if published {
             assert!(
                 probe.contains("(never executed)"),

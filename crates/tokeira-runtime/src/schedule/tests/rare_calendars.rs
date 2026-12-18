@@ -383,7 +383,7 @@ async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
     for tick in 1..=3 {
         let now = idle + Duration::seconds(tick);
         evaluate_all_schedules(&store, &runtime, now - Duration::seconds(1), now).await;
-        store.idle_checks_settled().await;
+        store.background_searches_settled().await;
     }
     let stored = store
         .describe(namespace_id, &schedule_id)
@@ -391,7 +391,7 @@ async fn a_running_workflow_leaves_the_token_and_the_held_times_alone() {
     assert_eq!(stored.info.running_workflows.len(), 1);
     assert_eq!(stored.conflict_token, described.conflict_token);
     assert_eq!(
-        probe::NEXT_TIME_SEARCHES.get() - searches + store.idle_check_searches(),
+        probe::NEXT_TIME_SEARCHES.get() - searches + store.background_next_time_searches(),
         1
     );
     store

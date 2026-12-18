@@ -711,7 +711,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 13.1, 13.5, 13.8, 15.7, 27.7, 27.8_
 
 - [x] 13. Give the default scheduler's answers for size, queries, limits, zones and
-  tokens, and search off the async workers and the tick
+  tokens, and search for describe, list and the idle check off the async workers and
+  the tick
   - [x] 13.1 Report a state size of 0 and read the three query fields as NULL
     - DONE 2026-12-17. `describe_schedule_response_to_proto` in
       `crates/tokeira-edge/src/translate/schedule.rs` leaves `state_size_bytes` at 0.
@@ -745,7 +746,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_zone_v1_32_0_cannot_load_is_refused_after_the_ranges` pin the texts and the
       order.
     - _Requirements: 13.5, 13.8_
-  - [x] 13.4 Search on the blocking pool, never on an async worker or the tick
+  - [x] 13.4 Search for describe, list and the idle check on the blocking pool
     - DONE 2026-12-17. `describe_future_action_times` and
       `fill_list_future_action_times` search on the blocking pool when no answer is
       held. `ScheduleStore::check_idle_schedules` judges retention in place where
@@ -783,6 +784,71 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `cargo check --workspace --all-targets`.
     - _Requirements: 13.5, 13.8, 14.2, 15.4, 15.8, 27.7, 27.8_
 
+- [x] 14. Take every long search off the tick and the async workers, and measure,
+  check and query as the default scheduler does
+  - [x] 14.1 Walk only the tick's window and find the next wakeup off the tick
+    - DONE 2026-12-17. `search_window` and `look_ahead` in
+      `crates/tokeira-runtime/src/schedule/search.rs` split one run's walk at the
+      tick's `now` and carry its excluded count across the parts. `due_times` in
+      `crates/tokeira-runtime/src/schedule.rs` fires the window's times, records
+      `Wakeup::Ahead`, and `ScheduleStore::spawn_look_ahead` finds the next wakeup on
+      the blocking pool, published only while the schedule is still in that run.
+      `windows_and_the_look_ahead_answer_as_one_search`,
+      `a_look_ahead_to_2100_holds_up_no_due_action`,
+      `a_due_time_fires_on_its_tick_before_the_look_ahead_answers`,
+      `a_tick_fires_the_time_a_look_ahead_answered_meanwhile` and
+      `the_hard_stop_counts_across_tick_windows` pin it.
+    - _Requirements: 27.4, 27.6, 27.8_
+  - [x] 14.2 Search matching times, backfills and a create's memo off the async
+    worker, under a bound
+    - DONE 2026-12-17. `search_off_worker` in
+      `crates/tokeira-edge/src/translate/schedule.rs` runs `ListScheduleMatchingTimes`,
+      each backfill's times, a create's memo times, describe and list on the blocking
+      pool under `ScheduleStore::search_permit`, one permit for each CPU; the tick's
+      look-ahead and idle check take a permit only when one is free.
+      `matching_times_and_backfills_search_under_a_permit` and
+      `the_tick_leaves_searches_past_the_bound_to_a_later_tick` pin them.
+    - _Requirements: 15.8, 27.8_
+  - [x] 14.3 Measure parsed calendars and map entries as Go writes them
+    - DONE 2026-12-17. `go_canonical_spec` and `go_form_ranges` in
+      `crates/tokeira-edge/src/translate/schedule.rs` size each parsed calendar in
+      `makeRange`'s form, and `go_map_entry_size` writes every map entry's key and
+      value. `calendar_fields_are_measured_as_v1_32_0_parses_them`, whose cases are
+      `makeRange`'s own answers, `a_cron_string_is_measured_as_v1_32_0_parses_it`,
+      `a_thousand_cron_strings_at_the_limit_are_admitted` and
+      `map_entries_are_measured_as_go_writes_them` pin it.
+    - _Requirements: 13.8_
+  - [x] 14.4 Check the create's memo, the search attributes before the sizes, and
+    the zone data
+    - DONE 2026-12-17. `validate_create_schedule_memo` checks the memo with its list
+      view against the memo limit last on create; both validators check the search
+      attributes before the sizes; `check_schedule_time_zone_data` in
+      `crates/tokeira-runtime/src/schedule.rs` reads zone data as Go 1.26.8 does.
+      `create_refuses_a_memo_over_the_limit_with_its_list_view`,
+      `search_attributes_are_checked_before_the_sizes`,
+      `zone_data_is_checked_as_v1_32_0_reads_it` and
+      `a_zone_v1_32_0_cannot_load_is_refused_after_the_ranges` pin them.
+    - _Requirements: 13.8_
+  - [x] 14.5 Read `ScheduleIdleCloseTime` as NULL
+    - DONE 2026-12-17. `ScheduleField::IdleCloseTime` in
+      `crates/tokeira-projection/src/filter.rs` takes a datetime literal and reads
+      NULL; `schedule_attributes_are_null_and_read_with_sql_logic` and
+      `schedule_query_names_resolve_before_reservation_as_v1_32_0_does` pin it.
+    - _Requirements: 14.2_
+  - [x] 14.6 Restate the repeated-time account, the searches each call makes and the
+    bound on them
+    - DONE 2026-12-17. `design.md` states where v1.32.0's walk gives other times
+      around a change of offset, every search a call or tick makes, and the search
+      permits with their reason. No code change.
+    - _Requirements: 27.8_
+  - [x] 14.7 Checkpoint
+    - DONE 2026-12-17. Scoped to `tokeira-projection`, `tokeira-runtime` and
+      `tokeira-edge`: rustfmt, `cargo clippy -D warnings` with all targets, the
+      three whole nextest suites, the runtime's schedule tests with the
+      `conformance` feature, doctests and rustdoc with `-D warnings`, then
+      `cargo check --workspace --all-targets`.
+    - _Requirements: 13.8, 14.2, 15.8, 27.4, 27.6, 27.8_
+
 ## Task Dependency Graph
 
 ```json
@@ -812,7 +878,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.8": ["12.1", "12.2", "12.3", "12.4", "12.5", "12.6", "12.7"],
   "13.1": ["12.8"], "13.2": ["12.6"], "13.3": ["12.6"], "13.4": ["12.2"],
   "13.5": ["12.1"], "13.6": ["12.7", "13.1", "13.4"],
-  "13.7": ["13.1", "13.2", "13.3", "13.4", "13.5", "13.6"]
+  "13.7": ["13.1", "13.2", "13.3", "13.4", "13.5", "13.6"],
+  "14.1": ["13.4"], "14.2": ["13.4"], "14.3": ["13.2"], "14.4": ["13.2", "13.3"],
+  "14.5": ["13.1"], "14.6": ["13.6", "14.1", "14.2"],
+  "14.7": ["14.1", "14.2", "14.3", "14.4", "14.5", "14.6"]
 }
 ```
 

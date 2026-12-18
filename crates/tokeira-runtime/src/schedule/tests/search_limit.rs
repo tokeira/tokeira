@@ -211,8 +211,16 @@ fn backfill_warns_for_each_search_including_exhaustion_and_reads_are_silent() {
     assert_counters(&recorder, "default", 2, 0);
 }
 
-#[test]
-fn each_resolved_time_warns_once_across_ticks_and_backfill() {
+/// A store whose tick searches record into `recorder` on the blocking pool.
+fn recorded_store() -> (ScheduleStore, Arc<DebuggingRecorder>) {
+    let recorder = Arc::new(DebuggingRecorder::new());
+    let gate = Arc::new(SearchGate::default());
+    gate.record_to(Arc::clone(&recorder));
+    (ScheduleStore::with_search_gate(gate), recorder)
+}
+
+#[tokio::test]
+async fn each_resolved_time_warns_once_across_ticks_and_backfill() {
     let mut entry = every_second();
     entry.namespace = "billing".into();
     entry.spec.start_time = Some(day(1));
@@ -221,17 +229,18 @@ fn each_resolved_time_warns_once_across_ticks_and_backfill() {
         end: 4,
         step: 2,
     }];
-    let store = ScheduleStore::new();
+    let (store, recorder) = recorded_store();
     let (namespace, id) = keys(&entry);
     store.create(entry).unwrap();
     let read = || store.describe(namespace, &id).unwrap();
-    let recorder = DebuggingRecorder::new();
-    metrics::with_local_recorder(&recorder, || {
+    {
+        let _guard = metrics::set_default_local_recorder(&*recorder);
         let initial = read();
         let due = store.due_times(&initial, START, day(3));
         assert_eq!(due.first(), Some(&day(2)));
         assert_eq!(due.last(), Some(&(day(3) - Duration::seconds(1))));
         assert!(store.due_times(&initial, START, day(2)).is_empty());
+        store.background_searches_settled().await;
         assert_eq!(read().info.search.wakeup, Wakeup::At(day(4)));
 
         store
@@ -250,27 +259,29 @@ fn each_resolved_time_warns_once_across_ticks_and_backfill() {
             .unwrap();
         assert_eq!(store.due_times(&read(), day(3), day(4)), [day(4)]);
         assert_eq!(schedule_backfill_times(&read(), day(1), day(2)), [day(2)]);
-    });
+        store.background_searches_settled().await;
+    }
     assert_counters(&recorder, "billing", 2, 0);
 }
 
-#[test]
-fn changing_the_spec_clears_warnings_shared_by_overlapping_backfills() {
+#[tokio::test]
+async fn changing_the_spec_clears_warnings_shared_by_overlapping_backfills() {
     let mut entry = every_second();
     entry.spec.exclude_calendars[0].day_of_month = vec![Range {
         start: 1,
         end: 2,
         step: 1,
     }];
-    let store = ScheduleStore::new();
+    let (store, recorder) = recorded_store();
     let (namespace, id) = keys(&entry);
     store.create(entry).unwrap();
     let read = || store.describe(namespace, &id).unwrap();
-    let recorder = DebuggingRecorder::new();
-    metrics::with_local_recorder(&recorder, || {
+    {
+        let _guard = metrics::set_default_local_recorder(&*recorder);
         assert!(schedule_backfill_times(&read(), START, day(1)).is_empty());
         assert_eq!(schedule_backfill_times(&read(), day(1), day(2)), [day(2)]);
         assert!(store.due_times(&read(), START, day(1)).is_empty());
+        store.background_searches_settled().await;
         assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
         store
             .update(namespace, &id, &[], |entry| {
@@ -278,26 +289,27 @@ fn changing_the_spec_clears_warnings_shared_by_overlapping_backfills() {
             })
             .unwrap();
         assert_eq!(schedule_backfill_times(&read(), START, day(2)), [day(2)]);
-    });
+    }
     assert_counters(&recorder, "default", 2, 0);
 }
 
-#[test]
-fn a_full_update_can_warn_again_for_the_same_wakeup() {
+#[tokio::test]
+async fn a_full_update_can_warn_again_for_the_same_wakeup() {
     let mut entry = every_second();
     entry.spec.exclude_calendars[0].day_of_month = vec![Range {
         start: 1,
         end: 2,
         step: 1,
     }];
-    let store = ScheduleStore::new();
+    let (store, recorder) = recorded_store();
     let (namespace, id) = keys(&entry);
     let token = store.create(entry).unwrap();
     let read = || store.describe(namespace, &id).unwrap();
-    let recorder = DebuggingRecorder::new();
-    metrics::with_local_recorder(&recorder, || {
+    {
+        let _guard = metrics::set_default_local_recorder(&*recorder);
         let update = START + Duration::seconds(1);
         assert!(store.due_times(&read(), START, update).is_empty());
+        store.background_searches_settled().await;
         assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
         let changed = store
             .update(namespace, &id, &token, |current| {
@@ -306,6 +318,7 @@ fn a_full_update_can_warn_again_for_the_same_wakeup() {
             })
             .unwrap();
         assert!(store.due_times(&changed, update, day(1)).is_empty());
+        store.background_searches_settled().await;
         assert_eq!(read().info.search.wakeup, Wakeup::At(day(2)));
 
         let later = store
@@ -315,21 +328,23 @@ fn a_full_update_can_warn_again_for_the_same_wakeup() {
             .unwrap();
         let next = day(2) + Duration::seconds(1);
         assert_eq!(store.due_times(&later, day(1), next), [next]);
-    });
+        store.background_searches_settled().await;
+    }
     assert_counters(&recorder, "default", 2, 0);
 }
 
-#[test]
-fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
-    let store = ScheduleStore::new();
+#[tokio::test]
+async fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
+    let (store, recorder) = recorded_store();
     let entry = every_second();
     let (namespace, id) = keys(&entry);
     let token = store.create(entry).unwrap();
     let read = || store.describe(namespace, &id).unwrap();
     let at = |second| START + Duration::seconds(second);
-    let recorder = DebuggingRecorder::new();
-    metrics::with_local_recorder(&recorder, || {
+    {
+        let _guard = metrics::set_default_local_recorder(&*recorder);
         assert!(store.due_times(&read(), START, at(1)).is_empty());
+        store.background_searches_settled().await;
         assert_eq!(read().info.search.wakeup, Wakeup::Stopped);
         let changed = store
             .update(namespace, &id, &token, |current| {
@@ -339,6 +354,7 @@ fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
             .unwrap();
         assert_eq!(changed.info.search.wakeup, Wakeup::Unsearched);
         assert!(store.due_times(&changed, at(1), at(2)).is_empty());
+        store.background_searches_settled().await;
         assert_eq!(read().info.search.wakeup, Wakeup::Stopped);
 
         for (second, paused) in [(2, true), (3, false)] {
@@ -352,7 +368,8 @@ fn a_full_update_retries_a_hard_stop_but_pause_and_unpause_keep_it() {
                     .is_empty()
             );
         }
-    });
+        store.background_searches_settled().await;
+    }
     assert_counters(&recorder, "default", 0, 2);
 }
 
@@ -414,7 +431,7 @@ fn hard_stop_keeps_earlier_warnings_and_logs_each_search_with_schedule_identity(
 
 #[tokio::test]
 async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
-    let store = ScheduleStore::new();
+    let (store, recorder) = recorded_store();
     let mut entry = every_second();
     entry.state.notes = "owned by user".into();
     entry.spec.exclude_calendars[0].day_of_month = vec![Range {
@@ -425,11 +442,14 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
     let (namespace, id) = keys(&entry);
     let token = store.create(entry).unwrap();
     let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
-    let recorder = DebuggingRecorder::new();
-    {
-        let _guard = metrics::set_default_local_recorder(&recorder);
-        evaluate_all_schedules(&store, &runtime, START, START + Duration::seconds(1)).await;
-        evaluate_all_schedules(&store, &runtime, day(5), day(5) + Duration::seconds(1)).await;
+    // Only the ticks record on this thread: the runtime's own tasks run
+    // while the test waits for the look-ahead.
+    for now in [START, day(5)] {
+        {
+            let _guard = metrics::set_default_local_recorder(&*recorder);
+            evaluate_all_schedules(&store, &runtime, now, now + Duration::seconds(1)).await;
+        }
+        store.background_searches_settled().await;
     }
     assert_counters(&recorder, "default", 0, 1);
     let stopped = store.describe(namespace, &id).unwrap();
@@ -460,8 +480,8 @@ async fn a_hard_stop_survives_ticks_until_update_and_obeys_idle_retention() {
 }
 
 #[cfg(feature = "conformance")]
-#[test]
-fn a_failed_lookahead_discards_only_the_query_prefix() {
+#[tokio::test]
+async fn a_failed_lookahead_discards_only_the_query_prefix() {
     crate::conformance::install_registry_reads();
     let key = "scheduler.specMaxIterations";
     tokeira_conformance::overrides()
@@ -481,6 +501,7 @@ fn a_failed_lookahead_discards_only_the_query_prefix() {
     store.create(entry).unwrap();
     let current = store.describe(namespace, &id).unwrap();
     assert_eq!(store.due_times(&current, START, end), [end]);
+    store.background_searches_settled().await;
     assert_eq!(
         store.describe(namespace, &id).unwrap().info.search.wakeup,
         Wakeup::Stopped

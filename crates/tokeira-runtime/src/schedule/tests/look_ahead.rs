@@ -1,0 +1,315 @@
+//! The tick's own window and the look-ahead that finds the rest of a run on
+//! the blocking pool, for specs with exclusions.
+
+use super::*;
+use crate::schedule::search::{look_ahead, probe, search_window};
+
+const START: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
+
+fn every(start: i32, end: i32) -> Vec<Range> {
+    vec![Range {
+        start,
+        end,
+        step: 1,
+    }]
+}
+
+fn calendar(day_of_month: Vec<Range>, month: Vec<Range>) -> StructuredCalendarSpec {
+    StructuredCalendarSpec {
+        second: every(0, 59),
+        minute: every(0, 59),
+        hour: every(0, 23),
+        day_of_month,
+        month,
+        year: Vec::new(),
+        day_of_week: every(0, 6),
+        comment: String::new(),
+    }
+}
+
+/// Fires every `seconds` seconds except on the days of January in
+/// `excluded_days`.
+fn excluding(id: &str, seconds: i64, excluded_days: (i32, i32)) -> ScheduleEntry {
+    let mut entry = sample_entry(id);
+    entry.spec.intervals[0].interval = Duration::seconds(seconds);
+    entry.spec.exclude_calendars = vec![calendar(
+        every(excluded_days.0, excluded_days.1),
+        every(1, 1),
+    )];
+    entry
+}
+
+/// A spec with an exclusion and a calendar that matches no time before 2100,
+/// so its next time is found only by a walk to the last calendar year.
+fn never_with_exclusion(id: &str, created: OffsetDateTime) -> ScheduleEntry {
+    let mut entry = sample_entry(id);
+    entry.spec.intervals.clear();
+    entry.spec.structured_calendars = vec![calendar(every(30, 30), every(2, 2))];
+    entry.spec.exclude_calendars = vec![calendar(every(1, 1), every(1, 1))];
+    entry.info = ScheduleInfo::new(created);
+    entry
+}
+
+// Walking a run a window at a time, carrying the excluded count, and then
+// looking ahead from the last window gives what one search gives: the same
+// times, the same next time, the same warnings and the same hard stop.
+#[test]
+fn windows_and_the_look_ahead_answer_as_one_search() {
+    let limits = Limits { warn: 3, max: 6 };
+    let at = |second: i64| START + Duration::seconds(second);
+    for (excluded, cuts) in [
+        ((2, 4), vec![1, 2, 3, 4, 10]),
+        ((2, 6), vec![3, 5]),
+        ((2, 7), vec![2, 4, 6, 7]),
+        ((2, 7), vec![9]),
+        ((5, 5), vec![1, 5, 6]),
+    ] {
+        let mut entry = sample_entry("windows");
+        entry.spec.intervals[0].interval = Duration::seconds(1);
+        let mut seconds = calendar(every(1, 31), every(1, 12));
+        seconds.second = every(excluded.0, excluded.1);
+        entry.spec.exclude_calendars = vec![seconds];
+        let end = at(*cuts.last().expect("a cut"));
+        let whole = search(
+            &entry.spec,
+            START,
+            end,
+            &entry.schedule_id,
+            usize::MAX,
+            limits,
+        );
+
+        let mut times: Vec<OffsetDateTime> = Vec::new();
+        let mut warnings: Vec<Option<OffsetDateTime>> = Vec::new();
+        let mut from = START;
+        let mut carried = 0;
+        let mut stopped = false;
+        for &cut in &cuts {
+            let window = search_window(
+                &entry.spec,
+                from,
+                at(cut),
+                &entry.schedule_id,
+                limits,
+                carried,
+            );
+            times.extend(&window.times);
+            warnings.extend(&window.warnings);
+            if window.exceeded {
+                stopped = true;
+                break;
+            }
+            assert!(window.unfinished, "{excluded:?} {cut}");
+            assert_eq!(window.next, None);
+            carried = window.excluded;
+            from = at(cut) + Duration::nanoseconds(1);
+        }
+        let next = if stopped {
+            None
+        } else {
+            let ahead = look_ahead(&entry.spec, end, &entry.schedule_id, limits, carried);
+            assert!(ahead.times.is_empty());
+            assert!(!ahead.unfinished);
+            warnings.extend(&ahead.warnings);
+            stopped = ahead.exceeded;
+            ahead.next
+        };
+        assert_eq!(times, whole.times, "{excluded:?} {cuts:?}");
+        assert_eq!(next, whole.next, "{excluded:?} {cuts:?}");
+        assert_eq!(warnings, whole.warnings, "{excluded:?} {cuts:?}");
+        assert_eq!(stopped, whole.exceeded, "{excluded:?} {cuts:?}");
+    }
+}
+
+// The tick walks only its own window, even for a spec whose next time only a
+// walk to 2100 can find; that walk waits on the blocking pool while the next
+// tick fires another schedule's action, and the run's stop follows when it
+// ends.
+#[tokio::test]
+async fn a_look_ahead_to_2100_holds_up_no_due_action() {
+    let gate = Arc::new(SearchGate::closed());
+    let store = ScheduleStore::with_search_gate(Arc::clone(&gate));
+    let first = day(8) + Duration::seconds(1);
+    let slow = never_with_exclusion("slow", first - Duration::seconds(1));
+    let (namespace_id, slow_id) = keys(&slow);
+    store.create(slow).expect("create slow");
+    let mut due = sample_entry("due");
+    due.namespace_id = namespace_id;
+    due.info = ScheduleInfo::new(day(8) - Duration::minutes(1));
+    let due_id = due.schedule_id.clone();
+    store.create(due).expect("create due");
+    let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+
+    let steps = probe::STEPS.get();
+    evaluate_all_schedules(&store, &runtime, first - Duration::seconds(1), first).await;
+    assert!(
+        probe::STEPS.get() - steps <= 4,
+        "{}",
+        probe::STEPS.get() - steps
+    );
+    let arrived = Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || arrived.wait_for_arrivals(1))
+        .await
+        .expect("wait for the look-ahead");
+
+    let second = day(8) + Duration::minutes(1);
+    evaluate_all_schedules(&store, &runtime, second - Duration::seconds(1), second).await;
+    let fired = store.describe(namespace_id, &due_id).expect("due stays");
+    assert_eq!(fired.info.action_count, 1);
+    assert!(matches!(
+        store
+            .describe(namespace_id, &slow_id)
+            .expect("slow")
+            .info
+            .search
+            .wakeup,
+        Wakeup::Ahead { .. }
+    ));
+    assert_eq!(gate.counts(), (1, 0));
+
+    gate.open();
+    store.background_searches_settled().await;
+    assert_eq!(
+        store
+            .describe(namespace_id, &slow_id)
+            .expect("slow stays")
+            .info
+            .search
+            .wakeup,
+        Wakeup::Stopped
+    );
+    assert_eq!(gate.counts(), (1, 1));
+    shutdown(&mut runtime).await;
+}
+
+// A time that falls in a later tick's window fires on that tick while the
+// look-ahead for it is still waiting.
+#[tokio::test]
+async fn a_due_time_fires_on_its_tick_before_the_look_ahead_answers() {
+    let gate = Arc::new(SearchGate::closed());
+    let store = ScheduleStore::with_search_gate(Arc::clone(&gate));
+    let entry = excluding("waiting", 60, (2, 2));
+    let (namespace_id, id) = keys(&entry);
+    store.create(entry).expect("create");
+    let read = || store.describe(namespace_id, &id).expect("read");
+    let at = |second| START + Duration::seconds(second);
+
+    assert!(store.due_times(&read(), START, at(1)).is_empty());
+    assert!(store.due_times(&read(), at(1), at(59)).is_empty());
+    assert_eq!(store.due_times(&read(), at(59), at(60)), [at(60)]);
+    assert_eq!(gate.counts().1, 0);
+    // The held look-ahead answers for the run before 60 seconds, so its
+    // answer is dropped, and the next tick looks ahead for the new run.
+    gate.open();
+    store.background_searches_settled().await;
+    assert!(matches!(
+        read().info.search.wakeup,
+        Wakeup::Ahead { from, .. } if from == at(60)
+    ));
+    assert!(store.due_times(&read(), at(60), at(61)).is_empty());
+    store.background_searches_settled().await;
+    assert_eq!(read().info.search.wakeup, Wakeup::At(at(120)));
+}
+
+// The look-ahead may answer between the tick's read and its write. Its
+// answer is then the first time in the tick's window, and the tick still
+// fires it, once.
+#[tokio::test]
+async fn a_tick_fires_the_time_a_look_ahead_answered_meanwhile() {
+    let store = ScheduleStore::new();
+    let entry = excluding("raced", 60, (2, 2));
+    let (namespace_id, id) = keys(&entry);
+    store.create(entry).expect("create");
+    let read = || store.describe(namespace_id, &id).expect("read");
+    let at = |second| START + Duration::seconds(second);
+
+    assert!(store.due_times(&read(), START, at(1)).is_empty());
+    let before = read();
+    assert!(matches!(before.info.search.wakeup, Wakeup::Ahead { .. }));
+    store.background_searches_settled().await;
+    assert_eq!(read().info.search.wakeup, Wakeup::At(at(60)));
+
+    assert_eq!(store.due_times(&before, at(1), at(60)), [at(60)]);
+    assert!(matches!(
+        read().info.search.wakeup,
+        Wakeup::Ahead { from, .. } if from == at(60)
+    ));
+    assert!(store.due_times(&read(), at(60), at(61)).is_empty());
+    store.background_searches_settled().await;
+    assert_eq!(read().info.search.wakeup, Wakeup::At(at(120)));
+}
+
+// The hard stop falls where one search puts it when the run of excluded
+// times spans several ticks: each tick carries the count the last one ended
+// with.
+#[tokio::test]
+async fn the_hard_stop_counts_across_tick_windows() {
+    let gate = Arc::new(SearchGate::closed());
+    let store = ScheduleStore::with_search_gate(Arc::clone(&gate));
+    // 2 to 15 January: 14 days of excluded seconds, the whole limit.
+    let entry = excluding("spanning", 1, (2, 15));
+    assert_eq!(Limits::current().max, 14 * 86_400);
+    let (namespace_id, id) = keys(&entry);
+    store.create(entry).expect("create");
+    let read = || store.describe(namespace_id, &id).expect("read");
+
+    assert_eq!(
+        store.due_times(&read(), START, START + Duration::seconds(1)),
+        [START + Duration::seconds(1)]
+    );
+    let fired = store.due_times(
+        &read(),
+        START + Duration::seconds(1),
+        day(1) + Duration::seconds(10),
+    );
+    assert_eq!(fired.last(), Some(&(day(1) - Duration::seconds(1))));
+    assert!(matches!(
+        read().info.search.wakeup,
+        Wakeup::Ahead { excluded: 11, .. }
+    ));
+    assert!(
+        store
+            .due_times(
+                &read(),
+                day(1) + Duration::seconds(10),
+                day(15) + Duration::hours(1)
+            )
+            .is_empty()
+    );
+    assert_eq!(read().info.search.wakeup, Wakeup::Stopped);
+    gate.open();
+    store.background_searches_settled().await;
+    assert_eq!(read().info.search.wakeup, Wakeup::Stopped);
+}
+
+// No more of the tick's searches run on the blocking pool at once than the
+// bound allows; one refused a permit is started by a later tick.
+#[tokio::test]
+async fn the_tick_leaves_searches_past_the_bound_to_a_later_tick() {
+    let gate = Arc::new(SearchGate::closed());
+    let store = ScheduleStore::with_search_gate_and_bound(Arc::clone(&gate), 1);
+    let first = day(8) + Duration::seconds(1);
+    let namespace_id = NamespaceId::new();
+    for id in ["one", "two"] {
+        let mut entry = never_with_exclusion(id, first - Duration::seconds(1));
+        entry.namespace_id = namespace_id;
+        store.create(entry).expect("create");
+    }
+    let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+
+    evaluate_all_schedules(&store, &runtime, first - Duration::seconds(1), first).await;
+    gate.open();
+    store.background_searches_settled().await;
+    assert_eq!(gate.counts(), (1, 1));
+
+    evaluate_all_schedules(&store, &runtime, first, first + Duration::seconds(1)).await;
+    store.background_searches_settled().await;
+    assert_eq!(gate.counts(), (2, 2));
+    for id in ["one", "two"] {
+        let entry = store
+            .describe(namespace_id, &ScheduleId(id.into()))
+            .expect("stays");
+        assert_eq!(entry.info.search.wakeup, Wakeup::Stopped);
+    }
+    shutdown(&mut runtime).await;
+}

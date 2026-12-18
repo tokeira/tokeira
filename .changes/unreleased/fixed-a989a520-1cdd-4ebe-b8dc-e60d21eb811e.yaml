@@ -1,5 +1,5 @@
 kind: fixed
-body: Searches for a schedule's future action times run on the blocking pool, so a rarely firing schedule no longer holds up other calls or other schedules' actions.
+body: Schedule searches run on a bounded blocking pool and the engine's tick walks only the time since its last tick, so a rarely firing schedule holds up no other call or action.
 time: 2026-12-17T21:54:03+00:00
 custom:
     Slice: a989a520-1cdd-4ebe-b8dc-e60d21eb811e

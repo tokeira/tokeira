@@ -1,17 +1,21 @@
-//! Schedule search failures through the WorkflowService RPC handlers.
+//! Schedule search failures through the WorkflowService RPC handlers, and
+//! the searches they run off the async worker.
+
+use std::{future::Future, pin::pin, task::Poll};
 
 use prost_types::Timestamp;
 use tokeira_conformance::{OverrideValue, overrides};
 use tokeira_proto::{
     common::WorkflowType,
     public::temporal::api::schedule::v1::{
-        CalendarSpec, Schedule, ScheduleAction, ScheduleSpec, schedule_action,
+        BackfillRequest, CalendarSpec, Schedule, ScheduleAction, SchedulePatch, ScheduleSpec,
+        schedule_action,
     },
     taskqueue::TaskQueue,
     workflow::NewWorkflowExecutionInfo,
     workflowservice::{
         CreateScheduleRequest, DescribeScheduleRequest, ListScheduleMatchingTimesRequest,
-        UpdateScheduleRequest,
+        PatchScheduleRequest, UpdateScheduleRequest,
     },
 };
 use tokeira_runtime::conformance::{OverrideReads, install};
@@ -127,4 +131,75 @@ async fn mirrored_calendars_fail_matching_times_after_create_and_update() {
         assert!(!description.schedule.unwrap().state.unwrap().paused);
     }
     overrides().clear(key);
+}
+
+/// Whether `future` finishes on its first poll.
+async fn ready_at_once<F: Future>(future: F) -> Poll<F::Output> {
+    let mut future = pin!(future);
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+// ListScheduleMatchingTimes and a backfill search only while they hold one
+// of the store's search permits, so with every permit taken each call waits,
+// without holding the worker, and finishes once a permit is free.
+#[tokio::test]
+async fn matching_times_and_backfills_search_under_a_permit() {
+    let (grpc, _) = worker_heartbeat_test_service().await;
+    grpc.create_schedule(Request::new(CreateScheduleRequest {
+        namespace: "default".into(),
+        schedule_id: "permits".into(),
+        request_id: "create".into(),
+        schedule: Some(calendar_schedule(false)),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let store = grpc.inner.schedule_store();
+    let mut held = Vec::new();
+    while let Poll::Ready(permit) = ready_at_once(store.search_permit()).await {
+        held.push(permit);
+    }
+    assert!(!held.is_empty());
+
+    let at = |seconds| Some(Timestamp { seconds, nanos: 0 });
+    let mut matching = pin!(grpc.list_schedule_matching_times(Request::new(
+        ListScheduleMatchingTimesRequest {
+            namespace: "default".into(),
+            schedule_id: "permits".into(),
+            start_time: at(100),
+            end_time: at(102),
+        }
+    )));
+    let mut backfill = pin!(grpc.patch_schedule(Request::new(PatchScheduleRequest {
+        namespace: "default".into(),
+        schedule_id: "permits".into(),
+        request_id: "backfill".into(),
+        patch: Some(SchedulePatch {
+            // A window between two whole seconds: the search runs, and
+            // starts nothing the test service would have to run.
+            backfill_request: vec![BackfillRequest {
+                start_time: Some(Timestamp {
+                    seconds: 100,
+                    nanos: 500_000_000,
+                }),
+                end_time: Some(Timestamp {
+                    seconds: 100,
+                    nanos: 600_000_000,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })));
+    assert!(ready_at_once(matching.as_mut()).await.is_pending());
+    assert!(ready_at_once(backfill.as_mut()).await.is_pending());
+
+    drop(held);
+    let times = matching.await.unwrap().into_inner().start_time;
+    assert_eq!(
+        times.iter().map(|time| time.seconds).collect::<Vec<_>>(),
+        [101, 102]
+    );
+    backfill.await.unwrap();
 }

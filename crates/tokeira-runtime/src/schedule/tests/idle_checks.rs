@@ -52,8 +52,8 @@ fn never(id: &str) -> ScheduleEntry {
 // the other schedule, and its removal follows when the search ends.
 #[tokio::test]
 async fn a_slow_idle_check_holds_up_no_other_schedule() {
-    let probe = Arc::new(IdleCheckProbe::closed());
-    let store = ScheduleStore::with_idle_check_probe(Arc::clone(&probe));
+    let probe = Arc::new(SearchGate::closed());
+    let store = ScheduleStore::with_search_gate(Arc::clone(&probe));
     let slow = never("slow");
     let (namespace_id, slow_id) = keys(&slow);
     store.create(slow).expect("create slow");
@@ -79,7 +79,7 @@ async fn a_slow_idle_check_holds_up_no_other_schedule() {
     assert_eq!(probe.counts(), (1, 0));
 
     probe.open();
-    store.idle_checks_settled().await;
+    store.background_searches_settled().await;
     assert_eq!(
         store.describe(namespace_id, &slow_id),
         Err(ScheduleError::NotFound)

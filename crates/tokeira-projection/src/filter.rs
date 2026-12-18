@@ -69,15 +69,17 @@ pub async fn compile_filter<S: VisibilityStore + ?Sized>(
 /// The values one schedule exposes to a `ListSchedules` or `CountSchedules`
 /// query: its ID, its pause flag and its search attributes.
 ///
-/// `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount` and
-/// `ScheduleBufferedStartsCount` have no value here, because v1.32.0's
-/// default scheduler publishes none of them. Its frontend routes list and
-/// count through the CHASM scheduler's query path by default
-/// (`chasmSchedulerEnabled`, `service/frontend/workflow_handler.go:3895-3902`;
+/// `ScheduleNextActionTime`, `ScheduleIdleCloseTime`,
+/// `ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` have no
+/// value here, because v1.32.0's default scheduler publishes none of them.
+/// Its frontend routes list and count through the CHASM scheduler's query
+/// path by default (`chasmSchedulerEnabled`,
+/// `service/frontend/workflow_handler.go:3895-3902`;
 /// `history.enableCHASMSchedulerRouting`,
 /// `common/dynamicconfig/constants.go:3174-3179 @ v1.32.0`), which maps the
-/// three names to the generic columns `TemporalDatetime01`, `TemporalInt01`
-/// and `TemporalInt02` (`chasm/lib/scheduler/scheduler.go:75-86`;
+/// four names to the generic columns `TemporalDatetime01`,
+/// `TemporalDatetime02`, `TemporalInt01` and `TemporalInt02`
+/// (`chasm/lib/scheduler/scheduler.go:75-86`, `library.go:65-71`;
 /// `prepareSchedulerQuery`, `workflow_handler.go:5137-5195 @ v1.32.0`). Only a
 /// CHASM schedule writes those columns; the workflow-backed scheduler that
 /// creates every schedule by default upserts only its custom attributes and
@@ -286,6 +288,7 @@ enum ScheduleField {
     ScheduleId,
     Paused,
     NextActionTime,
+    IdleCloseTime,
     RunningWorkflowCount,
     BufferedStartsCount,
     SearchAttribute(String),
@@ -308,6 +311,7 @@ impl ScheduleField {
             // `check_schedule_query_names`.
             "TemporalSchedulePaused" | "SchedulePaused" => Self::Paused,
             "ScheduleNextActionTime" => Self::NextActionTime,
+            "ScheduleIdleCloseTime" => Self::IdleCloseTime,
             "ScheduleRunningWorkflowCount" => Self::RunningWorkflowCount,
             "ScheduleBufferedStartsCount" => Self::BufferedStartsCount,
             other => Self::SearchAttribute(other.to_string()),
@@ -332,7 +336,10 @@ impl ScheduleField {
             }
             Self::Paused => Some(ScheduleFilterValue::Bool(target.paused)),
             // NULL for every schedule: see `ScheduleFilterTarget`.
-            Self::NextActionTime | Self::RunningWorkflowCount | Self::BufferedStartsCount => None,
+            Self::NextActionTime
+            | Self::IdleCloseTime
+            | Self::RunningWorkflowCount
+            | Self::BufferedStartsCount => None,
             Self::SearchAttribute(name) => target
                 .search_attributes
                 .0
@@ -346,7 +353,7 @@ impl ScheduleField {
     /// typed per schedule, so their literals are coerced at evaluation instead.
     fn coerce(&self, value: ScheduleFilterValue) -> Result<ScheduleFilterValue> {
         match (self, value) {
-            (Self::NextActionTime, value) => datetime_literal(&value)
+            (Self::NextActionTime | Self::IdleCloseTime, value) => datetime_literal(&value)
                 .map(ScheduleFilterValue::Datetime)
                 .ok_or_else(|| anyhow!("unsupported schedule query")),
             (Self::RunningWorkflowCount | Self::BufferedStartsCount, value) => match value {
@@ -362,6 +369,7 @@ impl ScheduleField {
             self,
             Self::Paused
                 | Self::NextActionTime
+                | Self::IdleCloseTime
                 | Self::RunningWorkflowCount
                 | Self::BufferedStartsCount
         )
@@ -512,14 +520,16 @@ fn is_standard_attribute(name: &str) -> bool {
         .any(|attr| attr.name == name)
 }
 
-/// Whether v1.32.0's `ResolveSearchAttributeAlias` finds a field for `name`
-/// on the workflow-backed schedule path, which has no CHASM mapper
-/// (`service/frontend/workflow_handler.go:5160-5167`,
-/// `common/persistence/visibility/store/query/resolve.go:52-75 @ v1.32.0`):
+/// Whether v1.32.0's `ResolveSearchAttributeAlias` finds a field for a name
+/// the query reads as a search attribute
+/// (`common/persistence/visibility/store/query/resolve.go:13-85 @ v1.32.0`):
 /// a custom attribute, a standard one, `ScheduleId` under either spelling,
 /// or a standard or custom one once the reserved prefix is toggled. The
 /// reserved-only names (`NamespaceId`, `Memo` and the like) are in no type
-/// map, so they resolve to nothing.
+/// map, so they resolve to nothing. The scheduler's own names, which the
+/// CHASM mapper that default routing supplies resolves
+/// (`service/frontend/workflow_handler.go:5157-5167 @ v1.32.0`), are parsed
+/// as schedule fields before this is asked (`ScheduleField::parse`).
 fn resolves(name: &str, is_custom: &impl Fn(&str) -> bool) -> bool {
     if is_standard_attribute(name) {
         return true;
@@ -948,6 +958,8 @@ mod tests {
             "ScheduleRunningWorkflowCount STARTS_WITH '1'",
             "ScheduleRunningWorkflowCount = 'two'",
             "ScheduleNextActionTime > 'tomorrow'",
+            "ScheduleIdleCloseTime = true",
+            "ScheduleIdleCloseTime STARTS_WITH '2'",
             "ScheduleId IS NULL OR",
             "= 'x'",
             "NOT",
@@ -956,7 +968,7 @@ mod tests {
         }
     }
 
-    // The three scheduler attributes are NULL for every schedule, and the
+    // The four scheduler attributes are NULL for every schedule, and the
     // query is read with SQL's three values, as v1.32.0's SQL visibility
     // reads the NULL generic columns of a workflow-backed schedule.
     #[test]
@@ -985,6 +997,17 @@ mod tests {
             ("ScheduleBufferedStartsCount IS NULL", true, true),
             ("ScheduleNextActionTime IS NULL", true, true),
             ("ScheduleNextActionTime IS NOT NULL", false, false),
+            ("ScheduleIdleCloseTime IS NULL", true, true),
+            (
+                "ScheduleIdleCloseTime < '2100-01-01T00:00:00Z'",
+                false,
+                false,
+            ),
+            (
+                "NOT ScheduleIdleCloseTime < '2100-01-01T00:00:00Z' OR TemporalSchedulePaused = true",
+                false,
+                true,
+            ),
             ("NOT ScheduleNextActionTime IS NULL", false, false),
             (
                 "ScheduleRunningWorkflowCount = 0 OR TemporalSchedulePaused = true",
@@ -1128,6 +1151,7 @@ mod tests {
             "ChangeVersion = 'x'",
             "ScheduleId = 'a' AND TemporalSchedulePaused = true AND SchedulePaused = false",
             "ScheduleNextActionTime IS NULL AND ScheduleRunningWorkflowCount = 0",
+            "ScheduleIdleCloseTime IS NULL",
         ] {
             assert_eq!(check(query), Ok(()), "{query}");
         }

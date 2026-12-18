@@ -1,6 +1,8 @@
 //! One ordered stream of nominal schedule times for queries and range processing.
 //! Only a rejected member of that stream consumes a search iteration. A caller's
-//! time window limits the answer, never the search for its next member.
+//! time window limits the answer, never the search for its next member, except
+//! for the engine's tick, which walks only its own window ([`search_window`])
+//! and leaves the rest of the run to [`look_ahead`] on the blocking pool.
 
 use std::{
     collections::BTreeSet,
@@ -75,7 +77,10 @@ pub(super) struct SearchState {
     warned: Arc<Mutex<BTreeSet<OffsetDateTime>>>,
     // The last answer to "which times follow this instant", so describe,
     // list and the idle check do not repeat a search that may run to the
-    // last calendar year on every call or tick. Snapshots share it.
+    // last calendar year on every call or tick. Snapshots share it. The
+    // tick's look-ahead answers a different question, the next time of a
+    // run with its excluded count carried, and keeps its answer in the
+    // wakeup.
     held: Arc<Mutex<Option<HeldTimes>>>,
 }
 
@@ -182,6 +187,35 @@ pub(super) struct Matches {
     // resolves to no time.
     pub(super) warnings: Vec<Option<OffsetDateTime>>,
     pub(super) exceeded: bool,
+    /// The walk reached its horizon before it found a time past the window,
+    /// ran out of candidates or hit the limit, so the run's next time is
+    /// still to be found from the horizon on.
+    pub(super) unfinished: bool,
+    /// The excluded candidates since the run's last time, or since it began:
+    /// where a search that goes on from the horizon starts counting.
+    pub(super) excluded: usize,
+}
+
+/// Where one walk of a longer run starts counting and where it stops.
+///
+/// v1.32.0 counts the excluded candidates between one time and the next in
+/// one `GetNextTime` call (`service/worker/scheduler/spec.go:308-330
+/// @ v1.32.0`). The tick walks that run a window at a time, so a walk that
+/// continues another carries the count the last one ended with, and the
+/// warning and the hard stop fall on the same candidate as in one call.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Run {
+    /// Excluded candidates already counted in this run.
+    pub(super) excluded: usize,
+    /// The last nominal time this walk may look at.
+    pub(super) horizon: OffsetDateTime,
+}
+
+impl Run {
+    const WHOLE: Self = Self {
+        excluded: 0,
+        horizon: NO_WINDOW_END,
+    };
 }
 
 impl Matches {
@@ -284,6 +318,77 @@ pub(super) fn search(
     count: usize,
     limits: Limits,
 ) -> Matches {
+    walk(spec, start, end, id, count, limits, Run::WHOLE)
+}
+
+/// The tick's walk of one window: every time from `start` through `end`,
+/// continuing a run that has already counted `excluded` excluded candidates,
+/// and no candidate after `end`.
+///
+/// It looks at no more candidates than the window holds seconds, so its cost
+/// does not grow with the distance to the run's next time. When the window
+/// ends the run, by a time past `end`, the hard stop or the end of the spec,
+/// the answer is the whole search's; otherwise it is
+/// [`unfinished`](Matches::unfinished) and [`look_ahead`] goes on from `end`.
+pub(super) fn search_window(
+    spec: &ScheduleSpec,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    id: &ScheduleId,
+    limits: Limits,
+    excluded: usize,
+) -> Matches {
+    walk(
+        spec,
+        start,
+        end,
+        id,
+        usize::MAX,
+        limits,
+        Run {
+            excluded,
+            horizon: end,
+        },
+    )
+}
+
+/// The rest of a run the tick walked through `after`, `excluded` candidates
+/// in: the run's next time, which lies after `after`, or the hard stop or
+/// the end of the spec. This search may walk to the last calendar year, so
+/// it runs on the blocking pool.
+pub(super) fn look_ahead(
+    spec: &ScheduleSpec,
+    after: OffsetDateTime,
+    id: &ScheduleId,
+    limits: Limits,
+    excluded: usize,
+) -> Matches {
+    let Some(start) = after.checked_add(Duration::nanoseconds(1)) else {
+        return Matches::default();
+    };
+    walk(
+        spec,
+        start,
+        after,
+        id,
+        usize::MAX,
+        limits,
+        Run {
+            excluded,
+            ..Run::WHOLE
+        },
+    )
+}
+
+fn walk(
+    spec: &ScheduleSpec,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    id: &ScheduleId,
+    count: usize,
+    limits: Limits,
+    run: Run,
+) -> Matches {
     let mut result = Matches::default();
     let mut cursor = spec
         .start_time
@@ -297,11 +402,12 @@ pub(super) fn search(
         CALENDAR_END
     };
     let through = spec.end_time.map_or(ceiling, |t| t.min(ceiling));
+    let walk_to = through.min(run.horizon);
     let zone = schedule_zone(&spec.timezone_name);
     let calendars = live_calendars(spec, start);
-    let mut excluded = 0;
-    while cursor <= through && result.times.len() < count {
-        let Some(nominal) = next_nominal(spec, &calendars, zone, cursor, through) else {
+    let mut excluded = run.excluded;
+    while cursor <= walk_to && result.times.len() < count {
+        let Some(nominal) = next_nominal(spec, &calendars, zone, cursor, walk_to) else {
             break;
         };
         let local = local_time_in(nominal, zone);
@@ -353,11 +459,18 @@ pub(super) fn search(
         };
         cursor = next;
     }
+    // A walk stopped by its horizon has not found where the run ends; the
+    // search that goes on from there will.
+    result.unfinished = !result.exceeded
+        && result.next.is_none()
+        && result.times.len() < count
+        && walk_to < through;
+    result.excluded = excluded;
     // GetNextTime returns the warning even at the spec end. The workflow
     // checks it before testing for a zero next time
     // (service/worker/scheduler/spec.go:319-330 and
     // service/worker/scheduler/workflow.go:613-628 @ v1.32.0).
-    if !result.exceeded && excluded >= limits.warn {
+    if !result.exceeded && !result.unfinished && excluded >= limits.warn {
         result.warnings.push(None);
     }
     result

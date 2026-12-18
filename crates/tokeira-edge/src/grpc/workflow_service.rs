@@ -2904,16 +2904,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         schedule::validate_create_payload(&request)?;
         schedule::retain_action_clears(request.schedule.as_mut());
         let store = self.inner.schedule_store();
+        let now = self.inner.clock().now();
+        let memo = schedule::InitialMemoSize::of(&request)?;
         let (namespace_id, schedule_id, mut entry, initial_patch) =
-            schedule::create_schedule_request_to_edge(
-                request,
-                namespace_id,
-                self.inner.clock().now(),
-            )?;
+            schedule::create_schedule_request_to_edge(request, namespace_id, now)?;
         if let Some(attributes) = attributes {
             entry.action.start_workflow.search_attributes = attributes;
         }
         entry.search_attributes = schedule::public_attributes(schedule_attributes);
+        schedule::validate_create_schedule_memo(&store, &memo, &entry, now).await?;
         let conflict_token = match store.create(entry) {
             Ok(token) => token,
             Err(ScheduleError::AlreadyExists) => {
@@ -2957,7 +2956,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .describe(namespace_id, &schedule_id)
             .map_err(schedule_error_status)?;
         entry.info.future_action_times =
-            schedule::describe_future_action_times(&entry, self.inner.clock().now()).await?;
+            schedule::describe_future_action_times(&store, &entry, self.inner.clock().now())
+                .await?;
         entry.info.running_workflows = self
             .inner
             .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
@@ -3076,8 +3076,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .as_ref()
             .and_then(proto_timestamp_to_time)
             .unwrap_or(start);
-        let times =
-            list_schedule_matching_times(&entry, start, end).map_err(schedule_error_status)?;
+        // The search may walk toward 2100 when the spec has exclusions.
+        let times = schedule::search_off_worker(&store, move || {
+            list_schedule_matching_times(&entry, start, end)
+        })
+        .await?
+        .map_err(schedule_error_status)?;
         Ok(Response::new(schedule::matching_times_response_to_proto(
             times,
         )))
@@ -3115,9 +3119,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         if !query.is_empty() {
             self.inner.check_schedule_query(namespace_id, query).await?;
         }
-        let (entries, next_page_token) = self
-            .inner
-            .schedule_store()
+        let store = self.inner.schedule_store();
+        let (entries, next_page_token) = store
             .list(
                 namespace_id,
                 page_size,
@@ -3126,7 +3129,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             )
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let entries =
-            schedule::fill_list_future_action_times(entries, self.inner.clock().now()).await?;
+            schedule::fill_list_future_action_times(&store, entries, self.inner.clock().now())
+                .await?;
         Ok(Response::new(schedule::list_schedules_response_to_proto(
             entries,
             next_page_token,

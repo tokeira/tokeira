@@ -792,14 +792,26 @@ shaped as `1.32.0` does.
 8. THE schedule requests SHALL make their checks in `1.32.0`'s order, after the
    namespace resolves. `CreateSchedule`: the scheduler workflow ID, the `request_id`,
    the spec's durations, ranges and time zone, the start action
-   (`workflow_handler.go:3827-3861`), then the size of the scheduler workflow's
-   input against `limit.blobSize.error`, which history checks as it starts that
-   workflow: one `binary/protobuf` payload holding the schedule with its spec in
-   canonical form, the initial patch, and a state naming the namespace, its ID, the
-   schedule ID and the first conflict token (`:3666-3680`;
-   `service/history/api/create_workflow_util.go:233-245, 310-318`).
+   (`workflow_handler.go:3827-3861`), the search attributes (`:3641-3655`), then the
+   size of the scheduler workflow's input against `limit.blobSize.error`, which
+   history checks as it starts that workflow: one `binary/protobuf` payload holding
+   the schedule with its spec in canonical form, the initial patch, and a state
+   naming the namespace, its ID, the schedule ID and the first conflict token
+   (`:3666-3680`; `service/history/api/create_workflow_util.go:233-245, 310-318`),
+   and last the scheduler workflow's memo, the request's memo with the schedule's
+   list view under `ScheduleInfo`, against `limit.memoSize.error`, failing
+   `INVALID_ARGUMENT` `"Memo size exceeds limit."` (`:3681-3682, 6997-7016`;
+   `create_workflow_util.go:247-260`). The time zone's data, when set, SHALL load as
+   Go's `LoadLocationFromTZData` loads it, or the request fails `INVALID_ARGUMENT`
+   `"Invalid schedule spec: malformed time zone information"`
+   (`service/worker/scheduler/spec.go:272-275`). Each size SHALL be measured as Go
+   writes the message: a calendar parsed from text in the form `makeRange` gives it
+   (`service/worker/scheduler/calendar.go:409-500`), and each map entry with its key
+   and value, even when empty. For example, a create with 1,000 `0 0 * * *` cron
+   strings is accepted at the limit, as `1.32.0` accepts it.
    `UpdateSchedule`: the `request_id`, the start action, the spec's durations, ranges
-   and time zone, the size of the memo and the action's input together against
+   and time zone, the search attributes (`:4664-4669`), the size of the memo and the
+   action's input together against
    `limit.blobSize.error`, the memo rejection, then the size of the update the
    scheduler workflow is signalled with against `limit.blobSize.error`: one
    `binary/protobuf` payload holding the schedule with its spec in canonical form,
@@ -829,14 +841,15 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    evaluate it exactly (`service/worker/scheduler/schedule_id_query_rewriter.go:29-74,
    98-135, 146-150 @ v1.32.0`; `tests/schedule_test.go:2235-2364`).
 2. WHEN a schedule query references `ScheduleNextActionTime`,
-   `ScheduleRunningWorkflowCount`, or `ScheduleBufferedStartsCount`, THE request SHALL
-   accept the name and THE filter SHALL read its value as NULL for every schedule,
-   without searching any spec. `1.32.0` routes list and count through the CHASM
-   scheduler's query path by default, which maps the three names to generic
-   columns, and its default, workflow-backed scheduler never writes those columns
+   `ScheduleIdleCloseTime`, `ScheduleRunningWorkflowCount`, or
+   `ScheduleBufferedStartsCount`, THE request SHALL accept the name and THE filter
+   SHALL read its value as NULL for every schedule, without searching any spec.
+   `1.32.0` routes list and count through the CHASM scheduler's query path by
+   default, which maps the four names to generic columns, and its default,
+   workflow-backed scheduler never writes those columns
    (`service/frontend/workflow_handler.go:3895-3902, 5137-5246`;
    `common/dynamicconfig/constants.go:3174-3179`;
-   `chasm/lib/scheduler/scheduler.go:75-86`;
+   `chasm/lib/scheduler/scheduler.go:75-86`, `library.go:65-71`;
    `service/worker/scheduler/workflow.go:1223-1268, 1296-1308`;
    `schema/postgresql/v12/visibility/schema.sql:95-100 @ v1.32.0`). THE filter SHALL
    judge a query as SQL visibility does, with three-valued logic: a comparison,
@@ -852,7 +865,7 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    paused ones. The CHASM leaves `TestScheduleNextActionTimeVisibility` and
    `TestScheduleCountsVisibility` (`tests/schedule_test.go:5154-5234, 5453-5536`),
    which create their schedules on the CHASM scheduler and expect live values, are
-   Registry_Skips: `1.32.0`'s default scheduler publishes none of the three.
+   Registry_Skips: `1.32.0`'s default scheduler publishes none of the four.
 3. IF a query uses an unsupported field or operator, THEN THE request SHALL fail
    `INVALID_ARGUMENT` as today.
 4. IF a schedule query names a reserved field, THEN `ListSchedules` and
@@ -1544,8 +1557,11 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    time found, SHALL take the held times without searching when they number at least
    the count asked for or are all there are; a search that hits the hard limit
    before it finds any time SHALL NOT be held. So a spec that can never fire costs
-   one search per change to the schedule, and a rare calendar one per time it fires,
-   not one per describe, list or tick. THE conflict token SHALL move on an update, a
+   one such search per change to the schedule, and a rare calendar at most three per
+   time it fires, one for each count asked, not one per describe, list or tick. THE
+   engine's tick SHALL fire each due time on the tick that reaches it and SHALL walk
+   only the time since the last tick; the search past it for a spec with exclusions
+   SHALL run off the tick, with its excluded candidates counted as one search. THE conflict token SHALL move on an update, a
    pause, an unpause (once each, so a patch with both moves it twice), a pause after
    a failed or timed-out run and the use of a remaining action, and on nothing else
    the scheduler records (`service/worker/scheduler/workflow.go:508-517, 765-769,

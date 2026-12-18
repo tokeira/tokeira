@@ -4757,7 +4757,14 @@ impl WorkflowService {
                 .schedule_store
                 .describe(namespace_id, schedule_id)
                 .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-            let times = schedule_backfill_times(&entry, backfill.start_time, backfill.end_time);
+            // A backfill's search can walk toward 2100 when the spec has
+            // exclusions, so it runs off the async worker.
+            let times =
+                crate::translate::schedule::search_off_worker(&self.schedule_store, move || {
+                    schedule_backfill_times(&entry, backfill.start_time, backfill.end_time)
+                })
+                .await
+                .map_err(|status| EdgeError::ForwardedStatus(Box::new(status)))?;
             for nominal_time in times {
                 self.handle_schedule_due_action(
                     namespace_id,

@@ -297,6 +297,17 @@ enum Wakeup {
     #[default]
     Unsearched,
     At(OffsetDateTime),
+    /// The tick has walked every candidate through `through` and taken each
+    /// time it found there; the run that began after `from` has counted
+    /// `excluded` excluded candidates and has no time yet. The search for
+    /// its next time goes on from `through` on the blocking pool, and each
+    /// tick walks its own window meanwhile. `from` names the run: a look-ahead
+    /// answers only the run it was started for.
+    Ahead {
+        from: OffsetDateTime,
+        through: OffsetDateTime,
+        excluded: usize,
+    },
     Stopped,
 }
 
@@ -451,28 +462,57 @@ pub enum ScheduleError {
 /// while the schedule's workflows run.
 #[derive(Debug)]
 pub struct ScheduleStore {
-    // Shared with the idle checks the tick hands to the blocking pool, which
-    // remove a schedule after the tick that judged it has moved on.
+    // Shared with the searches the tick hands to the blocking pool, which
+    // write to a schedule after the tick that started them has moved on.
     schedules: Arc<DashMap<ScheduleKey, ScheduleEntry>>,
     next_start: tokio::sync::Mutex<HashMap<NamespaceId, tokio::time::Instant>>,
-    /// The schedules whose idle check is searching on the blocking pool. A
-    /// schedule has at most one such search at a time, so a slow one is not
-    /// started again on every tick while it runs.
-    idle_checks: Arc<tokio::sync::watch::Sender<HashSet<ScheduleKey>>>,
+    /// The searches the tick has running on the blocking pool, by schedule
+    /// and purpose. A schedule has at most one of each at a time, so a slow
+    /// one is not started again on every tick while it runs.
+    background: Arc<tokio::sync::watch::Sender<HashSet<(ScheduleKey, Background)>>>,
+    /// The permits every schedule search on the blocking pool holds while it
+    /// runs: the tick's look-aheads and idle checks, and describe, list,
+    /// backfill and ListScheduleMatchingTimes when they must search. See
+    /// [`Self::search_permit`].
+    search_permits: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
-    idle_check_probe: Arc<tests::IdleCheckProbe>,
+    search_gate: Arc<tests::SearchGate>,
 }
 
 type ScheduleKey = (NamespaceId, ScheduleId);
+
+/// Why the tick runs a schedule's search on the blocking pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Background {
+    /// The rest of a run whose next time the tick's window did not reach.
+    LookAhead,
+    /// Whether an idle schedule has a next time at all.
+    IdleCheck,
+}
+
+/// How many schedule searches may run on the blocking pool at once: one per
+/// core.
+///
+/// A search is CPU-bound, so more of them than cores only share the cores.
+/// The bound matters most after a restart, when no answer is held and every
+/// schedule idle for 7 days, and every schedule with exclusions, may need a
+/// search on the first tick; and it keeps schedule searches from taking the
+/// blocking pool's threads from the work that shares it, such as the DNS
+/// lookups that open new database connections. The pool's own limit is 512
+/// threads.
+fn default_search_bound() -> usize {
+    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
+}
 
 impl Default for ScheduleStore {
     fn default() -> Self {
         Self {
             schedules: Arc::default(),
             next_start: tokio::sync::Mutex::default(),
-            idle_checks: Arc::new(tokio::sync::watch::Sender::new(HashSet::new())),
+            background: Arc::new(tokio::sync::watch::Sender::new(HashSet::new())),
+            search_permits: Arc::new(tokio::sync::Semaphore::new(default_search_bound())),
             #[cfg(test)]
-            idle_check_probe: Arc::default(),
+            search_gate: Arc::default(),
         }
     }
 }
@@ -488,6 +528,21 @@ pub enum ScheduleCountError {
 impl ScheduleStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wait for a turn to run a schedule search on the blocking pool, and
+    /// hold the permit for as long as the search runs.
+    ///
+    /// Describe, list, backfill and ListScheduleMatchingTimes take one before
+    /// a search that no held answer spares, so they wait for a turn only
+    /// while as many searches as the bound allows are running; the tick's own
+    /// searches take one only if one is free and otherwise try again on the
+    /// next tick.
+    pub async fn search_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.search_permits)
+            .acquire_owned()
+            .await
+            .expect("the store never closes its search permits")
     }
 
     pub fn create(&self, mut entry: ScheduleEntry) -> Result<Vec<u8>, ScheduleError> {
@@ -707,7 +762,8 @@ impl ScheduleStore {
     /// keep it, an update, a pause, an action or a recreation, changes what
     /// the removal compares. Each schedule has at most one such
     /// search at a time; a tick that finds one running leaves the schedule
-    /// to it.
+    /// to it, and one that finds no search permit free leaves it to a later
+    /// tick ([`Self::search_permit`]).
     pub fn check_idle_schedules(&self, now: OffsetDateTime) {
         for entry in self.all_active_schedules() {
             match retention_without_search(&entry, now) {
@@ -717,43 +773,61 @@ impl ScheduleStore {
                         log_removed(&entry);
                     }
                 }
-                None => self.spawn_idle_check(entry, now),
+                None => {
+                    let schedules = Arc::clone(&self.schedules);
+                    self.spawn_background(&entry, Background::IdleCheck, move |entry| {
+                        if retention_expired(&entry, now) && remove_unchanged(&schedules, &entry) {
+                            log_removed(&entry);
+                        }
+                    });
+                }
             }
         }
     }
 
-    fn spawn_idle_check(&self, entry: ScheduleEntry, now: OffsetDateTime) {
-        let key = (entry.namespace_id, entry.schedule_id.clone());
+    /// Run `search` on a copy of `entry` on the blocking pool, unless the
+    /// tick already has that search running for the schedule or no search
+    /// permit is free. Either way the next tick asks again, so a refusal only
+    /// delays what the search decides by a tick.
+    fn spawn_background(
+        &self,
+        entry: &ScheduleEntry,
+        purpose: Background,
+        search: impl FnOnce(ScheduleEntry) + Send + 'static,
+    ) {
+        let running = ((entry.namespace_id, entry.schedule_id.clone()), purpose);
         if !self
-            .idle_checks
-            .send_if_modified(|running| running.insert(key.clone()))
+            .background
+            .send_if_modified(|searches| searches.insert(running.clone()))
         {
             return;
         }
-        let release = IdleCheckRelease {
-            idle_checks: Arc::clone(&self.idle_checks),
-            key,
+        // Built before the permit is asked for, so a refusal releases the
+        // schedule again.
+        let release = BackgroundRelease {
+            background: Arc::clone(&self.background),
+            running,
         };
-        let schedules = Arc::clone(&self.schedules);
+        let Ok(permit) = Arc::clone(&self.search_permits).try_acquire_owned() else {
+            return;
+        };
+        let entry = entry.clone();
         #[cfg(test)]
-        let probe = Arc::clone(&self.idle_check_probe);
+        let gate = Arc::clone(&self.search_gate);
         tokio::task::spawn_blocking(move || {
             let _release = release;
-            let judge = || retention_expired(&entry, now);
+            let _permit = permit;
             #[cfg(test)]
-            let expired = probe.observe(judge);
+            gate.observe(|| search(entry));
             #[cfg(not(test))]
-            let expired = judge();
-            if expired && remove_unchanged(&schedules, &entry) {
-                log_removed(&entry);
-            }
+            search(entry);
         });
     }
 
-    /// Wait until no idle check is searching.
+    /// Wait until no search the tick started is running.
     #[cfg(test)]
-    pub(crate) async fn idle_checks_settled(&self) {
-        let mut running = self.idle_checks.subscribe();
+    pub(crate) async fn background_searches_settled(&self) {
+        let mut running = self.background.subscribe();
         running
             .wait_for(HashSet::is_empty)
             .await
@@ -977,17 +1051,17 @@ fn log_removed(entry: &ScheduleEntry) {
     );
 }
 
-/// Takes a schedule out of the running idle checks when its check ends,
-/// however it ends.
-struct IdleCheckRelease {
-    idle_checks: Arc<tokio::sync::watch::Sender<HashSet<ScheduleKey>>>,
-    key: ScheduleKey,
+/// Takes a search out of the tick's running searches when it ends, however
+/// it ends, or when it is refused a permit.
+struct BackgroundRelease {
+    background: Arc<tokio::sync::watch::Sender<HashSet<(ScheduleKey, Background)>>>,
+    running: (ScheduleKey, Background),
 }
 
-impl Drop for IdleCheckRelease {
+impl Drop for BackgroundRelease {
     fn drop(&mut self) {
-        self.idle_checks.send_modify(|running| {
-            running.remove(&self.key);
+        self.background.send_modify(|searches| {
+            searches.remove(&self.running);
         });
     }
 }
@@ -1444,6 +1518,94 @@ pub fn check_schedule_time_zone(timezone_name: &str) -> Result<(), String> {
         .map_err(|_| format!("unknown time zone {timezone_name}"))
 }
 
+/// Check a spec's own zone data as v1.32.0 reads it, and give the text
+/// v1.32.0 refuses data it cannot read with.
+///
+/// v1.32.0 reads a spec's zone data with Go's `time.LoadLocationFromTZData`
+/// instead of looking its name up (`loadTimezone`,
+/// `service/worker/scheduler/spec.go:272-275 @ v1.32.0`). That reader, in
+/// the Go release v1.32.0 builds with, refuses with `malformed time
+/// zone information` data that does not start with `TZif` and a version of
+/// 1, 2 or 3, that is shorter than its header's counts say, that has no
+/// local time types, or in which a time type names an abbreviation past
+/// the abbreviation bytes or a transition names a time type that does not
+/// exist (`src/time/zoneinfo_read.go:112-318` at Go 1.26.8, the release
+/// v1.32.0's `go.mod` names). For version 2 and 3 data it
+/// skips the 32-bit section and reads the 64-bit one. It does not check the
+/// footer's rule.
+pub fn check_schedule_time_zone_data(data: &[u8]) -> Result<(), String> {
+    tz_data_is_readable(data).ok_or_else(|| "malformed time zone information".to_owned())
+}
+
+fn tz_data_is_readable(data: &[u8]) -> Option<()> {
+    /// Reads the data front to back, as Go's `dataIO` does.
+    struct Reader<'a>(&'a [u8]);
+
+    impl<'a> Reader<'a> {
+        fn take(&mut self, len: u64) -> Option<&'a [u8]> {
+            let len = usize::try_from(len)
+                .ok()
+                .filter(|len| *len <= self.0.len())?;
+            let (taken, rest) = self.0.split_at(len);
+            self.0 = rest;
+            Some(taken)
+        }
+
+        /// The header's six counts: UTC/local indicators, standard/wall
+        /// indicators, leap seconds, transitions, time types and
+        /// abbreviation bytes.
+        fn counts(&mut self) -> Option<[u64; 6]> {
+            let mut counts = [0; 6];
+            for count in &mut counts {
+                let bytes: [u8; 4] = self.take(4)?.try_into().ok()?;
+                *count = u64::from(u32::from_be_bytes(bytes));
+            }
+            Some(counts)
+        }
+    }
+
+    let mut data = Reader(data);
+    if data.take(4)? != b"TZif" {
+        return None;
+    }
+    let version = match data.take(16)?[0] {
+        0 => 1,
+        b'2' => 2,
+        b'3' => 3,
+        _ => return None,
+    };
+    let [
+        mut utc_local,
+        mut std_wall,
+        mut leaps,
+        mut times,
+        mut types,
+        mut chars,
+    ] = data.counts()?;
+    if version > 1 {
+        data.take(times * 5 + types * 6 + chars + leaps * 8 + std_wall + utc_local + 20)?;
+        [utc_local, std_wall, leaps, times, types, chars] = data.counts()?;
+    }
+    let size = if version > 1 { 8 } else { 4 };
+    data.take(times * size)?;
+    let transition_types = data.take(times)?;
+    let type_records = data.take(types * 6)?;
+    let abbreviations = data.take(chars)?;
+    data.take(leaps * (size + 4))?;
+    data.take(std_wall)?;
+    data.take(utc_local)?;
+    let readable = types > 0
+        && type_records
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .all(|record| usize::from(record[5]) < abbreviations.len())
+        && transition_types
+            .iter()
+            .all(|index| u64::from(*index) < types);
+    readable.then_some(())
+}
+
 /// `time` with the offset `zone` keeps at that instant. A search resolves its
 /// zone once and reads every candidate through this, rather than parsing the
 /// zone's name again at each step of the walk.
@@ -1569,39 +1731,75 @@ impl ScheduleStore {
             return compute_matching_times(&entry.spec, start, now, &entry.schedule_id);
         }
 
-        // A paused schedule still searches from the end of the window.
-        // Consume a cached wakeup without charging its search again, then
-        // look ahead once past the due actions
+        // A paused schedule still searches from the end of the window. A
+        // wakeup already found is taken without searching again; the tick
+        // then walks the rest of its window, and the look-ahead finds the
+        // next wakeup off the tick
         // (service/worker/scheduler/workflow.go:578-596,695-711 @ v1.32.0).
         let skip = entry.state.paused
             || (entry.state.limited_actions && entry.state.remaining_actions <= 0);
         let mut due = Vec::new();
-        let after = match entry.info.search.wakeup {
+        // The run this tick continues: where it began, the last instant
+        // already walked, and the excluded candidates counted since it began.
+        let (from, after, excluded) = match entry.info.search.wakeup {
             Wakeup::Stopped => return due,
             Wakeup::At(time) if time > now => return due,
-            _ if skip => now,
+            _ if skip && !matches!(entry.info.search.wakeup, Wakeup::Ahead { .. }) => (now, now, 0),
             Wakeup::At(time) => {
                 due.push(time);
-                time
+                (time, time, 0)
             }
-            Wakeup::Unsearched => start,
+            Wakeup::Unsearched => (start, start, 0),
+            Wakeup::Ahead {
+                from,
+                through,
+                excluded,
+            } => (from, through, excluded),
         };
         let Some(first) = after.checked_add(Duration::nanoseconds(1)) else {
             return due;
         };
-        let matches = search(
+        // The tick walks only its own window, at most one candidate per
+        // second of it; the rest of the run, which may reach the last
+        // calendar year, is found on the blocking pool (`look_ahead`). Each
+        // time in the window is still found here, so a due action fires on
+        // the tick that reaches it whether or not the look-ahead has run.
+        let matches = search::search_window(
             &entry.spec,
             first,
             now,
             &entry.schedule_id,
-            usize::MAX,
             Limits::current(),
+            excluded,
         );
-        // Never hold the map lock through a long search. An update or
+        // The window shows the time after it only when jitter moves a time
+        // in it past its end; otherwise the run either ends in the window
+        // or goes on to the look-ahead.
+        let wakeup = if skip && !matches.times.is_empty() {
+            // A time passed while no scheduled action can be taken. v1.32.0
+            // skips the whole range and searches again from its end
+            // (`processTimeRange`, `workflow.go:698-705 @ v1.32.0`).
+            Wakeup::Ahead {
+                from: now,
+                through: now,
+                excluded: 0,
+            }
+        } else if let Some(next) = matches.next {
+            Wakeup::At(next)
+        } else if matches.unfinished {
+            Wakeup::Ahead {
+                from: matches.times.last().copied().unwrap_or(from),
+                through: now,
+                excluded: matches.excluded,
+            }
+        } else {
+            Wakeup::Stopped
+        };
+        // Never hold the map lock through a search. An update or
         // recreation must not inherit a stale stop. Saving a wakeup leaves
         // the client's token unchanged, so also compare the old wakeup to
         // prevent two ticks from publishing the same search and its metrics.
-        {
+        let published = {
             let Some(mut current) = self
                 .schedules
                 .get_mut(&(entry.namespace_id, entry.schedule_id.clone()))
@@ -1611,15 +1809,100 @@ impl ScheduleStore {
             if current.conflict_token != entry.conflict_token
                 || current.info.create_time != entry.info.create_time
                 || current.spec != entry.spec
-                || current.info.search.wakeup != entry.info.search.wakeup
             {
                 return Vec::new();
             }
-            current.info.search.wakeup = matches.next.map_or(Wakeup::Stopped, Wakeup::At);
-        }
+            if current.info.search.wakeup != entry.info.search.wakeup {
+                // The look-ahead for the run this tick continued may have
+                // answered since the tick read the schedule. Its answer lies
+                // after everything earlier ticks walked, so if it falls in
+                // this window it is this window's first time, and the tick,
+                // having walked further, keeps its own result and fires on
+                // time; otherwise it is still ahead and stands.
+                let answered = matches!(
+                    (entry.info.search.wakeup, current.info.search.wakeup),
+                    (Wakeup::Ahead { from: run, .. }, Wakeup::At(_) | Wakeup::Stopped)
+                        if run == from
+                );
+                if !answered || matches.times.is_empty() {
+                    return Vec::new();
+                }
+            }
+            current.info.search.wakeup = wakeup;
+            matches!(wakeup, Wakeup::Ahead { .. }).then(|| current.clone())
+        };
         matches.record(entry);
-        due.extend(matches.times);
+        if let (
+            Some(published),
+            Wakeup::Ahead {
+                from,
+                through,
+                excluded,
+            },
+        ) = (published, wakeup)
+        {
+            self.spawn_look_ahead(&published, from, through, excluded);
+        }
+        if !skip {
+            due.extend(matches.times);
+        }
         due
+    }
+
+    /// Find the rest of the run after `through` on the blocking pool and
+    /// publish its next time, or its stop, as the schedule's wakeup.
+    ///
+    /// The answer is published only while the wakeup still names the run it
+    /// was searched for, the run that began after `from`, in the schedule
+    /// with the same create time, update time and spec. A tick that found a
+    /// time in its window, an update, a recreation or a stop the tick
+    /// reached first has replaced that wakeup, so a late answer is dropped.
+    /// A tick that walked more of the run meanwhile does not replace it: it
+    /// found no time, so the look-ahead's next time still lies after
+    /// everything it walked, and a stop the tick reached first would have
+    /// replaced the wakeup. The conflict token is not compared: the action a
+    /// tick takes for the time that began the run moves it, and changes
+    /// nothing the search depends on.
+    fn spawn_look_ahead(
+        &self,
+        entry: &ScheduleEntry,
+        from: OffsetDateTime,
+        through: OffsetDateTime,
+        excluded: usize,
+    ) {
+        let schedules = Arc::clone(&self.schedules);
+        self.spawn_background(entry, Background::LookAhead, move |entry| {
+            let matches = search::look_ahead(
+                &entry.spec,
+                through,
+                &entry.schedule_id,
+                Limits::current(),
+                excluded,
+            );
+            {
+                let Some(mut current) =
+                    schedules.get_mut(&(entry.namespace_id, entry.schedule_id.clone()))
+                else {
+                    return;
+                };
+                let same_run = matches!(
+                    current.info.search.wakeup,
+                    Wakeup::Ahead { from: run, .. } if run == from
+                );
+                if !same_run
+                    || current.info.create_time != entry.info.create_time
+                    || current.info.update_time != entry.info.update_time
+                    || current.spec != entry.spec
+                {
+                    return;
+                }
+                current.info.search.wakeup = match matches.next {
+                    Some(next) if !matches.exceeded => Wakeup::At(next),
+                    _ => Wakeup::Stopped,
+                };
+            }
+            matches.record(&entry);
+        });
     }
 }
 
@@ -2271,6 +2554,7 @@ fn decode_page_token(token: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     mod idle_checks;
+    mod look_ahead;
     mod rare_calendars;
     mod search_limit;
 
@@ -2279,15 +2563,19 @@ mod tests {
     use tokeira_storage::{InMemoryStore, RunRepository};
     use tokeira_types::SearchAttrValue;
 
-    /// Watches the idle checks a store hands to the blocking pool: counts
-    /// the next-time searches they make, which the thread-local probe of the
-    /// test's own thread cannot see, and, once closed, holds each check
-    /// before it judges until the test opens it again.
+    /// Watches the searches a store's tick hands to the blocking pool, its
+    /// idle checks and look-aheads: counts the next-time searches they make,
+    /// which the thread-local probe of the test's own thread cannot see,
+    /// and, once closed, holds each one before it searches until the test
+    /// opens it again.
     #[derive(Debug, Default)]
-    pub(super) struct IdleCheckProbe {
+    pub(super) struct SearchGate {
         state: std::sync::Mutex<GateState>,
         changed: std::sync::Condvar,
         searches: std::sync::atomic::AtomicU64,
+        // Metrics recorders are local to a thread; a background search
+        // records into the test's when one is set.
+        recorder: std::sync::Mutex<Option<Arc<metrics_util::debugging::DebuggingRecorder>>>,
     }
 
     #[derive(Debug, Default)]
@@ -2297,18 +2585,18 @@ mod tests {
         passed: usize,
     }
 
-    impl IdleCheckProbe {
+    impl SearchGate {
         pub(super) fn closed() -> Self {
             let probe = Self::default();
             probe.state.lock().expect("gate lock").closed = true;
             probe
         }
 
-        /// Run an idle check's judgement, after the gate opens. The wait is
-        /// bounded so that a judgement made on the tick fails its test
-        /// rather than hanging it; a check on the blocking pool never
-        /// reaches the bound, since the test opens the gate.
-        pub(super) fn observe(&self, judge: impl FnOnce() -> bool) -> bool {
+        /// Run a background search, after the gate opens. The wait is
+        /// bounded so that a search made on the tick fails its test rather
+        /// than hanging it; a search on the blocking pool never reaches the
+        /// bound, since the test opens the gate.
+        pub(super) fn observe(&self, search: impl FnOnce()) {
             let mut state = self.state.lock().expect("gate lock");
             state.arrived += 1;
             self.changed.notify_all();
@@ -2322,12 +2610,15 @@ mod tests {
             self.changed.notify_all();
             drop(state);
             let before = search::probe::NEXT_TIME_SEARCHES.get();
-            let expired = judge();
+            let recorder = self.recorder.lock().expect("recorder lock").clone();
+            match recorder {
+                Some(recorder) => metrics::with_local_recorder(&*recorder, search),
+                None => search(),
+            }
             self.searches.fetch_add(
                 search::probe::NEXT_TIME_SEARCHES.get() - before,
                 std::sync::atomic::Ordering::SeqCst,
             );
-            expired
         }
 
         pub(super) fn open(&self) {
@@ -2335,7 +2626,11 @@ mod tests {
             self.changed.notify_all();
         }
 
-        /// Block until `count` idle checks have reached the gate.
+        pub(super) fn record_to(&self, recorder: Arc<metrics_util::debugging::DebuggingRecorder>) {
+            *self.recorder.lock().expect("recorder lock") = Some(recorder);
+        }
+
+        /// Block until `count` background searches have reached the gate.
         pub(super) fn wait_for_arrivals(&self, count: usize) {
             let state = self.state.lock().expect("gate lock");
             let _state = self
@@ -2351,17 +2646,25 @@ mod tests {
     }
 
     impl ScheduleStore {
-        pub(super) fn with_idle_check_probe(probe: Arc<IdleCheckProbe>) -> Self {
+        pub(super) fn with_search_gate(gate: Arc<SearchGate>) -> Self {
             Self {
-                idle_check_probe: probe,
+                search_gate: gate,
                 ..Self::default()
             }
         }
 
-        /// The next-time searches the store's idle checks have made on the
-        /// blocking pool.
-        pub(super) fn idle_check_searches(&self) -> u64 {
-            self.idle_check_probe
+        pub(super) fn with_search_gate_and_bound(gate: Arc<SearchGate>, bound: usize) -> Self {
+            Self {
+                search_gate: gate,
+                search_permits: Arc::new(tokio::sync::Semaphore::new(bound)),
+                ..Self::default()
+            }
+        }
+
+        /// The next-time searches the store's tick has made on the blocking
+        /// pool.
+        pub(super) fn background_next_time_searches(&self) -> u64 {
+            self.search_gate
                 .searches
                 .load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -3336,7 +3639,7 @@ mod tests {
         .await;
         assert!(after.describe(namespace_id, &schedule_id).is_ok());
         evaluate_all_schedules(&after, &runtime, day(8) - Duration::seconds(1), day(8)).await;
-        after.idle_checks_settled().await;
+        after.background_searches_settled().await;
         assert_eq!(
             after.describe(namespace_id, &schedule_id),
             Err(ScheduleError::NotFound)
@@ -3371,6 +3674,134 @@ mod tests {
                 check_schedule_time_zone(name),
                 Err(error.to_owned()),
                 "{name}"
+            );
+        }
+    }
+
+    // Zone data as Go 1.26.8's `time.LoadLocationFromTZData` reads it, which
+    // v1.32.0 compiles a spec with its own zone data with
+    // (`service/worker/scheduler/spec.go:272-275 @ v1.32.0`); each case's
+    // outcome is the one that reader gives the same bytes.
+    #[test]
+    fn zone_data_is_checked_as_v1_32_0_reads_it() {
+        fn header(version: u8) -> Vec<u8> {
+            let mut data = b"TZif".to_vec();
+            data.push(version);
+            data.extend([0; 15]);
+            data
+        }
+        fn counts(counts: [u32; 6]) -> Vec<u8> {
+            counts
+                .iter()
+                .flat_map(|count| count.to_be_bytes())
+                .collect()
+        }
+        let utc = [
+            header(0),
+            counts([0, 0, 0, 0, 1, 4]),
+            vec![0; 6],
+            b"UTC\0".to_vec(),
+        ]
+        .concat();
+        let v1_section = [counts([0, 0, 0, 0, 1, 4]), vec![0; 6], b"UTC\0".to_vec()].concat();
+        let v3 = |leap_bytes: usize| {
+            [
+                header(b'3'),
+                counts([1, 1, 1, 0, 1, 4]),
+                vec![0; 6],
+                b"UTC\0".to_vec(),
+                vec![0; 10],
+                header(b'3'),
+                counts([1, 1, 1, 0, 1, 4]),
+                vec![0; 6],
+                b"UTC\0".to_vec(),
+                vec![0; leap_bytes],
+                vec![0; 2],
+            ]
+            .concat()
+        };
+        let readable = [
+            ("version 1", utc.clone()),
+            (
+                "a transition to a type there is",
+                [
+                    header(0),
+                    counts([0, 0, 0, 1, 1, 4]),
+                    vec![0; 5],
+                    vec![0; 6],
+                    b"UTC\0".to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                "version 2 with a footer",
+                [
+                    header(b'2'),
+                    v1_section.clone(),
+                    header(b'2'),
+                    counts([0, 0, 0, 1, 1, 4]),
+                    vec![0; 9],
+                    vec![0; 6],
+                    b"UTC\0\nUTC0\n".to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                "trailing bytes",
+                [utc.clone(), b"anything".to_vec()].concat(),
+            ),
+            ("version 3 with leap seconds and indicators", v3(12)),
+        ];
+        for (case, data) in readable {
+            assert_eq!(check_schedule_time_zone_data(&data), Ok(()), "{case}");
+        }
+        let malformed = [
+            ("empty", Vec::new()),
+            ("text", b"zone data".to_vec()),
+            (
+                "another magic",
+                [b"TZiF".to_vec(), utc[4..].to_vec()].concat(),
+            ),
+            ("version 4", [header(b'4'), utc[20..].to_vec()].concat()),
+            (
+                "cut in the counts",
+                [header(0), counts([0, 0, 0, 0, 1, 4])[..12].to_vec()].concat(),
+            ),
+            ("no time types", [header(0), counts([0; 6])].concat()),
+            (
+                "an abbreviation past the end",
+                [
+                    header(0),
+                    counts([0, 0, 0, 0, 1, 4]),
+                    vec![0, 0, 0, 0, 0, 4],
+                    b"UTC\0".to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                "a transition to a type there is not",
+                [
+                    header(0),
+                    counts([0, 0, 0, 1, 1, 4]),
+                    vec![0; 4],
+                    vec![1],
+                    vec![0; 6],
+                    b"UTC\0".to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                "version 2 without its 64-bit section",
+                [header(b'2'), v1_section].concat(),
+            ),
+            ("one byte short", utc[..utc.len() - 1].to_vec()),
+            ("version 3 leap seconds one byte short", v3(11)),
+        ];
+        for (case, data) in malformed {
+            assert_eq!(
+                check_schedule_time_zone_data(&data),
+                Err("malformed time zone information".to_owned()),
+                "{case}"
             );
         }
     }

@@ -1792,9 +1792,10 @@ async fn terminate_and_cancel_act_on_the_run_they_name() {
 
 /// Describe and query load a named run by both IDs, so a run ID that names
 /// no run gets the execution manager's answer; an empty run ID looks up the
-/// current run (service/history/api/describeworkflow/api.go:77-87;
+/// current run, whose miss names the workflow ID alone
+/// (service/history/api/describeworkflow/api.go:77-87;
 /// service/history/api/queryworkflow/api.go:50-75;
-/// common/persistence/execution_manager.go:474-481 @ v1.32.0).
+/// common/persistence/execution_manager.go:474-481,895-901 @ v1.32.0).
 #[tokio::test]
 async fn describe_and_query_answer_an_unknown_run() {
     let store = Arc::new(InMemoryStore::default());

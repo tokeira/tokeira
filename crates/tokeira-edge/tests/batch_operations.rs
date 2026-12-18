@@ -1142,7 +1142,7 @@ async fn run_batch_operation_dispatches_delete_and_reset() {
                     ),
                     checks_membership: false,
                 }]),
-                reapply_exclusions: Ok((true, false)),
+                reapply_exclusions: Ok((true, false, false)),
             },
             state: BatchOperationState::Running,
             start_time: time::OffsetDateTime::now_utc(),
@@ -1255,7 +1255,7 @@ async fn batch_reset_fails_each_workflow_on_a_refused_post_reset_operation() {
         target: BatchResetTarget::FirstWorkflowTask,
         reason: "reset reason".to_string(),
         post_reset_overrides: Err("must provide version if override is pinned.".to_string()),
-        reapply_exclusions: Ok((false, false)),
+        reapply_exclusions: Ok((false, false, false)),
     })
     .await;
 }

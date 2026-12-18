@@ -1724,25 +1724,40 @@ mod tests {
         };
         assert_eq!(
             reapply(options(enums::ResetReapplyType::Unspecified, vec![])),
-            (false, false)
+            (false, false, false)
         );
         assert_eq!(
             reapply(options(enums::ResetReapplyType::None, vec![])),
-            (true, true)
+            (true, true, false)
         );
         assert_eq!(
             reapply(options(
                 enums::ResetReapplyType::AllEligible,
                 vec![enums::ResetReapplyExcludeType::Signal as i32],
             )),
-            (true, false)
+            (true, false, false)
         );
         assert_eq!(
             reapply(options(
                 enums::ResetReapplyType::Unspecified,
                 vec![enums::ResetReapplyExcludeType::Update as i32],
             )),
-            (false, true)
+            (false, true, false)
+        );
+        // NONE excludes signals and updates only; nothing is reapplied once
+        // every type is excluded, the deprecated CANCEL_REQUEST included.
+        #[allow(deprecated)]
+        let all = vec![
+            enums::ResetReapplyExcludeType::Nexus as i32,
+            enums::ResetReapplyExcludeType::CancelRequest as i32,
+        ];
+        assert_eq!(
+            reapply(options(enums::ResetReapplyType::None, all.clone())),
+            (true, true, true)
+        );
+        assert_eq!(
+            reapply(options(enums::ResetReapplyType::Signal, all)),
+            (false, true, false)
         );
         // Without `options`, the deprecated reapply type applies; the
         // top-level one is ignored once `options` is set.
@@ -1752,11 +1767,11 @@ mod tests {
                 reset_reapply_type: enums::ResetReapplyType::Signal as i32,
                 ..Default::default()
             }),
-            (false, true)
+            (false, true, false)
         );
         let mut ignored = options(enums::ResetReapplyType::AllEligible, vec![]);
         ignored.reset_reapply_type = 42;
-        assert_eq!(reapply(ignored), (false, false));
+        assert_eq!(reapply(ignored), (false, false, false));
     }
 
     #[test]

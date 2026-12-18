@@ -216,6 +216,7 @@ fn reset_with_pending_activity(data: Vec<u8>, retry: bool) -> Result<(), TestCas
                     new_run_id: RunId::new(),
                     reapply_exclude_signal: false,
                     reapply_exclude_update: false,
+                    reapply_exclude_all: false,
                     post_reset_versioning_overrides: Vec::new(),
                     expected_current_run_key: None,
                     reason: "reset".into(),

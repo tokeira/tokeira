@@ -670,6 +670,7 @@ pub(crate) fn reset_request_with_identities(
         new_run_id: RunId(identities.next_uuid()),
         reapply_exclude_signal: req.reapply_exclude_signal,
         reapply_exclude_update: req.reapply_exclude_update,
+        reapply_exclude_all: req.reapply_exclude_all,
         post_reset_versioning_overrides: req
             .post_reset_versioning_overrides
             .into_iter()

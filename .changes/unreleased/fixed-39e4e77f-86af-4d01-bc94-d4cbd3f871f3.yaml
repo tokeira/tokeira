@@ -1,5 +1,5 @@
 kind: fixed
-body: Describe and query of a run ID that names no run answer NotFound with the workflow and run IDs, as other calls do.
+body: Describe and query of a run ID that names no run answer NotFound with the workflow and run IDs, as other calls do. DescribeMutableState checks its execution.
 time: 2026-12-17T21:57:03+00:00
 custom:
     Slice: 39e4e77f-86af-4d01-bc94-d4cbd3f871f3

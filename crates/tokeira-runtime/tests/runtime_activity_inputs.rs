@@ -731,6 +731,7 @@ async fn deliver(
                         new_run_id: RunId::new(),
                         reapply_exclude_signal: false,
                         reapply_exclude_update: false,
+                        reapply_exclude_all: false,
                         post_reset_versioning_overrides: Vec::new(),
                         expected_current_run_key: None,
                         reason: "deliver from the copied history".to_string(),

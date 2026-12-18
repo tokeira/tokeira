@@ -120,8 +120,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .collect();
         let successor_key =
             RunKey::derive(base.namespace_id, &base.workflow_id, request.new_run_id);
-        let mut state = BasicKernel
-            .replay_history_prefix(
+        let (mut state, refused_child_starts) = BasicKernel
+            .replay_reset_prefix(
                 ReplayContext {
                     run_key: successor_key,
                     namespace_id: base.namespace_id,
@@ -153,6 +153,12 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let mut run = base.clone();
         let mut after = fork;
         loop {
+            // A request that excludes every reapply type reapplies nothing, so
+            // it reads no later run either
+            // (service/history/ndc/workflow_resetter.go:731-734 @ v1.32.0).
+            if request.reapply_exclude_all {
+                break;
+            }
             ensure!(
                 seen.insert(run.run_key) && seen.len() <= 100,
                 "reset lineage is cyclic or exceeds 100 runs"
@@ -176,6 +182,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     after,
                     request.reapply_exclude_signal,
                     request.reapply_exclude_update,
+                    request.reapply_exclude_all,
                 );
                 reapply.extend(
                     kinds
@@ -227,6 +234,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     base_run_id: base.run_id,
                     request: request.clone(),
                     reapply,
+                    refused_child_starts,
                     workflow_task_failure: reset_failure(&request.reason, None),
                     activity_failures,
                     history_size_bytes: i64::try_from(
@@ -504,7 +512,7 @@ mod tests {
             state.reset_run_id = match redirect { 1 => Some(state.run_id), 2 => Some(RunId::new()), _ => None };
             let reset = ResetRequest {
                 fork_event_id: 3, new_run_id: RunId::new(), reapply_exclude_signal: false,
-                reapply_exclude_update: false, post_reset_versioning_overrides: Vec::new(),
+                reapply_exclude_update: false, reapply_exclude_all: false, post_reset_versioning_overrides: Vec::new(),
                 expected_current_run_key: Some(state.run_key), reason: "reset".into(),
                 request: RequestContext::unattributed(start.now), now: start.now,
             };

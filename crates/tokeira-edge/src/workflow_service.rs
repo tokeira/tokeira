@@ -189,6 +189,8 @@ pub(crate) struct BatchResetItem<'a> {
     pub(crate) reapply_exclude_signal: bool,
     /// Whether the reset leaves updates out of its reapply.
     pub(crate) reapply_exclude_update: bool,
+    /// Whether the reset excludes every reapply type, so reapplies nothing.
+    pub(crate) reapply_exclude_all: bool,
     /// The batch's post-reset overrides, in request order.
     pub(crate) post_reset_overrides: &'a [tokeira_runtime::BatchPostResetOverride],
 }
@@ -4413,6 +4415,7 @@ impl WorkflowService {
             request_id,
             reapply_exclude_signal,
             reapply_exclude_update,
+            reapply_exclude_all,
             post_reset_overrides,
         } = item;
         ensure_local(
@@ -4456,6 +4459,7 @@ impl WorkflowService {
                     new_run_id,
                     reapply_exclude_signal,
                     reapply_exclude_update,
+                    reapply_exclude_all,
                     post_reset_versioning_overrides,
                     // The runtime reads the current pointer when it admits the reset.
                     expected_current_run_key: None,

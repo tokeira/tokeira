@@ -26,10 +26,10 @@ proptest! {
         let fork = tokeira_kernel::ResetFork {
             base_run_id: RunId::new(), request: ResetRequest {
                 fork_event_id: state.last_event_id + 1, new_run_id: state.run_id,
-                reapply_exclude_signal: false, reapply_exclude_update: false,
+                reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_all: false,
                 post_reset_versioning_overrides: vec![VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade), VersioningOverrideChange::Clear],
                 expected_current_run_key: None, reason: "reason".into(), request: context.clone(), now: reset_at,
-            }, reapply, workflow_task_failure: Payload::new("fork"),
+            }, reapply, refused_child_starts: Default::default(), workflow_task_failure: Payload::new("fork"),
             activity_failures: [("running".into(), Payload::new("activity"))].into_iter().collect(),
             history_size_bytes: 2048, advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
         };

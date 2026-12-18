@@ -77,7 +77,7 @@ pub enum BatchOperationParams {
         /// refusal. The batcher forwards the selected reapply type to each
         /// reset, so an unknown value fails the item after target resolution
         /// (service/worker/batcher/activities.go:718-750 @ v1.32.0).
-        reapply_exclusions: Result<(bool, bool), String>,
+        reapply_exclusions: Result<(bool, bool, bool), String>,
     },
     /// Workflow-execution options mutation carried by a batch.
     UpdateWorkflowExecutionOptions {

@@ -1,0 +1,5 @@
+kind: fixed
+body: A reset under reapply type NONE still reapplies child events, as Temporal does, and a refused child start copied by a reset always gets an outcome.
+time: 2026-12-17T23:40:00+00:00
+custom:
+    Slice: 1a519516-e3dc-4bec-a125-c8389f80f8f0

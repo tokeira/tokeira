@@ -932,6 +932,11 @@ pub struct ResetRequest {
     /// Exclude updates from the post-fork event reapply.
     #[serde(default)]
     pub reapply_exclude_update: bool,
+    /// The request excluded every reapply type v1.32.0 defines, so nothing is
+    /// reapplied, child events included (`shouldExcludeAllReapplyEvents`,
+    /// service/history/ndc/workflow_resetter.go:731-734,1380-1391 @ v1.32.0).
+    #[serde(default)]
+    pub reapply_exclude_all: bool,
     /// Ordered versioning changes applied to the successor before its fresh WFT.
     #[serde(default)]
     pub post_reset_versioning_overrides: Vec<VersioningOverrideChange>,

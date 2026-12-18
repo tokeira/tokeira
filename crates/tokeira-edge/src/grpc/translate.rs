@@ -6787,7 +6787,7 @@ pub fn reset_request_to_edge(
     // The frontend checks the reapply type after the execution and before
     // inspecting any post-reset operation, even when there are none
     // (service/frontend/workflow_handler.go:2405-2414 @ v1.32.0, :2395-2402 @ v1.31.0).
-    let (reapply_exclude_signal, reapply_exclude_update) =
+    let (reapply_exclude_signal, reapply_exclude_update, reapply_exclude_all) =
         reset_reapply_exclusions(req.reset_reapply_type, &req.reset_reapply_exclude_types)
             .map_err(ProtoConversionError::Internal)?;
 
@@ -6806,6 +6806,7 @@ pub fn reset_request_to_edge(
         request_id: non_empty(req.request_id),
         reapply_exclude_signal,
         reapply_exclude_update,
+        reapply_exclude_all,
         post_reset_versioning_overrides,
     })
 }
@@ -6818,24 +6819,29 @@ pub fn reset_request_to_edge(
 pub(crate) fn reset_reapply_exclusions(
     reapply_type: i32,
     exclude_types: &[i32],
-) -> Result<(bool, bool), String> {
+) -> Result<(bool, bool, bool), String> {
     let reapply = enums::ResetReapplyType::try_from(reapply_type)
         .map_err(|_| format!("unknown reset reapply type: {reapply_type}"))?;
-    let (mut exclude_signal, mut exclude_update) = match reapply {
+    let (exclude_signal, exclude_update) = match reapply {
         enums::ResetReapplyType::Signal => (false, true),
         enums::ResetReapplyType::None => (true, true),
         enums::ResetReapplyType::Unspecified | enums::ResetReapplyType::AllEligible => {
             (false, false)
         }
     };
-    for exclude in exclude_types {
-        match exclude {
-            1 => exclude_signal = true,
-            2 => exclude_update = true,
-            _ => {}
-        }
-    }
-    Ok((exclude_signal, exclude_update))
+    let excluded = |kind: enums::ResetReapplyExcludeType| exclude_types.contains(&(kind as i32));
+    let exclude_signal = exclude_signal || excluded(enums::ResetReapplyExcludeType::Signal);
+    let exclude_update = exclude_update || excluded(enums::ResetReapplyExcludeType::Update);
+    // NONE excludes only signals and updates. Nothing is reapplied only when
+    // every type v1.32.0 defines is excluded, the deprecated CANCEL_REQUEST
+    // included (service/history/api/resetworkflow/api.go:236-259;
+    // service/history/ndc/workflow_resetter.go:1380-1391 @ v1.32.0).
+    #[allow(deprecated)]
+    let exclude_all = exclude_signal
+        && exclude_update
+        && excluded(enums::ResetReapplyExcludeType::Nexus)
+        && excluded(enums::ResetReapplyExcludeType::CancelRequest);
+    Ok((exclude_signal, exclude_update, exclude_all))
 }
 
 /// The first present config is enough to refuse a direct or batch reset.

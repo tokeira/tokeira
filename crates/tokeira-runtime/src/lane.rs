@@ -3571,12 +3571,18 @@ fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
 
 /// Select eligible reapply events from a captured lineage segment. The caller
 /// retains attribution alongside these kinds; this selection performs no I/O.
+/// A request that excludes every reapply type selects nothing
+/// (service/history/ndc/workflow_resetter.go:731-734 @ v1.32.0).
 pub(crate) fn collect_reset_reapply(
     base_history: &[HistoryEvent],
     fork_event_id: i64,
     exclude_signal: bool,
     exclude_update: bool,
+    exclude_all: bool,
 ) -> Vec<HistoryEventKind> {
+    if exclude_all {
+        return Vec::new();
+    }
     base_history
         .iter()
         .filter(|event| event.event_id > fork_event_id)
@@ -3624,16 +3630,15 @@ pub(crate) fn collect_reset_reapply(
                 ),
                 origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
             }),
-            // Child lifecycle events on the tail re-deliver onto the successor
-            // when it still holds the matching pending child (whose Initiated
-            // event lies inside the copied prefix) — v1.31.0 `reapplyChildEvents`
-            // (workflow_resetter.go:1039 @ v1.31.0). `StartChildWorkflowExecution-
-            // Initiated` is NOT reapplied (no switch case; the phase-2
-            // terminate-and-start producer is commented out upstream). Child
-            // events are not gated by the signal/update exclude bits except the
-            // all-eligible-excluded short-circuit (`shouldExcludeAllReapplyEvents`,
-            // workflow_resetter.go:662-665). The pending-child guard itself
-            // lives in the kernel's reapply loop, which holds successor state.
+            // Child lifecycle events re-deliver onto the successor when it
+            // still holds the child they name. `StartChildWorkflowExecution-
+            // Initiated` is not reapplied. No exclude type gates child events:
+            // NONE excludes only signals and updates, and only a request that
+            // excludes every type reapplies nothing, which the caller checks
+            // (service/history/ndc/workflow_resetter.go:731-734,1088-1103,1380-1391;
+            // service/history/api/resetworkflow/api.go:236-259 @ v1.32.0). The
+            // pending-child guard lives in the kernel's reapply loop, which
+            // holds successor state.
             HistoryEventKind::ChildWorkflowExecutionStarted { .. }
             | HistoryEventKind::StartChildWorkflowExecutionFailed { .. }
             | HistoryEventKind::ChildWorkflowExecutionCompleted { .. }
@@ -3642,11 +3647,7 @@ pub(crate) fn collect_reset_reapply(
             | HistoryEventKind::ChildWorkflowExecutionTerminated { .. }
             | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { .. }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
-            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. }
-                if !(exclude_signal && exclude_update) =>
-            {
-                Some(event.kind.clone())
-            }
+            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. } => Some(event.kind.clone()),
             _ => None,
         })
         .collect()

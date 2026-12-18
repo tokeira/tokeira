@@ -488,6 +488,29 @@ impl BasicKernel {
         ctx: ReplayContext,
         events: &[HistoryEvent],
     ) -> Result<WorkflowState, Reject> {
+        self.replay_prefix(ctx, events).map(|(state, _)| state)
+    }
+
+    /// [`Self::replay_history_prefix`] for a reset, which also returns the
+    /// child starts the prefix refused and has not yet answered, by initiated
+    /// event. Such a start's failure was buffered beside a task the
+    /// completion started inline, so a reset to that task copies the start
+    /// without its failure. In v1.32.0 the start is a pending child of the
+    /// prefix and keeps an outcome; [`ResetFork::refused_child_starts`] gives
+    /// it one here. The map is transient and never stored.
+    pub fn replay_reset_prefix(
+        &self,
+        ctx: ReplayContext,
+        events: &[HistoryEvent],
+    ) -> Result<(WorkflowState, BTreeMap<i64, ChildWorkflowState>), Reject> {
+        self.replay_prefix(ctx, events)
+    }
+
+    fn replay_prefix(
+        &self,
+        ctx: ReplayContext,
+        events: &[HistoryEvent],
+    ) -> Result<(WorkflowState, BTreeMap<i64, ChildWorkflowState>), Reject> {
         let first = events.first().ok_or(Reject::InvalidReplayHistory)?;
         let (HistoryEventKind::WorkflowExecutionStarted {
             workflow_type,
@@ -676,7 +699,7 @@ impl BasicKernel {
         // completed a history-admitted update.
         keep_history_admitted_within_admitted(&mut state);
 
-        Ok(state)
+        Ok((state, waiting_children))
     }
 
     /// Bootstrap a brand-new workflow run from a `StartWorkflowExecution` request.
@@ -3937,8 +3960,6 @@ impl BasicKernel {
         server_failure: bool,
     ) -> Result<Transition, Reject> {
         let state = expect_open(loaded)?;
-        // On a reset, the state is the copied prefix, which ends here.
-        let prefix_last_event_id = state.last_event_id;
         let pending = state
             .pending_workflow_task
             .clone()
@@ -4166,18 +4187,26 @@ impl BasicKernel {
             reset.fail_inflight_activities(&mut builder)?;
         }
         if is_reset {
+            // The prefix's refused starts still without an outcome. Each is
+            // answered at most once, so a failure from a later run of the
+            // chain that happens to share its numbers cannot answer it twice.
+            let mut unanswered = reset
+                .map(|fork| fork.refused_child_starts.clone())
+                .unwrap_or_default();
             for (index, kind) in req.reset_reapply.into_iter().enumerate() {
                 // A child event reapplies only while the successor still holds
                 // the pending child it names, by initiated event as v1.32.0
-                // finds it: one initiated on the discarded tail, or already
-                // resolved in the prefix, is dropped, and an already-started
-                // child skips a duplicate Started. A refused start's failure
-                // is the exception. Its initiated event lies in the prefix,
-                // but the start never became a pending child, which v1.32.0's
-                // prefix holds it as, so the failure is recorded without
-                // touching the children; otherwise the start would be left
-                // with no outcome (`reapplyChildEvents`,
+                // finds it: one initiated on the discarded tail or in a later
+                // run of the chain, or already resolved in the prefix, is
+                // dropped, and an already-started child skips a duplicate
+                // Started. A refused start's failure is the exception. v1.32.0's
+                // prefix holds the start as a pending child, but Tokeira's
+                // never does, so the failure is recorded when it names one of
+                // the prefix's unanswered refused starts, without touching the
+                // children (`reapplyChildEvents`,
                 // service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
+                // Matching the workflow ID as well as the initiated event keeps
+                // a later run's event, numbered in that run, from answering it.
                 let skip_child_event = match &kind {
                     HistoryEventKind::ChildWorkflowExecutionStarted {
                         child_workflow_id,
@@ -4190,9 +4219,19 @@ impl BasicKernel {
                         initiated_event_id,
                         ..
                     } => {
-                        pending_child(&builder.state, child_workflow_id, *initiated_event_id)
-                            .is_none()
-                            && *initiated_event_id > prefix_last_event_id
+                        if pending_child(&builder.state, child_workflow_id, *initiated_event_id)
+                            .is_some()
+                        {
+                            false
+                        } else if unanswered
+                            .get(initiated_event_id)
+                            .is_some_and(|start| start.child_workflow_id == *child_workflow_id)
+                        {
+                            unanswered.remove(initiated_event_id);
+                            false
+                        } else {
+                            true
+                        }
                     }
                     kind => child_outcome(kind).is_some_and(|(child_workflow_id, initiated)| {
                         pending_child(&builder.state, child_workflow_id, initiated).is_none()
@@ -5336,11 +5375,15 @@ impl BasicKernel {
             } => {
                 let initiated_event_id = *initiated_event_id;
                 // An outcome retires only the child it names. When that is
-                // the holder, the earliest start waiting on its ID is the one
-                // the run accepted, so it becomes pending; a refused start's
-                // failure always precedes the holder's outcome and has
-                // already dropped it. Any other outcome is a refused start's
-                // failure.
+                // the holder, the earliest start still waiting on its ID is
+                // the one the run accepted, so it becomes pending. A start
+                // refused in the accepted start's batch follows it, since the
+                // batch refuses only once that start holds the ID. A start
+                // refused in an earlier batch has already left: its failure
+                // was buffered no later than the holder's outcome, and a
+                // flush writes it first, as it is not a resolution
+                // (`is_buffered_resolution_class`). Any other outcome is a
+                // refused start's failure.
                 if pending_child(state, child_workflow_id, initiated_event_id).is_some() {
                     state.children.remove(child_workflow_id);
                     let next = waiting_children
@@ -6025,8 +6068,9 @@ fn child_outcome(kind: &HistoryEventKind) -> Option<(&WorkflowId, i64)> {
 
 /// The pending child an event names: the one holding its workflow ID that
 /// was initiated at its initiated event. v1.32.0 finds a pending child by its
-/// initiated event alone (`GetChildExecutionInfo`); Tokeira keys pending
-/// children by workflow ID, so both must match.
+/// initiated event alone (`GetChildExecutionInfo`,
+/// service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0); Tokeira
+/// keys pending children by workflow ID, so both must match.
 fn pending_child<'a>(
     state: &'a WorkflowState,
     child_workflow_id: &WorkflowId,

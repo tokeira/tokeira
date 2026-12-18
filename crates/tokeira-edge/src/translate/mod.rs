@@ -1336,6 +1336,8 @@ pub struct ResetWorkflowExecutionRequest {
     /// + `reset_reapply_exclude_types` (resetworkflow/api.go:199-219).
     pub reapply_exclude_signal: bool,
     pub reapply_exclude_update: bool,
+    /// Every reapply type is excluded, so nothing is reapplied.
+    pub reapply_exclude_all: bool,
     /// Ordered options updates applied to the forked run before its first new WFT.
     pub post_reset_versioning_overrides: Vec<VersioningOverrideChange>,
 }

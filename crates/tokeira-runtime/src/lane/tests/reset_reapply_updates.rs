@@ -117,6 +117,40 @@ proptest! {
                 .filter_map(|(kind, _)| kind)
                 .collect()
         };
-        prop_assert_eq!(collect_reset_reapply(&base, fork, false, exclude_update), expected);
+        prop_assert_eq!(collect_reset_reapply(&base, fork, false, exclude_update, false), expected);
     }
+}
+
+// NONE excludes only signals and updates, so a child's events are still
+// reapplied; a request that excludes every type reapplies nothing
+// (service/history/api/resetworkflow/api.go:236-259;
+// service/history/ndc/workflow_resetter.go:731-734,1088-1103,1380-1391 @ v1.32.0).
+#[test]
+fn only_excluding_every_type_drops_child_events() {
+    let failed = HistoryEventKind::StartChildWorkflowExecutionFailed {
+        child_workflow_id: tokeira_types::WorkflowId("child".into()),
+        initiated_event_id: 1,
+        namespace_id: tokeira_types::NamespaceId::new(),
+        namespace: None,
+        workflow_type: tokeira_types::WorkflowType("child-workflow".into()),
+        cause: "WORKFLOW_ALREADY_EXISTS".into(),
+    };
+    let signaled = HistoryEventKind::WorkflowExecutionSignaled {
+        signal_name: "signal".into(),
+        input: Payloads::default(),
+        header: None,
+        links: Vec::new(),
+        request_id: "signal-request".into(),
+        identity: None,
+    };
+    let base = history(vec![signaled.clone(), failed.clone()]);
+    assert_eq!(
+        collect_reset_reapply(&base, 0, false, false, false),
+        vec![signaled, failed.clone()]
+    );
+    assert_eq!(
+        collect_reset_reapply(&base, 0, true, true, false),
+        vec![failed]
+    );
+    assert!(collect_reset_reapply(&base, 0, true, true, true).is_empty());
 }

@@ -883,6 +883,7 @@ fn make_reset_request() -> ResetRequest {
         new_run_id: RunId::new(),
         reapply_exclude_signal: false,
         reapply_exclude_update: false,
+        reapply_exclude_all: false,
         post_reset_versioning_overrides: Vec::new(),
         expected_current_run_key: None,
         reason: "operator reset".into(),
@@ -8284,27 +8285,63 @@ fn a_start_for_a_pending_childs_workflow_id_fails_after_the_completion() {
     assert_eq!(replayed.children, state.children);
 }
 
-fn reset_reapplying(state: &WorkflowState, reset_reapply: Vec<HistoryEventKind>) -> Transition {
-    let pending = state.pending_workflow_task.clone().unwrap();
-    kernel()
-        .apply(
-            LoadedRun::Existing(state.clone()),
-            Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
-                worker_version: None,
+/// A reset of `state`, whose prefix left `refused` without an outcome,
+/// reapplying `reapply`.
+fn reset_reapplying(
+    state: &WorkflowState,
+    refused: &BTreeMap<i64, ChildWorkflowState>,
+    reapply: Vec<HistoryEventKind>,
+) -> Transition {
+    BasicKernel
+        .prepare_reset_fork(
+            state.clone(),
+            tokeira_kernel::ResetFork {
+                base_run_id: RunId::new(),
+                request: make_reset_request(),
+                reapply: reapply.into_iter().map(|kind| (kind, None)).collect(),
+                refused_child_starts: refused.clone(),
+                workflow_task_failure: payload("fork"),
+                activity_failures: BTreeMap::new(),
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
-                logical_seq: pending.logical_seq,
-                started_event_id: pending.started_event_id.unwrap(),
-                failure_cause: WorkflowTaskFailedCause::ResetWorkflow,
-                failure_details: None,
-                worker_identity: WorkerIdentity("worker".into()),
-                request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
-                now: now(),
-                reset_reapply,
-                terminate_reason: None,
-            }),
+            },
         )
         .unwrap()
+}
+
+/// A start of `child-a` the prefix refused at `initiated_event_id`.
+fn refused_start(
+    state: &WorkflowState,
+    initiated_event_id: i64,
+) -> BTreeMap<i64, ChildWorkflowState> {
+    BTreeMap::from([(
+        initiated_event_id,
+        ChildWorkflowState {
+            child_workflow_id: WorkflowId("child-a".into()),
+            namespace_id: state.namespace_id,
+            namespace: None,
+            workflow_type: WorkflowType("child-workflow".into()),
+            header: None,
+            child_run_id: None,
+            initiated_event_id,
+            started_event_id: None,
+            parent_close_policy: ParentClosePolicy::Terminate,
+        },
+    )])
+}
+
+fn failures_for(transition: &Transition, initiated: i64) -> usize {
+    transition
+        .history_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::StartChildWorkflowExecutionFailed { initiated_event_id, .. }
+                    if initiated_event_id == initiated
+            )
+        })
+        .count()
 }
 
 fn failed_start(state: &WorkflowState, initiated_event_id: i64) -> HistoryEventKind {
@@ -8365,26 +8402,85 @@ fn reset_reapplies_a_childs_events_only_to_the_child_they_name() {
         started_event_id: 0,
     };
 
-    // A refused start initiated in the prefix keeps its outcome.
-    let refused = reset_reapplying(&state, vec![failed_start(&state, 7)]);
-    assert!(reapplied(&refused, 7));
-    assert_eq!(refused.next_state.children[&child_a].initiated_event_id, 5);
-    // A start initiated on the discarded tail has no event to answer.
-    let tail = reset_reapplying(&state, vec![failed_start(&state, 12)]);
-    assert!(!reapplied(&tail, 12));
-    assert_eq!(tail.next_state.children[&child_a].initiated_event_id, 5);
+    let none = BTreeMap::new();
+
+    // A refused start of the prefix keeps its outcome, once.
+    let refused = refused_start(&state, 7);
+    let answered = reset_reapplying(
+        &state,
+        &refused,
+        vec![failed_start(&state, 7), failed_start(&state, 7)],
+    );
+    assert_eq!(failures_for(&answered, 7), 1);
+    assert_eq!(answered.next_state.children[&child_a].initiated_event_id, 5);
+    // A failure of the discarded tail, or of a later run of the chain whose
+    // numbers fall inside the prefix, answers no start of the prefix.
+    for initiated in [12, 3] {
+        let skipped = reset_reapplying(&state, &none, vec![failed_start(&state, initiated)]);
+        assert_eq!(failures_for(&skipped, initiated), 0);
+        assert_eq!(skipped.next_state.children[&child_a].initiated_event_id, 5);
+    }
     // Another child's Started and outcome leave the pending child alone.
-    let other = reset_reapplying(&state, vec![started(7), completed(7)]);
+    let other = reset_reapplying(&state, &none, vec![started(7), completed(7)]);
     assert!(!reapplied(&other, 7));
     assert_eq!(other.next_state.children[&child_a].started_event_id, None);
     // The pending child's own events apply to it.
-    let own = reset_reapplying(&state, vec![started(5)]);
+    let own = reset_reapplying(&state, &none, vec![started(5)]);
     assert!(own.next_state.children[&child_a].started_event_id.is_some());
-    let own = reset_reapplying(&state, vec![failed_start(&state, 5)]);
+    let own = reset_reapplying(&state, &none, vec![failed_start(&state, 5)]);
     assert!(reapplied(&own, 5));
     assert!(own.next_state.children.is_empty());
-    let own = reset_reapplying(&state, vec![completed(5)]);
+    let own = reset_reapplying(&state, &none, vec![completed(5)]);
     assert!(own.next_state.children.is_empty());
+}
+
+// A refused start the reapply leaves unanswered, because every reapply type
+// was excluded or its failure names another child, still gets an outcome:
+// v1.32.0 regenerates its start task, which meets the child holding the ID
+// (service/history/workflow/task_refresher.go:501-538;
+// service/history/ndc/state_rebuilder.go:141 @ v1.32.0).
+#[test]
+fn reset_fails_a_refused_start_the_reapply_leaves_unanswered() {
+    let state = with_child(
+        make_open_state_with_started_wft(),
+        "child-a",
+        5,
+        ParentClosePolicy::Terminate,
+        false,
+    );
+    let refused = refused_start(&state, 7);
+    let mut elsewhere = failed_start(&state, 7);
+    if let HistoryEventKind::StartChildWorkflowExecutionFailed {
+        child_workflow_id, ..
+    } = &mut elsewhere
+    {
+        *child_workflow_id = WorkflowId("child-b".into());
+    }
+    for reapply in [Vec::new(), vec![elsewhere]] {
+        let reset = reset_reapplying(&state, &refused, reapply);
+        assert_eq!(failures_for(&reset, 7), 1);
+        let kinds: Vec<_> = reset
+            .history_events
+            .iter()
+            .map(|event| &event.kind)
+            .collect();
+        assert!(matches!(
+            kinds[kinds.len() - 2],
+            HistoryEventKind::WorkflowTaskScheduled { .. }
+        ));
+        assert!(matches!(
+            kinds[kinds.len() - 1],
+            HistoryEventKind::StartChildWorkflowExecutionFailed {
+                child_workflow_id,
+                cause,
+                ..
+            } if child_workflow_id.0 == "child-a" && cause == "WORKFLOW_ALREADY_EXISTS"
+        ));
+        assert_eq!(
+            reset.next_state.children[&WorkflowId("child-a".into())].initiated_event_id,
+            5
+        );
+    }
 }
 
 fn absorb(history: &mut Vec<HistoryEvent>, transition: Transition) -> WorkflowState {
@@ -8525,6 +8621,7 @@ fn a_refused_start_beside_an_inline_task_fails_when_the_task_closes() {
     let (start, mut history, state) = run_with_pending_child();
     let first = state.children[&WorkflowId("child-a".into())].initiated_event_id;
     let state = absorb(&mut history, start_pending_wft(state));
+    let before = history.clone();
     let transition = complete_started_wft_inline(&state, vec![start_child("child-a")]);
     let refused = initiated_ids(&transition)[0];
     assert!(!transition.history_events.iter().any(is_failed_start));
@@ -8567,12 +8664,32 @@ fn a_refused_start_beside_an_inline_task_fails_when_the_task_closes() {
     assert_eq!(replayed.children, state.children);
 
     // A reset to the inline task copies the refused start into the prefix
-    // and leaves its failure in the tail.
-    let prefix_state = kernel()
-        .replay_history_prefix(replay_context_from_start(&start), &prefix)
+    // and leaves its failure in the tail, which the reset reapplies, or
+    // records itself when the reapply excludes it.
+    let (prefix_state, unanswered) = BasicKernel
+        .replay_reset_prefix(replay_context_from_start(&start), &prefix)
         .unwrap();
-    let reset = reset_reapplying(&prefix_state, vec![failure]);
-    assert!(reapplied(&reset, refused));
+    assert_eq!(
+        unanswered.keys().copied().collect::<Vec<_>>(),
+        vec![refused]
+    );
+    for reapply in [vec![failure.clone()], Vec::new()] {
+        let reset = reset_reapplying(&prefix_state, &unanswered, reapply);
+        assert_eq!(failures_for(&reset, refused), 1);
+        assert_eq!(
+            reset.next_state.children[&WorkflowId("child-a".into())].initiated_event_id,
+            first
+        );
+    }
+
+    // A reset to the task before leaves the start on the discarded tail, so
+    // its failure answers nothing.
+    let (before_state, unanswered) = BasicKernel
+        .replay_reset_prefix(replay_context_from_start(&start), &before)
+        .unwrap();
+    assert!(unanswered.is_empty());
+    let reset = reset_reapplying(&before_state, &unanswered, vec![failure]);
+    assert_eq!(failures_for(&reset, refused), 0);
     assert_eq!(
         reset.next_state.children[&WorkflowId("child-a".into())].initiated_event_id,
         first
@@ -14294,6 +14411,7 @@ proptest::proptest! {
         reset.fork_event_id = rebuilt.last_event_id + 1;
         let fork = kernel().prepare_reset_fork(rebuilt, tokeira_kernel::ResetFork {
             base_run_id: start.run_id, request: reset, reapply: Vec::new(),
+            refused_child_starts: BTreeMap::new(),
             workflow_task_failure: payload("reset"), activity_failures: BTreeMap::new(),
             history_size_bytes: 0, advice_policy: start.advice_policy,
         }).unwrap();

@@ -225,6 +225,123 @@ A single PR: `pinned.rs` (`COMPAT = "1.32.0"`, target unchanged), the
 `docs/conformance/v1.32.0/` folder, the matrix origin and evidence refresh, the
 digests, and every doc cite in Requirement 11.5–11.6. No behaviour change rides in it.
 
+### 10. Local cluster discovery and search attribute removal
+
+The operator can list the running cluster and remove custom search attributes
+from a namespace. The two requests use the existing operator authorization
+path. Their wire fields are defined in
+`proto/upstream/temporal/api/operatorservice/v1/request_response.proto:27-35,86-114`.
+
+#### ListClusters
+
+The engine supplies the local identity and placement to the same catalog as
+`GetClusterInfo`. The frontend copies the eight fields from the cluster record
+(`temporal/fx.go:785-809` and `service/frontend/operator_handler.go:734-750 @ v1.32.0`).
+For example, an embedded cluster named `north` with eight shards reports
+`north` for both identities, eight shards and empty addresses.
+
+| Field | Source in a single-cluster deployment |
+| --- | --- |
+| `cluster_name` | Configured infrastructure cluster name |
+| `cluster_id` | The same name as in `GetClusterInfo`, since the database ID identifies a different resource |
+| `address` | Concrete frontend gRPC address, empty for wildcard hosts or port zero |
+| `http_address` | Empty because metrics and Nexus callbacks are separate services |
+| `initial_failover_version` | Zero because there is no failover peer |
+| `history_shard_count` | Effective placement shard count |
+| `is_connection_enabled` | True for the active local cluster |
+| `is_replication_enabled` | False because there are no replication peers |
+
+A nil request fails before defaulting. A nonpositive size selects 100
+(`service/frontend/operator_handler.go:719-729`, `service/frontend/errors.go:18`
+and `service/frontend/admin_handler.go:77 @ v1.32.0`). A malformed token has the
+SQL decoder's status and message prefix (`common/persistence/sql/cluster_metadata.go:26-31`
+and `common/persistence/sql/common.go:93-100 @ v1.32.0`).
+
+**Pagination decision.** A full page returns a token denoting the position
+after the local cluster. Consuming it ends the listing, even at size one.
+The SQL store takes its cursor from the final row's name
+(`common/persistence/sql/cluster_metadata.go:51-58 @ v1.32.0`). PostgreSQL selects
+data, encoding and version, leaving the row name empty. An empty cursor selects
+the first page again (`common/persistence/sql/sqlplugin/cluster_metadata.go:13-18`
+and `common/persistence/sql/sqlplugin/postgresql/cluster_metadata.go:21-24,84-107 @ v1.32.0`).
+Tokeira uses an explicit end position so clients following tokens always finish.
+
+#### RemoveSearchAttributes
+
+A supplied namespace passes length, authorization and state checks before the
+handler runs. An omitted namespace reaches the SQL check after the list check
+(`service/frontend/fx.go:294-305`, `common/rpc/interceptor/namespace_validator.go:111-137,207-217,303-314`,
+`common/persistence/sql/metadata.go:94-104`, `service/frontend/operator_handler.go:329-374,431-441`
+and `service/frontend/errors.go:18,38,51 @ v1.32.0`). The handler checks each name
+against custom aliases first. A known non-alias fails the whole request. Unknown
+names and duplicates require no further change
+(`service/frontend/operator_handler.go:443-467`, `service/frontend/errors.go:87`,
+`common/searchattribute/name_type_map.go:141-172` and
+`common/searchattribute/sadefs/constants.go:125-143,170-190,253-261,352-365 @ v1.32.0`).
+
+Workflow commands use the registered type even when a payload has no type
+metadata. For example, an upsert of `"another string"` to a Text attribute
+matches a query for `'another'`. List and Describe return the complete string
+with type `Text`. The edge keeps the original payload until it can look up
+the child's target namespace or the current namespace for an upsert or a
+continue-as-new command
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1051-1075,1160-1191,1326-1348`,
+`common/searchattribute/validator.go:155` and
+`tests/advanced_visibility_test.go:1647-1655 @ v1.32.0`).
+
+**Stored value decision.** A value belongs to its namespace and name. Removing
+`Paid` and adding `Archived` cannot expose a payment flag as an archive flag.
+Temporal SQL allocates the first free field of a matching type, clears its
+alias on removal and maps stored fields to current aliases on reads
+(`service/frontend/operator_handler.go:273-319,443-467,532-543`,
+`service/frontend/namespace_handler.go:989-1009`,
+`common/persistence/visibility/store/sql/visibility_store.go:787-827,881-924`,
+`common/persistence/visibility/visibility_manager_impl.go:479-500` and
+`common/searchattribute/mapper.go:153-182,200-222 @ v1.32.0`). If all three Boolean
+fields are occupied and one is freed, the next Boolean name receives that field.
+Tokeira uses a stable identifier for each namespace and name so that a
+new name cannot disclose another name's data. It has no pool of fields to reuse.
+
+The engine removes the requested registry keys together before updating the
+in-memory catalog. DSQL uses the unique namespace and name index.
+A namespace listing reads that index so that every frontend sees committed
+removals, even when another frontend handled the request.
+
+**Visibility writes and reads.** Every visibility write decodes the value
+using the current definition. For example, a schedule action, a standalone
+activity or a stored workflow can supply `"nightly report"` as a Keyword.
+With `Report` registered as Text, the index contains the token `nightly` and
+List returns the whole string as Text. Both stores use the same conversion.
+A value that cannot decode as the registered type fails the write
+(`common/persistence/visibility/store/sql/visibility_store.go:787-804`,
+`common/searchattribute/encode.go:55-100` and
+`common/searchattribute/sadefs/encode_value.go:40-69,110-130 @ v1.32.0`).
+
+If a definition is absent when an image arrives, its value can be stored under
+its own type without making the name queryable. List joins the current image
+to the active definition by namespace, attribute ID and type in one snapshot.
+Presence, comparison and aggregation use that same type. Restoring a matching
+definition exposes retained cells. Registering `Report` as Text after removing
+its Keyword definition leaves Keyword cells hidden. The next visibility write
+for that execution indexes the string as Text.
+
+**Describe.** Workflow Describe applies the type map before aliasing
+(`service/frontend/workflow_handler.go:3320-3333`,
+`common/searchattribute/search_attirbute.go:31-43` and
+`common/searchattribute/mapper.go:153-175 @ v1.32.0`). Tokeira reads the
+namespace definitions once for all custom names, omits missing mappings
+and uses the registered type for metadata inferred from stored values.
+The payload data and history stay intact. A workflow can therefore describe
+`Report` as Text before the next visibility write. Standalone activity Describe
+returns the original payload from the component
+(`chasm/lib/activity/activity.go:199-203,1837-1839,1874` and
+`chasm/visibility.go:236-242 @ v1.32.0`).
+
+An undefined name such as `Paid` produces `INVALID_ARGUMENT` with
+`invalid query: invalid search attribute: Paid`
+(`common/persistence/visibility/store/query/resolve.go:51-84` and
+`common/persistence/visibility/store/query/errors.go:18-35 @ v1.32.0`).
+
 ## Data Models
 
 ### Pins
@@ -515,6 +632,22 @@ byte-identical across repeated extraction of the same tag.
 directory yields no diff against the checked-in tree.
 
 **Validates: Requirements 1.4**
+
+### Property 10: Finite local cluster listings
+
+For any signed page size, following the returned tokens SHALL visit the
+configured local cluster exactly once and terminate in at most two requests.
+
+**Validates: Requirements 13.2, 13.3, 13.4, 13.5**
+
+### Property 11: Retained search attribute identity
+
+For any admitted keyword and later projection version, a different name
+SHALL never expose that value. Restoring the Keyword definition SHALL expose
+its retained cell. Registering the same name as Text SHALL hide the Keyword
+cell and the next visibility write SHALL expose the string as Text.
+
+**Validates: Requirements 14.7, 14.9, 14.10, 14.12, 14.13**
 
 ### Cross-spec invariant (owned by each delta spec)
 

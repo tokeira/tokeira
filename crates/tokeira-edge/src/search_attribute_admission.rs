@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 
+use tokeira_kernel::{FieldChange, WorkflowCommand};
 use tokeira_projection::{
     STANDARD_SEARCH_ATTRIBUTES, SearchAttrType, SearchAttributeLookup, StandardSearchAttr,
     StandardSearchAttrCategory, VisibilityApi,
@@ -291,6 +292,51 @@ pub(crate) fn to_stored(
         }
     }
     Ok(tokeira_types::SearchAttributes(stored))
+}
+
+/// Preserve the namespace's type on command events even when the worker
+/// omitted metadata. Projection resolves the definition again at write time
+/// (common/searchattribute/validator.go:155-165 and
+/// common/persistence/visibility/store/sql/visibility_store.go:794-804 @ v1.32.0).
+pub(crate) fn apply_command_types(
+    command: &mut WorkflowCommand,
+    sent: &proto_common::SearchAttributes,
+    keys: &[String],
+    lookup: &SearchAttributeLookup,
+) {
+    let registered: HashMap<_, _> = match lookup {
+        SearchAttributeLookup::Registered(types) => {
+            keys.iter().zip(types.iter().copied()).collect()
+        }
+        _ => HashMap::new(),
+    };
+    for (key, payload) in &sent.indexed_fields {
+        let kind = standard_attribute(key)
+            .map(|attr| attr.attr_type)
+            .or_else(|| registered.get(key).copied());
+        // Preserve the existing command conversion for incompatible JSON.
+        // Only replace a set value, so a nil upsert remains a clear and a
+        // nil child or successor field stays absent.
+        let Some(Some(value)) = kind.and_then(|kind| typed_value(payload, kind)) else {
+            continue;
+        };
+        let slot = match command {
+            WorkflowCommand::UpsertSearchAttributesPatch(patch) => match patch.0.get_mut(key) {
+                Some(FieldChange::Set(value)) => Some(value),
+                _ => None,
+            },
+            WorkflowCommand::StartChildWorkflow {
+                search_attributes, ..
+            }
+            | WorkflowCommand::ContinueAsNew {
+                search_attributes, ..
+            } => search_attributes.0.get_mut(key),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            *slot = value;
+        }
+    }
 }
 
 /// A value of a key whose type is unknown, typed by the payload's own `type`
@@ -615,9 +661,9 @@ fn datetime_is_unescaped(value: &proto_common::Payload) -> bool {
     !value.data.contains(&b'\\')
 }
 
-/// `IndexedValueType.String()`, the form v1.31.0's message prints
-/// (`enums/v1/common.go-helpers.pb.go:28-37 @ go.temporal.io/api v1.62.8`).
-fn type_name(attr_type: SearchAttrType) -> &'static str {
+/// Short name shared by validation errors and payload metadata
+/// (enums/v1/common.pb.go:128-148 @ go.temporal.io/api v1.63.5).
+pub(crate) fn type_name(attr_type: SearchAttrType) -> &'static str {
     match attr_type {
         SearchAttrType::Keyword => "Keyword",
         SearchAttrType::KeywordList => "KeywordList",

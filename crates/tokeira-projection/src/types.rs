@@ -76,14 +76,11 @@ impl TryFrom<i16> for SearchAttrType {
     }
 }
 
-/// Decode an untyped SDK search-attribute value using its registered schema.
-///
-/// Temporal's SDK payloads commonly omit the optional `type` metadata. String
-/// payloads therefore arrive at the compatibility boundary as `Keyword`, while
-/// v1.31.0 resolves `Text` and `Datetime` from the namespace registry before
-/// indexing (`searchattribute.DecodeValue`, `common/searchattribute @
-/// v1.31.0`). Only those ambiguous string forms are coerced; an explicit or
-/// structurally incompatible value remains a type error.
+/// Decode the stored JSON shape against the active definition. A producer
+/// without type metadata can only infer Keyword for a string or Int for an
+/// integral number. A later registration can also change which type reads
+/// the same JSON. Incompatible shapes remain projection errors
+/// (common/searchattribute/sadefs/encode_value.go:40-69,110-130 @ v1.32.0).
 pub fn normalize_search_attr_value(
     expected: SearchAttrType,
     value: &SearchAttrValue,
@@ -92,10 +89,29 @@ pub fn normalize_search_attr_value(
         (SearchAttrType::Text, SearchAttrValue::Keyword(text)) => {
             Ok(SearchAttrValue::Text(text.clone()))
         }
-        (SearchAttrType::Datetime, SearchAttrValue::Keyword(text)) => {
-            OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-                .map(SearchAttrValue::Datetime)
-                .map_err(|_| anyhow!("invalid Datetime search attribute value"))
+        (SearchAttrType::Keyword, SearchAttrValue::Text(text)) => {
+            Ok(SearchAttrValue::Keyword(text.clone()))
+        }
+        (SearchAttrType::Double, SearchAttrValue::Int(number)) => {
+            Ok(SearchAttrValue::Double(*number as f64))
+        }
+        (SearchAttrType::Keyword, SearchAttrValue::Datetime(time)) => Ok(SearchAttrValue::Keyword(
+            tokeira_types::datetime_rfc3339(time),
+        )),
+        (SearchAttrType::Text, SearchAttrValue::Datetime(time)) => {
+            Ok(SearchAttrValue::Text(tokeira_types::datetime_rfc3339(time)))
+        }
+        (
+            SearchAttrType::Datetime,
+            SearchAttrValue::Keyword(text) | SearchAttrValue::Text(text),
+        ) => OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+            .map(SearchAttrValue::Datetime)
+            .map_err(|_| anyhow!("invalid Datetime search attribute value")),
+        (
+            SearchAttrType::Keyword | SearchAttrType::Text | SearchAttrType::Datetime,
+            SearchAttrValue::KeywordList(items),
+        ) if items.len() == 1 => {
+            normalize_search_attr_value(expected, &SearchAttrValue::Keyword(items[0].clone()))
         }
         _ if expected == search_attr_type_of(value) => Ok(value.clone()),
         _ => Err(anyhow!(
@@ -901,6 +917,40 @@ mod tests {
                     .unwrap()
             )
         );
+    }
+
+    #[test]
+    fn registration_decodes_compatible_json_shapes() {
+        let time = OffsetDateTime::UNIX_EPOCH;
+        let timestamp = "1970-01-01T00:00:00Z";
+        for (stored, expected) in [
+            (SearchAttrValue::Int(3), SearchAttrValue::Double(3.0)),
+            (
+                SearchAttrValue::Text("note".into()),
+                SearchAttrValue::Keyword("note".into()),
+            ),
+            (
+                SearchAttrValue::Datetime(time),
+                SearchAttrValue::Keyword(timestamp.into()),
+            ),
+            (
+                SearchAttrValue::Datetime(time),
+                SearchAttrValue::Text(timestamp.into()),
+            ),
+            (
+                SearchAttrValue::Text(timestamp.into()),
+                SearchAttrValue::Datetime(time),
+            ),
+            (
+                SearchAttrValue::KeywordList(vec!["note".into()]),
+                SearchAttrValue::Text("note".into()),
+            ),
+        ] {
+            assert_eq!(
+                normalize_search_attr_value(search_attr_type_of(&expected), &stored).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

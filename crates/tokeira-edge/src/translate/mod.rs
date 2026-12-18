@@ -440,6 +440,9 @@ pub struct RespondWorkflowTaskCompletedRequest {
     pub commands: Vec<WorkflowCommand>,
     /// Only annotated commands have an entry, indexed after protocol messages are inserted.
     pub command_annotations: BTreeMap<usize, tokeira_kernel::CommandAnnotations>,
+    /// Original payloads by final command index. Only the edge can resolve
+    /// the target namespace and decode an untyped value against its registry.
+    pub command_search_attributes: BTreeMap<usize, tokeira_proto::common::SearchAttributes>,
     /// What was measured on each command's proto, by index
     /// (`workflow-task-command-limits`).
     pub command_sizes: Vec<tokeira_kernel::CommandPayloadSizes>,

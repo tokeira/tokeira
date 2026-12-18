@@ -575,6 +575,77 @@ stays true across the bump.
 6. WHEN the Claim flips, THE `docs/conformance/v1.32.0/tokeira-configuration.md` SHALL
    document each flip with its Target_Release citation.
 
+### Requirement 13: List the local cluster
+
+**User Story** As an operator, I want to discover the running cluster and its
+history shard count so that I can check a deployment with the Temporal CLI.
+For example, a listing with page size one returns the local cluster and a
+token. The next request returns an empty page.
+
+#### Acceptance Criteria
+
+1. IF the request is nil, THEN THE OperatorService SHALL return
+   `INVALID_ARGUMENT` with `Request is nil.`.
+2. WHEN `page_size` is zero or negative, THE OperatorService SHALL use 100.
+3. WHEN `next_page_token` is empty, THE OperatorService SHALL return one
+   `ClusterMetadata` with the configured cluster name as name and ID, the
+   available frontend address, an empty HTTP address, zero initial failover
+   version, the effective history shard count, connection enabled and replication disabled.
+4. WHEN the page is full, THE OperatorService SHALL return an opaque continuation
+   token whose next page has no clusters or token.
+5. WHEN the page is shorter than the requested size, THE OperatorService SHALL
+   return no token.
+6. IF the token is malformed, THEN THE OperatorService SHALL return `INTERNAL`
+   with a message beginning `error deserializing page token: Error in deserialization: `.
+
+### Requirement 14: Remove custom search attributes
+
+**User Story** As a namespace operator, I want to retire search attributes so
+that searches and execution details show only current definitions. For example,
+removing the Boolean attribute `Paid` hides its values. Adding a Boolean
+attribute named `Archived` does not expose those values. If I register
+`Report` as Text after removing its Keyword definition, a query for
+`Report = 'nightly'` finds a run with the value `"nightly report"` once
+its visibility is written again.
+
+#### Acceptance Criteria
+
+1. IF the request is nil, THEN THE OperatorService SHALL return
+   `INVALID_ARGUMENT` with `Request is nil.`.
+2. WHEN the caller supplies a nonempty namespace, THE OperatorService SHALL
+   check its length, authorize removal and resolve the namespace before
+   checking the list, returning `NOT_FOUND` with `Namespace <name> is not found.`
+   and the namespace detail for a missing namespace.
+3. IF the attribute list is empty, THEN THE OperatorService SHALL return
+   `INVALID_ARGUMENT` with `SearchAttributes are not set on request.`.
+4. IF the list is nonempty and the namespace is empty, THEN THE OperatorService
+   SHALL return `INVALID_ARGUMENT` with `Namespace is not set on request.`.
+5. IF a name has no custom mapping and is a system, predefined or allocated SQL
+   field, THEN THE OperatorService SHALL reject the entire request with
+   `INVALID_ARGUMENT` and `Unable to remove non-custom search attributes: <name>.`
+   for the first such name in request order.
+6. WHEN the request passes validation, THE OperatorService SHALL remove the
+   named custom definitions only in that namespace, ignore unknown and duplicate
+   names and return an empty response, including on retry.
+7. WHILE a definition is absent, THE visibility service SHALL reject queries on
+   that name as undefined and omit the name from returned attributes.
+8. WHILE a definition is absent, THE OperatorService SHALL omit it from
+   `ListSearchAttributes`.
+9. WHEN the same name and type are registered again, THE visibility service
+   SHALL expose retained values under that name.
+10. WHEN a different name is registered, THE visibility service SHALL keep
+    the original name's values private to that name and namespace.
+11. WHEN removing definitions, THE visibility store SHALL use registry keys
+    bounded by the request without reading or rewriting stored execution images.
+12. WHEN a name is registered again with a different type, THE visibility
+    service SHALL exclude cells of the previous type from queries and listings.
+13. WHEN writing an execution's visibility, THE visibility store SHALL decode
+    each registered value using its current type, including values from
+    schedule actions, standalone activities and existing workflow state.
+14. WHEN a workflow is described, THE WorkflowService SHALL return registered
+    custom attributes with their current type metadata and omit unmapped names,
+    independently of when visibility was written.
+
 ## Iteration and Feedback Notes
 
 - Decisions taken by the integration seat on 2026-09-14: target the GA tag, not

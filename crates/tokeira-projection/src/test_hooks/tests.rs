@@ -170,6 +170,21 @@ impl VisibilityStore for Probe {
             .register_attr(namespace_id, name, attr_type)
             .await
     }
+    async fn registered_attrs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.registered_attrs(namespace_id).await
+    }
+    async fn unregister_attrs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.unregister_attrs(namespace_id, names).await
+    }
     async fn get_row(&self, run_key: tokeira_types::RunKey) -> Option<ExecutionRow> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.get_row(run_key).await
@@ -310,6 +325,8 @@ async fn invoke(store: &impl VisibilityStore, method: &str) -> Result<()> {
             .await
             .map(|_| ()),
         "resolve_attr" => store.resolve_attr(ns, "Custom").await.map(|_| ()),
+        "registered_attrs" => store.registered_attrs(ns).await.map(|_| ()),
+        "unregister_attrs" => store.unregister_attrs(ns, &["Custom".into()]).await,
         "register_attr" => store
             .register_attr(ns, "Custom".into(), SearchAttrType::Keyword)
             .await
@@ -349,6 +366,8 @@ async fn every_visibility_fault_preserves_backend_shape_and_delegation_count() {
         "count_from_rollup",
         "resolve_attr",
         "register_attr",
+        "registered_attrs",
+        "unregister_attrs",
     ] {
         for fault in FAULTS {
             let hook = Arc::new(Hook::default());

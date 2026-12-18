@@ -6302,12 +6302,14 @@ impl WorkflowService {
                     }];
                     req.command_sizes = vec![Default::default()];
                     req.command_annotations.clear();
+                    req.command_search_attributes.clear();
                 } else if let Some((index, refusal)) = refusal {
                     // Nothing after the refused command is reached, and
                     // nothing before it may be skipped.
                     req.commands.truncate(index);
                     req.command_sizes.truncate(index);
                     req.command_annotations.retain(|at, _| *at < index);
+                    req.command_search_attributes.retain(|at, _| *at < index);
                     req.commands
                         .push(WorkflowCommand::UnresolvedTargetNamespace { refusal });
                     if req.command_sizes.len() == index {
@@ -6500,6 +6502,7 @@ impl WorkflowService {
                 let query_only = task_token.logical_seq.0 == 0;
                 let deployment = req.completion_deployment;
                 let results = std::mem::take(&mut req.query_results);
+                let sent_attributes = std::mem::take(&mut req.command_search_attributes);
                 let mut req = to_internal::workflow_task_completed_with_token(
                     req, task_token, &context, self.clock().now(),
                 ).map_err(EdgeError::from)?;
@@ -6509,8 +6512,19 @@ impl WorkflowService {
                 // it must not mask a version refusal
                 // (service/history/api/respondworkflowtaskcompleted/api.go:202-283
                 // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
-                let reads_search_attributes = req.commands.iter().any(|command| matches!(command.semantic_command(),
-                    WorkflowCommand::UpsertSearchAttributesPatch(_)));
+                let reads_search_attributes = req.commands.iter().enumerate().any(|(index, command)| {
+                    match command.semantic_command() {
+                        WorkflowCommand::UpsertSearchAttributesPatch(_) => true,
+                        // A nil child value drops out of history but its wire
+                        // key still needs a mapping in the target namespace.
+                        WorkflowCommand::StartChildWorkflow { search_attributes, .. } => req.command_sizes
+                            .get(index)
+                            .and_then(|sizes| sizes.search_attributes.as_ref())
+                            .map_or_else(|| !search_attributes.0.is_empty(), |sizes| !sizes.value_sizes.is_empty()),
+                        WorkflowCommand::ContinueAsNew { search_attributes, .. } => !search_attributes.0.is_empty(),
+                        _ => false,
+                    }
+                });
                 if reads_search_attributes && !query_only {
                     self.runtime.preflight_workflow_task_completion(&req, deployment).await
                         .map_err(|error| completion_error(error, &bytes))?;
@@ -6557,7 +6571,9 @@ impl WorkflowService {
                 // recorded before returning InvalidArgument
                 // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
                 for command_index in 0..req.commands.len() {
-                    let (namespace_id, namespace, keys) = match &req.commands[command_index] {
+                    let command = req.commands[command_index].semantic_command_mut();
+                    let successor = matches!(command, WorkflowCommand::ContinueAsNew { .. });
+                    let (namespace_id, namespace, keys) = match command {
                         WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
                             // Upserts check the key count before registration
                             // (common/searchattribute/validator.go:79-96 @ v1.32.0).
@@ -6585,19 +6601,33 @@ impl WorkflowService {
                                 Some(sizes) => crate::search_attribute_admission::mappable_keys(sizes.value_sizes.keys()),
                                 None => crate::search_attribute_admission::mappable_keys(search_attributes.0.keys()),
                             };
-                            if keys.is_empty() {
-                                continue;
-                            }
                             (*target, name.as_deref().unwrap_or(&namespace), keys)
                         }
+                        // A successor uses the current namespace even when its
+                        // start is delayed by a backoff (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1051-1075 @ v1.32.0).
+                        WorkflowCommand::ContinueAsNew { search_attributes, .. } => (
+                            namespace_id, namespace.as_str(),
+                            crate::search_attribute_admission::mappable_keys(search_attributes.0.keys()),
+                        ),
                         _ => continue,
                     };
-                    if let tokeira_projection::SearchAttributeLookup::Unknown(unknown) = self
-                        .visibility
-                        .search_attribute_types(namespace_id, &keys)
-                        .await
-                        .map_err(EdgeError::from)?
-                    {
+                    let sent = sent_attributes.get(&command_index);
+                    if keys.is_empty() && sent.is_none() {
+                        continue;
+                    }
+                    let lookup = if keys.is_empty() {
+                        tokeira_projection::SearchAttributeLookup::Registered(Vec::new())
+                    } else {
+                        self.visibility.search_attribute_types(namespace_id, &keys)
+                            .await.map_err(EdgeError::from)?
+                    };
+                    if let tokeira_projection::SearchAttributeLookup::Unknown(unknown) = lookup {
+                        // This lookup only types a successor. Replacing its close
+                        // command here would bypass the buffered-event check
+                        // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1060 @ v1.32.0).
+                        if successor {
+                            continue;
+                        }
                         req.commands[command_index] =
                             tokeira_kernel::WorkflowCommand::InvalidSearchAttributes {
                                 message: crate::search_attribute_admission::missing_mapping(
@@ -6607,7 +6637,11 @@ impl WorkflowService {
                             };
                         break;
                     }
+                    if let Some(sent) = sent {
+                        crate::search_attribute_admission::apply_command_types(command, sent, &keys, &lookup);
+                    }
                 }
+                drop(sent_attributes);
 
                 // Hydrate an Acceptance message's command body with the update's
                 // name/input from the registry (the worker echoes only the message
@@ -6891,11 +6925,36 @@ impl WorkflowService {
             .await;
     }
 
+    /// Return the run with current custom definitions applied to the response
+    /// copy. Preserve an incompatible value because Describe does no validation.
     pub async fn describe_workflow_execution(
         &self,
         headers: &HeaderMap,
         req: DescribeWorkflowExecutionRequest,
     ) -> EdgeResult<WorkflowExecutionDescription> {
+        let (mut description, types) = self
+            .describe_workflow_execution_with_types(headers, req)
+            .await?;
+        for (key, value) in &mut description.search_attributes.0 {
+            if let Some(&kind) = types.get(key)
+                && let Ok(typed) = tokeira_projection::normalize_search_attr_value(kind, value)
+            {
+                *value = typed;
+            }
+        }
+        Ok(description)
+    }
+
+    /// Keep the wire type separate so gRPC can attach metadata without
+    /// changing the JSON data, even when a new definition cannot decode it.
+    pub(crate) async fn describe_workflow_execution_with_types(
+        &self,
+        headers: &HeaderMap,
+        req: DescribeWorkflowExecutionRequest,
+    ) -> EdgeResult<(
+        WorkflowExecutionDescription,
+        HashMap<String, tokeira_projection::SearchAttrType>,
+    )> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
             headers,
@@ -6929,26 +6988,53 @@ impl WorkflowService {
                 // A named run that is missing gets the execution manager's
                 // answer, as history loads it by both IDs
                 // (service/history/api/describeworkflow/api.go:77-87 @ v1.32.0).
-                self.retry_moved(|| async {
-                    let description = self
-                        .resolver
-                        .describe_execution(&req.namespace, &req.workflow_id, run_id)
-                        .await?
-                        .ok_or_else(|| {
-                            missing_execution(&req.namespace, &req.workflow_id, run_id)
-                        })?;
-                    if run_id.is_none()
-                        && !description.status.is_open()
-                        && self
-                            .resolve_run_key(&req.namespace, &req.workflow_id)
+                let mut description = self
+                    .retry_moved(|| async {
+                        let description = self
+                            .resolver
+                            .describe_execution(&req.namespace, &req.workflow_id, run_id)
                             .await?
-                            != description.run_key
-                    {
-                        return Err(AttemptError::Moved);
+                            .ok_or_else(|| {
+                                missing_execution(&req.namespace, &req.workflow_id, run_id)
+                            })?;
+                        if run_id.is_none()
+                            && !description.status.is_open()
+                            && self
+                                .resolve_run_key(&req.namespace, &req.workflow_id)
+                                .await?
+                                != description.run_key
+                        {
+                            return Err(AttemptError::Moved);
+                        }
+                        Ok(description)
+                    })
+                    .await?;
+                // ApplyTypeMap and AliasFields share one view of the namespace.
+                // Only a missing mapping hides a custom name. Older runs and
+                // schedule actions can carry Keyword for an untyped Text value
+                // (service/frontend/workflow_handler.go:3320-3333,
+                // common/searchattribute/search_attirbute.go:31-43 and
+                // common/searchattribute/mapper.go:153-175 @ v1.32.0).
+                let keys = crate::search_attribute_admission::mappable_keys(
+                    description.search_attributes.0.keys(),
+                );
+                let mut types = HashMap::new();
+                if !keys.is_empty()
+                    && let Some(registered) = self
+                        .visibility
+                        .registered_search_attributes(ctx.namespace_id()?)
+                        .await
+                        .map_err(EdgeError::from)?
+                {
+                    for key in keys {
+                        if let Some(&kind) = registered.get(&key) {
+                            types.insert(key, kind);
+                        } else {
+                            description.search_attributes.0.remove(&key);
+                        }
                     }
-                    Ok(description)
-                })
-                .await
+                }
+                Ok((description, types))
             },
         )
         .await
@@ -15531,6 +15617,7 @@ mod tests {
             wire_completion_empty: commands.is_empty(),
             commands,
             command_annotations: Default::default(),
+            command_search_attributes: Default::default(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
             force_create_new_workflow_task: false,

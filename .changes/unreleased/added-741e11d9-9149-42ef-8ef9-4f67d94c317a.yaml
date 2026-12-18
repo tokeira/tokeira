@@ -1,0 +1,5 @@
+kind: added
+body: ListClusters reports the local cluster and history shard count. GetClusterInfo returns the configured cluster name instead of tokeira-local.
+time: 2026-12-18T14:06:18+00:00
+custom:
+    Slice: 741e11d9-9149-42ef-8ef9-4f67d94c317a

@@ -41,6 +41,46 @@ fn check_one(attr_type: SearchAttrType, value: proto_common::Payload) -> Result<
 }
 
 #[test]
+fn command_typing_preserves_clears_and_incompatible_values() {
+    let sent = attributes(&[
+        ("Clear", nil()),
+        ("Count", json(r#""many""#)),
+        ("Title", json(r#""winter""#)),
+    ]);
+    let mut command = WorkflowCommand::UpsertSearchAttributesPatch(
+        tokeira_kernel::SearchAttributesPatch(BTreeMap::from([
+            ("Clear".into(), FieldChange::Clear),
+            (
+                "Count".into(),
+                FieldChange::Set(SearchAttrValue::Keyword("many".into())),
+            ),
+            (
+                "Title".into(),
+                FieldChange::Set(SearchAttrValue::Keyword("winter".into())),
+            ),
+        ])),
+    );
+    let lookup = SearchAttributeLookup::Registered(vec![
+        SearchAttrType::Text,
+        SearchAttrType::Int,
+        SearchAttrType::Text,
+    ]);
+    apply_command_types(&mut command, &sent, &registry_keys(&sent), &lookup);
+    let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command else {
+        panic!("expected upsert patch")
+    };
+    assert_eq!(patch.0["Clear"], FieldChange::Clear);
+    assert_eq!(
+        patch.0["Count"],
+        FieldChange::Set(SearchAttrValue::Keyword("many".into()))
+    );
+    assert_eq!(
+        patch.0["Title"],
+        FieldChange::Set(SearchAttrValue::Text("winter".into()))
+    );
+}
+
+#[test]
 fn only_custom_keys_are_asked_of_the_registry() {
     let attributes = attributes(&[
         ("WorkflowId", json("\"a\"")),

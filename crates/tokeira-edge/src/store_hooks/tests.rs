@@ -69,7 +69,20 @@ impl OperatorApi for Untouched {
     ) -> Result<()> {
         panic!("backend must not be touched")
     }
-    async fn remove_search_attribute(&self, _namespace: &str, _attr_name: &str) -> Result<()> {
+    async fn has_custom_attribute(
+        &self,
+        _: &str,
+        _: tokeira_types::NamespaceId,
+        _: &str,
+    ) -> Result<bool> {
+        unreachable!()
+    }
+    async fn remove_search_attributes(
+        &self,
+        _: &str,
+        _: tokeira_types::NamespaceId,
+        _: &[String],
+    ) -> Result<()> {
         panic!("backend must not be touched")
     }
     async fn seed_predefined_search_attributes(
@@ -119,7 +132,15 @@ async fn all_catalog_methods_refuse_every_fault_before_access() {
                     .await
                     .unwrap_err(),
                 store
-                    .remove_search_attribute("ns", "Custom")
+                    .has_custom_attribute("ns", tokeira_types::DEFAULT_NAMESPACE_ID, "Custom")
+                    .await
+                    .unwrap_err(),
+                store
+                    .remove_search_attributes(
+                        "ns",
+                        tokeira_types::DEFAULT_NAMESPACE_ID,
+                        &["Custom".into()],
+                    )
                     .await
                     .unwrap_err(),
                 store
@@ -131,7 +152,7 @@ async fn all_catalog_methods_refuse_every_fault_before_access() {
         })
         .await;
         let results = hook.completions.lock().unwrap();
-        assert_eq!(results.len(), 11);
+        assert_eq!(results.len(), 12);
         assert!(
             results
                 .iter()

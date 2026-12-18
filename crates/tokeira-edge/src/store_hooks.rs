@@ -227,20 +227,52 @@ impl<S: OperatorApi + ?Sized> OperatorApi for HookedControlPlane<S> {
             )
             .await
     }
-    async fn remove_search_attribute(&self, namespace: &str, attr_name: &str) -> Result<()> {
+    async fn has_custom_attribute(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<bool> {
         let call = self.boundary.call(
             "OperatorApi",
-            "remove_search_attribute",
-            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            "has_custom_attribute",
+            StoreAccess::Read,
             vec![
-                named("namespace-name", namespace),
-                named("search-attribute", attr_name),
+                ResourceKey::Namespace(namespace_id),
+                named("search-attribute", name),
             ],
         )?;
         self.boundary
             .observe(
                 call,
-                self.inner.remove_search_attribute(namespace, attr_name),
+                self.inner
+                    .has_custom_attribute(namespace, namespace_id, name),
+                applied,
+            )
+            .await
+    }
+    async fn remove_search_attributes(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
+        let mut keys = vec![
+            ResourceKey::Namespace(namespace_id),
+            named("namespace-name", namespace),
+        ];
+        keys.extend(names.iter().map(|name| named("search-attribute", name)));
+        let call = self.boundary.call(
+            "OperatorApi",
+            "remove_search_attributes",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            keys,
+        )?;
+        self.boundary
+            .observe(
+                call,
+                self.inner
+                    .remove_search_attributes(namespace, namespace_id, names),
                 applied,
             )
             .await

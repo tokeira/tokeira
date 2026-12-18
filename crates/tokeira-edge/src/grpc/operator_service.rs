@@ -1,3 +1,6 @@
+//! OperatorService wire translation. Admission and namespace resolution run
+//! through the same interceptor path as the other operator calls.
+
 use tonic::{Request, Response, Status};
 
 use tokeira_projection::{STANDARD_SEARCH_ATTRIBUTES, SearchAttrType};
@@ -37,6 +40,77 @@ impl OperatorServiceGrpc {
                 .send_compressed(CompressionEncoding::Gzip),
         )
     }
+
+    // Tonic supplies a message even for an empty protobuf body. Direct calls
+    // distinguish a missing request from that default message
+    // (service/frontend/operator_handler.go:335-342,719-724 @ v1.32.0).
+    async fn handle_list_clusters(
+        &self,
+        request: Option<Request<operatorservice::ListClustersRequest>>,
+    ) -> Result<Response<operatorservice::ListClustersResponse>, Status> {
+        let request = request.ok_or_else(|| Status::invalid_argument("Request is nil."))?;
+        let headers = metadata_to_header_map(request.metadata());
+        let req = request.into_inner();
+        let local = self.inner.list_clusters(&headers).await?;
+        match req.next_page_token.as_ref() {
+            AFTER_LOCAL_CLUSTER => return Ok(Response::new(Default::default())),
+            [] => {}
+            // common/persistence/sql/cluster_metadata.go:27-31 and
+            // common/persistence/sql/common.go:93-100 @ v1.32.0
+            _ => {
+                return Err(Status::internal(
+                    "error deserializing page token: Error in deserialization: invalid cluster cursor",
+                ));
+            }
+        }
+        // Use GetClusterInfo's identity. Only the local cluster is active,
+        // with no peer replication, failover or HTTP frontend
+        // (temporal/fx.go:793-809 and service/frontend/operator_handler.go:734-750 @ v1.32.0).
+        Ok(Response::new(operatorservice::ListClustersResponse {
+            clusters: vec![operatorservice::ClusterMetadata {
+                cluster_id: local.cluster_name.clone(),
+                cluster_name: local.cluster_name,
+                address: local.address,
+                http_address: String::new(),
+                history_shard_count: local.shard_count,
+                initial_failover_version: 0,
+                is_connection_enabled: true,
+                is_replication_enabled: false,
+            }],
+            next_page_token: if cluster_page_size(req.page_size) == 1 {
+                AFTER_LOCAL_CLUSTER.to_vec()
+            } else {
+                Vec::new()
+            },
+        }))
+    }
+
+    async fn handle_remove_search_attributes(
+        &self,
+        request: Option<Request<operatorservice::RemoveSearchAttributesRequest>>,
+    ) -> Result<Response<operatorservice::RemoveSearchAttributesResponse>, Status> {
+        let request = request.ok_or_else(|| Status::invalid_argument("Request is nil."))?;
+        let headers = metadata_to_header_map(request.metadata());
+        let req = request.into_inner();
+        self.inner
+            .remove_search_attributes(&headers, &req.namespace, req.search_attributes)
+            .await?;
+        Ok(Response::new(
+            operatorservice::RemoveSearchAttributesResponse {},
+        ))
+    }
+}
+
+// The single-cluster cursor has just one position after the first page. A
+// full last page still emits a token, but consuming it always terminates.
+// PostgreSQL omits the name used for its cursor from the selected columns
+// (common/persistence/sql/sqlplugin/postgresql/cluster_metadata.go:21-24,91-106
+// and common/persistence/sql/cluster_metadata.go:51-58 @ v1.32.0).
+const AFTER_LOCAL_CLUSTER: &[u8] = &[1];
+
+fn cluster_page_size(size: i32) -> i32 {
+    // service/frontend/operator_handler.go:722-724 and service/frontend/admin_handler.go:77 @ v1.32.0
+    if size <= 0 { 100 } else { size }
 }
 
 #[tonic::async_trait]
@@ -71,9 +145,9 @@ impl OperatorServiceGrpcApi for OperatorServiceGrpc {
 
     async fn remove_search_attributes(
         &self,
-        _request: Request<operatorservice::RemoveSearchAttributesRequest>,
+        request: Request<operatorservice::RemoveSearchAttributesRequest>,
     ) -> Result<Response<operatorservice::RemoveSearchAttributesResponse>, Status> {
-        Err(Status::unimplemented("remove_search_attributes"))
+        self.handle_remove_search_attributes(Some(request)).await
     }
 
     async fn list_search_attributes(
@@ -169,9 +243,9 @@ impl OperatorServiceGrpcApi for OperatorServiceGrpc {
 
     async fn list_clusters(
         &self,
-        _request: Request<operatorservice::ListClustersRequest>,
+        request: Request<operatorservice::ListClustersRequest>,
     ) -> Result<Response<operatorservice::ListClustersResponse>, Status> {
-        Err(Status::unimplemented("list_clusters"))
+        self.handle_list_clusters(Some(request)).await
     }
 
     async fn get_nexus_endpoint(
@@ -288,6 +362,7 @@ mod tests {
 
     use anyhow::Result;
     use async_trait::async_trait;
+    use proptest::prelude::*;
     use tokio::sync::Notify;
 
     use super::*;
@@ -298,6 +373,186 @@ mod tests {
         },
         operator_service::{InMemoryOperatorApi, NamespaceDeletionApi, OperatorApi},
     };
+
+    async fn operator() -> OperatorServiceGrpc {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        namespaces
+            .insert(ResolvedNamespace::default())
+            .await
+            .unwrap();
+        OperatorServiceGrpc::new(OperatorService::new(
+            Arc::new(
+                InMemoryOperatorApi::new("local", "test")
+                    .with_cluster_metadata(32, "127.0.0.1:7233".to_owned()),
+            ),
+            Arc::new(EdgeInterceptors::permissive(namespaces)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn absent_operator_requests_are_invalid() {
+        let grpc = operator().await;
+        for error in [
+            grpc.handle_list_clusters(None).await.unwrap_err(),
+            grpc.handle_remove_search_attributes(None)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(error.message(), "Request is nil.");
+        }
+    }
+
+    // Feature: temporal-v1.32-compatibility, Property 10
+    // Every page size lists the local cluster exactly once and then terminates.
+    proptest! {
+        #[test]
+        fn list_clusters_terminates(size in prop_oneof![Just(1i32), Just(0), any::<i32>()]) {
+            tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+                let grpc = operator().await;
+                let first = grpc.list_clusters(Request::new(operatorservice::ListClustersRequest {
+                    page_size: size, ..Default::default()
+                })).await.unwrap().into_inner();
+                assert_eq!(cluster_page_size(size), if size <= 0 { 100 } else { size });
+                assert_eq!(first.clusters, [operatorservice::ClusterMetadata {
+                    cluster_name: "local".to_owned(), cluster_id: "local".to_owned(),
+                    address: "127.0.0.1:7233".to_owned(), http_address: String::new(),
+                    initial_failover_version: 0, history_shard_count: 32,
+                    is_connection_enabled: true, is_replication_enabled: false,
+                }]);
+                assert_eq!(!first.next_page_token.is_empty(), size == 1);
+                if size == 1 {
+                    let next = grpc.list_clusters(Request::new(operatorservice::ListClustersRequest {
+                        page_size: size, next_page_token: first.next_page_token,
+                    })).await.unwrap().into_inner();
+                    assert!(next.clusters.is_empty() && next.next_page_token.is_empty());
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn list_clusters_refuses_malformed_tokens() {
+        let error = operator()
+            .await
+            .list_clusters(Request::new(operatorservice::ListClustersRequest {
+                next_page_token: b"bogus".to_vec(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(
+            error
+                .message()
+                .starts_with("error deserializing page token: Error in deserialization: ")
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_search_attributes_checks_namespace_and_names_before_writing() {
+        let grpc = operator().await;
+        grpc.add_search_attributes(Request::new(operatorservice::AddSearchAttributesRequest {
+            namespace: "default".into(),
+            search_attributes: ["Paid", "Bool01"]
+                .into_iter()
+                .map(|name| (name.to_owned(), IndexedValueType::Bool as i32))
+                .collect(),
+        }))
+        .await
+        .unwrap();
+        let remove = |ns: &str, names: &[&str]| {
+            grpc.remove_search_attributes(Request::new(
+                operatorservice::RemoveSearchAttributesRequest {
+                    namespace: ns.to_owned(),
+                    search_attributes: names.iter().map(|s| (*s).to_owned()).collect(),
+                },
+            ))
+        };
+        let list = || {
+            grpc.list_search_attributes(Request::new(
+                operatorservice::ListSearchAttributesRequest {
+                    namespace: "default".into(),
+                },
+            ))
+        };
+        let long = "x".repeat(crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH + 1);
+        for (ns, names, code, message) in [
+            (
+                long.as_str(),
+                vec![],
+                tonic::Code::InvalidArgument,
+                "Namespace length exceeds limit.",
+            ),
+            (
+                "missing",
+                vec![],
+                tonic::Code::NotFound,
+                "Namespace missing is not found.",
+            ),
+            (
+                "",
+                vec![],
+                tonic::Code::InvalidArgument,
+                "SearchAttributes are not set on request.",
+            ),
+            (
+                "default",
+                vec![],
+                tonic::Code::InvalidArgument,
+                "SearchAttributes are not set on request.",
+            ),
+            (
+                "",
+                vec!["WorkflowId"],
+                tonic::Code::InvalidArgument,
+                "Namespace is not set on request.",
+            ),
+            (
+                "default",
+                vec!["Paid", "missing", "WorkflowId", "RunId"],
+                tonic::Code::InvalidArgument,
+                "Unable to remove non-custom search attributes: WorkflowId.",
+            ),
+            (
+                "default",
+                vec!["BuildIds"],
+                tonic::Code::InvalidArgument,
+                "Unable to remove non-custom search attributes: BuildIds.",
+            ),
+            (
+                "default",
+                vec!["Keyword10"],
+                tonic::Code::InvalidArgument,
+                "Unable to remove non-custom search attributes: Keyword10.",
+            ),
+        ] {
+            let err = remove(ns, &names).await.unwrap_err();
+            assert_eq!(err.code(), code);
+            assert_eq!(err.message(), message);
+        }
+        assert_eq!(
+            list().await.unwrap().into_inner().custom_attributes.len(),
+            2
+        );
+        for names in [
+            &["Paid", "Paid", "Bool01"][..],
+            &["Paid", "Unknown", "Keyword11", ""],
+        ] {
+            assert_eq!(
+                remove("default", names).await.unwrap().into_inner(),
+                operatorservice::RemoveSearchAttributesResponse {}
+            );
+            assert!(
+                list()
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .custom_attributes
+                    .is_empty()
+            );
+        }
+    }
 
     #[derive(Debug, Default)]
     struct RecordingNamespaceDeletion {

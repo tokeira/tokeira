@@ -5,6 +5,8 @@
 //! these types). The trait and DTOs live here in `tokeira-projection` because
 //! projection is the authoritative owner of visibility state.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -166,6 +168,17 @@ pub trait VisibilityApi: Send + Sync + 'static {
 
     /// Apply the durable deletion tombstone produced by authoritative storage.
     async fn apply_deletion(&self, tombstone: ProjectionRecord) -> Result<()>;
+
+    /// Active definitions in one namespace snapshot for Describe. A retired
+    /// key must leave the other keys visible, so admission's first missing
+    /// key response cannot serve this read. Only deployments without a
+    /// registry return `None`.
+    async fn registered_search_attributes(
+        &self,
+        _namespace_id: NamespaceId,
+    ) -> Result<Option<HashMap<String, SearchAttrType>>> {
+        Ok(None)
+    }
 
     /// Look up the type each of `keys` is registered with in the namespace, so
     /// the edge can check the search attributes a request sets as v1.31.0 does:

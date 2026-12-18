@@ -80,6 +80,12 @@ impl VisibilityStore for FailingStore {
     async fn register_attr(&self, _: NamespaceId, _: String, _: SearchAttrType) -> Result<AttrId> {
         unreachable!()
     }
+    async fn registered_attrs(&self, _: NamespaceId) -> Result<Vec<(String, SearchAttrType)>> {
+        Err(self.failure("registry offline"))
+    }
+    async fn unregister_attrs(&self, _: NamespaceId, _: &[String]) -> Result<()> {
+        unreachable!()
+    }
     async fn get_row(&self, _: RunKey) -> Option<ExecutionRow> {
         unreachable!()
     }

@@ -6,6 +6,8 @@
 //! encoding, and namespace resolution happen here so that the store
 //! implementations stay purely mechanical.
 
+use std::collections::HashMap;
+
 use crate::visibility_api::{
     ActivityExecutionSummary, CountActivityExecutionsRequest, CountActivityExecutionsResponse,
     CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse, GroupCount,
@@ -21,7 +23,8 @@ use crate::{
     filter::{CompiledQuery, QueryRefusal, QuerySurface, SqlFailure, compile_query},
     store::VisibilityStore,
     types::{
-        CountResult, GroupByField, PageBounds, PageToken, RollupDimension, SortOrder, SystemField,
+        CountResult, GroupByField, PageBounds, PageToken, RollupDimension, SearchAttrType,
+        SortOrder, SystemField,
     },
 };
 
@@ -279,6 +282,19 @@ where
         self.store.apply_deletion(&tombstone).await
     }
 
+    async fn registered_search_attributes(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Option<HashMap<String, SearchAttrType>>> {
+        Ok(Some(
+            self.store
+                .registered_attrs(namespace_id)
+                .await?
+                .into_iter()
+                .collect(),
+        ))
+    }
+
     async fn search_attribute_types(
         &self,
         namespace_id: NamespaceId,
@@ -362,7 +378,7 @@ mod tests {
     use super::*;
     use crate::{
         memory::InMemoryVisibilityStore, sink::ProjectionSink, store::VisibilityStore,
-        types::SearchAttrType, visibility_sink::VisibilitySink,
+        visibility_sink::VisibilitySink,
     };
     use time::OffsetDateTime;
     use tokeira_storage::{ProjectionContext, ProjectionRecord};
@@ -388,6 +404,21 @@ mod tests {
                 .expect("register custom SA");
         }
         let svc = VisibilityQueryService::new(store);
+        assert_eq!(
+            svc.registered_search_attributes(namespace_id)
+                .await
+                .unwrap(),
+            Some(HashMap::from([
+                ("CustomKeywordField".into(), SearchAttrType::Keyword),
+                ("CustomIntField".into(), SearchAttrType::Int),
+            ]))
+        );
+        assert_eq!(
+            svc.registered_search_attributes(NamespaceId(Uuid::from_u128(8)))
+                .await
+                .unwrap(),
+            Some(HashMap::new())
+        );
         let keys = |names: &[&str]| {
             names
                 .iter()

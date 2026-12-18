@@ -138,6 +138,29 @@ where
             .register_attr(namespace_id, name, attr_type)
             .await
     }
+    async fn registered_attrs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>> {
+        self.store.registered_attrs(namespace_id).await
+    }
+    async fn unregister_attrs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
+        self.store.unregister_attrs(namespace_id, names).await
+    }
+    async fn projection_attr(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        name: &str,
+        value_type: SearchAttrType,
+    ) -> Result<Option<AttrDescriptor>> {
+        self.store
+            .projection_attr(namespace_id, name, value_type)
+            .await
+    }
     async fn get_row(&self, run_key: tokeira_types::RunKey) -> Option<ExecutionRow> {
         self.store.get_row(run_key).await
     }
@@ -177,7 +200,11 @@ where
         for (name, value) in &record.context.search_attributes.0 {
             let Some(attr) = self
                 .store
-                .resolve_attr(record.context.namespace_id, name)
+                .projection_attr(
+                    record.context.namespace_id,
+                    name,
+                    search_attr_type_of(value),
+                )
                 .await?
             else {
                 projection_metrics::record_sink_error_with_kind(
@@ -210,7 +237,11 @@ where
                 }
                 let Some(attr) = self
                     .store
-                    .resolve_attr(record.context.namespace_id, name)
+                    .projection_attr(
+                        record.context.namespace_id,
+                        name,
+                        search_attr_type_of(previous_value),
+                    )
                     .await?
                 else {
                     continue;
@@ -522,6 +553,81 @@ mod tests {
                 Ok(())
             })?;
         }
+    }
+
+    // Feature: temporal-v1.32-compatibility, Property 11
+    // A different name never sees a value. Only a new image can change its indexed type.
+    proptest! {
+        #[test]
+        fn reprojection_uses_the_current_type_for_the_same_name(text in "[a-z]{1,24}", seq in 2..100u64) {
+            tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+                let ns = NamespaceId(Uuid::from_u128(1));
+                let store = InMemoryVisibilityStore::default();
+                let sink = VisibilitySink::new(store.clone());
+                let name = "CustomKeyword".to_owned();
+                let names = std::slice::from_ref(&name);
+                let other = NamespaceId(Uuid::from_u128(2));
+                store.register_attr(other, name.clone(), SearchAttrType::Keyword).await.unwrap();
+                let value = SearchAttrValue::Keyword(text.clone());
+                let mut record = record_with_search_attr(ns, value.clone());
+                let id = store.register_attr(ns, name.clone(), SearchAttrType::Keyword).await.unwrap();
+                sink.apply(&record, 0).await.unwrap();
+                store.unregister_attrs(ns, names).await.unwrap();
+                assert!(store.resolve_attr(ns, &name).await.unwrap().is_none());
+                assert!(store.registered_attrs(ns).await.unwrap().is_empty());
+                assert_eq!(store.registered_attrs(other).await.unwrap(), [(name.clone(), SearchAttrType::Keyword)]);
+                let list = || async {
+                    store.list_executions(ns, &CompiledFilter { archetype: None, expr: None }, SortOrder::Workflow,
+                        &PageBounds { limit: 1, after: None }).await.unwrap().rows.remove(0).search_attributes
+                };
+                assert!(list().await.0.is_empty());
+                record.transition_seq = TransitionSeq(seq);
+                sink.apply(&record, 0).await.unwrap();
+                assert_ne!(store.register_attr(ns, "Other".into(), SearchAttrType::Keyword).await.unwrap(), id);
+                assert!(list().await.0.is_empty());
+                assert_eq!(store.register_attr(ns, name.clone(), SearchAttrType::Keyword).await.unwrap(), id);
+                assert_eq!(list().await.0[&name], value);
+                store.unregister_attrs(ns, names).await.unwrap();
+                store.register_attr(ns, name.clone(), SearchAttrType::Text).await.unwrap();
+                assert!(list().await.0.is_empty());
+                record.transition_seq = TransitionSeq(seq + 1);
+                sink.apply(&record, 0).await.unwrap();
+                assert_eq!(list().await.0[&name], SearchAttrValue::Text(text));
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn restoring_text_registration_resumes_string_normalization() {
+        let ns = NamespaceId(Uuid::from_u128(1));
+        let store = InMemoryVisibilityStore::default();
+        let name = "CustomKeyword".to_owned();
+        store
+            .register_attr(ns, name.clone(), SearchAttrType::Text)
+            .await
+            .unwrap();
+        store
+            .unregister_attrs(ns, std::slice::from_ref(&name))
+            .await
+            .unwrap();
+        store
+            .register_attr(ns, name.clone(), SearchAttrType::Text)
+            .await
+            .unwrap();
+        let record = record_with_search_attr(ns, SearchAttrValue::Keyword("blue".into()));
+        VisibilitySink::new(store.clone())
+            .apply(&record, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_row(record.run_key)
+                .await
+                .unwrap()
+                .search_attributes
+                .0[&name],
+            SearchAttrValue::Text("blue".into())
+        );
     }
 
     #[tokio::test]

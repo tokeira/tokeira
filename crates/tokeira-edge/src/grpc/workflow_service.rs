@@ -1453,15 +1453,33 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         debug!(workflow_id = %edge_req.workflow_id, "describe_workflow_execution");
         let edge_resp = self
             .inner
-            .describe_workflow_execution(&headers, edge_req)
+            .describe_workflow_execution_with_types(&headers, edge_req)
             .await;
         match edge_resp {
-            Ok(resp) => {
+            Ok((resp, types)) => {
                 debug!("describe_workflow_execution success");
-                Ok(Response::new(translate::describe_response_to_proto_at(
-                    resp,
-                    self.inner.clock().now(),
-                )))
+                let mut response =
+                    translate::describe_response_to_proto_at(resp, self.inner.clock().now());
+                if let Some(attrs) = response
+                    .workflow_execution_info
+                    .as_mut()
+                    .and_then(|info| info.search_attributes.as_mut())
+                {
+                    // Domain conversion infers metadata from the stored variant.
+                    // A registry answer replaces that inference without parsing
+                    // the data (common/searchattribute/search_attirbute.go:31-43 @ v1.32.0).
+                    for (name, kind) in types {
+                        if let Some(value) = attrs.indexed_fields.get_mut(&name) {
+                            value.metadata.insert(
+                                "type".into(),
+                                crate::search_attribute_admission::type_name(kind)
+                                    .as_bytes()
+                                    .to_vec(),
+                            );
+                        }
+                    }
+                }
+                Ok(Response::new(response))
             }
             Err(e) => {
                 debug!(error = %e, "describe_workflow_execution failed");

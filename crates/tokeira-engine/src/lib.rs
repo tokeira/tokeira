@@ -350,6 +350,12 @@ pub enum BootstrapNexusEndpointTarget {
 
 struct VisibilityRegistryOperatorApi<V> {
     inner: InMemoryOperatorApi,
+    // Keep concurrent local adds and removals in the same order in the
+    // projection registry and the user catalog. A caller's gRPC deadline
+    // drops the handler future, releasing the guard or cancelling its wait
+    // because Tokio's Mutex::lock removes a cancelled waiter. Without a
+    // deadline this can wait indefinitely like any other DSQL call.
+    catalog_write: tokio::sync::Mutex<()>,
     visibility_store: V,
     declared_search_attributes: Vec<(String, SearchAttrType)>,
     namespaces: Arc<dyn NamespaceCache>,
@@ -363,6 +369,7 @@ impl<V> VisibilityRegistryOperatorApi<V> {
     ) -> Self {
         Self {
             inner,
+            catalog_write: tokio::sync::Mutex::new(()),
             visibility_store,
             declared_search_attributes: Vec::new(),
             namespaces,
@@ -388,7 +395,45 @@ where
         &self,
         namespace: Option<&str>,
     ) -> Result<Vec<SearchAttributeDefinition>> {
-        self.inner.list_search_attributes(namespace).await
+        let Some(namespace) = namespace else {
+            return self.inner.list_search_attributes(None).await;
+        };
+        // A different frontend can commit a removal. Use the same namespace
+        // index as query admission so a local cache cannot expose a retired name.
+        let ns = self
+            .namespaces
+            .get(namespace)
+            .await?
+            .with_context(|| format!("namespace {namespace} not found"))?;
+        let definitions = self
+            .visibility_store
+            .registered_attrs(ns.namespace_id)
+            .await?;
+        Ok(definitions
+            .into_iter()
+            .filter(|(name, _)| {
+                !tokeira_projection::STANDARD_SEARCH_ATTRIBUTES
+                    .iter()
+                    .any(|attr| attr.name == name)
+                    && !self
+                        .declared_search_attributes
+                        .iter()
+                        .any(|(declared, _)| declared == name)
+            })
+            .map(|(name, kind)| SearchAttributeDefinition {
+                name,
+                attr_type: match kind {
+                    SearchAttrType::Keyword => "keyword",
+                    SearchAttrType::KeywordList => "keyword_list",
+                    SearchAttrType::Int => "int",
+                    SearchAttrType::Bool => "bool",
+                    SearchAttrType::Double => "double",
+                    SearchAttrType::Datetime => "datetime",
+                    SearchAttrType::Text => "text",
+                }
+                .to_owned(),
+            })
+            .collect())
     }
 
     async fn upsert_search_attribute(
@@ -397,6 +442,7 @@ where
         attr: SearchAttributeDefinition,
     ) -> Result<()> {
         let attr_type = visibility_search_attr_type(&attr.attr_type)?;
+        let _write = self.catalog_write.lock().await;
         // OperatorService mutates the user-visible catalog, but projection is
         // the authority that makes a field queryable. Register first so a
         // successful AddSearchAttributes response cannot expose an attribute
@@ -415,9 +461,43 @@ where
         self.inner.upsert_search_attribute(namespace, attr).await
     }
 
-    async fn remove_search_attribute(&self, namespace: &str, attr_name: &str) -> Result<()> {
+    async fn has_custom_attribute(
+        &self,
+        _namespace: &str,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .visibility_store
+            .resolve_attr(namespace_id, name)
+            .await?
+            .is_some())
+    }
+
+    async fn remove_search_attributes(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
+        // CHASM declarations also occupy registry rows, but are owned by
+        // component libraries and never installed by an operator.
+        let custom = names
+            .iter()
+            .filter(|name| {
+                !self
+                    .declared_search_attributes
+                    .iter()
+                    .any(|(declared, _)| declared == *name)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let _write = self.catalog_write.lock().await;
+        self.visibility_store
+            .unregister_attrs(namespace_id, &custom)
+            .await?;
         self.inner
-            .remove_search_attribute(namespace, attr_name)
+            .remove_search_attributes(namespace, namespace_id, names)
             .await
     }
 
@@ -3190,6 +3270,16 @@ type ServerStack = (
     Option<Arc<WireCoverageRecorder>>,
 );
 
+// The embedded transport uses port zero and a wildcard listener does not
+// identify a reachable host. Neither is an address to advertise to operators.
+fn frontend_address(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() || addr.port() == 0 {
+        String::new()
+    } else {
+        addr.to_string()
+    }
+}
+
 #[derive(Debug)]
 enum StackTransport {
     Network(SocketAddr),
@@ -4713,7 +4803,15 @@ where
     );
     let operator_api = Arc::new(
         VisibilityRegistryOperatorApi::new(
-            InMemoryOperatorApi::new("tokeira-local", tokeira_build_info::SERVER_VERSION),
+            InMemoryOperatorApi::new(
+                effective_config.infrastructure.cluster_name.clone(),
+                tokeira_build_info::SERVER_VERSION,
+            )
+            .with_cluster_metadata(
+                i32::try_from(effective_config.infrastructure.placement.shard_count)
+                    .context("history shard count exceeds the Temporal API range")?,
+                frontend_address(advertised_addr),
+            ),
             operator_visibility_store,
             namespaces.clone(),
         )

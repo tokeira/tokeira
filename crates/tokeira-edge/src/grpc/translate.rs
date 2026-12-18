@@ -4490,8 +4490,9 @@ pub(crate) fn translate_checked_completion(
     // namespace inherit it (workflow_task_completed_handler.go @ v1.31.0).
     let request_namespace = req.namespace.clone();
 
-    // Leftover messages can shift a close command. Keep measurements and
-    // annotations beside their command until its final index is known.
+    // Leftover messages can shift a close command. Keep measurements,
+    // annotations and original search attributes beside their command until
+    // its final index is known.
     let mut commands = Vec::new();
     let mut stopped = false;
     for (index, mut cmd) in req.commands.into_iter().enumerate() {
@@ -4530,17 +4531,22 @@ pub(crate) fn translate_checked_completion(
         };
         let sizes = command_payload_sizes(&cmd);
         if let Some((_, sentinel)) = refusal.take_if(|(failed, _)| *failed == index) {
-            commands.push((sentinel, sizes, annotations));
+            commands.push((sentinel, sizes, annotations, None));
             stopped = true;
             break;
         }
         if let Some(missing) = missing_attributes(&cmd) {
-            commands.push((missing, sizes, annotations));
+            commands.push((missing, sizes, annotations, None));
             stopped = true;
             break;
         }
-        match proto_command_to_workflow_command_with_identities(cmd, &request_namespace, identities)
-        {
+        let mut search_attributes = None;
+        match proto_command_to_workflow_command_with_identities(
+            cmd,
+            &request_namespace,
+            identities,
+            &mut search_attributes,
+        ) {
             Ok(WorkflowCommand::ProtocolMessage { message_id, .. }) => {
                 // Resolve the body from the messages index. A command
                 // referencing an ABSENT message id cannot be resolved here, so
@@ -4566,6 +4572,7 @@ pub(crate) fn translate_checked_completion(
                         },
                         sizes,
                         annotations,
+                        None,
                     ));
                 } else {
                     commands.push((
@@ -4577,10 +4584,11 @@ pub(crate) fn translate_checked_completion(
                         },
                         CommandPayloadSizes::default(),
                         annotations,
+                        None,
                     ));
                 }
             }
-            Ok(cmd) => commands.push((cmd, sizes, annotations)),
+            Ok(cmd) => commands.push((cmd, sizes, annotations, search_attributes)),
             Err(e) => return Err(e),
         }
     }
@@ -4607,6 +4615,7 @@ pub(crate) fn translate_checked_completion(
             },
             CommandPayloadSizes::default(),
             None,
+            None,
         ));
     }
     let mut leftover_commands = Vec::new();
@@ -4624,12 +4633,13 @@ pub(crate) fn translate_checked_completion(
                 },
                 sizes,
                 None,
+                None,
             ));
         }
     }
     let close_at = commands
         .iter()
-        .position(|(command, _, _)| {
+        .position(|(command, _, _, _)| {
             matches!(
                 command.semantic_command(),
                 WorkflowCommand::CompleteWorkflow { .. }
@@ -4643,15 +4653,21 @@ pub(crate) fn translate_checked_completion(
         commands.insert(close_at + offset, command);
     }
     let mut command_annotations = BTreeMap::new();
+    let mut command_search_attributes = BTreeMap::new();
     let (commands, command_sizes): (Vec<_>, Vec<_>) = commands
         .into_iter()
         .enumerate()
-        .map(|(index, (command, sizes, annotations))| {
-            if let Some(annotations) = annotations {
-                command_annotations.insert(index, annotations);
-            }
-            (command, sizes)
-        })
+        .map(
+            |(index, (command, sizes, annotations, search_attributes))| {
+                if let Some(attributes) = search_attributes {
+                    command_search_attributes.insert(index, attributes);
+                }
+                if let Some(annotations) = annotations {
+                    command_annotations.insert(index, annotations);
+                }
+                (command, sizes)
+            },
+        )
         .unzip();
     let remaining_messages: Vec<ProtocolMessageDto> = Vec::new();
     let CompletionRequestFields {
@@ -4706,6 +4722,7 @@ pub(crate) fn translate_checked_completion(
             .is_some_and(|capabilities| capabilities.discard_speculative_workflow_task_with_events),
         commands,
         command_annotations,
+        command_search_attributes,
         command_sizes,
         paginated,
         completion_deployment,
@@ -7688,16 +7705,18 @@ pub fn proto_command_to_workflow_command(
         cmd,
         default_namespace,
         &tokeira_types::RandomIdentities,
+        &mut None,
     )
 }
 
 /// Allocate command-owned successors and Nexus IDs outside the deterministic kernel.
 // Both legacy compatibility flags are still observable in history.
 #[allow(deprecated)]
-pub(crate) fn proto_command_to_workflow_command_with_identities(
+fn proto_command_to_workflow_command_with_identities(
     cmd: command::Command,
     default_namespace: &str,
     identities: &dyn tokeira_types::IdentitySource,
+    original_attributes: &mut Option<proto_common::SearchAttributes>,
 ) -> Result<WorkflowCommand, ProtoConversionError> {
     use command::command::Attributes;
 
@@ -7767,9 +7786,9 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
             })
         }
         Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(attrs)) => {
+            *original_attributes = attrs.search_attributes;
             Ok(WorkflowCommand::UpsertSearchAttributesPatch(
-                attrs
-                    .search_attributes
+                original_attributes
                     .as_ref()
                     .map(search_attributes_patch_to_domain)
                     .transpose()?
@@ -7859,6 +7878,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .map(task_queue_to_domain)
                 .unwrap_or_default();
             let backoff = proto_duration_to_time(attrs.backoff_start_interval.as_ref());
+            *original_attributes = attrs.search_attributes;
             let command = WorkflowCommand::ContinueAsNew {
                 inherit_build_id: attrs.inherit_build_id,
                 new_run_id: RunId(identities.next_uuid()),
@@ -7876,8 +7896,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     .map(payloads_to_domain)
                     .unwrap_or_default(),
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-                search_attributes: attrs
-                    .search_attributes
+                search_attributes: original_attributes
                     .as_ref()
                     .map(search_attributes_to_domain)
                     .transpose()?
@@ -7934,6 +7953,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .map(|value| value.as_ref().map(versioning_override_to_kernel))
                 .map_err(|error| error.to_string())
                 .transpose();
+            *original_attributes = attrs.search_attributes;
             Ok(WorkflowCommand::StartChildWorkflow {
                 inherit_build_id: attrs.inherit_build_id,
                 versioning_override,
@@ -7955,8 +7975,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     .unwrap_or_default(),
                 header: attrs.header.as_ref().map(headers_to_domain),
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-                search_attributes: attrs
-                    .search_attributes
+                search_attributes: original_attributes
                     .as_ref()
                     .map(search_attributes_to_domain)
                     .transpose()?
@@ -13483,6 +13502,7 @@ mod tests {
     fn cluster_info_populated() {
         let proto = cluster_info_to_proto(ClusterInfo {
             cluster_name: "tokeira-local".to_string(),
+            address: String::new(),
             version: "0.1.0+abcdef12".to_string(),
             notes: vec!["in-memory operator api".to_string()],
             shard_count: 1,

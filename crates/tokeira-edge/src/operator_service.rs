@@ -4,9 +4,15 @@
 //! uses the immutable record ID; a conditional deadline makes retries and restart
 //! recovery share the same post-reclaim delay.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokeira_kernel::deadline_after;
+use tokeira_projection::STANDARD_SEARCH_ATTRIBUTES;
+use tokeira_types::NamespaceId;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -220,6 +226,8 @@ pub struct SearchAttributeDefinition {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterInfo {
     pub cluster_name: String,
+    /// Advertisable gRPC endpoint, empty when this deployment has no public listener.
+    pub address: String,
     pub version: String,
     pub notes: Vec<String>,
     pub shard_count: i32,
@@ -241,7 +249,21 @@ pub trait OperatorApi: Send + Sync + 'static {
         attr: SearchAttributeDefinition,
     ) -> Result<()>;
 
-    async fn remove_search_attribute(&self, namespace: &str, attr_name: &str) -> Result<()>;
+    /// Check an exact alias before treating a SQL field name as non-custom.
+    async fn has_custom_attribute(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<bool>;
+
+    /// Remove the validated set together, scoped to the namespace authorized by the edge.
+    async fn remove_search_attributes(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        names: &[String],
+    ) -> Result<()>;
 
     /// Seed a namespace's system/predefined search attributes so visibility
     /// queries in it resolve the map-backed predefined fields. Invoked when a
@@ -276,6 +298,7 @@ impl InMemoryOperatorApi {
         Self {
             cluster_info: RwLock::new(ClusterInfo {
                 cluster_name: cluster_name.into(),
+                address: String::new(),
                 version: server_version.into(),
                 notes: vec!["in-memory operator api".to_string()],
                 shard_count: 1,
@@ -288,6 +311,13 @@ impl InMemoryOperatorApi {
             }),
             attrs: RwLock::new(BTreeMap::new()),
         }
+    }
+    /// Supply the effective placement and listener before sharing the catalog.
+    pub fn with_cluster_metadata(mut self, shard_count: i32, address: String) -> Self {
+        let info = self.cluster_info.get_mut();
+        info.shard_count = shard_count;
+        info.address = address;
+        self
     }
 }
 
@@ -327,11 +357,50 @@ impl OperatorApi for InMemoryOperatorApi {
         Ok(())
     }
 
-    async fn remove_search_attribute(&self, namespace: &str, attr_name: &str) -> Result<()> {
+    async fn has_custom_attribute(
+        &self,
+        namespace: &str,
+        _namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .attrs
+            .read()
+            .await
+            .get(namespace)
+            .is_some_and(|attrs| attrs.contains_key(name)))
+    }
+
+    async fn remove_search_attributes(
+        &self,
+        namespace: &str,
+        _namespace_id: NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
         if let Some(attrs) = self.attrs.write().await.get_mut(namespace) {
-            attrs.remove(attr_name);
+            for name in names {
+                attrs.remove(name);
+            }
         }
         Ok(())
+    }
+}
+
+// SQL preallocates these names even when a namespace has no custom aliases
+// (common/searchattribute/sadefs/constants.go:253-261,352-365 @ v1.32.0).
+fn sql_field(name: &str) -> bool {
+    let Some((kind, suffix)) = name.split_at_checked(name.len().saturating_sub(2)) else {
+        return false;
+    };
+    match kind {
+        "Keyword" => matches!(
+            suffix,
+            "01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09" | "10"
+        ),
+        "Bool" | "Int" | "Double" | "Datetime" | "Text" | "KeywordList" => {
+            matches!(suffix, "01" | "02" | "03")
+        }
+        _ => false,
     }
 }
 
@@ -596,24 +665,70 @@ impl OperatorService {
             .map_err(EdgeError::from)
     }
 
-    pub async fn remove_search_attribute(
+    /// Authorize the operator RPC separately from WorkflowService discovery.
+    pub async fn list_clusters(&self, headers: &HeaderMap) -> EdgeResult<ClusterInfo> {
+        self.interceptors
+            .begin(headers, None, Action::ListClusters, false)
+            .await?;
+        self.api.cluster_info().await.map_err(EdgeError::from)
+    }
+
+    /// Validate in request order before changing any definition. A nonempty
+    /// namespace is resolved even for an empty list. The SQL handler checks
+    /// an omitted namespace only after the list (common/rpc/interceptor/namespace_validator.go:303-314
+    /// and service/frontend/operator_handler.go:335-342,431-467 @ v1.32.0).
+    pub async fn remove_search_attributes(
         &self,
         headers: &HeaderMap,
         namespace: &str,
-        attr_name: &str,
+        names: Vec<String>,
     ) -> EdgeResult<()> {
-        let _ctx = self
+        let ctx = self
             .interceptors
             .begin(
                 headers,
-                Some(namespace),
+                (!namespace.is_empty()).then_some(namespace),
                 Action::RemoveSearchAttributes,
                 false,
             )
             .await?;
-
+        if names.is_empty() {
+            return Err(EdgeError::BadRequest(
+                "SearchAttributes are not set on request.".into(),
+            ));
+        }
+        if namespace.is_empty() {
+            return Err(EdgeError::BadRequest(
+                "Namespace is not set on request.".into(),
+            ));
+        }
+        let namespace_id = ctx.namespace_id()?;
+        let mut unique = BTreeSet::new();
+        for name in names {
+            if unique.contains(&name) {
+                continue;
+            }
+            // An alias may itself be called Bool01. Unknown names have no
+            // mapping to delete and succeed, including a retry after success
+            // (service/frontend/operator_handler.go:443-459 @ v1.32.0).
+            if STANDARD_SEARCH_ATTRIBUTES
+                .iter()
+                .any(|attr| attr.name == name)
+                || (sql_field(&name)
+                    && !self
+                        .api
+                        .has_custom_attribute(namespace, namespace_id, &name)
+                        .await?)
+            {
+                return Err(EdgeError::BadRequest(format!(
+                    "Unable to remove non-custom search attributes: {name}."
+                )));
+            }
+            unique.insert(name);
+        }
+        let names = unique.into_iter().collect::<Vec<_>>();
         self.api
-            .remove_search_attribute(namespace, attr_name)
+            .remove_search_attributes(namespace, namespace_id, &names)
             .await
             .map_err(EdgeError::from)
     }

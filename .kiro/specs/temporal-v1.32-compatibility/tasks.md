@@ -250,6 +250,24 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     and Property 2 (target equals claim) green; bar green.
     - _Requirements: 11.7, 8.5_
 
+- [x] 8. Local cluster discovery and custom search attribute removal
+  - [x] 8.1 Wire cluster metadata through the engine and operator endpoint.
+    DONE. The running configuration supplies the identity and placement. The
+    edge checks malformed cursors and Property 10 covers page sizes.
+    - _Requirements: 13.1–13.6_
+  - [x] 8.2 Remove namespace definitions and preserve typed visibility values.
+    DONE. Registry deletion uses the supplied keys. Property 11 checks name
+    isolation and typing on the next write. Workflow commands and visibility
+    writes use registered types. The DSQL integration cases are compile-checked
+    only.
+    - _Requirements: 14.6–14.13_
+  - [x] 8.3 Validate removal through OperatorService and check both calls end to end.
+    DONE. The edge tests cover error precedence and retries. Engine tests exercise
+    discovery, queries, List and Describe for scheduled runs, standalone
+    activities and stored Keyword values. The feature matrix, generated pages
+    and readiness inventory describe the supported calls.
+    - _Requirements: 13.1–13.6, 14.1–14.14_
+
 ## Task Dependency Graph
 
 ```json
@@ -264,7 +282,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   "5.5": ["1.14", "4.6"], "5.6": ["1.14", "4.6"], "5.7": ["1.14", "4.6"],
   "6.1": ["4.6"], "6.2": ["5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7"], "6.3": ["6.1", "6.2"],
   "7.1": ["6.3", "3.6"], "7.2": ["7.1"], "7.3": ["7.1"], "7.4": ["7.1"], "7.5": ["7.1"], "7.6": ["7.1"],
-  "7.7": ["7.2", "7.3", "7.4", "7.5", "7.6"]
+  "7.7": ["7.2", "7.3", "7.4", "7.5", "7.6"],
+  "8.1": ["1.14"], "8.2": ["1.14"], "8.3": ["8.1", "8.2"]
 }
 ```
 

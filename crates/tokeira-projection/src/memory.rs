@@ -24,7 +24,8 @@ use crate::{
         AttrDescriptor, AttrId, CompareOp, CompiledFilter, CountResult, ExecutionRow, FieldRef,
         FilterExpr, FilterValue, GroupByField, ListResult, NAMESPACE_DIVISION, PageBounds,
         PageToken, RollupCounter, RollupDelta, RollupDimension, SearchAttrType, SortOrder,
-        SystemField, VisibilitySnapshot, text_search_tokens, visibility_version_is_newer,
+        SystemField, VisibilitySnapshot, search_attr_type_of, text_search_tokens,
+        visibility_version_is_newer,
     },
 };
 
@@ -55,7 +56,11 @@ struct VisibilityState {
     sa_datetime_idx: HashMap<(NamespaceId, AttrId, i128), HashSet<RunKey>>,
     sa_text_idx: HashMap<(NamespaceId, AttrId, String), HashSet<RunKey>>,
     rollups: HashMap<(NamespaceId, ArchetypeId, RollupDimension, String), i64>,
-    registry: HashMap<(NamespaceId, String), AttrDescriptor>,
+    registry: BTreeMap<(NamespaceId, String), AttrDescriptor>,
+    // The ID identifies a name for the life of the store, independently
+    // of its active definition. Otherwise re-registration would orphan
+    // cells and a later image could not clear them while the name is absent.
+    attr_ids: HashMap<(NamespaceId, String), AttrId>,
     next_attr_id: u64,
 }
 
@@ -206,13 +211,15 @@ impl VisibilityStore for InMemoryVisibilityStore {
         run_key: RunKey,
         namespace_id: NamespaceId,
         attr_id: AttrId,
-        attr_type: SearchAttrType,
+        _attr_type: SearchAttrType,
     ) -> Result<()> {
         let mut inner = self.inner.lock().await;
         let Some(previous) = inner.sa_current.remove(&(run_key, attr_id)) else {
             return Ok(());
         };
-        match (attr_type, previous) {
+        // A replacement can have a different type. Remove the old index
+        // entry using the stored value, independent of the new registration.
+        match (search_attr_type_of(&previous), previous) {
             (SearchAttrType::Keyword, SearchAttrValue::Keyword(v)) => {
                 if let Some(set) = inner
                     .sa_keyword_idx
@@ -302,6 +309,14 @@ impl VisibilityStore for InMemoryVisibilityStore {
         }
         let limit = page.limit.min(crate::types::MAX_PAGE_SIZE);
         rows.truncate(limit);
+        for row in &mut rows {
+            row.search_attributes.0.retain(|name, value| {
+                inner
+                    .registry
+                    .get(&(namespace_id, name.clone()))
+                    .is_some_and(|attr| attr.attr_type == search_attr_type_of(value))
+            });
+        }
         let next_page_token = PageToken::for_page(&rows, limit, sort);
         Ok(ListResult {
             rows,
@@ -402,19 +417,66 @@ impl VisibilityStore for InMemoryVisibilityStore {
         attr_type: SearchAttrType,
     ) -> Result<AttrId> {
         let mut inner = self.inner.lock().await;
-        if let Some(existing) = inner.registry.get(&(namespace_id, name.clone())) {
+        let key = (namespace_id, name);
+        if let Some(existing) = inner.registry.get(&key) {
             return Ok(existing.attr_id);
         }
-        let attr_id = if name == NAMESPACE_DIVISION {
-            self.division_attr_id(namespace_id)
+        let attr_id = if let Some(&id) = inner.attr_ids.get(&key) {
+            id
         } else {
-            inner.next_attr_id += 1;
-            AttrId(inner.next_attr_id)
+            let id = if key.1 == NAMESPACE_DIVISION {
+                self.division_attr_id(namespace_id)
+            } else {
+                inner.next_attr_id += 1;
+                AttrId(inner.next_attr_id)
+            };
+            inner.attr_ids.insert(key.clone(), id);
+            id
         };
         inner
             .registry
-            .insert((namespace_id, name), AttrDescriptor { attr_id, attr_type });
+            .insert(key, AttrDescriptor { attr_id, attr_type });
         Ok(attr_id)
+    }
+
+    async fn registered_attrs(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>> {
+        Ok(self
+            .inner
+            .lock()
+            .await
+            .registry
+            .range((namespace_id, String::new())..)
+            .take_while(|((ns, _), _)| *ns == namespace_id)
+            .map(|((_, name), attr)| (name.clone(), attr.attr_type))
+            .collect())
+    }
+
+    async fn unregister_attrs(&self, namespace_id: NamespaceId, names: &[String]) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+        for name in names {
+            inner.registry.remove(&(namespace_id, name.clone()));
+        }
+        Ok(())
+    }
+
+    async fn projection_attr(
+        &self,
+        namespace_id: NamespaceId,
+        name: &str,
+        value_type: SearchAttrType,
+    ) -> Result<Option<AttrDescriptor>> {
+        let inner = self.inner.lock().await;
+        let key = (namespace_id, name.to_owned());
+        Ok(inner.attr_ids.get(&key).map(|&attr_id| AttrDescriptor {
+            attr_id,
+            attr_type: inner
+                .registry
+                .get(&key)
+                .map_or(value_type, |attr| attr.attr_type),
+        }))
     }
 
     async fn get_row(&self, run_key: RunKey) -> Option<ExecutionRow> {
@@ -813,10 +875,17 @@ fn custom_value(
     row: &ExecutionRow,
     field: &FieldRef,
 ) -> Option<SearchAttrValue> {
-    let FieldRef::Custom { attr_id, .. } = field else {
+    let FieldRef::Custom {
+        attr_id, attr_type, ..
+    } = field
+    else {
         return None;
     };
-    inner.sa_current.get(&(row.run_key, *attr_id)).cloned()
+    inner
+        .sa_current
+        .get(&(row.run_key, *attr_id))
+        .filter(|v| search_attr_type_of(v) == *attr_type)
+        .cloned()
 }
 
 fn reject_multi_value_range(field: &FieldRef, op: &str) -> Result<()> {
@@ -887,9 +956,8 @@ fn field_value(
         FieldRef::System(SystemField::RootRunId) => {
             Some(FilterValue::String(row.root_run_id.0.to_string()))
         }
-        FieldRef::Custom { attr_id, .. } => inner
-            .sa_current
-            .get(&(row.run_key, *attr_id))
+        FieldRef::Custom { .. } => custom_value(inner, row, field)
+            .as_ref()
             .map(search_attr_to_filter),
     }
 }
@@ -989,20 +1057,21 @@ fn group_value(
         }
         GroupByField::System(SystemField::RootWorkflowId) => Some(row.root_workflow_id.0.clone()),
         GroupByField::System(SystemField::RootRunId) => Some(row.root_run_id.0.to_string()),
-        GroupByField::Custom { attr_id, .. } => {
-            inner
-                .sa_current
-                .get(&(row.run_key, *attr_id))
-                .map(|v| match v {
-                    SearchAttrValue::Keyword(v) => v.clone(),
-                    SearchAttrValue::KeywordList(v) => v.join(","),
-                    SearchAttrValue::Int(v) => v.to_string(),
-                    SearchAttrValue::Double(v) => v.to_string(),
-                    SearchAttrValue::Bool(v) => v.to_string(),
-                    SearchAttrValue::Datetime(v) => v.to_string(),
-                    SearchAttrValue::Text(v) => v.clone(),
-                })
-        }
+        GroupByField::Custom {
+            attr_id, attr_type, ..
+        } => inner
+            .sa_current
+            .get(&(row.run_key, *attr_id))
+            .filter(|v| search_attr_type_of(v) == *attr_type)
+            .map(|v| match v {
+                SearchAttrValue::Keyword(v) => v.clone(),
+                SearchAttrValue::KeywordList(v) => v.join(","),
+                SearchAttrValue::Int(v) => v.to_string(),
+                SearchAttrValue::Double(v) => v.to_string(),
+                SearchAttrValue::Bool(v) => v.to_string(),
+                SearchAttrValue::Datetime(v) => v.to_string(),
+                SearchAttrValue::Text(v) => v.clone(),
+            }),
     }
 }
 

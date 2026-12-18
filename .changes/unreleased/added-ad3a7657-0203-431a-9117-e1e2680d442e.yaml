@@ -1,0 +1,5 @@
+kind: added
+body: RemoveSearchAttributes hides a name in its namespace. Workflow Describe and new visibility writes use the current type when the name is registered again.
+time: 2026-12-18T14:06:18+00:00
+custom:
+    Slice: ad3a7657-0203-431a-9117-e1e2680d442e

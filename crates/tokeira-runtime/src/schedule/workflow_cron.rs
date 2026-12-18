@@ -215,7 +215,10 @@ impl Calendar {
             // A clock change can make the result depend on which field
             // was advancing. Restarting at the close could find a time
             // that the walk from execution skipped, or miss one it found
-            // (common/backoff/cron.go:46-55 @ v1.32.0).
+            // (common/backoff/cron.go:46-55 @ v1.32.0). This costs one
+            // walk per missed occurrence inline on the closing lane. A
+            // year of minutely starts means about 525,600 walks, delaying
+            // other work on that lane until the close finishes.
             loop {
                 let next = self.find(start)?;
                 if next.timestamp() >= target {
@@ -243,9 +246,9 @@ impl Calendar {
 
     fn find(&self, mut time: DateTime<Tz>) -> Option<DateTime<Tz>> {
         // The upcoming whole second and the five following local years
-        // cover at most 72 months and 2,192 dates. Only matching days
-        // enter the hour walk and only matching hours enter the minute
-        // walk. Empty masks cannot match (robfig/cron v3.0.1 spec.go:81-174).
+        // cover at most 72 months and 2,192 dates. The day must match
+        // when the hour walk begins, but a clock change can carry it
+        // into a different day (robfig/cron v3.0.1 spec.go:81-174).
         if self.minute.bits == 0 || self.hour.bits == 0 || self.month.bits == 0 {
             return None;
         }
@@ -285,8 +288,9 @@ impl Calendar {
                 let hour = i64::from(time.hour());
                 time += TimeDelta::hours(if hour > 12 { 24 - hour } else { -hour });
                 if time == previous {
-                    // A zone can skip an entire date. Repeating the same
-                    // calendar step from the same instant cannot progress.
+                    // Deliberately end the search where robfig repeats
+                    // forever (e.g. Apia skipped 30 December 2011).
+                    // Repeating the same step would block the whole lane.
                     return None;
                 }
                 if time.day() == 1 {
@@ -326,8 +330,16 @@ impl Calendar {
             // already whole, and reaching zero always wraps to the year
             // check (robfig/cron v3.0.1 spec.go:81-82,162-174).
             added = true;
-            while time.second() != 0 {
-                time += TimeDelta::seconds(1);
+            // Modern offsets change by whole minutes. If a historic
+            // change also shifts seconds, keep the one-second walk
+            // across it so the first local zero cannot be skipped.
+            let boundary = time + TimeDelta::seconds(60 - i64::from(time.second()));
+            if boundary.second() == 0 {
+                time = boundary;
+            } else {
+                while time.second() != 0 {
+                    time += TimeDelta::seconds(1);
+                }
             }
         }
         None
@@ -538,6 +550,14 @@ mod tests {
                 "CRON_TZ=Australia/Lord_Howe 0 2 * * *",
                 datetime!(2026-04-03 13:00 UTC),
                 datetime!(2026-04-04 15:00 UTC),
+                datetime!(2026-04-05 15:30 UTC),
+            ),
+            // A fresh search starting at close would accept the
+            // 15:30 instant the walk from execution skipped.
+            (
+                "CRON_TZ=Australia/Lord_Howe 0 2 * * *",
+                datetime!(2026-04-03 13:00 UTC),
+                datetime!(2026-04-04 15:30 UTC),
                 datetime!(2026-04-05 15:30 UTC),
             ),
         ] {

@@ -299,7 +299,9 @@ The started event carries that string and the first workflow task's backoff
 (`proto/upstream/temporal/api/history/v1/message.proto:71-74`).
 An empty string requests no cron. Both calls validate a nonempty expression
 before starting the workflow. History computes the delay again at the start
-instant and rounds it up to whole seconds. If no next time is reachable then,
+instant and rounds it up to whole seconds. A child uses the same calculation
+on delivery (`service/history/transfer_queue_active_task_executor.go:1722`,
+`common/util.go:576 @ v1.32.0`). If no next time is reachable then,
 the first task is ready immediately. For example, validation can see a leap
 day that has passed by the time history starts the run
 (`service/frontend/workflow_handler.go:633, 2345`,
@@ -334,9 +336,10 @@ time's phase in constant time even after many missed intervals
 
 The calendar walk starts at the next whole second. Each call to `Next`
 checks the year through the fifth following local year, a span of at most
-72 months and 2,192 dates. It steps over unselected months and days. Only
-matching days enter the hour loop and only matching hours enter the minute
-loop. The first field to advance discards the smaller fields. The walk
+72 months and 2,192 dates. It steps over unselected months and days.
+The day matches when the hour walk begins. A step across a clock change
+can reach another day before the walk checks the date again.
+The first field to advance discards the smaller fields. The walk
 keeps that choice across restarts. Month, day and hour truncation use local
 calendar fields. Minute truncation uses the instant. Calendar arithmetic
 resolves a local time using the offset at the wall fields read as UTC,
@@ -352,15 +355,29 @@ example, in the Azores a step from 23 to 1 can give a Saturday expression
 a Sunday start. On Lord Howe a one-hour step from 1 can land at 1:30
 and the next at 2:30. A search for 2:00 then advances to the next day.
 A minute step from 1:59 to 2:30 can satisfy minute 30 without checking the
-hour again (robfig/cron v3.0.1 `spec.go:90-174`). No workflow cron search
-runs on the schedule tick.
+hour again (robfig/cron v3.0.1 `spec.go:90-174`). Seconds must be zero, so
+one step reaches the next whole minute. If that step changes the local
+second through a historical offset change, the walk checks the intervening
+seconds individually. No workflow cron search runs on the schedule tick.
+
+**Decision for a skipped date.** If adding a day and adjusting the hour
+returns to the same instant, Tokeira ends the search with no next time.
+For example, in Pacific/Apia the midnight for 30 December 2011 resolves
+back to 29 December. The day loop in robfig/cron v3.0.1 `spec.go:117-136`
+then repeats indefinitely. Ending the search keeps the lane available
+for other workflows.
 
 At close, a retry takes precedence. Otherwise the next cron time is strictly
 after the run's execution time and may equal the close time. If execution
 is still in the future it is itself the target. In a named zone other than
 UTC the walk starts again after each missed occurrence, since a clock
-change can make the answer depend on which field was advancing. In UTC
-each wrap reaches zero, so the search can skip straight to the close. To reach
+change can make the answer depend on which field was advancing. For
+example, with `CRON_TZ=Australia/Lord_Howe 0 2 * * *`, execution at
+2026-04-03 13:00 UTC and close at 2026-04-04 15:30 UTC give a delay of
+24 hours. The closing lane runs one search per missed occurrence plus
+one for the answer. A year of minutely starts can take about 525,600
+searches and delay other work on that lane until the close completes.
+In UTC each wrap reaches zero, so the search can skip straight to the close. To reach
 an answer beyond that horizon, each later year with a match extends the
 limit by the same amount regardless of which match in that year is used.
 The UTC search therefore checks at most one additional walk per elapsed year,
@@ -649,28 +666,81 @@ error (`service/frontend/workflow_handler.go:5101-5104`, the default of
 `frontend.visibilityMaxPageSize` at `common/dynamicconfig/constants.go:709-713
 @ v1.32.0`). Tokeira keeps the maximum as a constant.
 
-On create and update, `validate_schedule_spec` checks the durations, calls
-`validate_schedule_spec_ranges` and compiles the spec before the handler proceeds.
-Range errors return `INVALID_ARGUMENT` with `"Invalid schedule spec: <reason>"`
-(`service/worker/scheduler/spec.go:199-270` and
-`service/frontend/workflow_handler.go:6924-6938 @ v1.32.0`). The range check
-examines each structured calendar in turn and lists every fault of the first faulty one,
-joined with `", "` after `"invalid calendar spec: "`, field by field from the second
-to the day of week: a start outside the field's range, an end that is set and before
-the start or past the range, and a negative step; then a comment over 200 bytes. The
-ranges are 0–59, 0–59, 0–23, 1–31, 1–12, 2000–2100 and 0–6. A calendar parsed from a
-`calendar` or `cron_string` entry is checked after the request's own and can fail only
-on its comment, as the parser keeps every value in range; exclusion calendars are
-not checked. Then each interval: under a second, `"interval is too small"`; a
-negative phase, `"phase is negative"`; a phase not under the interval,
-`"phase cannot be greater than Interval"`.
+**Compiling schedule strings.** Create and update compile each spec once,
+after checking the supplied interval and phase durations. Create checks the
+action after compilation. Update checks it first
+(`service/frontend/workflow_handler.go:3851-3861,4649-4662,6924-6942 @ v1.32.0`).
+The edge appends calendars, excluded calendars and cron entries to the
+corresponding structured fields, then removes the strings. Parsing stops
+at the first failing entry. Within a calendar the first error of each field
+is collected in second, minute, hour, weekday, day of month, month and year
+order. For example, `1//2` in the minute field gives
+`Invalid schedule spec: Minute has too many slashes`
+(`service/worker/scheduler/calendar.go:216-239,410-475`,
+`service/worker/scheduler/spec.go:143-214 @ v1.32.0`).
 
-The gRPC handlers call `validate_create_schedule_request` and
-`validate_patch_schedule_request` after namespace resolution. On update,
+A calendar field is trimmed once. Commas separate ranges without further
+trimming. A step on a single start runs through the field maximum. Month
+and weekday prefixes match their own field, with at least three and two
+bytes respectively after reading the original UTF-8 input. Weekday 7
+can add Sunday before the rest of a range. For example, `3-7/2` produces
+Sunday followed by 3 through 6 by two, while `1-7` produces 1 through 6.
+An unrestricted year is empty. An explicit year and a stepped wildcard
+use 2000 through 2100 (`service/worker/scheduler/calendar.go:30-38,410-542 @ v1.32.0`).
+
+Cron reads an optional zone up to the first space and a comment after
+the first `#`. Calendar descriptors expand to five fields. A sixth field
+sets the year and a seventh adds seconds at the front. For example,
+`TZ=UTC @midnight # daily` contributes a UTC calendar with comment
+`daily`. An interval beginning with `@every` discards both the prefix
+and the comment. Its duration and optional phase use Go duration syntax
+with decimal days converted to hours at six decimal places. An explicit
+zero phase survives describe and list. Every cron entry must agree on
+the zone, including the empty name. A nonempty name conflicts with
+different spec names or any supplied zone data
+(`service/worker/scheduler/calendar.go:241-342`,
+`service/worker/scheduler/spec.go:167-197`,
+`common/primitives/timestamp/parse_duration.go:12-33 @ v1.32.0`,
+Go 1.26.8 `src/time/format.go:1574-1728`).
+
+Parsing takes linear time and space in the input bytes and output
+ranges. A cron holds at most seven fields and rejects the eighth.
+Each comma term emits at most two ranges. The duration scan looks at
+each digit run at most twice during day expansion and once during
+conversion. Neither parsing nor sizing searches for a matching time.
+Describe and list show an omitted end as the start and a zero step as
+one. Only list omits the zone data and limits each repeated spec field
+to ten entries (`service/worker/scheduler/spec.go:113-140`,
+`service/worker/scheduler/workflow.go:1201-1210`,
+`service/frontend/workflow_handler.go:4562,6957 @ v1.32.0`).
+
+After parsing, `validate_schedule_spec_ranges` checks each structured
+calendar in order. The first faulty calendar gives `INVALID_ARGUMENT`
+with `Invalid schedule spec: invalid calendar spec: ` and its faults
+joined by a comma and space. Second, minute, hour, day of month, month,
+year and weekday use 0–59, 0–59, 0–23, 1–31, 1–12, 2000–2100 and 0–6
+respectively. Each range must start in bounds, have a zero end or an end
+from its start through the maximum, and have a nonnegative step. The
+comment can hold up to 200 bytes. Parsed calendars follow the supplied
+structured calendars. A parsed step can become negative when narrowed
+to a signed 32-bit value. Structured exclusions skip these checks.
+
+Each interval must last at least a second or the error is `interval is too small`.
+A phase below zero gives `phase is negative`. A phase equal to or greater
+than the interval gives `phase cannot be greater than Interval`
+(`service/worker/scheduler/spec.go:199-270`,
+`service/frontend/workflow_handler.go:6935-6938 @ v1.32.0`).
+
+After namespace resolution the handlers call `admit_create_schedule_request`,
+`admit_update_schedule_request` or `validate_patch_schedule_request`.
+On create, `compile_create_schedule_request` checks the scheduler workflow
+ID formed by prefixing the schedule ID with `temporal-sys-scheduler:` and
+the request ID before compiling the spec and checking the action. On update,
 `validate_update_action` and `validate_update_after_action` surround action
-attribute admission. The handler calls `validate_update_payload` after
-checking the schedule's own attributes. Create checks the scheduler workflow
-ID formed by prefixing the schedule ID with `temporal-sys-scheduler:`.
+attribute admission. Both paths check the schedule's own attributes after
+the action and spec, before measuring the payload. For example, an invalid
+action attribute takes precedence over an invalid calendar on update
+(`service/frontend/workflow_handler.go:3641-3680,3851-3861,4643-4681 @ v1.32.0`).
 Create and update check the start action's workflow ID with
 `-2009-11-10T23:00:00Z` appended, then its type, task queue, timeouts, cron schedule
 and ID reuse policy. The payload sizes use the `limit.blobSize.*` accessors in
@@ -683,10 +753,8 @@ against the same limit (Requirement 13.8): `start_schedule_args_size` measures t
 signals an update (`service/history/api/create_workflow_util.go:233-245, 310-318`;
 `service/frontend/workflow_handler.go:3666-3680, 4732-4758 @ v1.32.0`). Each is
 computed from the protos' encoding as Go writes it, without building the message: the
-schedule with its spec in canonical form (`go_canonical_spec`: the request's spec with
-each `calendar`, `exclude_calendar` and `cron_string` entry replaced by the structured
-calendar v1.32.0's parser writes for it, `canonicalizeSpec`,
-`service/worker/scheduler/spec.go:143-214`), then for create the initial patch and a
+schedule with the exact compact calendars and intervals from admission
+(`service/worker/scheduler/spec.go:143-214 @ v1.32.0`), then for create the initial patch and a
 state of the namespace, its ID, the schedule ID and the first token, 1, and for update
 the token's number and the search attributes; the whole wrapped as one payload with
 `encoding` and `messageType` metadata in `Payloads`, as `PreferProtoDataConverter`
@@ -993,11 +1061,27 @@ update to the notes alone, the next tick can count a second hard stop or
 warn again for the same time. A patch, including a pause or unpause, leaves
 the cache in place (`service/worker/scheduler/workflow.go:426-430,465-518,593-596,611-628,995-1011 @ v1.32.0`).
 
-Only a full update sets `info.update_time`. When that time or the spec
-changes, the store discards both the saved wakeup and the record of warnings.
-The next automatic search skips actions before the update time, including
-any earlier pending wakeup
-(`service/worker/scheduler/workflow.go:711-719,1027 @ v1.32.0`).
+Only a full update sets `info.update_time`. The new spec can still fire a
+start whose nominal time has passed. The last processed automatic action
+bounds the search, and the update discards only jittered times strictly
+before it. For example, a nominal start at second 10 remains due at
+19.389 after a notes update at 15.5
+(`service/worker/scheduler/workflow.go:305-335,708-740,995-1028 @ v1.32.0`).
+
+Only the last raw match through the update can survive. Jitter ends
+strictly before the next raw match, including an excluded one, and is
+less than 4,294,967,295 milliseconds
+(`service/worker/scheduler/spec.go:333-340,388-407 @ v1.32.0`).
+A jittered replacement uses a search permit on the blocking pool before
+taking the store lock. One forward search and at most 23 bisections
+over at most 4,294,968 whole seconds find the last possible nominal time. A
+single-candidate window checks exclusions and jitter, including one
+lookup for the following raw match. Each probe and lookup covers at
+most the same jitter span, under 50 days. Each uses the calendar field
+jumps described below. The tick walks its own window as
+usual. A patch racing publication can move the conflict token. The tick
+can still save a future wakeup if the compilation and prior wakeup are
+unchanged. A replacement or recreation starts a distinct compilation.
 
 #### Searching to the last calendar year
 
@@ -1745,6 +1829,7 @@ any resulting run limit.
 | Schedule patch missing, or notes too long | same | `INVALID_ARGUMENT` `"Patch is not set on request."` / `"Schedule notes exceeds limit."` |
 | Schedule payload over blob limit | same | `INVALID_ARGUMENT` per `CheckEventBlobSizeLimit` |
 | Invalid schedule duration | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is not a valid duration: …"` / `"… phase …"` |
+| Invalid schedule calendar or cron string, interval syntax or zone conflict | same | `INVALID_ARGUMENT` `"Invalid schedule spec: <parse error>"` |
 | Schedule calendar range, step or comment out of bounds | same | `INVALID_ARGUMENT` `"Invalid schedule spec: invalid calendar spec: <faults>"` |
 | Schedule interval under a second, or its phase negative or not under it | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is too small"` / `"… phase is negative"` / `"… phase cannot be greater than Interval"` |
 | Matching-times query reaches the exclusion bound | `ScheduleError::InvalidArgument` | `INVALID_ARGUMENT` `"the schedule calendar specification has too many exclusions. Please modify the specification."` |

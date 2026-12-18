@@ -1,5 +1,5 @@
 kind: fixed
-body: Schedules no longer skip a start whose jittered time falls after the tick that reached its nominal time, with or without exclusions.
+body: A schedule keeps a pending jittered start across a notes update or a pause that ends before it is due, and fires it once on the first tick that reaches it.
 time: 2026-12-18T01:43:20+00:00
 custom:
     Slice: 47761e04-3893-4745-81b2-63f353539b9a

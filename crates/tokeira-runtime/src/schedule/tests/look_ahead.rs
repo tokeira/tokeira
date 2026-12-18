@@ -217,7 +217,7 @@ async fn a_delayed_paused_tick_keeps_the_jittered_time_after_its_window() {
 
 #[tokio::test(start_paused = true)]
 async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
-    for exclusions in [false, true] {
+    for (exclusions, stay_paused) in [(false, false), (true, false), (false, true)] {
         let clock = Arc::new(TestClock::new());
         let mut runtime =
             make_runtime(Arc::new(InMemoryStore::default().with_clock(clock.clone())));
@@ -236,11 +236,29 @@ async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
         // Go's UTC MarshalBinary and farm.Fingerprint32 for this seed
         // (service/worker/scheduler/spec.go:388-406 and
         // service/worker/scheduler/workflow.go:1579-1584 @ v1.32.0).
-        let expected =
-            [19_389, 42_530, 71_546, 109_300].map(|ms| start + Duration::milliseconds(ms));
-        for _ in 0..120 {
+        let expected: Vec<_> = [19_389, 42_530, 71_546, 109_300]
+            .into_iter()
+            .filter(|&ms| !stay_paused || ms != 42_530)
+            .map(|ms| start + Duration::milliseconds(ms))
+            .collect();
+        for second in 0..120 {
             let last = clock.now();
-            tokio::time::advance(StdDuration::from_secs(1)).await;
+            let resume = if stay_paused { 43 } else { 41 };
+            if second == 15 || second == 40 || second == resume {
+                tokio::time::advance(StdDuration::from_millis(500)).await;
+                if second == 15 {
+                    let mut replacement = store.describe(namespace, &id).unwrap();
+                    replacement.state.notes = "new notes".into();
+                    store.replace(replacement, false, clock.now()).unwrap();
+                } else {
+                    store
+                        .update(namespace, &id, &[], |e| e.state.paused = second == 40)
+                        .unwrap();
+                }
+                tokio::time::advance(StdDuration::from_millis(500)).await;
+            } else {
+                tokio::time::advance(StdDuration::from_secs(1)).await;
+            }
             let now = clock.now();
             evaluate_all_schedules(&store, &runtime, last, now).await;
             let info = store.describe(namespace, &id).unwrap().info;
@@ -259,6 +277,85 @@ async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
         store.background_searches_settled().await;
         shutdown(&mut runtime).await;
     }
+}
+
+#[test]
+fn a_replacement_uses_its_own_jitter_and_keeps_equality_at_the_update() {
+    let start = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let due = start + Duration::milliseconds(19_389);
+    for (ms, expected) in [(15_500, vec![due]), (19_389, vec![due]), (19_390, vec![])] {
+        let store = ScheduleStore::new();
+        let mut entry = sample_entry("jittered");
+        entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+        entry.info = ScheduleInfo::new(start);
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        let mut replacement = store.describe(namespace, &id).unwrap();
+        replacement.spec.intervals[0].interval = Duration::seconds(30);
+        replacement.spec.jitter = Some(Duration::seconds(10));
+        let update = start + Duration::milliseconds(ms);
+        let changed = store.replace(replacement, false, update).unwrap();
+        let tick = start + Duration::seconds(20);
+        assert_eq!(store.due_times(&changed, update, tick), expected);
+        let read = store.describe(namespace, &id).unwrap();
+        assert!(
+            store
+                .due_times(&read, tick, tick + Duration::SECOND)
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_new_jitter_setting_cannot_replay_an_already_processed_nominal_time() {
+    let start = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let store = ScheduleStore::new();
+    let mut entry = sample_entry("jittered");
+    entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+    entry.info = ScheduleInfo::new(start);
+    entry.spec.intervals[0].interval = Duration::seconds(30);
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let nominal = start + Duration::seconds(10);
+    let read = || store.describe(namespace, &id).unwrap();
+    assert_eq!(store.due_times(&read(), start, nominal), [nominal]);
+    let mut replacement = read();
+    replacement.spec.jitter = Some(Duration::seconds(10));
+    let update = start + Duration::milliseconds(15_500);
+    let changed = store.replace(replacement, false, update).unwrap();
+    assert!(
+        store
+            .due_times(&changed, update, start + Duration::seconds(20))
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_patch_between_the_snapshot_and_publish_keeps_the_pending_start() {
+    let store = ScheduleStore::new();
+    let mut entry = sample_entry("jittered");
+    entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+    entry.spec.intervals[0].interval = Duration::seconds(30);
+    entry.spec.jitter = Some(Duration::seconds(10));
+    let nominal = OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap();
+    let due = nominal + Duration::milliseconds(9389);
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let snapshot = read();
+    store
+        .update(namespace, &id, &[], |e| e.state.paused = true)
+        .unwrap();
+    assert!(
+        store
+            .due_times(&snapshot, nominal - Duration::SECOND, nominal)
+            .is_empty()
+    );
+    assert_eq!(read().info.search.wakeup, Wakeup::At(due));
+    store
+        .update(namespace, &id, &[], |e| e.state.paused = false)
+        .unwrap();
+    assert_eq!(store.due_times(&read(), nominal, due), [due]);
 }
 
 #[test]

@@ -740,19 +740,31 @@ shaped as `1.32.0` does.
    v1.36.11). Go spaces the rendered fields differently between builds; Tokeira
    separates them with one space. For example, an interval of 1 s and -1 ns fails
    `"Invalid schedule spec: interval is not a valid duration: proto: duration
-   (seconds:1 nanos:-1) has seconds and nanos with different signs"`. WHEN the
-   durations are valid but a structured calendar has a range whose start is outside
+   (seconds:1 nanos:-1) has seconds and nanos with different signs"`.
+   WHEN the wire durations pass, THE frontend SHALL parse calendars, excluded
+   calendars and cron strings in that order before checking structured ranges.
+   Create does this before checking the start action and update after it.
+   IF a string fails, THEN THE request SHALL fail `INVALID_ARGUMENT` with
+   `Invalid schedule spec: ` and the first failing entry's errors. A calendar
+   reports one fault per bad field in second, minute, hour, weekday, day of
+   month, month and year order, joined by a comma and space. For example,
+   `0 24 * * 8` gives `Invalid schedule spec: Hour is not in range [0-23], DayOfWeek is not in range [0-7]`
+   (`service/frontend/workflow_handler.go:3851-3861,4649-4662,6924-6942`,
+   `service/worker/scheduler/spec.go:143-214`,
+   `service/worker/scheduler/calendar.go:216-239,410-475 @ v1.32.0`).
+   WHEN parsing succeeds but a structured calendar has a range whose start is outside
    its field, whose end is set and before the start or past the field, or whose step
    is negative, or a comment over 200 bytes, THE request SHALL fail `INVALID_ARGUMENT`
    `"Invalid schedule spec: invalid calendar spec: <faults>"`, listing every fault of
    the first faulty calendar in field order, joined with `", "`; the fields run
    second 0–59, minute 0–59, hour 0–23, day of month 1–31, month 1–12, year
    2000–2100 and day of week 0–6, and a calendar parsed from a `calendar` or
-   `cron_string` entry is checked after them for its comment. WHEN no calendar
+   `cron_string` entry is checked after the supplied structured calendars,
+   including its comment and its step as a signed 32-bit value. WHEN no calendar
    fails, an interval under a second SHALL fail `"Invalid schedule spec: interval is
    too small"`, a negative phase `"… phase is negative"` and a phase not under its
-   interval `"… phase cannot be greater than Interval"`. Exclusion calendars are not
-   checked (`canonicalizeSpec`, `validateStructuredCalendar`, `validateInterval`,
+   interval `"… phase cannot be greater than Interval"`. Structured exclusions skip
+   these range and comment checks (`canonicalizeSpec`, `validateStructuredCalendar`, `validateInterval`,
    `service/worker/scheduler/spec.go:199-270`; `workflow_handler.go:6935-6938
    @ v1.32.0`). For example, an hour range from 25 to 26 with a step of -1 fails
    `"Invalid schedule spec: invalid calendar spec: Hour Start is not in range [0-23],
@@ -981,6 +993,31 @@ state size described as `1.32.0` describes them.
    (`makeBitMatcher`, `makeYearMatcher`, `calendar.go:82-93, 344-368 @ v1.32.0`). For
    example, a structured calendar for noon on 1 January with no day of week never
    fires.
+   WHEN a client supplies calendar or cron strings, THE scheduler SHALL return
+   their compiled calendars and intervals on describe and list, with no source
+   strings. Five fields start at minute and end at weekday, six add a year,
+   and seven also prepend seconds. An empty or wildcard year matches every
+   year and returns no ranges. Explicit years run from 2000 through 2100.
+   Month names accept at least three letters and weekday names at least two,
+   ignoring case. For example, `5 3 1 Sep 7 2100 # check` selects second zero,
+   minute five, hour three, September first and Sunday in 2100, with comment
+   `check`. A single value returns equal start and end, with a default step of
+   one (`service/worker/scheduler/calendar.go:216-302,410-542`,
+   `service/worker/scheduler/spec.go:113-140`,
+   `service/frontend/workflow_handler.go:4562,6957 @ v1.32.0`).
+   WHEN a cron string uses a descriptor, THE scheduler SHALL expand
+   `@annually`, `@yearly`, `@monthly`, `@weekly`, `@daily`, `@midnight` or
+   `@hourly` to a calendar. `@every` SHALL append an interval with its optional
+   phase and discard its zone and comment. For example, `@every 1.5d/2h`
+   describes 36 hours with a two-hour phase (`service/worker/scheduler/calendar.go:262-342`,
+   `common/primitives/timestamp/parse_duration.go:12-33 @ v1.32.0`).
+   WHEN calendar cron strings specify `TZ=` or `CRON_TZ=`, THE scheduler SHALL
+   copy the agreed nonempty zone to the spec. IF the cron zones differ,
+   including an absent zone, or a nonempty cron zone conflicts with a named
+   zone or supplied zone data, THEN THE request SHALL fail `INVALID_ARGUMENT`
+   with `Invalid schedule spec: conflicting timezone names`. For example,
+   `TZ=UTC @hourly` and `@daily` conflict
+   (`service/worker/scheduler/spec.go:167-197 @ v1.32.0`).
 8. WHEN a schedule has been idle for 7 days since its last event, THE schedule SHALL be
    removed: describe answers `NOT_FOUND` `schedule not found`, list and count leave it
    out, and its ID is free for a new schedule. A schedule is idle unless it is paused,
@@ -1576,8 +1613,11 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    WHEN a tick reaches a jittered time, THE scheduler SHALL consider it due
    exactly once, even if a previous tick passed its nominal time, with or
    without exclusions. For example, a start at second 10 with 9.389 seconds
-   of jitter falls due on the tick at second 20
-   (`service/worker/scheduler/workflow.go:578-591, 629-635, 708-711 @ v1.32.0`).
+   of jitter falls due on the tick at second 20, even after a notes update
+   at second 15.5. WHEN an update replaces the spec, THE scheduler SHALL
+   reconsider starts after the last processed time under that spec, dropping
+   only those whose jittered time is strictly before the update
+   (`service/worker/scheduler/workflow.go:305-335,578-591,629-635,708-719,995-1028 @ v1.32.0`).
    WHEN a pause or exhausted action count skips a range, THE scheduler SHALL
    keep a pending time whose jitter places it after the range even if an earlier
    time passed in the same tick. For example, unpausing at second 60 lets a
@@ -1660,9 +1700,11 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
     task until 29 February 2028, rounding the delay up to whole seconds
     (`common/util.go:576`, `common/backoff/cron.go:43-72 @ v1.32.0`).
     IF history finds no next time after admission, THEN THE runtime SHALL
-    start with zero delay. For example, a leap day expression can pass
-    validation just before the last leap day within reach and start on it
-    (`common/util.go:576`, `common/backoff/cron.go:56-72 @ v1.32.0`).
+    start with zero delay, including when it delivers a child start.
+    For example, a leap day expression can pass validation just before the
+    last leap day within reach and start on it
+    (`service/history/transfer_queue_active_task_executor.go:1722`,
+    `common/util.go:576`, `common/backoff/cron.go:56-72 @ v1.32.0`).
 11. WHEN a cron run completes, fails or reaches its run timeout without a
     retry, THE runtime SHALL keep the closing event and use the run's execution
     time to find the next occurrence at or after the close. It SHALL link a

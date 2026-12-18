@@ -411,6 +411,30 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn a_child_with_no_next_cron_time_dispatches_immediately() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = TokeiraRuntime::new(
+        store.clone(),
+        2,
+        LaneConfig::default(),
+        TimerScannerConfig::default(),
+        WorkflowTimeoutScannerConfig::default(),
+    );
+    let namespace = NamespaceId::new();
+    initiate_child(
+        &runtime,
+        namespace,
+        &WorkflowId("parent".into()),
+        &WorkflowId("child".into()),
+        ParentClosePolicy::Terminate,
+        Some("0 0 31 FEB *".into()),
+    )
+    .await?;
+    poll_wft(&runtime, workflow_queue(namespace, "child-q")).await?;
+    Ok(())
+}
+
 async fn start_parent_with_child(
     runtime: &TokeiraRuntime<InMemoryStore>,
     store: &InMemoryStore,
@@ -418,6 +442,39 @@ async fn start_parent_with_child(
     parent_workflow_id: &WorkflowId,
     child_workflow_id: &WorkflowId,
     parent_close_policy: ParentClosePolicy,
+) -> Result<tokeira_types::RunKey> {
+    let parent_run_key = initiate_child(
+        runtime,
+        namespace_id,
+        parent_workflow_id,
+        child_workflow_id,
+        parent_close_policy,
+        None,
+    )
+    .await?;
+    wait_for_history(store, parent_run_key, |history| {
+        history.iter().any(|event| {
+            matches!(
+                &event.kind,
+                HistoryEventKind::ChildWorkflowExecutionStarted {
+                    child_workflow_id: id,
+                    ..
+                } if id == child_workflow_id
+            )
+        })
+    })
+    .await?;
+
+    Ok(parent_run_key)
+}
+
+async fn initiate_child(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    namespace_id: NamespaceId,
+    parent_workflow_id: &WorkflowId,
+    child_workflow_id: &WorkflowId,
+    parent_close_policy: ParentClosePolicy,
+    cron_schedule: Option<String>,
 ) -> Result<tokeira_types::RunKey> {
     let parent_run_key = applied_state(
         &runtime
@@ -460,7 +517,7 @@ async fn start_parent_with_child(
                 workflow_run_timeout: None,
                 workflow_task_timeout: Duration::seconds(10),
                 retry_policy: None,
-                cron_schedule: None,
+                cron_schedule,
                 parent_close_policy,
                 reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
                 priority: None,
@@ -477,19 +534,6 @@ async fn start_parent_with_child(
             command_sizes: Vec::new(),
         })
         .await?;
-
-    wait_for_history(store, parent_run_key, |history| {
-        history.iter().any(|event| {
-            matches!(
-                &event.kind,
-                HistoryEventKind::ChildWorkflowExecutionStarted {
-                    child_workflow_id: id,
-                    ..
-                } if id == child_workflow_id
-            )
-        })
-    })
-    .await?;
 
     Ok(parent_run_key)
 }

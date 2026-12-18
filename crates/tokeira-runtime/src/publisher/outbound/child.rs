@@ -937,11 +937,16 @@ pub(super) fn child_start_request(
         inherited_versioning_info: seed.versioning_info.clone().filter(|_| build_id.is_none()),
         build_id,
         versioning_override: event.kind.child_versioning_override().cloned(),
+        // The child command has already been admitted. An unreachable
+        // next occurrence at delivery means no delay (service/history/
+        // transfer_queue_active_task_executor.go:1722, common/util.go:576,
+        // common/backoff/cron.go:66-72 @ v1.32.0).
         workflow_start_delay: cron_schedule
             .as_ref()
             .filter(|schedule| !schedule.is_empty())
-            .map(|schedule| crate::schedule::cron_initial_backoff(schedule, now))
-            .transpose()?,
+            .and_then(|schedule| {
+                crate::schedule::cron_backoff_for_next_schedule(schedule, now, now)
+            }),
         completion_callbacks: Vec::new(),
         user_metadata: None,
         links: Vec::new(),

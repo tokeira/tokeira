@@ -107,7 +107,7 @@ fn sparse_candidates_span_the_preview_horizon() {
 #[test]
 fn interval_and_calendar_ties_count_once_before_jitter() {
     let mut entry = every_second();
-    entry.spec.intervals[0].phase = Duration::milliseconds(500);
+    entry.spec.intervals[0].phase = Some(Duration::milliseconds(500));
     entry.spec.structured_calendars.push(seconds(0, 59));
     entry.spec.exclude_calendars = vec![seconds(0, 1)];
     entry.spec.jitter = Some(Duration::seconds(10));

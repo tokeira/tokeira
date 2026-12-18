@@ -152,6 +152,10 @@ pub struct ScheduleSpec {
     pub end_time: Option<OffsetDateTime>,
     pub jitter: Option<Duration>,
     pub timezone_name: String,
+    /// Describe retains the supplied zone file. Share it across tick
+    /// snapshots because only list omits it (service/frontend/workflow_handler.go:4562-4566,
+    /// service/worker/scheduler/workflow.go:1201-1204 @ v1.32.0).
+    pub timezone_data: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,7 +180,10 @@ pub struct Range {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntervalSpec {
     pub interval: Duration,
-    pub phase: Duration,
+    /// An explicit zero phase and an omitted phase match the same
+    /// instants but describe differently (service/worker/scheduler/
+    /// calendar.go:317-324 @ v1.32.0).
+    pub phase: Option<Duration>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -327,6 +334,9 @@ enum Wakeup {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleInfo {
     search: SearchState,
+    // Manual starts never advance the automatic replay boundary
+    // (service/worker/scheduler/workflow.go:305-335,708-740 @ v1.32.0).
+    last_processed: OffsetDateTime,
     pub action_count: i64,
     pub missed_catchup_window: i64,
     pub overlap_skipped: i64,
@@ -350,6 +360,7 @@ impl ScheduleInfo {
     pub fn new(now: OffsetDateTime) -> Self {
         Self {
             search: SearchState::default(),
+            last_processed: now,
             action_count: 0,
             missed_catchup_window: 0,
             overlap_skipped: 0,
@@ -585,7 +596,90 @@ impl ScheduleStore {
             .ok_or(ScheduleError::NotFound)
     }
 
+    /// Apply a full replacement, preserving bookkeeping and any automatic
+    /// start still pending under the replacement spec. A caller with jitter
+    /// must run this on the blocking pool under a search permit.
+    pub fn replace(
+        &self,
+        replacement: ScheduleEntry,
+        replace_attributes: bool,
+        now: OffsetDateTime,
+    ) -> Result<ScheduleEntry, ScheduleError> {
+        // Only the last raw match through the update can still be pending.
+        // Find it outside the lock, then check the live replay boundary
+        // and conflict token together before installing it.
+        let pending = search::pending_at_update(&replacement, now);
+        self.update_inner(
+            replacement.namespace_id,
+            &replacement.schedule_id,
+            &replacement.conflict_token,
+            |entry| {
+                // Recompile even at the same clock instant. Discard only
+                // times whose jittered start precedes the update, and
+                // never process the same nominal time twice
+                // (service/worker/scheduler/workflow.go:305-335,426-430,
+                // 708-740,995-1028 @ v1.32.0).
+                entry.info.search = SearchState::default();
+                if let Some((nominal, time)) = pending
+                    && nominal > entry.info.last_processed.max(entry.info.create_time)
+                {
+                    entry.info.search.wakeup = Wakeup::At(time);
+                }
+                entry.spec = replacement.spec;
+                entry.action = replacement.action;
+                entry.policies = replacement.policies;
+                entry.state = replacement.state;
+                if replace_attributes {
+                    entry.search_attributes = replacement.search_attributes;
+                }
+                entry.info.update_time = Some(now);
+            },
+        )
+    }
+
+    /// Apply an edit under the conflict token. Use [Self::replace] for
+    /// UpdateSchedule so a changed spec can recover a jittered start.
     pub fn update<F>(
+        &self,
+        namespace_id: NamespaceId,
+        schedule_id: &ScheduleId,
+        conflict_token: &[u8],
+        updater: F,
+    ) -> Result<ScheduleEntry, ScheduleError>
+    where
+        F: FnOnce(&mut ScheduleEntry),
+    {
+        self.update_inner(namespace_id, schedule_id, conflict_token, |entry| {
+            // Backfill may have reported a search before the first tick.
+            let previous_spec = (!entry.spec.exclude_calendars.is_empty()
+                || matches!(entry.info.search.wakeup, Wakeup::At(_)))
+            .then(|| entry.spec.clone());
+            let previous_update_time = entry.info.update_time;
+            updater(entry);
+            // Only UpdateSchedule sets update_time. It recompiles even an unchanged
+            // spec, clearing cached stops and allowing the same time to warn again.
+            // Patches keep both (service/worker/scheduler/workflow.go:426-430,
+            // 465-518,995-1011,1027 @ v1.32.0).
+            let changed = previous_spec.is_some_and(|spec| entry.spec != spec);
+            if entry.info.update_time != previous_update_time || changed {
+                // Discard only starts whose *jittered* time precedes the
+                // update. An unchanged spec can reuse its pending answer even
+                // across a pause (service/worker/scheduler/workflow.go:305-335,
+                // 711-719,1017-1027 @ v1.32.0).
+                let cached = entry.info.search.wakeup;
+                entry.info.search = SearchState::default();
+                if let Wakeup::At(time) = cached
+                    && !changed
+                    && entry.spec.jitter.is_some_and(|d| d.is_positive())
+                    && entry.info.update_time.is_some_and(|update| time >= update)
+                {
+                    entry.info.search.wakeup = cached;
+                }
+            }
+        })
+    }
+
+    fn update_inner<F>(
         &self,
         namespace_id: NamespaceId,
         schedule_id: &ScheduleId,
@@ -610,21 +704,7 @@ impl ScheduleStore {
         if presented != 0 && presented != token_number(&entry.conflict_token) {
             return Err(ScheduleError::StaleConflictToken);
         }
-        // Backfill may have reported a search before the first tick.
-        let previous_spec = (!entry.spec.exclude_calendars.is_empty()
-            || matches!(entry.info.search.wakeup, Wakeup::At(_)))
-        .then(|| entry.spec.clone());
-        let previous_update_time = entry.info.update_time;
         updater(&mut entry);
-        // Only UpdateSchedule sets update_time. It recompiles even an unchanged
-        // spec, clearing cached stops and allowing the same time to warn again.
-        // Patches keep both (service/worker/scheduler/workflow.go:426-430,
-        // 465-518,995-1011,1027 @ v1.32.0).
-        if entry.info.update_time != previous_update_time
-            || previous_spec.is_some_and(|spec| entry.spec != spec)
-        {
-            entry.info.search = SearchState::default();
-        }
         entry.info.buffer_size = entry.info.buffered_actions.len() as i64;
         // An update advances the token, so any concurrent holder of the
         // previous token now reads as stale (`workflow.go:1028 @ v1.32.0`).
@@ -1493,11 +1573,13 @@ impl ScheduleStore {
         last_tick: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Vec<OffsetDateTime> {
-        // After a full update the fresh search must skip any pending action
-        // before the update (service/worker/scheduler/workflow.go:711-719 @ v1.32.0).
-        let start = last_tick
-            .max(entry.info.create_time)
-            .max(entry.info.update_time.unwrap_or(last_tick));
+        // A replacement already recovered any earlier nominal time
+        // still pending. Equality with the update is due too
+        // (service/worker/scheduler/workflow.go:715-719 @ v1.32.0).
+        let mut start = last_tick.max(entry.info.create_time);
+        if let Some(update) = entry.info.update_time {
+            start = start.max(update.saturating_sub(Duration::nanoseconds(1)));
+        }
         // A skipped range still needs the next wakeup. v1.32.0 asks
         // from its end but usually reuses a cache whose exclusion count
         // began earlier (service/worker/scheduler/workflow.go:548-596,
@@ -1559,8 +1641,8 @@ impl ScheduleStore {
         } else if !exclusions {
             // Without exclusions the walk stops at now. No count carries
             // into the next tick and only a jittered time needs publishing.
-            if entry.info.search.wakeup == Wakeup::Unsearched {
-                return if skip { Vec::new() } else { matches.times };
+            if entry.info.search.wakeup == Wakeup::Unsearched && matches.times.is_empty() {
+                return Vec::new();
             }
             Wakeup::Unsearched
         } else if skip && !matches.times.is_empty() {
@@ -1591,10 +1673,21 @@ impl ScheduleStore {
             else {
                 return Vec::new();
             };
-            if current.conflict_token != entry.conflict_token
+            if !current.info.search.same_compilation(&entry.info.search)
                 || current.info.create_time != entry.info.create_time
                 || current.spec != entry.spec
             {
+                return Vec::new();
+            }
+            if current.conflict_token != entry.conflict_token {
+                // A patch can race the first tick through a nominal
+                // time. A later tick starts past it, so save the future
+                // answer without taking actions from this old snapshot.
+                if current.info.search.wakeup == entry.info.search.wakeup
+                    && matches!(wakeup, Wakeup::At(time) if time > now)
+                {
+                    current.info.search.wakeup = wakeup;
+                }
                 return Vec::new();
             }
             if current.info.search.wakeup != entry.info.search.wakeup {
@@ -1612,6 +1705,11 @@ impl ScheduleStore {
                 if !answered || matches.times.is_empty() {
                     return Vec::new();
                 }
+            }
+            if skip {
+                current.info.last_processed = now;
+            } else if let Some(&last) = matches.times.last().or(due.last()) {
+                current.info.last_processed = last;
             }
             current.info.search.wakeup = wakeup;
             matches!(wakeup, Wakeup::Ahead { .. }).then(|| current.clone())
@@ -1675,6 +1773,7 @@ impl ScheduleStore {
                     Wakeup::Ahead { from: run, .. } if run == from
                 );
                 if !same_run
+                    || !current.info.search.same_compilation(&entry.info.search)
                     || current.info.create_time != entry.info.create_time
                     || current.info.update_time != entry.info.update_time
                     || current.spec != entry.spec
@@ -2483,7 +2582,7 @@ mod tests {
             spec: ScheduleSpec {
                 intervals: vec![IntervalSpec {
                     interval: Duration::seconds(60),
-                    phase: Duration::ZERO,
+                    phase: None,
                 }],
                 ..Default::default()
             },
@@ -2742,7 +2841,7 @@ mod tests {
         let spec = ScheduleSpec {
             intervals: vec![IntervalSpec {
                 interval: Duration::seconds(10),
-                phase: Duration::ZERO,
+                phase: None,
             }],
             ..Default::default()
         };
@@ -2908,7 +3007,7 @@ mod tests {
         let spec = ScheduleSpec {
             intervals: vec![IntervalSpec {
                 interval: Duration::seconds(10),
-                phase: Duration::ZERO,
+                phase: None,
             }],
             ..Default::default()
         };
@@ -3668,7 +3767,7 @@ mod tests {
             let spec = ScheduleSpec {
                 intervals: vec![IntervalSpec {
                     interval: Duration::seconds(interval_secs),
-                    phase: Duration::ZERO,
+                    phase: None,
                 }],
                 ..Default::default()
             };
@@ -3693,7 +3792,7 @@ mod tests {
             let spec = ScheduleSpec {
                 intervals: vec![IntervalSpec {
                     interval: Duration::seconds(60),
-                    phase: Duration::ZERO,
+                    phase: None,
                 }],
                 jitter: Some(Duration::seconds(jitter_secs)),
                 ..Default::default()

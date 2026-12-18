@@ -810,9 +810,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `the_tick_leaves_searches_past_the_bound_to_a_later_tick` pin them.
     - _Requirements: 15.8, 27.8_
   - [x] 14.3 Measure parsed calendars and map entries as Go writes them
-    - DONE 2026-12-17. `go_canonical_spec` and `go_form_ranges` in
-      `crates/tokeira-edge/src/translate/schedule.rs` size each parsed calendar in
-      `makeRange`'s form, and `go_map_entry_size` writes every map entry's key and
+    - DONE. `canonical_schedule_size` in
+      `crates/tokeira-edge/src/translate/schedule.rs` measures the compact spec
+      from admission, and `go_map_entry_size` writes every map entry's key and
       value. `calendar_fields_are_measured_as_v1_32_0_parses_them`, whose cases are
       `makeRange`'s own answers, `a_cron_string_is_measured_as_v1_32_0_parses_it`,
       `a_thousand_cron_strings_at_the_limit_are_admitted` and
@@ -884,6 +884,24 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       boundary and retention before the final start.
     - _Requirements: 27.7_
 
+- [x] 16. Compile schedule strings and keep pending starts across updates
+  - [x] 16.1 Compile calendars, exclusions, descriptors and intervals in admission order
+    - DONE. Create and update tests check error codes, text, zone conflicts,
+      duration boundaries and precedence over structured validation.
+    - _Requirements: 13.5, 13.8, 15.7_
+  - [x] 16.2 Measure the compact spec and return its expanded ranges
+    - DONE. Round trips cover names, Sunday, all field counts, comments,
+      zones, descriptors and phase presence. The size tests use the same parser.
+    - _Requirements: 13.8, 15.7_
+  - [x] 16.3 Keep a pending jittered start across updates and racing patches
+    - DONE. One-second ticks cover notes, pauses and unpauses. Replacement
+      tests check equality, changed timing and an already processed start.
+    - _Requirements: 27.7, 27.8_
+  - [x] 16.4 Bound the seconds walk and deliver a child without a next cron time
+    - DONE. Lord Howe distinguishes catch-up from a fresh search at close.
+      The child test polls the first task without waiting for a cron match.
+    - _Requirements: 27.10, 27.11_
+
 ## Task Dependency Graph
 
 ```json
@@ -919,7 +937,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "14.7": ["14.1", "14.2", "14.3", "14.4", "14.5", "14.6"],
   "14.8": ["14.4"], "14.9": ["14.1", "14.4", "14.6"],
   "15.1": ["14.8", "14.9"], "15.2": [], "15.3": ["15.2"],
-  "15.4": ["15.3"], "15.5": ["15.1"]
+  "15.4": ["15.3"], "15.5": ["15.1"],
+  "16.1": ["14.7"], "16.2": ["16.1"], "16.3": ["15.5"], "16.4": ["15.4"]
 }
 ```
 

@@ -6,6 +6,9 @@
 //! explicit and keep unsupported schedule-action fields from leaking into the
 //! runtime with surprising defaults.
 
+mod calendar;
+mod duration;
+
 use tokeira_kernel::deadline_after;
 
 use prost_types::{Duration as ProtoDuration, Timestamp};
@@ -265,15 +268,13 @@ fn proto_duration_fault(value: &ProtoDuration) -> Option<String> {
     Some(format!("proto: duration ({fields}) {fault}"))
 }
 
-/// Compile only the spec here. Translating the whole request on create
-/// would let schedule attributes or the initial patch mask a bad action
-/// (service/frontend/workflow_handler.go:3851-3871,3649-3669 @ v1.32.0).
-fn validate_schedule_spec(spec: Option<&proto_schedule::ScheduleSpec>) -> Result<(), Status> {
-    let Some(spec) = spec else {
-        return Ok(());
-    };
-    // A malformed protobuf duration takes precedence over compiler errors
-    // (service/frontend/workflow_handler.go:6924-6943 @ v1.32.0).
+/// Every interval and phase of a schedule spec must be a valid protobuf
+/// duration, checked before the spec is compiled; v1.32.0 enforces this by
+/// default (`validateScheduleIntervalDurations`, `canonicalizeScheduleSpec`,
+/// `service/frontend/workflow_handler.go:6907-6934`;
+/// `frontend.enforceScheduleDurationValidation`,
+/// `common/dynamicconfig/constants.go:988-994 @ v1.32.0`).
+fn validate_schedule_spec_durations(spec: &proto_schedule::ScheduleSpec) -> Result<(), Status> {
     for interval in &spec.interval {
         for (field, value) in [("interval", &interval.interval), ("phase", &interval.phase)] {
             if let Some(fault) = value.as_ref().and_then(proto_duration_fault) {
@@ -283,13 +284,7 @@ fn validate_schedule_spec(spec: Option<&proto_schedule::ScheduleSpec>) -> Result
             }
         }
     }
-    // Check ranges before conversion so a missing interval gets the scheduler's
-    // "interval is too small" error (service/worker/scheduler/spec.go:255-267 @ v1.32.0).
-    validate_schedule_spec_ranges(spec)?;
-    schedule_spec_to_domain(spec.clone()).map_err(|err| {
-        Status::invalid_argument(format!("Invalid schedule spec: {}", err.message()))
-    })?;
-    validate_schedule_time_zone(spec)
+    Ok(())
 }
 
 /// The refusals v1.32.0 makes when it compiles a spec whose durations are
@@ -302,8 +297,8 @@ fn validate_schedule_spec(spec: Option<&proto_schedule::ScheduleSpec>) -> Result
 ///
 /// The structured calendars it checks are the request's own, then those it
 /// parses from `calendar` and from `cron_string` entries, in that order. A
-/// parsed calendar's ranges always lie in their fields' ranges, so only its
-/// comment can fail. Exclusion calendars are not checked. For example, an
+/// parsed calendar can have an oversized comment or a step that became
+/// negative when narrowed. Exclusion calendars skip this check. For example, an
 /// hour range of 25 to 26 with a step of -1 is refused with
 /// `Invalid schedule spec: invalid calendar spec: Hour Start is not in range
 /// [0-23], Hour End is before Start or not in range [0-23], Hour has invalid
@@ -348,20 +343,6 @@ fn validate_schedule_spec_ranges(spec: &proto_schedule::ScheduleSpec) -> Result<
             return refuse(format!("invalid calendar spec: {}", faults.join(", ")));
         }
     }
-    let parsed_comments = spec
-        .calendar
-        .iter()
-        .map(|calendar| calendar.comment.as_str())
-        .chain(
-            spec.cron_string
-                .iter()
-                .filter_map(|cron| cron_comment(cron)),
-        );
-    for comment in parsed_comments {
-        if let Some(fault) = comment_fault(comment) {
-            return refuse(format!("invalid calendar spec: {fault}"));
-        }
-    }
     for interval in &spec.interval {
         // Go reads each duration as int64 nanoseconds, which saturates.
         let nanos = |value: Option<&ProtoDuration>| {
@@ -387,17 +368,23 @@ fn validate_schedule_spec_ranges(spec: &proto_schedule::ScheduleSpec) -> Result<
     Ok(())
 }
 
-/// The comment v1.32.0 keeps on the calendar it parses from a cron string:
-/// the trimmed text after the first `#`, once a leading `TZ=` or `CRON_TZ=`
-/// zone is cut off. An `@every` string makes an interval, which has none
-/// (`parseCronString`, `service/worker/scheduler/calendar.go:241-266 @ v1.32.0`).
-fn cron_comment(cron: &str) -> Option<&str> {
-    let mut cron = cron.trim();
-    if cron.starts_with("TZ=") || cron.starts_with("CRON_TZ=") {
-        cron = cron.split_once(' ')?.1;
-    }
-    let (body, comment) = cron.split_once('#').unwrap_or((cron, ""));
-    (!body.trim().starts_with("@every")).then(|| comment.trim())
+// The frontend checks wire durations first, then parses every string
+// before checking even the first structured range. Sizing and translation
+// consume the resulting compact spec (service/frontend/workflow_handler.go:
+// 6924-6942, service/worker/scheduler/spec.go:77-87,143-214 @ v1.32.0).
+fn compile_schedule_spec(schedule: &mut Option<proto_schedule::Schedule>) -> Result<(), Status> {
+    let spec = schedule
+        .get_or_insert_default()
+        .spec
+        .get_or_insert_default();
+    compile_and_validate(spec)
+}
+
+fn compile_and_validate(spec: &mut proto_schedule::ScheduleSpec) -> Result<(), Status> {
+    validate_schedule_spec_durations(spec)?;
+    calendar::compile(spec)?;
+    validate_schedule_spec_ranges(spec)?;
+    validate_schedule_time_zone(spec)
 }
 
 /// The checks v1.32.0 makes on a schedule's start-workflow action, in its
@@ -559,10 +546,9 @@ async fn admit_attributes(
     search_attribute_admission::to_stored(attributes, &lookup).map_err(Status::invalid_argument)
 }
 
-/// CreateSchedule's checks before attribute admission, in v1.32.0's order:
-/// the scheduler workflow ID the
-/// schedule ID makes, a request ID that is set and within the ID limit, the
-/// spec's durations, ranges, compilation and time zone, then the start action
+/// Check a create request without changing the caller's spec. The scheduler
+/// workflow ID and request ID precede spec compilation, then the start action
+/// is checked before attribute admission
 /// (`service/frontend/workflow_handler.go:3812-3863 @ v1.32.0`).
 ///
 /// For example a 978-byte schedule ID is refused with
@@ -570,6 +556,14 @@ async fn admit_attributes(
 /// whatever else the request holds.
 pub fn validate_create_schedule_request(
     request: &workflowservice::CreateScheduleRequest,
+) -> Result<(), Status> {
+    compile_create_schedule_request(&mut request.clone())
+}
+
+// Admission owns the request and keeps the compact spec for input and memo
+// sizing, so neither size check has to parse the strings again.
+fn compile_create_schedule_request(
+    request: &mut workflowservice::CreateScheduleRequest,
 ) -> Result<(), Status> {
     validate_schedule_workflow_id(&format!(
         "{SCHEDULER_WORKFLOW_ID_PREFIX}{}",
@@ -579,8 +573,8 @@ pub fn validate_create_schedule_request(
         return Err(Status::invalid_argument("RequestId is not set on request."));
     }
     validate_schedule_request_id_length(&request.request_id)?;
+    compile_schedule_spec(&mut request.schedule)?;
     let schedule = request.schedule.as_ref();
-    validate_schedule_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
     validate_start_workflow_args_for_schedule(start_workflow_action(schedule))
 }
 
@@ -592,7 +586,7 @@ pub(crate) async fn admit_create_schedule_request(
     namespace_id: NamespaceId,
     request: &mut workflowservice::CreateScheduleRequest,
 ) -> Result<ScheduleAttributes, Status> {
-    validate_create_schedule_request(request)?;
+    compile_create_schedule_request(request)?;
     let start = admit_attributes(
         visibility,
         namespace_id,
@@ -630,7 +624,7 @@ pub(crate) async fn admit_create_schedule_request(
 /// admission (service/frontend/workflow_handler.go:3649-3680,3854-3871 and
 /// service/history/api/create_workflow_util.go:233-245,310-318 @ v1.32.0).
 fn validate_create_payload(request: &workflowservice::CreateScheduleRequest) -> Result<(), Status> {
-    if blob_exceeds_limit(start_schedule_args_size(request)?, "CreateSchedule") {
+    if blob_exceeds_limit(start_schedule_args_size(request), "CreateSchedule") {
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
     Ok(())
@@ -692,10 +686,9 @@ fn validate_update_action(request: &workflowservice::UpdateScheduleRequest) -> R
 /// Update compiles the spec after action admission and before the payload
 /// size and memo checks (service/frontend/workflow_handler.go:4649-4694 @ v1.32.0).
 fn validate_update_after_action(
-    request: &workflowservice::UpdateScheduleRequest,
+    request: &mut workflowservice::UpdateScheduleRequest,
 ) -> Result<(), Status> {
-    let schedule = request.schedule.as_ref();
-    validate_schedule_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))
+    compile_schedule_spec(&mut request.schedule)
 }
 
 /// Update admits the action before compiling the spec and the schedule
@@ -704,7 +697,7 @@ fn validate_update_after_action(
 pub(crate) async fn admit_update_schedule_request(
     visibility: &dyn VisibilityApi,
     namespace_id: NamespaceId,
-    request: &workflowservice::UpdateScheduleRequest,
+    request: &mut workflowservice::UpdateScheduleRequest,
 ) -> Result<ScheduleAttributes, Status> {
     validate_update_action(request)?;
     let start = admit_attributes(
@@ -756,7 +749,7 @@ fn validate_update_payload(request: &workflowservice::UpdateScheduleRequest) -> 
             "memo updates are not supported on workflow-backed schedules",
         ));
     }
-    if blob_exceeds_limit(full_update_request_size(request)?, "UpdateSchedule") {
+    if blob_exceeds_limit(full_update_request_size(request), "UpdateSchedule") {
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
     check_schedule_text(&request.schedule_id, &request.request_id, Some(start))
@@ -796,10 +789,8 @@ fn validate_schedule_time_zone(spec: &proto_schedule::ScheduleSpec) -> Result<()
 /// ([`canonical_schedule_size`]), without building the arguments. The
 /// namespace ID is counted at a UUID's length, which is what v1.32.0's
 /// namespace IDs have.
-fn start_schedule_args_size(
-    request: &workflowservice::CreateScheduleRequest,
-) -> Result<usize, Status> {
-    let schedule = canonical_schedule_size(request.schedule.as_ref())?;
+fn start_schedule_args_size(request: &workflowservice::CreateScheduleRequest) -> usize {
+    let schedule = canonical_schedule_size(request.schedule.as_ref());
     let state = string_field_size(1, request.namespace.len())
         + string_field_size(2, NAMESPACE_ID_TEXT_LEN)
         + string_field_size(8, request.schedule_id.len())
@@ -810,10 +801,7 @@ fn start_schedule_args_size(
             .as_ref()
             .map_or(0, |patch| prost::encoding::message::encoded_len(3, patch))
         + length_delimited_size(4, state);
-    Ok(proto_payloads_size(
-        START_SCHEDULE_ARGS_MESSAGE_TYPE,
-        arguments,
-    ))
+    proto_payloads_size(START_SCHEDULE_ARGS_MESSAGE_TYPE, arguments)
 }
 
 /// The size v1.32.0 checks against the blob size limit before it signals a
@@ -823,9 +811,7 @@ fn start_schedule_args_size(
 /// (`updateScheduleWorkflow`,
 /// `service/frontend/workflow_handler.go:4732-4758 @ v1.32.0`). It is
 /// computed as [`start_schedule_args_size`] is.
-fn full_update_request_size(
-    request: &workflowservice::UpdateScheduleRequest,
-) -> Result<usize, Status> {
+fn full_update_request_size(request: &workflowservice::UpdateScheduleRequest) -> usize {
     // v1.32.0 reads the first 8 bytes of a token as a big-endian number,
     // and sends none for a shorter token (`:4736-4738`).
     let conflict_token = request
@@ -833,7 +819,7 @@ fn full_update_request_size(
         .get(..8)
         .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
         .map_or(0, i64::from_be_bytes);
-    let update = length_delimited_size(1, canonical_schedule_size(request.schedule.as_ref())?)
+    let update = length_delimited_size(1, canonical_schedule_size(request.schedule.as_ref()))
         + if conflict_token == 0 {
             0
         } else {
@@ -842,19 +828,16 @@ fn full_update_request_size(
         + request.search_attributes.as_ref().map_or(0, |attributes| {
             length_delimited_size(3, go_payload_map_size(&attributes.indexed_fields))
         });
-    Ok(proto_payloads_size(
-        FULL_UPDATE_REQUEST_MESSAGE_TYPE,
-        update,
-    ))
+    proto_payloads_size(FULL_UPDATE_REQUEST_MESSAGE_TYPE, update)
 }
 
 /// The encoded length of a schedule after v1.32.0 puts its spec in canonical
-/// form ([`go_canonical_spec`]), as Go's encoding gives it: the action's
+/// form, as Go's encoding gives it: the action's
 /// payloads, memo, search attributes and header are measured as Go writes
 /// their maps ([`go_payload_size`]). The spec, policies and state hold no
 /// map, so prost encodes them to the same length.
-fn canonical_schedule_size(schedule: Option<&proto_schedule::Schedule>) -> Result<usize, Status> {
-    let spec = go_canonical_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
+fn canonical_schedule_size(schedule: Option<&proto_schedule::Schedule>) -> usize {
+    let spec = schedule.and_then(|schedule| schedule.spec.as_ref());
     let other_fields = schedule.map_or(0, |schedule| {
         schedule.action.as_ref().map_or(0, |action| {
             length_delimited_size(2, go_schedule_action_size(action))
@@ -865,165 +848,7 @@ fn canonical_schedule_size(schedule: Option<&proto_schedule::Schedule>) -> Resul
             .as_ref()
             .map_or(0, |state| prost::encoding::message::encoded_len(4, state))
     });
-    Ok(prost::encoding::message::encoded_len(1, &spec) + other_fields)
-}
-
-/// A spec in the canonical form v1.32.0 gives it before it measures, stores
-/// or lists it: an absent spec as an empty one, and each `CalendarSpec`,
-/// excluded `CalendarSpec` and cron string as the structured calendar it
-/// parses to, after the structured calendars the request gave
-/// (`canonicalizeScheduleSpec`,
-/// `service/frontend/workflow_handler.go:6924-6943`; `canonicalizeSpec`,
-/// `service/worker/scheduler/spec.go:143-214 @ v1.32.0`). Each is first
-/// checked by Tokeira's own parse, whose refusals stand; the calendar
-/// measured is the one v1.32.0's parse writes ([`go_form_calendar`]), not
-/// Tokeira's.
-fn go_canonical_spec(
-    spec: Option<&proto_schedule::ScheduleSpec>,
-) -> Result<proto_schedule::ScheduleSpec, Status> {
-    let mut spec = spec.cloned().unwrap_or_default();
-    #[allow(deprecated)]
-    let parsed = std::mem::take(&mut spec.calendar);
-    for calendar in parsed {
-        compile_calendar_spec(calendar.clone())?;
-        spec.structured_calendar.push(go_form_calendar(&calendar));
-    }
-    #[allow(deprecated)]
-    let parsed = std::mem::take(&mut spec.exclude_calendar);
-    for calendar in parsed {
-        compile_calendar_spec(calendar.clone())?;
-        spec.exclude_structured_calendar
-            .push(go_form_calendar(&calendar));
-    }
-    for cron in std::mem::take(&mut spec.cron_string) {
-        compile_cron_string(&cron)?;
-        spec.structured_calendar.push(go_form_cron(&cron));
-    }
-    Ok(spec)
-}
-
-/// How v1.32.0's parse reads a calendar field.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GoField {
-    Plain,
-    /// 0 to 7, where 7 is Sunday again.
-    DayOfWeek,
-    /// `*` is every year, written as no ranges.
-    Year,
-}
-
-/// The structured calendar v1.32.0's parse writes for `calendar`
-/// (`parseCalendarToStructured`, `service/worker/scheduler/calendar.go:215-239
-/// @ v1.32.0`), for a calendar Tokeira's parse accepts.
-fn go_form_calendar(
-    calendar: &proto_schedule::CalendarSpec,
-) -> proto_schedule::StructuredCalendarSpec {
-    proto_schedule::StructuredCalendarSpec {
-        second: go_form_ranges(&calendar.second, "0", 0, 59, GoField::Plain),
-        minute: go_form_ranges(&calendar.minute, "0", 0, 59, GoField::Plain),
-        hour: go_form_ranges(&calendar.hour, "0", 0, 23, GoField::Plain),
-        day_of_month: go_form_ranges(&calendar.day_of_month, "*", 1, 31, GoField::Plain),
-        month: go_form_ranges(&calendar.month, "*", 1, 12, GoField::Plain),
-        year: go_form_ranges(&calendar.year, "*", 2000, 2100, GoField::Year),
-        day_of_week: go_form_ranges(&calendar.day_of_week, "*", 0, 7, GoField::DayOfWeek),
-        comment: calendar.comment.clone(),
-    }
-}
-
-/// The structured calendar v1.32.0's parse writes for a cron string Tokeira's
-/// parse accepts: the comment after `#`, a named schedule as the five fields
-/// it stands for, and five, six or seven fields as a calendar whose missing
-/// second and year take their defaults (`parseCronString`,
-/// `handlePredefinedCronStrings`, `calendar.go:241-342 @ v1.32.0`).
-fn go_form_cron(cron: &str) -> proto_schedule::StructuredCalendarSpec {
-    let (expression, comment) = cron.split_once('#').unwrap_or((cron, ""));
-    let expression = match expression.trim() {
-        "@yearly" | "@annually" => "0 0 1 1 *",
-        "@monthly" => "0 0 1 * *",
-        "@weekly" => "0 0 * * 0",
-        "@daily" | "@midnight" => "0 0 * * *",
-        "@hourly" => "0 * * * *",
-        other => other,
-    };
-    let mut calendar = proto_schedule::CalendarSpec {
-        comment: comment.trim().to_owned(),
-        ..Default::default()
-    };
-    let fields: Vec<&str> = expression.split_whitespace().collect();
-    let (second, rest) = match fields.as_slice() {
-        [second, rest @ ..] if fields.len() == 7 => (*second, rest),
-        rest => ("", rest),
-    };
-    calendar.second = second.to_owned();
-    if let [minute, hour, day_of_month, month, day_of_week, year @ ..] = rest {
-        calendar.minute = (*minute).to_owned();
-        calendar.hour = (*hour).to_owned();
-        calendar.day_of_month = (*day_of_month).to_owned();
-        calendar.month = (*month).to_owned();
-        calendar.day_of_week = (*day_of_week).to_owned();
-        calendar.year = year
-            .first()
-            .map_or_else(String::new, |year| (*year).to_owned());
-    }
-    go_form_calendar(&calendar)
-}
-
-/// The ranges v1.32.0's `makeRange` writes for one field
-/// (`calendar.go:409-500 @ v1.32.0`): an empty field takes `default`; a year
-/// of `*` is no ranges; a single value with a step runs to the field's
-/// maximum; a day of the week that reaches 7 ends at 6, with Sunday added as
-/// its own range when the step would have landed on 7; and to keep the
-/// proto small an end equal to the start is written as 0 and a step of 1 as
-/// 0. Tokeira's parse keeps every end and step and spans 1970 to 9999 for
-/// any year, so measuring its calendar instead would count about 20 bytes
-/// more for each one parsed: 46 bytes for `0 0 * * *` against v1.32.0's 24.
-fn go_form_ranges(
-    value: &str,
-    default: &str,
-    min: i32,
-    max: i32,
-    field: GoField,
-) -> Vec<proto_schedule::Range> {
-    let value = match value.trim() {
-        "" => default,
-        value => value,
-    };
-    if value == "*" && field == GoField::Year {
-        return Vec::new();
-    }
-    let mut ranges = Vec::new();
-    for part in value.split(',') {
-        let (part, step, has_step) = match part.split_once('/') {
-            Some((part, step)) => (part, step.parse::<i32>().unwrap_or(1).max(1), true),
-            None => (part, 1, false),
-        };
-        let (start, mut end) = if part == "*" {
-            (min, max)
-        } else if let Some((start, end)) = part.split_once('-') {
-            (
-                parse_named_int(start).unwrap_or(min),
-                parse_named_int(end).unwrap_or(max),
-            )
-        } else {
-            let value = parse_named_int(part).unwrap_or(min);
-            (value, if has_step { max } else { value })
-        };
-        if field == GoField::DayOfWeek && end == 7 {
-            if (7 - start) % step == 0 && (step > 1 || start > 1) {
-                ranges.push(proto_schedule::Range::default());
-                if start == 7 {
-                    continue;
-                }
-            }
-            end = 6;
-        }
-        ranges.push(proto_schedule::Range {
-            start,
-            end: if start == end { 0 } else { end },
-            step: if step == 1 { 0 } else { step },
-        });
-    }
-    ranges
+    spec.map_or(0, |spec| prost::encoding::message::encoded_len(1, spec)) + other_fields
 }
 
 fn go_payloads_size(payloads: &common::Payloads) -> usize {
@@ -1117,9 +942,12 @@ pub(crate) struct InitialMemoSize {
 }
 
 impl InitialMemoSize {
-    pub(crate) fn of(request: &workflowservice::CreateScheduleRequest) -> Result<Self, Status> {
+    pub(crate) fn of(request: &workflowservice::CreateScheduleRequest) -> Self {
         let schedule = request.schedule.as_ref();
-        let mut spec = go_canonical_spec(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
+        let mut spec = schedule
+            .and_then(|s| s.spec.as_ref())
+            .cloned()
+            .unwrap_or_default();
         spec.timezone_data = Vec::new();
         spec.structured_calendar
             .truncate(LIST_SPEC_FIELD_LENGTH_LIMIT);
@@ -1143,10 +971,10 @@ impl InitialMemoSize {
                     .filter(|(key, _)| key.as_str() != SCHEDULE_INFO_MEMO_FIELD),
             )
         });
-        Ok(Self {
+        Self {
             others,
             list_view: prost::Message::encoded_len(&list_view),
-        })
+        }
     }
 
     /// The memo's size with `times` as the list view's future action times.
@@ -1558,37 +1386,32 @@ fn schedule_to_domain(
     Ok((spec, action, policies, state))
 }
 
+/// Compile authoring forms for callers outside gRPC too. Admitted
+/// requests already carry the compact spec and have no strings left.
 pub fn schedule_spec_to_domain(
-    spec: proto_schedule::ScheduleSpec,
+    mut spec: proto_schedule::ScheduleSpec,
 ) -> Result<domain::ScheduleSpec, Status> {
-    let mut structured_calendars = spec
+    #[allow(deprecated)] // Legacy exclusion calendars are still parsed.
+    if !spec.calendar.is_empty()
+        || !spec.exclude_calendar.is_empty()
+        || !spec.cron_string.is_empty()
+    {
+        compile_and_validate(&mut spec)?;
+    }
+    let structured_calendars = spec
         .structured_calendar
         .into_iter()
         .map(structured_calendar_to_domain)
-        .collect::<Vec<_>>();
-    for calendar in spec.calendar {
-        structured_calendars.push(compile_calendar_spec(calendar)?);
-    }
-    for cron in spec.cron_string {
-        structured_calendars.push(compile_cron_string(&cron)?);
-    }
+        .collect();
     let intervals = spec
         .interval
         .into_iter()
         .map(interval_to_domain)
         .collect::<Result<_, Status>>()?;
-    #[allow(deprecated)]
-    let legacy_exclude = spec.exclude_calendar;
     let exclude_calendars = spec
         .exclude_structured_calendar
         .into_iter()
         .map(structured_calendar_to_domain)
-        .chain(
-            legacy_exclude
-                .into_iter()
-                .map(compile_calendar_spec)
-                .collect::<Result<Vec<_>, _>>()?,
-        )
         .collect();
     Ok(domain::ScheduleSpec {
         structured_calendars,
@@ -1598,11 +1421,12 @@ pub fn schedule_spec_to_domain(
         end_time: proto_timestamp_to_time(spec.end_time.as_ref()),
         jitter: proto_duration_to_time(spec.jitter.as_ref()),
         timezone_name: spec.timezone_name,
+        timezone_data: spec.timezone_data.into(),
     })
 }
 
 pub fn schedule_spec_to_proto(spec: &domain::ScheduleSpec) -> proto_schedule::ScheduleSpec {
-    schedule_spec_to_proto_inner(spec, Vec::new())
+    schedule_spec_to_proto_inner(spec, spec.timezone_data.to_vec())
 }
 
 fn schedule_spec_to_proto_without_timezone_data(
@@ -1957,6 +1781,9 @@ fn structured_calendar_to_proto(
     }
 }
 
+// Describe and list expand compact defaults, including on exclusions
+// (service/frontend/workflow_handler.go:4562,6957 and
+// service/worker/scheduler/spec.go:113-140 @ v1.32.0).
 fn range_to_domain(range: proto_schedule::Range) -> domain::Range {
     domain::Range {
         start: range.start,
@@ -1965,7 +1792,7 @@ fn range_to_domain(range: proto_schedule::Range) -> domain::Range {
         } else {
             range.end
         },
-        step: if range.step <= 0 { 1 } else { range.step },
+        step: if range.step == 0 { 1 } else { range.step },
     }
 }
 
@@ -1987,155 +1814,23 @@ fn interval_to_domain(
     }
     Ok(domain::IntervalSpec {
         interval: interval_duration,
-        phase: proto_duration_to_time(interval.phase.as_ref()).unwrap_or(Duration::ZERO),
+        phase: proto_duration_to_time(interval.phase.as_ref()),
     })
 }
 
 fn interval_to_proto(interval: &domain::IntervalSpec) -> proto_schedule::IntervalSpec {
     proto_schedule::IntervalSpec {
         interval: Some(to_proto_duration(interval.interval)),
-        // v1.31.0's normalized V1 schedule preserves an omitted zero phase;
-        // projecting an explicit `0s` breaks exact proto equality for clients.
-        phase: (interval.phase != Duration::ZERO).then(|| to_proto_duration(interval.phase)),
+        phase: interval.phase.map(to_proto_duration),
     }
 }
 
+/// Compile an individual calendar with the defaults returned by
+/// DescribeSchedule, including the unrestricted empty year.
 pub fn compile_calendar_spec(
     calendar: proto_schedule::CalendarSpec,
 ) -> Result<domain::StructuredCalendarSpec, Status> {
-    // An empty second, minute or hour means 0, but `*` and a stepped start
-    // span the field's whole range (`service/worker/scheduler/calendar.go:226-228
-    // @ v1.32.0`): `minute: "*"` fires every minute, not only at minute 0.
-    Ok(domain::StructuredCalendarSpec {
-        second: parse_calendar_field(&calendar.second, 0, 59, true)?,
-        minute: parse_calendar_field(&calendar.minute, 0, 59, true)?,
-        hour: parse_calendar_field(&calendar.hour, 0, 23, true)?,
-        day_of_month: parse_calendar_field(&calendar.day_of_month, 1, 31, false)?,
-        month: parse_calendar_field(&calendar.month, 1, 12, false)?,
-        year: parse_calendar_field(&calendar.year, 1970, 9999, false)?,
-        day_of_week: parse_calendar_field(&calendar.day_of_week, 0, 6, false)?,
-        comment: calendar.comment,
-    })
-}
-
-fn compile_cron_string(cron: &str) -> Result<domain::StructuredCalendarSpec, Status> {
-    let (expression, comment) = cron.split_once('#').unwrap_or((cron, ""));
-    let fields: Vec<_> = expression.split_whitespace().collect();
-    let fields = match fields.as_slice() {
-        ["@hourly"] => vec!["0", "0", "*", "*", "*", "*", "*"],
-        ["@daily"] => vec!["0", "0", "0", "*", "*", "*", "*"],
-        ["@weekly"] => vec!["0", "0", "0", "*", "*", "0", "*"],
-        ["@monthly"] => vec!["0", "0", "0", "1", "*", "*", "*"],
-        ["@yearly"] | ["@annually"] => vec!["0", "0", "0", "1", "1", "*", "*"],
-        [minute, hour, dom, month, dow] => {
-            vec!["0", *minute, *hour, *dom, *month, *dow, "*"]
-        }
-        [minute, hour, dom, month, dow, year] => {
-            vec!["0", *minute, *hour, *dom, *month, *dow, *year]
-        }
-        [second, minute, hour, dom, month, dow, year] => {
-            vec![*second, *minute, *hour, *dom, *month, *dow, *year]
-        }
-        // service/worker/scheduler/calendar.go:273-295 @ v1.32.0
-        _ => {
-            return Err(Status::invalid_argument(
-                "CronString does not have 5-7 fields",
-            ));
-        }
-    };
-    Ok(domain::StructuredCalendarSpec {
-        second: parse_calendar_field(fields[0], 0, 59, false)?,
-        minute: parse_calendar_field(fields[1], 0, 59, false)?,
-        hour: parse_calendar_field(fields[2], 0, 23, false)?,
-        day_of_month: parse_calendar_field(fields[3], 1, 31, false)?,
-        month: parse_calendar_field(fields[4], 1, 12, false)?,
-        day_of_week: parse_calendar_field(fields[5], 0, 6, false)?,
-        year: parse_calendar_field(fields[6], 1970, 9999, false)?,
-        // Cron text is normalized away. Only a trailing `#` comment survives
-        // into StructuredCalendarSpec (`calendar.go:241-302 @ v1.31.0`).
-        comment: comment.trim().to_string(),
-    })
-}
-
-fn parse_calendar_field(
-    value: &str,
-    default_start: i32,
-    default_end: i32,
-    zero_default: bool,
-) -> Result<Vec<domain::Range>, Status> {
-    if value.is_empty() {
-        return Ok(if zero_default {
-            vec![domain::Range {
-                start: default_start,
-                end: default_start,
-                step: 1,
-            }]
-        } else {
-            vec![domain::Range {
-                start: default_start,
-                end: default_end,
-                step: 1,
-            }]
-        });
-    }
-    if value == "*" {
-        return Ok(vec![domain::Range {
-            start: default_start,
-            end: default_end,
-            step: 1,
-        }]);
-    }
-    value
-        .split(',')
-        .map(|part| {
-            let (base, step, has_step) = match part.split_once('/') {
-                Some((base, step)) => (base, step.parse::<i32>().unwrap_or(1).max(1), true),
-                None => (part, 1, false),
-            };
-            let (start, end) = if base == "*" {
-                (default_start, default_end)
-            } else {
-                match base.split_once('-') {
-                    Some((start, end)) => (parse_named_int(start)?, parse_named_int(end)?),
-                    None => {
-                        let value = parse_named_int(base)?;
-                        // `11/11` means 11 through the field maximum in steps
-                        // of 11, not the singleton 11. This is the cron range
-                        // expansion used by v1.31.0's calendar parser.
-                        (value, if has_step { default_end } else { value })
-                    }
-                }
-            };
-            Ok(domain::Range { start, end, step })
-        })
-        .collect()
-}
-
-fn parse_named_int(value: &str) -> Result<i32, Status> {
-    match value.to_ascii_lowercase().as_str() {
-        "sun" | "sunday" => Ok(0),
-        "mon" | "monday" => Ok(1),
-        "tue" | "tuesday" => Ok(2),
-        "wed" | "wednesday" => Ok(3),
-        "thu" | "thursday" => Ok(4),
-        "fri" | "friday" => Ok(5),
-        "sat" | "saturday" => Ok(6),
-        "jan" | "january" => Ok(1),
-        "feb" | "february" => Ok(2),
-        "mar" | "march" => Ok(3),
-        "apr" | "april" => Ok(4),
-        "may" => Ok(5),
-        "jun" | "june" => Ok(6),
-        "jul" | "july" => Ok(7),
-        "aug" | "august" => Ok(8),
-        "sep" | "september" => Ok(9),
-        "oct" | "october" => Ok(10),
-        "nov" | "november" => Ok(11),
-        "dec" | "december" => Ok(12),
-        other => other
-            .parse()
-            .map_err(|_| Status::invalid_argument("invalid calendar field")),
-    }
+    calendar::calendar(calendar).map(structured_calendar_to_domain)
 }
 
 fn proto_duration_to_time(value: Option<&ProtoDuration>) -> Option<Duration> {
@@ -2185,6 +1880,8 @@ fn retry_policy_from_domain(value: &RetryPolicy) -> common::RetryPolicy {
 
 #[cfg(test)]
 mod tests {
+    mod parser;
+
     use super::*;
     use tokeira_projection::{
         InMemoryVisibilityStore, SearchAttrType, VisibilityQueryService, VisibilityStore,
@@ -2400,6 +2097,11 @@ mod tests {
         )
         .expect("valid schedule");
 
+        let described = describe_schedule_response_to_proto(&entry);
+        assert_eq!(
+            described.schedule.unwrap().spec.unwrap().timezone_data,
+            utc_zone_data()
+        );
         let response = list_schedules_response_to_proto(vec![entry], None);
         let list_spec = response.schedules[0]
             .info
@@ -2431,7 +2133,7 @@ mod tests {
 
     #[test]
     fn cron_step_extends_to_field_max_and_text_is_not_a_comment() {
-        let calendar = compile_cron_string("11 11/11 11 11 1 2011").expect("valid cron calendar");
+        let calendar = structured_calendar_to_domain(parsed_cron("11 11/11 11 11 1 2011"));
 
         assert_eq!(
             calendar.hour,
@@ -2555,7 +2257,7 @@ mod tests {
     async fn schedule_request_checks(
         create: &workflowservice::CreateScheduleRequest,
     ) -> [Result<(), Status>; 2] {
-        let update = workflowservice::UpdateScheduleRequest {
+        let mut update = workflowservice::UpdateScheduleRequest {
             namespace: create.namespace.clone(),
             schedule_id: create.schedule_id.clone(),
             schedule: create.schedule.clone(),
@@ -2577,7 +2279,7 @@ mod tests {
             .map(|_| ())
         }
         .await;
-        let on_update = admit_update_schedule_request(visibility, namespace, &update)
+        let on_update = admit_update_schedule_request(visibility, namespace, &mut update)
             .await
             .map(|_| ());
         [on_create, on_update]
@@ -2697,7 +2399,7 @@ mod tests {
         without_registry(admit_update_schedule_request(
             &tokeira_projection::EmptyVisibilityApi,
             tokeira_types::DEFAULT_NAMESPACE_ID,
-            request,
+            &mut request.clone(),
         ))
     }
 
@@ -2896,7 +2598,7 @@ mod tests {
             outcome(validate_create_schedule_request(&create)),
             outcome(
                 validate_update_action(&update)
-                    .and_then(|()| validate_update_after_action(&update))
+                    .and_then(|()| validate_update_after_action(&mut update))
                     .and_then(|()| validate_update_payload(&update)),
             ),
         ]
@@ -3057,10 +2759,16 @@ mod tests {
         };
         assert_eq!(spec_refusal(spec), [Ok(()), Ok(())]);
         assert_eq!(
-            cron_comment(&format!("@every 1h # {}", "c".repeat(201))),
-            None
+            spec_refusal(proto_schedule::ScheduleSpec {
+                cron_string: vec![format!("@every 1h # {}", "c".repeat(201))],
+                ..Default::default()
+            }),
+            [Ok(()), Ok(())]
         );
-        assert_eq!(cron_comment("CRON_TZ=UTC 0 * * * * #  note "), Some("note"));
+        assert_eq!(
+            parsed_cron("CRON_TZ=UTC 0 * * * * #  note ").comment,
+            "note"
+        );
     }
 
     // The spec's ranges are checked after its durations on both calls; on
@@ -3102,7 +2810,7 @@ mod tests {
         assert_eq!(
             refusal(
                 validate_update_action(&update)
-                    .and_then(|()| validate_update_after_action(&update)),
+                    .and_then(|()| validate_update_after_action(&mut update)),
             )
             .1,
             "WorkflowType is not set on request."
@@ -3767,35 +3475,51 @@ mod tests {
     // (`service/worker/scheduler/calendar.go:409-500 @ v1.32.0`).
     #[test]
     fn calendar_fields_are_measured_as_v1_32_0_parses_them() {
-        use GoField::{DayOfWeek, Plain, Year};
         for (value, default, min, max, field, expected) in [
-            ("", "0", 0, 59, Plain, vec![(0, 0, 0)]),
-            ("*", "0", 0, 59, Plain, vec![(0, 59, 0)]),
-            ("*/15", "0", 0, 59, Plain, vec![(0, 59, 15)]),
-            ("5/15", "0", 0, 59, Plain, vec![(5, 59, 15)]),
-            ("1-5,10", "0", 0, 23, Plain, vec![(1, 5, 0), (10, 0, 0)]),
-            ("", "*", 1, 31, Plain, vec![(1, 31, 0)]),
-            ("jan-mar", "*", 1, 12, Plain, vec![(1, 3, 0)]),
-            ("*", "*", 2000, 2100, Year, vec![]),
-            ("2030", "*", 2000, 2100, Year, vec![(2030, 0, 0)]),
-            ("2030-2040/2", "*", 2000, 2100, Year, vec![(2030, 2040, 2)]),
-            ("*/5", "*", 2000, 2100, Year, vec![(2000, 2100, 5)]),
-            ("", "*", 0, 7, DayOfWeek, vec![(0, 6, 0)]),
-            ("1-7", "*", 0, 7, DayOfWeek, vec![(1, 6, 0)]),
-            ("3-7", "*", 0, 7, DayOfWeek, vec![(0, 0, 0), (3, 6, 0)]),
-            ("7", "*", 0, 7, DayOfWeek, vec![(0, 0, 0)]),
-            ("3/2", "*", 0, 7, DayOfWeek, vec![(0, 0, 0), (3, 6, 2)]),
-            ("1-7/2", "*", 0, 7, DayOfWeek, vec![(0, 0, 0), (1, 6, 2)]),
-            ("0-7", "*", 0, 7, DayOfWeek, vec![(0, 6, 0)]),
-            ("mon-fri", "*", 0, 7, DayOfWeek, vec![(1, 5, 0)]),
-            ("5", "*", 0, 7, DayOfWeek, vec![(5, 0, 0)]),
+            ("", "0", 0, 59, "Minute", vec![(0, 0, 0)]),
+            ("*", "0", 0, 59, "Minute", vec![(0, 59, 0)]),
+            ("*/15", "0", 0, 59, "Minute", vec![(0, 59, 15)]),
+            ("5/15", "0", 0, 59, "Minute", vec![(5, 59, 15)]),
+            ("1-5,10", "0", 0, 23, "Minute", vec![(1, 5, 0), (10, 0, 0)]),
+            ("", "*", 1, 31, "Minute", vec![(1, 31, 0)]),
+            ("jan-mar", "*", 1, 12, "Month", vec![(1, 3, 0)]),
+            ("*", "*", 2000, 2100, "Year", vec![]),
+            ("2030", "*", 2000, 2100, "Year", vec![(2030, 0, 0)]),
+            (
+                "2030-2040/2",
+                "*",
+                2000,
+                2100,
+                "Year",
+                vec![(2030, 2040, 2)],
+            ),
+            ("*/5", "*", 2000, 2100, "Year", vec![(2000, 2100, 5)]),
+            ("", "*", 0, 7, "DayOfWeek", vec![(0, 6, 0)]),
+            ("1-7", "*", 0, 7, "DayOfWeek", vec![(1, 6, 0)]),
+            ("3-7", "*", 0, 7, "DayOfWeek", vec![(0, 0, 0), (3, 6, 0)]),
+            ("7", "*", 0, 7, "DayOfWeek", vec![(0, 0, 0)]),
+            ("3/2", "*", 0, 7, "DayOfWeek", vec![(0, 0, 0), (3, 6, 2)]),
+            ("1-7/2", "*", 0, 7, "DayOfWeek", vec![(0, 0, 0), (1, 6, 2)]),
+            ("0-7", "*", 0, 7, "DayOfWeek", vec![(0, 6, 0)]),
+            ("mon-fri", "*", 0, 7, "DayOfWeek", vec![(1, 5, 0)]),
+            ("5", "*", 0, 7, "DayOfWeek", vec![(5, 0, 0)]),
         ] {
-            let ranges: Vec<_> = go_form_ranges(value, default, min, max, field)
+            let ranges: Vec<_> = calendar::ranges(value, field, default, min, max)
+                .unwrap()
                 .into_iter()
                 .map(|range| (range.start, range.end, range.step))
                 .collect();
             assert_eq!(ranges, expected, "{value:?}");
         }
+    }
+
+    fn parsed_cron(text: &str) -> proto_schedule::StructuredCalendarSpec {
+        let mut spec = proto_schedule::ScheduleSpec {
+            cron_string: vec![text.into()],
+            ..Default::default()
+        };
+        calendar::compile(&mut spec).unwrap();
+        spec.structured_calendar.remove(0)
     }
 
     /// `0 0 * * *` as v1.32.0's parse writes it: the second, minute and hour
@@ -3820,8 +3544,8 @@ mod tests {
     #[test]
     fn a_cron_string_is_measured_as_v1_32_0_parses_it() {
         assert_eq!(prost::Message::encoded_len(&go_daily()), 22);
-        assert_eq!(go_form_cron("0 0 * * *"), go_daily());
-        assert_eq!(go_form_cron("@daily"), go_daily());
+        assert_eq!(parsed_cron("0 0 * * *"), go_daily());
+        assert_eq!(parsed_cron("@daily"), go_daily());
         let mut nightly = go_daily();
         nightly.second = vec![proto_schedule::Range {
             start: 5,
@@ -3837,7 +3561,7 @@ mod tests {
             ..Default::default()
         }];
         nightly.comment = "nightly".to_owned();
-        assert_eq!(go_form_cron("5 0 0 * * mon-fri 2030 # nightly "), nightly);
+        assert_eq!(parsed_cron("5 0 0 * * mon-fri 2030 # nightly "), nightly);
     }
 
     // A thousand cron strings, each 24 bytes in v1.32.0's canonical spec, fit
@@ -3882,9 +3606,9 @@ mod tests {
         };
         let len = largest_admitted_input(modelled);
 
-        validate_create_payload(&request_with(len)).expect("at the limit");
+        validate_create_schedule_request(&request_with(len)).expect("at the limit");
         assert_eq!(
-            refusal(validate_create_payload(&request_with(len + 1))),
+            refusal(validate_create_schedule_request(&request_with(len + 1))),
             (
                 tonic::Code::InvalidArgument,
                 "Blob data size exceeds limit.".to_owned()
@@ -4056,7 +3780,7 @@ mod tests {
             let store = &store;
             async move {
                 validate_create_schedule_request(&request)?;
-                let measure = InitialMemoSize::of(&request)?;
+                let measure = InitialMemoSize::of(&request);
                 let (_, _, entry, _) = create_schedule_request_to_edge(
                     request,
                     tokeira_types::DEFAULT_NAMESPACE_ID,
@@ -4235,7 +3959,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(create_error.message().contains("interval"));
-        let update_error = admit_update_schedule_request(&visibility, namespace, &update)
+        let update_error = admit_update_schedule_request(&visibility, namespace, &mut update)
             .await
             .unwrap_err();
         assert_eq!(update_error.code(), tonic::Code::InvalidArgument);

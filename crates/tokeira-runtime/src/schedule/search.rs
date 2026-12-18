@@ -31,6 +31,9 @@ const MAX_ITERATIONS: usize = 2 * 7 * WARN_ITERATIONS;
 // CALENDAR_END is the second bound; `calendar_wait` keeps the first.
 pub(super) const CALENDAR_END: OffsetDateTime = datetime!(2100-12-31 23:59:59 UTC);
 const MAX_CALENDAR_YEAR: i32 = 2100;
+// Only 32 bits of jitter contribute to the timestamp. A more distant
+// raw match cannot reduce it (service/worker/scheduler/spec.go:400-406 @ v1.32.0).
+const MAX_JITTER: Duration = Duration::milliseconds(u32::MAX as i64);
 
 /// A window end no search reaches, for a search bounded only by the spec's
 /// end and the last calendar year. v1.32.0 tests those against the nominal
@@ -118,6 +121,12 @@ impl PartialEq for SearchState {
 }
 
 impl SearchState {
+    // Patches share the warning set with snapshots. Replacements and
+    // recreations allocate a new one even at the same clock instant.
+    pub(super) fn same_compilation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.warned, &other.warned)
+    }
+
     pub(super) fn reset_shared(&mut self) {
         // A caller may create a schedule from a clone of another entry.
         // Its snapshots must not suppress each other's warnings, and an
@@ -380,6 +389,51 @@ pub(super) fn look_ahead(
     )
 }
 
+// Jitter is strictly below both the next raw match (even an excluded
+// one) and the u32 millisecond cap. Only the last raw match in that
+// window can survive the update (service/worker/scheduler/spec.go:333-340,
+// 400-406, workflow.go:715-719 @ v1.32.0). Bisect whole seconds using
+// the forward search so even a dense replacement needs at most 23 probes.
+pub(super) fn pending_at_update(
+    entry: &ScheduleEntry,
+    update: OffsetDateTime,
+) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let spec = &entry.spec;
+    let jitter = spec.jitter?.min(MAX_JITTER);
+    if jitter <= Duration::ZERO {
+        return None;
+    }
+    let start = update
+        .saturating_sub(jitter)
+        .max(spec.start_time.unwrap_or(OffsetDateTime::UNIX_EPOCH));
+    let end = update
+        .min(CALENDAR_END)
+        .min(spec.end_time.unwrap_or(CALENDAR_END));
+    let calendars = live_calendars(spec, start);
+    let zone = schedule_zone(&spec.timezone_name);
+    let mut nominal = next_nominal(spec, &calendars, zone, start, end)?;
+    let mut high = end.unix_timestamp();
+    while nominal.unix_timestamp() < high {
+        let middle = (nominal.unix_timestamp() + high + 1).div_euclid(2);
+        let probe = OffsetDateTime::from_unix_timestamp(middle).ok()?;
+        if let Some(found) = next_nominal(spec, &calendars, zone, probe, end) {
+            nominal = found;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let result = search_window(
+        spec,
+        nominal,
+        nominal,
+        &entry.jitter_seed(),
+        Limits::current(),
+        0,
+    );
+    let actual = result.next.or_else(|| result.times.first().copied())?;
+    (actual >= update).then_some((nominal, actual))
+}
+
 fn walk(
     spec: &ScheduleSpec,
     start: OffsetDateTime,
@@ -438,7 +492,7 @@ fn walk(
                 let Some(first) = nominal.checked_add(Duration::seconds(1)) else {
                     return amount;
                 };
-                let through = nominal.saturating_add(amount);
+                let through = nominal.saturating_add(amount.min(MAX_JITTER));
                 next_nominal(spec, &calendars, zone, first, through)
                     .map_or(amount, |next| next - nominal)
             });
@@ -551,7 +605,7 @@ fn next_nominal(
                 return None;
             }
             let period = interval.interval.whole_seconds().max(1);
-            let phase = interval.phase.whole_seconds().max(0);
+            let phase = interval.phase.unwrap_or_default().whole_seconds().max(0);
             let delta = (phase - second).rem_euclid(period);
             OffsetDateTime::from_unix_timestamp(second.checked_add(delta)?).ok()
         })

@@ -355,7 +355,7 @@ fn jitter_uses_the_namespace_and_whole_milliseconds_up_to_the_next_time_or_cap()
         let mut entry = sample_entry("jittered");
         entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         entry.spec.intervals[0].interval = Duration::seconds(interval);
-        entry.spec.intervals[0].phase = Duration::seconds(1 % interval);
+        entry.spec.intervals[0].phase = Some(Duration::seconds(1 % interval));
         entry.spec.jitter = Some(jitter);
         let expected = nominal + Duration::milliseconds(millis);
         assert_eq!(entry.future_action_times(start, 1), [expected]);

@@ -2888,7 +2888,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         .await?;
         let store = self.inner.schedule_store();
         let now = self.inner.clock().now();
-        let memo = schedule::InitialMemoSize::of(&request)?;
+        let memo = schedule::InitialMemoSize::of(&request);
         let (namespace_id, schedule_id, entry, initial_patch) =
             schedule::create_schedule_with_attributes(
                 request,
@@ -2962,39 +2962,39 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateScheduleRequest>,
     ) -> Result<Response<workflowservice::UpdateScheduleResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         let namespace_id = self
             .admit_namespace_call(&headers, &request.namespace, Action::UpdateSchedule)
             .await?;
         let attributes = schedule::admit_update_schedule_request(
             self.inner.visibility(),
             namespace_id,
-            &request,
+            &mut request,
         )
         .await?;
+        // Omission preserves the old values, while an explicit empty map clears
+        // them (service/worker/scheduler/workflow.go:1223-1255 @ v1.32.0).
         let replace_search_attributes = request.search_attributes.is_some();
-        let (namespace_id, schedule_id, token, replacement) =
-            schedule::update_schedule_with_attributes(
-                request,
-                namespace_id,
-                self.inner.clock().now(),
-                Some(attributes),
-            )?;
+        let (_, _, _, replacement) = schedule::update_schedule_with_attributes(
+            request,
+            namespace_id,
+            self.inner.clock().now(),
+            Some(attributes),
+        )?;
         let store = self.inner.schedule_store();
-        store
-            .update(namespace_id, &schedule_id, &token, |entry| {
-                entry.spec = replacement.spec;
-                entry.action = replacement.action;
-                entry.policies = replacement.policies;
-                entry.state = replacement.state;
-                // An omitted map keeps the old values. An explicit empty
-                // map clears them (service/worker/scheduler/workflow.go:1223-1255 @ v1.32.0).
-                if replace_search_attributes {
-                    entry.search_attributes = replacement.search_attributes;
-                }
-                entry.info.update_time = Some(self.inner.clock().now());
-            })
-            .map_err(schedule_error_status)?;
+        let clock = Arc::clone(self.inner.clock());
+        let jitter = replacement
+            .spec
+            .jitter
+            .is_some_and(|amount| amount.is_positive());
+        let writer = Arc::clone(&store);
+        let apply = move || writer.replace(replacement, replace_search_attributes, clock.now());
+        if jitter {
+            schedule::search_off_worker(&store, apply).await?
+        } else {
+            apply()
+        }
+        .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::UpdateScheduleResponse {}))
     }
 

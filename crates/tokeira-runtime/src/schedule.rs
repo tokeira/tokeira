@@ -13,7 +13,7 @@ pub use search::{list_schedule_matching_times, schedule_backfill_times};
 use tokeira_kernel::deadline_after;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     hash::{Hash, Hasher},
     sync::Arc,
     time::Duration as StdDuration,
@@ -131,6 +131,11 @@ pub struct StartWorkflowAction {
     pub retry_policy: Option<tokeira_types::RetryPolicy>,
     pub memo: Memo,
     pub search_attributes: SearchAttributes,
+    /// Describe returns the authored action, including clears such as `[]`.
+    /// Keep them only in the in-memory action. A firing uses the filtered
+    /// map above (service/frontend/workflow_handler.go:3666-3677,4564-4568
+    /// and service/history/historybuilder/event_factory.go:74 @ v1.32.0).
+    pub search_attribute_clears: BTreeMap<String, Payload>,
     /// UI-facing metadata authored onto each scheduled workflow start.
     pub user_metadata: Option<tokeira_kernel::UserMetadata>,
 }
@@ -2035,6 +2040,7 @@ mod tests {
                     retry_policy: None,
                     memo: Memo::default(),
                     search_attributes: SearchAttributes::default(),
+                    search_attribute_clears: Default::default(),
                     user_metadata: None,
                 },
             },

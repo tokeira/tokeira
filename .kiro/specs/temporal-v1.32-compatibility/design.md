@@ -345,6 +345,51 @@ and `common/persistence/sql/sqlplugin/postgresql/visibility.go:192-206 @ v1.32.0
 Both stores return `Tags = []` in List for `Tags = [[]]`. DSQL keeps a cell
 with no keyword so `Tags IS NOT NULL` matches and `Tags = ''` does not.
 
+**Preserving a set through a read.** A client can send a returned workflow
+attribute back without deleting it. For example, starting with `Tags = [[]]`
+returns `Tags = [ ]` in Describe and the started event. Temporal retains the
+original payload in these maps. Tokeira uses the key and its empty typed list
+as the presence marker. The stored map has no field for JSON spelling.
+Writing `[ ]` is the shortest way to preserve the empty list on another
+write without changing durable history, snapshots or run state. List remains
+a view of the decoded values.
+
+| Surface | Present empty list | Exact `[]` |
+| --- | --- | --- |
+| Workflow description | Keep the key | Omit the key and retain the map |
+| Workflow start, child initiation and continue-as-new events | Keep the key | Omit the key and omit the map if empty |
+| Upsert event | Record a set | Record a clear |
+| Child and successor starts | Use the command's list | Omit the key |
+| Schedule description | Keep the key | Omit the key from the schedule and retain the clear in the authored action |
+
+Start and continue-as-new events filter nil payloads. The child starts from
+the initiation attributes. A workflow-requested successor uses the command
+map, so omitting it does not copy the old run's keys
+(`service/history/historybuilder/event_factory.go:71-74,495-499,869-873`,
+`service/history/transfer_queue_active_task_executor.go:1708-1716` and
+`service/history/workflow/mutable_state_impl.go:2738-2753,3102-3107 @ v1.32.0`).
+
+An upsert event carries the command before merging. Temporal retains the
+original clear payload. Tokeira stores a single clear operation for all nil
+spellings and emits JSON `null` for it. This preserves the effect on replay
+without adding a payload to each stored clear. Describe clones the resulting
+map even when empty
+(`service/history/historybuilder/event_factory.go:723-734`,
+`service/history/workflow/mutable_state_impl.go:5257-5263,7596-7603` and
+`service/history/api/describeworkflow/api.go:239-259 @ v1.32.0`).
+
+The schedule's own attributes go through workflow start filtering.
+The action remains a request until it fires. The in-memory action keeps
+explicit clears separately so Describe can return them without setting
+those keys on the scheduled run
+(`service/frontend/workflow_handler.go:3666-3696,4556-4586` and
+`service/worker/scheduler/workflow.go:1158-1162,1527,1586-1599 @ v1.32.0`).
+DescribeSchedule fills in missing types on the action, including clears.
+For example, a registered KeywordList sent as `Tags = []` with only
+`encoding=json/plain` returns with `type=KeywordList` and the same `[]` data
+(`service/frontend/workflow_handler.go:4510-4514,4573-4586,4612-4617` and
+`common/searchattribute/search_attirbute.go:31-43 @ v1.32.0`).
+
 If a definition is absent when an image arrives, the stored variant supplies
 the type even before first registration, just as payload metadata can supply
 a missing type (`common/searchattribute/encode.go:66-97` and
@@ -487,9 +532,16 @@ transition before either run commits and follows normal task failure handling.
 An invalid activity priority fails the workflow task at the scheduling
 command's position. For example, a key of −1 gives
 `BadScheduleActivityAttributes: invalid priorities: priority key can't be negative`.
-The edge keeps the failure with the command and preserves the queue for the
-check against the current run's queue. Queue validation, required activity ID
-and type, retry policy and ID and type byte limits all precede priority.
+The edge keeps the failure with the command. Only a well-formed queue
+reaches the check against the current run's queue. A name over 1,000 bytes
+fails the length check even if it starts with `temporal-sys-per-ns-`. The
+same limit applies to a sticky queue's normal name
+(`common/tqid/task_queue_validator.go:74-85,106-117,136-145` and
+`common/primitives/task_queues.go:57-71 @ v1.32.0`). Tokeira keeps this
+API limit constant across deployments
+(`common/dynamicconfig/constants.go:494-499 @ v1.32.0`).
+Queue validation, required activity ID and type, retry policy and ID and
+type byte limits all precede priority.
 Timeouts follow it (`service/history/api/command_attr_validator.go:81-129`,
 `chasm/lib/activity/validator.go:65-77,101-128` and
 `common/tqid/task_queue_validator.go:74-117 @ v1.32.0`).
@@ -847,6 +899,14 @@ field in priority key, fairness key and weight order SHALL determine the
 task failure. A valid priority SHALL reach the activity command unchanged.
 
 **Validates: Requirements 15.17**
+
+### Property 16: Empty keyword lists survive readback
+
+For any empty JSON array with optional whitespace or a single surrounding
+array, writing the returned workflow attributes again SHALL preserve the
+key exactly when the original bytes differed from `[]`.
+
+**Validates: Requirements 15.9, 15.18, 15.19, 15.20, 15.21**
 
 ### Cross-spec invariant (owned by each delta spec)
 

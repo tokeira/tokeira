@@ -1,0 +1,5 @@
+kind: fixed
+body: Scheduling an activity with invalid priority reports an overlong task queue name before checking whether the name is reserved.
+time: 2026-12-18T21:54:52+00:00
+custom:
+    Slice: ad314da4-2eb9-4d7f-94df-6547e642b6d3

@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow history, DescribeWorkflowExecution and DescribeSchedule preserve empty keyword lists so that sending them back keeps the key.
+time: 2026-12-18T21:54:52+00:00
+custom:
+    Slice: b8fb7ebf-4238-4b94-a86c-4ee06b30e5ce

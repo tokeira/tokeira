@@ -50,6 +50,9 @@ use workflowservice::{
     start_batch_operation_request::Operation as BatchOperation,
 };
 
+#[path = "keyword_list_presence.rs"]
+mod keyword_list_presence;
+
 const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
 const QUEUE: &str = "validation";
 #[cfg(feature = "test-support")]
@@ -945,7 +948,7 @@ fn attributes(fields: &[(&str, Payload)]) -> Option<SearchAttributes> {
     })
 }
 
-/// A service whose `default` namespace has registered three custom attributes.
+/// A service whose `default` namespace has registered custom attributes.
 async fn grpc_with_registered_attributes() -> WorkflowServiceGrpc {
     use tokeira_projection::{InMemoryVisibilityStore, SearchAttrType, VisibilityStore};
     let registry = InMemoryVisibilityStore::default();
@@ -953,6 +956,8 @@ async fn grpc_with_registered_attributes() -> WorkflowServiceGrpc {
         ("CustomKeyword", SearchAttrType::Keyword),
         ("CustomInt", SearchAttrType::Int),
         ("CustomList", SearchAttrType::KeywordList),
+        ("SpacedList", SearchAttrType::KeywordList),
+        ("ClearedList", SearchAttrType::KeywordList),
     ] {
         registry
             .register_attr(
@@ -3745,6 +3750,33 @@ fn activity_command(change: impl FnOnce(&mut ScheduleActivityTaskCommandAttribut
     };
     change(attrs);
     command
+}
+
+#[tokio::test]
+async fn schedule_activity_queue_length_precedes_reservation_and_priority() {
+    let prefix = "temporal-sys-per-ns-";
+    for sticky in [false, true] {
+        let command = activity_command(|attrs| {
+            attrs.priority = Some(Priority {
+                priority_key: -1,
+                ..Default::default()
+            });
+            let queue = attrs.task_queue.as_mut().unwrap();
+            if sticky {
+                queue.name = format!("{prefix}private");
+                queue.kind = enums::TaskQueueKind::Sticky as i32;
+                queue.normal_name = "a".repeat(1001);
+            } else {
+                queue.name = format!("{prefix}{}", "a".repeat(1001 - prefix.len()));
+            }
+        });
+        assert_command_failure(
+            vec![command],
+            enums::WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+            "BadScheduleActivityAttributes: taskQueue length exceeds limit",
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

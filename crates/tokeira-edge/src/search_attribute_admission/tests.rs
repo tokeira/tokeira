@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use proptest::prelude::*;
+use tokeira_proto::conversions::common::search_attributes_without_nil_from_domain;
 
 fn json(value: &str) -> proto_common::Payload {
     proto_common::Payload {
@@ -454,6 +456,22 @@ fn stored_one(
         .expect("a checked value is stored")
         .0
         .remove("Custom")
+}
+
+proptest! {
+    // Feature: temporal-v1.32-compatibility, Property 16
+    // A present empty KeywordList survives a read followed by a second write.
+    #[test]
+    fn empty_keyword_list_round_trips(whitespace in "[ \\t\\n\\r]{0,16}", nested in any::<bool>()) {
+        let empty = format!("[{whitespace}]");
+        let data = if nested { format!("[{empty}]") } else { empty };
+        let sent = attributes(&[("Custom", json(&data))]);
+        let lookup = all_registered(&sent, SearchAttrType::KeywordList);
+        let stored = to_stored(&sent, &lookup).unwrap();
+        prop_assert_eq!(stored.0.contains_key("Custom"), data != "[]");
+        let returned = search_attributes_without_nil_from_domain(&stored);
+        prop_assert_eq!(to_stored(&returned, &lookup).unwrap(), stored);
+    }
 }
 
 fn instant(text: &str) -> tokeira_types::SearchAttrValue {

@@ -317,6 +317,21 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     timeout precedence in the response and history.
     - _Requirements: 15.17_
 
+- [x] 12. Preserve empty keyword lists and check activity queue names in order
+  - [x] 12.1 Preserve present empty lists through workflow reads and commands.
+    DONE. Property 16 checks a second write. Service tests cover all three
+    spellings in Describe, start, upsert, child and continue-as-new history
+    and the child and successor runs.
+    - _Requirements: 15.9, 15.10, 15.18, 15.19, 15.20_
+  - [x] 12.2 Distinguish the schedule's attributes from its start action.
+    DONE. The schedule test checks both maps and verifies that DescribeSchedule
+    adds the registered KeywordList type to an untyped `[]` clear in the action.
+    - _Requirements: 15.21_
+  - [x] 12.3 Report malformed queue names before per-namespace restrictions.
+    DONE. Service tests cover long reserved names and sticky normal names
+    with invalid priority. The shared ID limit documents its API rationale.
+    - _Requirements: 15.17, 15.22_
+
 ## Task Dependency Graph
 
 ```json
@@ -335,7 +350,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   "8.1": ["1.14"], "8.2": ["1.14"], "8.3": ["8.1", "8.2"],
   "9.1": ["8.2"], "9.2": ["8.2"], "9.3": ["9.2"],
   "10.1": ["9.3"], "10.2": ["9.2"], "10.3": ["9.2"], "10.4": ["10.2"],
-  "11.1": ["10.2"], "11.2": ["10.4"]
+  "11.1": ["10.2"], "11.2": ["10.4"],
+  "12.1": ["9.2"], "12.2": ["12.1", "10.1"], "12.3": ["11.2"]
 }
 ```
 

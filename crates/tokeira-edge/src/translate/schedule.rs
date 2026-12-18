@@ -12,10 +12,11 @@ use prost_types::{Duration as ProtoDuration, Timestamp};
 use time::{Duration, OffsetDateTime};
 use tokeira_proto::{
     conversions::common::{
-        headers_from_domain, headers_to_domain, memo_from_domain, memo_to_domain,
-        payload_from_domain, payload_to_domain, payloads_from_domain, payloads_to_domain,
-        search_attributes_from_domain, search_attributes_to_domain, task_queue_from_domain,
-        to_proto_duration, to_proto_timestamp,
+        headers_from_domain, headers_to_domain, is_temporal_nil_payload, memo_from_domain,
+        memo_to_domain, payload_from_domain, payload_to_domain, payloads_from_domain,
+        payloads_to_domain, search_attributes_from_domain, search_attributes_to_domain,
+        search_attributes_without_nil_from_domain, task_queue_from_domain, to_proto_duration,
+        to_proto_timestamp,
     },
     enums,
     public::temporal::api::{
@@ -245,6 +246,15 @@ fn start_workflow_action(
     }
 }
 
+/// The action has its own attributes, independent of the scheduler workflow's.
+pub(crate) fn start_workflow_action_mut(
+    schedule: Option<&mut proto_schedule::Schedule>,
+) -> Option<&mut workflow::NewWorkflowExecutionInfo> {
+    let schedule_action::Action::StartWorkflow(start) =
+        schedule?.action.as_mut()?.action.as_mut()?;
+    Some(start)
+}
+
 /// The action uses the namespace's types even if the payload has no
 /// metadata. Take the map out before generic schedule conversion can
 /// infer a different type (service/frontend/workflow_handler.go:3971-3978
@@ -252,15 +262,26 @@ fn start_workflow_action(
 pub(crate) fn take_action_attributes(
     schedule: Option<&mut proto_schedule::Schedule>,
 ) -> Option<super::SearchAttributeAdmission> {
-    let schedule_action::Action::StartWorkflow(start) =
-        schedule?.action.as_mut()?.action.as_mut()?;
-    start
-        .search_attributes
-        .take()
-        .map(|sent| super::SearchAttributeAdmission {
-            sent,
-            later_refusal: None,
-        })
+    let start = start_workflow_action_mut(schedule)?;
+    let sent = start.search_attributes.take()?;
+    // Describe returns the authored action before start filtering. Only clears
+    // need a separate copy, since admission has no typed value for them
+    // (service/frontend/workflow_handler.go:4564-4586 @ v1.32.0).
+    let clears = sent
+        .indexed_fields
+        .iter()
+        .filter(|(_, value)| is_temporal_nil_payload(value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if !clears.is_empty() {
+        start.search_attributes = Some(common::SearchAttributes {
+            indexed_fields: clears,
+        });
+    }
+    Some(super::SearchAttributeAdmission {
+        sent,
+        later_refusal: None,
+    })
 }
 
 /// Workflow-backed creation overwrites any supplied division before mapping.
@@ -554,7 +575,9 @@ pub fn describe_schedule_response_to_proto(
         schedule: Some(schedule_to_proto(entry)),
         info: Some(info),
         memo: Some(memo_from_domain(&entry.memo)),
-        search_attributes: Some(search_attributes_from_domain(&entry.search_attributes)),
+        search_attributes: Some(search_attributes_without_nil_from_domain(
+            &entry.search_attributes,
+        )),
         conflict_token: entry.conflict_token.clone(),
     }
 }
@@ -578,7 +601,9 @@ pub fn schedule_state_size_bytes(entry: &domain::ScheduleEntry) -> i64 {
         schedule: Some(schedule_to_proto(entry)),
         info: Some(info),
         memo: Some(memo_from_domain(&entry.memo)),
-        search_attributes: Some(search_attributes_from_domain(&entry.search_attributes)),
+        search_attributes: Some(search_attributes_without_nil_from_domain(
+            &entry.search_attributes,
+        )),
         conflict_token: entry.conflict_token.clone(),
     };
     let carried = entry.last_completion_result.as_ref().map_or(0, |result| {
@@ -846,6 +871,13 @@ pub fn schedule_action_to_domain(
             ),
             retry_policy: start.retry_policy.as_ref().map(retry_policy_to_domain),
             memo: start.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
+            search_attribute_clears: start
+                .search_attributes
+                .iter()
+                .flat_map(|attrs| &attrs.indexed_fields)
+                .filter(|(_, value)| is_temporal_nil_payload(value))
+                .map(|(name, value)| (name.clone(), payload_to_domain(value)))
+                .collect(),
             search_attributes: match start.search_attributes.as_ref() {
                 Some(attrs) => search_attributes_to_domain(attrs)
                     .map_err(|err| Status::invalid_argument(err.to_string()))?,
@@ -863,6 +895,13 @@ pub fn schedule_action_to_domain(
 
 pub fn schedule_action_to_proto(action: &domain::ScheduleAction) -> proto_schedule::ScheduleAction {
     let start = &action.start_workflow;
+    let mut attributes = search_attributes_without_nil_from_domain(&start.search_attributes);
+    attributes.indexed_fields.extend(
+        start
+            .search_attribute_clears
+            .iter()
+            .map(|(name, value)| (name.clone(), payload_from_domain(value))),
+    );
     proto_schedule::ScheduleAction {
         action: Some(schedule_action::Action::StartWorkflow(
             workflow::NewWorkflowExecutionInfo {
@@ -880,7 +919,7 @@ pub fn schedule_action_to_proto(action: &domain::ScheduleAction) -> proto_schedu
                 retry_policy: start.retry_policy.as_ref().map(retry_policy_from_domain),
                 cron_schedule: String::new(),
                 memo: Some(memo_from_domain(&start.memo)),
-                search_attributes: Some(search_attributes_from_domain(&start.search_attributes)),
+                search_attributes: Some(attributes),
                 user_metadata: start
                     .user_metadata
                     .as_ref()

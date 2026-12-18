@@ -49,8 +49,9 @@ use tokeira_proto::{
             payload_to_domain, payload_to_failure, payload_to_optional_failure,
             payloads_from_domain, payloads_to_domain, search_attr_payload_to_domain,
             search_attr_value_to_payload, search_attributes_from_domain,
-            search_attributes_to_domain, task_queue_from_domain, task_queue_to_domain,
-            to_proto_duration, to_proto_timestamp, workflow_execution_from_ids,
+            search_attributes_to_domain, search_attributes_without_nil_from_domain,
+            task_queue_from_domain, task_queue_to_domain, to_proto_duration, to_proto_timestamp,
+            workflow_execution_from_ids,
         },
     },
     enums,
@@ -135,6 +136,7 @@ use crate::{
         UpdateWorkflowExecutionOptionsResponse as EdgeUpdateWorkflowExecutionOptionsResponse,
         UserMetadata, VersioningOverride, VersioningOverrideChange, WorkerVersioningMetadata,
         WorkflowExecutionDescription, WorkflowExecutionSummary,
+        history_serializer::search_attributes_patch_to_proto,
         to_internal::versioning_override_to_kernel,
     },
 };
@@ -8129,24 +8131,6 @@ fn memo_patch_from_domain(value: &MemoPatch) -> proto_common::Memo {
     }
 }
 
-fn search_attributes_patch_from_domain(
-    value: &SearchAttributesPatch,
-) -> proto_common::SearchAttributes {
-    proto_common::SearchAttributes {
-        indexed_fields: value
-            .0
-            .iter()
-            .filter_map(|(key, change)| match change {
-                FieldChange::Unchanged => None,
-                FieldChange::Set(attribute) => {
-                    Some((key.clone(), search_attr_value_to_payload(attribute)))
-                }
-                FieldChange::Clear => Some((key.clone(), deletion_payload())),
-            })
-            .collect(),
-    }
-}
-
 // v1.62-sync: writes deprecated `namespace` and `control` fields on outbound
 // `StartChildWorkflowExecutionCommandAttributes`,
 // `SignalExternalWorkflowExecutionCommandAttributes`, and
@@ -8232,7 +8216,9 @@ pub fn workflow_command_to_proto(
         WorkflowCommand::UpsertSearchAttributes(search_attributes) => {
             Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
                 command::UpsertWorkflowSearchAttributesCommandAttributes {
-                    search_attributes: Some(search_attributes_from_domain(search_attributes)),
+                    search_attributes: Some(search_attributes_without_nil_from_domain(
+                        search_attributes,
+                    )),
                 },
             ))
         }
@@ -8246,7 +8232,7 @@ pub fn workflow_command_to_proto(
         WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
             Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
                 command::UpsertWorkflowSearchAttributesCommandAttributes {
-                    search_attributes: Some(search_attributes_patch_from_domain(patch)),
+                    search_attributes: Some(search_attributes_patch_to_proto(patch)),
                 },
             ))
         }
@@ -8335,7 +8321,9 @@ pub fn workflow_command_to_proto(
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 retry_policy: retry_policy.as_ref().map(retry_policy_from_domain),
                 memo: Some(memo_from_domain(memo)),
-                search_attributes: Some(search_attributes_from_domain(search_attributes)),
+                search_attributes: Some(search_attributes_without_nil_from_domain(
+                    search_attributes,
+                )),
                 initial_versioning_behavior: continue_as_new_behavior_to_proto(
                     *initial_versioning_behavior,
                 ),
@@ -8378,7 +8366,9 @@ pub fn workflow_command_to_proto(
                 input: Some(payloads_from_domain(input)),
                 header: header.as_ref().map(headers_from_domain),
                 memo: Some(memo_from_domain(memo)),
-                search_attributes: Some(search_attributes_from_domain(search_attributes)),
+                search_attributes: Some(search_attributes_without_nil_from_domain(
+                    search_attributes,
+                )),
                 workflow_execution_timeout: workflow_execution_timeout.map(to_proto_duration),
                 workflow_run_timeout: workflow_run_timeout.map(to_proto_duration),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
@@ -8609,11 +8599,9 @@ fn workflow_execution_info_from_description(
         // v1.44.0`; `tests/advanced_visibility_test.go:2715 @ v1.32.0`), so an
         // absent message is a client panic, not an empty answer.
         memo: Some(tokeira_proto::conversions::common::memo_without_nil_from_domain(&value.memo)),
-        search_attributes: Some(
-            tokeira_proto::conversions::common::search_attributes_without_nil_from_domain(
-                &value.search_attributes,
-            ),
-        ),
+        search_attributes: Some(search_attributes_without_nil_from_domain(
+            &value.search_attributes,
+        )),
         auto_reset_points: reset_points_to_proto(&value.auto_reset_points),
         // A worker stamp or deployment version alone implies neither ID
         // (service/history/api/describeworkflow/api.go:136-141 @ v1.32.0).
@@ -13917,8 +13905,10 @@ mod tests {
             for (index, live) in values.into_iter().enumerate() {
                 let key = format!("key-{index}");
                 description.memo.0.insert(key.clone(), tokeira_types::Payload::new(if live { b"value".to_vec() } else { b"null".to_vec() }));
-                description.search_attributes.0.insert(key.clone(), tokeira_types::SearchAttrValue::KeywordList(if live { vec!["value".into()] } else { Vec::new() }));
-                if live { expected.push(key); }
+                if live {
+                    description.search_attributes.0.insert(key.clone(), tokeira_types::SearchAttrValue::KeywordList(Vec::new()));
+                    expected.push(key);
+                }
             }
             expected.sort();
             let info = describe_response_to_proto(description).workflow_execution_info.unwrap();

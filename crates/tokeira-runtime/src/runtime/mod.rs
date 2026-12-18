@@ -2226,6 +2226,7 @@ pub enum CompletionDeployment {
 /// The same byte limit applies to names supplied by a client and workflow
 /// types inherited from a previous run (common/dynamicconfig/constants.go:494-498
 /// and service/history/api/command_attr_validator.go:402-410 @ v1.32.0).
+/// This is part of the API contract, so it stays constant across deployments.
 pub const MAX_ID_LENGTH_LIMIT: usize = 1000;
 
 /// A namespace lookup or validation fault on a continue-as-new command.

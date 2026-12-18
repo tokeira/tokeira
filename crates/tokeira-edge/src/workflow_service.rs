@@ -99,6 +99,7 @@ use crate::{
     scoped_worker_session::{
         ScopedWorkerPollSession, ScopedWorkerSessionKey, ScopedWorkerSessionRegistry,
     },
+    search_attribute_admission::{standard_attribute, type_name},
     translate::{
         ActivityTarget, CountActivityExecutionsResponse, CountWorkflowExecutionsRequest,
         CountWorkflowExecutionsResponse, DeleteWorkflowExecutionRequest, DescribeTaskQueueRequest,
@@ -4815,6 +4816,41 @@ impl WorkflowService {
         }
         tokeira_projection::filter::check_schedule_query_names(&names, |name| custom.contains(name))
             .map_err(|error| EdgeError::BadRequest(error.to_string()))
+    }
+
+    /// An authored clear has no stored value from which to infer a type.
+    /// DescribeSchedule fills in missing types on the response only, using
+    /// the current definitions and preserving any type the caller supplied
+    /// (service/frontend/workflow_handler.go:4510-4514,4573-4586,4612-4617
+    /// and common/searchattribute/search_attirbute.go:31-43 @ v1.32.0).
+    pub(crate) async fn annotate_schedule_action_attributes(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        attributes: &mut tokeira_proto::common::SearchAttributes,
+    ) -> EdgeResult<()> {
+        let registered = if attributes.indexed_fields.iter().any(|(name, value)| {
+            !value.metadata.contains_key("type") && standard_attribute(name).is_none()
+        }) {
+            self.visibility
+                .registered_search_attributes(namespace_id)
+                .await?
+        } else {
+            None
+        };
+        for (name, value) in &mut attributes.indexed_fields {
+            if value.metadata.contains_key("type") {
+                continue;
+            }
+            let kind = standard_attribute(name)
+                .map(|attribute| attribute.attr_type)
+                .or_else(|| registered.as_ref()?.get(name).copied());
+            if let Some(kind) = kind {
+                value
+                    .metadata
+                    .insert("type".into(), type_name(kind).as_bytes().to_vec());
+            }
+        }
+        Ok(())
     }
 
     /// The schedule's tracked workflows that are still running, as describe

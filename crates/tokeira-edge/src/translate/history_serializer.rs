@@ -33,7 +33,7 @@ use tokeira_proto::{
     conversions::common::{
         headers_from_domain, headers_to_domain, payload_from_domain, payload_to_failure,
         payload_to_optional_failure, payloads_from_domain, payloads_to_domain,
-        search_attr_value_to_payload, task_queue_from_domain, to_opt_proto_duration,
+        search_attr_value_for_write, task_queue_from_domain, to_opt_proto_duration,
         to_proto_duration, to_proto_timestamp,
     },
     enums, history,
@@ -216,7 +216,10 @@ fn memo_patch_to_proto(patch: &MemoPatch) -> proto_common::Memo {
     }
 }
 
-fn search_attributes_patch_to_proto(
+/// Upsert history carries the command, including explicit clears. A set must
+/// survive replay even when its list has no elements
+/// (service/history/historybuilder/event_factory.go:723-734 @ v1.32.0).
+pub(crate) fn search_attributes_patch_to_proto(
     patch: &SearchAttributesPatch,
 ) -> proto_common::SearchAttributes {
     proto_common::SearchAttributes {
@@ -225,7 +228,7 @@ fn search_attributes_patch_to_proto(
             .iter()
             .filter_map(|(key, change)| match change {
                 FieldChange::Unchanged => None,
-                FieldChange::Set(value) => Some((key.clone(), search_attr_value_to_payload(value))),
+                FieldChange::Set(value) => Some((key.clone(), search_attr_value_for_write(value))),
                 FieldChange::Clear => Some((key.clone(), deletion_payload())),
             })
             .collect(),

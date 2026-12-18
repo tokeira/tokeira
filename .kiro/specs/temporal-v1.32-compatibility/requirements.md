@@ -721,6 +721,26 @@ For example, if I register a Double called `Score` again as Int, a run with
     lengths precedence over priority, and priority precedence over timeouts.
     For example, a negative priority key and a negative start-to-close timeout
     give the priority error.
+18. WHEN a KeywordList contains no elements, THE WorkflowService SHALL
+    distinguish a set from a clear by the original bytes. For example,
+    `Tags = [[]]` and `Tags = [ ]` keep `Tags` in workflow descriptions and
+    start events. Only `Tags = []` among these three clears it.
+19. WHEN a worker upserts a KeywordList, THE history event SHALL retain the
+    operation for each key. Sending a returned set again SHALL keep the key.
+    For example, upserting `[ ]` sets the key and upserting `[]` removes it
+    from the run while leaving a clear in the event.
+20. WHEN a worker starts a child or continues as new, THE WorkflowService
+    SHALL preserve the same keys in the initiating or closing event and the
+    new run's start and description. For example, continuing with `Tags = [[]]`
+    keeps `Tags` even if the previous run had no tags.
+21. WHEN describing a schedule, THE WorkflowService SHALL distinguish the
+    schedule's own attributes from the authored start action. For example,
+    `Tags = [ ]` keeps the key in both maps. An explicit `Tags = []` appears
+    in the action and leaves the key out of the schedule's own attributes.
+22. IF an activity with invalid priority names a malformed task queue, THEN
+    THE WorkflowService SHALL report the queue format error before checking
+    the reservation. For example, a 1,001-byte name starting with
+    `temporal-sys-per-ns-` gives `taskQueue length exceeds limit`.
 
 ## Iteration and Feedback Notes
 

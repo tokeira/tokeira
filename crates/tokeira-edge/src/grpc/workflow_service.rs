@@ -2952,9 +2952,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .inner
             .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
             .await;
-        Ok(Response::new(
-            schedule::describe_schedule_response_to_proto(&entry),
-        ))
+        let mut response = schedule::describe_schedule_response_to_proto(&entry);
+        if let Some(attributes) = schedule::start_workflow_action_mut(response.schedule.as_mut())
+            .and_then(|start| start.search_attributes.as_mut())
+        {
+            self.inner
+                .annotate_schedule_action_attributes(namespace_id, attributes)
+                .await?;
+        }
+        Ok(Response::new(response))
     }
 
     async fn update_schedule(

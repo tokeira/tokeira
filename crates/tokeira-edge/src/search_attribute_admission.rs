@@ -70,7 +70,8 @@ use crate::{
 /// `common/searchattribute/sadefs/encode_value.go:106-134 @ v1.32.0`).
 const SCALAR_TYPES_ALLOW_LISTS: bool = false;
 
-fn standard_attribute(name: &str) -> Option<&'static StandardSearchAttr> {
+/// Standard names have a type even without a namespace registry.
+pub(crate) fn standard_attribute(name: &str) -> Option<&'static StandardSearchAttr> {
     STANDARD_SEARCH_ATTRIBUTES
         .iter()
         .find(|attribute| attribute.name == name)

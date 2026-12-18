@@ -14,6 +14,15 @@ use super::{
 const READ_HOT_STATE: &str =
     "SELECT state_data, history_size_bytes, state_parts FROM workflow_hot WHERE run_key = $1";
 
+/// Bind both primary keys so even a hash join builds from at most one
+/// reservation. Publication moves the pointer and removes that reservation
+/// together, so a single statement sees the successor on either side.
+pub(super) const CURRENT_RUN_FOR_COMPARISON: &str =
+    "SELECT COALESCE(r.successor_run_key, c.run_key)
+     FROM current_execution c LEFT JOIN successor_reservation r
+       ON r.key = $1 AND r.predecessor_run_key = c.run_key
+     WHERE c.key = $1";
+
 const READ_LEGACY_PROJECTION: &str =
     "SELECT partition_id, fanout, run_key, transition_seq, context_data, context_parts
     FROM projection_log WHERE run_key = $1 ORDER BY transition_seq DESC LIMIT 1";
@@ -290,6 +299,21 @@ impl DsqlRunRepository {
             .fetch_optional(permit.connection()?)
             .await?;
             Ok(row.map(|(run_key,)| RunKey(run_key)))
+        })
+    }
+
+    pub(super) async fn do_current_run_for_comparison(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> Result<Option<RunKey>> {
+        record_dsql_operation!(self, "current_run_for_comparison", None, {
+            let mut permit = self.director.acquire(DbClass::Read).await?;
+            let row = sqlx::query_scalar::<_, Uuid>(CURRENT_RUN_FOR_COMPARISON)
+                .bind(Self::current_execution_key(namespace_id, workflow_id))
+                .fetch_optional(permit.connection()?)
+                .await?;
+            Ok(row.map(RunKey))
         })
     }
 

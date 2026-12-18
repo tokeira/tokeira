@@ -218,6 +218,8 @@ proptest! {
             let closed = applied(store.commit_successor_fallback(before.run_key, close.clone(), Box::new(start.clone()), WriteFence::Unfenced).await.unwrap());
             let store = if restart { InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap() } else { store };
             prop_assert!(matches!(store.commit_successor_fallback(before.run_key, close, Box::new(start.clone()), WriteFence::Unfenced).await.unwrap(), CommitResult::Duplicate));
+            prop_assert_eq!(store.find_latest_run(before.namespace_id, &before.workflow_id).await.unwrap(), Some(before.run_key));
+            prop_assert_eq!(store.current_run_for_comparison(before.namespace_id, &before.workflow_id).await.unwrap(), Some(start.run_key));
             let home = ShardId(0);
             let page = store.read_intent_page(home, ScanBound::Capture, None, 100).await.unwrap();
             let key = page.rows.iter().find(|r| r.key.kind == IntentKind::Successor).unwrap().key;
@@ -245,6 +247,7 @@ proptest! {
             prop_assert!(matches!(store.publish_prepared_run(token.clone(), WriteFence::Unfenced).await.unwrap(), PublicationResult::Applied { .. }), "reserved publication applies");
             prop_assert!(store.load_intent(key).await.unwrap().is_none());
             prop_assert!(store.inner.lock().await.successor_reservations.is_empty());
+            prop_assert_eq!(store.current_run_for_comparison(before.namespace_id, &before.workflow_id).await.unwrap(), Some(start.run_key));
             prop_assert_eq!(store.inner.lock().await.current_execution.get(&(before.namespace_id, before.workflow_id.0.clone())).copied(), Some(start.run_key));
             if lose_reply {
                 prop_assert!(matches!(store.publish_prepared_run(token, WriteFence::Unfenced).await.unwrap(), PublicationResult::AlreadyPublished { .. }), "published identity settles lost reply");

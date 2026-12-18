@@ -752,6 +752,27 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
+    async fn current_run_for_comparison(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> Result<Option<RunKey>> {
+        let call = self.call(
+            "RunRepository",
+            "current_run_for_comparison",
+            StoreAccess::Read,
+            resources::workflow(namespace_id, workflow_id),
+        )?;
+        self.invoke(
+            call,
+            self.inner
+                .current_run_for_comparison(namespace_id, workflow_id),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         let call = self.call(
             "RunRepository",

@@ -25,6 +25,7 @@ fn close(state: &WorkflowState) -> Transition {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "live fixture".into(),
                 details: None,
                 identity: "live-test".into(),
@@ -457,6 +458,29 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
     let token = repo
         .prepare_run_publication(Box::new(manifest.clone()), WriteFence::Unfenced)
         .await?;
+    assert_eq!(
+        repo.find_latest_run(source.namespace_id, &source.workflow_id)
+            .await?,
+        Some(source.run_key)
+    );
+    assert_eq!(
+        repo.current_run_for_comparison(source.namespace_id, &source.workflow_id)
+            .await?,
+        Some(request.run_key)
+    );
+    let plan = crate::dsql::query_plan_for_tests::generic_plan(
+        &mut *fixture.pool.acquire().await?,
+        load::CURRENT_RUN_FOR_COMPARISON,
+    )
+    .await?;
+    for alias in ["c", "r"] {
+        let condition = format!("{alias}.key = $1");
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("Index Cond:") && line.contains(&condition)),
+            "expected a primary-key lookup on {alias}: {plan:#?}"
+        );
+    }
     assert_eq!(repo.load_run(request.run_key).await?, LoadedRun::Absent);
     assert_eq!(
         repo.load_run(source.run_key).await?,
@@ -504,6 +528,11 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
         PublicationResult::AlreadyPublished { .. }
     ));
     assert!(repo.load_intent(key).await?.is_none());
+    assert_eq!(
+        repo.current_run_for_comparison(source.namespace_id, &source.workflow_id)
+            .await?,
+        Some(request.run_key)
+    );
     assert_eq!(
         repo.find_latest_run(source.namespace_id, &source.workflow_id)
             .await?,
@@ -847,6 +876,7 @@ async fn outbound_live_interrupted_large_legacy_cutover() -> Result<()> {
     let ending = BasicKernel.apply(
         LoadedRun::Existing(prepared.clone()),
         Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
             reason: "fixture cleanup".into(),
             details: None,
             identity: "live-test".into(),

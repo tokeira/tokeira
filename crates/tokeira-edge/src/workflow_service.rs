@@ -1452,9 +1452,13 @@ fn schedule_run_still_running(
 }
 
 #[async_trait]
+/// Read workflow descriptions and confirm their identity after a close.
 pub trait ExecutionResolver: Send + Sync + 'static {
+    /// Only for comparison with a closed description. A reserved successor
+    /// counts as current even before its state can be loaded.
     async fn current_run_key(&self, namespace: &str, workflow_id: &str) -> Result<Option<RunKey>>;
 
+    /// A named run stays pinned. With no ID return the latest published image.
     async fn describe_execution(
         &self,
         namespace: &str,
@@ -2045,7 +2049,7 @@ impl WorkflowService {
                 Some(namespace.as_str())
             },
             workflow_id,
-            fut,
+            crate::grpc::deadline::within_deadline(headers, fut),
         )
         .await;
         let status = if result.is_ok() { "ok" } else { "error" };
@@ -6930,12 +6934,8 @@ impl WorkflowService {
                         .resolver
                         .describe_execution(&req.namespace, &req.workflow_id, run_id)
                         .await?
-                        .ok_or_else(|| match run_id {
-                            Some(run_id) => unknown_run(&req.workflow_id, run_id),
-                            None => EdgeError::WorkflowNotFound {
-                                namespace: req.namespace.clone(),
-                                workflow_id: req.workflow_id.clone(),
-                            },
+                        .ok_or_else(|| {
+                            missing_execution(&req.namespace, &req.workflow_id, run_id)
                         })?;
                     if run_id.is_none()
                         && !description.status.is_open()
@@ -8160,10 +8160,13 @@ impl WorkflowService {
                 let (internal, pinned) = self.prepare_signal_with_start(&ctx, &mut req).await?;
                 let signal_request_id = internal.request.request_id.0.clone();
                 let outcome = self
-                    .runtime
-                    .signal_with_start_workflow(internal)
-                    .await
-                    .map_err(EdgeError::from)?;
+                    .retry_moved(|| async {
+                        self.runtime
+                            .signal_with_start_workflow(internal.clone())
+                            .await
+                            .map_err(AttemptError::from)
+                    })
+                    .await?;
                 self.finish_signal_with_start(&ctx, &req, pinned, signal_request_id, outcome)
                     .await
             },
@@ -8433,33 +8436,56 @@ impl WorkflowService {
                     received_at: self.clock().now(),
                 };
 
-                match self
-                    .runtime
-                    .execute_multi_operation(
-                        internal,
-                        AdmittedUpdateRequest {
-                            update_id: req.update.update_id,
-                            identity: req.update.identity.unwrap_or_default(),
-                            update_name: req.update.update_name,
-                            header: req.update.header,
-                            input: req.update.input,
-                            request_id: req.update.request_id,
-                            completion_callbacks: req.update.completion_callbacks,
-                            links: req.update.links,
-                        },
-                        update_request,
-                        req.update.timeout,
-                        wait_policy,
-                        req.update.request_bytes,
-                        req.update.callbacks_without_request_id,
-                        tokeira_runtime::NewRunRefusals {
-                            history: req.start_new_run_refusal,
-                            pinned_version_membership,
-                            own: req.start_own_refusal,
-                        },
-                    )
-                    .await
-                {
+                let update = AdmittedUpdateRequest {
+                    update_id: req.update.update_id,
+                    identity: req.update.identity.unwrap_or_default(),
+                    update_name: req.update.update_name,
+                    header: req.update.header,
+                    input: req.update.input,
+                    request_id: req.update.request_id,
+                    completion_callbacks: req.update.completion_callbacks,
+                    links: req.update.links,
+                };
+                let refusals = tokeira_runtime::NewRunRefusals {
+                    history: req.start_new_run_refusal,
+                    pinned_version_membership,
+                    own: req.start_own_refusal,
+                };
+                // Only lease acquisition can restart both legs. Keep the
+                // operation-specific errors intact, including the start error
+                // on exhaustion (service/history/api/multioperation/api.go:286-300 @ v1.32.0).
+                let outcome = self
+                    .retry_moved(|| async {
+                        match self
+                            .runtime
+                            .execute_multi_operation(
+                                internal.clone(),
+                                update.clone(),
+                                update_request.clone(),
+                                req.update.timeout,
+                                wait_policy.clone(),
+                                req.update.request_bytes,
+                                req.update.callbacks_without_request_id,
+                                refusals.clone(),
+                            )
+                            .await
+                        {
+                            Err(error) if error.is::<tokeira_runtime::CurrentRunChanged>() => {
+                                Err(AttemptError::Moved)
+                            }
+                            result => Ok(result),
+                        }
+                    })
+                    .await;
+                let outcome = match outcome {
+                    Ok(result) => result,
+                    Err(error) => {
+                        return Ok(ExecuteMultiOperationOutcome::Failed(
+                            MultiOperationFailure::Start(error),
+                        ));
+                    }
+                };
+                match outcome {
                     Ok(result) => {
                         let last_event_id =
                             read_last_event_id(self.repo.as_ref(), result.run_key).await?;
@@ -10179,45 +10205,40 @@ impl WorkflowService {
                     .filter(|value| !value.is_empty())
                     .map(|value| validated_run_id(value, FRONTEND_INVALID_RUN_ID))
                     .transpose()?;
-                // Query fills in the run ID before taking the lease. Let the
-                // runtime perform that one lookup, so dispatch cannot switch
-                // runs after a successful edge lookup
-                // (service/history/api/queryworkflow/api.go:52-73 @ v1.32.0).
-                if let Some(id) = run_id {
-                    self.resolve_parsed_execution_run_key(
-                        &req.namespace,
-                        &req.workflow_id,
-                        Some(id),
-                    )
-                    .await?;
-                }
-
-                let workflow_id = req.workflow_id.clone();
                 let execution = ExecutionRef {
                     namespace_id: ctx.namespace_id()?,
-                    workflow_id: tokeira_types::WorkflowId(workflow_id),
+                    workflow_id: tokeira_types::WorkflowId(req.workflow_id.clone()),
                     run_id,
                 };
 
+                // Only resolution can report a move. Once pinned, the
+                // query stays with that run even if it closes
+                // (service/history/api/queryworkflow/api.go:52-73 @ v1.32.0).
                 let result = self
-                    .runtime
-                    .query_workflow(execution, req.query_type, req.query_args, req.timeout)
-                    .await
-                    .map_err(|error| {
-                        if matches!(
-                            error.downcast_ref::<tokeira_runtime::KernelRejected>(),
-                            Some(tokeira_runtime::KernelRejected(
-                                tokeira_kernel::Reject::MissingRun
-                            ))
-                        ) {
-                            EdgeError::WorkflowNotFound {
-                                namespace: req.namespace,
-                                workflow_id: req.workflow_id,
-                            }
-                        } else {
-                            EdgeError::from(error)
-                        }
-                    })?;
+                    .retry_moved(|| async {
+                        self.runtime
+                            .query_workflow(
+                                execution.clone(),
+                                req.query_type.clone(),
+                                req.query_args.clone(),
+                                req.timeout,
+                            )
+                            .await
+                            .map_err(|error| {
+                                if matches!(
+                                    error.downcast_ref::<tokeira_runtime::KernelRejected>(),
+                                    Some(tokeira_runtime::KernelRejected(
+                                        tokeira_kernel::Reject::MissingRun
+                                    ))
+                                ) {
+                                    missing_execution(&req.namespace, &req.workflow_id, run_id)
+                                        .into()
+                                } else {
+                                    AttemptError::from(error)
+                                }
+                            })
+                    })
+                    .await?;
 
                 // A worker-failed query is the typed `QueryFailed` ERROR on
                 // the wire (INVALID_ARGUMENT + QueryFailedFailure detail),
@@ -10444,22 +10465,13 @@ impl WorkflowService {
                         .await?,
                 )?;
 
-                let run_key = self
-                    .resolve_execution_run_key(
+                let state = self
+                    .read_selected_run(
                         &namespace,
                         &workflow_id,
                         Some(run_id_str.as_str()).filter(|value| !value.is_empty()),
                     )
                     .await?;
-                let state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
-                    LoadedRun::Existing(state) => state,
-                    LoadedRun::Absent => {
-                        return Err(EdgeError::WorkflowNotFound {
-                            namespace,
-                            workflow_id,
-                        });
-                    }
-                };
                 let execution = ExecutionRef {
                     namespace_id: ctx.namespace_id()?,
                     workflow_id: tokeira_types::WorkflowId(workflow_id.clone()),
@@ -10926,21 +10938,22 @@ impl WorkflowService {
         next_page_token: &[u8],
     ) -> EdgeResult<(RunKey, Option<RunId>, Option<i64>)> {
         let requested = parse_request_run_id(run_id)?;
-        let Some(token) = decode_history_page_token(direction, next_page_token)? else {
-            let run_key = self
-                .resolve_parsed_execution_run_key(namespace, workflow_id, requested)
-                .await?;
-            return Ok((run_key, requested, None));
-        };
-        if requested.is_some_and(|requested| requested != token.run_id) {
+        let token = decode_history_page_token(direction, next_page_token)?;
+        if let Some(token) = &token
+            && requested.is_some_and(|requested| requested != token.run_id)
+        {
             return Err(EdgeError::BadRequest(
                 NEXT_PAGE_TOKEN_RUN_ID_MISMATCH.to_owned(),
             ));
         }
+        // The first successful lookup pins every page in both directions
+        // (service/history/api/getworkflowexecutionhistory/api.go:273-286 and
+        // service/history/api/getworkflowexecutionhistoryreverse/api.go:83-92 @ v1.32.0).
+        let id = token.as_ref().map(|token| token.run_id).or(requested);
         let run_key = self
-            .resolve_parsed_execution_run_key(namespace, workflow_id, Some(token.run_id))
+            .retry_moved(|| self.resolve_parsed_execution_run_key(namespace, workflow_id, id))
             .await?;
-        Ok((run_key, Some(token.run_id), Some(token.event_id)))
+        Ok((run_key, id, token.map(|token| token.event_id)))
     }
 
     /// A page token for `run_key` at `event_id`. Every token carries the run's
@@ -10978,7 +10991,7 @@ impl WorkflowService {
         run_id: Option<&str>,
     ) -> EdgeResult<RunKey> {
         let run_id = parse_request_run_id(run_id)?;
-        self.resolve_parsed_execution_run_key(namespace, workflow_id, run_id)
+        self.retry_moved(|| self.resolve_parsed_execution_run_key(namespace, workflow_id, run_id))
             .await
     }
 
@@ -10987,29 +11000,15 @@ impl WorkflowService {
         namespace: &str,
         workflow_id: &str,
         run_id: Option<RunId>,
-    ) -> EdgeResult<RunKey> {
+    ) -> Result<RunKey, AttemptError> {
         let execution = ExecutionRef {
             namespace_id: self.resolve_namespace_id(namespace).await?,
             workflow_id: tokeira_types::WorkflowId(workflow_id.to_string()),
             run_id,
         };
-        // The current pointer survives closure. An open-only lookup followed
-        // by a fallback would read that pointer twice for a closed workflow.
-        match run_id {
-            Some(id) => self
-                .repo
-                .resolve_execution(&execution)
-                .await?
-                .ok_or_else(|| unknown_run(workflow_id, id)),
-            None => self
-                .repo
-                .find_latest_run(execution.namespace_id, &execution.workflow_id)
-                .await?
-                .ok_or_else(|| EdgeError::WorkflowNotFound {
-                    namespace: namespace.to_owned(),
-                    workflow_id: workflow_id.to_owned(),
-                }),
-        }
+        tokeira_runtime::resolve_published_run(self.repo.as_ref(), &execution)
+            .await?
+            .ok_or_else(|| missing_execution(namespace, workflow_id, run_id).into())
     }
 
     /// Read the small internal mutable-state summary exposed by AdminService.
@@ -11023,18 +11022,9 @@ impl WorkflowService {
         workflow_id: &str,
         run_id: Option<&str>,
     ) -> EdgeResult<MutableStateSummary> {
-        let run_key = self
-            .resolve_execution_run_key(namespace, workflow_id, run_id)
+        let state = self
+            .read_selected_run(namespace, workflow_id, run_id)
             .await?;
-        let state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
-            tokeira_kernel::LoadedRun::Existing(state) => state,
-            tokeira_kernel::LoadedRun::Absent => {
-                return Err(EdgeError::WorkflowNotFound {
-                    namespace: namespace.to_string(),
-                    workflow_id: workflow_id.to_string(),
-                });
-            }
-        };
         Ok(MutableStateSummary {
             status: state.status,
             reset_run_id: state.reset_run_id,
@@ -12266,6 +12256,16 @@ fn proto_conversion_error(error: ProtoConversionError) -> EdgeError {
         ProtoConversionError::Unimplemented(message) => EdgeError::Unimplemented(message),
         ProtoConversionError::Internal(message) => EdgeError::Internal(message),
         other => EdgeError::BadRequest(other.to_string()),
+    }
+}
+
+fn missing_execution(namespace: &str, workflow_id: &str, run_id: Option<RunId>) -> EdgeError {
+    match run_id {
+        Some(id) => unknown_run(workflow_id, id),
+        None => EdgeError::WorkflowNotFound {
+            namespace: namespace.to_owned(),
+            workflow_id: workflow_id.to_owned(),
+        },
     }
 }
 

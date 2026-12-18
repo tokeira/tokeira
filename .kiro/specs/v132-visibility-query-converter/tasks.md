@@ -445,10 +445,20 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - _Requirements: 13.24, 13.26_
 
   - [x] 3.19 Follow a change of current run while acquiring the workflow.
-    - DONE. A call that finds the current run closed confirms the pointer
-      and retries once if it moved. Query, history and activity task
-      responses by ID keep the run they resolve before taking the lease.
-      Wire tests commit continue-as-new during cancel, terminate, signal,
-      describe, options, delete and reset. They also cover a close without
-      a successor and two successive moves.
+    - DONE. Closed observations check the pointer and reservation together.
+      Wire tests cover publication, two moves, eight attempts, expiration,
+      the call deadline, pinned requests, duplicate signals and reset fences.
+      They exercise cancel, terminate, signal, describe, update, update
+      polling, pause, activity pause, options, delete, reset, the admin
+      read and both combined starts. A shorter client delay can fit after
+      the history handler stops at the deadline.
     - _Requirements: 13.28_
+  - [x] 3.20 Pin query and history to the first resolved run.
+    - DONE. Wire tests hold back publication for query and both directions
+      of history and follow the explicit ID in the close event. The DSQL
+      test checks the pointer, reservation and primary-key lookups.
+    - _Requirements: 13.29_
+  - [x] 3.21 Resolve a combined start again if the selected run finishes.
+    - DONE. Wire tests finish the run before submission and verify the
+      new run alone receives the signal or update.
+    - _Requirements: 13.30_

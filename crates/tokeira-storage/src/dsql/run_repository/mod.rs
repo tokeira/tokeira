@@ -941,6 +941,21 @@ impl RunRepository for DsqlRunRepository {
         .await
     }
 
+    async fn current_run_for_comparison(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> Result<Option<RunKey>> {
+        in_operation(
+            tracing::debug_span!("dsql.current_run_for_comparison"),
+            async move {
+                self.do_current_run_for_comparison(namespace_id, workflow_id)
+                    .await
+            },
+        )
+        .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         in_operation(
             tracing::debug_span!("dsql.list_runs_for_namespace"),

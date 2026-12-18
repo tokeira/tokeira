@@ -78,10 +78,15 @@ impl AdminServiceGrpcApi for AdminServiceGrpc {
             .transpose()?
             .map(|run_id| run_id.0.to_string());
 
-        let summary = self
-            .inner
-            .describe_mutable_state(&req.namespace, &execution.workflow_id, run_id.as_deref())
-            .await?;
+        let summary = super::deadline::within_deadline(
+            &headers,
+            self.inner.describe_mutable_state(
+                &req.namespace,
+                &execution.workflow_id,
+                run_id.as_deref(),
+            ),
+        )
+        .await?;
 
         let mutable_state = WorkflowMutableState {
             execution_info: Some(WorkflowExecutionInfo {

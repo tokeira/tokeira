@@ -5974,12 +5974,10 @@ where
             return Ok(None);
         };
         let namespace_id = namespace.namespace_id;
-        // Describe also calls this after a closed observation. The current
-        // pointer survives closure, so looking up the open run first would
-        // spend two reads on a single check
-        // (service/history/api/consistency_checker.go:257-272 @ v1.32.0).
+        // The successor may already be reserved while its predecessor
+        // is still the latest readable description.
         self.repo
-            .find_latest_run(namespace_id, &WorkflowId(workflow_id.to_string()))
+            .current_run_for_comparison(namespace_id, &WorkflowId(workflow_id.to_string()))
             .await
     }
 
@@ -5996,13 +5994,15 @@ where
         let workflow_id = WorkflowId(workflow_id.to_string());
         let selected = match run_id {
             Some(_) => {
-                self.repo
-                    .resolve_execution(&ExecutionRef {
+                tokeira_runtime::resolve_published_run(
+                    self.repo.as_ref(),
+                    &ExecutionRef {
                         namespace_id,
                         workflow_id,
                         run_id,
-                    })
-                    .await?
+                    },
+                )
+                .await?
             }
             None => {
                 self.repo

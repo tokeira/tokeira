@@ -919,12 +919,26 @@ in development and in production, including the error that tells me how to fix i
     `workflow execution already completed` and leaves the current run
     running.
 28. WHEN a call takes a lease by workflow ID and finds the selected run
-    closed, THE server SHALL check which run is current before answering
-    or changing the closed run. IF the same run is current, THE server
-    SHALL keep that run's answer. IF a different run is current, THE
-    server SHALL retry the call once with a fresh lookup. IF the second
-    attempt also finds a different current run, THE server SHALL answer
+    closed, THE server SHALL confirm it is still current before answering
+    or changing it. IF the workflow has a different current run or has
+    reserved a successor, THE server SHALL repeat the lookup and operation
+    for up to eight attempts in all, without waiting past the call's
+    deadline. IF the same closed run is current and has no reservation,
+    THE server SHALL keep its answer. IF the run keeps changing or the
+    reservation outlasts the retries, THE server SHALL return
     `Unavailable` with `unable to locate current workflow execution`.
-    For example, a cancel that finds the workflow has continued as new
-    requests cancellation of the successor. A cancel naming the old run
-    alone succeeds without changing either run.
+    For example, if a workflow continues as new twice while a cancel
+    acquires it, the third attempt cancels the third run. A cancel naming
+    the first run alone succeeds without changing any run.
+29. WHEN query or either direction of history fills in an empty run ID,
+    THE server SHALL compare the published run with the current run and
+    any reservation before pinning the first matching run. IF the two
+    differ or the caller names the reserved successor, THE server SHALL
+    retry resolution within the same eight attempts and return
+    `Unavailable` on exhaustion. For example, history can follow the new
+    run ID in a continue-as-new event while publication is pending.
+30. IF the running workflow selected for signal-with-start or
+    update-with-start finishes before accepting the command and is still
+    current, THE server SHALL resolve the start again under its reuse
+    policy. For example, allowing duplicates starts a new run with the
+    signal or update, and the finished run has neither.

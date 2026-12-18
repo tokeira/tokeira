@@ -45,10 +45,17 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         if self.runtime_drain.is_draining() {
             return Err(NotShardOwner::local(home, attempt.acquisition.epoch).into());
         }
-        let current_key = self
-            .repo
-            .find_latest_run(execution.namespace_id, &execution.workflow_id)
-            .await?;
+        let current_key = if request.expected_current_run_key.is_some() {
+            // A reserved successor already disqualifies the selected base.
+            // Its state is readable only after the caller resolves afresh.
+            self.repo
+                .current_run_for_comparison(execution.namespace_id, &execution.workflow_id)
+                .await?
+        } else {
+            self.repo
+                .find_latest_run(execution.namespace_id, &execution.workflow_id)
+                .await?
+        };
         // A reset by workflow ID must never fork the old run and terminate
         // its replacement. An explicit base can legitimately differ from
         // current (service/history/api/resetworkflow/api.go:56-73,86-116 @ v1.32.0).

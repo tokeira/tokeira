@@ -111,15 +111,13 @@ fn replacement_case(signalled: bool, legacy: bool, competition: u8) -> ReplayCas
     let mut scenario = scenario();
     scenario.steps = vec![start("run")];
     let action = replacement(signalled, legacy);
-    scenario.steps.push(match competition {
-        0 => Step::Overlap {
-            actions: vec![action, describe()],
-        },
-        1 => Step::Overlap {
+    match competition {
+        0 => overlap_with_retries(&mut scenario, vec![action, describe()]),
+        1 => scenario.steps.push(Step::Overlap {
             actions: vec![action, contender()],
-        },
-        _ => action,
-    });
+        }),
+        _ => scenario.steps.push(action),
+    }
     ReplayCase::new(scenario, 321)
 }
 

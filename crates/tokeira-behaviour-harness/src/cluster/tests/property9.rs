@@ -311,7 +311,7 @@ fn generated_case(
                 *action = read("run", &format!("response-read-{index}"), index % 2 == 0);
             }
         }
-        scenario.steps.push(Step::Overlap { actions: overlap });
+        overlap_with_retries(&mut scenario, overlap);
     }
     scenario.steps.push(read("run", "final-run", false));
     if two {

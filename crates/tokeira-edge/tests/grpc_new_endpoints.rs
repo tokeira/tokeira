@@ -77,7 +77,7 @@ impl ExecutionResolver for StoreExecutionResolver {
         workflow_id: &str,
     ) -> Result<Option<tokeira_types::RunKey>> {
         self.repo
-            .find_latest_run(self.namespace_id, &WorkflowId(workflow_id.to_string()))
+            .current_run_for_comparison(self.namespace_id, &WorkflowId(workflow_id.to_string()))
             .await
     }
 
@@ -90,13 +90,15 @@ impl ExecutionResolver for StoreExecutionResolver {
         let workflow_id = WorkflowId(workflow_id.to_string());
         let selected = match run_id {
             Some(_) => {
-                self.repo
-                    .resolve_execution(&ExecutionRef {
+                tokeira_runtime::resolve_published_run(
+                    self.repo.as_ref(),
+                    &ExecutionRef {
                         namespace_id: self.namespace_id,
                         workflow_id,
                         run_id,
-                    })
-                    .await?
+                    },
+                )
+                .await?
             }
             None => {
                 self.repo

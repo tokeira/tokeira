@@ -4016,7 +4016,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             request_id: req.request_id,
         };
         let edge = translate::pause_activity_to_edge(legacy).map_err(proto_conversion_status)?;
-        self.inner.pause_activity_admitted(ctx, edge).await?;
+        super::deadline::within_deadline(&headers, self.inner.pause_activity_admitted(ctx, edge))
+            .await?;
         Ok(Response::new(
             workflowservice::PauseActivityExecutionResponse {},
         ))
@@ -4059,7 +4060,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             reset_heartbeat: false,
         };
         let edge = translate::unpause_activity_to_edge(legacy).map_err(proto_conversion_status)?;
-        self.inner.unpause_activity_admitted(ctx, edge).await?;
+        super::deadline::within_deadline(&headers, self.inner.unpause_activity_admitted(ctx, edge))
+            .await?;
         Ok(Response::new(
             workflowservice::UnpauseActivityExecutionResponse {},
         ))
@@ -4103,7 +4105,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             restore_original_options: req.restore_original_options,
         };
         let edge = translate::reset_activity_to_edge(legacy).map_err(proto_conversion_status)?;
-        self.inner.reset_activity_admitted(ctx, edge).await?;
+        super::deadline::within_deadline(&headers, self.inner.reset_activity_admitted(ctx, edge))
+            .await?;
         Ok(Response::new(
             workflowservice::ResetActivityExecutionResponse {},
         ))
@@ -4148,10 +4151,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         };
         let edge =
             translate::update_activity_options_to_edge(legacy).map_err(proto_conversion_status)?;
-        let result = self
-            .inner
-            .update_activity_options_admitted(ctx, edge)
-            .await?;
+        let result = super::deadline::within_deadline(
+            &headers,
+            self.inner.update_activity_options_admitted(ctx, edge),
+        )
+        .await?;
         Ok(Response::new(
             workflowservice::UpdateActivityExecutionOptionsResponse {
                 activity_options: translate::update_activity_options_to_proto(result)

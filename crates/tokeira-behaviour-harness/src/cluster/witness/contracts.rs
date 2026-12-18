@@ -37,9 +37,12 @@ fn image_before<'a>(receipts: &'a [Receipt<'_>], run: RunKey, at: usize) -> Opti
     })
 }
 
-fn resolved(receipts: &[&Receipt<'_>], method: &str, at: usize) -> Option<RunKey> {
+fn resolved<'a>(
+    receipts: impl Iterator<Item = &'a Receipt<'a>>,
+    method: &str,
+    at: usize,
+) -> Option<RunKey> {
     receipts
-        .iter()
         .filter(|r| r.at < at && r.call.method == method)
         .find_map(|r| {
             r.completion
@@ -129,7 +132,14 @@ fn activity_contract(
     let RpcRequest::RespondActivityTaskCompletedById(request) = input else {
         return Ok(None);
     };
-    let Some(run) = resolved(owned, "resolve_execution", first) else {
+    // An empty run ID pins the last published lookup that passed comparison.
+    // A comparison itself may observe the predecessor of a reserved run.
+    let lookup = if request.run_id.is_empty() {
+        "find_latest_run"
+    } else {
+        "resolve_execution"
+    };
+    let Some(run) = resolved(owned.iter().rev().copied(), lookup, first) else {
         return Ok(None);
     };
     let before = image_before(receipts, run, first)
@@ -251,12 +261,23 @@ pub(super) fn check(
         let selection = request(input);
         let first = writes.first().map_or(usize::MAX, |c| c.at);
         let selected = selection.and_then(|(method, conflict, reuse)| {
-            let base = resolved(&owned, "resolve_execution", first);
-            let current = if method == Method::Reset {
-                resolved(&owned, "find_latest_run", first)
+            let reads = owned.iter().copied();
+            let (base, current) = if method == Method::Reset {
+                // An implicit base can move before publication. Bind both
+                // roles to the last attempt before the write. Only the
+                // published pointer identifies a participant, even when a
+                // comparison revealed a reservation on an earlier attempt.
+                (
+                    resolved(reads.clone().rev(), "resolve_execution", first),
+                    resolved(reads.rev(), "find_latest_run", first)?,
+                )
             } else {
-                base.or_else(|| resolved(&owned, "find_latest_run", first))
-            }?;
+                let base = resolved(reads.clone(), "resolve_execution", first);
+                (
+                    base,
+                    base.or_else(|| resolved(reads, "find_latest_run", first))?,
+                )
+            };
             let image = image_before(receipts, current, first)?;
             let contract = atomicity::select(
                 method,

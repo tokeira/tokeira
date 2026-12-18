@@ -95,9 +95,11 @@ async fn comparison(started: bool, competition: u8, choices: &[u32]) -> explorat
 
 #[tokio::test(start_paused = true)]
 async fn model_activity_completion_by_id_describe() {
+    // Completion compares the published ID before loading the activity.
+    // Keep the other call's state read adjacent to the commit.
     for (choices, before) in [
-        (&[0, 0, 0, 0, 1, 1][..], true),
-        (&[0, 0, 0, 0, 1, 0, 1][..], false),
+        (&[0, 0, 0, 0, 0, 1, 1][..], true),
+        (&[0, 0, 0, 0, 0, 1, 0, 1][..], false),
     ] {
         let run = comparison(false, 0, choices).await;
         assert!(
@@ -112,9 +114,10 @@ async fn model_activity_completion_by_id_describe() {
 
 #[tokio::test(start_paused = true)]
 async fn model_activity_completion_by_id_failure() {
+    // Both calls resolve by workflow ID, so both compare before loading.
     for (choices, before) in [
-        (&[0, 0, 0, 0, 1, 1][..], true),
-        (&[0, 0, 0, 0, 1, 0, 1][..], false),
+        (&[0, 0, 0, 0, 0, 1, 1, 1][..], true),
+        (&[0, 0, 0, 0, 0, 1, 1, 0, 1][..], false),
     ] {
         let run = comparison(false, 1, choices).await;
         assert!(

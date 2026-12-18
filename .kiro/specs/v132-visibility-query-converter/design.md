@@ -603,40 +603,104 @@ pause, unpause, reset and options for activities within a workflow
 `service/history/api/resetactivity/api.go:24-38 @ v1.32.0`,
 `service/history/api/updateactivityoptions/api.go:56-66 @ v1.32.0`).
 
-Query and history fill in an empty run ID before taking the lease, as do
-activity task heartbeat, completion, failure and cancellation by ID. They
-stay with the first run they resolve, even if it closes. History page
-tokens keep that run ID
+Query and both directions of history fill in an empty run ID before
+taking the lease, as do activity task heartbeat, completion, failure and
+cancellation by ID. Tokeira compares the published pointer with the
+current identity, including a reservation, before accepting that ID.
+When they differ, only the lookup repeats. These calls stay with the
+first run they resolve, even if it closes. History page tokens keep
+that run ID
 (`service/history/api/queryworkflow/api.go:52-73 @ v1.32.0`,
+`service/history/api/consistency_checker.go:97-111 @ v1.32.0`,
+`service/history/workflow/cache/cache.go:451-485 @ v1.32.0`,
 `service/history/api/get_workflow_util.go:43-67,307-315 @ v1.32.0`,
 `service/history/api/getworkflowexecutionhistory/api.go:155-165,273-286 @ v1.32.0`,
 `service/history/api/getworkflowexecutionhistoryreverse/api.go:44-51,83-92 @ v1.32.0`,
 `service/history/api/activity_util.go:26-40 @ v1.32.0`,
 `service/history/api/consistency_checker.go:187-198 @ v1.32.0`).
 
-Each attempt reads one run or submits its own fenced transition. A
-closed refusal or a closed cancel has no effect to repeat. Delete checks
-before removing a closed run and stays with a run it terminated itself.
-Reset checks the base before validation and fences the current pointer
-at publication. Both stores publish the successor and the current
-pointer together for continue-as-new, retry, cron, reset and ID reuse.
-If the close reserves a successor for later publication, the closed run
-remains current until publication. Once the call observes a committed
-close, a pointer read therefore identifies either the same closed run
-or its replacement.
+Update polling and the admin mutable-state read also check the selected
+run. A poll waits on the update it found under that lease, even if the
+workflow later moves. Signal-with-start and update-with-start check the
+current run before deciding whether a request is a duplicate or may
+start a run. For example, a signal-with-start can signal a successor
+that has just become current without starting another run. If the
+selected run finishes before accepting the signal or update and no
+successor replaces it, the bounded start loop applies the reuse policy
+again. Allowing duplicates starts a new run, while rejecting duplicates
+refuses the start
+(`service/history/api/pollupdate/api.go:29-47,64-77 @ v1.32.0`,
+`service/history/api/describemutablestate/api.go:33-65 @ v1.32.0`,
+`service/history/api/signalwithstartworkflow/api.go:35-52,78-85 @ v1.32.0`,
+`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:41-75 @ v1.32.0`,
+`service/history/api/multioperation/api.go:189-232,286-300 @ v1.32.0`).
 
-Only a changed pointer triggers another attempt. The edge repeats the
-lookup and operation once after the history service's 50 ms interval
-with jitter from 40 ms up to 50 ms exclusive. Each attempt checks the
-pointer on a closed result at most once. A second move gives
-`Unavailable` with `unable to locate current workflow execution`
-(`service/history/api/consistency_checker.go:255-272 @ v1.32.0`,
+Only an attempt that changed nothing can follow a successor. A closed
+refusal, a closed cancel and a duplicate signal all qualify. A signal
+ID belongs to its run. If the successor reuses that ID and replaces
+the workflow's receipt, the closed predecessor's signal event still
+confirms a duplicate pinned to that run
+(`service/history/api/signalworkflow/api.go:42-57,87-90,115-122 @ v1.32.0`,
+`service/history/workflow/mutable_state_impl.go:2511-2530 @ v1.32.0`).
+Delete checks before removing a closed run and stays with a run it
+terminated itself. Reset can check a closed base twice at the edge,
+once before validation and again after a publication conflict. Between
+those checks the runtime compares the expected current run and fences
+publication against the pointer and the participants' versions.
+
+**Decision on a reserved successor.** A reservation counts as a change
+of current run. Temporal
+submits a close and its new run together. If the write fails, the task
+completion returns an error
+(`service/history/api/respondworkflowtaskcompleted/api.go:643-663,673-710 @ v1.32.0`).
+Tokeira can also commit the close with a reservation when the pair
+exceeds the store's transaction limit. This keeps the chosen successor
+recoverable for continue-as-new, retry and cron. The pointer still
+names the closed run until publication. The comparison reads the
+pointer and its reservation in one snapshot, so it sees the successor
+whether publication has happened or not. Only the published run can
+be loaded. For example, a cancel retries while a reservation is pending
+and can never succeed as a no-op on that predecessor.
+
+An explicit run ID stays fixed through publication. For example, a
+client can read the predecessor's continue-as-new event and request
+history for its `new_execution_run_id` before the successor is readable
+(`proto/upstream/temporal/api/history/v1/message.proto:255-257`).
+If the exact lookup misses and the comparison names that ID, Tokeira
+retries the same ID and answers `Unavailable` if publication outlasts
+the budget. This keeps the close recoverable without telling a client
+that the promised run does not exist. An unrelated missing ID still
+gives `NotFound`.
+
+**A client call can reach history eight times.** When the current run
+changes, the history lease returns `Unavailable` with
+`unable to locate current workflow execution`. Each of three nested
+policies allows two attempts. Each outer retry gives the inner policies
+a fresh budget. For example, two moves let the history client try again
+and the third lookup can succeed
+(`service/history/api/consistency_checker.go:236-272 @ v1.32.0`,
 `service/history/consts/const.go:29-30 @ v1.32.0`,
 `service/history/api/retry_util.go:12-18 @ v1.32.0`,
-`service/history/fx.go:264-268 @ v1.32.0`,
-`common/rpc/interceptor/retry.go:29-43 @ v1.32.0`,
-`common/util.go:55-56,225-227 @ v1.32.0`,
-`common/backoff/retrypolicy.go:143-145,173-184 @ v1.32.0`).
+`common/rpc/interceptor/retry.go:29-43 @ v1.32.0`).
+
+| Layer | Initial delay | Maximum interval | Source |
+|---|---|---|---|
+| History handler | 50 ms | 10 s | `service/history/fx.go:264-268 @ v1.32.0`, `service/fx.go:44,159-180 @ v1.32.0`, `common/util.go:55-56,225-227 @ v1.32.0` |
+| Frontend history client | 50 ms | 10 s | `common/resource/fx.go:328-334 @ v1.32.0`, `common/util.go:45-46,179-181,192-202,338-369 @ v1.32.0`, `service/frontend/fx.go:931,962-972 @ v1.32.0` |
+| Frontend handler | 200 ms | 1 s | `service/frontend/fx.go:320,386-391 @ v1.32.0`, `common/util.go:51-53,217-222 @ v1.32.0` |
+
+The seven delays before jitter are 50, 50, 50, 200, 50, 50 and 50 ms.
+Each policy starts at exponent zero, so its coefficient of two never
+increases the only delay. Its one-minute expiration must allow the full
+initial interval. Jitter then selects a whole number of nanoseconds
+uniformly from 40 ms up to 50 ms or from 160 ms up to 200 ms, excluding
+the upper limit. The draw is independent of workflow identities. If the
+delay would pass the call's deadline, that layer returns the last error
+without waiting. The enclosing layer draws its own delay. For example,
+with 45 ms left, history can decline a 48 ms wait and the history client
+can still wait 42 ms and try again
+(`common/backoff/retrypolicy.go:19-22,81-101,141-184,227-232 @ v1.32.0`,
+`common/backoff/retry.go:63-100 @ v1.32.0`).
 
 | Incoming value | Where it reaches text |
 |---|---|

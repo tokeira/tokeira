@@ -115,6 +115,32 @@ fn settled(handle: &str) -> Step {
         horizon_ns: SECOND,
     }
 }
+
+// The scheduler never advances time implicitly. Let all runnable work in
+// the overlap settle first, then advance only for calls parked on backoff.
+// Seven waits of at most 200 ms cover all eight attempts, independently
+// of jitter. A separate outstanding worker poll must not hold up this step.
+fn overlap_with_retries(scenario: &mut Scenario, mut actions: Vec<Step>) {
+    let mut waits = Vec::new();
+    for action in &mut actions {
+        if let Step::Call { call } = action
+            && !call.pending
+        {
+            call.pending = true;
+            waits.push(Step::Quiesce {
+                condition: Condition::Completed {
+                    handle: call.handle.clone(),
+                },
+                passes: vec![],
+                max_iterations: 7,
+                advance_ns: SECOND / 5,
+                horizon_ns: 7 * (SECOND / 5),
+            });
+        }
+    }
+    scenario.steps.push(Step::Overlap { actions });
+    scenario.steps.extend(waits);
+}
 fn respond(task: &str, commands: Vec<command::Command>) -> Step {
     Step::Respond {
         task: task.into(),

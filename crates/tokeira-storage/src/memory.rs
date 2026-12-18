@@ -268,6 +268,8 @@ struct StoreState {
     activity_dispatch: HashMap<(RunKey, String), ActivityDispatchEntry>,
     /// Ordered backlog for tasks that could not be immediately handed to a worker.
     dispatch_backlog: VecDeque<BacklogEntry>,
+    #[cfg(feature = "test-support")]
+    refuse_next_pair: bool,
     /// Test hook for injecting OCC conflicts.
     conflict_injections: HashMap<RunKey, usize>,
     /// Current workflow-id conflict behavior for start transitions.
@@ -682,6 +684,13 @@ impl InMemoryStore {
         permute_map(&mut state.workflow_dispatch, reverse);
         permute_map(&mut state.activity_dispatch, reverse);
         permute_map(&mut state.history, reverse);
+    }
+
+    /// Exercise the recovery path without constructing a transaction large
+    /// enough to exceed DSQL's limit. The next pair writes neither participant.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse_next_pair_for_size(&self) {
+        self.inner.lock().await.refuse_next_pair = true;
     }
 
     /// Lower the outbound budget for generated crash tests without changing production limits.
@@ -1582,6 +1591,8 @@ where
             workflow_dispatch: _,
             outbound_operations: _,
             outbound_budget: _,
+            #[cfg(feature = "test-support")]
+                refuse_next_pair: _,
             outbound_intents,
             preparations,
             successor_reservations,
@@ -1801,6 +1812,8 @@ where
             #[cfg(test)]
             modeled_outbound_transactions: Vec::new(),
             outbound_budget: None,
+            #[cfg(feature = "test-support")]
+            refuse_next_pair: false,
         };
         // These maps only accelerate reads over the durable-equivalent log;
         // rebuilding them at boot preserves snapshot bytes and makes them
@@ -2112,6 +2125,27 @@ impl RunRepository for InMemoryStore {
             store.observe_run(run);
         }
         Ok(run)
+    }
+
+    async fn current_run_for_comparison(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> Result<Option<RunKey>> {
+        let store = self.inner.lock().await;
+        let workflow = (namespace_id, workflow_id.0.clone());
+        let current = store.current_execution.get(&workflow).copied();
+        #[cfg(feature = "test-support")]
+        if let Some(run) = current {
+            store.observe_run(run);
+        }
+        Ok(current.map(|run| {
+            store
+                .successor_reservations
+                .get(&workflow)
+                .filter(|reservation| reservation.intent.source_run == run)
+                .map_or(run, |reservation| reservation.successor)
+        }))
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {

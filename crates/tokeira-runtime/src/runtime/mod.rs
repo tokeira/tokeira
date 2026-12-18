@@ -161,6 +161,7 @@ mod successor_semantics_tests;
 mod timer_deadline_tests;
 pub(crate) mod workflow_task;
 
+pub use query::resolve_published_run;
 pub use queue_stats::{TaskQueueVersionStats, unversioned_share};
 pub use ramp::fingerprint32;
 pub use workflow_task::{PreparedWorkflowStart, continue_as_new_advice_policy};

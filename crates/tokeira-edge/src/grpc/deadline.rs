@@ -68,6 +68,28 @@ pub(super) fn grpc_timeout(headers: &HeaderMap) -> Option<Duration> {
     })
 }
 
+tokio::task_local! {
+    static CALL_DEADLINE: tokio::time::Instant;
+}
+
+/// Retry delays share the transport's absolute deadline, including time
+/// already spent in admission and in earlier attempts.
+pub(crate) fn call_deadline() -> Option<tokio::time::Instant> {
+    CALL_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+/// In-process handlers also accept gRPC metadata but can bypass the tower
+/// layer. Never restart an existing deadline from the original header.
+pub(crate) async fn within_deadline<T>(headers: &HeaderMap, call: impl Future<Output = T>) -> T {
+    if call_deadline().is_none()
+        && let Some(timeout) = grpc_timeout(headers)
+        && let Some(deadline) = tokio::time::Instant::now().checked_add(timeout)
+    {
+        return CALL_DEADLINE.scope(deadline, call).await;
+    }
+    call.await
+}
+
 /// Whether `request` is a gRPC call of the public Temporal API. gRPC's content type is
 /// `application/grpc`, alone or followed by `+` or `;`; gRPC-Web's
 /// `application/grpc-web` is a different protocol and is left to its own layer.
@@ -130,7 +152,7 @@ where
         // Built here, not inside the future: tonic builds its own timer once this
         // call returns, so this deadline is never the later one.
         let expired = tokio::time::sleep(timeout);
-        let response = self.inner.call(request);
+        let response = CALL_DEADLINE.scope(expired.deadline(), self.inner.call(request));
         Box::pin(async move {
             tokio::select! {
                 // A handler that answers as the deadline passes keeps its answer, as

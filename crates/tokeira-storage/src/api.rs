@@ -1403,6 +1403,19 @@ pub trait RunRepository: Send + Sync {
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>>;
 
+    /// Compare a closed run against its workflow's current identity. The key
+    /// can name a reserved, as yet unreadable successor. Never load it directly.
+    /// Stores supporting [`Self::commit_successor_fallback`] must read both
+    /// records in one snapshot so publication cannot hide the move between
+    /// reading the old pointer and reading the cleared reservation.
+    async fn current_run_for_comparison(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> Result<Option<RunKey>> {
+        self.find_latest_run(namespace_id, workflow_id).await
+    }
+
     /// List every authoritative run owned by `namespace_id`.
     ///
     /// Namespace reclaim must not trust visibility because projection lag or a
@@ -3629,6 +3642,16 @@ where
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>> {
         (**self).find_latest_run(namespace_id, workflow_id).await
+    }
+
+    async fn current_run_for_comparison(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> Result<Option<RunKey>> {
+        (**self)
+            .current_run_for_comparison(namespace_id, workflow_id)
+            .await
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {

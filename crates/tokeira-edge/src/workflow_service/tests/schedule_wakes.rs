@@ -17,6 +17,8 @@ use tokeira_proto::{
         UpdateScheduleRequest, workflow_service_server::WorkflowService as _,
     },
 };
+#[cfg(feature = "test-support")]
+use tokeira_runtime::{ScheduleEngineConfig, run_schedule_engine};
 use tokeira_runtime::{
     ScheduleEntry, ScheduleId, ScheduleStore, TokeiraRuntime, evaluate_all_schedules,
     reconcile_running_workflows, terminate_workflows,
@@ -320,6 +322,32 @@ async fn skip_gives_the_due_start_priority_over_a_later_trigger() {
     assert_eq!(scheduler.entry().info.overlap_skipped, 1);
     scheduler.through(20).await;
     assert_eq!(scheduler.entry().info.overlap_skipped, 1);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn engine_shutdown_abandons_a_trigger_waiting_for_a_held_start() {
+    let scheduler = Scheduler::new(false).await;
+    let (started, _release) = scheduler.store.hold_next_start();
+    scheduler.clock.advance(19_500);
+    scheduler
+        .patch(SchedulePatch {
+            trigger_immediately: Some(Default::default()),
+            ..Default::default()
+        })
+        .await;
+    started.notified().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let engine = run_schedule_engine(
+        scheduler.store.clone(),
+        scheduler.runtime.clone(),
+        ScheduleEngineConfig::default(),
+        cancel.clone(),
+    );
+    cancel.cancel();
+    engine.await.unwrap();
+    scheduler.patch_actions_finished.notified().await;
+    assert_eq!(scheduler.entry().info.action_count, 0);
 }
 
 #[tokio::test(start_paused = true)]

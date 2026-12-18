@@ -4759,7 +4759,8 @@ impl WorkflowService {
     }
 
     /// Record automatic times under the preceding state. A manual action
-    /// that depends on their outcomes continues after the RPC returns.
+    /// that depends on their outcomes continues after the RPC returns
+    /// unless the engine has stopped when the wait ends.
     pub async fn apply_schedule_patch(
         &self,
         namespace_id: tokeira_types::NamespaceId,
@@ -4796,9 +4797,12 @@ impl WorkflowService {
             let id = schedule_id.clone();
             tokio::spawn(async move {
                 dispatch.finish().await;
-                if let Err(error) = service
-                    .run_patch_actions(namespace_id, &id, patch, now)
-                    .await
+                // Shutdown also wakes the waiter, without completing the
+                // batch whose outcome the manual action depends on.
+                if !service.schedule_store.is_stopped()
+                    && let Err(error) = service
+                        .run_patch_actions(namespace_id, &id, patch, now)
+                        .await
                 {
                     tracing::warn!(%error, schedule_id = %id.0, "schedule patch action failed");
                 }

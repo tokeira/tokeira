@@ -1669,11 +1669,14 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    still pass the pause and limit checks
    (`service/worker/scheduler/workflow.go:698-705,751-774,1413-1419 @ v1.32.0`).
    IF the caller stops waiting, THE executor SHALL process each recorded
-   entry exactly once and track each successful start. IF a wait for a
-   cancelled executor ends, THE scheduler SHALL log the cancellation
-   and return. IF the executor panics, THE waiter SHALL resume the panic.
+   entry exactly once and track each successful start. IF engine shutdown
+   cancels the executor, THE waiter SHALL log at debug level and return.
+   IF the executor stops unexpectedly, THE waiter SHALL log an error.
+   IF the executor panics, THE waiter SHALL resume the panic.
    WHEN the engine stops, THE scheduler SHALL cancel and join its
    executors. Queued entries are lost with the in-memory schedules.
+   IF the engine has stopped when a patch finishes waiting for a batch,
+   THE scheduler SHALL discard the patch's trigger and backfills.
    WHEN a signal admits a time after receipt, THE scheduler SHALL keep
    it for the tick to consider once under the changed state. An available
    tick SHALL take all such times through its end even if the signal has already

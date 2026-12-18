@@ -1218,11 +1218,16 @@ Cancellation before the refresh finishes takes nothing from the buffer.
 No await separates a buffered pop, draining admitted times and handing
 the batch to the executor. Dropping the change releases the batch on
 success, conflict or cancellation. Only the executor takes entries out
-of the queue. A waiter logs a cancelled executor and returns. A joined
-panic keeps its original payload. No synchronous lock spans an await.
+of the queue. A waiter checks the engine's stop token if the executor
+exits before completing the batch. It logs at debug level on shutdown
+and at error level for an unexpected cancellation. A joined panic keeps
+its original payload. No synchronous lock spans an await.
 Engine shutdown cancels and joins every executor, including one waiting
 for a permit or for a change to release its batch. Queued entries are
 discarded with the in-memory schedule store and cannot be replayed.
+Shutdown also wakes a patch waiting for a start's outcome. The patch
+checks the same token after the wait and skips its trigger and backfills
+if the engine has stopped.
 
 The second pass at the change covers only elapsed time since receipt.
 Each pass can retry its window once and visits at most one candidate per

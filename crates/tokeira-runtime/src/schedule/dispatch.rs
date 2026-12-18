@@ -13,6 +13,7 @@ use tokio::{
     sync::{OwnedMutexGuard, oneshot, watch},
     task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     ActionOrigin, BufferedAction, OverlapPolicy, ScheduleEntry, ScheduleError, ScheduleId,
@@ -28,7 +29,7 @@ use crate::TokeiraRuntime;
 pub struct ScheduleDispatch {
     turn: Option<OwnedMutexGuard<()>>,
     release: Option<oneshot::Sender<()>>,
-    pending: Option<watch::Receiver<()>>,
+    pending: Option<(watch::Receiver<()>, CancellationToken)>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -44,7 +45,7 @@ impl ScheduleDispatch {
     pub async fn finish(self) {
         drop(self.turn);
         drop(self.release);
-        if let Some(mut pending) = self.pending
+        if let Some((mut pending, stop)) = self.pending
             && pending.changed().await.is_err()
         {
             if let Some(task) = self.task
@@ -53,10 +54,20 @@ impl ScheduleDispatch {
                 if err.is_panic() {
                     std::panic::resume_unwind(err.into_panic());
                 }
-                tracing::error!(%err, "schedule executor was cancelled");
+                if stop.is_cancelled() {
+                    tracing::debug!(%err, "schedule executor was cancelled");
+                } else {
+                    tracing::error!(%err, "schedule executor was cancelled");
+                }
                 return;
             }
-            tracing::error!("schedule executor stopped before completing the batch");
+            // Shutdown drops the sender even for callers that joined
+            // an existing batch and have no task handle of their own.
+            if stop.is_cancelled() {
+                tracing::debug!("schedule executor stopped before completing the batch");
+            } else {
+                tracing::error!("schedule executor stopped before completing the batch");
+            }
         }
     }
 }
@@ -200,7 +211,9 @@ impl ScheduleEntry {
         }
         if buffered.is_none() && due.is_empty() {
             return ScheduleDispatch {
-                pending: executor.tail(),
+                pending: executor
+                    .tail()
+                    .map(|done| (done, store.executor_stop.clone())),
                 ..ScheduleDispatch::default()
             };
         }
@@ -272,13 +285,19 @@ impl ScheduleEntry {
         ScheduleDispatch {
             turn: None,
             release: Some(release),
-            pending: Some(pending),
+            pending: Some((pending, store.executor_stop.clone())),
             task,
         }
     }
 }
 
 impl ScheduleStore {
+    /// Shutdown wakes patch waiters even when the executor abandoned the
+    /// preceding start. Check before continuing with a manual action.
+    pub fn is_stopped(&self) -> bool {
+        self.executor_stop.is_cancelled()
+    }
+
     /// A positive-jitter replacement may have to queue behind unrelated
     /// calendar searches. Release admission while waiting, then take a
     /// short turn for the in-memory replacement and its token check.
@@ -356,22 +375,54 @@ impl ScheduleStore {
 
 #[cfg(test)]
 mod tests {
+    use tracing::{Level, instrument::WithSubscriber as _};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     use super::*;
+
+    struct LogLevels(std::sync::mpsc::Sender<Level>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLevels {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0.send(*event.metadata().level()).unwrap();
+        }
+    }
+
+    impl ScheduleDispatch {
+        pub(in crate::schedule) async fn assert_finish_logs(self, level: Level) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let subscriber = tracing_subscriber::registry().with(LogLevels(tx));
+            self.finish().with_subscriber(subscriber).await;
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [level]);
+        }
+    }
 
     #[tokio::test]
     async fn a_cancelled_schedule_executor_does_not_panic_in_finish() {
-        let (done, pending) = watch::channel(());
-        let task = tokio::spawn(async move {
-            let _done = done;
-            std::future::pending::<()>().await;
-        });
-        task.abort();
-        ScheduleDispatch {
-            pending: Some(pending),
-            task: Some(task),
-            ..ScheduleDispatch::default()
+        for (stopping, level) in [(false, Level::ERROR), (true, Level::DEBUG)] {
+            let stop = CancellationToken::new();
+            if stopping {
+                stop.cancel();
+            }
+            let (done, pending) = watch::channel(());
+            let task = tokio::spawn(async move {
+                let _done = done;
+                std::future::pending::<()>().await;
+            });
+            task.abort();
+            for task in [Some(task), None] {
+                ScheduleDispatch {
+                    pending: Some((pending.clone(), stop.clone())),
+                    task,
+                    ..ScheduleDispatch::default()
+                }
+                .assert_finish_logs(level)
+                .await;
+            }
         }
-        .finish()
-        .await;
     }
 }

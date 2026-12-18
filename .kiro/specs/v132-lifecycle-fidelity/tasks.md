@@ -972,8 +972,13 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       covers the token check after a positive-jitter update yields.
     - _Requirements: 27.7, 27.8_
   - [x] 17.14 Stop schedule executors with the engine
-    - DONE. Shutdown releases a held start and discards a waiting
+    - DONE. Shutdown abandons a held start and discards a waiting
       change batch before the engine returns.
+    - _Requirements: 27.7_
+  - [x] 17.15 Handle schedule waiters at engine shutdown
+    - DONE. Tests check that a waiter logs at debug level on shutdown
+      and at error level on unexpected cancellation. A patch waiting
+      for a held start skips its trigger and backfills on shutdown.
     - _Requirements: 27.7_
 
 ## Task Dependency Graph
@@ -1018,7 +1023,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "17.3": ["17.1"], "17.4": ["17.3"], "17.5": ["17.2"], "17.6": ["17.2", "17.4"],
   "17.7": ["17.6"], "17.8": ["17.4", "17.7"], "17.9": ["17.3", "17.8"],
   "17.10": ["17.9"], "17.11": ["17.6", "17.10"],
-  "17.12": ["17.10", "17.11"], "17.13": ["17.10", "17.11"], "17.14": ["17.10"]
+  "17.12": ["17.10", "17.11"], "17.13": ["17.10", "17.11"], "17.14": ["17.10"],
+  "17.15": ["17.14"]
 }
 ```
 

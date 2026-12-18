@@ -195,7 +195,7 @@ async fn a_paused_signal_time_needs_no_executor() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn engine_shutdown_releases_the_held_start_and_discards_queued_work() {
+async fn engine_shutdown_abandons_the_held_start_and_discards_queued_work() {
     let f = Fixture::new(1, OverlapPolicy::AllowAll);
     let executor = f.read().info.search.executor;
     let (started, _release) = f.store.hold_next_start();
@@ -217,7 +217,7 @@ async fn engine_shutdown_releases_the_held_start_and_discards_queued_work() {
     engine.await.unwrap();
     assert!(!executor.busy());
     assert_eq!(executor.waiting_batches(), 0);
-    queued.finish().await;
+    queued.assert_finish_logs(tracing::Level::DEBUG).await;
     assert_eq!(f.read().info.action_count, 0);
     f.stop().await;
 }

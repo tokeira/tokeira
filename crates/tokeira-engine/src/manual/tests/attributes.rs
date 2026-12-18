@@ -2,7 +2,10 @@
 //! visibility backend. The workflow history stays independent of projection.
 
 use super::*;
-use tokeira_proto::public::temporal::api::{schedule::v1 as schedule, workflow::v1 as workflow};
+use tokeira_proto::{
+    enums::{WorkflowExecutionStatus, WorkflowTaskFailedCause},
+    public::temporal::api::{schedule::v1 as schedule, workflow::v1 as workflow},
+};
 
 const NAME: &str = "Report";
 const QUERY: &str = "Report = 'nightly'";
@@ -99,6 +102,17 @@ async fn untyped_schedule_action_is_queryable_and_returned() {
 
 pub(super) async fn check_schedule(stack: &mut ManualStack) {
     register(stack, NAME, IndexedValueType::Text).await;
+    stack
+        .workflow
+        .create_schedule(Request::new(schedule_request()))
+        .await
+        .unwrap();
+    stack.passes.projection.run_once().await;
+    check_workflow(stack, "scheduled").await;
+    stack.tasks.cancel_and_join().await;
+}
+
+fn schedule_request() -> api::CreateScheduleRequest {
     let action = workflow::NewWorkflowExecutionInfo {
         workflow_id: "scheduled".into(),
         workflow_type: Some(common::WorkflowType {
@@ -111,42 +125,113 @@ pub(super) async fn check_schedule(stack: &mut ManualStack) {
         search_attributes: Some(untyped_attributes()),
         ..Default::default()
     };
-    stack
-        .workflow
-        .create_schedule(Request::new(api::CreateScheduleRequest {
-            namespace: "default".into(),
-            schedule_id: "nightly".into(),
-            request_id: "create".into(),
-            schedule: Some(schedule::Schedule {
-                spec: Some(schedule::ScheduleSpec {
-                    interval: vec![schedule::IntervalSpec {
-                        interval: Some(prost_types::Duration {
-                            seconds: 86400,
-                            nanos: 0,
-                        }),
-                        phase: None,
-                    }],
-                    ..Default::default()
-                }),
-                action: Some(schedule::ScheduleAction {
-                    action: Some(schedule::schedule_action::Action::StartWorkflow(action)),
-                }),
-                policies: Some(schedule::SchedulePolicies {
-                    keep_original_workflow_id: true,
-                    ..Default::default()
-                }),
+    api::CreateScheduleRequest {
+        namespace: "default".into(),
+        schedule_id: "nightly".into(),
+        request_id: "create".into(),
+        schedule: Some(schedule::Schedule {
+            spec: Some(schedule::ScheduleSpec {
+                interval: vec![schedule::IntervalSpec {
+                    interval: Some(prost_types::Duration {
+                        seconds: 86400,
+                        nanos: 0,
+                    }),
+                    phase: None,
+                }],
                 ..Default::default()
             }),
-            initial_patch: Some(schedule::SchedulePatch {
-                trigger_immediately: Some(schedule::TriggerImmediatelyRequest::default()),
+            action: Some(schedule::ScheduleAction {
+                action: Some(schedule::schedule_action::Action::StartWorkflow(action)),
+            }),
+            policies: Some(schedule::SchedulePolicies {
+                keep_original_workflow_id: true,
                 ..Default::default()
             }),
             ..Default::default()
-        }))
+        }),
+        initial_patch: Some(schedule::SchedulePatch {
+            trigger_immediately: Some(schedule::TriggerImmediatelyRequest::default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn schedule_spec_precedes_action_attributes_only_on_create() {
+    let stack = stack(21).await;
+    register(&stack, NAME, IndexedValueType::Int).await;
+    let mut request = schedule_request();
+    request
+        .schedule
+        .as_mut()
+        .unwrap()
+        .spec
+        .as_mut()
+        .unwrap()
+        .cron_string = vec!["bogus".into()];
+    let mut update = api::UpdateScheduleRequest {
+        namespace: request.namespace.clone(),
+        schedule_id: request.schedule_id.clone(),
+        schedule: request.schedule.clone(),
+        memo: Some(Default::default()),
+        ..Default::default()
+    };
+    let spec_error = "Invalid schedule spec: CronString does not have 5-7 fields";
+    let error = stack
+        .workflow
+        .create_schedule(Request::new(request))
         .await
-        .unwrap();
-    stack.passes.projection.run_once().await;
-    check_workflow(stack, "scheduled").await;
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), spec_error);
+
+    let error = stack
+        .workflow
+        .update_schedule(Request::new(update.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), BAD_VALUE);
+
+    update.schedule.as_mut().unwrap().action = None;
+    let error = stack
+        .workflow
+        .update_schedule(Request::new(update))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), spec_error);
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn schedule_actions_validate_before_writing_or_checking_update_sizes() {
+    let stack = stack(18).await;
+    register(&stack, NAME, IndexedValueType::Int).await;
+    let request = schedule_request();
+    let update = api::UpdateScheduleRequest {
+        namespace: request.namespace.clone(),
+        schedule_id: request.schedule_id.clone(),
+        schedule: request.schedule.clone(),
+        memo: Some(Default::default()),
+        ..Default::default()
+    };
+    for error in [
+        stack
+            .workflow
+            .create_schedule(Request::new(request))
+            .await
+            .unwrap_err(),
+        stack
+            .workflow
+            .update_schedule(Request::new(update))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), BAD_VALUE);
+    }
     stack.tasks.cancel_and_join().await;
 }
 
@@ -295,43 +380,351 @@ pub(super) async fn check_stored_keyword(stack: &mut ManualStack) {
     stack.tasks.cancel_and_join().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn unknown_successor_key_does_not_replace_continue_as_new() {
-    let stack = stack(16).await;
-    let run_id = start(&stack, "successor", 1000).await;
-    complete(
-        &stack,
-        poll(&stack, "successor").await,
-        vec![command::Command {
-            command_type: CommandType::ContinueAsNewWorkflowExecution as i32,
-            attributes: Some(
-                command::command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
-                    command::ContinueAsNewWorkflowExecutionCommandAttributes {
-                        search_attributes: Some(untyped_attributes()),
-                        ..Default::default()
-                    },
-                ),
+const BAD_VALUE: &str = "invalid value for search attribute Report of type Int: nightly report";
+const UNKNOWN: &str =
+    "BadSearchAttributes: Namespace default has no mapping defined for search attribute Report";
+
+fn successor(attributes: common::SearchAttributes) -> command::Command {
+    command::Command {
+        command_type: CommandType::ContinueAsNewWorkflowExecution as i32,
+        attributes: Some(
+            command::command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                    search_attributes: Some(attributes),
+                    ..Default::default()
+                },
             ),
-            ..Default::default()
-        }],
-    )
-    .await;
-    let next = stack
+        ),
+        ..Default::default()
+    }
+}
+
+async fn assert_refused(
+    stack: &ManualStack,
+    task: api::PollWorkflowTaskQueueResponse,
+    command: command::Command,
+    message: &str,
+) {
+    let error = stack
         .workflow
-        .describe_workflow_execution(Request::new(api::DescribeWorkflowExecutionRequest {
+        .respond_workflow_task_completed(Request::new(api::RespondWorkflowTaskCompletedRequest {
             namespace: "default".into(),
-            execution: Some(common::WorkflowExecution {
-                workflow_id: "successor".into(),
-                run_id: String::new(),
-            }),
+            task_token: task.task_token,
+            identity: "worker".into(),
+            commands: vec![command],
+            ..Default::default()
         }))
         .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), message);
+}
+
+async fn assert_failed(
+    stack: &ManualStack,
+    id: &str,
+    cause: WorkflowTaskFailedCause,
+    message: &str,
+) {
+    let events = history(stack, id).await;
+    let failure = events
+        .iter()
+        .find_map(|event| match &event.attributes {
+            Some(EventAttributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
+            _ => None,
+        })
+        .expect("workflow task failure");
+    assert_eq!(failure.cause, cause as i32);
+    assert_eq!(failure.failure.as_ref().unwrap().message, message);
+    assert_eq!(count(&events, EventType::WorkflowTaskCompleted), 0);
+    assert_eq!(
+        count(&events, EventType::WorkflowExecutionContinuedAsNew),
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_worker_values_fail_the_task_with_command_context() {
+    let stack = stack(19).await;
+    register(&stack, NAME, IndexedValueType::Int).await;
+    let mut misleading = untyped_attributes();
+    misleading
+        .indexed_fields
+        .get_mut(NAME)
         .unwrap()
-        .into_inner()
-        .workflow_execution_info
-        .unwrap()
-        .execution
+        .metadata
+        .insert("type".into(), b"Int".to_vec());
+    let upsert = command::Command {
+        command_type: CommandType::UpsertWorkflowSearchAttributes as i32,
+        attributes: Some(
+            command::command::Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+                command::UpsertWorkflowSearchAttributesCommandAttributes {
+                    search_attributes: Some(misleading),
+                },
+            ),
+        ),
+        ..Default::default()
+    };
+    let child = command::Command {
+        command_type: CommandType::StartChildWorkflowExecution as i32,
+        attributes: Some(
+            command::command::Attributes::StartChildWorkflowExecutionCommandAttributes(
+                command::StartChildWorkflowExecutionCommandAttributes {
+                    workflow_id: "child".into(),
+                    task_queue: Some(taskqueue::TaskQueue {
+                        name: "temporal-sys-per-ns-child".into(),
+                        ..Default::default()
+                    }),
+                    workflow_type: Some(common::WorkflowType {
+                        name: "report".into(),
+                    }),
+                    search_attributes: Some(untyped_attributes()),
+                    ..Default::default()
+                },
+            ),
+        ),
+        ..Default::default()
+    };
+    for (id, command, message) in [
+        (
+            "upsert",
+            upsert,
+            format!("BadSearchAttributes: {BAD_VALUE}"),
+        ),
+        (
+            "parent",
+            child,
+            format!(
+                "BadSearchAttributes: invalid SearchAttributes on StartChildWorkflowCommand: {BAD_VALUE}. WorkflowId=child WorkflowType=report Namespace=default"
+            ),
+        ),
+        (
+            "successor",
+            successor(untyped_attributes()),
+            format!(
+                "BadSearchAttributes: invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {BAD_VALUE}. WorkflowType=manual TaskQueue=name:\"successor\" kind:TASK_QUEUE_KIND_NORMAL"
+            ),
+        ),
+    ] {
+        start(&stack, id, 1000).await;
+        assert_refused(&stack, poll(&stack, id).await, command, &message).await;
+        assert_failed(
+            &stack,
+            id,
+            WorkflowTaskFailedCause::BadSearchAttributes,
+            &message,
+        )
+        .await;
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_successor_key_fails_even_with_a_nil_value() {
+    let stack = stack(16).await;
+    for (id, nil) in [("unknown", false), ("nil", true)] {
+        start(&stack, id, 1000).await;
+        let mut attrs = untyped_attributes();
+        if nil {
+            attrs.indexed_fields.get_mut(NAME).unwrap().data = b"null".to_vec();
+        }
+        assert_refused(&stack, poll(&stack, id).await, successor(attrs), UNKNOWN).await;
+        assert_failed(
+            &stack,
+            id,
+            WorkflowTaskFailedCause::BadSearchAttributes,
+            UNKNOWN,
+        )
+        .await;
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn successor_queue_check_follows_mapping_and_precedes_decoding() {
+    let stack = stack(21).await;
+    let mut command = successor(untyped_attributes());
+    let Some(command::command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(attrs)) =
+        &mut command.attributes
+    else {
+        unreachable!()
+    };
+    attrs.task_queue = Some(taskqueue::TaskQueue {
+        name: "temporal-sys-per-ns-private".into(),
+        ..Default::default()
+    });
+    for (id, expected) in [
+        ("unmapped", UNKNOWN),
+        (
+            "mapped",
+            "BadContinueAsNewAttributes: error validating ContinueAsNewWorkflowExecutionCommand TaskQueue: cannot use internal per-namespace task queue:temporal-sys-per-ns-private (in parent component task queue: mapped). WorkflowType=manual TaskQueue=name:\"temporal-sys-per-ns-private\" kind:TASK_QUEUE_KIND_NORMAL",
+        ),
+    ] {
+        if id == "mapped" {
+            register(&stack, NAME, IndexedValueType::Int).await;
+        }
+        start(&stack, id, 1000).await;
+        assert_refused(&stack, poll(&stack, id).await, command.clone(), expected).await;
+    }
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_signal_precedes_unknown_successor_key_until_retry() {
+    let stack = stack(17).await;
+    let id = "buffered";
+    let run_id = start(&stack, id, 1000).await;
+    let task = poll(&stack, id).await;
+    stack
+        .workflow
+        .signal_workflow_execution(Request::new(api::SignalWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution: Some(common::WorkflowExecution {
+                workflow_id: id.into(),
+                run_id,
+            }),
+            signal_name: "observe".into(),
+            request_id: "signal".into(),
+            ..Default::default()
+        }))
+        .await
         .unwrap();
-    assert_ne!(next.run_id, run_id);
+    let command = successor(untyped_attributes());
+    assert_refused(&stack, task, command.clone(), "UnhandledCommand").await;
+    assert_failed(
+        &stack,
+        id,
+        WorkflowTaskFailedCause::UnhandledCommand,
+        "UnhandledCommand",
+    )
+    .await;
+    let retry = poll(&stack, id).await;
+    assert_eq!(
+        count(
+            &retry.history.as_ref().unwrap().events,
+            EventType::WorkflowExecutionSignaled
+        ),
+        1
+    );
+    assert_refused(&stack, retry, command, UNKNOWN).await;
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn nested_empty_keyword_list_is_present_but_has_no_elements() {
+    check_empty_keyword_list(&mut stack(22).await).await;
+}
+
+pub(super) async fn check_empty_keyword_list(stack: &mut ManualStack) {
+    let mut attributes = common::SearchAttributes::default();
+    for (name, json) in [("Nested", "[[]]"), ("Cleared", "[]"), ("Spaced", "[ ]")] {
+        register(stack, name, IndexedValueType::KeywordList).await;
+        attributes.indexed_fields.insert(
+            name.into(),
+            common::Payload {
+                metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+                data: json.as_bytes().to_vec(),
+                ..Default::default()
+            },
+        );
+    }
+    stack
+        .workflow
+        .start_workflow_execution(Request::new(api::StartWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_id: "empty-lists".into(),
+            request_id: "start".into(),
+            workflow_type: Some(common::WorkflowType {
+                name: "report".into(),
+            }),
+            task_queue: Some(taskqueue::TaskQueue {
+                name: "reports".into(),
+                ..Default::default()
+            }),
+            search_attributes: Some(attributes),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    stack.passes.projection.run_once().await;
+    let rows = list(stack, "Nested IS NOT NULL AND Cleared IS NULL").await;
+    assert_eq!(rows.len(), 1);
+    let fields = &rows[0].search_attributes.as_ref().unwrap().indexed_fields;
+    assert!(!fields.contains_key("Cleared"));
+    for name in ["Nested", "Spaced"] {
+        assert_eq!(fields[name].data, b"[]");
+        assert_eq!(fields[name].metadata["type"], b"KeywordList");
+    }
+    assert!(list(stack, "Nested = ''").await.is_empty());
+    stack.tasks.cancel_and_join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retyped_scores_do_not_hide_a_close() {
+    check_retyped_scores(&mut stack(20).await).await;
+}
+
+pub(super) async fn check_retyped_scores(stack: &mut ManualStack) {
+    register(stack, "Score", IndexedValueType::Double).await;
+    register(stack, "Other", IndexedValueType::Double).await;
+    register(stack, NAME, IndexedValueType::Keyword).await;
+    let mut attributes = untyped_attributes();
+    for (name, data) in [("Score", "3"), ("Other", "3.5")] {
+        let mut payload = attributes.indexed_fields[NAME].clone();
+        payload.data = data.as_bytes().to_vec();
+        attributes.indexed_fields.insert(name.into(), payload);
+    }
+    stack
+        .workflow
+        .start_workflow_execution(Request::new(api::StartWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_id: "scores".into(),
+            request_id: "start".into(),
+            workflow_type: Some(common::WorkflowType {
+                name: "report".into(),
+            }),
+            task_queue: Some(taskqueue::TaskQueue {
+                name: "reports".into(),
+                ..Default::default()
+            }),
+            search_attributes: Some(attributes),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    stack.passes.projection.run_once().await;
+    assert_eq!(list(stack, "Other IS NOT NULL").await.len(), 1);
+    stack
+        .operator
+        .remove_search_attributes(Request::new(operator::RemoveSearchAttributesRequest {
+            namespace: "default".into(),
+            search_attributes: vec!["Score".into(), "Other".into()],
+        }))
+        .await
+        .unwrap();
+    for name in ["Score", "Other"] {
+        register(stack, name, IndexedValueType::Int).await;
+    }
+    stack
+        .workflow
+        .terminate_workflow_execution(Request::new(api::TerminateWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution: Some(common::WorkflowExecution {
+                workflow_id: "scores".into(),
+                run_id: String::new(),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    stack.passes.projection.run_once().await;
+    let row = list(stack, "Score = 3").await.remove(0);
+    assert_eq!(row.status, WorkflowExecutionStatus::Terminated as i32);
+    assert!(row.close_time.is_some());
+    let attrs = row.search_attributes.unwrap().indexed_fields;
+    assert_eq!(attrs["Score"].metadata["type"], b"Int");
+    assert_eq!(attrs[NAME].data, br#""nightly report""#);
+    assert!(!attrs.contains_key("Other"));
+    assert!(list(stack, "Other IS NOT NULL").await.is_empty());
     stack.tasks.cancel_and_join().await;
 }

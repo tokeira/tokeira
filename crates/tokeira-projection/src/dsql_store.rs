@@ -38,7 +38,7 @@ use crate::{
         AttrDescriptor, AttrId, CompareOp, CompiledFilter, CountResult, ExecutionRow, FieldRef,
         FilterExpr, FilterValue, GroupByField, ListResult, NAMESPACE_DIVISION, PageBounds,
         PageToken, RollupCounter, RollupDelta, RollupDimension, SearchAttrType, SortOrder,
-        SystemField, normalize_search_attr_value, search_attr_type_of, text_search_tokens,
+        SystemField, projected_value, search_attr_type_of, text_search_tokens,
         visibility_version_is_newer, workflow_status_from_keyword,
     },
 };
@@ -252,8 +252,7 @@ impl DsqlVisibilityStore {
         partition_id: u32,
     ) -> Result<ApplyOutcome> {
         let memo = codec::encode(&row.memo)?;
-        let image =
-            ImageAttributes::build(search_attrs, row.archetype_id != ArchetypeId::WORKFLOW)?;
+        let image = ImageAttributes::build(search_attrs)?;
         let version = Version::of_row(row);
         let stripe = usize::try_from(stripe_for(row.run_key))?;
         let first = {
@@ -598,10 +597,10 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.upsert_search_attr_index"),
             async move {
-                let image = ImageAttributes::build(
-                    &[(AttrDescriptor { attr_id, attr_type }, value.clone())],
-                    false,
-                )?;
+                let image = ImageAttributes::build(&[(
+                    AttrDescriptor { attr_id, attr_type },
+                    value.clone(),
+                )])?;
                 let mut permit = self.director.acquire(DbClass::Projection).await?;
                 let mut tx = permit.begin().await?;
                 let version = current_version_of(&mut tx, namespace_id, run_key).await?;
@@ -939,12 +938,8 @@ impl ProjectionSink for DsqlVisibilityStore {
         let registered = self
             .image_definitions(row.namespace_id, &row.search_attributes)
             .await?;
-        let resolved_search_attrs = resolve_image_attributes(
-            row.namespace_id,
-            &mut row.search_attributes,
-            &registered,
-            partition_id,
-        )?;
+        let resolved_search_attrs =
+            resolve_image_attributes(row.namespace_id, &mut row.search_attributes, &registered);
         row.search_attr_version = resolved_search_attrs.len() as u64;
 
         let outcome = self
@@ -959,10 +954,9 @@ fn resolve_image_attributes(
     namespace_id: NamespaceId,
     attributes: &mut SearchAttributes,
     registered: &HashMap<String, AttrDescriptor>,
-    partition_id: u32,
-) -> Result<Vec<(AttrDescriptor, SearchAttrValue)>> {
+) -> Vec<(AttrDescriptor, SearchAttrValue)> {
     let mut resolved_search_attrs = Vec::with_capacity(attributes.0.len());
-    for (name, value) in &mut attributes.0 {
+    attributes.0.retain(|name, value| {
         // Removal can race an already admitted image. The name-derived ID
         // keeps its cells private until a matching registration returns.
         let attr = registered
@@ -972,16 +966,14 @@ fn resolve_image_attributes(
                 attr_id: deterministic_attr_id(namespace_id, name),
                 attr_type: search_attr_type_of(value),
             });
-        *value = normalize_search_attr_value(attr.attr_type, value).map_err(|error| {
-            projection_metrics::record_sink_error_with_kind(
-                partition_id,
-                tokeira_observability::ProjectionErrorKindLabel::Serialization,
-            );
-            anyhow!("search attribute {name}: {error}")
-        })?;
+        let Some(normalized) = projected_value(name, attr.attr_type, value) else {
+            return false;
+        };
+        *value = normalized;
         resolved_search_attrs.push((attr, value.clone()));
-    }
-    Ok(resolved_search_attrs)
+        true
+    });
+    resolved_search_attrs
 }
 
 struct ListQuery {
@@ -1325,22 +1317,14 @@ fn attr_cells(attr_type: SearchAttrType, value: &SearchAttrValue) -> Result<Vec<
     })
 }
 
-fn stored_attr_cells(
-    attr_type: SearchAttrType,
-    value: &SearchAttrValue,
-    preserve_empty: bool,
-) -> Result<Vec<AttrCell>> {
+fn stored_attr_cells(attr_type: SearchAttrType, value: &SearchAttrValue) -> Result<Vec<AttrCell>> {
     let mut cells = attr_cells(attr_type, value)?;
-    // Empty lists and tokenless text still contribute a component value. Retain
-    // its encoded image without inventing an element/token that could match a
-    // predicate. A workflow's tokenless `Text` (such as `""`) is kept the same way:
-    // `1.32.0` stores it as an empty, non-`NULL` `tsvector`
-    // (`schema/postgresql/v12/visibility/schema.sql:85 @ v1.32.0`), so the run has
-    // the value, `IS NULL` is false on it and `TextField != 'a'` returns it. Without
-    // a cell the run would read as having no value. A workflow never stores an empty
-    // list: the edge drops it as `1.32.0` does (`common/payload/payload.go:84-111 @
-    // v1.32.0`).
-    if (preserve_empty || attr_type == SearchAttrType::Text) && cells.is_empty() {
+    // An exact [] clears the key before projection. A nested [[]] decodes
+    // to a present empty list. Like tokenless text it needs a cell for
+    // IS NOT NULL without inventing a searchable element or token
+    // (common/searchattribute/sadefs/encode_value.go:65-66,110-129,
+    // schema/postgresql/v12/visibility/schema.sql:85-88 @ v1.32.0).
+    if cells.is_empty() {
         cells.push(AttrCell::default());
     }
     if let SearchAttrValue::Text(text) = value {
@@ -2896,6 +2880,47 @@ mod tests {
     }
 
     #[test]
+    fn retyped_values_only_build_decodable_cells() -> Result<()> {
+        let ns = NamespaceId(Uuid::nil());
+        let definitions = ["Score", "Fraction", "Overflow", "Minimum", "Wrong"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    AttrDescriptor {
+                        attr_id: deterministic_attr_id(ns, name),
+                        attr_type: SearchAttrType::Int,
+                    },
+                )
+            })
+            .collect();
+        let mut attrs = SearchAttributes(
+            [
+                ("Score".into(), SearchAttrValue::Double(3.0)),
+                ("Fraction".into(), SearchAttrValue::Double(3.25)),
+                ("Overflow".into(), SearchAttrValue::Double(i64::MAX as f64)),
+                ("Minimum".into(), SearchAttrValue::Double(i64::MIN as f64)),
+                ("Wrong".into(), SearchAttrValue::Keyword("three".into())),
+                ("Private".into(), SearchAttrValue::Bool(true)),
+                ("Empty".into(), SearchAttrValue::KeywordList(vec![])),
+            ]
+            .into(),
+        );
+        let resolved = resolve_image_attributes(ns, &mut attrs, &definitions);
+        assert_eq!(attrs.0.len(), 4);
+        assert_eq!(attrs.0["Score"], SearchAttrValue::Int(3));
+        assert_eq!(attrs.0["Minimum"], SearchAttrValue::Int(i64::MIN));
+        assert_eq!(attrs.0["Private"], SearchAttrValue::Bool(true));
+        assert!(resolved.iter().any(|(attr, _)| attr.attr_id
+            == deterministic_attr_id(ns, "Private")
+            && attr.attr_type == SearchAttrType::Bool));
+        let image = ImageAttributes::build(&resolved)?;
+        assert_eq!(image.cells.len(), 4);
+        assert_eq!(image.values.len(), 4);
+        Ok(())
+    }
+
+    #[test]
     fn untyped_strings_build_text_tokens_and_typed_list_values() -> Result<()> {
         let ns = NamespaceId(Uuid::nil());
         let name = "Report".to_owned();
@@ -2907,33 +2932,31 @@ mod tests {
                 attr_type: SearchAttrType::Text,
             },
         )]);
-        for component in [false, true] {
-            let mut attrs = SearchAttributes(
-                [(
-                    name.clone(),
-                    SearchAttrValue::Keyword("nightly report".into()),
-                )]
-                .into(),
-            );
-            let resolved = resolve_image_attributes(ns, &mut attrs, &definitions, 0)?;
-            let image = ImageAttributes::build(&resolved, component)?;
-            assert!(
-                image
-                    .cells
-                    .iter()
-                    .any(|c| c.cell.text_token.as_deref() == Some("nightly")
-                        && c.attr_type == SearchAttrType::Text.to_db_smallint()
-                        && c.attr_id == attr_id.0 as i64)
-            );
-            assert_eq!(image.values.len(), 1);
-            assert_eq!(
-                image.values[0].attr_type,
-                SearchAttrType::Text.to_db_smallint()
-            );
-            let value: SearchAttrValue = codec::decode(&image.values[0].value_data)?;
-            assert_eq!(value, SearchAttrValue::Text("nightly report".into()));
-            assert_eq!(attrs.0[&name], value);
-        }
+        let mut attrs = SearchAttributes(
+            [(
+                name.clone(),
+                SearchAttrValue::Keyword("nightly report".into()),
+            )]
+            .into(),
+        );
+        let resolved = resolve_image_attributes(ns, &mut attrs, &definitions);
+        let image = ImageAttributes::build(&resolved)?;
+        assert!(
+            image
+                .cells
+                .iter()
+                .any(|c| c.cell.text_token.as_deref() == Some("nightly")
+                    && c.attr_type == SearchAttrType::Text.to_db_smallint()
+                    && c.attr_id == attr_id.0 as i64)
+        );
+        assert_eq!(image.values.len(), 1);
+        assert_eq!(
+            image.values[0].attr_type,
+            SearchAttrType::Text.to_db_smallint()
+        );
+        let value: SearchAttrValue = codec::decode(&image.values[0].value_data)?;
+        assert_eq!(value, SearchAttrValue::Text("nightly report".into()));
+        assert_eq!(attrs.0[&name], value);
         Ok(())
     }
 
@@ -2950,7 +2973,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_component_values_have_an_image_without_searchable_elements() {
+    fn empty_values_have_an_image_without_searchable_elements() -> Result<()> {
         for (kind, value) in [
             (
                 SearchAttrType::KeywordList,
@@ -2958,50 +2981,46 @@ mod tests {
             ),
             (SearchAttrType::Text, SearchAttrValue::Text("  !!! ".into())),
         ] {
-            let cells = stored_attr_cells(kind, &value, true).unwrap();
+            let attr = AttrDescriptor {
+                attr_id: AttrId(7),
+                attr_type: kind,
+            };
+            let image = ImageAttributes::build(&[(attr, value.clone())])?;
             assert_eq!(
-                cells.len(),
+                image.cells.len(),
                 if kind == SearchAttrType::Text { 2 } else { 1 }
             );
-            assert!(cells[0].keyword_value.is_none());
-            assert!(cells[0].text_token.is_none());
+            assert!(image.cells[0].cell.keyword_value.is_none());
+            assert!(image.cells[0].cell.text_token.is_none());
+            assert_eq!(image.values.len(), 1);
+            assert_eq!(
+                codec::decode::<SearchAttrValue>(&image.values[0].value_data)?,
+                value
+            );
         }
-        assert!(
-            stored_attr_cells(
-                SearchAttrType::KeywordList,
-                &SearchAttrValue::KeywordList(vec![]),
-                false
-            )
-            .unwrap()
-            .is_empty()
-        );
         let actual_empty_keyword = stored_attr_cells(
             SearchAttrType::KeywordList,
             &SearchAttrValue::KeywordList(vec![String::new()]),
-            true,
-        )
-        .unwrap();
+        )?;
         assert_eq!(actual_empty_keyword[0].keyword_value.as_deref(), Some(""));
+        Ok(())
     }
     #[test]
     fn a_workflows_tokenless_text_keeps_a_value_no_token_can_match() {
         for text in ["", "  ", " !!! "] {
             let value = SearchAttrValue::Text(text.into());
-            let cells = stored_attr_cells(SearchAttrType::Text, &value, false).unwrap();
+            let cells = stored_attr_cells(SearchAttrType::Text, &value).unwrap();
             assert_eq!(cells.len(), 2, "{text:?}");
             assert_eq!(cells[1].discriminator, "~u1");
             assert_eq!(cells[1].text_token.as_deref(), Some("/"));
             assert!(cells[0].text_token.is_none());
-            let image = ImageAttributes::build(
-                &[(
-                    AttrDescriptor {
-                        attr_id: AttrId(7),
-                        attr_type: SearchAttrType::Text,
-                    },
-                    value,
-                )],
-                false,
-            )
+            let image = ImageAttributes::build(&[(
+                AttrDescriptor {
+                    attr_id: AttrId(7),
+                    attr_type: SearchAttrType::Text,
+                },
+                value,
+            )])
             .unwrap();
             assert_eq!(image.values.len(), 1, "the value is kept for {text:?}");
         }

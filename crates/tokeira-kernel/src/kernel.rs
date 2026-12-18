@@ -6857,9 +6857,10 @@ fn apply_workflow_command(
             Ok(false)
         }
         WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
-            // The key count was checked by the edge, before its registered-key
-            // check; here the upserted fields, then the merged map
-            // (workflow_task_completed_handler.go:1241-1264 @ v1.31.0).
+            // A missing mapping fails the task before the key count is checked.
+            // The edge resolves both before a size error here can terminate the run
+            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1328-1376
+            // and common/searchattribute/mapper.go:186-215 @ v1.32.0).
             if let Some(upserted) = sizes.and_then(|sizes| sizes.upserted_fields.as_ref()) {
                 reject_if_over_limit(
                     Some(upserted.fields_size),

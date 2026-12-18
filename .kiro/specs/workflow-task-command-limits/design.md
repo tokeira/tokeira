@@ -23,7 +23,7 @@ A completion with a command whose payload, memo or search attributes are over th
 ### Examples
 
 - A worker completes a workflow with a 3 MiB result. Tokeira records it, and on DSQL the commit fails. v1.31.0 records WorkflowTaskFailed with `BadScheduleActivityAttributes`, terminates the workflow with the reason `BadScheduleActivityAttributes: CompleteWorkflowExecutionCommandAttributes.Result exceeds size limit.`, and answers the worker `InvalidArgument` with the same text.
-- An upsert sets 101 search attributes. Tokeira records them. v1.31.0 fails the workflow task with `BadSearchAttributes: number of search attributes 101 exceeds limit 100` and schedules a new one.
+- An upsert with 101 keys and one unmapped name fails the workflow task with the namespace's mapping error. If all 101 names map, the worker receives `BadSearchAttributes: number of search attributes 101 exceeds limit 100`.
 - A workflow with 30 pending Nexus operations schedules another. Tokeira schedules it. v1.31.0 fails the workflow task with `PendingNexusOperationsLimitExceeded`.
 
 ## Expected Behavior
@@ -76,13 +76,13 @@ _For any_ generated payloads, memos and search attributes, the sizes the kernel 
   - for a protocol message, its body's encoded size and full type name.
 - `respond_completed_request_to_edge` measures each proto command before converting it, and keeps each command's sizes with it through the splice of leftover protocol messages. `RespondWorkflowTaskCompletedRequest` gains `command_sizes`, one entry per command, which the runtime passes to the kernel's `WorkflowTaskCompletedRequest`. An empty list means unmeasured, for internal callers, and checks nothing.
 - Above a warn limit the edge logs, as `payload_limits` does for requests (criterion 2.13).
-- The registered-key check on upserts (`crates/tokeira-edge/src/workflow_service.rs`) first checks the key count, so an upsert with more than 100 keys gets the count message even if it also names an unregistered key (criterion 2.5).
+- The edge resolves every mappable name in the destination namespace before checking the key count (`crates/tokeira-edge/src/search_attribute_admission.rs`). A mapping error ends the upsert before the command validator runs (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1328-1351 @ v1.32.0` and `common/searchattribute/mapper.go:186-215 @ v1.32.0`). After successful mapping, the validator counts keys before checking individual values (`service/history/api/command_attr_validator.go:350-367 @ v1.32.0` and `common/searchattribute/validator.go:79-96 @ v1.32.0`).
 
 ### Checks (`crates/tokeira-kernel/src/kernel.rs`, new `payload_size.rs`)
 
 - `apply_workflow_command` takes each command's sizes and checks them where criterion 2.9 places them, for example in ScheduleActivity after `normalize_activity_command` and before `reject_if_pending_limit_reached`.
 - A payload, memo or search attribute size over its limit returns a new terminating rejection, `Reject::CommandExceedsLimit { cause, message }`.
-- A key count over 100 fails the workflow task with `BadSearchAttributes` (criterion 2.5). On ContinueAsNewWorkflowExecution and StartChildWorkflowExecution the kernel tests the measured count with `Reject::InvalidCommandAttributes`. On an upsert the edge's registered-key check tests it first, and marks the command as it marks one naming an unregistered key, so the command keeps its place in the order.
+- The edge keeps a failed upsert in command order as `InvalidSearchAttributes`. This lets an earlier command fail first. A mapping failure and a count over 100 both fail the workflow task with `BadSearchAttributes`, with the message from the first failed check. The kernel also checks the measured count on ContinueAsNewWorkflowExecution and StartChildWorkflowExecution.
 - For an upsert, the kernel builds the merged map's sizes from the stored values and the upserted fields' measured sizes. A stored search attribute value is measured as the payload Tokeira encodes for it (`search_attr_value_to_payload`), without the `type` metadata that Tokeira adds and an SDK needn't send, so the merged check can't terminate a run over metadata Tokeira added. A stored memo field is measured as its payload's encoding. `payload_size.rs` holds this arithmetic, which mirrors protobuf's encoding of the domain types.
 - ScheduleNexusOperation counts `pending_nexus_operations`, which already includes operations scheduled earlier in the completion, against `limits.pending_nexus_operations`, and fails with `PendingNexusOperationsLimitExceeded` (criterion 2.7). Like the pending-entity limits, it applies to unmeasured completions too.
 - A protocol message's body size is checked before the message is applied, for referenced and leftover messages alike (criterion 2.6).
@@ -127,7 +127,7 @@ _For any_ generated payloads, memos and search attributes, the sizes the kernel 
 ### Unit Tests
 
 - Each command at each of its limits and one byte over, with v1.31.0's cause and message.
-- The count message on an upsert that also names an unregistered key.
+- Upsert 101 keys with one unmapped name and check the mapping error. With every name registered, check the count error. Both the worker response and the recorded failure carry the same message. An oversized command on the retry leaves history unchanged.
 - The `__temporal_system` endpoint's input stays unchecked.
 - A query result over the limit, in a completion and in RespondQueryTaskCompleted: a unit test of the translation, and an engine test of both paths. A query that reaches the runtime after the workflow task is polled is answered as a query task, which the engine test accepts.
 

@@ -8,7 +8,7 @@
 //! counts (by status, workflow type, task queue) stay consistent without
 //! full-table scans.
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use async_trait::async_trait;
 use tokeira_storage::ProjectionRecord;
 
@@ -20,8 +20,7 @@ use crate::{
     types::{
         AttrDescriptor, AttrId, CompiledFilter, CountResult, ExecutionRow, GroupByField,
         ListResult, PageBounds, RollupDelta, RollupDimension, SearchAttrType, SortOrder,
-        VisibilitySnapshot, normalize_search_attr_value, search_attr_type_of,
-        visibility_version_is_newer,
+        VisibilitySnapshot, projected_value, search_attr_type_of, visibility_version_is_newer,
     },
 };
 
@@ -207,20 +206,12 @@ where
                 )
                 .await?
             else {
-                projection_metrics::record_sink_error_with_kind(
-                    record.partition_id,
-                    tokeira_observability::ProjectionErrorKindLabel::Sink,
-                );
-                return Err(anyhow!("unknown search attribute: {name}"));
+                tracing::warn!(attribute = name, "No visibility index for search attribute");
+                continue;
             };
-            let normalized =
-                normalize_search_attr_value(attr.attr_type, value).map_err(|error| {
-                    projection_metrics::record_sink_error_with_kind(
-                        record.partition_id,
-                        tokeira_observability::ProjectionErrorKindLabel::Serialization,
-                    );
-                    anyhow!("search attribute {name}: {error}")
-                })?;
+            let Some(normalized) = projected_value(name, attr.attr_type, value) else {
+                continue;
+            };
             resolved_search_attrs.push((name.clone(), attr, normalized));
         }
         row.search_attributes.0 = resolved_search_attrs
@@ -630,52 +621,116 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn apply_rejects_unknown_search_attribute() {
-        let namespace_id = NamespaceId(Uuid::from_u128(1));
-        let store = InMemoryVisibilityStore::default();
-        let sink = VisibilitySink::new(store);
-
-        let error = sink
-            .apply(
-                &record_with_search_attr(
-                    namespace_id,
-                    SearchAttrValue::Keyword("blue".to_string()),
-                ),
-                0,
+    async fn listed(store: &InMemoryVisibilityStore, ns: NamespaceId) -> ExecutionRow {
+        store
+            .list_executions(
+                ns,
+                &CompiledFilter {
+                    archetype: None,
+                    expr: None,
+                },
+                SortOrder::Workflow,
+                &PageBounds {
+                    limit: 1,
+                    after: None,
+                },
             )
             .await
-            .unwrap_err();
-
-        assert!(error.to_string().contains("unknown search attribute"));
+            .unwrap()
+            .rows
+            .remove(0)
     }
 
     #[tokio::test]
-    async fn apply_rejects_type_mismatch() {
-        let namespace_id = NamespaceId(Uuid::from_u128(1));
+    async fn first_registration_exposes_a_previously_private_value() {
+        let ns = NamespaceId(Uuid::nil());
         let store = InMemoryVisibilityStore::default();
+        let sink = VisibilitySink::new(store.clone());
+        let record = record_with_search_attr(ns, SearchAttrValue::Keyword("blue".into()));
+        sink.apply(&record, 0).await.unwrap();
+        assert!(store.registered_attrs(ns).await.unwrap().is_empty());
+        assert!(listed(&store, ns).await.search_attributes.0.is_empty());
         store
-            .register_attr(
-                namespace_id,
-                "CustomKeyword".to_string(),
-                SearchAttrType::Int,
-            )
+            .register_attr(ns, "CustomKeyword".into(), SearchAttrType::Keyword)
             .await
             .unwrap();
-        let sink = VisibilitySink::new(store);
+        assert_eq!(
+            listed(&store, ns).await.search_attributes,
+            record.context.search_attributes
+        );
+    }
 
-        let error = sink
-            .apply(
-                &record_with_search_attr(
-                    namespace_id,
-                    SearchAttrValue::Keyword("blue".to_string()),
-                ),
-                0,
-            )
+    #[tokio::test]
+    async fn empty_keyword_list_stays_present_until_cleared() {
+        let ns = NamespaceId(Uuid::nil());
+        let store = InMemoryVisibilityStore::default();
+        let sink = VisibilitySink::new(store.clone());
+        store
+            .register_attr(ns, "CustomKeyword".into(), SearchAttrType::KeywordList)
             .await
-            .unwrap_err();
+            .unwrap();
+        let record = record_with_search_attr(ns, SearchAttrValue::KeywordList(vec!["blue".into()]));
+        sink.apply(&record, 0).await.unwrap();
+        assert_eq!(
+            listed(&store, ns).await.search_attributes,
+            record.context.search_attributes
+        );
+        let mut empty = record_with_search_attr(ns, SearchAttrValue::KeywordList(Vec::new()));
+        empty.transition_seq = TransitionSeq(2);
+        sink.apply(&empty, 0).await.unwrap();
+        assert_eq!(
+            listed(&store, ns).await.search_attributes,
+            empty.context.search_attributes
+        );
+        let mut cleared = empty.clone();
+        cleared.transition_seq = TransitionSeq(3);
+        cleared.context.search_attributes.0.clear();
+        sink.apply(&cleared, 0).await.unwrap();
+        assert!(listed(&store, ns).await.search_attributes.0.is_empty());
 
-        assert!(error.to_string().contains("type mismatch"));
+        empty.context.archetype_id = ArchetypeId(1);
+        empty.run_key = RunKey(Uuid::from_u128(4));
+        sink.apply(&empty, 0).await.unwrap();
+        assert_eq!(
+            store
+                .get_row(empty.run_key)
+                .await
+                .unwrap()
+                .search_attributes,
+            empty.context.search_attributes
+        );
+    }
+
+    proptest! {
+        // Feature: temporal-v1.32-compatibility, Property 12
+        // Every close advances List, independently of which values can still be decoded.
+        #[test]
+        fn retyped_double_does_not_block_close(number in any::<i32>(), fraction in any::<bool>()) {
+            tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+                let ns = NamespaceId(Uuid::nil());
+                let store = InMemoryVisibilityStore::default();
+                let sink = VisibilitySink::new(store.clone());
+                let name = "CustomKeyword".to_owned();
+                store.register_attr(ns, name.clone(), SearchAttrType::Double).await.unwrap();
+                store.register_attr(ns, "Keep".into(), SearchAttrType::Bool).await.unwrap();
+                let mut record = record_with_search_attr(ns, SearchAttrValue::Double(f64::from(number) + if fraction { 0.5 } else { 0.0 }));
+                sink.apply(&record, 0).await.unwrap();
+                store.unregister_attrs(ns, std::slice::from_ref(&name)).await.unwrap();
+                store.register_attr(ns, name.clone(), SearchAttrType::Int).await.unwrap();
+                record.transition_seq = TransitionSeq(2);
+                record.context.search_attributes.0.insert("Keep".into(), SearchAttrValue::Bool(true));
+                record.context.execution_status = ExecutionStatus::Completed;
+                record.context.status_keyword = crate::types::workflow_status_keyword(ExecutionStatus::Completed);
+                record.context.lifecycle_state = VisibilityLifecycleState::Closed;
+                record.context.close_time = Some(OffsetDateTime::UNIX_EPOCH);
+                sink.apply(&record, 0).await.unwrap();
+                let row = listed(&store, ns).await;
+                assert_eq!(row.status, ExecutionStatus::Completed);
+                assert_eq!(row.close_time, record.context.close_time);
+                assert_eq!(row.search_attributes.0["Keep"], SearchAttrValue::Bool(true));
+                assert_eq!(row.search_attributes.0.get(&name).cloned(), (!fraction).then_some(SearchAttrValue::Int(i64::from(number))));
+            });
+        }
     }
 
     #[tokio::test]

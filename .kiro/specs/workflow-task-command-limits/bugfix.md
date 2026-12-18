@@ -47,7 +47,22 @@ This spec covers the limits on a workflow task's completion and on query results
 
 2.4 WHEN ModifyWorkflowProperties' upserted memo fields are over the blob size limit THEN the system SHALL terminate the workflow with `BadModifyWorkflowPropertiesAttributes` and `ModifyWorkflowPropertiesCommandAttributes exceeds size limit.`. WHEN they leave the run's memo over the memo size limit THEN it SHALL terminate the workflow with `BadModifyWorkflowPropertiesAttributes` and `ModifyWorkflowPropertiesCommandAttributes. Memo exceeds size limit.` (`workflow_task_completed_handler.go:1292-1311 @ v1.31.0`).
 
-2.5 WHEN UpsertWorkflowSearchAttributes, ContinueAsNewWorkflowExecution or StartChildWorkflowExecution carries more than 100 search attributes THEN the system SHALL fail the workflow task with `BadSearchAttributes`. The upsert's message is `number of search attributes {count} exceeds limit {limit}`. ContinueAsNewWorkflowExecution's is `invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {that message}. WorkflowType={type} TaskQueue={task queue}`, where v1.31.0 prints the task queue as protobuf text, whose spacing Go's protobuf library varies on purpose; and StartChildWorkflowExecution's is `invalid SearchAttributes on StartChildWorkflowCommand: {that message}. WorkflowId={id} WorkflowType={type} Namespace={namespace}` (`common/searchattribute/validator.go:60-75`; `service/history/api/command_attr_validator.go:360, 446-448, 524-526 @ v1.31.0`). On an upsert the count comes before the registered-key check, as it does in v1.31.0's `Validate`.
+2.5 WHEN UpsertWorkflowSearchAttributes, ContinueAsNewWorkflowExecution or StartChildWorkflowExecution
+cannot map a search attribute name in the destination namespace, THEN the system SHALL fail the
+workflow task with `BadSearchAttributes` and the mapping error before checking the key count.
+For example, an upsert with 101 keys including an unmapped `Custom100` returns
+`BadSearchAttributes: Namespace default has no mapping defined for search attribute Custom100`
+in the default namespace
+(`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1053-1075,1172-1190,1328-1351 @ v1.32.0`,
+`common/searchattribute/mapper.go:186-215 @ v1.32.0` and `common/namespace/namespace.go:365-370 @ v1.32.0`).
+
+WHEN all names map and the command reaches search attribute validation with more than 100 keys,
+THEN the system SHALL fail the workflow task with `BadSearchAttributes`.
+The upsert message is `number of search attributes {count} exceeds limit {limit}`.
+ContinueAsNewWorkflowExecution reports `invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {that message}. WorkflowType={type} TaskQueue={task queue}` with the task queue in protobuf text.
+StartChildWorkflowExecution reports `invalid SearchAttributes on StartChildWorkflowCommand: {that message}. WorkflowId={id} WorkflowType={type} Namespace={namespace}`
+(`common/dynamicconfig/constants.go:889-893 @ v1.32.0`, `common/searchattribute/validator.go:79-96 @ v1.32.0`
+and `service/history/api/command_attr_validator.go:350-367,451-453,529-531 @ v1.32.0`).
 
 2.6 WHEN an update protocol message's body is over the blob size limit THEN the system SHALL terminate the workflow with `BadUpdateWorkflowExecutionMessage` and `Message type {body type} exceeds size limit.`, where the body type is the full name of the body's message, such as `temporal.api.update.v1.Acceptance`. The body is checked before the message is processed, both for a message a PROTOCOL_MESSAGE command references and for one processed after the commands (`workflow_task_completed_handler.go:187-198, 350-365`; `common/protocol/naming.go:44-63 @ v1.31.0`).
 
@@ -79,7 +94,7 @@ This spec covers the limits on a workflow task's completion and on query results
 
 ### Out of Scope
 
-- Registered-key, predefined-key and value-type validation of the search attributes on ContinueAsNewWorkflowExecution and StartChildWorkflowExecution commands. Tokeira checks registered keys only on upserts, which is a separate gap.
+- [Search attribute admission](../temporal-v1.32-compatibility/design.md#search-attribute-admission) covers name resolution, reserved names and value types. This spec defines when the count check runs.
 - Nexus command validation beyond the input size and the pending count: endpoint lookup, the service and operation name lengths (1,000), the header size (8 KiB) and disallowed headers. Tokeira doesn't carry a Nexus command's header today, which is a separate gap.
 - The limits on a run's history, state, history batches and buffered events, which [run-growth-limits](../run-growth-limits/bugfix.md) covers, and on its signals and updates, which [signal-update-limits](../signal-update-limits/bugfix.md) covers.
 - The `__temporal_system` endpoint's input, which v1.31.0 doesn't check.

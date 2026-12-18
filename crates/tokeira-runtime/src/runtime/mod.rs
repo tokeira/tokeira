@@ -2223,6 +2223,17 @@ pub enum CompletionDeployment {
     VersionedOptions,
 }
 
+/// A namespace lookup or validation fault on a continue-as-new command.
+/// The lane must still check the close against the buffered events left
+/// by earlier commands before it can refuse the workflow task.
+#[derive(Clone, Debug)]
+pub enum ContinueAsNewSearchAttributeError {
+    /// Unaliasing failed before task queue or other attribute validation.
+    Mapping(String),
+    /// The validation message needs the effective workflow type and queue.
+    Validation(String),
+}
+
 /// A completion's durable result and its optional completion-owned successor.
 /// No task is returned for duplicates or rejected commits; callers must not
 /// reload and substitute a newer pending task for this committed incarnation.

@@ -41,39 +41,44 @@ fn check_one(attr_type: SearchAttrType, value: proto_common::Payload) -> Result<
 }
 
 #[test]
-fn command_typing_preserves_clears_and_incompatible_values() {
-    let sent = attributes(&[
+fn command_nul_values_reach_the_kernel_for_limit_checks() {
+    let sent = attributes(&[("Title", json(r#""a\u0000b""#))]);
+    let lookup = all_registered(&sent, SearchAttrType::Text);
+    let mut command = WorkflowCommand::UpsertSearchAttributesPatch(Default::default());
+    apply_command_types(&mut command, &sent, &lookup).unwrap();
+    let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command else {
+        panic!("expected upsert patch")
+    };
+    assert_eq!(
+        patch.0["Title"],
+        FieldChange::Set(SearchAttrValue::Text("a\0b".into()))
+    );
+}
+
+#[test]
+fn command_typing_rejects_bad_values_and_preserves_clears() {
+    let mut sent = attributes(&[
         ("Clear", nil()),
         ("Count", json(r#""many""#)),
         ("Title", json(r#""winter""#)),
     ]);
-    let mut command = WorkflowCommand::UpsertSearchAttributesPatch(
-        tokeira_kernel::SearchAttributesPatch(BTreeMap::from([
-            ("Clear".into(), FieldChange::Clear),
-            (
-                "Count".into(),
-                FieldChange::Set(SearchAttrValue::Keyword("many".into())),
-            ),
-            (
-                "Title".into(),
-                FieldChange::Set(SearchAttrValue::Keyword("winter".into())),
-            ),
-        ])),
-    );
+    let mut command = WorkflowCommand::UpsertSearchAttributesPatch(Default::default());
     let lookup = SearchAttributeLookup::Registered(vec![
         SearchAttrType::Text,
         SearchAttrType::Int,
         SearchAttrType::Text,
     ]);
-    apply_command_types(&mut command, &sent, &registry_keys(&sent), &lookup);
+    assert_eq!(
+        apply_command_types(&mut command, &sent, &lookup).unwrap_err(),
+        "invalid value for search attribute Count of type Int: many"
+    );
+    sent.indexed_fields.insert("Count".into(), json("[3]"));
+    apply_command_types(&mut command, &sent, &lookup).unwrap();
     let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command else {
         panic!("expected upsert patch")
     };
     assert_eq!(patch.0["Clear"], FieldChange::Clear);
-    assert_eq!(
-        patch.0["Count"],
-        FieldChange::Set(SearchAttrValue::Keyword("many".into()))
-    );
+    assert_eq!(patch.0["Count"], FieldChange::Set(SearchAttrValue::Int(3)));
     assert_eq!(
         patch.0["Title"],
         FieldChange::Set(SearchAttrValue::Text("winter".into()))
@@ -613,7 +618,13 @@ fn a_value_is_stored_as_its_registered_type() {
         ("nil", T::Int, nil(), None),
         ("null", T::Keyword, json("null"), None),
         ("empty list", T::Keyword, json("[]"), None),
-        ("empty keyword list", T::KeywordList, json(" [ ] "), None),
+        ("keyword list clear", T::KeywordList, json("[]"), None),
+        (
+            "spaced empty list",
+            T::KeywordList,
+            json(" [ ] "),
+            Some(list(&[])),
+        ),
     ];
     for (name, attr_type, value, expected) in cases {
         assert_eq!(stored_one(attr_type, value), expected, "{name}");

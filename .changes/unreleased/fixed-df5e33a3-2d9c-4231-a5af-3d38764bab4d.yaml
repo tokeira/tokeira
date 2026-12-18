@@ -1,0 +1,5 @@
+kind: fixed
+body: When a Double becomes an Int, visibility keeps whole numbers in range and skips incompatible values so the workflow status and close time still update.
+time: 2026-12-18T16:02:19+00:00
+custom:
+    Slice: df5e33a3-2d9c-4231-a5af-3d38764bab4d

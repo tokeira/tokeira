@@ -96,24 +96,15 @@ pub(super) struct ImageAttributes {
 }
 
 impl ImageAttributes {
-    /// The cells `stored_attr_cells` gives each attribute, each once, and the value of
-    /// every attribute that has a cell. The earlier index kept a value only on an
-    /// attribute's cells, so an attribute without cells, such as a workflow's empty
-    /// list, keeps no value here either.
-    pub(super) fn build(
-        attributes: &[(AttrDescriptor, SearchAttrValue)],
-        preserve_empty: bool,
-    ) -> Result<Self> {
+    /// Each present attribute needs a value for List and at least one cell
+    /// for presence queries, even when it has no matching elements.
+    pub(super) fn build(attributes: &[(AttrDescriptor, SearchAttrValue)]) -> Result<Self> {
         let mut image = Self::default();
         let mut keys = BTreeSet::new();
         for (attr, value) in attributes {
             let attr_id = i64_from_u64(attr.attr_id.0, "search attribute id")?;
             let attr_type = attr.attr_type.to_db_smallint();
-            let cells = stored_attr_cells(attr.attr_type, value, preserve_empty)?;
-            if cells.is_empty() {
-                continue;
-            }
-            for cell in cells {
+            for cell in stored_attr_cells(attr.attr_type, value)? {
                 if keys.insert((attr_id, attr_type, cell.discriminator.clone())) {
                     image.cells.push(ImageCell {
                         attr_id,
@@ -1299,12 +1290,11 @@ mod tests {
         #[test]
         fn any_image_within_the_limits_applies_within_the_budget(
             attributes in arb_image(),
-            preserve_empty in any::<bool>(),
             older_cells in 0usize..15_000,
             older_values in 0usize..300,
             deltas in 0usize..12,
         ) {
-            let image = ImageAttributes::build(&attributes, preserve_empty).unwrap();
+            let image = ImageAttributes::build(&attributes).unwrap();
             let keys: BTreeSet<_> = image
                 .cells
                 .iter()
@@ -1338,28 +1328,20 @@ mod tests {
 
         // Feature: bounded-visibility-apply, Property 4: Values read as before
         #[test]
-        fn values_read_as_before(attributes in arb_image(), preserve_empty in any::<bool>()) {
-            let image = ImageAttributes::build(&attributes, preserve_empty).unwrap();
+        fn values_read_as_before(attributes in arb_image()) {
+            let image = ImageAttributes::build(&attributes).unwrap();
             let values: BTreeMap<i64, &ImageValue> =
                 image.values.iter().map(|value| (value.attr_id, value)).collect();
             prop_assert_eq!(values.len(), image.values.len(), "one value per attribute");
             for (attr, value) in &attributes {
                 let attr_id = i64::try_from(attr.attr_id.0).unwrap();
-                let has_cells =
-                    !stored_attr_cells(attr.attr_type, value, preserve_empty).unwrap().is_empty();
-                match values.get(&attr_id) {
-                    // The earlier index put `codec::encode(value)` on every cell of the
-                    // attribute; the value table holds the same bytes once.
-                    Some(stored) => {
-                        prop_assert!(has_cells);
-                        prop_assert_eq!(&stored.value_data, &codec::encode(value).unwrap());
-                        prop_assert_eq!(
-                            &codec::decode::<SearchAttrValue>(&stored.value_data).unwrap(),
-                            value
-                        );
-                    }
-                    None => prop_assert!(!has_cells, "an attribute with cells keeps its value"),
-                }
+                prop_assert!(image.cells.iter().any(|cell| cell.attr_id == attr_id));
+                let stored = values[&attr_id];
+                prop_assert_eq!(&stored.value_data, &codec::encode(value).unwrap());
+                prop_assert_eq!(
+                    &codec::decode::<SearchAttrValue>(&stored.value_data).unwrap(),
+                    value
+                );
             }
         }
     }

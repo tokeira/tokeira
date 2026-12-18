@@ -45,6 +45,16 @@ async fn dsql_stored_keyword_is_visible_as_text_after_another_write() -> Result<
     check_dsql(attributes::check_stored_keyword).await
 }
 
+#[tokio::test]
+async fn dsql_nested_empty_keyword_list_is_present_but_has_no_elements() -> Result<()> {
+    check_dsql(attributes::check_empty_keyword_list).await
+}
+
+#[tokio::test]
+async fn dsql_retyped_scores_do_not_hide_a_close() -> Result<()> {
+    check_dsql(attributes::check_retyped_scores).await
+}
+
 async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Result<()> {
     let Ok(url) = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL") else {
         return Ok(());

@@ -11,6 +11,7 @@
 //! A pin may dispatch to a different version from the one matching reports
 //! for notification (service/matching/task_queue_partition_manager.go:2198-2209 @ v1.32.0).
 
+use anyhow::Context as _;
 use tokeira_kernel::deadline_after;
 
 use super::*;
@@ -1428,11 +1429,25 @@ where
         req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
     ) -> Result<WorkflowTaskCompletionOutcome> {
+        self.complete_workflow_task_with_validation(req, deployment, None)
+            .await
+    }
+
+    /// Carry a refusal on the first continue-as-new through normal task
+    /// matching and failure handling. A refused close cannot start a run.
+    pub async fn complete_workflow_task_with_validation(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: CompletionDeployment,
+        successor_error: Option<ContinueAsNewSearchAttributeError>,
+    ) -> Result<WorkflowTaskCompletionOutcome> {
         let inline_requested = req.inline_workflow_task.is_some();
         let inline_identity = req.identity.clone();
         let completed_seq = req.token.logical_seq;
         let run_key = req.token.run_key;
-        let result = self.commit_workflow_task_completion(req, deployment).await;
+        let result = self
+            .commit_workflow_task_completion(req, deployment, successor_error)
+            .await;
         // Counted at the commit, once per call. Later reads that build the
         // inline or eager responses cannot change what was committed.
         runtime_metrics::record_workflow_task_completed(completion_outcome(
@@ -1517,6 +1532,7 @@ where
         &self,
         req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
+        successor_error: Option<ContinueAsNewSearchAttributeError>,
     ) -> Result<(CommitResult, Vec<(WorkflowCommand, uuid::Uuid)>)> {
         self.validate_workflow_task_token(&req.token).await?;
         let run_key = req.token.run_key;
@@ -1569,9 +1585,44 @@ where
 
         // Preparation can fail on storage reads. Leave update waiters registered
         // until every required successor input is ready, so a retry can resolve them.
-        let (retry_continuation, cron_continuation, successor_plan) = self
-            .prepare_completion_successor(run_key, &mut req, deployment)
-            .await?;
+        let (retry_continuation, cron_continuation, successor_plan) =
+            if let Some(error) = successor_error {
+                // Keep the real close so an earlier timer cancellation can
+                // consume the last buffered event. A preflight read could miss
+                // both that cancellation and a signal racing the completion
+                // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:934-944,1047-1078 @ v1.32.0).
+                let (index, command) = req
+                    .commands
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, cmd)| {
+                        matches!(
+                            cmd.semantic_command(),
+                            WorkflowCommand::ContinueAsNew { .. }
+                        )
+                    })
+                    .context("successor validation requires a continue-as-new command")?;
+                if let WorkflowCommand::ContinueAsNew {
+                    task_queue,
+                    inherit_build_id,
+                    ..
+                } = command.semantic_command_mut()
+                {
+                    // Only checks before the known refusal may run. Mapping
+                    // precedes queue validation. Inheritance and payload limits
+                    // follow both kinds of refusal (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1053-1112 @ v1.32.0).
+                    if matches!(error, ContinueAsNewSearchAttributeError::Mapping(_)) {
+                        *task_queue = Default::default();
+                    }
+                    *inherit_build_id = false;
+                }
+                req.command_sizes.truncate(index);
+                req.commands.truncate(index + 1);
+                (None, None, Some(SuccessorPlan::RefusedContinueAsNew(error)))
+            } else {
+                self.prepare_completion_successor(run_key, &mut req, deployment)
+                    .await?
+            };
         if let Some(inline) = &mut req.inline_workflow_task {
             // Like a poll start, read advice before submission and reuse it on
             // OCC retries. Scope still uses the lane's authoritative run image.

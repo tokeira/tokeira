@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow listings return an empty keyword list for `[[]]` and omit the key for an exact `[]`.
+time: 2026-12-18T16:02:19+00:00
+custom:
+    Slice: 2ebd23a9-21e0-4c58-a57b-1ac642b9a76f

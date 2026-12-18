@@ -2870,18 +2870,29 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::CreateScheduleRequest>,
     ) -> Result<Response<workflowservice::CreateScheduleResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         let namespace_id = self
             .admit_namespace_call(&headers, &request.namespace, Action::CreateSchedule)
             .await?;
         schedule::validate_create_schedule_request(&request)?;
+        let attributes = self
+            .inner
+            .admit_start_search_attributes(
+                namespace_id,
+                &request.namespace,
+                schedule::take_action_attributes(request.schedule.as_mut()),
+            )
+            .await?;
         let store = self.inner.schedule_store();
-        let (namespace_id, schedule_id, entry, initial_patch) =
+        let (namespace_id, schedule_id, mut entry, initial_patch) =
             schedule::create_schedule_request_to_edge(
                 request,
                 namespace_id,
                 self.inner.clock().now(),
             )?;
+        if let Some(attributes) = attributes {
+            entry.action.start_workflow.search_attributes = attributes;
+        }
         let conflict_token = match store.create(entry) {
             Ok(token) => token,
             Err(ScheduleError::AlreadyExists) => {
@@ -2939,18 +2950,30 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateScheduleRequest>,
     ) -> Result<Response<workflowservice::UpdateScheduleResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         let namespace_id = self
             .admit_namespace_call(&headers, &request.namespace, Action::UpdateSchedule)
             .await?;
-        schedule::validate_update_schedule_request(&request)?;
+        schedule::validate_update_action(&request)?;
+        let attributes = self
+            .inner
+            .admit_start_search_attributes(
+                namespace_id,
+                &request.namespace,
+                schedule::take_action_attributes(request.schedule.as_mut()),
+            )
+            .await?;
+        schedule::validate_update_after_action(&request)?;
         let replace_search_attributes = request.search_attributes.is_some();
-        let (namespace_id, schedule_id, token, replacement) =
+        let (namespace_id, schedule_id, token, mut replacement) =
             schedule::update_schedule_request_to_edge(
                 request,
                 namespace_id,
                 self.inner.clock().now(),
             )?;
+        if let Some(attributes) = attributes {
+            replacement.action.start_workflow.search_attributes = attributes;
+        }
         let store = self.inner.schedule_store();
         store
             .update(namespace_id, &schedule_id, &token, |entry| {

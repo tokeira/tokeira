@@ -158,6 +158,7 @@ pub(crate) enum SuccessorCause {
 /// Prepared reads and decisions; boxing keeps payload metadata out of every lane future's stack.
 #[derive(Clone, Debug)]
 pub(crate) enum SuccessorPlan {
+    RefusedContinueAsNew(crate::ContinueAsNewSearchAttributeError),
     ContinueAsNew {
         links: Vec<Link>,
     },
@@ -181,12 +182,40 @@ pub(crate) fn build_successor_start(
     successor_now: OffsetDateTime,
 ) -> Result<Option<StartRequest>> {
     let state = &transition.next_state;
-    if transition.history_events.iter().any(|e| {
-        matches!(
-            e.kind,
-            HistoryEventKind::WorkflowExecutionContinuedAsNew { .. }
-        )
-    }) {
+    if let Some((workflow_type, task_queue)) =
+        transition
+            .history_events
+            .iter()
+            .find_map(|e| match &e.kind {
+                HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                    workflow_type,
+                    task_queue,
+                    ..
+                } => Some((workflow_type, task_queue)),
+                _ => None,
+            })
+    {
+        // The event is still tentative. Its inherited defaults and the
+        // buffered-event check came from the same lane attempt. Rejecting
+        // here discards the entire transition before either run is written
+        // (service/history/api/command_attr_validator.go:402-421,451-453 @ v1.32.0).
+        if let Some(SuccessorPlan::RefusedContinueAsNew(error)) = plan {
+            let message = match error {
+                crate::ContinueAsNewSearchAttributeError::Mapping(message) => message.clone(),
+                crate::ContinueAsNewSearchAttributeError::Validation(message) => format!(
+                    "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {message}. \
+                     WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
+                    workflow_type.0, task_queue.0
+                ),
+            };
+            return Err(
+                crate::KernelRejected(tokeira_kernel::Reject::InvalidCommandAttributes {
+                    cause: tokeira_kernel::WorkflowTaskFailedCause::BadSearchAttributes,
+                    message: Some(message),
+                })
+                .into(),
+            );
+        }
         let Some(SuccessorPlan::ContinueAsNew { links }) = plan else {
             return Err(anyhow!(
                 "continue-as-new close is missing its matching runtime plan"
@@ -285,7 +314,7 @@ pub(crate) fn build_successor_start(
             };
             build_cron_successor_start(state, schedule, started, id, *timing, failure, last_result)
         }
-        SuccessorPlan::ContinueAsNew { .. } => {
+        SuccessorPlan::ContinueAsNew { .. } | SuccessorPlan::RefusedContinueAsNew(_) => {
             return Err(anyhow!(
                 "successor close has a mismatched continue-as-new plan"
             ));

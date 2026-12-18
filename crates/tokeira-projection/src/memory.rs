@@ -65,6 +65,20 @@ struct VisibilityState {
 }
 
 impl InMemoryVisibilityStore {
+    // Images can precede the first registration. Reserve the same private
+    // identity for both paths under the registry lock. Only registration
+    // makes a name visible to queries (common/persistence/visibility/store/sql/visibility_store.go:895-903 @ v1.32.0).
+    fn attribute_id(&self, inner: &mut VisibilityState, key: &(NamespaceId, String)) -> AttrId {
+        *inner.attr_ids.entry(key.clone()).or_insert_with(|| {
+            if key.1 == NAMESPACE_DIVISION {
+                self.division_attr_id(key.0)
+            } else {
+                inner.next_attr_id += 1;
+                AttrId(inner.next_attr_id)
+            }
+        })
+    }
+
     pub(crate) fn index_text(text: &str) -> Vec<String> {
         text_search_tokens(text)
     }
@@ -421,18 +435,7 @@ impl VisibilityStore for InMemoryVisibilityStore {
         if let Some(existing) = inner.registry.get(&key) {
             return Ok(existing.attr_id);
         }
-        let attr_id = if let Some(&id) = inner.attr_ids.get(&key) {
-            id
-        } else {
-            let id = if key.1 == NAMESPACE_DIVISION {
-                self.division_attr_id(namespace_id)
-            } else {
-                inner.next_attr_id += 1;
-                AttrId(inner.next_attr_id)
-            };
-            inner.attr_ids.insert(key.clone(), id);
-            id
-        };
+        let attr_id = self.attribute_id(&mut inner, &key);
         inner
             .registry
             .insert(key, AttrDescriptor { attr_id, attr_type });
@@ -468,10 +471,10 @@ impl VisibilityStore for InMemoryVisibilityStore {
         name: &str,
         value_type: SearchAttrType,
     ) -> Result<Option<AttrDescriptor>> {
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
         let key = (namespace_id, name.to_owned());
-        Ok(inner.attr_ids.get(&key).map(|&attr_id| AttrDescriptor {
-            attr_id,
+        Ok(Some(AttrDescriptor {
+            attr_id: self.attribute_id(&mut inner, &key),
             attr_type: inner
                 .registry
                 .get(&key)

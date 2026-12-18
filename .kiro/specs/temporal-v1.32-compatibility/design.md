@@ -312,13 +312,44 @@ using the current definition. For example, a schedule action, a standalone
 activity or a stored workflow can supply `"nightly report"` as a Keyword.
 With `Report` registered as Text, the index contains the token `nightly` and
 List returns the whole string as Text. Both stores use the same conversion.
-A value that cannot decode as the registered type fails the write
-(`common/persistence/visibility/store/sql/visibility_store.go:787-804`,
-`common/searchattribute/encode.go:55-100` and
-`common/searchattribute/sadefs/encode_value.go:40-69,110-130 @ v1.32.0`).
+A run's status and close time advance even if one attribute cannot be
+indexed. If `Score` changes from Double to Int, a stored 3.0 becomes Int 3.
+A stored 3.5 disappears from the index and List. History and run state keep
+the original values.
 
-If a definition is absent when an image arrives, its value can be stored under
-its own type without making the name queryable. List joins the current image
+**Decisions for typed visibility images.** Temporal decodes the original JSON
+as an int64 (`common/searchattribute/sadefs/encode_value.go:59-60,110-119
+@ v1.32.0`). Tokeira stores the decoded number, so JSON `3` and `3.0` have
+the same Double representation. At projection only, both qualify as Int if
+the number is integral and in the range from −2⁶³ inclusive to 2⁶³ exclusive.
+Admission checks the original JSON and refuses `3.0` for Int.
+
+Temporal returns a decode error before filtering nils
+(`common/searchattribute/encode.go:91-100` and
+`common/persistence/visibility/store/sql/visibility_store.go:800-826 @ v1.32.0`).
+Each Tokeira transition supplies the complete typed image. Retrying an
+incompatible value on every write would keep a closed run visible as open.
+Both stores warn and omit only that value from List and the index. If the
+run closes with `Score` equal to 3.5 under an Int definition, restoring the
+Double definition cannot bring the value back into that closed row. There
+is no later transition to publish it. Registry and storage errors still
+fail the write.
+
+**Empty keyword lists.** An exact `[]` clears a workflow key. The edge
+checks the original bytes before decoding, so `[[]]` and `[ ]` each supply
+a present empty KeywordList (`common/payload/payload.go:15-17,66-81,90-110`
+and `common/searchattribute/sadefs/encode_value.go:65-66,110-129 @ v1.32.0`).
+The SQL store removes nil values and re-encodes registered lists on read
+(`common/persistence/visibility/store/sql/visibility_store.go:800-827,895-924`
+and `common/persistence/sql/sqlplugin/postgresql/visibility.go:192-206 @ v1.32.0`).
+Both stores return `Tags = []` in List for `Tags = [[]]`. DSQL keeps a cell
+with no keyword so `Tags IS NOT NULL` matches and `Tags = ''` does not.
+
+If a definition is absent when an image arrives, the stored variant supplies
+the type even before first registration, just as payload metadata can supply
+a missing type (`common/searchattribute/encode.go:66-97` and
+`common/searchattribute/sadefs/encode_value.go:45-50 @ v1.32.0`). The name
+stays private until registered. List joins the current image
 to the active definition by namespace, attribute ID and type in one snapshot.
 Presence, comparison and aggregation use that same type. Restoring a matching
 definition exposes retained cells. Registering `Report` as Text after removing
@@ -341,6 +372,50 @@ An undefined name such as `Paid` produces `INVALID_ARGUMENT` with
 `invalid query: invalid search attribute: Paid`
 (`common/persistence/visibility/store/query/resolve.go:51-84` and
 `common/persistence/visibility/store/query/errors.go:18-35 @ v1.32.0`).
+
+#### Search attribute admission
+
+A worker sending `"many"` for an Int called `Score` fails its workflow task.
+An upsert returns `INVALID_ARGUMENT` with
+`BadSearchAttributes: invalid value for search attribute Score of type Int: many`.
+The edge keeps the original map through namespace resolution. Mapping includes
+nil-valued keys and precedes validation. The validator checks the key count,
+reserved names and values before payload sizes
+(`common/searchattribute/mapper.go:186-215`,
+`common/namespace/namespace.go:365-370`,
+`common/searchattribute/validator.go:79-170,237-255 @ v1.32.0`).
+
+| Request | Validation and outcome |
+| --- | --- |
+| Upsert | Use the run's namespace. A nil value clears its key. |
+| Start child | Resolve the child namespace. Include workflow ID, type and namespace on a value error. |
+| Continue as new | Check remaining buffered events first. Include the effective workflow type and task queue on a value error. |
+| Create a schedule | Check interval durations and compile the spec first. Validate the start action, ending with its search attributes. Then convert the schedule's own attributes and initial patch. |
+| Update a schedule | Validate the start action, including its search attributes, before checking interval durations and compiling the spec. Then check payload size and memo. |
+| Start standalone activity | Validate the original payload before the size checks. Refuse the request without starting an activity. |
+
+Mapping failures use the namespace error directly. The command handler adds
+context to validation errors and the workflow task failure supplies the RPC
+message (`service/history/api/command_attr_validator.go:350-367,402-453,483-531`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1078,1156-1200,1320-1359,1555-1570,1614-1620`
+and `service/history/api/respondworkflowtaskcompleted/api.go:486-512,776-780 @ v1.32.0`).
+Schedule and activity requests return the first validation error without
+storing the action. For example, with cron string `bogus` and an invalid
+action attribute, create reports `Invalid schedule spec: CronString does not have 5-7 fields`
+and update reports the attribute error
+(`service/frontend/workflow_handler.go:3649-3669,3851-3871,3929-3978,4643-4696,6924-6943`,
+`service/worker/scheduler/calendar.go:273-295`,
+`chasm/lib/workflow/validator.go:141-146` and
+`chasm/lib/activity/validator.go:297-319 @ v1.32.0`).
+
+A deferred continue-as-new refusal travels with the runtime's successor plan.
+The lane applies the original close up to the failing check. A buffered signal
+produces `UnhandledCommand` and the retry sees the mapping error. An earlier
+timer cancellation can consume the last buffered event. Pending updates alone
+do not block the close (`service/history/api/respondworkflowtaskcompleted/api.go:374-382`
+and `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:934-944,1047-1060 @ v1.32.0`).
+The tentative close supplies inherited names. The runtime discards the
+transition before either run commits and follows normal task failure handling.
 
 ## Data Models
 
@@ -648,6 +723,15 @@ its retained cell. Registering the same name as Text SHALL hide the Keyword
 cell and the next visibility write SHALL expose the string as Text.
 
 **Validates: Requirements 14.7, 14.9, 14.10, 14.12, 14.13**
+
+### Property 12: Visibility advances across a type change
+
+For any stored whole or fractional Double in the signed 32-bit test range, a close
+after re-registration as Int SHALL publish its status, close time and other
+attributes. List SHALL include the converted value exactly when it is a
+whole number within the signed 64-bit range.
+
+**Validates: Requirements 15.6, 15.7**
 
 ### Cross-spec invariant (owned by each delta spec)
 

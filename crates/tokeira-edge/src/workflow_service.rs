@@ -783,6 +783,21 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         self.complete_workflow_task(req).await
     }
 
+    /// A deferred refusal must reach the lane with the original close.
+    /// Runtimes without that capability cannot safely accept this task.
+    async fn complete_workflow_task_with_validation(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        deployment: tokeira_runtime::CompletionDeployment,
+        successor_error: Option<tokeira_runtime::ContinueAsNewSearchAttributeError>,
+    ) -> Result<WorkflowMutationOutcome> {
+        if successor_error.is_some() {
+            anyhow::bail!("continue-as-new validation unavailable");
+        }
+        self.complete_workflow_task_with_deployment(req, deployment)
+            .await
+    }
+
     /// Check the page against the started task without consuming it. A
     /// runtime without this check must never submit a partial completion.
     async fn reject_paginated_workflow_task(
@@ -2788,7 +2803,7 @@ impl WorkflowService {
     ///
     /// A fault translation found among the checks v1.31.0 makes after the
     /// search attributes is refused here, after them.
-    async fn admit_start_search_attributes(
+    pub(crate) async fn admit_start_search_attributes(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         namespace: &str,
@@ -6504,29 +6519,44 @@ impl WorkflowService {
                 let results = std::mem::take(&mut req.query_results);
                 let sent_attributes = std::mem::take(&mut req.command_search_attributes);
                 let mut req = to_internal::workflow_task_completed_with_token(
-                    req, task_token, &context, self.clock().now(),
-                ).map_err(EdgeError::from)?;
+                    req,
+                    task_token,
+                    &context,
+                    self.clock().now(),
+                )
+                .map_err(EdgeError::from)?;
                 // A missing target needs no early check: its placeholder is
                 // refused only after the lane's version check. A failed
                 // search-attribute registry read would end the call first, so
                 // it must not mask a version refusal
                 // (service/history/api/respondworkflowtaskcompleted/api.go:202-283
                 // and service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
-                let reads_search_attributes = req.commands.iter().enumerate().any(|(index, command)| {
-                    match command.semantic_command() {
-                        WorkflowCommand::UpsertSearchAttributesPatch(_) => true,
-                        // A nil child value drops out of history but its wire
-                        // key still needs a mapping in the target namespace.
-                        WorkflowCommand::StartChildWorkflow { search_attributes, .. } => req.command_sizes
-                            .get(index)
-                            .and_then(|sizes| sizes.search_attributes.as_ref())
-                            .map_or_else(|| !search_attributes.0.is_empty(), |sizes| !sizes.value_sizes.is_empty()),
-                        WorkflowCommand::ContinueAsNew { search_attributes, .. } => !search_attributes.0.is_empty(),
-                        _ => false,
-                    }
-                });
+                let reads_search_attributes = !sent_attributes.is_empty()
+                    || req.commands.iter().enumerate().any(|(index, command)| {
+                        match command.semantic_command() {
+                            WorkflowCommand::UpsertSearchAttributesPatch(_) => true,
+                            // A nil value drops out of history but its wire
+                            // key still needs a mapping in the target namespace.
+                            WorkflowCommand::StartChildWorkflow {
+                                search_attributes, ..
+                            }
+                            | WorkflowCommand::ContinueAsNew {
+                                search_attributes, ..
+                            } => req
+                                .command_sizes
+                                .get(index)
+                                .and_then(|sizes| sizes.search_attributes.as_ref())
+                                .map_or_else(
+                                    || !search_attributes.0.is_empty(),
+                                    |sizes| !sizes.value_sizes.is_empty(),
+                                ),
+                            _ => false,
+                        }
+                    });
                 if reads_search_attributes && !query_only {
-                    self.runtime.preflight_workflow_task_completion(&req, deployment).await
+                    self.runtime
+                        .preflight_workflow_task_completion(&req, deployment)
+                        .await
                         .map_err(|error| completion_error(error, &bytes))?;
                 }
                 // Reuse the admitted source and the exact targets already
@@ -6564,83 +6594,15 @@ impl WorkflowService {
                 }
                 let answer_queries = self.deliver_query_results(&bytes, &results);
 
-                // Search-attribute registration is namespace-scoped edge state,
-                // so validate here and turn only the offending command into a
-                // kernel sentinel. The completion must still enter the
-                // authoritative transition so BAD_SEARCH_ATTRIBUTES is
-                // recorded before returning InvalidArgument
-                // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1179 @ v1.32.0).
-                for command_index in 0..req.commands.len() {
-                    let command = req.commands[command_index].semantic_command_mut();
-                    let successor = matches!(command, WorkflowCommand::ContinueAsNew { .. });
-                    let (namespace_id, namespace, keys) = match command {
-                        WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
-                            // Upserts check the key count before registration
-                            // (common/searchattribute/validator.go:79-96 @ v1.32.0).
-                            let limit = crate::grpc::payload_limits::search_attributes_number_of_keys_limit();
-                            let count = patch.0.len();
-                            if count > limit {
-                                req.commands[command_index] = WorkflowCommand::InvalidSearchAttributes {
-                                    message: format!("number of search attributes {count} exceeds limit {limit}"),
-                                };
-                                break;
-                            }
-                            (namespace_id, namespace.as_str(), patch.0.keys().cloned().collect())
-                        }
-                        WorkflowCommand::StartChildWorkflow {
-                            namespace_id: target, namespace: name, search_attributes, ..
-                        } => {
-                            // Resolve the child's original keys before validation,
-                            // including keys with nil values filtered from history.
-                            // Wire sizes retain those names. Internal callers can
-                            // omit the sizes (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1206
-                            // and service/history/historybuilder/event_factory.go:873 @ v1.32.0).
-                            let keys = match req.command_sizes.get(command_index)
-                                .and_then(|sizes| sizes.search_attributes.as_ref())
-                            {
-                                Some(sizes) => crate::search_attribute_admission::mappable_keys(sizes.value_sizes.keys()),
-                                None => crate::search_attribute_admission::mappable_keys(search_attributes.0.keys()),
-                            };
-                            (*target, name.as_deref().unwrap_or(&namespace), keys)
-                        }
-                        // A successor uses the current namespace even when its
-                        // start is delayed by a backoff (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1051-1075 @ v1.32.0).
-                        WorkflowCommand::ContinueAsNew { search_attributes, .. } => (
-                            namespace_id, namespace.as_str(),
-                            crate::search_attribute_admission::mappable_keys(search_attributes.0.keys()),
-                        ),
-                        _ => continue,
-                    };
-                    let sent = sent_attributes.get(&command_index);
-                    if keys.is_empty() && sent.is_none() {
-                        continue;
-                    }
-                    let lookup = if keys.is_empty() {
-                        tokeira_projection::SearchAttributeLookup::Registered(Vec::new())
-                    } else {
-                        self.visibility.search_attribute_types(namespace_id, &keys)
-                            .await.map_err(EdgeError::from)?
-                    };
-                    if let tokeira_projection::SearchAttributeLookup::Unknown(unknown) = lookup {
-                        // This lookup only types a successor. Replacing its close
-                        // command here would bypass the buffered-event check
-                        // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1060 @ v1.32.0).
-                        if successor {
-                            continue;
-                        }
-                        req.commands[command_index] =
-                            tokeira_kernel::WorkflowCommand::InvalidSearchAttributes {
-                                message: crate::search_attribute_admission::missing_mapping(
-                                    namespace,
-                                    &unknown,
-                                ),
-                            };
-                        break;
-                    }
-                    if let Some(sent) = sent {
-                        crate::search_attribute_admission::apply_command_types(command, sent, &keys, &lookup);
-                    }
-                }
+                let successor_error = crate::search_attribute_admission::admit_commands(
+                    self.visibility.as_ref(),
+                    namespace_id,
+                    &namespace,
+                    &mut req.commands,
+                    &req.command_sizes,
+                    &sent_attributes,
+                )
+                .await?;
                 drop(sent_attributes);
 
                 // Hydrate an Acceptance message's command body with the update's
@@ -6734,7 +6696,7 @@ impl WorkflowService {
                 let run_key = req.token.run_key;
                 let outcome = self
                     .runtime
-                    .complete_workflow_task_with_deployment(req, deployment)
+                    .complete_workflow_task_with_validation(req, deployment, successor_error)
                     .await;
                 // A persisted task failure still carries query answers. A
                 // version refusal, a refused command target or a dropped
@@ -6743,8 +6705,12 @@ impl WorkflowService {
                 // (service/history/api/respondworkflowtaskcompleted/api.go:221-272,442-451,510-513,768-780 @ v1.32.0).
                 if outcome.as_ref().err().is_none_or(|error| {
                     error.is::<tokeira_runtime::WorkflowTaskHeartbeatTimedOut>()
-                        || error.downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>().is_some_and(|e| e.task_failed)
-                        || error.downcast_ref::<tokeira_runtime::UpdateMessageNotFound>().is_some_and(|e| e.task_failed)
+                        || error
+                            .downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>()
+                            .is_some_and(|e| e.task_failed)
+                        || error
+                            .downcast_ref::<tokeira_runtime::UpdateMessageNotFound>()
+                            .is_some_and(|e| e.task_failed)
                 }) {
                     answer_queries.await;
                 }

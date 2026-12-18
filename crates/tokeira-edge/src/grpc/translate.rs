@@ -7348,12 +7348,19 @@ fn invalid_command_attributes(
         }
         _ => None,
     };
-    // Unaliasing precedes command validation. Decoded values, in contrast,
-    // follow the key count in the kernel (service/history/api/respondworkflowtaskcompleted/
-    // workflow_task_completed_handler.go:1053-1076,1172-1195,1328-1347 @ v1.32.0).
+    // Unaliasing precedes command validation. A continue-as-new must
+    // still reach the buffered-event check before even an unmappable NUL
+    // alias can fail it. Leave its map for admit_commands to defer
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1076,1172-1195,1328-1347 @ v1.32.0).
     if let Some(name) =
         search_attributes.and_then(crate::search_attribute_admission::unmappable_name)
     {
+        if matches!(
+            attributes,
+            Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(_)
+        ) {
+            return None;
+        }
         return Some(WorkflowCommand::InvalidSearchAttributes {
             message: crate::search_attribute_admission::missing_mapping(namespace, name),
         });
@@ -7701,12 +7708,41 @@ pub fn proto_command_to_workflow_command(
     cmd: command::Command,
     default_namespace: &str,
 ) -> Result<WorkflowCommand, ProtoConversionError> {
-    proto_command_to_workflow_command_with_identities(
+    // Standalone translation has no namespace lookup. The completion
+    // path keeps the original payloads until it knows the registered types
+    // (common/searchattribute/sadefs/encode_value.go:40-60 @ v1.32.0).
+    let mut original = None;
+    let mut command = proto_command_to_workflow_command_with_identities(
         cmd,
         default_namespace,
         &tokeira_types::RandomIdentities,
-        &mut None,
-    )
+        &mut original,
+    )?;
+    if let Some(attributes) = original {
+        if let Some(name) = crate::search_attribute_admission::unmappable_name(&attributes) {
+            return Ok(WorkflowCommand::InvalidSearchAttributes {
+                message: crate::search_attribute_admission::missing_mapping(
+                    default_namespace,
+                    name,
+                ),
+            });
+        }
+        match command.semantic_command_mut() {
+            WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
+                *patch = search_attributes_patch_to_domain(&attributes)?;
+            }
+            WorkflowCommand::StartChildWorkflow {
+                search_attributes, ..
+            }
+            | WorkflowCommand::ContinueAsNew {
+                search_attributes, ..
+            } => {
+                *search_attributes = search_attributes_to_domain(&attributes)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(command)
 }
 
 /// Allocate command-owned successors and Nexus IDs outside the deterministic kernel.
@@ -7788,11 +7824,7 @@ fn proto_command_to_workflow_command_with_identities(
         Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(attrs)) => {
             *original_attributes = attrs.search_attributes;
             Ok(WorkflowCommand::UpsertSearchAttributesPatch(
-                original_attributes
-                    .as_ref()
-                    .map(search_attributes_patch_to_domain)
-                    .transpose()?
-                    .unwrap_or_default(),
+                SearchAttributesPatch::default(),
             ))
         }
         Some(Attributes::ModifyWorkflowPropertiesCommandAttributes(attrs)) => {
@@ -7896,11 +7928,7 @@ fn proto_command_to_workflow_command_with_identities(
                     .map(payloads_to_domain)
                     .unwrap_or_default(),
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-                search_attributes: original_attributes
-                    .as_ref()
-                    .map(search_attributes_to_domain)
-                    .transpose()?
-                    .unwrap_or_default(),
+                search_attributes: Default::default(),
                 workflow_execution_timeout: None,
                 workflow_run_timeout: workflow_timeout_to_time(attrs.workflow_run_timeout.as_ref()),
                 // Zero asks for the current run's default. Substituting 10s here
@@ -7975,11 +8003,7 @@ fn proto_command_to_workflow_command_with_identities(
                     .unwrap_or_default(),
                 header: attrs.header.as_ref().map(headers_to_domain),
                 memo: attrs.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-                search_attributes: original_attributes
-                    .as_ref()
-                    .map(search_attributes_to_domain)
-                    .transpose()?
-                    .unwrap_or_default(),
+                search_attributes: Default::default(),
                 workflow_execution_timeout: workflow_timeout_to_time(
                     attrs.workflow_execution_timeout.as_ref(),
                 ),
@@ -12967,6 +12991,52 @@ mod tests {
         .expect("respond completed request should convert");
 
         assert!(edge.client_discards_speculative_with_events);
+    }
+
+    #[tokio::test]
+    async fn continue_as_new_defers_a_nul_alias_until_the_close() {
+        let command = command::Command {
+            command_type: enums::CommandType::ContinueAsNewWorkflowExecution as i32,
+            attributes: Some(Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                command::ContinueAsNewWorkflowExecutionCommandAttributes {
+                    search_attributes: Some(proto_common::SearchAttributes {
+                        indexed_fields: [("tag\0".into(), Default::default())].into(),
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let mut req = translate_completion(
+            workflowservice::RespondWorkflowTaskCompletedRequest {
+                namespace: "orders".into(),
+                commands: vec![command],
+                ..Default::default()
+            },
+            &tokeira_types::RandomIdentities,
+            None,
+            None,
+        )
+        .unwrap();
+        let refusal = crate::search_attribute_admission::admit_commands(
+            &crate::EmptyVisibilityApi,
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            &req.namespace,
+            &mut req.commands,
+            &req.command_sizes,
+            &req.command_search_attributes,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            refusal,
+            Some(tokeira_runtime::ContinueAsNewSearchAttributeError::Mapping(message))
+                if message == "Namespace orders has no mapping defined for search attribute tag\0"
+        ));
+        assert!(matches!(
+            req.commands[0],
+            WorkflowCommand::ContinueAsNew { .. }
+        ));
     }
 
     #[test]

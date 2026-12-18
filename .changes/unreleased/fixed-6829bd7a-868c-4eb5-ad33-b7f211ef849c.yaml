@@ -1,0 +1,5 @@
+kind: fixed
+body: In-memory visibility keeps runs up to date when an attribute arrives before its first registration and hides the value until a matching registration exists.
+time: 2026-12-18T16:02:19+00:00
+custom:
+    Slice: 6829bd7a-868c-4eb5-ad33-b7f211ef849c

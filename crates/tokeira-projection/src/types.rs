@@ -79,7 +79,7 @@ impl TryFrom<i16> for SearchAttrType {
 /// Decode the stored JSON shape against the active definition. A producer
 /// without type metadata can only infer Keyword for a string or Int for an
 /// integral number. A later registration can also change which type reads
-/// the same JSON. Incompatible shapes remain projection errors
+/// the same JSON. Callers can isolate incompatible values per attribute
 /// (common/searchattribute/sadefs/encode_value.go:40-69,110-130 @ v1.32.0).
 pub fn normalize_search_attr_value(
     expected: SearchAttrType,
@@ -94,6 +94,16 @@ pub fn normalize_search_attr_value(
         }
         (SearchAttrType::Double, SearchAttrValue::Int(number)) => {
             Ok(SearchAttrValue::Double(*number as f64))
+        }
+        // A JSON integer such as 3 can survive a Double registration only
+        // as 3.0. The upper bound is exclusive because i64::MAX rounds up
+        // to 2^63 as f64 and Rust would saturate the cast at that boundary.
+        (SearchAttrType::Int, SearchAttrValue::Double(number))
+            if number.fract() == 0.0
+                && *number >= i64::MIN as f64
+                && *number < -(i64::MIN as f64) =>
+        {
+            Ok(SearchAttrValue::Int(*number as i64))
         }
         (SearchAttrType::Keyword, SearchAttrValue::Datetime(time)) => Ok(SearchAttrValue::Keyword(
             tokeira_types::datetime_rfc3339(time),
@@ -120,6 +130,23 @@ pub fn normalize_search_attr_value(
             search_attr_type_of(value)
         )),
     }
+}
+
+/// A type change can leave a run with an incompatible value on every
+/// later transition. Temporal SQL returns a
+/// decode error before filtering nils (common/searchattribute/encode.go:91-100
+/// and common/persistence/visibility/store/sql/visibility_store.go:800-826
+/// @ v1.32.0). Omit just that field here so the close can still be published.
+pub(crate) fn projected_value(
+    name: &str,
+    expected: SearchAttrType,
+    value: &SearchAttrValue,
+) -> Option<SearchAttrValue> {
+    normalize_search_attr_value(expected, value)
+        .inspect_err(|error| {
+            tracing::warn!(attribute = name, %error, "Omitting incompatible visibility value");
+        })
+        .ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

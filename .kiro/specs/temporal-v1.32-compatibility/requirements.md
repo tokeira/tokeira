@@ -646,6 +646,42 @@ its visibility is written again.
     custom attributes with their current type metadata and omit unmapped names,
     independently of when visibility was written.
 
+### Requirement 15: Search attribute values at admission and visibility
+
+**User Story** As a workflow operator, I want invalid values refused when
+submitted and a run's status to stay visible when I change a definition.
+For example, if I register a Double called `Score` again as Int, a run with
+`Score` equal to 3.5 still appears as closed when it finishes.
+
+1. WHEN a worker upserts search attributes, starts a child or continues as new,
+   THE WorkflowService SHALL resolve every supplied name in the destination
+   namespace, including names whose values are nil.
+2. IF a name has no mapping, THEN THE WorkflowService SHALL fail the workflow
+   task with `BAD_SEARCH_ATTRIBUTES` and return `INVALID_ARGUMENT` naming
+   the namespace and the attribute.
+3. WHEN buffered events remain at continue-as-new, THE WorkflowService SHALL
+   fail the task with `UNHANDLED_COMMAND` ahead of any search attribute error.
+4. IF a value fails to decode as the registered type after name, key count and
+   reserved-name checks, THEN THE WorkflowService SHALL fail the workflow task
+   with `BAD_SEARCH_ATTRIBUTES` and return `INVALID_ARGUMENT` with the value,
+   type and command context before applying payload size limits.
+5. WHEN creating or updating a scheduled start or starting a standalone
+   activity, THE WorkflowService SHALL reject an incompatible search attribute
+   with `INVALID_ARGUMENT` before storing the request.
+6. WHEN visibility reads a stored Double as Int, THE visibility store SHALL
+   accept precisely whole numbers in the signed 64-bit range.
+7. IF a stored attribute cannot decode under its current definition, THEN THE
+   visibility store SHALL omit that attribute from List and the index while
+   publishing the execution status, close time and all decodable values.
+8. WHILE an attribute has no definition, THE visibility store SHALL retain
+   its typed value privately, including before the first registration.
+9. WHEN a workflow supplies exactly `[]` for a KeywordList, THE WorkflowService
+   SHALL clear the key so List omits it.
+10. WHEN a KeywordList decodes to an empty list without clearing the key,
+    THE visibility store SHALL return `[]` in List and treat the key as
+    present with no matching elements. For example, `[[]]` matches
+    `Tags IS NOT NULL` and fails `Tags = ''`.
+
 ## Iteration and Feedback Notes
 
 - Decisions taken by the integration seat on 2026-09-14: target the GA tag, not

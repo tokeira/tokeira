@@ -268,6 +268,23 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     and readiness inventory describe the supported calls.
     - _Requirements: 13.1–13.6, 14.1–14.14_
 
+- [x] 9. Search attribute values at admission and visibility
+  - [x] 9.1 Publish decodable values on each visibility write.
+    DONE. Both stores omit incompatible values and retain unmapped values
+    privately. Tests distinguish a cleared key from a present empty list
+    and check DSQL cells and signed bounds. Property 12 checks close visibility.
+    - _Requirements: 15.6–15.10_
+  - [x] 9.2 Check names and values before storing workflow commands.
+    DONE. The edge validates original payloads. The runtime preserves the
+    close check. Service tests cover nil keys, a buffered signal and its
+    retry, command context and the recorded failure.
+    - _Requirements: 15.1–15.4_
+  - [x] 9.3 Check scheduled starts and standalone activities.
+    DONE. Create compiles the spec before checking the action. Update checks
+    the action first. Tests pair an invalid cron string with a bad action value.
+    Standalone activity admission tests cover type and size precedence.
+    - _Requirements: 15.5_
+
 ## Task Dependency Graph
 
 ```json
@@ -283,7 +300,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   "6.1": ["4.6"], "6.2": ["5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7"], "6.3": ["6.1", "6.2"],
   "7.1": ["6.3", "3.6"], "7.2": ["7.1"], "7.3": ["7.1"], "7.4": ["7.1"], "7.5": ["7.1"], "7.6": ["7.1"],
   "7.7": ["7.2", "7.3", "7.4", "7.5", "7.6"],
-  "8.1": ["1.14"], "8.2": ["1.14"], "8.3": ["8.1", "8.2"]
+  "8.1": ["1.14"], "8.2": ["1.14"], "8.3": ["8.1", "8.2"],
+  "9.1": ["8.2"], "9.2": ["8.2"], "9.3": ["9.2"]
 }
 ```
 

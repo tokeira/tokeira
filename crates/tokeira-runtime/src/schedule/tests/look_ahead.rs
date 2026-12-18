@@ -252,7 +252,13 @@ async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
                     store.replace(replacement, false, clock.now()).unwrap();
                 } else {
                     store
-                        .update(namespace, &id, &[], |e| e.state.paused = second == 40)
+                        .pause_and_unpause(
+                            namespace,
+                            &id,
+                            (second == 40).then(|| "pause".into()),
+                            (second == resume).then(|| "resume".into()),
+                            clock.now(),
+                        )
                         .unwrap();
                 }
                 tokio::time::advance(StdDuration::from_millis(500)).await;
@@ -277,6 +283,341 @@ async fn each_jittered_start_fires_once_on_the_first_tick_that_reaches_it() {
         store.background_searches_settled().await;
         shutdown(&mut runtime).await;
     }
+}
+
+fn jittered_entry(start: OffsetDateTime) -> ScheduleEntry {
+    let mut entry = sample_entry("jittered");
+    entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+    entry.info = ScheduleInfo::new(start);
+    entry.spec.intervals[0].interval = Duration::seconds(30);
+    entry.spec.jitter = Some(Duration::seconds(10));
+    entry
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_after_a_skipped_wake_cannot_recover_an_earlier_nominal_time() {
+    for (pause_ms, resume_ms, update_ms) in [
+        (Some(40_500), None, 41_200),
+        (Some(39_500), Some(40_200), 41_200),
+        (None, None, 41_200),
+        (Some(40_200), None, 40_700),
+        (Some(40_100), Some(40_600), 41_200),
+    ] {
+        let clock = TestClock::new();
+        let start = clock.now();
+        let store = ScheduleStore::new();
+        let mut entry = jittered_entry(start);
+        entry.state.limited_actions = pause_ms.is_none();
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        let read = || store.describe(namespace, &id).unwrap();
+        let mut fired = Vec::new();
+        let at = |ms| start + Duration::milliseconds(ms);
+        for second in 0..73 {
+            let last = clock.now();
+            if let Some(ms) = pause_ms.filter(|ms| ms / 1000 == second) {
+                tokio::time::advance((at(ms) - last).unsigned_abs()).await;
+                store
+                    .pause_and_unpause(namespace, &id, Some("pause".into()), None, clock.now())
+                    .unwrap();
+            }
+            if let Some(ms) = resume_ms.filter(|ms| ms / 1000 == second) {
+                tokio::time::advance((at(ms) - clock.now()).unsigned_abs()).await;
+                store
+                    .pause_and_unpause(namespace, &id, None, Some("resume".into()), clock.now())
+                    .unwrap();
+                assert_eq!(read().info.last_processed, at(ms));
+            }
+            if update_ms / 1000 == second {
+                tokio::time::advance((at(update_ms) - clock.now()).unsigned_abs()).await;
+                let mut replacement = read();
+                replacement.state = ScheduleState::default();
+                store.replace(replacement, false, clock.now()).unwrap();
+                assert_eq!(
+                    read().info.last_processed,
+                    at(resume_ms.unwrap_or(update_ms))
+                );
+            }
+            tokio::time::advance((last + Duration::SECOND - clock.now()).unsigned_abs()).await;
+            for due in store.due_times(&read(), last, clock.now()) {
+                fired.push((second + 1, (due - start).whole_milliseconds()));
+            }
+        }
+        let mut expected = vec![(72, 71_546)];
+        if pause_ms.is_some() {
+            expected.insert(0, (20, 19_389));
+        }
+        assert_eq!(
+            fired, expected,
+            "pause={pause_ms:?}, resume={resume_ms:?}, update={update_ms}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn separate_pause_and_unpause_patches_preserve_a_start_due_before_both() {
+    for (jitter, due_ms, pause_ms, resume_ms) in [
+        (true, 19_389, 19_500, 19_800),
+        (false, 10_000, 10_100, 10_300),
+    ] {
+        let clock = TestClock::new();
+        let start = clock.now();
+        let at = |ms| start + Duration::milliseconds(ms);
+        let store = ScheduleStore::new();
+        let mut entry = jittered_entry(start);
+        if !jitter {
+            entry.spec.jitter = None;
+            tokio::time::advance(StdDuration::from_millis(500)).await;
+        }
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        let read = || store.describe(namespace, &id).unwrap();
+        while clock.now() + Duration::SECOND < at(due_ms) {
+            let last = clock.now();
+            tokio::time::advance(StdDuration::from_secs(1)).await;
+            assert!(store.due_times(&read(), last, clock.now()).is_empty());
+        }
+        let last = clock.now();
+        tokio::time::advance((at(pause_ms) - last).unsigned_abs()).await;
+        store
+            .pause_and_unpause(namespace, &id, Some("pause".into()), None, clock.now())
+            .unwrap();
+        tokio::time::advance((at(resume_ms) - clock.now()).unsigned_abs()).await;
+        store
+            .pause_and_unpause(namespace, &id, None, Some("resume".into()), clock.now())
+            .unwrap();
+        tokio::time::advance((last + Duration::SECOND - clock.now()).unsigned_abs()).await;
+        let tick = clock.now();
+        assert_eq!(store.due_times(&read(), last, tick), [at(due_ms)]);
+        tokio::time::advance(StdDuration::from_secs(1)).await;
+        assert!(store.due_times(&read(), tick, clock.now()).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_tick_cannot_count_exclusions_already_seen_by_a_patch_twice() {
+    let clock = TestClock::new();
+    let start = clock.now();
+    let store = ScheduleStore::with_search_gate_and_bound(Arc::default(), 1);
+    let _held = store.search_permit().await;
+    let mut entry = sample_entry("delayed");
+    entry.info = ScheduleInfo::new(start);
+    entry.spec.intervals[0].interval = Duration::SECOND;
+    entry.spec.exclude_calendars = vec![calendar(every(1, 31), every(1, 12))];
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    tokio::time::advance(StdDuration::from_secs(1)).await;
+    let tick = clock.now();
+    let snapshot = read();
+    tokio::time::advance(StdDuration::from_millis(1100)).await;
+    store
+        .pause_and_unpause(namespace, &id, None, None, clock.now())
+        .unwrap();
+    assert!(store.due_times(&snapshot, start, tick).is_empty());
+    assert!(
+        matches!(read().info.search.wakeup, Wakeup::Ahead { through, excluded: 2, .. } if through == clock.now())
+    );
+    assert!(
+        store
+            .due_times(&read(), tick, tick + Duration::SECOND)
+            .is_empty()
+    );
+    tokio::time::advance(StdDuration::from_millis(900)).await;
+    assert!(
+        store
+            .due_times(&read(), tick + Duration::SECOND, clock.now())
+            .is_empty()
+    );
+    assert!(matches!(
+        read().info.search.wakeup,
+        Wakeup::Ahead { excluded: 3, .. }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_due_start_uses_the_action_and_limits_in_force_on_its_tick() {
+    for paused in [true, false] {
+        let clock = Arc::new(TestClock::new());
+        let start = clock.now();
+        let mut runtime =
+            make_runtime(Arc::new(InMemoryStore::default().with_clock(clock.clone())));
+        let store = ScheduleStore::new();
+        let entry = jittered_entry(start);
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        let read = || store.describe(namespace, &id).unwrap();
+        for second in 0..44 {
+            let last = clock.now();
+            if second == 19 || second == 20 {
+                tokio::time::advance(StdDuration::from_millis(600)).await;
+                let mut replacement = read();
+                replacement.state.paused = second == 19 && paused;
+                replacement.state.limited_actions = second == 19 && !paused;
+                store.replace(replacement, false, clock.now()).unwrap();
+            }
+            if second == 42 {
+                tokio::time::advance(StdDuration::from_millis(600)).await;
+                store
+                    .pause_and_unpause(namespace, &id, Some("pause".into()), None, clock.now())
+                    .unwrap();
+                tokio::time::advance(StdDuration::from_millis(200)).await;
+                store
+                    .pause_and_unpause(namespace, &id, None, Some("resume".into()), clock.now())
+                    .unwrap();
+                tokio::time::advance(StdDuration::from_millis(100)).await;
+                let mut replacement = read();
+                replacement.action.start_workflow.workflow_id = WorkflowId("replacement".into());
+                replacement.state.limited_actions = true;
+                replacement.state.remaining_actions = 1;
+                store.replace(replacement, false, clock.now()).unwrap();
+            }
+            tokio::time::advance((last + Duration::SECOND - clock.now()).unsigned_abs()).await;
+            evaluate_all_schedules(&store, &runtime, last, clock.now()).await;
+            assert_eq!(read().info.action_count, i64::from(second >= 42));
+        }
+        let mut current = read();
+        assert_eq!(current.state.remaining_actions, 0);
+        let action = current.info.recent_actions.pop().unwrap();
+        assert_eq!(action.schedule_time, start + Duration::milliseconds(42_530));
+        assert_eq!(action.actual_time, start + Duration::seconds(43));
+        assert!(
+            action
+                .start_workflow_result
+                .unwrap()
+                .workflow_id
+                .0
+                .starts_with("replacement-")
+        );
+        shutdown(&mut runtime).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_after_a_due_start_keeps_it_for_the_next_tick_once() {
+    for jitter in [true, false] {
+        let clock = TestClock::new();
+        let start = clock.now();
+        let store = ScheduleStore::new();
+        let mut entry = jittered_entry(start);
+        if !jitter {
+            entry.spec.jitter = None;
+            tokio::time::advance(StdDuration::from_millis(500)).await;
+        }
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        let read = || store.describe(namespace, &id).unwrap();
+        for _ in 0..if jitter { 19 } else { 9 } {
+            let last = clock.now();
+            tokio::time::advance(StdDuration::from_secs(1)).await;
+            assert!(store.due_times(&read(), last, clock.now()).is_empty());
+        }
+        let last = clock.now();
+        tokio::time::advance(StdDuration::from_millis(600)).await;
+        let mut replacement = read();
+        replacement.state.notes = "new notes".into();
+        store.replace(replacement, false, clock.now()).unwrap();
+        tokio::time::advance(StdDuration::from_millis(400)).await;
+        let tick = clock.now();
+        let due = start + Duration::milliseconds(if jitter { 19_389 } else { 10_000 });
+        assert_eq!(store.due_times(&read(), last, tick), [due]);
+        tokio::time::advance(StdDuration::from_secs(1)).await;
+        assert!(store.due_times(&read(), tick, clock.now()).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_at_a_due_second_cannot_jitter_that_start_into_the_next_tick() {
+    let clock = TestClock::new();
+    let start = clock.now();
+    let store = ScheduleStore::new();
+    let mut entry = jittered_entry(start);
+    entry.spec.jitter = None;
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let mut fired = Vec::new();
+    for second in 1..=20 {
+        let last = clock.now();
+        tokio::time::advance(StdDuration::from_secs(1)).await;
+        if second == 10 {
+            let mut replacement = read();
+            replacement.spec.jitter = Some(Duration::seconds(10));
+            store.replace(replacement, false, clock.now()).unwrap();
+        }
+        fired.extend(store.due_times(&read(), last, clock.now()));
+    }
+    assert_eq!(fired, [start + Duration::seconds(10)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_between_snapshot_and_publish_delivers_the_due_start_once() {
+    for replace in [false, true] {
+        let clock = TestClock::new();
+        let start = clock.now();
+        let store = ScheduleStore::new();
+        let entry = jittered_entry(start);
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        let read = || store.describe(namespace, &id).unwrap();
+        for _ in 0..19 {
+            let last = clock.now();
+            tokio::time::advance(StdDuration::from_secs(1)).await;
+            assert!(store.due_times(&read(), last, clock.now()).is_empty());
+        }
+        let last = clock.now();
+        tokio::time::advance(StdDuration::from_secs(1)).await;
+        let tick = clock.now();
+        let snapshot = read();
+        if replace {
+            let mut replacement = read();
+            replacement.spec.intervals.clear();
+            store.replace(replacement, false, tick).unwrap();
+        } else {
+            store
+                .pause_and_unpause(
+                    namespace,
+                    &id,
+                    Some("pause".into()),
+                    Some("resume".into()),
+                    tick,
+                )
+                .unwrap();
+        }
+        let due = start + Duration::milliseconds(19_389);
+        assert_eq!(store.due_times(&snapshot, last, tick), [due]);
+        assert!(store.due_times(&snapshot, last, tick).is_empty());
+        tokio::time::advance(StdDuration::from_secs(1)).await;
+        assert!(store.due_times(&read(), tick, clock.now()).is_empty());
+    }
+}
+
+#[test]
+fn a_delayed_tick_takes_only_its_own_starts_across_two_updates() {
+    let store = ScheduleStore::new();
+    let mut entry = sample_entry("delayed");
+    entry.spec.intervals[0].interval = Duration::SECOND;
+    let (namespace, id) = keys(&entry);
+    store.create(entry).unwrap();
+    let read = || store.describe(namespace, &id).unwrap();
+    let snapshot = read();
+    let first = START + Duration::SECOND;
+    let second = first + Duration::SECOND;
+    store
+        .replace(read(), false, first + Duration::milliseconds(500))
+        .unwrap();
+    let mut replacement = read();
+    replacement.spec.intervals.clear();
+    store
+        .replace(replacement, false, second + Duration::milliseconds(500))
+        .unwrap();
+    assert_eq!(store.due_times(&snapshot, START, first), [first]);
+    assert_eq!(store.due_times(&read(), first, second), [second]);
+    assert!(
+        store
+            .due_times(&read(), second, second + Duration::SECOND)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -458,7 +799,8 @@ async fn a_due_time_fires_on_its_tick_before_the_look_ahead_answers() {
 // fires it, once.
 #[tokio::test]
 async fn a_tick_fires_the_time_a_look_ahead_answered_meanwhile() {
-    let store = ScheduleStore::new();
+    let gate = Arc::new(SearchGate::closed());
+    let store = ScheduleStore::with_search_gate(Arc::clone(&gate));
     let entry = excluding("raced", 60, (2, 2));
     let (namespace_id, id) = keys(&entry);
     store.create(entry).expect("create");
@@ -468,14 +810,13 @@ async fn a_tick_fires_the_time_a_look_ahead_answered_meanwhile() {
     assert!(store.due_times(&read(), START, at(1)).is_empty());
     let before = read();
     assert!(matches!(before.info.search.wakeup, Wakeup::Ahead { .. }));
+    gate.open();
     store.background_searches_settled().await;
     assert_eq!(read().info.search.wakeup, Wakeup::At(at(60)));
 
     assert_eq!(store.due_times(&before, at(1), at(60)), [at(60)]);
-    assert!(matches!(
-        read().info.search.wakeup,
-        Wakeup::Ahead { from, .. } if from == at(60)
-    ));
+    store.background_searches_settled().await;
+    assert_eq!(read().info.search.wakeup, Wakeup::At(at(120)));
     assert!(store.due_times(&read(), at(60), at(61)).is_empty());
     store.background_searches_settled().await;
     assert_eq!(read().info.search.wakeup, Wakeup::At(at(120)));

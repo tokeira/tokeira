@@ -899,8 +899,14 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 27.7, 27.8_
   - [x] 16.4 Bound the seconds walk and deliver a child without a next cron time
     - DONE. Lord Howe distinguishes catch-up from a fresh search at close.
-      The child test polls the first task without waiting for a cron match.
+      The delivery test waits for the child start event before polling its first task.
     - _Requirements: 27.10, 27.11_
+  - [x] 16.5 Process elapsed starts once across patches and updates
+    - DONE. One-second ticks cover separate patches between ticks, skipped
+      wakes, the action and limits at dispatch, and changes during tick
+      evaluation. Only replacements with positive jitter wait for a search
+      permit. A delayed tick preserves the exclusions a patch counted.
+    - _Requirements: 27.7, 27.8_
 
 ## Task Dependency Graph
 
@@ -938,7 +944,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "14.8": ["14.4"], "14.9": ["14.1", "14.4", "14.6"],
   "15.1": ["14.8", "14.9"], "15.2": [], "15.3": ["15.2"],
   "15.4": ["15.3"], "15.5": ["15.1"],
-  "16.1": ["14.7"], "16.2": ["16.1"], "16.3": ["15.5"], "16.4": ["15.4"]
+  "16.1": ["14.7"], "16.2": ["16.1"], "16.3": ["15.5"], "16.4": ["15.4"],
+  "16.5": ["16.3"]
 }
 ```
 

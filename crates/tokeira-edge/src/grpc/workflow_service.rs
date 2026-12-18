@@ -2983,6 +2983,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         )?;
         let store = self.inner.schedule_store();
         let clock = Arc::clone(self.inner.clock());
+        // The old spec walks only the elapsed tick window, at most one
+        // candidate per second. Only positive replacement jitter needs
+        // the bisection over the jitter span. Keep other updates inline
+        // so they never queue behind calendar searches through 2100.
         let jitter = replacement
             .spec
             .jitter

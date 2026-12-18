@@ -1614,15 +1614,32 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    exactly once, even if a previous tick passed its nominal time, with or
    without exclusions. For example, a start at second 10 with 9.389 seconds
    of jitter falls due on the tick at second 20, even after a notes update
-   at second 15.5. WHEN an update replaces the spec, THE scheduler SHALL
-   reconsider starts after the last processed time under that spec, dropping
-   only those whose jittered time is strictly before the update
-   (`service/worker/scheduler/workflow.go:305-335,578-591,629-635,708-719,995-1028 @ v1.32.0`).
-   WHEN a pause or exhausted action count skips a range, THE scheduler SHALL
-   keep a pending time whose jitter places it after the range even if an earlier
-   time passed in the same tick. For example, unpausing at second 60 lets a
-   start due at second 60.084 fire (`service/worker/scheduler/workflow.go:325-334,
-   578-591, 698-711 @ v1.32.0`).
+   at second 15.5.
+   WHEN a patch or update arrives, THE scheduler SHALL resolve the elapsed
+   range under the previous spec before applying the change. The first tick
+   that covers a due start SHALL consider it once, even if the schedule
+   changes while the tick is evaluating it. For example, a pause at 19.5
+   and an unpause at 19.8 leave the start due at 19.389 for the tick at 20
+   (`service/worker/scheduler/workflow.go:305-335,708-740,1088-1099 @ v1.32.0`).
+   WHEN the tick dispatches a start, THE scheduler SHALL use the current
+   action, policies and state. IF the schedule is paused or has no actions
+   left, THEN the scheduler SHALL discard the start. For example, a pausing
+   update at 19.6 that still applies at 20 prevents the start at 19.389.
+   Tokeira treats changes before dispatch like signals on the same wake in
+   v1.32.0. A separate timer wake in v1.32.0 can start the workflow first
+   (`service/worker/scheduler/workflow.go:305-335,364-368,751-773,811-841,1389-1419 @ v1.32.0`).
+   WHEN the scheduler wakes while paused or out of actions, including on
+   a patch or update, THE scheduler SHALL advance the last processed time to
+   the wake time. A patch SHALL keep cached times still ahead, even when
+   their nominal times have passed. For example, an unpause patch at 41.5
+   lets a cached start for second 40 fire at 42.530
+   (`service/worker/scheduler/workflow.go:305-325,508-517,578-591,698-711,751-773,779-787 @ v1.32.0`).
+   WHEN an update replaces the spec, THE scheduler SHALL clear the cache
+   and reconsider nominal times after the last processed time under the
+   replacement spec, ignoring starts whose jittered time is strictly before
+   the update. For example, after a pause at 40.2, an update that unpauses
+   at 40.7 skips the start for second 40 even though it would fire at 42.530
+   (`service/worker/scheduler/workflow.go:305-335,426-430,702-719,995-1028 @ v1.32.0`).
    A schedule with limited actions SHALL show no more times than it has actions left.
    A calendar that fires less than once a year SHALL show its times, and a spec with
    no time before the end SHALL have no next time, so the schedule is idle and is

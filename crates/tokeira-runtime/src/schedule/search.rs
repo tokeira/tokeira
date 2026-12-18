@@ -72,6 +72,10 @@ impl Limits {
 #[derive(Clone, Debug, Default)]
 pub(super) struct SearchState {
     pub(super) wakeup: Wakeup,
+    // Walking past a nominal time need not reach its jittered start.
+    // A replacement needs the extent of this compilation's walk, even
+    // when the last processed action is much earlier.
+    pub(super) last_tick: Option<OffsetDateTime>,
     // Independent backfills can overlap each other or revisit a wakeup
     // after it fired. Snapshots share the times that warned until the next
     // full update. Each requires another WARN_ITERATIONS distinct whole seconds
@@ -393,7 +397,7 @@ pub(super) fn look_ahead(
 // one) and the u32 millisecond cap. Only the last raw match in that
 // window can survive the update (service/worker/scheduler/spec.go:333-340,
 // 400-406, workflow.go:715-719 @ v1.32.0). Bisect whole seconds using
-// the forward search so even a dense replacement needs at most 23 probes.
+// the forward search so the cost grows logarithmically with the span.
 pub(super) fn pending_at_update(
     entry: &ScheduleEntry,
     update: OffsetDateTime,

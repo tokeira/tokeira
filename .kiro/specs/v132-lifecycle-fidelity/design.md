@@ -1061,27 +1061,67 @@ update to the notes alone, the next tick can count a second hard stop or
 warn again for the same time. A patch, including a pause or unpause, leaves
 the cache in place (`service/worker/scheduler/workflow.go:426-430,465-518,593-596,611-628,995-1011 @ v1.32.0`).
 
-Only a full update sets `info.update_time`. The new spec can still fire a
-start whose nominal time has passed. The last processed automatic action
-bounds the search, and the update discards only jittered times strictly
-before it. For example, a nominal start at second 10 remains due at
-19.389 after a notes update at 15.5
+The scheduler processes elapsed time before handling signals. While active
+it remembers the last automatic start it found. A wake while paused or out
+of actions advances the last processed time to the wake itself. That includes
+the signal that ends the pause or restores actions. For example, a pause at
+40.1 and an unpause at 40.6 by separate patches keep the cached start for
+second 40 if jitter puts it at 42.530. An update at 41.2 clears the cache
+and searches after 40.6, so it skips that start. An update that ends a
+pause at 40.7 also skips it, even if no tick ran during the pause
+(`service/worker/scheduler/workflow.go:305-335,426-430,508-517,578-591,702-711,751-773,779-787,1088-1099 @ v1.32.0`).
+
+Only a full update sets `info.update_time`. The replacement considers nominal
+times after the last processed time and discards starts whose jittered time
+is strictly before the update. For example, a nominal start at second 10
+remains due at 19.389 after a notes update at 15.5. If the update arrives at
+19.6, the old spec already has a due start. Every patch, including a trigger
+or backfill, and every update resolves the elapsed part of the tick before
+changing the schedule. The tick at 20 takes 19.389 once. A pause at 19.5
+followed by an unpause at 19.8 also preserves 19.389 because the pause
+saves the due time before the unpause advances past it. A tick still
+waiting on another schedule leaves any later times for their own tick
 (`service/worker/scheduler/workflow.go:305-335,708-740,995-1028 @ v1.32.0`).
+
+**Decision on changes between a due time and dispatch.** Tokeira keeps
+the due times in order and uses the action, policies and remaining actions
+in force when the tick dispatches them. A start refused while paused or
+out of actions is discarded. For example, a pause at 19.6 still in effect
+at 20 prevents the start due at 19.389. This gives a pause immediate effect
+and keeps one action budget and one overlap decision for each dispatch.
+Retaining earlier definitions could launch a workflow after its action was
+replaced or charge it against a new limit. The workflow scheduler in
+v1.32.0 uses the current action and limit when a signal and timer share a
+wake. When the timer wakes it separately at 19.389 it can start the workflow
+before the signal arrives
+(`service/worker/scheduler/workflow.go:305-335,364-368,751-773,811-841,1389-1419 @ v1.32.0`).
 
 Only the last raw match through the update can survive. Jitter ends
 strictly before the next raw match, including an excluded one, and is
 less than 4,294,967,295 milliseconds
 (`service/worker/scheduler/spec.go:333-340,388-407 @ v1.32.0`).
-A jittered replacement uses a search permit on the blocking pool before
-taking the store lock. One forward search and at most 23 bisections
-over at most 4,294,968 whole seconds find the last possible nominal time. A
-single-candidate window checks exclusions and jitter, including one
-lookup for the following raw match. Each probe and lookup covers at
+An update without positive replacement jitter runs inline. Like a patch,
+it walks only the elapsed tick window under the previous spec, at most one
+candidate per second of elapsed time. It can finish while every search
+permit is busy. A replacement with positive jitter also needs a forward
+search and bisection over the jitter span to find the last possible nominal
+time. It waits for a search permit and runs on the blocking pool so that
+this search leaves the async worker free. A window covering one candidate
+checks exclusions and jitter, including one lookup for the following raw
+match. Each probe and lookup covers at
 most the same jitter span, under 50 days. Each uses the calendar field
-jumps described below. The tick walks its own window as
-usual. A patch racing publication can move the conflict token. The tick
-can still save a future wakeup if the compilation and prior wakeup are
-unchanged. A replacement or recreation starts a distinct compilation.
+jumps described below.
+
+Ticks, patches and updates first walk the elapsed window outside the store
+lock. They check the conflict token, compilation, previous wakeup, last
+tick and last processed time together under the lock. A concurrent change
+can cost one more entry copy and one walk of the window under the lock.
+This bounds retries even under sustained writes. The replacement's search
+over the jitter span runs only once, outside the lock. A replacement or
+recreation starts a distinct compilation. Taking due times and advancing
+the tick together prevents a second publication from firing the same start.
+A tick behind a patch keeps the patch's search progress, so it cannot
+count the same excluded second twice.
 
 #### Searching to the last calendar year
 
@@ -1204,7 +1244,7 @@ when a scheduled action uses one of the schedule's remaining actions (`incSeqNo`
 `service/worker/scheduler/workflow.go:511, 516, 765-769, 925-938, 1028 @ v1.32.0`).
 Nothing else moves it: a workflow that starts or finishes, a recent action, a
 buffered or skipped action and a missed catchup window leave it where it was.
-`ScheduleStore::update` moves it for an update, and `ScheduleStore::pause_and_unpause`
+`ScheduleStore::replace` moves it for an update, and `ScheduleStore::pause_and_unpause`
 once for a patch's pause and once for its unpause, so a patch with both moves it
 twice, and describe shows the result (`workflow.go:508-517`;
 `service/frontend/workflow_handler.go:4553-4554`). The engine's bookkeeping goes
@@ -1219,7 +1259,7 @@ and no running workflow, as v1.32.0's `processBuffer` logs the error and moves o
 action. A patch that only triggers or backfills moves no token, and reconciliation
 writes nothing when no tracked run has finished. So a client that describes a
 schedule and then updates it with the token it read succeeds while the schedule's
-workflows start and run, and the held answer outlives the tick. `update` reads the
+workflows start and run, and the held answer outlives the tick. `replace` reads the
 token it is given as v1.32.0 does: the big-endian number in its first 8 bytes, 0 for
 a shorter token, and a token that reads as 0 passes without a check
 (`workflow_handler.go:4736-4738`; `checkConflict`, `workflow.go:1311-1316`).
@@ -1319,8 +1359,9 @@ Searches on the blocking pool are bounded by the store's search permits, one for
 CPU the process may use (`std::thread::available_parallelism`, 4 when it is unknown;
 `ScheduleStore::search_permit`). The tick's look-ahead and idle check take a permit
 only if one is free, and otherwise leave the schedule to a later tick; describe,
-list, `ListScheduleMatchingTimes`, a backfill and a create's memo near the limit
-wait for one. Tokio queues callers in arrival order. The wait can last as long as
+list, `ListScheduleMatchingTimes`, a backfill, a replacement with positive jitter
+and a create's memo near the limit wait for one. Tokio queues callers in arrival
+order. The wait can last as long as
 the longest search in flight, plus work queued ahead of it. Each search for one
 next time can reach the hard stop or the end of 2100. With `conformance` the hard
 stop can be off. A list page holds one permit across up to 1,000 schedules, each

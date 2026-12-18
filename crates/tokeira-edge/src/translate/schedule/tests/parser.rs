@@ -265,6 +265,14 @@ fn malformed_strings_report_the_first_fault_of_each_field_in_parse_order() {
             "strconv.Atoi: parsing \"9223372036854775808\": value out of range",
         ),
         (
+            "*/9223372036854775808x 0 * * *",
+            "strconv.Atoi: parsing \"9223372036854775808x\": invalid syntax",
+        ),
+        (
+            "*/18446744073709551616x 0 * * *",
+            "strconv.Atoi: parsing \"18446744073709551616x\": value out of range",
+        ),
+        (
             "*/2147483648 0 * * *",
             "invalid calendar spec: Minute has invalid Step",
         ),

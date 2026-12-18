@@ -220,8 +220,15 @@ pub(super) fn ranges(
                 // it to int32. A negative result of that conversion is
                 // caught by structured validation, after all strings.
                 let step = tail.parse::<i64>().map_err(|err| {
+                    // Atoi checks the unsigned magnitude for syntax before
+                    // it checks the signed range (service/worker/scheduler/calendar.go:437-439
+                    // @ v1.32.0, Go 1.26.8 internal/strconv/atoi.go:106-137,187-204).
+                    let magnitude = tail.strip_prefix('-').unwrap_or(tail);
+                    let invalid_digit = magnitude
+                        .parse::<u64>()
+                        .is_err_and(|e| *e.kind() == IntErrorKind::InvalidDigit);
                     let why = match err.kind() {
-                        IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
+                        IntErrorKind::PosOverflow | IntErrorKind::NegOverflow if !invalid_digit => {
                             "value out of range"
                         }
                         _ => "invalid syntax",

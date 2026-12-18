@@ -4729,24 +4729,12 @@ impl WorkflowService {
         patch: SchedulePatch,
     ) -> EdgeResult<()> {
         let now = self.clock().now();
+        // Every patch wakes the scheduler, including a trigger or backfill
+        // that leaves the conflict token unchanged
+        // (service/worker/scheduler/workflow.go:305-325,465-518,784-787 @ v1.32.0).
         self.schedule_store
-            .describe(namespace_id, schedule_id)
+            .pause_and_unpause(namespace_id, schedule_id, patch.pause, patch.unpause, now)
             .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-
-        // Only a pause or an unpause changes the schedule and moves its
-        // conflict token, once each; a trigger or a backfill leaves the token
-        // a client read untouched (`processPatch`,
-        // `service/worker/scheduler/workflow.go:465-518 @ v1.32.0`).
-        if patch.pause.is_some() || patch.unpause.is_some() {
-            self.schedule_store
-                .pause_and_unpause(
-                    namespace_id,
-                    schedule_id,
-                    patch.pause.clone(),
-                    patch.unpause.clone(),
-                )
-                .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
-        }
 
         if let Some(trigger) = patch.trigger_immediately {
             self.handle_schedule_due_action(

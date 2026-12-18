@@ -1,5 +1,5 @@
 kind: fixed
-body: A schedule keeps a pending jittered start across a notes update or a pause that ends before it is due, and fires it once on the first tick that reaches it.
+body: Schedules keep due starts across patches and updates until the next tick, which uses the current action and policies and drops starts if paused or out of actions.
 time: 2026-12-18T01:43:20+00:00
 custom:
     Slice: 47761e04-3893-4745-81b2-63f353539b9a

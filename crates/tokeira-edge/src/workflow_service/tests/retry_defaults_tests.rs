@@ -770,24 +770,22 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
         )
         .unwrap();
         service.schedule_store.create(entry).unwrap();
-        if updated {
-            let (namespace_id, _, _, replacement) =
-                schedule_translate::update_schedule_request_to_edge(
-                    workflowservice::UpdateScheduleRequest {
-                        namespace: "default".into(),
-                        schedule_id: id.0.clone(),
-                        schedule: Some(schedule(policy.clone())),
-                        ..Default::default()
-                    },
-                    tokeira_types::DEFAULT_NAMESPACE_ID,
-                    clock.now(),
-                )
-                .unwrap();
+        let update_time = updated.then(|| clock.now());
+        if let Some(now) = update_time {
+            let (_, _, _, replacement) = schedule_translate::update_schedule_request_to_edge(
+                workflowservice::UpdateScheduleRequest {
+                    namespace: "default".into(),
+                    schedule_id: id.0.clone(),
+                    schedule: Some(schedule(policy.clone())),
+                    ..Default::default()
+                },
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                now,
+            )
+            .unwrap();
             service
                 .schedule_store
-                .update(namespace_id, &id, &[], |entry| {
-                    entry.action = replacement.action
-                })
+                .replace(replacement, false, now)
                 .unwrap();
         }
         fire_schedule(&service, &runtime, &id, clock.now(), engine).await;
@@ -806,10 +804,9 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
             .schedule_store
             .describe(tokeira_types::DEFAULT_NAMESPACE_ID, &id)
             .unwrap();
-        // Neither trigger path moves the update time; only an applied
-        // update does (`service/worker/scheduler/workflow.go:1027 @ v1.32.0`),
-        // and the update above replaces the action without setting it.
-        assert_eq!(entry.info.update_time, None);
+        // Only a full update sets this time. Neither trigger path moves
+        // it (service/worker/scheduler/workflow.go:465-518,1027 @ v1.32.0).
+        assert_eq!(entry.info.update_time, update_time);
         let stored = entry.action.start_workflow.retry_policy;
         assert_eq!(
             stored.as_ref().map(|p| p.backoff_coefficient),
@@ -887,7 +884,7 @@ async fn only_a_pause_or_unpause_in_a_patch_moves_the_conflict_token() {
     assert!(
         service
             .schedule_store
-            .update(namespace_id, &id, &token, |_| {})
+            .replace(triggered, false, clock.now())
             .is_err()
     );
 

@@ -337,6 +337,9 @@ pub struct ScheduleInfo {
     // Manual starts never advance the automatic replay boundary
     // (service/worker/scheduler/workflow.go:305-335,708-740 @ v1.32.0).
     last_processed: OffsetDateTime,
+    // Signals can advance last_processed past a start still waiting for
+    // its tick. Keep its time until that tick decides whether it may run.
+    due_before_change: VecDeque<OffsetDateTime>,
     pub action_count: i64,
     pub missed_catchup_window: i64,
     pub overlap_skipped: i64,
@@ -361,6 +364,7 @@ impl ScheduleInfo {
         Self {
             search: SearchState::default(),
             last_processed: now,
+            due_before_change: VecDeque::new(),
             action_count: 0,
             missed_catchup_window: 0,
             overlap_skipped: 0,
@@ -475,7 +479,7 @@ pub enum ScheduleError {
 /// `(namespace, schedule_id)`.
 ///
 /// Concurrent edits are mediated by an optimistic conflict token (see
-/// [`Self::update`]) rather than locks held across awaits: a caller presents the
+/// [`Self::replace`]) rather than locks held across awaits: a caller presents the
 /// token it last read, and the update is rejected if the stored token has since
 /// moved on. The token moves where v1.32.0's scheduler moves it and nowhere
 /// else (`incSeqNo`, `service/worker/scheduler/workflow.go:511, 516, 768, 938,
@@ -496,8 +500,8 @@ pub struct ScheduleStore {
     background: Arc<tokio::sync::watch::Sender<HashSet<(ScheduleKey, Background)>>>,
     /// The permits every schedule search on the blocking pool holds while it
     /// runs: the tick's look-aheads and idle checks, and describe, list,
-    /// backfill and ListScheduleMatchingTimes when they must search. See
-    /// [`Self::search_permit`].
+    /// backfill, jittered replacements and ListScheduleMatchingTimes when
+    /// they must search. See [`Self::search_permit`].
     search_permits: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     search_gate: Arc<tests::SearchGate>,
@@ -596,90 +600,83 @@ impl ScheduleStore {
             .ok_or(ScheduleError::NotFound)
     }
 
-    /// Apply a full replacement, preserving bookkeeping and any automatic
-    /// start still pending under the replacement spec. A caller with jitter
-    /// must run this on the blocking pool under a search permit.
+    /// Resolve elapsed starts before replacing the schedule. Only positive
+    /// replacement jitter needs a search permit on the blocking pool. The
+    /// refill bisects the jitter span, while an unjittered replacement can
+    /// run inline even when all permits are busy.
     pub fn replace(
         &self,
         replacement: ScheduleEntry,
         replace_attributes: bool,
         now: OffsetDateTime,
     ) -> Result<ScheduleEntry, ScheduleError> {
-        // Only the last raw match through the update can still be pending.
-        // Find it outside the lock, then check the live replay boundary
-        // and conflict token together before installing it.
+        let key = (replacement.namespace_id, replacement.schedule_id.clone());
         let pending = search::pending_at_update(&replacement, now);
-        self.update_inner(
-            replacement.namespace_id,
-            &replacement.schedule_id,
-            &replacement.conflict_token,
-            |entry| {
-                // Recompile even at the same clock instant. Discard only
-                // times whose jittered start precedes the update, and
-                // never process the same nominal time twice
-                // (service/worker/scheduler/workflow.go:305-335,426-430,
-                // 708-740,995-1028 @ v1.32.0).
-                entry.info.search = SearchState::default();
-                if let Some((nominal, time)) = pending
-                    && nominal > entry.info.last_processed.max(entry.info.create_time)
-                {
-                    entry.info.search.wakeup = Wakeup::At(time);
-                }
-                entry.spec = replacement.spec;
-                entry.action = replacement.action;
-                entry.policies = replacement.policies;
-                entry.state = replacement.state;
-                if replace_attributes {
-                    entry.search_attributes = replacement.search_attributes;
-                }
-                entry.info.update_time = Some(now);
-            },
-        )
-    }
-
-    /// Apply an edit under the conflict token. Use [Self::replace] for
-    /// UpdateSchedule so a changed spec can recover a jittered start.
-    pub fn update<F>(
-        &self,
-        namespace_id: NamespaceId,
-        schedule_id: &ScheduleId,
-        conflict_token: &[u8],
-        updater: F,
-    ) -> Result<ScheduleEntry, ScheduleError>
-    where
-        F: FnOnce(&mut ScheduleEntry),
-    {
-        self.update_inner(namespace_id, schedule_id, conflict_token, |entry| {
-            // Backfill may have reported a search before the first tick.
-            let previous_spec = (!entry.spec.exclude_calendars.is_empty()
-                || matches!(entry.info.search.wakeup, Wakeup::At(_)))
-            .then(|| entry.spec.clone());
-            let previous_update_time = entry.info.update_time;
-            updater(entry);
-            // Only UpdateSchedule sets update_time. It recompiles even an unchanged
-            // spec, clearing cached stops and allowing the same time to warn again.
-            // Patches keep both (service/worker/scheduler/workflow.go:426-430,
-            // 465-518,995-1011,1027 @ v1.32.0).
-            let changed = previous_spec.is_some_and(|spec| entry.spec != spec);
-            if entry.info.update_time != previous_update_time || changed {
-                // Discard only starts whose *jittered* time precedes the
-                // update. An unchanged spec can reuse its pending answer even
-                // across a pause (service/worker/scheduler/workflow.go:305-335,
-                // 711-719,1017-1027 @ v1.32.0).
-                let cached = entry.info.search.wakeup;
-                entry.info.search = SearchState::default();
-                if let Wakeup::At(time) = cached
-                    && !changed
-                    && entry.spec.jitter.is_some_and(|d| d.is_positive())
-                    && entry.info.update_time.is_some_and(|update| time >= update)
-                {
-                    entry.info.search.wakeup = cached;
-                }
+        self.apply_signal(key, &replacement.conflict_token, now, |entry| {
+            // A full update clears even an unchanged spec's cache. A
+            // skipped wake moved the boundary to now, so no earlier
+            // nominal time can be recovered by the refill
+            // (service/worker/scheduler/workflow.go:426-430,702-705,
+            // 715-719,995-1028 @ v1.32.0).
+            entry.info.search = SearchState::default();
+            if let Some((nominal, time)) = pending
+                && nominal > entry.info.last_processed.max(entry.info.create_time)
+            {
+                entry.info.search.wakeup = Wakeup::At(time);
             }
+            entry.spec = replacement.spec;
+            entry.action = replacement.action;
+            entry.policies = replacement.policies;
+            entry.state = replacement.state;
+            if replace_attributes {
+                entry.search_attributes = replacement.search_attributes;
+            }
+            entry.info.update_time = Some(now);
+            entry.conflict_token = increment_token(&entry.conflict_token);
         })
     }
 
-    fn update_inner<F>(
+    // The workflow processes the elapsed range before any signal. In
+    // particular, an unpause skips through now, so a preceding pause
+    // must already have saved any start due before it, even if both
+    // signals fall between ticks (service/worker/scheduler/workflow.go:305-335,
+    // 702-740,1088-1099 @ v1.32.0).
+    fn apply_signal(
+        &self,
+        key: ScheduleKey,
+        token: &[u8],
+        now: OffsetDateTime,
+        apply: impl FnOnce(&mut ScheduleEntry),
+    ) -> Result<ScheduleEntry, ScheduleError> {
+        let mut before = self.describe(key.0, &key.1)?;
+        before.check_token(token)?;
+        let mut elapsed = before.elapsed_before_signal(now);
+        let mut entry = self
+            .schedules
+            .get_mut(&key)
+            .ok_or(ScheduleError::NotFound)?;
+        if !entry.same_window(&before) {
+            // Bound contention to one retry. Only the elapsed tick window
+            // can be repeated under the lock. The replacement's pending
+            // time is independent of the old state and is searched once.
+            entry.check_token(token)?;
+            before = entry.clone();
+            elapsed = before.elapsed_before_signal(now);
+        }
+        let (wakeup, mut matches) = elapsed;
+        entry.info.search.wakeup = wakeup;
+        entry.advance_processed(now, &matches.times);
+        entry.info.due_before_change.extend(matches.times.drain(..));
+        apply(&mut entry);
+        let updated = entry.clone();
+        drop(entry);
+        matches.record(&before);
+        Ok(updated)
+    }
+
+    // Direct fixture edits bypass the wake that production changes require.
+    #[cfg(test)]
+    fn update<F>(
         &self,
         namespace_id: NamespaceId,
         schedule_id: &ScheduleId,
@@ -693,18 +690,15 @@ impl ScheduleStore {
             .schedules
             .get_mut(&(namespace_id, schedule_id.clone()))
             .ok_or(ScheduleError::NotFound)?;
-        // v1.32.0 reads a token as the big-endian number in its first 8
-        // bytes, reads one shorter than 8 bytes as 0, and checks no token
-        // that reads as 0 (`service/frontend/workflow_handler.go:4736-4738`,
-        // `checkConflict`, `service/worker/scheduler/workflow.go:1312-1316
-        // @ v1.32.0`). So an empty or short token, or eight zero bytes, skip
-        // the check; any other token must match the stored one in its first
-        // 8 bytes, or the caller acted on a stale read.
-        let presented = token_number(conflict_token);
-        if presented != 0 && presented != token_number(&entry.conflict_token) {
-            return Err(ScheduleError::StaleConflictToken);
-        }
+        entry.check_token(conflict_token)?;
+        let previous_spec = entry.spec.clone();
+        let previous_update_time = entry.info.update_time;
         updater(&mut entry);
+        // Direct edits in tests can change a definition without going
+        // through replace. Its search results no longer apply.
+        if entry.info.update_time != previous_update_time || entry.spec != previous_spec {
+            entry.info.search = SearchState::default();
+        }
         entry.info.buffer_size = entry.info.buffered_actions.len() as i64;
         // An update advances the token, so any concurrent holder of the
         // previous token now reads as stale (`workflow.go:1028 @ v1.32.0`).
@@ -715,7 +709,7 @@ impl ScheduleStore {
     /// Apply the engine's own bookkeeping to a schedule: counters, buffered
     /// and running workflows, recent actions and completion payloads.
     ///
-    /// Unlike [`Self::update`] it checks no token, and it moves the token only
+    /// Unlike [`Self::replace`] it checks no token, and it moves the token only
     /// for the two changes v1.32.0 versions among them: an action that uses
     /// one of the schedule's remaining actions (`canTakeScheduledAction`,
     /// `service/worker/scheduler/workflow.go:765-769`) and a pause on
@@ -767,34 +761,29 @@ impl ScheduleStore {
         Ok(entry.clone())
     }
 
-    /// Apply a patch's pause and its unpause, in that order, each moving the
-    /// conflict token, as v1.32.0's `processPatch` does
-    /// (`service/worker/scheduler/workflow.go:508-517 @ v1.32.0`). A patch
-    /// with both therefore moves the token twice and leaves the schedule
-    /// unpaused with the unpause note, and describe shows the token
-    /// (`service/frontend/workflow_handler.go:4553-4554`). Neither checks a
-    /// token or recompiles the spec, which only an update does
-    /// (`compileSpec`, `workflow.go:426-430`), so a stopped search stays
-    /// stopped.
+    /// Treat `now` as a wake under the state before the patch. Every patch
+    /// calls this, including a trigger or backfill without a pause change.
+    /// A patch keeps the compiled spec and any pending wakeup. Only pause
+    /// and unpause move the token, once each and in that order, so a patch
+    /// with both leaves the unpause note and moves the token twice
+    /// (`service/worker/scheduler/workflow.go:305-325,426-430,465-518,784-787,1088-1099 @ v1.32.0`).
     pub fn pause_and_unpause(
         &self,
         namespace_id: NamespaceId,
         schedule_id: &ScheduleId,
         pause: Option<String>,
         unpause: Option<String>,
+        now: OffsetDateTime,
     ) -> Result<ScheduleEntry, ScheduleError> {
-        let mut entry = self
-            .schedules
-            .get_mut(&(namespace_id, schedule_id.clone()))
-            .ok_or(ScheduleError::NotFound)?;
-        for (paused, note) in [(true, pause), (false, unpause)] {
-            if let Some(note) = note {
-                entry.state.paused = paused;
-                entry.state.notes = note;
-                entry.conflict_token = increment_token(&entry.conflict_token);
+        self.apply_signal((namespace_id, schedule_id.clone()), &[], now, |entry| {
+            for (paused, note) in [(true, pause), (false, unpause)] {
+                if let Some(note) = note {
+                    entry.state.paused = paused;
+                    entry.state.notes = note;
+                    entry.conflict_token = increment_token(&entry.conflict_token);
+                }
             }
-        }
-        Ok(entry.clone())
+        })
     }
 
     pub fn delete(
@@ -1566,47 +1555,111 @@ impl Default for ScheduleEngineConfig {
     }
 }
 
-impl ScheduleStore {
-    fn due_times(
-        &self,
-        entry: &ScheduleEntry,
-        last_tick: OffsetDateTime,
-        now: OffsetDateTime,
-    ) -> Vec<OffsetDateTime> {
+impl ScheduleEntry {
+    fn check_token(&self, conflict_token: &[u8]) -> Result<(), ScheduleError> {
+        // v1.32.0 reads a token as the big-endian number in its first 8
+        // bytes, reads one shorter than 8 bytes as 0, and checks no token
+        // that reads as 0 (`service/frontend/workflow_handler.go:4736-4738`,
+        // `checkConflict`, `service/worker/scheduler/workflow.go:1312-1316
+        // @ v1.32.0`). So an empty or short token, or eight zero bytes, skip
+        // the check; any other token must match the stored one in its first
+        // 8 bytes, or the caller acted on a stale read.
+        let presented = token_number(conflict_token);
+        if presented != 0 && presented != token_number(&self.conflict_token) {
+            return Err(ScheduleError::StaleConflictToken);
+        }
+        Ok(())
+    }
+
+    fn skips_actions(&self) -> bool {
+        self.state.paused || (self.state.limited_actions && self.state.remaining_actions <= 0)
+    }
+
+    fn elapsed_before_signal(&self, now: OffsetDateTime) -> (Wakeup, search::Matches) {
+        if self.skips_actions() {
+            // A patch can still use a cached time beyond this skipped
+            // range. Only a full update invalidates the cache
+            // (service/worker/scheduler/workflow.go:426-430,578-591,702-705 @ v1.32.0).
+            (self.info.search.wakeup, search::Matches::default())
+        } else {
+            self.window(self.info.create_time, now)
+        }
+    }
+
+    fn advance_processed(&mut self, now: OffsetDateTime, times: &[OffsetDateTime]) {
+        // When active, an empty range must not move the replay boundary
+        // past a pending nominal time (service/worker/scheduler/workflow.go:
+        // 305-323,702-711,739-748 @ v1.32.0).
+        if self.skips_actions() {
+            self.info.last_processed = self.info.last_processed.max(now);
+        } else if let Some(&last) = times.last() {
+            self.info.last_processed = last;
+        }
+    }
+
+    // Ticks and look-aheads publish without moving the conflict token.
+    // Compare their progress too, including an empty tick that leaves the
+    // wakeup unchanged. Recreation can reuse both the token and timestamp.
+    fn same_window(&self, snapshot: &Self) -> bool {
+        self.conflict_token == snapshot.conflict_token
+            && self.info.search.same_compilation(&snapshot.info.search)
+            && self.info.search.wakeup == snapshot.info.search.wakeup
+            && self.info.search.last_tick == snapshot.info.search.last_tick
+            && self.info.last_processed == snapshot.info.last_processed
+    }
+
+    fn window(&self, last_tick: OffsetDateTime, now: OffsetDateTime) -> (Wakeup, search::Matches) {
         // A replacement already recovered any earlier nominal time
         // still pending. Equality with the update is due too
         // (service/worker/scheduler/workflow.go:715-719 @ v1.32.0).
-        let mut start = last_tick.max(entry.info.create_time);
-        if let Some(update) = entry.info.update_time {
-            start = start.max(update.saturating_sub(Duration::nanoseconds(1)));
+        let mut start = last_tick.max(self.info.search.last_tick.unwrap_or(self.info.create_time));
+        if let Some(update) = self.info.update_time {
+            // An older tick may still be awaiting other schedules. It can
+            // drain earlier starts but cannot begin the replacement's walk.
+            if now < update {
+                return (self.info.search.wakeup, search::Matches::default());
+            }
+            // If the old spec fired exactly at the update, a new jitter
+            // must not turn that same nominal second into a second start.
+            let boundary = if self.info.last_processed >= update {
+                update
+            } else {
+                update.saturating_sub(Duration::nanoseconds(1))
+            };
+            start = start.max(boundary);
         }
         // A skipped range still needs the next wakeup. v1.32.0 asks
         // from its end but usually reuses a cache whose exclusion count
         // began earlier (service/worker/scheduler/workflow.go:548-596,
         // 599-662, 698-705 @ v1.32.0). Keep a pending wakeup or a walk
         // already in progress across ticks.
-        let skip = entry.state.paused
-            || (entry.state.limited_actions && entry.state.remaining_actions <= 0);
-        let exclusions = !entry.spec.exclude_calendars.is_empty();
-        let jitter = entry.spec.jitter.is_some_and(|d| d.is_positive());
+        let skip = self.skips_actions();
+        let exclusions = !self.spec.exclude_calendars.is_empty();
+        let jitter = self.spec.jitter.is_some_and(|d| d.is_positive());
         if skip && !exclusions && !jitter {
-            return Vec::new();
+            return (self.info.search.wakeup, search::Matches::default());
         }
-        let mut due = Vec::new();
+        let mut cached = None;
         // The run this tick continues: where it began, the last instant
         // already walked, and the excluded candidates counted since it began.
-        let (from, after, excluded) = match entry.info.search.wakeup {
-            Wakeup::Stopped => return due,
-            Wakeup::At(time) if time > now => return due,
+        let (from, after, excluded) = match self.info.search.wakeup {
+            Wakeup::Stopped => return (self.info.search.wakeup, search::Matches::default()),
+            Wakeup::At(time) if time > now => {
+                return (self.info.search.wakeup, search::Matches::default());
+            }
+            // A patch can finish walking this run while an older tick
+            // is still dispatching another schedule. Rewinding the search
+            // would count the same excluded seconds twice.
+            Wakeup::Ahead { through, .. } if through > now => {
+                return (self.info.search.wakeup, search::Matches::default());
+            }
             // With jitter, even a skipped window can contain the nominal
             // time of a later start. Walk it after consuming the cached time.
-            _ if skip && !jitter && !matches!(entry.info.search.wakeup, Wakeup::Ahead { .. }) => {
+            _ if skip && !jitter && !matches!(self.info.search.wakeup, Wakeup::Ahead { .. }) => {
                 (now, now, 0)
             }
             Wakeup::At(time) => {
-                if !skip {
-                    due.push(time);
-                }
+                cached = Some(time);
                 (time, time, 0)
             }
             Wakeup::Unsearched => (start, start, 0),
@@ -1617,18 +1670,18 @@ impl ScheduleStore {
             } => (from, through, excluded),
         };
         let Some(first) = after.checked_add(Duration::nanoseconds(1)) else {
-            return due;
+            return (Wakeup::Stopped, search::Matches::default());
         };
         // The tick walks only its own window, at most one candidate per
         // second of it; the rest of the run, which may reach the last
         // calendar year, is found on the blocking pool (`look_ahead`). Each
         // time in the window is still found here, so a due action fires on
         // the tick that reaches it whether or not the look-ahead has run.
-        let matches = search::search_window(
-            &entry.spec,
+        let mut matches = search::search_window(
+            &self.spec,
             first,
             now,
-            &entry.jitter_seed(),
+            &self.jitter_seed(),
             Limits::current(),
             excluded,
         );
@@ -1641,9 +1694,6 @@ impl ScheduleStore {
         } else if !exclusions {
             // Without exclusions the walk stops at now. No count carries
             // into the next tick and only a jittered time needs publishing.
-            if entry.info.search.wakeup == Wakeup::Unsearched && matches.times.is_empty() {
-                return Vec::new();
-            }
             Wakeup::Unsearched
         } else if skip && !matches.times.is_empty() {
             // With no pending time, a fresh search counts exclusions from
@@ -1662,58 +1712,76 @@ impl ScheduleStore {
         } else {
             Wakeup::Stopped
         };
-        // Never hold the map lock through a search. An update or
-        // recreation must not inherit a stale stop. Saving a wakeup leaves
-        // the client's token unchanged, so also compare the old wakeup to
-        // prevent two ticks from publishing the same search and its metrics.
-        let published = {
-            let Some(mut current) = self
-                .schedules
-                .get_mut(&(entry.namespace_id, entry.schedule_id.clone()))
-            else {
-                return Vec::new();
-            };
-            if !current.info.search.same_compilation(&entry.info.search)
-                || current.info.create_time != entry.info.create_time
-                || current.spec != entry.spec
-            {
-                return Vec::new();
+        if skip {
+            matches.times.clear();
+        } else {
+            if let Some(time) = cached {
+                matches.times.insert(0, time);
             }
-            if current.conflict_token != entry.conflict_token {
-                // A patch can race the first tick through a nominal
-                // time. A later tick starts past it, so save the future
-                // answer without taking actions from this old snapshot.
-                if current.info.search.wakeup == entry.info.search.wakeup
-                    && matches!(wakeup, Wakeup::At(time) if time > now)
-                {
-                    current.info.search.wakeup = wakeup;
-                }
-                return Vec::new();
-            }
-            if current.info.search.wakeup != entry.info.search.wakeup {
-                // The look-ahead for the run this tick continued may have
-                // answered since the tick read the schedule. Its answer lies
-                // after everything earlier ticks walked, so if it falls in
-                // this window it is this window's first time, and the tick,
-                // having walked further, keeps its own result and fires on
-                // time; otherwise it is still ahead and stands.
-                let answered = matches!(
-                    (entry.info.search.wakeup, current.info.search.wakeup),
-                    (Wakeup::Ahead { from: run, .. }, Wakeup::At(_) | Wakeup::Stopped)
-                        if run == from
-                );
-                if !answered || matches.times.is_empty() {
-                    return Vec::new();
-                }
-            }
-            if skip {
-                current.info.last_processed = now;
-            } else if let Some(&last) = matches.times.last().or(due.last()) {
-                current.info.last_processed = last;
-            }
-            current.info.search.wakeup = wakeup;
-            matches!(wakeup, Wakeup::Ahead { .. }).then(|| current.clone())
+            // An unpause can have skipped part of this tick. A previous
+            // update may also have resolved a time exactly at its boundary.
+            matches
+                .times
+                .retain(|time| *time > self.info.last_processed);
+        }
+        (wakeup, matches)
+    }
+}
+
+impl ScheduleStore {
+    fn due_times(
+        &self,
+        entry: &ScheduleEntry,
+        last_tick: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Vec<OffsetDateTime> {
+        let key = (entry.namespace_id, entry.schedule_id.clone());
+        let (wakeup, matches) = entry.window(last_tick, now);
+        let Some(mut current) = self.schedules.get_mut(&key) else {
+            return Vec::new();
         };
+        if current
+            .info
+            .search
+            .last_tick
+            .is_some_and(|last| now <= last)
+        {
+            return Vec::new();
+        }
+        // Snapshots precede the first awaited start. After a racing
+        // signal or look-ahead, recompute just this window once under
+        // the lock so writers cannot indefinitely postpone publication.
+        let refreshed;
+        let (entry, wakeup, matches) = if current.same_window(entry) {
+            (entry, wakeup, matches)
+        } else {
+            refreshed = current.clone();
+            let (wakeup, matches) = refreshed.window(last_tick, now);
+            (&refreshed, wakeup, matches)
+        };
+        current.info.search.last_tick = Some(now);
+        current.advance_processed(now, &matches.times);
+        current.info.search.wakeup = wakeup;
+        // A signal can be ahead of this tick. Leave later starts for
+        // their tick. We treat changes before dispatch as sharing one
+        // wake with the start, so the current pause and action limit
+        // can discard it. Keeping only times also lets dispatch use
+        // the current action and policies without reviving an earlier
+        // budget (service/worker/scheduler/workflow.go:325,364-368,
+        // 1389-1419 @ v1.32.0).
+        let count = current
+            .info
+            .due_before_change
+            .partition_point(|time| *time <= now);
+        let skip = current.skips_actions();
+        let mut due: Vec<_> = current
+            .info
+            .due_before_change
+            .drain(..count)
+            .filter(|time| !skip && *time > last_tick)
+            .collect();
+        let published = matches!(wakeup, Wakeup::Ahead { .. }).then(|| current.clone());
+        drop(current);
         matches.record(entry);
         if let (
             Some(published),
@@ -1726,9 +1794,7 @@ impl ScheduleStore {
         {
             self.spawn_look_ahead(&published, from, through, excluded);
         }
-        if !skip {
-            due.extend(matches.times);
-        }
+        due.extend(matches.times);
         due
     }
 

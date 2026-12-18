@@ -139,6 +139,45 @@ async fn ready_at_once<F: Future>(future: F) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
+#[tokio::test]
+async fn only_a_replacement_with_jitter_waits_for_a_search_permit() {
+    let (grpc, _) = worker_heartbeat_test_service().await;
+    let mut jittered = calendar_schedule(false);
+    jittered.spec.as_mut().unwrap().jitter = Some(prost_types::Duration {
+        seconds: 1,
+        nanos: 0,
+    });
+    grpc.create_schedule(Request::new(CreateScheduleRequest {
+        namespace: "default".into(),
+        schedule_id: "inline".into(),
+        request_id: "create".into(),
+        schedule: Some(jittered.clone()),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let store = grpc.inner.schedule_store();
+    let mut held = Vec::new();
+    while let Poll::Ready(permit) = ready_at_once(store.search_permit()).await {
+        held.push(permit);
+    }
+    assert!(!held.is_empty());
+    let update = |schedule| {
+        grpc.update_schedule(Request::new(UpdateScheduleRequest {
+            namespace: "default".into(),
+            schedule_id: "inline".into(),
+            schedule: Some(schedule),
+            ..Default::default()
+        }))
+    };
+    let mut waiting = pin!(update(jittered));
+    assert!(ready_at_once(waiting.as_mut()).await.is_pending());
+    let inline = ready_at_once(update(calendar_schedule(false))).await;
+    assert!(matches!(inline, Poll::Ready(Ok(_))), "{inline:?}");
+    drop(held);
+    waiting.await.unwrap();
+}
+
 // ListScheduleMatchingTimes and a backfill search only while they hold one
 // of the store's search permits, so with every permit taken each call waits,
 // without holding the worker, and finishes once a permit is free.

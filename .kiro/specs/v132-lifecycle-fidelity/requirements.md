@@ -1536,6 +1536,17 @@ Temporal keeps, so I can diagnose a failed attempt from its recorded cause.
    twenty causes below the original failure. Four bytes leave no cause.
    Five bytes keep the cause with one byte for its text, even if it keeps
    no fields (`common/failure/failure.go:48-55,86-90 @ v1.32.0`).
+5. WHEN a limit measures a protobuf payload, memo or failure, THE server
+   SHALL count both fields of every map entry, including empty keys and
+   values, and the length prefixes of all enclosing messages. This applies
+   to requests, worker replies, commands, updates and activity retries.
+   For example, an empty metadata value contributes a tag and a zero
+   length. If those bytes take a failure from 4,095 to 4,097 bytes, a
+   retry stores the server failure
+   (`service/history/api/create_workflow_util.go:232-260,310-319`,
+   `service/history/workflow/update/registry.go:418-430` and
+   `service/history/workflow/mutable_state_impl.go:7111-7131 @ v1.32.0`,
+   `google.golang.org/protobuf/internal/impl/codec_map.go:92-112` at v1.36.11).
 
 ### Requirement 27: Bound the next-time search for schedules and workflow cron
 
@@ -1579,15 +1590,14 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    succeeds, THE scheduler SHALL search again on the next tick even if the
    spec is unchanged. A pause or unpause through `PatchSchedule` preserves
    the stop (`service/worker/scheduler/workflow.go:426-430,508-517,593-596,611-628,995-1011,1679-1691 @ v1.32.0`).
-5. WHEN describe searches for future actions, THE response SHALL include only
-   times found before the limit, empty if the first search fails, with no
-   invalid-schedule error (`chasm/lib/scheduler/generator.go:98-114` and
-   `chasm/lib/scheduler/scheduler.go:723-739 @ v1.32.0`).
-   WHILE automatic search is stopped by the exclusion limit, THE scheduler
-   SHALL answer describe and list without another search, even while paused.
-   Reaching the end of a finite calendar during a pause SHALL preserve
-   times still visible from the last processed time
-   (`service/worker/scheduler/workflow.go:578-596,611-628,801-804,1112-1125 @ v1.32.0`).
+5. WHEN automatic search reaches the exclusion limit or the end of the
+   calendar, THE scheduler SHALL answer describe and list from the held
+   times after the last processed time, without another search or an
+   invalid-schedule error. Missed and unprocessed times before the stop
+   remain visible whether active or paused. For example, if the last
+   twelve times all missed the catchup window, describe shows the first
+   ten and list the first five. A stop before any time gives an empty list
+   (`service/worker/scheduler/workflow.go:206-209,578-596,1107-1155,1219 @ v1.32.0`).
 6. WHEN a search for the next scheduled or backfill action reaches a
    threshold, THE scheduler SHALL report one outcome for that search.
    A hard stop increments `schedule_compute_limit_exceeded` only. A search
@@ -1692,8 +1702,16 @@ hour returns an error. `TestMirroredIncludeExcludeSpec` and
    (`service/worker/scheduler/workflow.go:270-278,305-325,708-748 @ v1.32.0`).
    WHEN the next scheduled time or a signal wakes an active schedule, THE
    scheduler SHALL count every missed time after the last processed time
-   again. A patch, including a trigger or backfill, and an update each wake
-   the schedule. WHEN the change itself finds a miss, THE scheduler SHALL
+   again. A patch, including a trigger or backfill, an update, a watched
+   workflow completing while a start waits and a refresh signal each wake
+   the schedule. WHEN describe removes a workflow from its answer, THE
+   frontend SHALL request a refresh without waiting for it. For example,
+   describe returns one miss and no running workflows. The refresh counts
+   the same miss again, so the next describe after the wake reports two.
+   Signals and completions handled together SHALL count as one wake
+   (`service/frontend/workflow_handler.go:4516-4550` and
+   `service/worker/scheduler/workflow.go:383-388,789-790,836-844,1031-1037,1447-1458 @ v1.32.0`).
+   WHEN the change itself finds a miss, THE scheduler SHALL
    count it once across receipt and application. An idle maintenance tick
    SHALL leave the count unchanged. For example, a patch that first finds
    19.389 missed at 31 brings the count to one. A separate patch before

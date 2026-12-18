@@ -85,6 +85,10 @@ pub(super) struct SearchState {
     // A fresh walk from last_processed to last_tick would find this many
     // misses before the next new time. Discard with the walk on replacement.
     pub(super) missed_since_processed: i64,
+    // Maintenance may reach the end before the workflow advances its
+    // cursor. Keep only the visible part of that gap, even without a prior
+    // query. A replacement drops it with the rest of this compilation.
+    pub(super) preview_prefix: Vec<OffsetDateTime>,
     // Remember the replacement's first qualifying nominal time even
     // after paused ticks have moved the driver's wakeup past it.
     pub(super) update_nominal: Option<OffsetDateTime>,
@@ -122,7 +126,9 @@ pub(super) struct SearchState {
 /// `service/worker/scheduler/workflow.go:511, 516, 768, 938, 1028 @ v1.32.0`),
 /// and Tokeira moves it at the same points, so an answer found for one
 /// version never speaks for another, even from a snapshot read before the
-/// change. A stopped search is checked before the held answer is read.
+/// change. A matching answer still applies when the driver stops, since
+/// the query starts at the workflow cursor and can include earlier times
+/// (service/worker/scheduler/workflow.go:1112-1155 @ v1.32.0).
 /// Losing the answer on restart costs one more search.
 #[derive(Debug)]
 struct HeldTimes {
@@ -242,7 +248,7 @@ impl SearchState {
 #[derive(Debug, Default)]
 pub(super) struct Matches {
     pub(super) times: Vec<OffsetDateTime>,
-    /// The nominal time of the first of `times`, before any jitter.
+    /// The first match before jitter, even if a full preview kept no times.
     pub(super) first_nominal: Option<OffsetDateTime>,
     pub(super) next: Option<OffsetDateTime>,
     // A search that exhausts the calendar can still warn, even though it
@@ -258,6 +264,15 @@ pub(super) struct Matches {
     pub(super) excluded: usize,
 }
 
+/// A skipped window needs only the part of the preview still missing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Preview {
+    /// Times already processed cannot take a place in the preview.
+    pub(super) after: OffsetDateTime,
+    /// Free places after accounting for the cached wakeup.
+    pub(super) room: usize,
+}
+
 /// Where one walk of a longer run starts counting and where it stops.
 ///
 /// v1.32.0 counts the excluded candidates between one time and the next in
@@ -271,12 +286,14 @@ pub(super) struct Run {
     pub(super) excluded: usize,
     /// The last nominal time this walk may look at.
     pub(super) horizon: OffsetDateTime,
+    preview: Option<Preview>,
 }
 
 impl Run {
     const WHOLE: Self = Self {
         excluded: 0,
         horizon: NO_WINDOW_END,
+        preview: None,
     };
 }
 
@@ -383,9 +400,9 @@ pub(super) fn search(
     walk(spec, start, end, seed, count, limits, Run::WHOLE)
 }
 
-/// The tick's walk of one window: every time from `start` through `end`,
-/// continuing a run that has already counted `excluded` excluded candidates,
-/// and no candidate after `end`.
+/// The tick walks every time from `start` through `end`, continuing a run
+/// that has already counted `excluded` excluded candidates. A preview
+/// bounds only the retained times. The walk still reaches the same stop.
 ///
 /// It looks at no more candidates than the window holds seconds, so its cost
 /// does not grow with the distance to the run's next time. When the window
@@ -399,6 +416,7 @@ pub(super) fn search_window(
     seed: &str,
     limits: Limits,
     excluded: usize,
+    preview: Option<Preview>,
 ) -> Matches {
     walk(
         spec,
@@ -410,6 +428,7 @@ pub(super) fn search_window(
         Run {
             excluded,
             horizon: end,
+            preview,
         },
     )
 }
@@ -482,6 +501,7 @@ pub(super) fn pending_at_update(
         &entry.jitter_seed(),
         Limits::current(),
         0,
+        None,
     );
     let actual = result.next.or_else(|| result.times.first().copied())?;
     (actual >= update).then_some((nominal, actual))
@@ -559,7 +579,12 @@ fn walk(
                 break;
             }
             result.first_nominal.get_or_insert(nominal);
-            result.times.push(actual);
+            if run
+                .preview
+                .is_none_or(|preview| actual > preview.after && result.times.len() < preview.room)
+            {
+                result.times.push(actual);
+            }
         }
         let Some(next) = nominal.checked_add(Duration::seconds(1)) else {
             break;

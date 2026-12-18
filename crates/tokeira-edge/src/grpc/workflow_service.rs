@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 use tokeira_projection::{STANDARD_SEARCH_ATTRIBUTES, SearchAttrType};
 use tokeira_proto::{
     enums::{IndexedValueType, TaskQueueType},
+    payload_size::GoSize,
     workflowservice::{
         self,
         workflow_service_client::WorkflowServiceClient,
@@ -1738,7 +1739,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let checkpoint = req
             .last_heartbeat_details
             .as_ref()
-            .map(|details| (req.namespace.clone(), details.encoded_len()));
+            .map(|details| (req.namespace.clone(), details.go_size()));
         self.fail_activity_task(reply, &headers, req, non_application_failure)
             .await?;
         if let Some((namespace, size)) = checkpoint {
@@ -2332,7 +2333,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let checkpoint = req
             .last_heartbeat_details
             .as_ref()
-            .map(|details| (req.namespace.clone(), details.encoded_len()));
+            .map(|details| (req.namespace.clone(), details.go_size()));
         self.fail_activity_task_by_id(&headers, req).await?;
         if let Some((namespace, size)) = checkpoint {
             tokeira_runtime::record_activity_heartbeat(&namespace, size);
@@ -2941,10 +2942,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .map_err(schedule_error_status)?;
         entry.info.future_action_times =
             schedule::describe_future_action_times(&store, &entry).await?;
-        entry.info.running_workflows = self
+        let running = self
             .inner
             .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
             .await;
+        let needs_refresh = running.len() < entry.info.running_workflows.len();
+        entry.info.running_workflows = running;
         let mut response = schedule::describe_schedule_response_to_proto(&entry);
         if let Some(attributes) = schedule::start_workflow_action_mut(response.schedule.as_mut())
             .and_then(|start| start.search_attributes.as_mut())
@@ -2952,6 +2955,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             self.inner
                 .annotate_schedule_action_attributes(namespace_id, attributes)
                 .await?;
+        }
+        // A failed annotation must not wake the schedule. A successful query
+        // returns its snapshot without waiting for the refresh
+        // (service/frontend/workflow_handler.go:4510-4551 @ v1.32.0).
+        if needs_refresh {
+            store.request_refresh(&entry);
         }
         Ok(Response::new(response))
     }

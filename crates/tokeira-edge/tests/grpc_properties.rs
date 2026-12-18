@@ -48,6 +48,7 @@ use tokeira_proto::{
         payloads_from_domain, search_attributes_without_nil_from_domain,
     },
     enums::WorkflowExecutionStatus,
+    payload_size::GoSize,
     public::temporal::api::failure::v1 as failure_proto,
     workflowservice,
 };
@@ -1922,8 +1923,7 @@ proptest! {
                 ),
                 ..Default::default()
             };
-        let request_bytes =
-            prost::Message::encoded_len(proto.request.as_ref().unwrap()) as u64;
+        let request_bytes = proto.request.as_ref().unwrap().go_size() as u64;
         let roundtrip =
             update_request_to_edge(proto).unwrap();
         prop_assert_eq!(roundtrip, UpdateWorkflowExecutionRequest { request_bytes, ..edge });

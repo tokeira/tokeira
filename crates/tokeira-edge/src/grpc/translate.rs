@@ -56,6 +56,7 @@ use tokeira_proto::{
     },
     enums,
     enums::WorkflowTaskFailedCause as ProtoTaskCause,
+    payload_size::{GoSize, go_payload_map_size},
     public::temporal::api::{
         activity::v1 as activity_proto,
         command::v1 as command,
@@ -7106,12 +7107,13 @@ pub fn command_payload_sizes(cmd: &command::Command) -> CommandPayloadSizes {
             sizes.payload = Some(payload_limits::encoded_size(attrs.failure.as_ref()));
         }
         Some(Attributes::RecordMarkerCommandAttributes(attrs)) => {
-            // `GetPayloadsMapSize` (`common/util.go:653-661 @ v1.31.0`).
+            // Marker details charge bare keys plus each Payloads message,
+            // excluding the outer map framing (common/util.go:679-686 @ v1.32.0).
             sizes.payload = Some(
                 attrs
                     .details
                     .iter()
-                    .map(|(key, payloads)| key.len() + payloads.encoded_len())
+                    .map(|(key, payloads)| key.len() + payloads.go_size())
                     .sum(),
             );
         }
@@ -7160,7 +7162,7 @@ pub fn command_payload_sizes(cmd: &command::Command) -> CommandPayloadSizes {
 
 /// Search attributes as `ValidateSize` measures them: the key count, each
 /// value's data length and the map's encoded size
-/// (`common/searchattribute/validator.go:60-75, 148-177 @ v1.31.0`).
+/// (`common/searchattribute/validator.go:203-232 @ v1.32.0`).
 fn search_attribute_sizes(attributes: &proto_common::SearchAttributes) -> SearchAttributeSizes {
     SearchAttributeSizes {
         keys: attributes.indexed_fields.len(),
@@ -7169,7 +7171,7 @@ fn search_attribute_sizes(attributes: &proto_common::SearchAttributes) -> Search
             .iter()
             .map(|(key, payload)| (key.clone(), payload.data.len()))
             .collect(),
-        total: attributes.encoded_len(),
+        total: go_payload_map_size(&attributes.indexed_fields),
     }
 }
 
@@ -7195,7 +7197,7 @@ fn upserted_field_sizes(
                     key.clone(),
                     PayloadSize {
                         data: payload.data.len(),
-                        encoded: payload.encoded_len(),
+                        encoded: payload.go_size(),
                     },
                 )
             })
@@ -9831,7 +9833,7 @@ pub fn update_request_to_edge(
     }
     let input_msg = Some(input_msg);
     let request_bytes = request.map_or(0, |request| {
-        u64::try_from(prost::Message::encoded_len(request)).unwrap_or(u64::MAX)
+        u64::try_from(request.go_size()).unwrap_or(u64::MAX)
     });
     // Callbacks are not registered, but a request carrying them without a
     // request id is still refused. The refusal is the last of the update's

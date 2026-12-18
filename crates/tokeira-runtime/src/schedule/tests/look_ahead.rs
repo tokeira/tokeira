@@ -97,6 +97,7 @@ fn windows_and_the_look_ahead_answer_as_one_search() {
                 &entry.jitter_seed(),
                 limits,
                 carried,
+                None,
             );
             times.extend(&window.times);
             warnings.extend(&window.warnings);
@@ -213,6 +214,59 @@ async fn a_delayed_paused_tick_keeps_the_jittered_time_after_its_window() {
     store.background_searches_settled().await;
     assert_eq!(wakeup, Wakeup::At(due));
     assert_eq!(times, [due]);
+}
+
+#[test]
+fn paused_window_keeps_only_the_preview_but_walks_as_far_as_an_active_window() {
+    let at = |second| START + Duration::seconds(second);
+    for held in [0, 4, SCHEDULE_DESCRIBE_ACTION_COUNT] {
+        for jitter in [None, Some(Duration::seconds(1))] {
+            let mut entry = excluding("jittered", 1, (1, 1));
+            entry.namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+            entry.spec.exclude_calendars[0].second = every(41, 44);
+            entry.spec.jitter = jitter;
+            let seed = entry.jitter_seed();
+            let action = |second| apply_jitter(at(second), jitter, &seed);
+            let last = at(held as i64) + Duration::milliseconds(999);
+            entry.info.search.preview_prefix = (1..=held as i64).map(action).collect();
+            entry.info.search.wakeup = Wakeup::At(action(held as i64 + 1));
+            let now = if jitter.is_some() { at(60) } else { at(43) };
+            let (_, full) = entry.window(last, now, Wake::Timer);
+            assert!(full.times.len() > SCHEDULE_DESCRIBE_ACTION_COUNT);
+
+            entry.state.paused = true;
+            let (wakeup, mut bounded) = entry.window(last, now, Wake::Timer);
+            let room = SCHEDULE_DESCRIBE_ACTION_COUNT - held;
+            assert_eq!(bounded.times.len(), room);
+            assert_eq!(bounded.times, full.times[..room]);
+            assert_eq!(bounded.first_nominal, full.first_nominal);
+            assert_eq!(bounded.warnings, full.warnings);
+            assert_eq!(bounded.exceeded, full.exceeded);
+            assert_eq!(bounded.unfinished, full.unfinished);
+            assert_eq!(bounded.excluded, full.excluded);
+            assert_eq!(bounded.next, full.next);
+            if jitter.is_some() {
+                assert_eq!(wakeup, Wakeup::At(full.next.expect("pending jitter")));
+            } else {
+                assert_eq!(full.excluded, 3);
+                assert_eq!(
+                    wakeup,
+                    Wakeup::Ahead {
+                        from: now,
+                        through: now,
+                        excluded: 0
+                    }
+                );
+            }
+            entry.advance_processed(now, &mut bounded.times, Wake::Timer);
+            assert!(bounded.times.is_empty());
+            assert_eq!(entry.info.missed_catchup_window, 0);
+            let expected: Vec<_> = (1..=SCHEDULE_DESCRIBE_ACTION_COUNT as i64)
+                .map(action)
+                .collect();
+            assert_eq!(entry.info.search.preview_prefix, expected);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1238,4 +1292,47 @@ async fn skip_uses_the_result_of_a_refused_start_and_the_old_limit() {
     );
     assert_eq!(current.info.overlap_skipped, 0);
     shutdown(Arc::get_mut(&mut runtime).unwrap()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopped_previews_keep_misses_without_searching_again() {
+    for (hard_limit, paused) in [(false, false), (true, false), (true, true)] {
+        let clock = TestClock::new();
+        let start = clock.now();
+        let store = ScheduleStore::new();
+        let mut entry = excluding("stopped", 1, (15, 30));
+        entry.spec.exclude_calendars[0].month = every(11, 11);
+        entry.info = ScheduleInfo::new(start);
+        entry.state.paused = paused;
+        entry.policies.catchup_window = Duration::seconds(10);
+        if !hard_limit {
+            entry.spec.end_time = Some(start + Duration::seconds(12));
+        }
+        let (namespace, id) = keys(&entry);
+        store.create(entry).unwrap();
+        let read = || store.describe(namespace, &id).unwrap();
+        tokio::time::advance(StdDuration::from_secs(90_000)).await;
+        assert!(store.due_times(&read(), start, clock.now()).is_empty());
+        store.background_searches_settled().await;
+        let stopped = read();
+        assert_eq!(stopped.info.missed_catchup_window == 0, paused);
+        assert_eq!(
+            stopped.info.search.wakeup,
+            if hard_limit {
+                Wakeup::LimitExceeded
+            } else {
+                Wakeup::Exhausted
+            }
+        );
+        let searches = probe::NEXT_TIME_SEARCHES.get();
+        let expected: Vec<_> = (1..=10).map(|n| start + Duration::seconds(n)).collect();
+        assert_eq!(stopped.held_future_action_times(10), Some(expected.clone()));
+        assert_eq!(stopped.list_future_action_times(5), expected[..5]);
+        assert_eq!(stopped.info.search.preview_prefix.len(), 10);
+        let resumed = store
+            .pause_and_unpause(namespace, &id, None, Some("active".into()), clock.now())
+            .unwrap();
+        assert_eq!(resumed.future_action_times(10).is_empty(), paused);
+        assert_eq!(probe::NEXT_TIME_SEARCHES.get(), searches);
+    }
 }

@@ -32,6 +32,7 @@
 pub mod conversions;
 pub mod failure_limits;
 pub mod internal;
+pub mod payload_size;
 pub mod public;
 
 /// Tokeira-owned provider-neutral Worker Compute Controller contract.

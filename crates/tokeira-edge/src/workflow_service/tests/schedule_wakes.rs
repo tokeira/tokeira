@@ -714,3 +714,103 @@ async fn overlap_targets_the_run_that_was_still_starting_at_receipt() {
         assert!(!entry.info.running_workflows.contains(first));
     }
 }
+
+async fn missed_while_running(buffer: bool) -> Scheduler {
+    let mut scheduler = Scheduler::new(false).await;
+    let mut entry = scheduler.entry();
+    entry.policies.catchup_window = Duration::seconds(10);
+    scheduler
+        .store
+        .replace(entry, false, scheduler.clock.now())
+        .unwrap();
+    let trigger = || SchedulePatch {
+        trigger_immediately: Some(TriggerImmediatelyRequest {
+            overlap_policy: ScheduleOverlapPolicy::BufferOne as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    scheduler.patch(trigger()).await;
+    if buffer {
+        scheduler.through(1).await;
+        scheduler.patch(trigger()).await;
+        assert_eq!(scheduler.entry().info.buffer_size, 1);
+    }
+    scheduler
+        .clock
+        .advance(if buffer { 30_000 } else { 31_000 });
+    evaluate_all_schedules(
+        &scheduler.store,
+        &scheduler.runtime,
+        scheduler.last_tick,
+        scheduler.clock.now(),
+    )
+    .await;
+    scheduler.last_tick = scheduler.clock.now();
+    let running = scheduler.entry().info;
+    assert_eq!(running.running_workflows.len(), 1);
+    assert_eq!(running.missed_catchup_window, 1);
+    scheduler.through(32).await;
+    assert_eq!(scheduler.entry().info.missed_catchup_window, 1);
+    terminate_workflows(
+        &scheduler.runtime,
+        &scheduler.entry().info.running_workflows,
+        RequestContext::unattributed(scheduler.clock.now()),
+    )
+    .await;
+    scheduler
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watched_completion_recounts_a_miss_once_without_a_due_timer() {
+    let mut scheduler = missed_while_running(true).await;
+    scheduler.through(33).await;
+    scheduler.settle_starts().await;
+    assert_eq!(scheduler.entry().info.action_count, 2);
+    assert_eq!(scheduler.entry().info.missed_catchup_window, 2);
+    scheduler.through(34).await;
+    assert_eq!(scheduler.entry().info.missed_catchup_window, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_refresh_recounts_a_miss_after_returning_the_snapshot() {
+    let mut scheduler = missed_while_running(false).await;
+    let filtered = scheduler.describe().await.info.unwrap();
+    assert!(filtered.running_workflows.is_empty());
+    assert_eq!(filtered.missed_catchup_window, 1);
+    scheduler.through(33).await;
+    assert_eq!(
+        scheduler
+            .describe()
+            .await
+            .info
+            .unwrap()
+            .missed_catchup_window,
+        2
+    );
+    scheduler.through(34).await;
+    assert_eq!(scheduler.entry().info.missed_catchup_window, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watcher_and_refresh_share_one_wake_even_at_the_last_tick() {
+    let scheduler = missed_while_running(true).await;
+    assert!(
+        scheduler
+            .describe()
+            .await
+            .info
+            .unwrap()
+            .running_workflows
+            .is_empty()
+    );
+    evaluate_all_schedules(
+        &scheduler.store,
+        &scheduler.runtime,
+        scheduler.last_tick,
+        scheduler.clock.now(),
+    )
+    .await;
+    scheduler.settle_starts().await;
+    assert_eq!(scheduler.entry().info.missed_catchup_window, 2);
+}

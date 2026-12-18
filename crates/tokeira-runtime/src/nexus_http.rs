@@ -39,6 +39,7 @@ use std::sync::{
 };
 use time::Duration;
 use tokeira_kernel::{Link, LinkWorkflowEventReference};
+use tokeira_proto::payload_size::GoSize;
 use tokeira_types::{Payload, Payloads};
 use url::Url;
 
@@ -1165,11 +1166,11 @@ async fn read_response_body_limited(mut response: reqwest::Response, url: &Url) 
 
 /// Enforce the per-event blob limit on the client-visible protobuf payload rather
 /// than its raw HTTP bytes. Content-type metadata contributes to protobuf size, which
-/// is why a response just below the raw 2 MiB cap can still fail in v1.31.0
-/// (`components/nexusoperations/executors.go:313-316 @ v1.31.0`).
+/// is why a response just below the raw 2 MiB cap can still fail
+/// (`components/nexusoperations/executors.go:312 @ v1.32.0`).
 fn ensure_successful_payload_size(result: &Payloads) -> Result<()> {
     if result.0.iter().any(|payload| {
-        tokeira_proto::conversions::common::payload_from_domain(payload).encoded_len()
+        tokeira_proto::conversions::common::payload_from_domain(payload).go_size()
             > NEXUS_PAYLOAD_SIZE_LIMIT
     }) {
         return Err(NexusResponseError::TooLarge.into());
@@ -1602,6 +1603,31 @@ mod tests {
     // the PascalCase shorthand `WorkflowExecutionStarted` because Temporal's
     // `EventType.String()` is custom (NOT the SCREAMING_CASE protojson name).
     const HANDLER_LINK_HEADER: &str = "<temporal:///namespaces/handler-ns/workflows/handler-wf-id/handler-run-id/history?eventType=WorkflowExecutionStarted&referenceType=EventReference>; type=\"temporal.api.common.v1.Link.WorkflowEvent\"";
+
+    #[test]
+    fn a_nexus_result_counts_empty_metadata_at_the_payload_limit() {
+        for size in [
+            NEXUS_PAYLOAD_SIZE_LIMIT - 1,
+            NEXUS_PAYLOAD_SIZE_LIMIT,
+            NEXUS_PAYLOAD_SIZE_LIMIT + 1,
+        ] {
+            // The map entry takes nine bytes including its empty value.
+            // Just below 2 MiB the data field has a three-byte length.
+            let payload = tokeira_proto::common::Payload {
+                metadata: [("key".into(), Vec::new())].into(),
+                data: vec![0; size - 9 - 4],
+                ..Default::default()
+            };
+            assert_eq!(payload.encoded_len() + 2, size);
+            let result = Payloads(vec![tokeira_proto::conversions::common::payload_to_domain(
+                &payload,
+            )]);
+            assert_eq!(
+                ensure_successful_payload_size(&result).is_err(),
+                size > NEXUS_PAYLOAD_SIZE_LIMIT
+            );
+        }
+    }
 
     #[test]
     fn decodes_workflow_event_link_header() {

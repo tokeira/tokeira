@@ -1060,13 +1060,16 @@ even when only the action, policies or state change. For example, after an
 update to the notes alone, the next tick can count a second hard stop or
 warn again for the same time. A patch, including a pause or unpause, leaves
 the cache in place (`service/worker/scheduler/workflow.go:426-430,465-518,593-596,611-628,995-1011 @ v1.32.0`).
-The driver distinguishes a stop at the exclusion limit from the end
-of a finite calendar. Describe in v1.32.0 runs a pure search on every
-call (`service/worker/scheduler/workflow.go:1112-1125,1152-1155 @ v1.32.0`).
-Tokeira reuses a recorded limit stop so repeated reads cannot spend the
-entire exclusion limit on each call. Even a paused describe or list needs
-no search permit at that stop. At the calendar's end a paused preview can
-still show a final time that the maintenance tick passed.
+Describe and list include the times between the workflow cursor and
+the stop. For example, a final time missed during an outage remains
+visible even after the driver exhausts the calendar. The driver keeps
+the first ten such times across windows, enough for describe and the
+five shown by list. An admission, a wake that skips the range or a
+replacement clears them. A held answer covering the request also
+applies at a stop. Neither read needs a search permit there. Retention
+asks for a time after the elapsed range, so those earlier times cannot
+extend the schedule's lifetime
+(`service/worker/scheduler/workflow.go:206-209,305-325,1107-1155,1219,1679-1691 @ v1.32.0`).
 
 **The last processed time.** Describe and list start at the schedule's
 last processed time. For example, at 15.5 they still show a nominal start
@@ -1085,6 +1088,18 @@ patch or the next timer at 42.530 counts 19.389 again. Admitting 42.530
 moves the cursor past both times. A trigger or backfill wakes the workflow
 as part of its patch. An update wakes it under the old definition
 (`service/worker/scheduler/workflow.go:305-335,708-740,779-787,811-844,1088-1099 @ v1.32.0`).
+
+A buffered start makes the scheduler watch the first running workflow.
+Its completion wakes the schedule. Describe also requests a wake when
+it removes a workflow from the response. It returns the count from
+the query, before the refresh. Both events set one pending flag on the
+schedule. The dispatch turn consumes it together with any due timer,
+so a completion and refresh observed together recount the prefix once.
+A late describe cannot wake a new schedule under the same ID because
+it must match the original schedule's dispatch lock. Polling a run
+without a watcher or refresh leaves the count alone
+(`service/frontend/workflow_handler.go:4516-4550` and
+`service/worker/scheduler/workflow.go:383-388,789-790,836-844,1031-1037,1447-1458 @ v1.32.0`).
 
 The elapsed search caches the number of misses between the cursor and
 the end of its walk. Each wake adds that prefix in constant time. A patch
@@ -1609,6 +1624,25 @@ retry rules and feature switches.
 
 ### Oversized failures (Requirement 26)
 
+Size checks use the protobuf size Go reports. For example, a metadata
+entry with an empty value still carries the value tag and length.
+If the payload grows from 127 to 129 bytes, its enclosing length takes
+one more byte too. `tokeira_proto::payload_size` measures maps from the
+inside out, including details, encoded attributes and every failure cause.
+Retry storage decodes the failure for measurement and keeps the original
+bytes when it fits. The same measurements apply to workflow starts,
+signals, queries, activity fields, command payloads, search attribute
+totals, update requests and Nexus inputs and results. Marker details
+charge bare keys and whole payload lists. An upsert's initial check
+charges only key and data lengths
+(`service/history/api/create_workflow_util.go:310-319`,
+`service/history/workflow/update/registry.go:418-430`,
+`common/util.go:679-686`, `common/searchattribute/validator.go:203-232`,
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1034,1430-1438`,
+`service/frontend/nexus_handler.go:442` and
+`components/nexusoperations/executors.go:312 @ v1.32.0`,
+`google.golang.org/protobuf/internal/impl/codec_map.go:92-112` at v1.36.11).
+
 The edge and runtime check the original protobuf size once. The edge replaces
 a worker's failure above 2 MiB and passes 512 KiB to
 `tokeira_proto::failure_limits::oversized_failure`. Workflow and standalone
@@ -1952,13 +1986,14 @@ local fallback and conversion to failure.
 ### Property 28: Oversized failures keep the longest prefixes in field order
 
 *For any* activity failure, retry storage SHALL preserve its bytes through
-4 KiB and keep a retryable server failure with a cause above that threshold.
+4 KiB measured by Go and keep a retryable server failure with a cause above
+that threshold.
 *For any* failure and truncation budget, each retained string SHALL be the
 longest UTF-8 prefix allowed by the bytes left after earlier fields. Each
 level SHALL keep only application or server information with its original
 retry flag and follow a nested cause exactly when its budget and depth allow.
 
-**Validates: Requirements 26.1, 26.3, 26.4**
+**Validates: Requirements 26.1, 26.3, 26.4, 26.5**
 
 ### Property 29: Only consecutive excluded candidates count
 

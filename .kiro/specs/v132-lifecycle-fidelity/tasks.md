@@ -981,6 +981,20 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       for a held start skips its trigger and backfills on shutdown.
     - _Requirements: 27.7_
 
+- [x] 18. Schedule wakes, previews and protobuf size checks
+  - [x] 18.1 Recount missed times on completion and refresh
+    - DONE. A watched completion and a refresh from describe reuse
+      the missed count once per wake. Clock tests cover both paths.
+    - _Requirements: 27.7_
+  - [x] 18.2 Keep visible times at a search stop
+    - DONE. Describe and list use the held times before either stop.
+      Tests check both caps without another search.
+    - _Requirements: 27.5, 27.7, 27.8_
+  - [x] 18.3 Count default map fields in payloads, memos and failures
+    - DONE. Command size tests encode both map fields explicitly.
+      Boundary tests cover nested failures and enclosing lengths.
+    - _Requirements: 13.8, 26.1, 26.2, 26.5_
+
 ## Task Dependency Graph
 
 ```json
@@ -1024,7 +1038,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "17.7": ["17.6"], "17.8": ["17.4", "17.7"], "17.9": ["17.3", "17.8"],
   "17.10": ["17.9"], "17.11": ["17.6", "17.10"],
   "17.12": ["17.10", "17.11"], "17.13": ["17.10", "17.11"], "17.14": ["17.10"],
-  "17.15": ["17.14"]
+  "17.15": ["17.14"],
+  "18.1": ["17.11"], "18.2": ["17.4"], "18.3": ["14.3"]
 }
 ```
 

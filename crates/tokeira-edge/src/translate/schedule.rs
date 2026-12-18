@@ -23,6 +23,9 @@ use tokeira_proto::{
         to_proto_timestamp,
     },
     enums,
+    payload_size::{
+        GoSize, go_map_entry_size, go_payload_map_size, length_delimited_size, string_field_size,
+    },
     public::temporal::api::{
         common::v1 as common,
         schedule::{v1 as proto_schedule, v1::schedule_action},
@@ -31,7 +34,7 @@ use tokeira_proto::{
     },
     workflowservice,
 };
-use tokeira_runtime::schedule as domain;
+use tokeira_runtime::schedule::{self as domain, SCHEDULE_DESCRIBE_ACTION_COUNT};
 use tokeira_types::{
     Memo, NamespaceId, RetryPolicy, SearchAttributes, TaskQueueName, WorkflowId, WorkflowType,
 };
@@ -41,8 +44,7 @@ use crate::{
     grpc::{
         payload_limits::{
             BLOB_SIZE_EXCEEDS_LIMIT, MEMO_SIZE_EXCEEDS_LIMIT, blob_exceeds_limit,
-            go_map_entry_size, go_payload_map_size, go_payload_size, length_delimited_size,
-            memo_exceeds_limit, memo_size_limit_error, string_field_size,
+            memo_exceeds_limit, memo_size_limit_error,
         },
         translate::{
             MAX_ID_LENGTH_LIMIT, exceeds_maximum_allowed_length, validate_user_task_queue,
@@ -61,10 +63,6 @@ const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
 /// `FutureActionCountForList`, `service/worker/scheduler/workflow.go:207-209,
 /// 1218-1219 @ v1.32.0`). Describe keeps ten of each.
 pub(crate) const SCHEDULE_LIST_ACTION_COUNT: usize = 5;
-
-/// Describe shows ten future action times (`FutureActionCount`,
-/// `service/worker/scheduler/workflow.go:206, 1155 @ v1.32.0`).
-const SCHEDULE_DESCRIBE_ACTION_COUNT: usize = 10;
 
 /// The most schedules one ListSchedules page holds (the default of
 /// `frontend.visibilityMaxPageSize`, `common/dynamicconfig/constants.go:709-713
@@ -732,7 +730,7 @@ fn validate_update_payload(request: &workflowservice::UpdateScheduleRequest) -> 
         .memo
         .as_ref()
         .map_or(0, |memo| go_payload_map_size(&memo.fields))
-        + start.input.as_ref().map_or(0, go_payloads_size);
+        + start.input.as_ref().map_or(0, GoSize::go_size);
     if blob_exceeds_limit(payload_size, "UpdateSchedule") {
         return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
     }
@@ -829,7 +827,7 @@ fn full_update_request_size(request: &workflowservice::UpdateScheduleRequest) ->
 /// The encoded length of a schedule after v1.32.0 puts its spec in canonical
 /// form, as Go's encoding gives it: the action's
 /// payloads, memo, search attributes and header are measured as Go writes
-/// their maps ([`go_payload_size`]). The spec, policies and state hold no
+/// their maps ([`GoSize`]). The spec, policies and state hold no
 /// map, so prost encodes them to the same length.
 fn canonical_schedule_size(schedule: Option<&proto_schedule::Schedule>) -> usize {
     let spec = schedule.and_then(|schedule| schedule.spec.as_ref());
@@ -846,16 +844,8 @@ fn canonical_schedule_size(schedule: Option<&proto_schedule::Schedule>) -> usize
     spec.map_or(0, |spec| prost::encoding::message::encoded_len(1, spec)) + other_fields
 }
 
-fn go_payloads_size(payloads: &common::Payloads) -> usize {
-    payloads
-        .payloads
-        .iter()
-        .map(|payload| length_delimited_size(1, go_payload_size(payload)))
-        .sum()
-}
-
 /// A start action's length as Go encodes it: the fields that hold payloads
-/// measured with [`go_payload_size`], every other field as prost encodes it,
+/// measured with [`GoSize`], every other field as prost encodes it,
 /// to the same length.
 fn go_new_workflow_execution_info_size(info: &workflow::NewWorkflowExecutionInfo) -> usize {
     use prost::encoding::message::encoded_len;
@@ -873,7 +863,7 @@ fn go_new_workflow_execution_info_size(info: &workflow::NewWorkflowExecutionInfo
     let go_payload_fields = info
         .input
         .as_ref()
-        .map_or(0, |v| length_delimited_size(4, go_payloads_size(v)))
+        .map_or(0, |v| length_delimited_size(4, v.go_size()))
         + info.memo.as_ref().map_or(0, |v| {
             length_delimited_size(11, go_payload_map_size(&v.fields))
         })
@@ -888,10 +878,10 @@ fn go_new_workflow_execution_info_size(info: &workflow::NewWorkflowExecutionInfo
                 14,
                 v.summary
                     .as_ref()
-                    .map_or(0, |p| length_delimited_size(1, go_payload_size(p)))
+                    .map_or(0, |p| length_delimited_size(1, p.go_size()))
                     + v.details
                         .as_ref()
-                        .map_or(0, |p| length_delimited_size(2, go_payload_size(p))),
+                        .map_or(0, |p| length_delimited_size(2, p.go_size())),
             )
         });
     prost::Message::encoded_len(info) - prost_payload_fields + go_payload_fields

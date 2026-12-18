@@ -1,179 +1,121 @@
 # 025 System Services
 
-**Status:** draft for architecture review  
-**Related docs:** [000-overview](000-overview.md), [035-placement-and-membership](035-placement-and-membership.md), [045-autoscaling-on-ecs-ec2](045-autoscaling-on-ecs-ec2.md), [055-admission-control](055-admission-control.md), [075-archival-to-s3](075-archival-to-s3.md)
+**Status:** describes the services Tokeira runs on `main`  
+**Related docs:** [000-overview](000-overview.md), [010-history-as-authority](010-history-as-authority.md), [035-placement-and-membership](035-placement-and-membership.md), [045-autoscaling-on-ecs-ec2](045-autoscaling-on-ecs-ec2.md), [070-projection-plane](070-projection-plane.md), [075-archival-to-s3](075-archival-to-s3.md), [090-failover-and-recovery](090-failover-and-recovery.md)
 
 ## Purpose
 
-Temporal includes a **Worker Service** for internal background Workflows.[^temporal-server] Tokeira needs an equivalent capability, but it should not simply reproduce Worker Service as a fourth core correctness plane.
+A durable execution engine does work that no caller waits for. It fires schedules, works through batch operations, reclaims deleted namespaces, tracks worker deployments, and carries out a closing parent's policy for its children.
 
-The question is not "should Tokeira have background work?" It obviously should. The question is **which background work belongs in plain services, and which belongs in durable internal workflows?**
+Temporal hosts this background processing on its Worker Service.[^temporal-server] Much of it runs there as system workflows: ordinary workflows such as `temporal-sys-delete-namespace-workflow` (`service/worker/deletenamespace/workflow.go @ v1.31.0`).
 
-## Design claim
+Tokeira runs no system workflows. This page says where each kind of background work runs instead, where its state lives, and what Tokeira does not provide.
 
-Tokeira should have a **System Services layer**, not a monolithic Worker Service.
+## The rule
 
-That layer should contain two categories of jobs:
+Background state lives in one of three places, chosen by what the work belongs to.
 
-1. **control services** for hot-path or near-hot-path mechanics,
-2. **system workflows** for long-running, auditable, restart-friendly platform operations.
+1. **A run's committed state.** Some work follows from a run's transition: a timer firing, a timeout, a child start, a signal to another workflow, a closing parent's policy. Its state is derived from the run's committed state, or kept as an intent row committed with the run's close. After a crash, the next owner finds the work again in storage. History stays the authority.
+2. **One durable record, changed by compare-and-set.** Other work belongs to no single run: a worker deployment, a namespace being deleted, the routing map. Its state is one record in storage. Every change loads the record with its revision or conflict token, decides with a pure function, and commits only if the revision hasn't moved. A change that loses the race reloads and decides again. Work that touches many runs goes through them a page at a time from such a record. `crates/tokeira-runtime/src/deployment_registry.rs` is the pattern.
+3. **Process memory**, only for state that can be rebuilt or carries no correctness weight: brokers, deadline trackers, drain flags, membership views.
 
-The distinction matters because durable workflows are excellent for orchestration and audit, but they are the wrong tool for everything.
+Schedules and batch operations don't meet the rule. Their state is held in process memory and isn't durable; their sections below say what that means.
 
-## What should remain plain services
+## Why not system workflows
 
-The following concerns should stay as ordinary services or loops, not durable workflows:
+History is the authority for every user run ([010-history-as-authority](010-history-as-authority.md)). A system workflow keeps control-plane state in the history of a synthetic run. The platform's own decisions would then share the transition log, storage, admission and failure modes of tenant work, and the engine would depend on its own workflow execution to stay healthy.
 
-- shard/bundle placement control,
-- lease acquisition and renewal,
-- edge admission and load shedding,
-- delivery-broker control loops,
-- DSQL connection-budget control,
-- runtime auto-tune,
-- autoscaling decisions.
+A compare-and-set record keeps each control-plane decision small, readable in one place, and independent of workflow execution. The public behaviour still matches v1.31.0; only the mechanism differs.
 
-These are short-cycle control problems. They need low-latency response and should not depend on going through the durable execution engine to keep the durable execution engine healthy.
+## Services beside the engine
 
-## What should become system workflows
+### Placement controller (`tokeira-controller`)
 
-The following concerns are a good fit for durable internal workflows:
+A plain service, built as `apps/tokeira-controller`. It:
 
-- namespace bootstrap or delayed namespace teardown,
-- batch operations that span many executions,
-- archival orchestration,
-- history/export verification and repair,
-- large projection backfills,
-- tenant migration or repartitioning jobs,
-- compliance or retention jobs that run for a long time and need auditable progress.
+- tracks live membership from runtime heartbeats,
+- computes placement and publishes the routing map as a generation committed by compare-and-set (`crates/tokeira-controller/src/generation.rs`),
+- records drain intent and each node's reported drain state, so the autoscaler can wait for a node's own safe-to-terminate verdict.
 
-These jobs benefit from:
+It owns no correctness. Every commit is fenced by its shard's DSQL lease ([035-placement-and-membership](035-placement-and-membership.md)).
 
-- retries,
-- resumability,
-- explicit history,
-- operator visibility,
-- long waits,
-- human or external approvals.
+### Autoscaler (`tokeira-autoscaler`)
 
-If DSQL storage cost is acceptable, that is a strong argument for using Tokeira itself for these system jobs rather than building a separate, less observable job framework.
+A plain service with three control loops: replica scaling, runtime scale-out, and runtime retirement. One instance leads at a time. Leadership is a shard lease on a bundle reserved for the autoscaler, the same lease mechanism that fences runtime shards ([045-autoscaling-on-ecs-ec2](045-autoscaling-on-ecs-ec2.md)).
 
-## Architectural rule
+## Work inside every runtime node
 
-The clean rule is:
+Each `tokeirad` runs these background tasks. None of them keeps state that only memory knows: after a crash, the next owner finds the work again in storage.
 
-> **Do not put hot-path mechanics into system workflows.**  
-> **Do put long-running operational orchestration into system workflows when durability and auditability matter.**
+| Work | Where its state lives | Code |
+|---|---|---|
+| Shard recovery and lease renewal | The transition log; derived delivery and timeout state is rebuilt from it when a node takes a shard | `crates/tokeira-runtime/src/recovery.rs` |
+| Timers | Due timers in storage, read in fire-time order | `crates/tokeira-runtime/src/scanner.rs` |
+| Workflow-task, activity and Nexus timeouts | The runs' committed state; in-memory deadline indexes are rebuilt from it at takeover | `crates/tokeira-runtime/src/wft_timeout.rs`, `activity_timeout.rs`, `nexus.rs` |
+| Child starts, external signals and cancels, Nexus operations, completion callbacks, parent close | The source run's committed state and close intent; executors deliver each effect and retire it on a definitive outcome | `crates/tokeira-runtime/src/publisher.rs`, `publisher/outbound/` |
+| Purging deleted runs | A bulk-write record for each run being purged | `crates/tokeira-runtime/src/purge.rs` |
+| Visibility projection | The projection log; one projector per partition | `crates/tokeira-projection/src/projector.rs` |
 
-This keeps the runtime/control plane fast while still taking advantage of the platform’s own durable execution model.
+**Parent close.** Temporal hands a close with many children (at least `ParentClosePolicyThreshold`) to the `parentclosepolicy` system workflow (`service/history/transfer_queue_active_task_executor.go:1792-1833 @ v1.31.0`). Tokeira commits the close's obligation to each child as intent with the close. The close executor works through those obligations in bounded batches, and each is retired only on a definitive outcome (`crates/tokeira-runtime/src/publisher/outbound/close.rs`).
 
-## Recommended service definitions
+**Workflow deletion.** `DeleteWorkflowExecution`'s first transaction makes the run unreachable and records it for purging. The purger then removes the remaining rows table by table, in transactions small enough for DSQL. Every step is safe to repeat. A node that takes over a shard hands every record it finds back to its purger.
 
-### `tokeira-controller`
+## Control-plane services
 
-Plain service.
+### Worker deployments
 
-Responsibilities:
+Temporal runs Worker Deployments as system workflows (`service/worker/workerdeployment/workflow.go @ v1.31.0`).
 
-- placement planning,
-- bundle movement,
-- routing-map publication,
-- admission policy distribution,
-- autoscaler coordination.
+Tokeira keeps each deployment as one record in `WorkerDeploymentRepository`, owned by `DeploymentRegistry` (`crates/tokeira-runtime/src/deployment_registry.rs`). Every mutation loads the record with its conflict token, checks every precondition against that exact snapshot, and commits only if the token still matches. A lost race reloads and checks again, so a request that the fresher record would refuse never leaves a partial change.
 
-This service does not own correctness; DSQL lease fencing still does.
+Version drainage needs no background loop. A describe or list that reads a deployment whose drainage refresh is due recomputes it and commits the result through the same compare-and-set.
 
-### `tokeira-system`
+### Namespace deletion
 
-Durable internal workflow service.
+Temporal runs `temporal-sys-delete-namespace-workflow` and its reclaim child (`service/worker/deletenamespace/ @ v1.31.0`).
 
-Responsibilities:
+In Tokeira, `DeleteNamespace` marks and renames the namespace, and writes a deletion onto the namespace record, conditioned on the revision it read. The deletion holds the requested delay and, once chosen, the removal deadline. The RPC answers at that point.
 
-- run internal system workflows,
-- host system task queues,
-- expose operator-visible progress,
-- isolate internal workflow execution from tenant workloads.
+A background task then:
 
-This is the nearest conceptual equivalent to Temporal’s Worker Service, but it is narrower and more deliberate.
+1. lists the namespace's runs and deletes each one, purging it before the next, until a listing finds none;
+2. commits the removal deadline, once, by revision check;
+3. waits for the deadline, and removes the record.
 
-### `tokeira-archival`
+Several nodes may work on the same deletion at once. Run deletion and record removal are idempotent, and only a successful revision check chooses the deadline. A node that starts with background work resumes every namespace record that still carries a deletion (`crates/tokeira-edge/src/operator_service.rs`).
 
-Plain service, optionally using system workflows for orchestration.
+### Search attributes
 
-Responsibilities:
+Temporal can run `temporal-sys-add-search-attributes-workflow` for `AddSearchAttributes` (`service/worker/addsearchattributes/workflow.go @ v1.31.0`).
 
-- consume archive candidates,
-- export closed execution data to S3,
-- verify archive manifests,
-- mark archival completion,
-- coordinate later hot-state pruning.
+In Tokeira, `AddSearchAttributes` registers the attribute with the visibility store inside the request, then adds it to the catalog. No background job is involved. The compatibility matrix (`crates/tokeira-compatibility/src/matrix.rs`) records search-attribute administration as experimental.
 
-This is separated because archival touches external object storage and should be paced independently of workflow execution.
+### Schedules
 
-## Why not one generic worker service
+Tokeira's schedule engine is native (`crates/tokeira-runtime/src/schedule.rs`). There is no `temporal-sys-scheduler` workflow to signal or inspect.
 
-Temporal’s current Worker Service is documented as the place for internal background Workflows.[^temporal-server] That makes sense in Temporal’s service topology, but Tokeira is already trying to reduce internal service coupling.
+Schedules are held in a process-memory store; concurrent edits are settled by an optimistic conflict token. Each node that runs background work evaluates its own store once a second. So a schedule exists only on the node that created it: another node neither sees it nor fires it, and the schedule is lost when that node stops. The compatibility matrix records restart durability as open.
 
-A single generic worker service would tend to blur three distinct things:
+### Batch operations
 
-- control loops,
-- durable internal orchestration,
-- external data movement.
+The node that accepts `StartBatchOperation` runs the batch as a task. It lists the matching runs through visibility, then applies the operation to each run at the requested rate, or 50 a second when none is given (`crates/tokeira-edge/src/batch_engine.rs`).
 
-Those three should scale, fail, and be admitted differently.
+The batch's state and counters are held in that node's memory (`crates/tokeira-runtime/src/batch.rs`). `DescribeBatchOperation`, `ListBatchOperations` and `StopBatchOperation` therefore answer only on that node, and the batch and its record are lost if the node stops. The compatibility matrix records batch operations as experimental.
 
-## Scheduling and isolation
+## Not provided
 
-System workflows should run in a dedicated namespace and on dedicated task queues.
+- **Archival.** No service exports closed runs to object storage. [075-archival-to-s3](075-archival-to-s3.md) is a proposal, and [005-decisions-and-boundaries](005-decisions-and-boundaries.md) lists archival as deferred.
+- **Retention.** A namespace's retention period is stored and reported, but nothing deletes a closed run when it passes. A closed run stays until `DeleteWorkflowExecution` removes it ([task types](../conformance/task-types.md)).
+- **Scanners.** Nothing corresponds to Temporal's scanner workflows, which scavenge task queues, history and executions (`service/worker/scanner/ @ v1.31.0`). Derived rows are rebuilt from the transition log when a node takes a shard.
+- **Replication and its DLQ.** Multi-cluster replication is out of scope ([005-decisions-and-boundaries](005-decisions-and-boundaries.md)).
 
-Recommended defaults:
+## Availability
 
-- namespace: `__tokeira_system`
-- task queues:
-  - `system/default`
-  - `system/archival`
-  - `system/backfill`
-  - `system/maintenance`
+What stops answering, and for how long:
 
-That gives clean observability and lets the platform enforce separate admission and concurrency limits for system work.
-
-## Storage implications
-
-Using Tokeira itself for system workflows means those workflows also write history to DSQL. That is acceptable if the platform is honest about what belongs there.
-
-The right trade is:
-
-- system workflows for low-volume, high-value operations,
-- plain services for high-frequency mechanics.
-
-This keeps DSQL storage growth moderate while still capturing the important operational jobs in a durable, inspectable form.
-
-## Failure semantics
-
-System workflows should be treated like tenant workflows in one important sense: they should survive restarts and operator interruptions.
-
-But they should be treated differently in two other senses:
-
-- they should not be allowed to starve tenant traffic,
-- they should be easier to pause, drain, or reschedule during maintenance.
-
-That implies dedicated admission classes and queue isolation.
-
-## Recommended first system workflows
-
-The first internal workflows I would actually implement are:
-
-1. archival orchestration,
-2. large visibility/projection backfills,
-3. batch workflow operations,
-4. namespace decommission jobs.
-
-These are all jobs where progress tracking and resumability matter more than raw dispatch latency.
-
-## Review questions
-
-1. Should `tokeira-system` be present from day one, or should the first milestone keep system jobs as plain services only?
-2. Do we want a single system namespace, or separate namespaces for platform and operator-run jobs?
-3. Which maintenance jobs should never be allowed to use durable workflows, even if they would be convenient?
+- **Namespace deletion** holds no request. `DeleteNamespace` answers once the record is marked. Reclaiming the runs afterwards takes time that grows with the namespace's runs, in a background task, and a node resumes unfinished deletions in the background after it starts.
+- **Schedules and batch operations** are lost when their node stops.
+- **Shard takeover** holds serving. A shard refuses work until its recovery sweep has re-read the runs that might hold a timeout and rewritten their derived rows. That wait grows with the data the shard holds. The [durable deadlines and immediate serving](../../.kiro/specs/durable-deadlines-immediate-serving/requirements.md) specification covers this wait.
 
 ## References
 

@@ -268,7 +268,7 @@ It does **not** mean preserving internal service boundaries or today’s exact q
 
 - Read [010-history-as-authority](010-history-as-authority.md) first if you want the core invariant.
 - Read [020-kernel](020-kernel.md) for the deterministic state transition contract.
-- Read [025-system-services](025-system-services.md) for the replacement of a Temporal-style Worker Service.
+- Read [025-system-services](025-system-services.md) for where Tokeira runs its background work, with no system workflows.
 - Read [030-runtime-lanes](030-runtime-lanes.md) and [040-delivery-broker](040-delivery-broker.md) for execution and polling.
 - Read the proposed [042-durable-actionable-state](042-durable-actionable-state.md) for durable dispatch, outbound operations and projection passes.
 - Read [035-placement-and-membership](035-placement-and-membership.md) and [037-dynamic-placement](037-dynamic-placement.md) for queue-aware placement, cell routing, and storage-aware rebalance.

@@ -454,13 +454,14 @@ where
         self.inner.find_latest_run(namespace_id, workflow_id).await
     }
 
-    async fn current_run_for_comparison(
+    async fn lookup_run(
         &self,
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
-    ) -> Result<Option<RunKey>> {
+        run_id: Option<RunId>,
+    ) -> Result<Option<tokeira_storage::RunLookup>> {
         self.inner
-            .current_run_for_comparison(namespace_id, workflow_id)
+            .lookup_run(namespace_id, workflow_id, run_id)
             .await
     }
 

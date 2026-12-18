@@ -17,11 +17,20 @@ const READ_HOT_STATE: &str =
 /// Bind both primary keys so even a hash join builds from at most one
 /// reservation. Publication moves the pointer and removes that reservation
 /// together, so a single statement sees the successor on either side.
-pub(super) const CURRENT_RUN_FOR_COMPARISON: &str =
-    "SELECT COALESCE(r.successor_run_key, c.run_key)
+pub(super) const LOOKUP_CURRENT_RUN: &str = "SELECT c.run_key, r.successor_run_key
      FROM current_execution c LEFT JOIN successor_reservation r
        ON r.key = $1 AND r.predecessor_run_key = c.run_key
      WHERE c.key = $1";
+
+/// COALESCE stops at a published hit, including a closed historical run.
+/// On a miss the reservation alone suffices. It fences pointer writers until
+/// publication, and `successor::freeze` requires a different successor key.
+/// Thus a different result is the reserved run's predecessor in this snapshot.
+pub(super) const LOOKUP_NAMED_RUN: &str = "SELECT COALESCE(
+        (SELECT run_key FROM workflow_hot WHERE run_key = $1),
+        (SELECT predecessor_run_key FROM successor_reservation
+         WHERE key = $2 AND successor_run_key = $1)
+     )";
 
 const READ_LEGACY_PROJECTION: &str =
     "SELECT partition_id, fanout, run_key, transition_seq, context_data, context_parts
@@ -302,18 +311,35 @@ impl DsqlRunRepository {
         })
     }
 
-    pub(super) async fn do_current_run_for_comparison(
+    pub(super) async fn do_lookup_run(
         &self,
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
-    ) -> Result<Option<RunKey>> {
-        record_dsql_operation!(self, "current_run_for_comparison", None, {
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        record_dsql_operation!(self, "lookup_run", None, {
             let mut permit = self.director.acquire(DbClass::Read).await?;
-            let row = sqlx::query_scalar::<_, Uuid>(CURRENT_RUN_FOR_COMPARISON)
-                .bind(Self::current_execution_key(namespace_id, workflow_id))
+            let key = Self::current_execution_key(namespace_id, workflow_id);
+            if let Some(id) = run_id {
+                let requested = RunKey::derive(namespace_id, workflow_id, id);
+                let published = sqlx::query_scalar::<_, Option<Uuid>>(LOOKUP_NAMED_RUN)
+                    .bind(requested.0)
+                    .bind(key)
+                    .fetch_one(permit.connection()?)
+                    .await?;
+                return Ok(published.map(|published| RunLookup {
+                    published: RunKey(published),
+                    reserved: (published != requested.0).then_some(requested),
+                }));
+            }
+            let row = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(LOOKUP_CURRENT_RUN)
+                .bind(key)
                 .fetch_optional(permit.connection()?)
                 .await?;
-            Ok(row.map(RunKey))
+            Ok(row.map(|(published, reserved)| RunLookup {
+                published: RunKey(published),
+                reserved: reserved.map(RunKey),
+            }))
         })
     }
 

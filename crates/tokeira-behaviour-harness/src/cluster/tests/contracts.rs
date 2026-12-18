@@ -551,6 +551,66 @@ async fn contract_accepts_invisible_split_and_rejects_observed_partial_or_unknow
 }
 
 #[tokio::test(start_paused = true)]
+async fn retried_start_binds_the_last_run_selected_before_replacement() {
+    for signalled in [false, true] {
+        let mut case = replacement_case(false, false, 2);
+        let Step::Call { mut call } = replacement(signalled, false) else {
+            unreachable!()
+        };
+        call.handle = "retry".into();
+        match &mut call.request {
+            RpcRequest::StartWorkflowExecution(r) => r.request_id = "retry".into(),
+            RpcRequest::SignalWithStartWorkflowExecution(r) => r.request_id = "retry".into(),
+            _ => unreachable!(),
+        }
+        case.scenario.steps.push(Step::Call { call });
+        let run = exploration::replay(&case).await.unwrap();
+        let expected = run.witness.unwrap();
+        assert_eq!(expected.contracts.len(), 2);
+        let mut trace = run.trace;
+        let invoke = trace
+            .iter()
+            .rposition(|e| matches!(e, Event::Invoke { .. }))
+            .unwrap();
+        let retry = trace.remove(invoke);
+        let Event::Invoke { task, .. } = &retry else {
+            unreachable!()
+        };
+        // Start the last call early enough to observe the first run before
+        // its replacement. Keep its real second lookup and write together.
+        let (at, mut read, completion) = trace
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| match event {
+                Event::Complete { call, completion }
+                    if call.method == "resolve_execution"
+                        && !completion.read_versions.is_empty() =>
+                {
+                    Some((at, call.clone(), completion.clone()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        read.key.ordinal += 10000;
+        read.origin = Some(task.clone());
+        trace.splice(
+            at..at,
+            [
+                retry,
+                Event::Enter(read.clone()),
+                Event::Complete {
+                    call: read,
+                    completion,
+                },
+            ],
+        );
+        let checked = witness::check(&trace).unwrap();
+        assert_eq!(checked.contracts.len(), 2);
+        assert_eq!(checked.contracts[1].roles, expected.contracts[1].roles);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn setup_calls_receive_the_same_public_contract() {
     let run = exploration::replay(&reset_case(false)).await.unwrap();
     let checked = run.witness.unwrap();

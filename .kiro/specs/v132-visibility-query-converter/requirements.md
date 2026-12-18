@@ -930,15 +930,23 @@ in development and in production, including the error that tells me how to fix i
     For example, if a workflow continues as new twice while a cancel
     acquires it, the third attempt cancels the third run. A cancel naming
     the first run alone succeeds without changing any run.
-29. WHEN query or either direction of history fills in an empty run ID,
-    THE server SHALL compare the published run with the current run and
-    any reservation before pinning the first matching run. IF the two
-    differ or the caller names the reserved successor, THE server SHALL
-    retry resolution within the same eight attempts and return
-    `Unavailable` on exhaustion. For example, history can follow the new
-    run ID in a continue-as-new event while publication is pending.
+29. WHEN a query, either direction of history, or an activity task
+    heartbeat, completion, failure or cancellation by ID has an empty
+    run ID, THE server SHALL pin the first run it resolves without a
+    pending successor reservation. IF publication is pending, THE server
+    SHALL retry only the lookup within the same eight attempts and return
+    `Unavailable` on exhaustion. For example, a completion by activity ID
+    waits for the successor and completes its activity.
 30. IF the running workflow selected for signal-with-start or
     update-with-start finishes before accepting the command and is still
     current, THE server SHALL resolve the start again under its reuse
     policy. For example, allowing duplicates starts a new run with the
     signal or update, and the finished run has neither.
+31. WHEN a call targets an explicit run ID, IF that ID names a reserved
+    successor, THEN THE server SHALL retry the same ID within the same
+    eight attempts and return `Unavailable` on exhaustion. This applies
+    to every call that selects a specific run, including query, history,
+    describe, signal, terminate, the admin mutable-state read, update
+    polling and activity task calls by ID. For example, history follows
+    the ID in a continue-as-new event even if that run closes before the
+    next attempt. An unrelated missing ID gives `NotFound`.

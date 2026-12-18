@@ -34,7 +34,8 @@ impl tokeira_clock::Clock for Clock {
 struct Gate {
     pauses: AtomicUsize,
     method: Mutex<Option<&'static str>>,
-    comparisons: Mutex<Vec<tokio::time::Instant>>,
+    resolution_reads: AtomicUsize,
+    lookups: Mutex<Vec<tokio::time::Instant>>,
     checked: Notify,
     resolved: Notify,
     resume: Notify,
@@ -64,8 +65,17 @@ impl StoreHook for Gate {
     }
 
     fn after(&self, call: &StoreCall, _: &StoreCompletion) {
-        if call.key.task == TaskKey::root("caller") && call.method == "current_run_for_comparison" {
-            self.comparisons
+        if call.key.task != TaskKey::root("caller") {
+            return;
+        }
+        if matches!(
+            call.method.as_str(),
+            "lookup_run" | "find_latest_run" | "resolve_execution"
+        ) {
+            self.resolution_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        if call.method == "lookup_run" {
+            self.lookups
                 .lock()
                 .unwrap()
                 .push(tokio::time::Instant::now());
@@ -468,7 +478,7 @@ async fn two_moves_land_on_the_third_run() {
         .await
         .unwrap();
         assert_eq!(f.current().await.status, ExecutionStatus::Terminated);
-        assert_eq!(f.gate.comparisons.lock().unwrap().len(), 2);
+        assert_eq!(f.gate.lookups.lock().unwrap().len(), 2);
     })
     .await;
 }
@@ -487,7 +497,7 @@ async fn eight_moves_exhaust_the_client_budget() {
             "unable to locate current workflow execution"
         );
         assert!(f.current().await.is_open());
-        let times = f.gate.comparisons.lock().unwrap();
+        let times = f.gate.lookups.lock().unwrap();
         assert_eq!(times.len(), 8);
         for (pair, nominal) in times.windows(2).zip([50, 50, 50, 200, 50, 50, 50]) {
             let elapsed = pair[1] - pair[0];
@@ -634,7 +644,7 @@ async fn describe_waits_for_the_reserved_run() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn query_pins_the_published_successor() {
+async fn query_waits_for_successor_publication() {
     in_task(TaskKey::root("worker"), async {
         let f = Fixture::start().await;
         let query = f
@@ -696,7 +706,36 @@ fn assert_successor_start(event: &HistoryEvent, predecessor: &str) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn history_pins_the_published_successor() {
+async fn history_resolves_current_named_and_missing_runs_in_one_read_each() {
+    in_task(TaskKey::root("worker"), async {
+        let f = Fixture::start().await;
+        for id in [
+            "",
+            f.first_id.as_str(),
+            "aaaa0000-0000-4000-8000-000000000000",
+        ] {
+            let page = in_task(
+                TaskKey::root("caller"),
+                f.grpc.get_workflow_execution_history(history_request(id)),
+            )
+            .await;
+            if id.is_empty() || id == f.first_id {
+                page.unwrap();
+            } else {
+                assert_eq!(page.unwrap_err().code(), Code::NotFound);
+            }
+            assert_eq!(
+                f.gate.resolution_reads.swap(0, Ordering::SeqCst),
+                1,
+                "run ID {id:?}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_waits_for_successor_publication() {
     in_task(TaskKey::root("worker"), async {
         let f = Fixture::start().await;
         let page = f
@@ -712,7 +751,7 @@ async fn history_pins_the_published_successor() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reverse_history_pins_the_published_successor() {
+async fn reverse_history_waits_for_successor_publication() {
     in_task(TaskKey::root("worker"), async {
         let f = Fixture::start().await;
         let call = f.grpc.get_workflow_execution_history_reverse(Request::new(
@@ -777,24 +816,21 @@ async fn history_follows_the_id_in_the_close_event_through_publication() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn named_history_survives_publication_and_another_move_during_the_miss() {
+async fn named_history_survives_publication_and_another_move_before_retry() {
     in_task(TaskKey::root("worker"), async {
         let f = Fixture::start().await;
         Box::pin(f.reserve()).await;
         let id = Box::pin(continued_run_id(&f)).await;
-        *f.gate.method.lock().unwrap() = Some("current_run_for_comparison");
-        f.gate.pauses.store(1, Ordering::SeqCst);
         let mut call = Box::pin(in_task(
             TaskKey::root("caller"),
             f.grpc.get_workflow_execution_history(history_request(&id)),
         ));
         tokio::select! {
-            _ = &mut call => panic!("answered before checking the reservation"),
-            () = f.gate.resolved.notified() => {}
+            _ = &mut call => panic!("answered before successor publication"),
+            () = f.gate.checked.notified() => {}
         }
         Box::pin(f.publish()).await;
         Box::pin(f.close(true)).await;
-        f.gate.resume.notify_one();
         let page = call.await.unwrap().into_inner().history.unwrap();
         assert_successor_start(&page.events[0], &f.first_id);
         assert_ne!(id, f.current().await.run_id.0.to_string());
@@ -821,7 +857,7 @@ async fn history_returns_unavailable_only_for_the_reserved_id_or_current_run() {
                 error.message(),
                 "unable to locate current workflow execution"
             );
-            assert_eq!(f.gate.comparisons.lock().unwrap().drain(..).count(), 8);
+            assert_eq!(f.gate.lookups.lock().unwrap().drain(..).count(), 8);
         }
         let unknown = "aaaa0000-0000-4000-8000-000000000000";
         let error = f
@@ -876,14 +912,14 @@ async fn a_reservation_that_never_publishes_cannot_swallow_cancel() {
             error.message(),
             "unable to locate current workflow execution"
         );
-        assert_eq!(f.gate.comparisons.lock().unwrap().len(), 8);
+        assert_eq!(f.gate.lookups.lock().unwrap().len(), 8);
         assert!(!f.current().await.cancel_requested);
     })
     .await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn no_delay_starts_if_it_would_cross_the_rpc_deadline() {
+async fn terminate_respects_the_wire_deadline_across_retry_layers() {
     in_task(TaskKey::root("worker"), async {
         let f = Fixture::start().await;
         f.reserve().await;
@@ -896,8 +932,15 @@ async fn no_delay_starts_if_it_would_cross_the_rpc_deadline() {
         .await
         .unwrap_err();
         assert_eq!(error.code(), Code::Unavailable);
-        let count = f.gate.comparisons.lock().unwrap().len();
-        assert_eq!(count, 3);
+        // Two draws in [40, 50) ms always fit, three never do. The
+        // retry_layer unit test fixes both draws to distinguish a shorter
+        // client retry from stopping when the history delay cannot fit.
+        let times = f.gate.lookups.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(
+            (Duration::from_millis(80)..=Duration::from_millis(100))
+                .contains(&(times[2] - times[0]))
+        );
     })
     .await;
 }
@@ -920,7 +963,7 @@ async fn explicit_terminate_stays_pinned_across_continue_as_new() {
         assert_eq!(error.code(), Code::NotFound);
         assert_eq!(error.message(), "workflow execution already completed");
         assert!(f.current().await.is_open());
-        assert!(f.gate.comparisons.lock().unwrap().is_empty());
+        assert_eq!(f.gate.lookups.lock().unwrap().len(), 1);
     })
     .await;
 }
@@ -959,7 +1002,7 @@ async fn duplicate_signal_on_closed_run_follows_its_reservation_only_when_unpinn
 #[tokio::test(start_paused = true)]
 async fn reset_rechecks_the_current_base_at_the_publication_fence() {
     in_task(TaskKey::root("worker"), async {
-        for method in ["current_run_for_comparison", "prepare_run_publication"] {
+        for method in ["lookup_run", "prepare_run_publication"] {
             let f = Fixture::start().await;
             f.complete(Vec::new(), true).await;
             *f.gate.method.lock().unwrap() = Some(method);
@@ -1097,6 +1140,77 @@ async fn pause_waits_for_the_reserved_run() {
     .await;
 }
 
+fn schedule_activity() -> Command {
+    Command {
+        command_type: enums::CommandType::ScheduleActivityTask as i32,
+        attributes: Some(command::Attributes::ScheduleActivityTaskCommandAttributes(
+            ScheduleActivityTaskCommandAttributes {
+                activity_id: ACTIVITY.into(),
+                activity_type: Some(ActivityType {
+                    name: "activity".into(),
+                }),
+                task_queue: queue(),
+                start_to_close_timeout: Some(prost_types::Duration {
+                    seconds: 60,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_completion_by_id_resolves_once_per_attempt_through_publication() {
+    in_task(TaskKey::root("worker"), async {
+        for named in [false, true] {
+            let f = Fixture::start().await;
+            let complete = async {
+                let run_id = if named {
+                    in_task(TaskKey::root("worker"), continued_run_id(&f)).await
+                } else {
+                    String::new()
+                };
+                f.grpc
+                    .respond_activity_task_completed_by_id(Request::new(
+                        workflowservice::RespondActivityTaskCompletedByIdRequest {
+                            namespace: "default".into(),
+                            workflow_id: WORKFLOW.into(),
+                            run_id,
+                            activity_id: ACTIVITY.into(),
+                            identity: "worker".into(),
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+            };
+            f.after_publication(complete, f.complete(vec![schedule_activity()], false))
+                .await
+                .unwrap();
+            assert_eq!(f.gate.resolution_reads.load(Ordering::SeqCst), 2);
+            let successor = f.current().await;
+            assert!(!successor.activities.contains_key(ACTIVITY));
+            let events = f
+                .store
+                .read_history_to_end(successor.run_key, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event.kind,
+                        HistoryEventKind::ActivityTaskCompleted { .. }
+                    ))
+                    .count(),
+                1
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn activity_pause_reaches_the_successors_activity() {
     in_task(TaskKey::root("worker"), async {
@@ -1113,25 +1227,7 @@ async fn activity_pause_reaches_the_successors_activity() {
                 reason: "hold".into(),
                 identity: "client".into(),
             }));
-        let schedule = Command {
-            command_type: enums::CommandType::ScheduleActivityTask as i32,
-            attributes: Some(command::Attributes::ScheduleActivityTaskCommandAttributes(
-                ScheduleActivityTaskCommandAttributes {
-                    activity_id: ACTIVITY.into(),
-                    activity_type: Some(ActivityType {
-                        name: "activity".into(),
-                    }),
-                    task_queue: queue(),
-                    start_to_close_timeout: Some(prost_types::Duration {
-                        seconds: 60,
-                        nanos: 0,
-                    }),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        };
-        f.after_publication(pause, f.complete(vec![schedule], false))
+        f.after_publication(pause, f.complete(vec![schedule_activity()], false))
             .await
             .unwrap();
         assert!(f.current().await.activities[ACTIVITY].pause_info.is_some());
@@ -1241,7 +1337,7 @@ async fn a_slow_lookup_consumes_each_layers_expiration_before_jitter() {
         f.clock.0.store(60, Ordering::SeqCst);
         f.gate.resume.notify_one();
         assert_eq!(caller.await.unwrap_err().code(), Code::Unavailable);
-        assert_eq!(f.gate.comparisons.lock().unwrap().len(), 1);
+        assert_eq!(f.gate.lookups.lock().unwrap().len(), 1);
         assert!(f.current().await.is_open());
     })
     .await;

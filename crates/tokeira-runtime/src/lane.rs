@@ -4282,6 +4282,15 @@ mod tests {
             Ok(None)
         }
 
+        async fn lookup_run(
+            &self,
+            _namespace_id: tokeira_types::NamespaceId,
+            _workflow_id: &tokeira_types::WorkflowId,
+            _run_id: Option<tokeira_types::RunId>,
+        ) -> Result<Option<tokeira_storage::RunLookup>> {
+            Ok(None)
+        }
+
         async fn list_runs_for_namespace(
             &self,
             _namespace_id: tokeira_types::NamespaceId,

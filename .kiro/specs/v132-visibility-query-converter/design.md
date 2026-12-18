@@ -605,11 +605,10 @@ pause, unpause, reset and options for activities within a workflow
 
 Query and both directions of history fill in an empty run ID before
 taking the lease, as do activity task heartbeat, completion, failure and
-cancellation by ID. Tokeira compares the published pointer with the
-current identity, including a reservation, before accepting that ID.
-When they differ, only the lookup repeats. These calls stay with the
-first run they resolve, even if it closes. History page tokens keep
-that run ID
+cancellation by ID. Tokeira reads the published pointer and any
+reservation in one statement or under one lock. While publication is
+pending, only the lookup repeats. These calls stay with the first run
+they resolve, even if it closes. History page tokens keep that run ID
 (`service/history/api/queryworkflow/api.go:52-73 @ v1.32.0`,
 `service/history/api/consistency_checker.go:97-111 @ v1.32.0`,
 `service/history/workflow/cache/cache.go:451-485 @ v1.32.0`,
@@ -666,11 +665,12 @@ An explicit run ID stays fixed through publication. For example, a
 client can read the predecessor's continue-as-new event and request
 history for its `new_execution_run_id` before the successor is readable
 (`proto/upstream/temporal/api/history/v1/message.proto:255-257`).
-If the exact lookup misses and the comparison names that ID, Tokeira
-retries the same ID and answers `Unavailable` if publication outlasts
-the budget. This keeps the close recoverable without telling a client
-that the promised run does not exist. An unrelated missing ID still
-gives `NotFound`.
+The exact lookup checks for a published run first. On a miss it checks
+for a matching reservation in the same snapshot. This keeps a run that
+publishes and closes between attempts reachable by ID. Tokeira retries
+a reserved ID and answers `Unavailable` if publication outlasts the budget.
+This keeps the close recoverable without telling a client that the promised
+run does not exist. An unrelated missing ID still gives `NotFound`.
 
 **A client call can reach history eight times.** When the current run
 changes, the history lease returns `Unavailable` with

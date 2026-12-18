@@ -453,11 +453,12 @@ has a required property-based test task. Corpus checkpoints run the named suites
       read and both combined starts. A shorter client delay can fit after
       the history handler stops at the deadline.
     - _Requirements: 13.28_
-  - [x] 3.20 Pin query and history to the first resolved run.
-    - DONE. Wire tests hold back publication for query and both directions
-      of history and follow the explicit ID in the close event. The DSQL
-      test checks the pointer, reservation and primary-key lookups.
-    - _Requirements: 13.29_
+  - [x] 3.20 Resolve the run and its reservation in one read.
+    - DONE. Wire tests hold back publication for query, both directions
+      of history and activity completion by ID. They follow an explicit
+      successor ID and count reads for empty, known and missing IDs.
+      The DSQL test checks both lookup plans and publication.
+    - _Requirements: 13.29, 13.31_
   - [x] 3.21 Resolve a combined start again if the selected run finishes.
     - DONE. Wire tests finish the run before submission and verify the
       new run alone receives the signal or update.

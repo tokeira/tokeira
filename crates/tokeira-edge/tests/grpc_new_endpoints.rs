@@ -77,8 +77,13 @@ impl ExecutionResolver for StoreExecutionResolver {
         workflow_id: &str,
     ) -> Result<Option<tokeira_types::RunKey>> {
         self.repo
-            .current_run_for_comparison(self.namespace_id, &WorkflowId(workflow_id.to_string()))
+            .lookup_run(
+                self.namespace_id,
+                &WorkflowId(workflow_id.to_string()),
+                None,
+            )
             .await
+            .map(|lookup| lookup.map(|run| run.current()))
     }
 
     async fn describe_execution(

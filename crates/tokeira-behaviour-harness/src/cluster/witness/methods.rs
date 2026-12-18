@@ -23,7 +23,7 @@ pub(super) fn historical(call: &StoreCall) -> Option<bool> {
         ("RunRepository", "commit_concurrency_ceiling") => Some(false),
         // A reservation can change the returned key, but the receipt observes
         // the published run's live version under the same store lock.
-        ("RunRepository", "current_run_for_comparison") => Some(false),
+        ("RunRepository", "lookup_run") => Some(false),
         ("RunRepository", "find_latest_run") => Some(false),
         ("RunRepository", "find_run_preparation") => Some(false),
         ("RunRepository", "get_workflow_rule") => Some(false),

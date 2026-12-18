@@ -5977,8 +5977,9 @@ where
         // The successor may already be reserved while its predecessor
         // is still the latest readable description.
         self.repo
-            .current_run_for_comparison(namespace_id, &WorkflowId(workflow_id.to_string()))
+            .lookup_run(namespace_id, &WorkflowId(workflow_id.to_string()), None)
             .await
+            .map(|lookup| lookup.map(|run| run.current()))
     }
 
     async fn describe_execution(

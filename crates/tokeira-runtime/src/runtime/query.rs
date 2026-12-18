@@ -22,44 +22,32 @@ use super::*;
 use crate::errors::UpdateLifecycleError;
 use tokeira_observability::{QueryDispatchOutcomeLabel, QueryDispatchPathLabel};
 
-/// Pin a query or history read to one published run. A reservation can
-/// already be visible in the predecessor's close event. In that case
-/// [`crate::CurrentRunChanged`] asks the caller to repeat only resolution,
-/// preserving any explicit ID. A genuinely unknown ID returns `None`.
+/// Resolve a query, history page, activity task by ID or explicitly named
+/// workflow operation (including describe) to a published run. A reservation
+/// asks the caller to retry only resolution, keeping any explicit ID fixed.
+/// An unknown ID returns `None`.
 pub async fn resolve_published_run(
     repo: &dyn RunRepository,
     execution: &ExecutionRef,
 ) -> Result<Option<RunKey>> {
-    let namespace = execution.namespace_id;
-    let workflow = &execution.workflow_id;
-    if let Some(id) = execution.run_id {
-        if let Some(named) = repo.resolve_execution(execution).await? {
-            return Ok(Some(named));
-        }
-        // A miss can be a successor awaiting publication. Its identity
-        // also matches if publication raced the miss.
-        let Some(current) = repo.current_run_for_comparison(namespace, workflow).await? else {
-            return Ok(None);
-        };
-        if current == RunKey::derive(namespace, workflow, id) {
-            return Err(crate::CurrentRunChanged.into());
-        }
-        // Publication and another close can both fit between the miss and
-        // the comparison. The former successor is then readable by ID even
-        // though the comparison already names the next run.
-        return repo.resolve_execution(execution).await;
-    }
-    // Both APIs fill in the run ID before taking the lease. The pointer
-    // alone can still name a predecessor after the close reserved a new run
-    // (service/history/api/queryworkflow/api.go:52-73, service/history/api/get_workflow_util.go:43-67
-    // and service/history/api/respondworkflowtaskcompleted/api.go:643-663 @ v1.32.0).
-    let published = repo.find_latest_run(namespace, workflow).await?;
-    if published.is_some()
-        && repo.current_run_for_comparison(namespace, workflow).await? != published
-    {
+    // Fill an empty ID once before taking the lease (service/history/workflow/cache/cache.go:473-485,
+    // service/history/api/queryworkflow/api.go:52-73, service/history/api/get_workflow_util.go:43-67
+    // and service/history/api/activity_util.go:26-40 @ v1.32.0). A committed
+    // close can already name a successor that is still awaiting publication.
+    let Some(run) = repo
+        .lookup_run(
+            execution.namespace_id,
+            &execution.workflow_id,
+            execution.run_id,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if run.reserved.is_some() {
         return Err(crate::CurrentRunChanged.into());
     }
-    Ok(published)
+    Ok(Some(run.published))
 }
 
 fn query_sticky_deadline(

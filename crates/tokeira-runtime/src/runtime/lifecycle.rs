@@ -1652,8 +1652,9 @@ where
             if require_current {
                 let current = self
                     .repo
-                    .current_run_for_comparison(state.namespace_id, &state.workflow_id)
+                    .lookup_run(state.namespace_id, &state.workflow_id, None)
                     .await?
+                    .map(|run| run.current())
                     .ok_or(WorkflowDeletionNotFound { run_key })?;
                 if current != run_key {
                     return Err(crate::CurrentRunChanged.into());
@@ -2200,8 +2201,9 @@ where
     ) -> Result<()> {
         if self
             .repo
-            .current_run_for_comparison(namespace_id, workflow_id)
+            .lookup_run(namespace_id, workflow_id, None)
             .await?
+            .map(|run| run.current())
             != Some(selected)
         {
             return Err(crate::CurrentRunChanged.into());

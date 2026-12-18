@@ -81,7 +81,7 @@ use crate::{
         DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
         GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository, ProjectionImageKey,
         ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut, RequestRecord,
-        RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, StoredTaskQueueConfig,
+        RunBulkWrite, RunHistoryStats, RunLookup, RunRepository, StaleTimer, StoredTaskQueueConfig,
         StoredTaskQueueConfigKey, StoredWorkerDeployment, TaskQueueConfigCasResult,
         TaskQueueConfigRepository, TransitionAuditRecord, WorkerDeploymentRepository,
         WorkerDeploymentVersionKey, WorkerTaskProvenance, WorkerTaskProvenanceError,
@@ -2127,25 +2127,50 @@ impl RunRepository for InMemoryStore {
         Ok(run)
     }
 
-    async fn current_run_for_comparison(
+    async fn lookup_run(
         &self,
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
-    ) -> Result<Option<RunKey>> {
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
         let store = self.inner.lock().await;
-        let workflow = (namespace_id, workflow_id.0.clone());
-        let current = store.current_execution.get(&workflow).copied();
-        #[cfg(feature = "test-support")]
-        if let Some(run) = current {
-            store.observe_run(run);
-        }
-        Ok(current.map(|run| {
+        let workflow = || (namespace_id, workflow_id.0.clone());
+        let lookup = if let Some(id) = run_id {
+            // A named predecessor stays readable through its successor's publication.
             store
-                .successor_reservations
-                .get(&workflow)
-                .filter(|reservation| reservation.intent.source_run == run)
-                .map_or(run, |reservation| reservation.successor)
-        }))
+                .execution_index
+                .get(&(namespace_id, workflow_id.0.clone(), id))
+                .map(|&published| RunLookup {
+                    published,
+                    reserved: None,
+                })
+                .or_else(|| {
+                    let reservation = store.successor_reservations.get(&workflow())?;
+                    let requested = RunKey::derive(namespace_id, workflow_id, id);
+                    (reservation.successor == requested).then_some(RunLookup {
+                        published: reservation.intent.source_run,
+                        reserved: Some(requested),
+                    })
+                })
+        } else {
+            let workflow = workflow();
+            store.current_execution.get(&workflow).map(|&published| {
+                let reserved = store
+                    .successor_reservations
+                    .get(&workflow)
+                    .filter(|reservation| reservation.intent.source_run == published)
+                    .map(|reservation| reservation.successor);
+                RunLookup {
+                    published,
+                    reserved,
+                }
+            })
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(run) = lookup {
+            store.observe_run(run.published);
+        }
+        Ok(lookup)
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {

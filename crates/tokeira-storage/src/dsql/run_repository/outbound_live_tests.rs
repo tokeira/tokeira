@@ -463,22 +463,57 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
             .await?,
         Some(source.run_key)
     );
+    for id in [None, Some(request.run_id)] {
+        assert_eq!(
+            repo.lookup_run(source.namespace_id, &source.workflow_id, id)
+                .await?,
+            Some(RunLookup {
+                published: source.run_key,
+                reserved: Some(request.run_key)
+            })
+        );
+    }
     assert_eq!(
-        repo.current_run_for_comparison(source.namespace_id, &source.workflow_id)
-            .await?,
-        Some(request.run_key)
+        repo.lookup_run(
+            source.namespace_id,
+            &source.workflow_id,
+            Some(source.run_id)
+        )
+        .await?,
+        Some(RunLookup {
+            published: source.run_key,
+            reserved: None
+        })
     );
-    let plan = crate::dsql::query_plan_for_tests::generic_plan(
-        &mut *fixture.pool.acquire().await?,
-        load::CURRENT_RUN_FOR_COMPARISON,
-    )
-    .await?;
-    for alias in ["c", "r"] {
-        let condition = format!("{alias}.key = $1");
+    assert_eq!(
+        repo.lookup_run(
+            source.namespace_id,
+            &source.workflow_id,
+            Some(competing.run_id)
+        )
+        .await?,
+        None
+    );
+    for (sql, index) in [
+        (load::LOOKUP_CURRENT_RUN, "current_execution_pkey"),
+        (load::LOOKUP_NAMED_RUN, "workflow_hot_pkey"),
+    ] {
+        let plan = crate::dsql::query_plan_for_tests::generic_plan(
+            &mut *fixture.pool.acquire().await?,
+            sql,
+        )
+        .await?;
+        for index in [index, "successor_reservation_pkey"] {
+            assert!(
+                plan.iter().any(|line| line.contains(index)),
+                "expected {index}: {plan:#?}"
+            );
+        }
         assert!(
-            plan.iter()
-                .any(|line| line.contains("Index Cond:") && line.contains(&condition)),
-            "expected a primary-key lookup on {alias}: {plan:#?}"
+            !plan
+                .iter()
+                .any(|line| line.contains("Seq Scan") && line.contains("successor_reservation")),
+            "{plan:#?}"
         );
     }
     assert_eq!(repo.load_run(request.run_key).await?, LoadedRun::Absent);
@@ -528,11 +563,16 @@ async fn outbound_live_successor_reservation_and_interrupted_publication() -> Re
         PublicationResult::AlreadyPublished { .. }
     ));
     assert!(repo.load_intent(key).await?.is_none());
-    assert_eq!(
-        repo.current_run_for_comparison(source.namespace_id, &source.workflow_id)
-            .await?,
-        Some(request.run_key)
-    );
+    for id in [None, Some(request.run_id)] {
+        assert_eq!(
+            repo.lookup_run(source.namespace_id, &source.workflow_id, id)
+                .await?,
+            Some(RunLookup {
+                published: request.run_key,
+                reserved: None
+            })
+        );
+    }
     assert_eq!(
         repo.find_latest_run(source.namespace_id, &source.workflow_id)
             .await?,

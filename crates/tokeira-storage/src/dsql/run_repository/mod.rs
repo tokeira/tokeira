@@ -27,7 +27,7 @@ use crate::{
     ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPayload, CommitResult,
     CurrentExecutionConflictPolicy, DbClass, DeleteRunRequest, DeleteRunResult, DeliveryOrder,
     DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
-    LeaseFenceLost, ProjectionRecord, RequestRecord, RunHistoryStats, RunRepository,
+    LeaseFenceLost, ProjectionRecord, RequestRecord, RunHistoryStats, RunLookup, RunRepository,
     TransitionAuditRecord, WorkerDeploymentVersionKey, WorkflowRuleCreateResult,
     WorkflowRuleDeleteResult, WriteFence, api::AppliedProjectionSeed,
     deleted_workflow_projection_context, dispatchable_workflow_task, metrics,
@@ -941,18 +941,15 @@ impl RunRepository for DsqlRunRepository {
         .await
     }
 
-    async fn current_run_for_comparison(
+    async fn lookup_run(
         &self,
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
-    ) -> Result<Option<RunKey>> {
-        in_operation(
-            tracing::debug_span!("dsql.current_run_for_comparison"),
-            async move {
-                self.do_current_run_for_comparison(namespace_id, workflow_id)
-                    .await
-            },
-        )
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        in_operation(tracing::debug_span!("dsql.lookup_run"), async move {
+            self.do_lookup_run(namespace_id, workflow_id, run_id).await
+        })
         .await
     }
 

@@ -752,21 +752,24 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
-    async fn current_run_for_comparison(
+    async fn lookup_run(
         &self,
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
-    ) -> Result<Option<RunKey>> {
-        let call = self.call(
-            "RunRepository",
-            "current_run_for_comparison",
-            StoreAccess::Read,
-            resources::workflow(namespace_id, workflow_id),
-        )?;
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        let mut resources = resources::workflow(namespace_id, workflow_id);
+        if let Some(id) = run_id {
+            resources.push(ResourceKey::Run(RunKey::derive(
+                namespace_id,
+                workflow_id,
+                id,
+            )));
+        }
+        let call = self.call("RunRepository", "lookup_run", StoreAccess::Read, resources)?;
         self.invoke(
             call,
-            self.inner
-                .current_run_for_comparison(namespace_id, workflow_id),
+            self.inner.lookup_run(namespace_id, workflow_id, run_id),
             outcomes::applied,
             faults::raw,
         )

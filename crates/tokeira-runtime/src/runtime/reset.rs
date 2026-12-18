@@ -49,8 +49,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             // A reserved successor already disqualifies the selected base.
             // Its state is readable only after the caller resolves afresh.
             self.repo
-                .current_run_for_comparison(execution.namespace_id, &execution.workflow_id)
+                .lookup_run(execution.namespace_id, &execution.workflow_id, None)
                 .await?
+                .map(|run| run.current())
         } else {
             self.repo
                 .find_latest_run(execution.namespace_id, &execution.workflow_id)

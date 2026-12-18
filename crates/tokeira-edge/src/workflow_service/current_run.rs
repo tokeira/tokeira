@@ -1,6 +1,7 @@
-//! Acquire the workflow named by a history lease. A caller that omits
-//! the run ID can make two attempts at each of three nested layers (eight
-//! history attempts). Only an effect-free observation can be discarded.
+//! Acquire the workflow named by a history lease. An empty run ID or an
+//! explicit ID naming a reserved successor allows two attempts at each of
+//! three nested layers (eight history attempts). Explicit IDs stay fixed.
+//! Only an effect-free observation can be discarded.
 //! A committed close cannot reopen. Reading the current pointer and its
 //! reservation in one snapshot after that close detects a replacement even
 //! while its publication is pending. Later ID reuse can linearize after the
@@ -79,8 +80,9 @@ impl RunTarget<'_> {
         let current = self
             .service
             .repo
-            .current_run_for_comparison(namespace_id, &WorkflowId(self.workflow_id.to_owned()))
+            .lookup_run(namespace_id, &WorkflowId(self.workflow_id.to_owned()), None)
             .await?
+            .map(|run| run.current())
             .ok_or_else(|| EdgeError::WorkflowNotFound {
                 namespace: self.namespace.to_owned(),
                 workflow_id: self.workflow_id.to_owned(),

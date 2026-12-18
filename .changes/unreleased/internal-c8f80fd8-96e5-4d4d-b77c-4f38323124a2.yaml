@@ -1,5 +1,4 @@
 kind: internal
-body: Specified how every upgrade runs while the service keeps answering, from applying the schema to finishing the rollout and converting older data in the background.
 time: 2026-12-18T00:00:00+00:00
 custom:
     Slice: c8f80fd8-96e5-4d4d-b77c-4f38323124a2
